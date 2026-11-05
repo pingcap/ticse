@@ -118,6 +118,19 @@ lazy_static! {
         "The number of ordering barriers selected by the keyspace-fair Raft IO scheduler."
     )
     .unwrap();
+    pub static ref IO_PERSIST_UNIT_EVENTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_raftstore_io_persist_unit_events_total",
+        "Stage counts for attributable nonempty units. Submitted counts units admitted to the fair IO queue.",
+        &["keyspace_id", "role", "stage"],
+    )
+    .unwrap();
+    pub static ref IO_PERSIST_UNIT_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_raftstore_io_persist_unit_duration_seconds",
+        "Submit-to-selection, selection-to-persist-return and total durations of the same completed Raft IO units.",
+        &["keyspace_id", "role", "stage", "dominant_stage"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap(),
+    )
+    .unwrap();
     pub static ref COLD_CAMPAIGN_EVENT_COUNTER_VEC: ColdCampaignEventCounterVec =
         register_static_int_counter_vec!(
             ColdCampaignEventCounterVec,

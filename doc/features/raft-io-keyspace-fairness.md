@@ -50,6 +50,23 @@ The pending-unit and active-keyspace gauges are refreshed after batch selection,
 
 Use existing IO-worker task wait, persist latency, leader commit-log wait, both tenants' client latency/throughput/errors, and physical disk metrics together. Node-level histograms include all keyspaces; they cannot identify a victim's exact follower wait.
 
+To diagnose specific keyspaces, enable the following startup-only metrics on the stores you want to compare:
+
+```toml
+[raftstore]
+io-worker-keyspace-fairness = true
+io-worker-metrics-keyspaces = [1, 2]
+```
+
+The allowlist is empty by default and accepts up to 128 distinct keyspace IDs. These metrics do not feed the limiter. Each observation represents one ordinary fair persistence unit with a nonempty write batch and a consistent peer, keyspace, and Raft role. The role is the local peer's role when its Ready is produced; `follower` does not distinguish voting followers from learners. FIFO writes, ordering barriers, and units without a known role are excluded.
+
+| Metric | Meaning |
+| --- | --- |
+| `tikv_raftstore_io_persist_unit_events_total{keyspace_id,role,stage}` | Counts `submitted`, `selected`, and `persisted` units. The worker records `submitted` when it receives and classifies the unit, so this counter does not include work still in the channel. |
+| `tikv_raftstore_io_persist_unit_duration_seconds{keyspace_id,role,stage,dominant_stage}` | For each successfully persisted unit, records `queue_wait` from submission through channel and fair queue wait, `selected_to_persisted` from selection into the batch through the engine's successful persist return, and `submit_to_persisted` for the full interval. |
+
+All three durations use timestamps from the same unit. They share its `dominant_stage`, the longer of the two parts (ties go to `queue_wait`). Sum over that label to get a stage's overall distribution, or split the total-duration tail by it to see which part took longer for those same units. Do not add or subtract stage percentiles. The second part includes batch formation as well as the physical persist; use the existing engine and writer metrics to separate them. These are local timings, so they do not measure Raft quorum wait.
+
 ## Performance evidence
 
 The [controlled three- and four-node test report](https://pingcap.feishu.cn/wiki/X0XJwMvJNizLZukWKgIcnSs0nlK) documents historical same-image fairness off/on comparisons from 2026-09-23, including shared-leader and shared-follower topologies. It is evidence for the scheduling mechanism, not a rerun of the current code. See its image, workload, topology, errors, time-window definitions, and interpretation limits before quoting results.

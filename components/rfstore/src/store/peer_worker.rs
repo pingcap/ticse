@@ -18,6 +18,7 @@ use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
 use pin_project::pin_project;
+use prometheus::{Histogram, IntCounter};
 use raftstore::store::{
     local_metrics::{RaftMetrics, StoreWriteMetrics, TimeTracker},
     metrics::{
@@ -42,7 +43,8 @@ use crate::{
     RaftRouter,
     store::metrics::{
         COLD_LEADER_PROBE_PENDING_COUNT, IO_FAIR_ACTIVE_KEYSPACES, IO_FAIR_BARRIERS,
-        IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS, STORE_PROC_MSGS_DURATION_HISTOGRAM,
+        IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS, IO_PERSIST_UNIT_DURATION,
+        IO_PERSIST_UNIT_EVENTS, STORE_PROC_MSGS_DURATION_HISTOGRAM,
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
@@ -921,6 +923,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     let persist_barrier = mem::take(&mut ctx.persist_barrier);
     ctx.global.engines.raft.apply(&raft_wb);
     let original = PersistUnit {
+        io_sample: None,
         keyspace_id: None,
         peer_id: None,
         readies: mem::take(&mut ctx.persist_readies),
@@ -967,6 +970,7 @@ fn build_persist_units(
             Entry::Vacant(position) => {
                 position.insert(units.len());
                 units.push(PersistUnit {
+                    io_sample: None,
                     keyspace_id: Some(ready.keyspace_id),
                     peer_id: Some(ready.peer_id),
                     readies: Vec::with_capacity(1),
@@ -1013,6 +1017,7 @@ fn build_persist_units(
             units[position].raft_wb = raft_wb;
         } else {
             units.push(PersistUnit {
+                io_sample: None,
                 keyspace_id,
                 peer_id: Some(peer_id),
                 readies: vec![],
@@ -1136,7 +1141,8 @@ impl<T> ThroughputFairQueue<T> {
         }
     }
 
-    fn push(&mut self, owner: Option<(u64, u32)>, cost: usize, value: T) {
+    // Returns whether this unit entered an ordinary keyspace queue.
+    fn push(&mut self, owner: Option<(u64, u32)>, cost: usize, value: T) -> bool {
         let mut keyspace_id = None;
         if let Some((peer_id, new_keyspace_id)) = owner {
             let pending = self.pending_peers.entry(peer_id).or_insert(PendingPeer {
@@ -1189,6 +1195,7 @@ impl<T> ThroughputFairQueue<T> {
                 !queue.tasks.is_empty() || queue.last_active.elapsed() <= IO_FAIR_LEDGER_TTL
             });
         }
+        keyspace_id.is_some()
     }
 
     fn pop(&mut self) -> Option<(T, bool, u64)> {
@@ -1256,12 +1263,15 @@ enum PersistQueue {
 }
 
 impl PersistQueue {
-    fn push(&mut self, unit: PersistUnit) {
+    fn push(&mut self, unit: PersistUnit) -> bool {
         match self {
-            Self::Fifo(queue) => queue.push_back(unit),
+            Self::Fifo(queue) => {
+                queue.push_back(unit);
+                false
+            }
             Self::Fair(queue) => {
                 let cost = unit.raft_wb.estimated_size();
-                queue.push(unit.peer_id.zip(unit.keyspace_id), cost, unit);
+                queue.push(unit.peer_id.zip(unit.keyspace_id), cost, unit)
             }
         }
     }
@@ -1294,6 +1304,60 @@ impl PersistQueue {
     }
 }
 
+// A nonempty per-peer unit is attributable only when its Readies agree on
+// ownership and local role. A write-only unit has no Ready role to observe.
+fn persist_unit_metric_key(unit: &PersistUnit) -> Option<(u32, PersistUnitRole)> {
+    let keyspace_id = unit.keyspace_id?;
+    let peer_id = unit.peer_id?;
+    if unit.raft_wb.is_empty() || !unit.remove_dependents.is_empty() {
+        return None;
+    }
+    let role = unit.readies.first()?.io_metrics_role?;
+    unit.readies
+        .iter()
+        .all(|ready| {
+            ready.keyspace_id == keyspace_id
+                && ready.peer_id == peer_id
+                && ready.io_metrics_role == Some(role)
+        })
+        .then_some((keyspace_id, role))
+}
+
+struct IoPersistUnitMetrics {
+    submitted: IntCounter,
+    selected: IntCounter,
+    persisted: IntCounter,
+    durations: [[Histogram; 3]; 2],
+}
+
+impl IoPersistUnitMetrics {
+    fn new(keyspace_id: u32, role: PersistUnitRole) -> Self {
+        let keyspace = keyspace_id.to_string();
+        let role = role.label();
+        let events = |stage| IO_PERSIST_UNIT_EVENTS.with_label_values(&[&keyspace, role, stage]);
+        Self {
+            submitted: events("submitted"),
+            selected: events("selected"),
+            persisted: events("persisted"),
+            durations: ["queue_wait", "selected_to_persisted"].map(|dominant| {
+                ["queue_wait", "selected_to_persisted", "submit_to_persisted"].map(|stage| {
+                    IO_PERSIST_UNIT_DURATION.with_label_values(&[&keyspace, role, stage, dominant])
+                })
+            }),
+        }
+    }
+
+    fn observe_persisted(&self, queue_wait: Duration, total: Duration) {
+        let after_selection = total.saturating_sub(queue_wait);
+        let dominant = usize::from(after_selection > queue_wait);
+        let [queue, selected_to_persisted, submit_to_persisted] = &self.durations[dominant];
+        queue.observe(queue_wait.as_secs_f64());
+        selected_to_persisted.observe(after_selection.as_secs_f64());
+        submit_to_persisted.observe(total.as_secs_f64());
+        self.persisted.inc();
+    }
+}
+
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
     receiver: Receiver<Option<IoWorkerTask>>,
@@ -1310,6 +1374,7 @@ pub(crate) struct IoWorker {
     fair_metrics_refresh_count: std::cell::Cell<usize>,
 
     metrics: StoreWriteMetrics,
+    unit_metrics: HashMap<(u32, PersistUnitRole), IoPersistUnitMetrics>,
 }
 
 impl IoWorker {
@@ -1322,6 +1387,7 @@ impl IoWorker {
         io_notify_capacity: usize,
         waterfall_metrics: bool,
         keyspace_fairness: bool,
+        metrics_keyspaces: &[u32],
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
         let (sender, receiver) = if io_notify_capacity == 0 {
             // Represents that there is no limit for io notification channel.
@@ -1354,15 +1420,43 @@ impl IoWorker {
                 #[cfg(test)]
                 fair_metrics_refresh_count: std::cell::Cell::new(0),
                 metrics: StoreWriteMetrics::new(waterfall_metrics),
+                unit_metrics: metrics_keyspaces
+                    .iter()
+                    .filter(|_| keyspace_fairness)
+                    .flat_map(|&keyspace_id| {
+                        [PersistUnitRole::Leader, PersistUnitRole::Follower].map(|role| {
+                            (
+                                (keyspace_id, role),
+                                IoPersistUnitMetrics::new(keyspace_id, role),
+                            )
+                        })
+                    })
+                    .collect(),
             },
             sender,
         )
     }
 
-    fn handle_io_task(&self, io_task: PersistUnit, tasks: &mut Vec<PersistUnit>) -> usize {
-        self.metrics
-            .task_wait
-            .observe(duration_to_sec(io_task.send_time.saturating_elapsed()));
+    fn handle_io_task(
+        &self,
+        mut io_task: PersistUnit,
+        tasks: &mut Vec<PersistUnit>,
+        ordinary: bool,
+    ) -> usize {
+        let queue_wait = io_task.send_time.saturating_elapsed();
+        self.metrics.task_wait.observe(duration_to_sec(queue_wait));
+        if ordinary
+            && !self.unit_metrics.is_empty()
+            && let Some((keyspace_id, role)) = persist_unit_metric_key(&io_task)
+            && let Some(metrics) = self.unit_metrics.get(&(keyspace_id, role))
+        {
+            metrics.selected.inc();
+            io_task.io_sample = Some(PersistUnitIoSample {
+                keyspace_id,
+                role,
+                queue_wait,
+            });
+        }
 
         let size = io_task.raft_wb.estimated_size();
         tasks.push(io_task);
@@ -1433,7 +1527,7 @@ impl IoWorker {
                 self.handle_tasks(mem::take(tasks));
                 *total_estimated_size = 0;
             }
-            *total_estimated_size += self.handle_io_task(unit, tasks);
+            *total_estimated_size += self.handle_io_task(unit, tasks, false);
         }
     }
 
@@ -1489,7 +1583,7 @@ impl IoWorker {
                         IO_FAIR_BARRIERS.inc();
                     }
                 }
-                total_estimated_size += self.handle_io_task(unit, &mut tasks);
+                total_estimated_size += self.handle_io_task(unit, &mut tasks, !barrier);
                 if barrier {
                     break;
                 }
@@ -1503,7 +1597,18 @@ impl IoWorker {
         match task {
             IoWorkerTask::PersistUnits(units) => {
                 for unit in units {
-                    self.pending.push(unit);
+                    let key = if self.unit_metrics.is_empty() {
+                        None
+                    } else {
+                        persist_unit_metric_key(&unit)
+                    };
+                    // The consumer can turn an otherwise attributable unit into
+                    // an ordering barrier when an older owner is still pending.
+                    if self.pending.push(unit)
+                        && let Some(metrics) = key.and_then(|key| self.unit_metrics.get(&key))
+                    {
+                        metrics.submitted.inc();
+                    }
                 }
             }
             IoWorkerTask::UpdateConfig {
@@ -1539,7 +1644,9 @@ impl IoWorker {
 
     fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>) {
         let now = StdInstant::now();
+        let mut observed_batch = false;
         for task in &mut tasks {
+            observed_batch |= task.io_sample.is_some();
             if !task.raft_wb.is_empty() {
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
@@ -1550,6 +1657,7 @@ impl IoWorker {
 
         let timer = StdInstant::now();
         let mut after_write = timer;
+        let mut persisted_at = None;
         if !self.wb.is_empty() {
             let wb = mem::take(&mut self.wb);
             fail_point!(
@@ -1558,6 +1666,7 @@ impl IoWorker {
                 |_| {}
             );
             let write_size = self.engine.persist(wb).unwrap();
+            persisted_at = observed_batch.then(Instant::now);
             fail_point!(
                 "rfstore_after_save_on_store_1",
                 self.engine.get_engine_id() == 1,
@@ -1578,6 +1687,14 @@ impl IoWorker {
         // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
         for mut task in tasks {
+            if let (Some(sample), Some(persisted_at)) = (task.io_sample, persisted_at)
+                && let Some(metrics) = self.unit_metrics.get(&(sample.keyspace_id, sample.role))
+            {
+                metrics.observe_persisted(
+                    sample.queue_wait,
+                    persisted_at.saturating_duration_since(task.send_time),
+                );
+            }
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 
             for mut ready in task.readies {
@@ -2039,6 +2156,7 @@ mod tests {
             let mut readies = Vec::new();
             if ready_only {
                 readies.push(PersistReady {
+                    io_metrics_role: None,
                     region_id: 100,
                     peer_id: 10,
                     keyspace_id: 42,
@@ -2061,6 +2179,7 @@ mod tests {
             let trackers = vec![vec![]; readies.len()];
             let units = build_persist_units(
                 PersistUnit {
+                    io_sample: None,
                     keyspace_id: None,
                     peer_id: None,
                     readies,
@@ -2103,6 +2222,7 @@ mod tests {
         let readies: Vec<_> = ready_number
             .into_iter()
             .map(|ready_number| PersistReady {
+                io_metrics_role: None,
                 region_id,
                 peer_id,
                 keyspace_id,
@@ -2114,6 +2234,7 @@ mod tests {
         let trackers = vec![vec![]; readies.len()];
         build_persist_units(
             PersistUnit {
+                io_sample: None,
                 keyspace_id: None,
                 peer_id: None,
                 readies,
@@ -2189,6 +2310,7 @@ mod tests {
                 0,
                 false,
                 fairness_enabled,
+                &[],
             );
 
             // Start from genuinely durable logs. A reversed append after a gap must
@@ -2424,6 +2546,7 @@ mod tests {
             0,
             false,
             keyspace_fairness,
+            &[],
         );
         let expected = [
             (10, 100, 1, 1),
@@ -2447,6 +2570,7 @@ mod tests {
                 };
                 raft_wb.append_raft_log(peer_id, region_id, keyspace_id, &entry);
                 readies.push(PersistReady {
+                    io_metrics_role: None,
                     region_id,
                     peer_id,
                     keyspace_id,
@@ -2458,6 +2582,7 @@ mod tests {
             engines.raft.apply(&raft_wb);
             let units = build_persist_units(
                 PersistUnit {
+                    io_sample: None,
                     keyspace_id: None,
                     peer_id: None,
                     readies,
@@ -2591,6 +2716,7 @@ mod tests {
             0,
             false,
             true,
+            &[],
         );
 
         // Ready-only envelopes keep this regression independent of disk speed
@@ -2598,9 +2724,11 @@ mod tests {
         for ready_number in 1..=ENVELOPE_COUNT {
             let units = build_persist_units(
                 PersistUnit {
+                    io_sample: None,
                     keyspace_id: None,
                     peer_id: None,
                     readies: vec![PersistReady {
+                        io_metrics_role: None,
                         region_id: 100,
                         peer_id: 10,
                         keyspace_id: 42,
@@ -2664,6 +2792,7 @@ mod tests {
         let readies = [(50, 5, 1), (30, 3, 1), (50, 5, 2), (90, 9, 1)]
             .iter()
             .map(|&(peer_id, keyspace_id, ready_number)| PersistReady {
+                io_metrics_role: None,
                 region_id: peer_id + 100,
                 peer_id,
                 keyspace_id,
@@ -2676,6 +2805,7 @@ mod tests {
             })
             .collect();
         PersistUnit {
+            io_sample: None,
             keyspace_id: None,
             peer_id: None,
             readies,
@@ -2686,6 +2816,112 @@ mod tests {
                 .collect(),
             send_time: Instant::now(),
         }
+    }
+
+    #[test]
+    fn test_io_worker_persist_unit_metrics_follow_completed_cohort() {
+        use crate::store::tests::{MockTransport, new_test_engines};
+
+        let (engines, _tmp_dir) = new_test_engines();
+        let (peer_sender, _peer_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let (mut worker, sender) = IoWorker::new(
+            engines.raft.clone(),
+            RaftRouter::new(peer_sender, store_sender),
+            Box::new(MockTransport::new()),
+            usize::MAX,
+            Duration::ZERO,
+            0,
+            false,
+            true,
+            &[1, 3, 4, 5, 7, 9],
+        );
+
+        // Peers 50 and 30 have ordinary writes. Peer 90 is Ready-only,
+        // while peers 10 and 70 have writes but no Ready role.
+        let mut original = persist_envelope_with_interleaved_readies();
+        for ready in &mut original.readies {
+            ready.io_metrics_role = Some(if ready.peer_id == 50 {
+                PersistUnitRole::Leader
+            } else {
+                PersistUnitRole::Follower
+            });
+        }
+        engines.raft.apply(&original.raft_wb);
+        let mut units = build_persist_units(original, true, false);
+        let leader = units.iter_mut().find(|u| u.peer_id == Some(50)).unwrap();
+        leader.readies[1].io_metrics_role = Some(PersistUnitRole::Follower);
+        assert_eq!(persist_unit_metric_key(leader), None);
+        leader.readies[1].io_metrics_role = Some(PersistUnitRole::Leader);
+        worker.enqueue(IoWorkerTask::PersistUnits(units));
+
+        // Moving peer 30 to another keyspace while its old unit is pending
+        // makes the new unit a consumer-side barrier despite its valid role.
+        let mut raft_wb = WriteBatch::new();
+        raft_wb.append_raft_log(30, 130, 4, &peer_migration_entry(3, false));
+        engines.raft.apply(&raft_wb);
+        let migration = PersistUnit {
+            keyspace_id: Some(4),
+            peer_id: Some(30),
+            readies: vec![PersistReady {
+                region_id: 130,
+                peer_id: 30,
+                keyspace_id: 4,
+                io_metrics_role: Some(PersistUnitRole::Follower),
+                ready_number: 2,
+                _commit_idx: 3,
+                raft_messages: vec![],
+            }],
+            raft_wb,
+            remove_dependents: vec![],
+            raft_wb_entry_trackers: vec![vec![]],
+            send_time: Instant::now(),
+            io_sample: None,
+        };
+        assert_eq!(
+            persist_unit_metric_key(&migration),
+            Some((4, PersistUnitRole::Follower))
+        );
+        worker.enqueue(IoWorkerTask::PersistUnits(vec![migration]));
+
+        for (&key, metrics) in &worker.unit_metrics {
+            let expected = u64::from(matches!(
+                key,
+                (5, PersistUnitRole::Leader) | (3, PersistUnitRole::Follower)
+            ));
+            assert_eq!(metrics.submitted.get(), expected);
+            assert_eq!(metrics.selected.get(), 0);
+            assert_eq!(metrics.persisted.get(), 0);
+        }
+        sender.send(None).unwrap();
+        worker.run();
+
+        for (&key, metrics) in &worker.unit_metrics {
+            let expected = u64::from(matches!(
+                key,
+                (5, PersistUnitRole::Leader) | (3, PersistUnitRole::Follower)
+            ));
+            assert_eq!(metrics.selected.get(), expected);
+            assert_eq!(metrics.persisted.get(), expected);
+            let mut completed = 0;
+            for (dominant, [queue, after_selection, total]) in metrics.durations.iter().enumerate()
+            {
+                let count = total.get_sample_count();
+                assert_eq!(queue.get_sample_count(), count);
+                assert_eq!(after_selection.get_sample_count(), count);
+                let queue_sum = queue.get_sample_sum();
+                let after_sum = after_selection.get_sample_sum();
+                assert!((total.get_sample_sum() - queue_sum - after_sum).abs() < 1e-9);
+                if count > 0 {
+                    assert_eq!(dominant, usize::from(after_sum > queue_sum));
+                }
+                completed += count;
+            }
+            assert_eq!(completed, expected);
+        }
+        drop(worker);
+        engines.kv.close();
+        engines.raft.stop_worker(false);
     }
 
     fn assert_persist_builder_peer_writes(batch: &WriteBatch, peer_id: u64) {
@@ -2850,6 +3086,7 @@ mod tests {
 
         for (has_region_meta, has_ready) in [(false, false), (true, false), (false, true)] {
             let mut original = PersistUnit {
+                io_sample: None,
                 keyspace_id: None,
                 peer_id: None,
                 readies: vec![],
@@ -2872,6 +3109,7 @@ mod tests {
             }
             if has_ready {
                 original.readies.push(PersistReady {
+                    io_metrics_role: None,
                     region_id: 100,
                     peer_id: 10,
                     keyspace_id: 0,
@@ -2916,6 +3154,7 @@ mod tests {
         }
         let readies = vec![
             PersistReady {
+                io_metrics_role: None,
                 region_id: 2,
                 peer_id: 20,
                 keyspace_id: 2,
@@ -2924,6 +3163,7 @@ mod tests {
                 raft_messages: vec![],
             },
             PersistReady {
+                io_metrics_role: None,
                 region_id: 1,
                 peer_id: 10,
                 keyspace_id: 1,
@@ -2934,6 +3174,7 @@ mod tests {
         ];
         let units = build_persist_units(
             PersistUnit {
+                io_sample: None,
                 keyspace_id: None,
                 peer_id: None,
                 readies,
@@ -2982,6 +3223,7 @@ mod tests {
             );
             let units = build_persist_units(
                 PersistUnit {
+                    io_sample: None,
                     keyspace_id: None,
                     peer_id: None,
                     readies: vec![],

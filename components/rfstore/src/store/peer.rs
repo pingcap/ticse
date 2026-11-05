@@ -2422,6 +2422,17 @@ impl Peer {
             ready_number: ready.number(),
             peer_id: self.peer_id(),
             keyspace_id: self.keyspace_id,
+            io_metrics_role: if ctx.cfg.io_worker_metrics_keyspaces.is_empty()
+                || !ready.snapshot().is_empty()
+            {
+                None
+            } else {
+                match self.get_role() {
+                    StateRole::Leader => Some(PersistUnitRole::Leader),
+                    StateRole::Follower => Some(PersistUnitRole::Follower),
+                    _ => None,
+                }
+            },
             _commit_idx: self.get_store().commit_index(),
             raft_messages: persist_messages,
         });

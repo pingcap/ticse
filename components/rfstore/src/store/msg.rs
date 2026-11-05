@@ -326,14 +326,37 @@ impl fmt::Debug for StoreMsg {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PersistUnitRole {
+    Leader,
+    Follower,
+}
+
+impl PersistUnitRole {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Leader => "leader",
+            Self::Follower => "follower",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PersistReady {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
     pub(crate) keyspace_id: u32,
+    // The local peer's role when this Ready was prepared for the IO queue.
+    pub(crate) io_metrics_role: Option<PersistUnitRole>,
     pub(crate) ready_number: u64,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
+}
+
+pub(crate) struct PersistUnitIoSample {
+    pub(crate) keyspace_id: u32,
+    pub(crate) role: PersistUnitRole,
+    pub(crate) queue_wait: Duration,
 }
 
 /// One independently schedulable unit of Raft persistence work.
@@ -349,6 +372,8 @@ pub(crate) struct PersistUnit {
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) send_time: Instant,
+    /// Set only when an observed ordinary unit is selected for a batch.
+    pub(crate) io_sample: Option<PersistUnitIoSample>,
 }
 
 pub(crate) enum IoWorkerTask {

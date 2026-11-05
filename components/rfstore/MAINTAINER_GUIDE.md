@@ -309,6 +309,10 @@ IO batching.
   barriers. Work before a barrier drains first, and no work after it can pass.
 - Pending lookahead counts expanded units, not just channel envelopes. Stop
   draining an envelope snapshot when the pending threshold has been reached.
+- The optional `io_worker_metrics_keyspaces` allowlist records submission,
+  selection, and persist completion for the same attributable unit. Capture
+  the local role with its Ready, and emit all duration observations only
+  after the batch persists. Keep ordering barriers out of this cohort.
 - See the [Raft IO fairness contract](../../doc/features/raft-io-keyspace-fairness.md)
   for scheduling guarantees and metrics.
 

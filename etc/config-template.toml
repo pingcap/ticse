@@ -607,6 +607,11 @@
 ## work remains an ordering barrier.
 # io-worker-keyspace-fairness = false
 
+## Collect Raft IO unit latency metrics for at most 128 unique keyspace IDs.
+## Requires IO worker keyspace fairness. An empty list disables the metrics.
+## Restart to change the allowlist.
+# io-worker-metrics-keyspaces = []
+
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"
 
