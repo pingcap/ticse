@@ -910,7 +910,11 @@ impl<E: Engine> Endpoint<E> {
     /// monitor. Installing a resource controller after this call does not
     /// update the context. Use [`Self::configure_remote_coprocessor`] when
     /// configuring both.
-    pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
+    pub fn set_remote_url(
+        &mut self,
+        kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        sst_block_size: usize,
+    ) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -932,6 +936,7 @@ impl<E: Engine> Endpoint<E> {
                 .as_ref()
                 .map(|controller| controller.total_cpu_monitor()),
             self.status_addr.clone(),
+            sst_block_size,
         ));
         self.remote_pool = Some(pool);
     }
@@ -945,10 +950,11 @@ impl<E: Engine> Endpoint<E> {
     pub fn configure_remote_coprocessor(
         &mut self,
         kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        sst_block_size: usize,
         controller: ResourceController,
     ) {
         self.set_resource_controller(controller);
-        self.set_remote_url(kvengine_config);
+        self.set_remote_url(kvengine_config, sst_block_size);
     }
 
     /// Shares storage settings that can change online with local coprocessor
@@ -4945,15 +4951,19 @@ mod tests {
         .unwrap();
         let data_version = snap.ext().get_data_version().unwrap();
         let mut copr = build_db9_test_endpoint(engine.clone());
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
-            remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
-            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
-            remote_coprocessor_load_aware: false,
-            remote_coprocessor_min_blocks_size_per_range: 0,
-            ..KvEngineConfig::default()
-        })));
+        copr.set_remote_url(
+            Arc::new(VersionTrack::new(KvEngineConfig {
+                remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+                remote_coprocessor_min_blocks_size: 0,
+                remote_coprocessor_num_ranges: 1,
+                remote_coprocessor_min_process_duration:
+                    tikv_util::config::ReadableDuration::millis(1),
+                remote_coprocessor_load_aware: false,
+                remote_coprocessor_min_blocks_per_range: 0,
+                ..KvEngineConfig::default()
+            })),
+            1,
+        );
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_remote_cache_test_dag_request(&engine, data_version),
@@ -4990,15 +5000,19 @@ mod tests {
         .unwrap();
         let data_version = snap.ext().get_data_version().unwrap();
         let mut copr = build_db9_test_endpoint(engine.clone());
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
-            remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
-            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
-            remote_coprocessor_load_aware: false,
-            remote_coprocessor_min_blocks_size_per_range: 0,
-            ..KvEngineConfig::default()
-        })));
+        copr.set_remote_url(
+            Arc::new(VersionTrack::new(KvEngineConfig {
+                remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+                remote_coprocessor_min_blocks_size: 0,
+                remote_coprocessor_num_ranges: 1,
+                remote_coprocessor_min_process_duration:
+                    tikv_util::config::ReadableDuration::millis(1),
+                remote_coprocessor_load_aware: false,
+                remote_coprocessor_min_blocks_per_range: 0,
+                ..KvEngineConfig::default()
+            })),
+            1,
+        );
 
         let responses = block_on_stream(copr.parse_and_handle_stream_request(
             make_remote_cache_test_dag_request(&engine, data_version),
@@ -6659,16 +6673,20 @@ mod tests {
 
         let (range_start, range_end) = db9_test_snapshot_range(&engine);
         let mut copr = build_db9_test_endpoint(engine.clone());
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-            remote_worker_addr: String::new(),
-            remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
-            remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
-            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
-            remote_coprocessor_load_aware: false,
-            remote_coprocessor_min_blocks_size_per_range: 0,
-            ..KvEngineConfig::default()
-        })));
+        copr.set_remote_url(
+            Arc::new(VersionTrack::new(KvEngineConfig {
+                remote_worker_addr: String::new(),
+                remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
+                remote_coprocessor_min_blocks_size: 0,
+                remote_coprocessor_num_ranges: 1,
+                remote_coprocessor_min_process_duration:
+                    tikv_util::config::ReadableDuration::millis(1),
+                remote_coprocessor_load_aware: false,
+                remote_coprocessor_min_blocks_per_range: 0,
+                ..KvEngineConfig::default()
+            })),
+            1,
+        );
 
         let mut dag = Db9DagRequest::default();
         dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
@@ -6803,7 +6821,7 @@ mod tests {
             ..KvEngineConfig::default()
         }));
         let total_cpu_monitor = controller.total_cpu_monitor();
-        copr.configure_remote_coprocessor(kvengine_config, controller);
+        copr.configure_remote_coprocessor(kvengine_config, 1, controller);
         total_cpu_monitor.set_ratio(0.20);
 
         let mut dag = Db9DagRequest::default();

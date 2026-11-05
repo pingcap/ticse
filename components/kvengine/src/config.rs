@@ -17,11 +17,8 @@ use crate::{
     },
     table::{
         ChecksumType, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
-        blobtable::builder::BlobTableBuildOptions,
-        columnar::ColumnarTableBuildOptions,
-        fts::FtsBuildOptions,
-        sstable::{BlockCacheType, TableBuilderOptions},
-        vector_index::VectorIndexBuildOptions,
+        blobtable::builder::BlobTableBuildOptions, columnar::ColumnarTableBuildOptions,
+        fts::FtsBuildOptions, sstable::BlockCacheType, vector_index::VectorIndexBuildOptions,
     },
 };
 
@@ -144,12 +141,11 @@ pub struct Config {
     /// remote worker.
     pub remote_coprocessor_min_blocks_size: usize,
 
-    /// Requests whose estimated blocks size per range is below this run
-    /// locally whatever the CPU load, because remote pays an object-store read
-    /// per range. Default: block size x 3 levels (L1-L3, as the estimate skips
-    /// L0) x 2, since a point estimates to about one block per level. Zero
-    /// disables the check.
-    pub remote_coprocessor_min_blocks_size_per_range: usize,
+    /// Requests that read fewer SST blocks per range than this run locally
+    /// whatever the CPU load, because remote pays an object-store read per
+    /// range. Default 6: a point estimates to about one block per level over
+    /// L1-L3 (the estimate skips L0), so this is 2 per level. Zero disables it.
+    pub remote_coprocessor_min_blocks_per_range: usize,
 
     /// Requests with at least this many ranges estimate their blocks size from
     /// an evenly spaced sample of this many ranges, which bounds the cost.
@@ -325,10 +321,7 @@ impl Default for Config {
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
-            // 3 levels: the blocks-size estimate counts L1-L3 and skips L0.
-            remote_coprocessor_min_blocks_size_per_range: TableBuilderOptions::default().block_size
-                * 3
-                * 2,
+            remote_coprocessor_min_blocks_per_range: 6,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(200),
             remote_coprocessor_topn_max_pushdown_rows:

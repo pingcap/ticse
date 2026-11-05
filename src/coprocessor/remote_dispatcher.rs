@@ -264,6 +264,8 @@ pub struct RemoteContextCore {
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
     total_cpu_monitor: Option<Arc<TotalCpuMonitor>>,
+    /// The SST block size from `rocksdb.writecf.block-size`, fixed at startup.
+    sst_block_size: usize,
     load_state: AtomicU8,
     #[cfg(test)]
     total_cpu_ratio_override: std::sync::RwLock<Option<Option<f64>>>,
@@ -327,6 +329,7 @@ impl RemoteContext {
         runtime: tokio::runtime::Handle,
         total_cpu_monitor: Option<Arc<TotalCpuMonitor>>,
         status_addr: String,
+        sst_block_size: usize,
     ) -> Self {
         let client = security_mgr
             .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
@@ -352,6 +355,7 @@ impl RemoteContext {
                 client,
                 lazy_remote_patterns,
                 total_cpu_monitor,
+                sst_block_size,
                 load_state: AtomicU8::new(REMOTE_LOAD_STATE_UNDECIDED),
                 #[cfg(test)]
                 total_cpu_ratio_override: std::sync::RwLock::new(None),
@@ -432,7 +436,9 @@ impl RemoteContext {
         }
         // Remote pays an object-store read per range, so a request that reads
         // only a few blocks per range runs slower there whatever the CPU load.
-        if blocks_size / num_ranges.max(1) < kv_cfg.remote_coprocessor_min_blocks_size_per_range {
+        let min_blocks_size_per_range =
+            kv_cfg.remote_coprocessor_min_blocks_per_range * self.sst_block_size;
+        if blocks_size / num_ranges.max(1) < min_blocks_size_per_range {
             record_remote_decision(
                 RemoteDecisionReason::FewBlocksPerRange,
                 false,
@@ -1849,13 +1855,13 @@ mod tests {
         load_aware: bool,
         idle_threshold: f64,
         busy_threshold: f64,
-        min_blocks_size_per_range: usize,
+        min_blocks_per_range: usize,
     ) -> Arc<VersionTrack<KvEngineConfig>> {
         Arc::new(VersionTrack::new(KvEngineConfig {
             remote_worker_addr: remote_worker_addr.to_string(),
             remote_coprocessor_addr: remote_cop_addr.to_string(),
             remote_coprocessor_min_blocks_size: min_blocks_size,
-            remote_coprocessor_min_blocks_size_per_range: min_blocks_size_per_range,
+            remote_coprocessor_min_blocks_per_range: min_blocks_per_range,
             remote_coprocessor_num_ranges: num_ranges,
             remote_coprocessor_min_process_duration: ReadableDuration(min_process_duration),
             remote_coprocessor_load_aware: load_aware,
@@ -1991,6 +1997,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            1,
         );
         assert!(remote_ctx.extract(1, &dag).is_none());
         dag.mut_executors().push(new_selection(vec![1, 2]));
@@ -2106,6 +2113,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            1,
         );
         assert_eq!(remote_ctx.load_aware_state(), None);
         let young_ts = TimeStamp::max();
@@ -2153,6 +2161,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            1,
         );
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
@@ -2228,6 +2237,7 @@ mod tests {
             runtime.handle().clone(),
             Some(resource_controller.total_cpu_monitor()),
             String::new(),
+            1,
         );
         let total_cpu_subscriber = TotalCpuSubscriber::new(
             resource_controller.total_cpu_monitor(),
@@ -2312,6 +2322,8 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            // 1-byte SST blocks make the blocks sizes below read as block counts.
+            1,
         );
         let busy = Some(RemoteLoadState::RemoteAllowed);
         let young_ts = TimeStamp::max();
@@ -2465,6 +2477,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            1,
         );
 
         let req_ctx = ReqContext::default_for_test();
@@ -2517,6 +2530,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            1,
         );
         let mut select_dag = DagRequest::default();
         select_dag

@@ -45,7 +45,7 @@ fn remote_cop_request_with_prefetch_failure(fairness: bool) -> kvproto::coproces
         // Keep requests on the offload path regardless of local CPU and of how
         // few blocks each range reads.
         conf.kvengine.remote_coprocessor_load_aware = false;
-        conf.kvengine.remote_coprocessor_min_blocks_size_per_range = 0;
+        conf.kvengine.remote_coprocessor_min_blocks_per_range = 0;
     })
     .pd(pd_wrapper)
     .build();

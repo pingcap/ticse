@@ -71,10 +71,11 @@ this order:
 
 1. With `remote-coprocessor-load-aware` on and the TiKV process CPU ratio idle,
    the request runs locally whatever its size.
-2. A request whose estimated blocks size per range is below
-   `remote-coprocessor-min-blocks-size-per-range` runs locally whatever the CPU
-   load. Remote pays an object-store read per range, so random-read requests
-   such as IndexLookUp table-side tasks run slower there.
+2. A request that reads fewer than `remote-coprocessor-min-blocks-per-range`
+   SST blocks per range runs locally whatever the CPU load. Remote pays an
+   object-store read per range, so random-read requests such as IndexLookUp
+   table-side tasks run slower there. The block size is
+   `rocksdb.writecf.block-size`, which kvengine uses to build SSTs.
 3. Otherwise the request offloads when its estimated blocks size reaches
    `remote-coprocessor-min-blocks-size` (lowered for long queries). A request
    with a lazy remote pattern also needs its pattern window to say so.
@@ -99,13 +100,12 @@ The first three appear only when load-aware is off. Requests kept local use
 these reasons:
 
 - `cpu_idle`: the load-aware state prefers local execution.
-- `few_blocks_per_range`: the estimated blocks size per range is below
-  `remote-coprocessor-min-blocks-size-per-range`.
+- `few_blocks_per_range`: the estimated SST blocks per range are fewer than
+  `remote-coprocessor-min-blocks-per-range`.
 
 On a CPU that is not idle, requests below the blocks-size minimum run locally
-without a reason. The metric
-records a single primary reason per decision, so its per-reason QPS sums to the
-total decision QPS without double counting.
+without a reason. The metric records a single primary reason per decision, so
+its per-reason QPS sums to the total decision QPS without double counting.
 
 `tikv_coprocessor_remote_decision_duration_seconds{reason}` records the process
 time of each request that got a reason and ran locally, including remote
