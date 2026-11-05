@@ -3750,7 +3750,10 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
             .rev()
             .collect();
         if helper(fields, &TIKVCONFIG_TYPED)? {
-            dst.insert(name.replace('_', "-"), format!("\"{}\"", value));
+            // Escape the value so that it cannot end the string and add other
+            // configs to the file. Trim quotes as `to_change_value` does.
+            let value = toml::Value::String(value.trim_matches('"').to_owned());
+            dst.insert(name.replace('_', "-"), value.to_string());
         } else {
             dst.insert(name.replace('_', "-"), value);
         }
@@ -4679,6 +4682,30 @@ mod tests {
             .update_config("backup.batch-size", "16")
             .unwrap();
         assert_eq!(cfg_controller.get_current().backup.batch_size, 16);
+    }
+
+    #[test]
+    fn test_online_string_config_round_trips_through_config_file() {
+        for value in [
+            "x\"\n[backup.hadoop]\nhome = \"/tmp/attacker",
+            "C:\\worker",
+            "http://worker:1",
+        ] {
+            let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+            let cfg_path = cfg.cfg_path.clone();
+            let cfg_controller = ConfigController::new(cfg);
+            cfg_controller.register(Module::Kvengine, Box::new(DummyCfgMgr));
+
+            cfg_controller
+                .update_config("kvengine.remote-worker-addr", value)
+                .unwrap();
+
+            // The value must stay a single string after a restart reloads the
+            // file, rather than adding configs that cannot be changed online.
+            let reloaded = TikvConfig::from_file(Path::new(&cfg_path), None).unwrap();
+            assert_eq!(reloaded.kvengine.remote_worker_addr, value);
+            assert_eq!(reloaded.backup.hadoop, HadoopConfig::default());
+        }
     }
 
     #[test]
