@@ -301,8 +301,9 @@ based on size or policy.
 1. Hyper receives `/coprocessor` request.
 2. Known-length bodies reserve shared memory before reading. Legacy chunked
    bodies are bounded by total capacity and charged after reception. Both retain
-   the charge through their last slice and reclaim idle IA cache once if needed;
-   reclamation and reception share a 60-second deadline.
+   the charge through their last slice. Memory-store admission reserves quota
+   within FIFO's bounded eviction pass; its reply owns the guard until received.
+   Reclamation and reception share a 60-second deadline.
 3. Request is decoded into three parts:
    - coprocessor request protobuf.
    - in-memory table data.

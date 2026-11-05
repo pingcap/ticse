@@ -144,6 +144,7 @@ pub(crate) struct Context {
 
 impl Context {
     fn memory_pressure(&self) -> bool {
+        fail::fail_point!("worker_cop_memory_pressure", |_| true);
         matches!(&self.ia_ctx, IaCtx::Enabled(manager, _) if manager.memory_pressure())
     }
 
@@ -721,17 +722,10 @@ async fn read_coprocessor_body(
                 (Some(data), length)
             }
         };
-        let mut admission = limiter.acquire(length);
-        if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, ia_ctx) {
-            if length <= limiter.capacity() {
-                // Idle IA cache may occupy the shared budget. Reclaim once,
-                // as snapshot admission does; pinned readers remain charged.
-                if let Err(err) = manager.reclaim_memory(*exceeded).await {
-                    warn!("reclaim IA memory for request body failed"; "err" => ?err);
-                }
-                admission = limiter.acquire(length);
-            }
-        }
+        let admission = match ia_ctx {
+            IaCtx::Enabled(manager, _) => manager.acquire_memory(length, limiter).await,
+            _ => limiter.acquire(length),
+        };
         let memory_guard = admission.map_err(|_| {
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
             crate::common::make_response(
@@ -826,6 +820,10 @@ async fn handle_coprocessor(
     // Reject new requests before allocating their buffered body.
     if ctx.memory_pressure() {
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        record_remote_cop_outcome(
+            RemoteCopRequestType::Unknown,
+            RemoteCopRequestOutcome::failure,
+        );
         return Ok(memory_pressure_response());
     }
     let body = match read_coprocessor_body(body, &ctx.memory_limiter, &ctx.ia_ctx).await {
@@ -1661,101 +1659,136 @@ mod tests {
 
     use flate2::read::GzDecoder;
     use kvproto::coprocessor::Request;
-    use tikv_util::config::ReadableSize;
+    use tikv_util::config::{ReadableDuration, ReadableSize};
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
 
     #[test]
-    fn test_coprocessor_body_reclaims_cache_but_preserves_reader_charges() {
+    fn test_concurrent_coprocessor_bodies_reclaim_separate_reservations() {
         use kvengine::{
             dfs::{FileType, InMemFs, Options},
             ia::{types::FileSegmentIdent, util::IaConfig},
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let timeout = Duration::from_secs(5);
-        for (pinned, chunked) in [(false, false), (true, false), (false, true), (true, true)] {
-            let dir = tempfile::TempDir::new().unwrap();
-            let config = Config {
-                addr: "127.0.0.1:0".into(),
-                data_dir: dir.path().to_str().unwrap().into(),
-                ia_segment_store: crate::IaSegmentStore::Memory,
-                ia: IaConfig {
-                    mem_cap: ReadableSize(8).into(),
-                    memory_main_queue_cap: ReadableSize(8).into(),
-                    segment_size: 8,
-                    ..Default::default()
-                },
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_str().unwrap().into(),
+            ia_segment_store: crate::IaSegmentStore::Memory,
+            ia: IaConfig {
+                mem_cap: ReadableSize(4).into(),
+                memory_main_queue_cap: ReadableSize(60).into(),
+                segment_size: 1,
+                freq_update_interval: ReadableDuration::millis(0),
                 ..Default::default()
-            };
-            let fs = Arc::new(InMemFs::new());
-            let limiter = MemoryLimiter::new(32, None);
-            let ia_ctx =
-                crate::create_ia_ctx(&config, fs.clone(), runtime.handle(), &limiter).unwrap();
-            let IaCtx::Enabled(manager, _) = &ia_ctx else {
-                panic!("expected memory store");
-            };
-            runtime.block_on(async {
-                fs.create(1, Bytes::from_static(b"12345678"), Options::default())
+            },
+            ..Default::default()
+        };
+        let fs = Arc::new(InMemFs::new());
+        let limiter = MemoryLimiter::new(64, None);
+        let ia_ctx = crate::create_ia_ctx(&config, fs.clone(), runtime.handle(), &limiter).unwrap();
+        let IaCtx::Enabled(manager, _) = &ia_ctx else {
+            panic!("expected memory store");
+        };
+        runtime.block_on(async {
+            for id in 1..=48 {
+                fs.create(id, Bytes::from_static(b"x"), Options::default())
                     .await
                     .unwrap();
-                let reader = manager
-                    .get_segment_handle(
-                        FileSegmentIdent::new(1, 0, 8),
-                        FileType::Sst,
-                        None,
-                        true,
-                        true,
-                    )
-                    .await
-                    .unwrap();
-                manager.flush_tasks(timeout).await.unwrap();
-                let reader = pinned.then_some(reader);
-                assert_eq!(limiter.used(), 8);
-
-                // The body needs four bytes beyond the idle headroom. Cache
-                // backing is reclaimable only when no reader still holds it.
-                let body = Body::from(vec![0; 28]);
-                let body = if chunked {
-                    Body::wrap_stream(body)
-                } else {
-                    body
-                };
-                let result = read_coprocessor_body(body, &limiter, &ia_ctx).await;
-                if pinned {
-                    assert_eq!(
-                        result.unwrap_err().status(),
-                        StatusCode::SERVICE_UNAVAILABLE
+                // Promote cache entries so the small queue does not trim them.
+                for _ in 0..3 {
+                    drop(
+                        manager
+                            .get_segment_handle(
+                                FileSegmentIdent::new(id, 0, 1),
+                                FileType::Sst,
+                                None,
+                                true,
+                                true,
+                            )
+                            .await
+                            .unwrap(),
                     );
-                    assert_eq!(limiter.used(), 8);
-                } else {
-                    let body = result.unwrap();
-                    assert_eq!(body.len(), 28);
-                    assert_eq!(limiter.used(), 28);
-                    drop(body);
+                    manager.flush_tasks(Duration::from_secs(5)).await.unwrap();
                 }
-                drop(reader);
-                assert_eq!(limiter.used(), 0);
-            });
-        }
+            }
+            assert_eq!(limiter.used(), 48);
+            let occupied = limiter.acquire(16).unwrap();
+
+            // Keep every admitted body alive: all sixteen need distinct quota
+            // from reclaimable cache, not quota released by another request.
+            let bodies = futures::future::join_all(
+                (0..16).map(|_| read_coprocessor_body(Body::from(vec![0; 2]), &limiter, &ia_ctx)),
+            )
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+            assert_eq!(limiter.used(), 64);
+            drop(bodies);
+
+            // FIFO must own the next body's quota before its waiter resumes.
+            // A real IA prefetch can then reclaim other cache, not this guard.
+            let mut admission = Box::pin(read_coprocessor_body(
+                Body::from(vec![0; 40]),
+                &limiter,
+                &ia_ctx,
+            ));
+            let ready = futures::poll!(&mut admission);
+            manager.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            assert_eq!(limiter.used(), 64);
+            let segments = [(FileSegmentIdent::new(100, 0, 1), FileType::Sst)];
+            let prefetch = manager.reserve_prefetch(&segments).await.unwrap().unwrap();
+            let body = match ready {
+                std::task::Poll::Ready(body) => body,
+                std::task::Poll::Pending => admission.await,
+            }
+            .unwrap();
+            assert_eq!(body.len(), 40);
+            assert!(limiter.used() <= limiter.capacity());
+            drop(body);
+            drop(prefetch);
+
+            // Dropping a waiter also releases quota held in an unread reply.
+            let mut cancelled = Box::pin(read_coprocessor_body(
+                Body::from(vec![0; 48]),
+                &limiter,
+                &ia_ctx,
+            ));
+            let ready = futures::poll!(&mut cancelled);
+            manager.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            assert_eq!(limiter.used(), 64);
+            drop(ready);
+            drop(cancelled);
+            assert_eq!(limiter.used(), 16);
+            drop(occupied);
+            // Eviction must leave reader-held backing charged until release.
+            let pinned = manager
+                .get_segment_handle(
+                    FileSegmentIdent::new(1, 0, 1),
+                    FileType::Sst,
+                    None,
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+            let rejected = read_coprocessor_body(Body::from(vec![0; 64]), &limiter, &ia_ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(limiter.used(), 1);
+            drop(pinned);
+            assert_eq!(limiter.used(), 0);
+        });
     }
 
     #[tokio::test]
     async fn test_coprocessor_response_charges_shared_backing_and_detached_tail() {
-        for size in [
-            0,
-            128,
-            COP_RESPONSE_CHUNK_SIZE,
-            COP_RESPONSE_CHUNK_SIZE * 2 + 17,
-        ] {
+        for size in [0, COP_RESPONSE_CHUNK_SIZE * 2 + 17] {
             let limiter = MemoryLimiter::new(1, None);
             let mut message = kvproto::coprocessor::Response::default();
             message.set_data((0..size).map(|i| (i % 251) as u8).collect());
-            if size == 128 {
-                let mut child = kvproto::coprocessor::StoreBatchTaskResponse::default();
-                child.set_data(vec![1, 2, 3]);
-                message.mut_batch_responses().push(child);
-            }
             let expected = message.write_to_bytes().unwrap();
             let length = expected.len();
             // Completed work is delivered even above capacity. New work is

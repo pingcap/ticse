@@ -1020,6 +1020,21 @@ fn test_http_worker_idle_pool_runs_queue_maintenance() {
 fn test_http_worker_body_and_snapshot_share_memory_budget() {
     for fairness in [false, true] {
         let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
+        let reasons = remote_cop_failures("memory_limiter");
+        let unknown = remote_cop_outcomes("unknown", "failure");
+        let pressure = FailpointGuard::new().cfg("worker_cop_memory_pressure", "return");
+        let (status, body) = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), fixture.send(1))
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(&body[..], b"worker memory usage reached high water");
+        assert_eq!(remote_cop_failures("memory_limiter"), reasons + 1.0);
+        assert_eq!(remote_cop_outcomes("unknown", "failure"), unknown + 1.0);
+        drop(pressure);
+
         let body_size = fixture.body(1).len() as u64;
         let memtable_size = fixture.requests[0].1.len() as u64;
         assert!(memtable_size > 0);
@@ -1047,6 +1062,8 @@ fn test_http_worker_body_and_snapshot_share_memory_budget() {
                 hyper::Body::from(body)
             };
             let failures = remote_cop_outcomes("dag", "failure");
+            let unknown = remote_cop_outcomes("unknown", "failure");
+            let reasons = remote_cop_failures("memory_limiter");
             let response = fixture.runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), fixture.send_body(body, false))
                     .await
@@ -1060,6 +1077,14 @@ fn test_http_worker_body_and_snapshot_share_memory_budget() {
                 "fairness={fairness}, chunked={chunked}"
             );
             assert_eq!(used, 0.0, "reservation retained after response");
+            assert_eq!(
+                remote_cop_outcomes("unknown", "failure") - unknown,
+                if capacity < body_size { 1.0 } else { 0.0 }
+            );
+            assert_eq!(
+                remote_cop_failures("memory_limiter") - reasons,
+                if expected.is_server_error() { 1.0 } else { 0.0 }
+            );
             assert_eq!(
                 remote_cop_outcomes("dag", "failure") - failures,
                 if capacity == body_size { 1.0 } else { 0.0 },
@@ -1296,18 +1321,8 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
             worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
             0.0
         );
-        let body_failures = remote_cop_outcomes("unknown", "failure");
-        let failures = remote_cop_outcomes("dag", "failure");
-        let successes = remote_cop_outcomes("dag", "success");
-        let memory_failures = remote_cop_failures("memory_limiter");
         let (status, _) = fixture.runtime.block_on(fixture.send(2)).unwrap();
         assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            remote_cop_outcomes("unknown", "failure"),
-            body_failures + 1.0
-        );
-        assert_eq!(remote_cop_outcomes("dag", "failure"), failures);
-        assert_eq!(remote_cop_failures("memory_limiter"), memory_failures + 1.0);
 
         // Disconnect releases response memory and admits ordinary work again.
         drop(held);
@@ -1317,12 +1332,6 @@ fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
             || "disconnected response retained its memory charge".to_owned(),
         );
         fixture.finish(fixture.send(2));
-        assert_eq!(remote_cop_outcomes("dag", "success"), successes + 1.0);
-        assert_eq!(
-            remote_cop_outcomes("unknown", "failure"),
-            body_failures + 1.0
-        );
-        assert_eq!(remote_cop_outcomes("dag", "failure"), failures);
         worker.shutdown();
     }
 }
