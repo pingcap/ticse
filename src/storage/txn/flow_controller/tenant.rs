@@ -32,6 +32,10 @@ use super::{
     raft_io_batch_shadow::Shadow as RaftIoBatchShadow,
     tenant_policy::{EXIT_STATES, Grant, Policy, Pressure, Snapshot},
 };
+use crate::storage::config::{
+    TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER, TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
+    validate_tenant_raft_io_tuning,
+};
 
 lazy_static! {
     static ref STATE: GaugeVec = register_gauge_vec!(
@@ -113,6 +117,8 @@ struct State {
     policy: Policy,
     wal_pressure_source: Option<WalPressureObserver>,
     raft_io_batch_shadow: Option<Box<RaftIoBatchShadow>>,
+    raft_io_high_jitter_multiplier: f64,
+    raft_io_min_anchor_rate_ratio: f64,
     desired: Mode,
     managed: bool,
     legacy_active: usize,
@@ -124,6 +130,14 @@ struct State {
     last_reason: &'static str,
     backend_target: Duration,
     last_backend_sample: Option<Instant>,
+}
+
+/// Online update to the physical Raft IO feedback controller.
+#[derive(Clone, Copy, Default)]
+pub struct RaftIoControlUpdate {
+    pub enabled: Option<bool>,
+    pub high_jitter_multiplier: Option<f64>,
+    pub min_anchor_rate_ratio: Option<f64>,
 }
 
 /// One controller per scheduler/Store; asynchronous waits release its state
@@ -173,6 +187,8 @@ impl TenantStoreLimiter {
                 policy,
                 wal_pressure_source: None,
                 raft_io_batch_shadow: None,
+                raft_io_high_jitter_multiplier: TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER,
+                raft_io_min_anchor_rate_ratio: TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
                 desired: mode,
                 managed: mode == Mode::Enforce,
                 legacy_active: 0,
@@ -229,7 +245,12 @@ impl TenantStoreLimiter {
     pub fn bind_raft_io_batch_source(&self, source: Arc<RaftIoBatchObserver>) {
         let mut state = self.state.lock();
         assert!(state.raft_io_batch_shadow.is_none());
-        state.raft_io_batch_shadow = Some(Box::new(RaftIoBatchShadow::new(source)));
+        let mut shadow = Box::new(RaftIoBatchShadow::new(source));
+        shadow.update_tuning(
+            Some(state.raft_io_high_jitter_multiplier),
+            Some(state.raft_io_min_anchor_rate_ratio),
+        );
+        state.raft_io_batch_shadow = Some(shadow);
     }
 
     /// Reports whether the local batch observer is available for online
@@ -244,6 +265,15 @@ impl TenantStoreLimiter {
         (
             state.policy.backend_rate_control_active(),
             state.policy.raft_io_rate_control_enabled(),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn raft_io_tuning(&self) -> (f64, f64) {
+        let state = self.state.lock();
+        (
+            state.raft_io_high_jitter_multiplier,
+            state.raft_io_min_anchor_rate_ratio,
         )
     }
 
@@ -263,9 +293,14 @@ impl TenantStoreLimiter {
         backend_target: Option<Duration>,
         wal_rate_control: Option<bool>,
         backend_ready_rate_control: Option<bool>,
-        raft_io_rate_control: Option<bool>,
+        raft_io: Option<RaftIoControlUpdate>,
     ) -> Result<(), String> {
         let mode = mode.map(Mode::parse).transpose()?;
+        let raft_io = raft_io.unwrap_or_default();
+        validate_tenant_raft_io_tuning(
+            raft_io.high_jitter_multiplier,
+            raft_io.min_anchor_rate_ratio,
+        )?;
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
         {
             return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
@@ -295,14 +330,15 @@ impl TenantStoreLimiter {
                     .update_wal_rate_control(enabled, now, self.pressure(), managed)
             });
             let mode_changed = mode.is_some_and(|mode| state.desired != mode);
-            let raft_io_changed = raft_io_rate_control
+            let raft_io_changed = raft_io
+                .enabled
                 .is_some_and(|enabled| enabled != state.policy.raft_io_rate_control_enabled());
             let backend_was_active = state.policy.backend_rate_control_active();
             let latency_changed = (backend_ready_rate_control.is_some()
-                || raft_io_rate_control.is_some())
+                || raft_io.enabled.is_some())
                 && state.policy.update_latency_rate_control(
                     backend_ready_rate_control,
-                    raft_io_rate_control,
+                    raft_io.enabled,
                     now,
                     self.pressure(),
                     managed,
@@ -327,6 +363,18 @@ impl TenantStoreLimiter {
                     shadow.reset_decisions();
                 }
                 state.policy.set_raft_io_rate_limit(f64::INFINITY);
+            }
+            if let Some(multiplier) = raft_io.high_jitter_multiplier {
+                state.raft_io_high_jitter_multiplier = multiplier;
+            }
+            if let Some(ratio) = raft_io.min_anchor_rate_ratio {
+                state.raft_io_min_anchor_rate_ratio = ratio;
+            }
+            if let Some(shadow) = &mut state.raft_io_batch_shadow {
+                shadow.update_tuning(
+                    raft_io.high_jitter_multiplier,
+                    raft_io.min_anchor_rate_ratio,
+                );
             }
             if wal_changed || latency_changed {
                 self.publish_policy(state.policy.snapshot());

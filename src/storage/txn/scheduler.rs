@@ -109,7 +109,7 @@ use crate::{
             },
             flow_controller::{
                 FlowControlHelper, FlowController,
-                tenant::{TenantStoreLimiter, TenantWaitError},
+                tenant::{RaftIoControlUpdate, TenantStoreLimiter, TenantWaitError},
             },
             latch::Lock,
             region_latch::{GlobalLatches, WakeupTask},
@@ -723,11 +723,23 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 .flow_control
                                 .tenant_aware_backend_ready_rate_control_enabled,
                         ),
-                        Some(
-                            config
-                                .flow_control
-                                .tenant_aware_raft_io_rate_control_enabled,
-                        ),
+                        Some(RaftIoControlUpdate {
+                            enabled: Some(
+                                config
+                                    .flow_control
+                                    .tenant_aware_raft_io_rate_control_enabled,
+                            ),
+                            high_jitter_multiplier: Some(
+                                config
+                                    .flow_control
+                                    .tenant_aware_raft_io_high_jitter_multiplier,
+                            ),
+                            min_anchor_rate_ratio: Some(
+                                config
+                                    .flow_control
+                                    .tenant_aware_raft_io_min_anchor_rate_ratio,
+                            ),
+                        }),
                     )
                     .expect("validated tenant policy configuration");
                 if controller.needs_pressure_refresh() {
@@ -868,7 +880,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         backend_target: Option<Duration>,
         wal_rate_control: Option<bool>,
         backend_ready_rate_control: Option<bool>,
-        raft_io_rate_control: Option<bool>,
+        raft_io: Option<RaftIoControlUpdate>,
     ) -> Result<(), String> {
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
         {
@@ -881,16 +893,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 "tenant-aware-backend-ready-latency-target must be between 1ms and 1s".to_owned(),
             );
         }
+        let enabling_raft_io = raft_io.is_some_and(|update| update.enabled == Some(true));
         let Some(controller) = self.inner.tenant_store_limiter.as_ref() else {
-            return if mode.is_none_or(|value| value == "legacy")
-                && raft_io_rate_control != Some(true)
-            {
+            return if mode.is_none_or(|value| value == "legacy") && !enabling_raft_io {
                 Ok(())
             } else {
                 Err("tenant-aware Store limiting requires an enabled StoreLimiter".to_owned())
             };
         };
-        if raft_io_rate_control == Some(true) && !controller.has_raft_io_batch_source() {
+        if enabling_raft_io && !controller.has_raft_io_batch_source() {
             return Err("Raft IO rate control requires a local batch observer".to_owned());
         }
         if mode.is_some_and(|value| value != "legacy") {
@@ -904,7 +915,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             backend_target,
             wal_rate_control,
             backend_ready_rate_control,
-            raft_io_rate_control,
+            raft_io,
         )
     }
 
@@ -3160,6 +3171,35 @@ mod tests {
                 (!enabled, enabled)
             );
         }
+        let raft_io_high_jitter =
+            "storage.flow-control.tenant-aware-raft-io-high-jitter-multiplier";
+        let raft_io_min_ratio = "storage.flow-control.tenant-aware-raft-io-min-anchor-rate-ratio";
+        let update_tuning = |multiplier: &str, ratio: &str| {
+            config_controller.update(std::collections::HashMap::from([
+                (raft_io_high_jitter.to_owned(), multiplier.to_owned()),
+                (raft_io_min_ratio.to_owned(), ratio.to_owned()),
+            ]))
+        };
+        update_tuning("1.5", "0.6").unwrap();
+        assert!(update_tuning("2.0", "0.0").is_err());
+        assert_eq!(
+            scheduler
+                .inner
+                .tenant_store_limiter
+                .as_ref()
+                .unwrap()
+                .raft_io_tuning(),
+            (1.5, 0.6)
+        );
+        assert_eq!(
+            other_scheduler
+                .inner
+                .tenant_store_limiter
+                .as_ref()
+                .unwrap()
+                .raft_io_tuning(),
+            (3.0, 0.7)
+        );
         config_controller
             .update_config(
                 "storage.flow-control.tenant-aware-backend-ready-rate-control-enabled",

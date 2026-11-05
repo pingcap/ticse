@@ -19,29 +19,32 @@ tenant-aware-burst-window = "20ms"
 tenant-aware-backend-ready-latency-target = "5ms"
 tenant-aware-backend-ready-rate-control-enabled = true
 tenant-aware-raft-io-rate-control-enabled = false
+tenant-aware-raft-io-high-jitter-multiplier = 3.0
+tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
 tenant-aware-wal-rate-control-enabled = true
 tenant-aware-metrics-keyspaces = []
 ```
 
 `legacy` remains the default. `observe` computes classifications but still uses
 the legacy bucket. `enforce` uses tenant selection and the managed byte bucket.
-The mode, burst window, backend-ready latency target and all three rate feedback
-switches are online configurable. Observe, enforce and Raft IO rate feedback
-require enabled flow control and a positive Store soft memory limit. Raft IO rate
-feedback also requires startup settings `raftstore.io-worker-batch-shadow = true`
-and `raftstore.io-worker-keyspace-fairness = true`. The burst window accepts 1 ms
-through 1 s; it bounds accumulated positive credit, not legal command size.
+The mode, burst window, backend-ready latency target, Raft IO feedback parameters
+and all three rate feedback switches are online configurable. Observe, enforce
+and Raft IO rate feedback require enabled flow control and a positive Store soft
+memory limit. Raft IO rate feedback also requires the startup settings
+`raftstore.io-worker-batch-shadow = true` and
+`raftstore.io-worker-keyspace-fairness = true`. The burst window accepts 1 ms
+through 1 s and bounds accumulated positive credit. Legal command sizes stay
+subject to the normal request limits.
 The metrics allowlist accepts at most 128 distinct keyspaces. Classification
 includes all tracked keyspaces, regardless of that allowlist.
 
 An online burst change settles elapsed credit using the old window and current
 accounting owner, then caps positive credit at the new capacity. Increasing the
 window does not fill the bucket immediately; decreasing it never erases debt.
-Mode, burst, latency target and feedback switches in one update are validated
-before any mutation and applied under one controller lock. The target accepts
-1 ms through 1 s.
-Pending FIFO,
-issued receipts, refunds, feedback clocks and the ledger handoff remain intact.
+Mode, burst, latency target, Raft IO feedback parameters and feedback switches
+in one update are validated before any mutation and applied under one controller
+lock. The target accepts 1 ms through 1 s. Pending FIFO, issued receipts,
+refunds and the ledger handoff remain intact.
 The background worker recomputes its token deadline; the setter itself grants no
 requests and runs no pressure feedback. Unmanaged Legacy/observe retain no
 positive credit; a mode handoff still uses its existing accounting owner.
@@ -321,11 +324,21 @@ mode the controller also evaluates the candidate cap, which affects the managed
 byte bucket only when the Raft IO rate switch is enabled. Global memory fallback
 takes precedence.
 
+The Store derives the high threshold from its healthy batch baseline `H` and
+jitter `J`, which is the gap between a high healthy window and `H`.
+The threshold is `max(2 × H, H + multiplier × J)`.
+`tenant-aware-raft-io-high-jitter-multiplier` ranges from 1.25 to 4.0 inclusive.
+Lowering it can detect sustained pressure earlier when jitter sets the threshold.
+
 Three bad windows provide pressure evidence. The first rate cut also requires
 five seconds of evidence from consecutive recent grant observations for the
 same dominant local tenant under competition. This ties the cap to traffic the
 Store can control. The resulting rate uses the existing tenant selection and
-limited bucket. Changing the Raft IO rate switch resets its control history,
+limited bucket. `tenant-aware-raft-io-min-anchor-rate-ratio` ranges from 0.10 to
+1.0 inclusive. Each cut stops at the largest of the Store minimum, the actual
+grant rate at the first cut times this ratio, and estimated bypass demand
+divided by 0.9. A lower ratio allows deeper cuts while these other floors hold.
+Changing the Raft IO rate switch resets its control history,
 while the learned baseline and request accounting remain intact.
 
 After ten healthy seconds, the controller can remove the cap if the queue is
