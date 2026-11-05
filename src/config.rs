@@ -3748,7 +3748,10 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
             .rev()
             .collect();
         if helper(fields, &TIKVCONFIG_TYPED)? {
-            dst.insert(name.replace('_', "-"), format!("\"{}\"", value));
+            // Match to_change_value's quote normalization and keep the value
+            // as a single-line TOML string, so it cannot inject config entries.
+            let value = toml::to_string(value.trim_matches('"'))?;
+            dst.insert(name.replace('_', "-"), value);
         } else {
             dst.insert(name.replace('_', "-"), value);
         }
@@ -4422,6 +4425,30 @@ mod tests {
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
         assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
+    }
+
+    #[test]
+    fn test_to_toml_encode_escapes_strings_and_preserves_quoted_values() {
+        for (name, value) in [
+            ("kvengine.remote-worker-addr", "http://worker:1234"),
+            ("kvengine.remote-worker-addr", r#"C:\worker\"quoted"\path"#),
+            (
+                "kvengine.remote-worker-addr",
+                "line one\n[security]\nkey = \"value\"\nline two",
+            ),
+            ("kvengine.remote-worker-addr", "\u{0}\u{8}\u{c}\r\t\u{7f}"),
+            ("kvengine.remote-worker-addr", "worker-中文-🔐"),
+            ("raftstore.pd-heartbeat-tick-interval", "\"1h\""),
+            ("gc.max-write-bytes-per-sec", "\"100MB\""),
+            ("rocksdb.defaultcf.titan.blob-run-mode", "\"read-only\""),
+        ] {
+            let encoded =
+                to_toml_encode(HashMap::from([(name.to_owned(), value.to_owned())])).unwrap();
+            let encoded = &encoded[name];
+            assert_eq!(encoded.lines().count(), 1);
+            let decoded: toml::Value = toml::from_str(&format!("value = {encoded}")).unwrap();
+            assert_eq!(decoded["value"].as_str().unwrap(), value.trim_matches('"'));
+        }
     }
 
     #[test]
@@ -5374,6 +5401,112 @@ mod tests {
 
         let cfg: TikvConfig = toml::from_str("[backup]\nenable = true").unwrap();
         assert!(cfg.backup.enable);
+    }
+
+    #[test]
+    fn test_trusted_kms_endpoints_require_restart_and_reject_online_updates() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.security.trusted_kms_endpoints = vec![security::TrustedKmsEndpoint {
+            vendor: "aws".to_owned(),
+            region: "us-east-1".to_owned(),
+            endpoint: "http://127.0.0.1:4566".to_owned(),
+        }];
+        cfg.write_to_file(&cfg.cfg_path).unwrap();
+        let original = fs::read(&cfg.cfg_path).unwrap();
+        let controller = ConfigController::new(cfg.clone());
+
+        // Online updates must neither change the live policy nor persist a new
+        // policy that would silently become trusted on the next restart.
+        for field in [
+            "security.trusted-kms-endpoints",
+            "security.trusted-kms-endpoints.0.endpoint",
+        ] {
+            controller.update_config(field, "[]").unwrap_err();
+            assert_eq!(controller.get_current().security, cfg.security);
+            assert_eq!(fs::read(&cfg.cfg_path).unwrap(), original);
+        }
+
+        // An administrator's file change takes effect only when loaded for a
+        // new process, not through the online file-reload path.
+        let mut next = cfg.clone();
+        next.security.trusted_kms_endpoints[0].endpoint = "http://127.0.0.1:4567".to_owned();
+        next.write_to_file(&next.cfg_path).unwrap();
+        controller.update_from_toml_file().unwrap();
+        assert_eq!(controller.get_current().security, cfg.security);
+        let restarted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        restarted.security.validate().unwrap();
+        assert_eq!(restarted.security, next.security);
+    }
+
+    #[test]
+    fn test_online_config_string_update_cannot_persist_trusted_kms_endpoint() {
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        // A valid existing config can omit the new policy and end a section
+        // with an online string field, allowing raw quotes to inject a table.
+        fs::write(
+            &cfg.cfg_path,
+            format!(
+                "[storage]\ndata-dir = {}\n[kvengine]\nremote-worker-addr = \"\"\n",
+                toml::to_string(&cfg.storage.data_dir).unwrap(),
+            ),
+        )
+        .unwrap();
+        let controller = ConfigController::new(cfg.clone());
+        let value = concat!(
+            "\"\n[[security.trusted-kms-endpoints]]\n",
+            "vendor = \"aws\"\nregion = \"us-east-1\"\n",
+            "endpoint = \"http://127.0.0.1:4566\"\n#",
+        );
+        controller
+            .update_config("kvengine.remote-worker-addr", value)
+            .unwrap();
+
+        // Reload the persisted file: the payload must remain a string, and
+        // the startup-only policy must stay unchanged after a restart.
+        let mut restarted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        restarted.validate().unwrap();
+        let current = controller.get_current();
+        assert_eq!(restarted.security, current.security);
+        assert!(restarted.security.trusted_kms_endpoints.is_empty());
+        assert_eq!(
+            restarted.kvengine.remote_worker_addr,
+            value.trim_matches('"')
+        );
+        assert_eq!(
+            restarted.kvengine.remote_worker_addr,
+            current.kvengine.remote_worker_addr,
+        );
+    }
+
+    #[test]
+    fn test_online_config_update_preserves_trusted_kms_array_tables() {
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        // The array header can follow another table without a [security]
+        // parent header. Missing server settings must be inserted before it.
+        fs::write(
+            &cfg.cfg_path,
+            format!(
+                "[storage]\ndata-dir = {}\n[server]\n\
+                 [[security.trusted-kms-endpoints]]\nvendor = \"aws\"\n\
+                 region = \"us-east-1\"\nendpoint = \"http://127.0.0.1:4566\"\n",
+                toml::to_string(&cfg.storage.data_dir).unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut cfg = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        cfg.validate().unwrap();
+        let path = cfg.cfg_path.clone();
+        let policy = cfg.security.clone();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("server.max-grpc-send-msg-len", "16777216")
+            .unwrap();
+
+        let mut restarted = TikvConfig::from_file(Path::new(&path), None).unwrap();
+        restarted.validate().unwrap();
+        assert_eq!(restarted.server.max_grpc_send_msg_len, 16777216);
+        assert_eq!(restarted.security, policy);
+        assert_eq!(controller.get_current().security, policy);
     }
 
     #[test]

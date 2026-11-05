@@ -52,6 +52,55 @@ impl Default for EncryptionMetaGenMode {
     }
 }
 
+impl EncryptionMetaGenMode {
+    /// Checks request-supplied KMS targets before accessing key material.
+    /// Empty endpoints use the vendor's normal deployment configuration.
+    pub fn validate_kms_target(
+        &self,
+        security_config: &security::SecurityConfig,
+    ) -> Result<(), DeriveError> {
+        let (vendor, region, endpoint) = match self {
+            Self::RotateDataKey { .. } => return Ok(()),
+            Self::EnableCmek {
+                vendor,
+                region,
+                endpoint,
+                ..
+            }
+            | Self::SwitchCmek {
+                vendor,
+                region,
+                endpoint,
+                ..
+            } => (vendor, region, endpoint),
+        };
+        if vendor.parse::<cloud_encryption::KmsVendor>().ok()
+            == Some(cloud_encryption::KmsVendor::Test)
+        {
+            return Ok(());
+        }
+        let region = region.as_deref().unwrap_or_default();
+        // Regions can be interpolated into vendor endpoint URLs. Reject URL
+        // delimiters even when the caller leaves endpoint selection to the SDK.
+        if !region.is_empty() && !cloud::kms::is_valid_region(region) {
+            return Err(DeriveError::BadRequest("invalid KMS region".to_owned()));
+        }
+        let endpoint = endpoint.as_deref().unwrap_or_default();
+        if !endpoint.is_empty()
+            && !security_config.trusted_kms_endpoints.iter().any(|target| {
+                target.vendor.eq_ignore_ascii_case(vendor)
+                    && target.region == region
+                    && target.endpoint == endpoint
+            })
+        {
+            return Err(DeriveError::BadRequest(
+                "KMS target is not listed in security.trusted-kms-endpoints".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptionMetaGenResponse {
     pub file_id: u64,
@@ -75,6 +124,9 @@ pub enum DeriveResult {
 /// Error during meta derivation, with HTTP status code.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DeriveError {
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -88,6 +140,7 @@ pub enum DeriveError {
 impl DeriveError {
     pub fn status_code(&self) -> StatusCode {
         match self {
+            DeriveError::BadRequest(_) => StatusCode::BAD_REQUEST,
             DeriveError::NotFound(_) => StatusCode::NOT_FOUND,
             DeriveError::Conflict(_) => StatusCode::CONFLICT,
             DeriveError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -269,7 +322,6 @@ pub async fn derive_switch_cmek(
     let old_master_key = encryption_key_manager
         .get_or_decrypt_master_key(&meta)
         .map_err(|e| DeriveError::Internal(format!("failed to decrypt master key: {}", e)))?;
-    let old_master_key_plaintext = old_master_key.export();
 
     let new_master_key_cfg = cloud_encryption::MasterKeyConfig {
         key_id: cmek_id.clone(),
@@ -280,7 +332,7 @@ pub async fn derive_switch_cmek(
         encryption_context: encryption_context.clone(),
     };
     let encrypted_master_key = new_master_key_cfg
-        .rewrap_master_key(old_master_key_plaintext.as_ref())
+        .rewrap_master_key(&old_master_key)
         .await
         .map_err(|e| {
             DeriveError::Internal(format!("failed to encrypt master key with new CMEK: {}", e))

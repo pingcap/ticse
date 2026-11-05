@@ -1045,6 +1045,14 @@ Certificate gating.
 - Authorization runs per request, including on reused connections and before
   failpoint dispatch. See [authorization.rs](src/status_server/authorization.rs).
 
+KMS destination trust is separate from HTTP authentication. Before gen-meta
+accesses key material, a request-supplied endpoint must exactly match a
+`security.trusted-kms-endpoints` entry (vendor names are case-insensitive).
+An empty endpoint uses the vendor's normal defaults and trusted deployment
+configuration, including environment variables and profiles. The trusted list
+requires a restart; online config updates cannot change it. This policy does
+not authorize callers or grant access to destination KMS keys.
+
 Allowlist behavior.
 - With a nonempty allowlist, supported certificates and renewal templates use
   UTF8String or PrintableString CNs; legacy DirectoryString encodings are rejected
