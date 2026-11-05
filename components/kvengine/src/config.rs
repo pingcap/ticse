@@ -148,7 +148,8 @@ pub struct Config {
     pub remote_coprocessor_min_blocks_per_range: usize,
 
     /// Requests with at least this many ranges estimate their blocks size from
-    /// an evenly spaced sample of this many ranges, which bounds the cost.
+    /// an evenly spaced sample of at most this many ranges, which bounds the
+    /// cost.
     pub remote_coprocessor_num_ranges: usize,
 
     /// The minimum duration for a coprocessor request to be run on remote.

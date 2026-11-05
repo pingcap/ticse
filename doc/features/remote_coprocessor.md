@@ -81,7 +81,7 @@ this order:
    with a lazy remote pattern also needs its pattern window to say so.
 
 Requests with at least `remote-coprocessor-num-ranges` ranges estimate their
-blocks size from an evenly spaced sample of that many ranges.
+blocks size from an evenly spaced sample of at most that many ranges.
 
 `tikv_coprocessor_remote_decision_total{result,reason}` records one primary,
 low-cardinality reason for each decision. Requests routed remotely use these

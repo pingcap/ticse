@@ -1780,14 +1780,11 @@ impl<E: Engine> Endpoint<E> {
         handler.collect_scan_statistics(&mut storage_stats);
         let total_size = storage_stats.total_size;
         tracker.collect_storage_statistics(storage_stats);
-        let (final_is_remote, remote_decision_reason) = {
-            let (mut final_is_remote, mut remote_decision_reason) = (is_remote, "");
-            GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
-                final_is_remote = tracker.req_info.is_remote;
-                remote_decision_reason = tracker.req_info.remote_decision_reason;
-            });
-            (final_is_remote, remote_decision_reason)
-        };
+        let (mut final_is_remote, mut remote_decision_reason) = (is_remote, "");
+        GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
+            final_is_remote = tracker.req_info.is_remote;
+            remote_decision_reason = tracker.req_info.remote_decision_reason;
+        });
         if is_remote && !final_is_remote {
             Self::refund_remote_dispatch_precharge_if_local(
                 &request_memory_quota_guard,
