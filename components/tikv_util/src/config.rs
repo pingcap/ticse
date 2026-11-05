@@ -1386,7 +1386,7 @@ use crate::sys::disk::{get_capacity, get_disks_stats};
 /// TomlLine use to parse one line content of a toml file
 #[derive(Debug)]
 enum TomlLine {
-    // the `Keys` from "[`Keys`]"
+    // the `Keys` from "[`Keys`]" or "[[`Keys`]]"
     Table(String),
     // the `Keys` from "`Keys` = value"
     KvPair(String),
@@ -1412,8 +1412,13 @@ impl TomlLine {
 
     fn parse(s: &str) -> TomlLine {
         let s = s.trim();
-        // try to parse table from format of "[`Keys`]"
-        if let Some(k) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        // Table and array-of-tables headers both establish section boundaries.
+        let header = s.split('#').next().unwrap().trim_end();
+        let key = header
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+            .or_else(|| header.strip_prefix('[').and_then(|s| s.strip_suffix(']')));
+        if let Some(k) = key {
             return match TomlLine::parse_key(k) {
                 Some(k) => TomlLine::Table(k),
                 None => TomlLine::Unknown,
@@ -2395,6 +2400,36 @@ yyy = 100
 
 "#;
         assert_eq!(expect.as_bytes(), t.finish().as_slice());
+    }
+
+    #[test]
+    fn test_toml_writer_preserves_array_of_tables_boundaries() {
+        for header in [
+            "[[security.trusted-kms-endpoints]]",
+            "[[ security . trusted-kms-endpoints ]] # local targets",
+        ] {
+            let src = format!(
+                "[server] # server settings\n{header}\nendpoint = \"first\"\n\
+                 [[security.trusted-kms-endpoints]]\nendpoint = \"second\"\n[storage]\n"
+            );
+            let change = HashMap::from([
+                ("server.limit".to_owned(), "16".to_owned()),
+                ("storage.limit".to_owned(), "8".to_owned()),
+            ]);
+            let mut writer = TomlWriter::new();
+            writer.write_change(src, change);
+            let output = String::from_utf8(writer.finish()).unwrap();
+            assert!(output.contains(header));
+            let parsed: toml::Value = toml::from_str(&output).unwrap();
+            assert_eq!(parsed["server"]["limit"].as_integer(), Some(16));
+            assert_eq!(parsed["storage"]["limit"].as_integer(), Some(8));
+            let targets = parsed["security"]["trusted-kms-endpoints"]
+                .as_array()
+                .unwrap();
+            assert_eq!(targets.len(), 2);
+            assert_eq!(targets[0]["endpoint"].as_str(), Some("first"));
+            assert_eq!(targets[1]["endpoint"].as_str(), Some("second"));
+        }
     }
 
     #[test]
