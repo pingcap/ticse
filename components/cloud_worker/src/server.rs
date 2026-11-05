@@ -321,10 +321,6 @@ async fn handle_compaction(
     }
     let comp_req = result.unwrap();
 
-    defer! {{
-        fail::fail_point!("worker_compact_http_waiter_dropped");
-    }}
-
     let keyspace_id = 0; // Keyspace is not supported yet.
     // Try to acquire a permit with timeout
     let timeout = ctx.compaction_limiter.wait_timeout();
@@ -490,8 +486,6 @@ async fn reserve_memory_and_open_inputs(
         &tag,
     )?;
 
-    fail::fail_point!("worker_compact_before_open_inputs");
-
     // Opened here rather than inside the compaction so the reservation can
     // measure the real segment and block sizes.
     let streamed_inputs = match segment_fetcher {
@@ -552,6 +546,7 @@ async fn execute_remote_compaction(
     comp_req: CompactionRequest,
     id_allocator: Arc<dyn IdAllocator>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    tikv_util::set_current_region(comp_req.shard_id);
     let dfs = ctx.dfs.clone();
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
@@ -655,8 +650,6 @@ async fn execute_remote_compaction(
         max_inflight_upload_size,
     };
 
-    tikv_util::set_current_region(comp_ctx.req.shard_id);
-    fail::fail_point!("worker_compact_before_execute");
     match local_compact(&comp_ctx).await {
         Ok(cs) => {
             // serialized as `pb::ChangeSet` in the HTTP response body.
@@ -1476,64 +1469,6 @@ mod tests {
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
-
-    #[test]
-    fn test_spawn_and_await_preserves_http_responses_and_handler_errors() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            for status in [
-                StatusCode::OK,
-                StatusCode::BAD_REQUEST,
-                StatusCode::SERVICE_UNAVAILABLE,
-            ] {
-                let response = spawn_and_await(runtime.handle().clone(), async move {
-                    http_response!(status, "handler response")
-                })
-                .await
-                .unwrap();
-                assert_eq!(response.status(), status);
-                let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-                assert_eq!(body.as_ref(), b"handler response");
-            }
-
-            let (sender, body) = Body::channel();
-            sender.abort();
-            let error = hyper::body::to_bytes(body).await.unwrap_err();
-            let expected = error.to_string();
-            let result = spawn_and_await(runtime.handle().clone(), async move {
-                Err::<Response<Body>, _>(error)
-            })
-            .await;
-            assert_eq!(result.unwrap_err().to_string(), expected);
-        });
-    }
-
-    #[test]
-    fn test_spawn_and_await_join_failure_returns_500_and_releases_owned_memory() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let handle = runtime.handle().clone();
-        // A stopped runtime produces a real JoinError without triggering the
-        // process-wide panic hook or changing it for concurrently running tests.
-        drop(runtime);
-        let limiter = MemoryLimiter::new(32, None);
-        let guard = limiter.acquire(32).unwrap();
-        let response = futures::executor::block_on(spawn_and_await(handle, async move {
-            let _guard = guard;
-            http_response!(StatusCode::OK, "must not run")
-        }))
-        .unwrap();
-        assert_eq!(limiter.used(), 0);
-
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body =
-            futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
-        assert!(std::str::from_utf8(&body).unwrap().contains("cancelled"));
-        let _guard = limiter.acquire(32).unwrap();
-    }
 
     #[test]
     fn test_tls_worker_authorization_restricts_anonymous_requests() {

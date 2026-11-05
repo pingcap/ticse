@@ -636,23 +636,16 @@ Design rationale:
 
 Key steps in `/compact`:
 - Parse JSON `CompactionRequest`.
-- Acquire a global compaction permit under the bounded queue/wait timeout, then
-  move the permit and request into one worker task. The HTTP handler only waits
-  for its result; disconnecting does not cancel admitted work.
+- Acquire a compaction permit and hand the request to the worker runtime.
 - Validate compactor version for compatibility.
 - Special-case vector-index compaction: try to acquire a
   vector-index permit without waiting.
-- Reserve memory and open streamed inputs, then grow the reservation to the
-  measured estimate. Whole-file inputs reserve `input_size * 2`; streamed
-  reservations retain the capacity clamp so an oversized request can run alone
-  for forward progress, with the accepted risk of OOM.
+- Reserve compaction memory and prepare inputs.
 - Decrypt exported encryption key if present.
 - Build `CompactionCtx` with DFS, checksum and compression.
-- Run `local_compact` in the same worker task, retaining global/vector-index
-  permits and memory guards through preparation, execution and DFS retries.
-- Serialize `CompactionResponse` or return errors, then release admission. The
-  processing gauge counts worker-owned work even after an HTTP disconnect;
-  memory usage remains charged until the guards drop.
+- Run `local_compact` in the same task. Keep permits and memory guards until
+  the worker finishes, even if the HTTP waiter disconnects.
+- Serialize `CompactionResponse` or return errors.
 
 Why the memory multiplier is 2x:
 - Compaction simultaneously reads and writes.
@@ -1435,9 +1428,7 @@ Examples:
 - Invalid request format -> 400 (not retryable).
 
 Internal errors are logged with context
-but generally mapped to 500 for clients. The shared HTTP offload helper logs
-worker-task join failures and returns 500 rather than re-panicking in the HTTP
-waiter; ordinary handler responses and errors pass through unchanged.
+but generally mapped to 500 for clients.
 
 For schema manager and worker scaler:
 - Errors are logged and counted in metrics.
