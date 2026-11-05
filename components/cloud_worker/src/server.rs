@@ -750,6 +750,9 @@ async fn handle_txn_chunk(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    defer! {{
+        fail::fail_point!("worker_txn_chunk_http_waiter_dropped");
+    }}
     spawn_and_await(
         ctx.thread_pool.clone(),
         txn_chunk::handle_txn_chunk(ctx, req),
