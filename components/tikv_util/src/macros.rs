@@ -187,12 +187,15 @@ macro_rules! impl_display_as_debug {
 /// Transaction debug logging with category-based control.
 ///
 /// This macro logs transaction-related debug information with category
-/// filtering based on trace_control_flags from the request context. Logs are
-/// output to INFO level if:
-/// - The category is enabled via trace_control_flags, AND
-/// - Either immediate_log flag is set OR global txn_info_logging is enabled
+/// filtering based on trace_control_flags from the request context. If the
+/// category is enabled, the event is:
+/// - logged at INFO level if the immediate_log flag is set, otherwise at DEBUG
+///   level when the global log level allows it, and
+/// - recorded to the flight recorder if one is set up.
 ///
-/// Otherwise logs go to DEBUG level and may be filtered out.
+/// The key-value arguments are evaluated only for the outputs that are taken,
+/// so expensive arguments (e.g. hex-encoded keys and values) cost nothing when
+/// DEBUG logs are filtered out and no flight recorder is set up.
 ///
 /// This macro supports only slog-style structured logging.
 ///
@@ -207,7 +210,7 @@ macro_rules! txn_debug {
             if __trace_ctx.category_enabled($category) {
                 if __trace_ctx.immediate_log_enabled() {
                     $crate::info!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
-                } else {
+                } else if $crate::logger::is_level_enabled($crate::logger::Level::Debug) {
                     $crate::debug!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
                 }
                 $crate::txn_log_helper!(record __trace_ctx, $category, $msg; $($args)*)
