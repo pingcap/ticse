@@ -278,7 +278,8 @@ impl Deref for RemoteContext {
 pub struct RemoteContextCore {
     pub kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
     pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
-    pub load_aware_config: RemoteLoadAwareConfig,
+    /// `remote-coprocessor-load-aware`, read at startup.
+    load_aware_enabled: bool,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
@@ -289,13 +290,6 @@ pub struct RemoteContextCore {
     #[cfg(test)]
     total_cpu_ratio_override: std::sync::RwLock<Option<Option<f64>>>,
     status_addr: String,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct RemoteLoadAwareConfig {
-    pub enabled: bool,
-    pub idle_threshold: f64,
-    pub busy_threshold: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,18 +351,11 @@ impl RemoteContext {
             config: kvengine_config.clone(),
         });
         let lazy_remote_patterns = dashmap::DashMap::new();
-        let load_aware_config = {
-            let cfg = kvengine_config.value();
-            RemoteLoadAwareConfig {
-                enabled: cfg.remote_coprocessor_load_aware,
-                idle_threshold: cfg.remote_coprocessor_load_aware_idle_threshold,
-                busy_threshold: cfg.remote_coprocessor_load_aware_busy_threshold,
-            }
-        };
+        let load_aware_enabled = kvengine_config.value().remote_coprocessor_load_aware;
         Self {
             core: Arc::new(RemoteContextCore {
                 kvengine_config,
-                load_aware_config,
+                load_aware_enabled,
                 cop_worker_provider,
                 runtime,
                 client,
@@ -433,9 +420,7 @@ impl RemoteContext {
 
     /// The load-aware CPU state, or `None` when load-aware is disabled.
     fn load_aware_state(&self) -> Option<RemoteLoadState> {
-        self.load_aware_config
-            .enabled
-            .then(|| self.refresh_load_state())
+        self.load_aware_enabled.then(|| self.refresh_load_state())
     }
 
     /// Returns the reason to offload a request that the idle CPU did not keep
@@ -482,12 +467,13 @@ impl RemoteContext {
         let Some(total_cpu_ratio) = self.cpu_ratio() else {
             return RemoteLoadState::Undecided;
         };
-        if total_cpu_ratio <= self.load_aware_config.idle_threshold {
+        let kv_cfg = self.kvengine_config.value();
+        if total_cpu_ratio <= kv_cfg.remote_coprocessor_load_aware_idle_threshold {
             self.load_state
                 .store(REMOTE_LOAD_STATE_LOCAL_PREFERRED, Ordering::Relaxed);
             return RemoteLoadState::LocalPreferred;
         }
-        if total_cpu_ratio >= self.load_aware_config.busy_threshold {
+        if total_cpu_ratio >= kv_cfg.remote_coprocessor_load_aware_busy_threshold {
             self.load_state
                 .store(REMOTE_LOAD_STATE_REMOTE_ALLOWED, Ordering::Relaxed);
             return RemoteLoadState::RemoteAllowed;
@@ -2838,6 +2824,61 @@ mod tests {
                 None,
             ),
             Some(RemoteDecisionReason::NoCpuSignal)
+        );
+    }
+
+    #[test]
+    fn test_load_aware_thresholds_apply_online() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let kvengine_config = test_kvengine_cfg(
+            "a",
+            "b",
+            100,
+            2,
+            Duration::from_millis(10),
+            true,
+            0.3,
+            0.5,
+            0,
+        );
+        let remote_ctx = RemoteContext::new(
+            kvengine_config.clone(),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+            1,
+        );
+        remote_ctx.set_total_cpu_ratio_for_test(0.40);
+        assert_eq!(
+            remote_ctx.load_aware_state(),
+            Some(RemoteLoadState::Undecided)
+        );
+
+        // Raising the idle threshold above the current ratio makes it idle.
+        kvengine_config
+            .update(|cfg| -> Result<(), ()> {
+                cfg.remote_coprocessor_load_aware_idle_threshold = 0.45;
+                cfg.remote_coprocessor_load_aware_busy_threshold = 0.6;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            remote_ctx.load_aware_state(),
+            Some(RemoteLoadState::LocalPreferred)
+        );
+
+        // Lowering the busy threshold below the current ratio makes it busy.
+        kvengine_config
+            .update(|cfg| -> Result<(), ()> {
+                cfg.remote_coprocessor_load_aware_idle_threshold = 0.2;
+                cfg.remote_coprocessor_load_aware_busy_threshold = 0.35;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            remote_ctx.load_aware_state(),
+            Some(RemoteLoadState::RemoteAllowed)
         );
     }
 

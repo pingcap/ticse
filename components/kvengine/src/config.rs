@@ -180,21 +180,16 @@ pub struct Config {
     /// The current implementation depends on CPU signals collected through
     /// resource_control.
     ///
-    /// TODO: Support online config for these load-aware knobs after #4964 is
-    /// merged. That follow-up needs to wire the remote-decision path to read
-    /// them dynamically from live kvengine config and preserve the coupled
-    /// threshold validations during updates.
+    /// TODO: Support changing this switch online.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware: bool,
 
     /// TiKV prefers local execution when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is below this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_idle_threshold: f64,
 
     /// TiKV allows remote offload when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is above this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_busy_threshold: f64,
 
     /// Deprecated and ignored: an idle CPU keeps every request local.
@@ -550,6 +545,8 @@ mod tests {
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
             cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
+        new_cfg.remote_coprocessor_load_aware_idle_threshold = 0.2;
+        new_cfg.remote_coprocessor_load_aware_busy_threshold = 0.6;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
@@ -562,6 +559,8 @@ mod tests {
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
+            "remote_coprocessor_load_aware_idle_threshold",
+            "remote_coprocessor_load_aware_busy_threshold",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
