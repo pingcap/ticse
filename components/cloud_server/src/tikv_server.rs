@@ -1061,6 +1061,11 @@ impl TikvServer {
             .get_scheduler()
             .bind_store_wal_pressure_source(self.raw_engines.raft.wal_pressure_observer())
             .unwrap_or_else(|e| fatal!("failed to bind Store WAL pressure source: {}", e));
+        if self.config.raft_store.io_worker_batch_shadow {
+            storage.get_scheduler().bind_store_raft_io_batch_source(
+                self.raw_engines.raft.enable_raft_io_batch_shadow(),
+            );
+        }
 
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());

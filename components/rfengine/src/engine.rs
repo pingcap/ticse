@@ -11,7 +11,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -190,6 +190,8 @@ pub struct RfEngineCore {
     /// The sync WAL writer.
     pub(crate) writer: Mutex<WalWriterExt>,
 
+    raft_io_batch_observer: OnceLock<Arc<RaftIoBatchObserver>>,
+
     /// A concurrent map for storing all peers' in-memory state.
     pub(crate) peers: RaftPeers,
 
@@ -342,6 +344,7 @@ impl RfEngineCore {
             peers: RaftPeers::new(dir.to_path_buf(), peer_rlog_files.clone()),
             dependants: Default::default(),
             writer: Mutex::new(writer_ext),
+            raft_io_batch_observer: OnceLock::new(),
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
@@ -602,6 +605,20 @@ impl RfEngineCore {
             compacted_epoch: self.compacted_epoch.clone(),
             epoch_rotate_len: self.epoch_rotate_len,
         }
+    }
+
+    /// Enables observation of this Store's physical Raft IO batches. Call
+    /// before starting the IO worker and bind the same source to the limiter.
+    pub fn enable_raft_io_batch_shadow(&self) -> Arc<RaftIoBatchObserver> {
+        self.raft_io_batch_observer
+            .get_or_init(Arc::default)
+            .clone()
+    }
+
+    /// Returns the optional local batch observation without retaining the
+    /// engine.
+    pub fn raft_io_batch_observer(&self) -> Option<Arc<RaftIoBatchObserver>> {
+        self.raft_io_batch_observer.get().cloned()
     }
 
     /// Observes pending closed WAL epochs, saturating the legacy byte-sized

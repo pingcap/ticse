@@ -12,8 +12,12 @@ use std::{
 
 use rfengine::WalPressureSnapshot;
 
-use super::backend_ready::{
-    Conditions as BackendConditions, Feedback as BackendFeedback, Observation as BackendObservation,
+use super::{
+    backend_ready::{
+        Conditions as BackendConditions, Feedback as BackendFeedback,
+        Observation as BackendObservation,
+    },
+    raft_io_batch_shadow::{Load as RaftIoLoad, Safety as RaftIoSafety},
 };
 
 const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
@@ -760,6 +764,60 @@ impl Policy {
             (short + rates.granted_short, long + rates.granted_long)
         });
         short.max(long)
+    }
+
+    // The observer only reads the existing byte ledger and safety limits.
+    // Grants are local prepared write bytes, not follower or disk bytes.
+    pub fn raft_io_shadow_load(&self, now: Instant, min_rate: f64) -> RaftIoLoad {
+        let tick = self.window_tick(now);
+        let (mut active, mut grant, mut demand, mut dominant, mut other_load) =
+            (0, 0.0, 0.0, 0.0, 0.0);
+        let mut dominant_load = 0.0;
+        for tenant in self.tenants.values() {
+            let rates = tenant.rates(tick);
+            let current =
+                rates.offered_short > 0.0 || rates.granted_short > 0.0 || !tenant.queue.is_empty();
+            grant += rates.granted_long;
+            if !current {
+                continue;
+            }
+            active += 1;
+            demand += rates.load();
+            if rates.granted_long > dominant {
+                other_load += dominant_load;
+                dominant = rates.granted_long;
+                dominant_load = rates.load();
+            } else {
+                other_load += rates.load();
+            }
+        }
+        RaftIoLoad {
+            active,
+            grant,
+            demand,
+            competition: active >= 2 && dominant >= min_rate && dominant >= 0.8 * grant,
+            bypass_budget: other_load,
+            effective_rate: self.total_rate,
+            min_rate,
+        }
+    }
+
+    pub fn raft_io_shadow_safety(&self, pressure: Pressure) -> RaftIoSafety {
+        RaftIoSafety {
+            memory: self.global_fallback
+                || self.emergency_active
+                || self.memory_rate.is_finite()
+                || pressure.process_pressure
+                || pressure.age > STALE_AFTER
+                || (pressure.soft != 0 && pressure.usage >= pressure.soft),
+            wal: self
+                .wal_pressure
+                .is_some_and(|wal| wal.reuse_headroom() <= 1),
+            wal_epoch: self.wal_pressure.map(|wal| wal.current_epoch_id),
+            wal_cuts: self.wal_cuts,
+            learning_blocked: self.wal_rate_limit.is_finite()
+                || self.backend_feedback.rate.is_finite(),
+        }
     }
 
     fn demand_rate(&self, tick: u64) -> f64 {

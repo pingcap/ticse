@@ -612,6 +612,10 @@
 ## Restart to change the allowlist.
 # io-worker-metrics-keyspaces = []
 
+## Observe physical Raft IO batches and evaluate Store pressure in shadow.
+## Requires IO worker keyspace fairness. Restart to change this switch.
+# io-worker-batch-shadow = false
+
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"
 

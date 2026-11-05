@@ -826,6 +826,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
     }
 
+    /// Binds the local Raft IO observer before the IO worker starts.
+    pub fn bind_store_raft_io_batch_source(&self, source: Arc<rfengine::RaftIoBatchObserver>) {
+        if let Some(controller) = self.inner.tenant_store_limiter.as_ref() {
+            controller.bind_raft_io_batch_source(source);
+        }
+    }
+
     /// Changes the tenant-aware policy without replacing the request ledger.
     /// The controller drains existing accounting before switching enforcement.
     pub fn set_tenant_store_limiter_mode(&self, mode: &str) -> Result<(), String> {

@@ -19,7 +19,7 @@ use prometheus::{
     GaugeVec, HistogramVec, IntCounterVec, exponential_buckets, register_gauge_vec,
     register_histogram_vec, register_int_counter_vec,
 };
-use rfengine::WalPressureObserver;
+use rfengine::{RaftIoBatchObserver, WalPressureObserver};
 use tikv_util::{
     deadline::{Deadline, timeout_at},
     time::Instant as TiInstant,
@@ -29,6 +29,7 @@ use tokio::sync::{Notify, oneshot};
 
 use super::{
     backend_ready,
+    raft_io_batch_shadow::Shadow as RaftIoBatchShadow,
     tenant_policy::{EXIT_STATES, Grant, Policy, Pressure, Snapshot},
 };
 
@@ -111,6 +112,7 @@ struct Waiting {
 struct State {
     policy: Policy,
     wal_pressure_source: Option<WalPressureObserver>,
+    raft_io_batch_shadow: Option<Box<RaftIoBatchShadow>>,
     desired: Mode,
     managed: bool,
     legacy_active: usize,
@@ -170,6 +172,7 @@ impl TenantStoreLimiter {
             state: Mutex::new(State {
                 policy,
                 wal_pressure_source: None,
+                raft_io_batch_shadow: None,
                 desired: mode,
                 managed: mode == Mode::Enforce,
                 legacy_active: 0,
@@ -219,6 +222,14 @@ impl TenantStoreLimiter {
         drop(state);
         self.work.notify_one();
         Ok(())
+    }
+
+    /// Binds this Store's observer before the IO worker and request service
+    /// start.
+    pub fn bind_raft_io_batch_source(&self, source: Arc<RaftIoBatchObserver>) {
+        let mut state = self.state.lock();
+        assert!(state.raft_io_batch_shadow.is_none());
+        state.raft_io_batch_shadow = Some(Box::new(RaftIoBatchShadow::new(source)));
     }
 
     /// Publishes intent. New requests wait during ledger handoff; old receipts
@@ -437,6 +448,9 @@ impl TenantStoreLimiter {
         // The default policy keeps only request ownership for online handoff;
         // it does not classify tenants or scan pressure on the request path.
         if !state.managed && state.desired == Mode::Legacy {
+            if let Some(shadow) = &mut state.raft_io_batch_shadow {
+                shadow.sample(now, None, || unreachable!("legacy mode has no evidence"));
+            }
             return;
         }
         let wal_pressure = state
@@ -471,6 +485,13 @@ impl TenantStoreLimiter {
             STATE.with_label_values(&["transition"]).set(0.0);
             EVENTS.with_label_values(&["mode_applied"]).inc();
             self.changed.notify_waiters();
+        }
+        if let Some(shadow) = &mut state.raft_io_batch_shadow {
+            let policy = &state.policy;
+            let safety = (state.managed && target).then(|| policy.raft_io_shadow_safety(pressure));
+            shadow.sample(now, safety, || {
+                policy.raft_io_shadow_load(now, pressure.min_rate)
+            });
         }
         if now.duration_since(state.last_metrics) >= Duration::from_millis(100) {
             state.last_metrics = now;

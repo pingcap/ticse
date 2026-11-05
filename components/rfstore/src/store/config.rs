@@ -710,6 +710,10 @@ pub struct Config {
     #[online_config(skip)]
     pub io_worker_metrics_keyspaces: Vec<u32>,
 
+    /// Observe physical Raft IO batches and evaluate local pressure in shadow.
+    #[online_config(skip)]
+    pub io_worker_batch_shadow: bool,
+
     /// The minimum duration for IO worker to write data (ms).
     /// Used to avoid too frequent writes and reduce write amplification in
     /// next-gen engine.
@@ -912,6 +916,7 @@ impl Default for Config {
             raft_worker_max_batch_size: ReadableSize::kb(512),
             io_worker_keyspace_fairness: false,
             io_worker_metrics_keyspaces: Vec::new(),
+            io_worker_batch_shadow: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,
@@ -1194,6 +1199,11 @@ impl Config {
             ));
         }
 
+        if self.io_worker_batch_shadow && !self.io_worker_keyspace_fairness {
+            return Err(box_err!(
+                "io-worker-batch-shadow requires io-worker-keyspace-fairness"
+            ));
+        }
         if !self.io_worker_metrics_keyspaces.is_empty() {
             if !self.io_worker_keyspace_fairness {
                 return Err(box_err!(

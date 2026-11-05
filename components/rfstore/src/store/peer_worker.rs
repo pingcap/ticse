@@ -27,7 +27,7 @@ use raftstore::store::{
     },
     util,
 };
-use rfengine::WriteBatch;
+use rfengine::{RaftIoBatchObserver, WriteBatch};
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     debug, error, info,
@@ -43,8 +43,8 @@ use crate::{
     RaftRouter,
     store::metrics::{
         COLD_LEADER_PROBE_PENDING_COUNT, IO_FAIR_ACTIVE_KEYSPACES, IO_FAIR_BARRIERS,
-        IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS, IO_PERSIST_UNIT_DURATION,
-        IO_PERSIST_UNIT_EVENTS, STORE_PROC_MSGS_DURATION_HISTOGRAM,
+        IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS, IO_PERSIST_BATCH_DURATION,
+        IO_PERSIST_UNIT_DURATION, IO_PERSIST_UNIT_EVENTS, STORE_PROC_MSGS_DURATION_HISTOGRAM,
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
@@ -1358,6 +1358,12 @@ impl IoPersistUnitMetrics {
     }
 }
 
+struct SelectedIoBatch {
+    estimated_bytes: usize,
+    special: bool,
+    backlogged: bool,
+}
+
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
     receiver: Receiver<Option<IoWorkerTask>>,
@@ -1375,6 +1381,7 @@ pub(crate) struct IoWorker {
 
     metrics: StoreWriteMetrics,
     unit_metrics: HashMap<(u32, PersistUnitRole), IoPersistUnitMetrics>,
+    batch_observer: Option<Arc<RaftIoBatchObserver>>,
 }
 
 impl IoWorker {
@@ -1395,6 +1402,7 @@ impl IoWorker {
         } else {
             tikv_util::mpsc::bounded(io_notify_capacity)
         };
+        let batch_observer = engine.raft_io_batch_observer();
         (
             Self {
                 engine,
@@ -1420,6 +1428,7 @@ impl IoWorker {
                 #[cfg(test)]
                 fair_metrics_refresh_count: std::cell::Cell::new(0),
                 metrics: StoreWriteMetrics::new(waterfall_metrics),
+                batch_observer,
                 unit_metrics: metrics_keyspaces
                     .iter()
                     .filter(|_| keyspace_fairness)
@@ -1504,14 +1513,14 @@ impl IoWorker {
                     })) => self.update_config(max_batch_size, min_write_duration),
                     Ok(None) | Err(_) => {
                         if !tasks.is_empty() {
-                            self.handle_tasks(tasks);
+                            self.handle_tasks(tasks, None);
                         }
                         return;
                     }
                 }
             }
             if !tasks.is_empty() {
-                self.handle_tasks(tasks);
+                self.handle_tasks(tasks, None);
             }
         }
     }
@@ -1524,7 +1533,7 @@ impl IoWorker {
     ) {
         for unit in units {
             if *total_estimated_size >= self.max_batch_size && !tasks.is_empty() {
-                self.handle_tasks(mem::take(tasks));
+                self.handle_tasks(mem::take(tasks), None);
                 *total_estimated_size = 0;
             }
             *total_estimated_size += self.handle_io_task(unit, tasks, false);
@@ -1573,10 +1582,22 @@ impl IoWorker {
 
             let mut tasks = Vec::new();
             let mut total_estimated_size = 0;
+            let mut batch_started = false;
+            let mut batch_special = false;
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
                 let Some((unit, barrier, charged_cost, fair)) = self.pending.pop() else {
                     break;
                 };
+                if let Some(observer) = &self.batch_observer {
+                    if !batch_started && !unit.raft_wb.is_empty() {
+                        observer.begin(StdInstant::now());
+                        batch_started = true;
+                    }
+                    if barrier && batch_started {
+                        observer.mark_special();
+                        batch_special = true;
+                    }
+                }
                 if fair {
                     IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
                     if barrier {
@@ -1589,7 +1610,12 @@ impl IoWorker {
                 }
             }
             self.refresh_fair_queue_metrics();
-            self.handle_tasks(tasks);
+            let selected = batch_started.then(|| SelectedIoBatch {
+                estimated_bytes: total_estimated_size,
+                special: batch_special,
+                backlogged: self.pending.len() != 0 || !self.receiver.is_empty(),
+            });
+            self.handle_tasks(tasks, selected);
         }
     }
 
@@ -1634,6 +1660,12 @@ impl IoWorker {
         min_write_duration: Option<Duration>,
     ) {
         fail::fail_point!("rfstore_io_worker_update_cfg");
+        if let Some(observer) = &self.batch_observer
+            && (max_batch_size.is_some_and(|size| size != self.max_batch_size)
+                || min_write_duration.is_some_and(|duration| duration != self.min_write_duration))
+        {
+            observer.reset();
+        }
         if let Some(batch_size) = max_batch_size {
             self.max_batch_size = batch_size;
         }
@@ -1642,7 +1674,7 @@ impl IoWorker {
         }
     }
 
-    fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>) {
+    fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>, selected: Option<SelectedIoBatch>) {
         let now = StdInstant::now();
         let mut observed_batch = false;
         for task in &mut tasks {
@@ -1666,7 +1698,26 @@ impl IoWorker {
                 |_| {}
             );
             let write_size = self.engine.persist(wb).unwrap();
+            let batch_finished = selected.as_ref().map(|_| StdInstant::now());
             persisted_at = observed_batch.then(Instant::now);
+            if let (Some(observer), Some(selected), Some(finished)) =
+                (&self.batch_observer, selected, batch_finished)
+            {
+                let duration = observer.persisted(
+                    finished,
+                    selected.estimated_bytes,
+                    selected.special,
+                    selected.backlogged || !self.receiver.is_empty(),
+                );
+                let kind = if selected.special {
+                    "special"
+                } else {
+                    "ordinary"
+                };
+                IO_PERSIST_BATCH_DURATION
+                    .with_label_values(&[kind])
+                    .observe(duration.as_secs_f64());
+            }
             fail_point!(
                 "rfstore_after_save_on_store_1",
                 self.engine.get_engine_id() == 1,

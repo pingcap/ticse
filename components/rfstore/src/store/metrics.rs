@@ -131,6 +131,13 @@ lazy_static! {
         exponential_buckets(0.00001, 2.0, 26).unwrap(),
     )
     .unwrap();
+    pub static ref IO_PERSIST_BATCH_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_raftstore_io_persist_batch_duration_seconds",
+        "Time from selection of the first write-bearing unit to successful persist return, counted once per physical Raft IO batch.",
+        &["kind"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap(),
+    )
+    .unwrap();
     pub static ref COLD_CAMPAIGN_EVENT_COUNTER_VEC: ColdCampaignEventCounterVec =
         register_static_int_counter_vec!(
             ColdCampaignEventCounterVec,
