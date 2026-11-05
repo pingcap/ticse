@@ -27,6 +27,8 @@ make_static_metric! {
         wait_timeout,
         black_list,
         memory_limiter,
+        body_read_timeout,
+        body_allocation_failure,
         snapshot_error,
         snapshot_timeout,
         prefetch_error,

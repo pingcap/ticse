@@ -160,7 +160,7 @@ Key categories and why they exist:
   - `data_dir` is used for local caching and task metadata.
 - **Resource control**
   - `thread_pool_size_factor` scales worker runtime threads.
-  - `memory_upper_threshold` caps memory usage for snapshots and compaction.
+  - `memory_upper_threshold` sets the shared [memory budget](#memorylimiter).
   - `memory_profile_auto_dump.usage_threshold` controls when heap profile
     auto-dump is triggered (default 80%).
   - Auto dump uploads two symbolized heap profile objects per dump:
@@ -259,10 +259,11 @@ stress different resources.
 
 ### MemoryLimiter
 
-- Constructed from `memory_upper_threshold`.
-- Used when building snapshots for remote coprocessor.
-- Used when performing remote compaction.
-- Returns `SERVICE_UNAVAILABLE` for memory exhaustion.
+- Constructed from `memory_upper_threshold`; shared by request bodies, snapshots,
+  IA, compaction and response buffers.
+- Admission is checked again after permit waiting. Completed response buffers
+  retain their charge through the last shared view; in-flight work may temporarily
+  exceed capacity, while subsequent admission must fit after cache reclamation.
 
 Design rationale:
 - Snapshot construction is expensive and must be bounded.
@@ -298,7 +299,11 @@ based on size or policy.
 ### Request Flow Summary
 
 1. Hyper receives `/coprocessor` request.
-2. Body is read into memory (bytes).
+2. Known-length bodies reserve shared memory before reading. Legacy chunked
+   bodies are bounded by total capacity and charged after reception. Both retain
+   the charge through their last slice. Memory-store admission reserves quota
+   within FIFO's bounded eviction pass; its reply owns the guard until received.
+   Reclamation and reception share a 60-second deadline.
 3. Request is decoded into three parts:
    - coprocessor request protobuf.
    - in-memory table data.
@@ -310,7 +315,8 @@ based on size or policy.
 8. Optional IA prefetch for DAG requests.
 9. The coprocessor is executed via `parse_request_and_handle_remote_cop`.
 10. Metrics and logs are emitted.
-11. Response is serialized and returned.
+11. Response is serialized and returned in bounded chunks. The final chunk is
+    copied so a small transport-held tail cannot retain the complete allocation.
 
 ### Coprocessor batches
 
