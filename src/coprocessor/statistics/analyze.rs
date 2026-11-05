@@ -8,11 +8,7 @@ use std::{
 
 use api_version::KvFormat;
 use async_trait::async_trait;
-use bytes::Bytes;
-use kvproto::{
-    coprocessor::{KeyRange, Response},
-    kvrpcpb::ExecDetailsV2,
-};
+use kvproto::coprocessor::{KeyRange, Response};
 use mur3::Hasher128;
 use protobuf::Message;
 use rand::{Rng, rngs::StdRng};
@@ -45,14 +41,7 @@ use tipb::{
 
 use super::{cmsketch::CmSketch, fmsketch::FmSketch, histogram::Histogram};
 use crate::{
-    coprocessor::{
-        MEMTRACE_ANALYZE,
-        dag::TikvStorage,
-        remote_dispatcher::{
-            RemoteContext, encode_remote_cop_request, remote_handle_request_with_retry,
-        },
-        *,
-    },
+    coprocessor::{MEMTRACE_ANALYZE, dag::TikvStorage, *},
     storage::{Snapshot, Statistics, config::StorageRuntimeConfig, txn::CloudStore},
 };
 
@@ -66,9 +55,6 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     ranges: Vec<KeyRange>,
     storage_stats: Statistics,
     _phantom: PhantomData<F>,
-    remote_ctx: Option<RemoteContext>,
-    remote_req: RemoteRequest,
-    remote_exec_details: Option<ExecDetailsV2>,
     reschedule: ScanRescheduleOptions,
 }
 
@@ -79,33 +65,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         start_ts: u64,
         snap: S,
         req_ctx: &ReqContext,
-        remote_ctx: Option<RemoteContext>,
-        mut remote_req: RemoteRequest,
         storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
-        let remote_ctx = remote_ctx
-            .filter(|ctx| ctx.active_worker_addr().is_some())
-            .inspect(|_ctx| {
-                let mut kv_ranges = Vec::with_capacity(ranges.len());
-                for range in &ranges {
-                    let kv_range = (
-                        Bytes::copy_from_slice(&range.start),
-                        Bytes::copy_from_slice(&range.end),
-                    );
-                    kv_ranges.push(kv_range)
-                }
-                let (key, snap_bytes) =
-                    snap.get_kvengine_snap()
-                        .unwrap()
-                        .marshal(kv_ranges.as_slice(), false, true);
-                let req_body = encode_remote_cop_request(
-                    &remote_req.cop_req,
-                    Vec::default().as_slice(),
-                    &snap_bytes,
-                );
-                remote_req.key = format!("analyze:{}:{}", key, start_ts);
-                remote_req.req_body = Bytes::from(req_body);
-            });
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
             snap,
@@ -122,9 +83,6 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             ranges,
             storage_stats: Statistics::default(),
             _phantom: PhantomData,
-            remote_ctx,
-            remote_req,
-            remote_exec_details: None,
             reschedule: read_reschedule_options.range_scan(),
         })
     }
@@ -330,87 +288,54 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
 impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let start_time = Instant::now_coarse();
-        let active = self
-            .remote_ctx
-            .as_ref()
-            .and_then(|ctx| ctx.active_worker_addr().map(|url| (ctx, url)));
-        let is_remote = active.is_some();
-        let remote_tag = active
-            .as_ref()
-            .map(|(_, url)| format!(" url [{}] [{}]", url, self.remote_req.key))
-            .unwrap_or_default();
-        let tag = format!("is remote {}{}", is_remote, remote_tag);
-        let ret = if let Some((remote_ctx, _)) = active {
-            remote_handle_request_with_retry("analyze", &tag, remote_ctx, &self.remote_req).await
-            // Do not fallback to local if remote analyze failed. Or else it may
-            // cause server overloaded.
+        let full_sampling = self.req.get_tp() == AnalyzeType::TypeFullSampling;
+        let ret = if full_sampling {
+            self.local_full_sampling_result().await.map(|result| {
+                HandlerOutput::mergeable_with_trace(
+                    Response::default(),
+                    Box::new(result),
+                    &MEMTRACE_ANALYZE,
+                )
+            })
         } else {
             self.local_handle_request().await.map(|data| {
-                let mut resp = Response::default();
-                resp.set_data(data);
-                resp
+                let mut response = Response::default();
+                response.set_data(data);
+                HandlerOutput::ready_with_trace(response, &MEMTRACE_ANALYZE)
             })
         };
         match ret {
-            Ok(mut resp) => {
+            // The caller serializes a full sampling result, so its size is not
+            // known here.
+            Ok(output) if full_sampling => {
                 info!(
-                    "analyze response data size {}, takes {:?}, {}",
-                    resp.data.len(),
+                    "analyze full sampling result collected, takes {:?}, is remote false",
                     start_time.saturating_elapsed(),
-                    tag,
                 );
-                if is_remote {
-                    self.remote_exec_details = resp.exec_details_v2.take();
-                }
-                Ok(HandlerOutput::ready_with_trace(resp, &MEMTRACE_ANALYZE))
+                Ok(output)
+            }
+            Ok(output) => {
+                info!(
+                    "analyze response data size {}, takes {:?}, is remote false",
+                    output.response.get_data().len(),
+                    start_time.saturating_elapsed(),
+                );
+                Ok(output)
             }
             Err(Error::Other(e)) => {
-                error!("analyze other failed, {} error {}", tag, e,);
+                error!("analyze other failed, is remote false error {}", e);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
                 Ok(HandlerOutput::ready(resp))
             }
             Err(e) => {
-                error!("analyze failed, {} error {:?}", tag, e,);
+                error!("analyze failed, is remote false error {:?}", e);
                 Err(e)
             }
         }
     }
 
-    async fn handle_request_for_batch(&mut self) -> Result<HandlerOutput> {
-        // Only local full sampling yields an in-memory collector the batch can
-        // merge. With an active remote worker the result arrives serialized,
-        // so it takes the unary path unchanged.
-        if self.req.get_tp() != AnalyzeType::TypeFullSampling
-            || self
-                .remote_ctx
-                .as_ref()
-                .and_then(RemoteContext::active_worker_addr)
-                .is_some()
-        {
-            return self.handle_request().await;
-        }
-        self.local_full_sampling_result().await.map(|result| {
-            HandlerOutput::mergeable_with_trace(
-                Response::default(),
-                Box::new(result),
-                &MEMTRACE_ANALYZE,
-            )
-        })
-    }
-
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        if let Some(exec_details_v2) = self.remote_exec_details.take() {
-            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
-                dest.processed_size += scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys += scan_detail_v2.processed_versions as usize;
-                // TODO: we treat arbitrary versions as write, this is not totally accurate,
-                // but it should be enough here.
-                dest.write.next += scan_detail_v2.total_versions as usize;
-                dest.total_size += scan_detail_v2.total_versions_size as usize;
-            }
-            return;
-        }
         dest.add(&self.storage_stats);
         self.storage_stats = Statistics::default();
     }
