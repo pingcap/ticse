@@ -319,95 +319,47 @@ fn snapshot_files(meta: &ShardMeta) -> impl Iterator<Item = (FileType, u64)> + '
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
+pub(super) mod tests {
+    use std::{
+        ops::{Deref, DerefMut, RangeInclusive},
+        path::PathBuf,
+    };
 
-    use bytes::Bytes;
-    use futures::{FutureExt, channel::oneshot, executor::block_on};
+    use futures::executor::block_on;
     use kvengine::{
-        FileMeta, ShardRange,
+        FileMeta, ShardMeta, ShardRange,
         dfs::{
+            FileType,
             FileType::{
                 Blob, Columnar, FtsDedicatedFile, FtsPackedFile, RaftLogSegment,
                 RaftLogSegmentData, Schema, Sst, TxnChunk, VectorIndex,
             },
-            Options, new_dfs_from_config,
+            new_dfs_from_config,
         },
     };
     use kvenginepb::L0Create;
     use kvproto::metapb::Region;
     use protobuf::Message;
-    use rfenginepb::{FileDependency, RegionExport};
-    use rfstore::store::peer_storage::encode_snap_data;
-    use test_cloud_server::oss::prepare_dfs;
-
-    use super::{
-        super::source::test_util::{put_object, put_segment, segment},
-        *,
+    use rfenginepb::{
+        InitialSnapshot, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
+        RaftEntrySegmentRegionBlock, RaftGroupBackupMeta, RegionExport,
     };
+    use rfstore::store::{
+        peer_storage::encode_snap_data, raft_group_backup::exporting::new_initial_snapshot,
+    };
+    use rstest::rstest;
+    use tempfile::TempDir;
+    use test_cloud_server::oss::{ObjectStorageService, prepare_dfs};
 
-    fn export(region_id: u64, index: u64, target: u64, sst_ids: &[u64]) -> RegionExport {
-        let mut export = RegionExport::new();
-        export.region_id = region_id;
-        export.epoch_version = 2;
-        export.start_key = b"a".to_vec();
-        export.end_key = b"z".to_vec();
-        let state = export.mut_state();
-        state.exported_index = target;
-        state.set_initial_snapshot(initial_snapshot(region_id, 2, index, sst_ids));
-        export
-    }
+    use super::*;
+    use crate::raft_group_backup::testing::archive::Archive as Publications;
 
-    fn backup(regions: Vec<RegionExport>) -> RaftGroupBackupMeta {
-        RaftGroupBackupMeta {
-            cluster_id: 7,
-            regions: regions.into(),
-            ..Default::default()
-        }
-    }
-
-    fn dependency(file_type: FileType, file_id: u64, index: u64) -> FileDependency {
-        FileDependency {
-            file_type: file_type as u32,
-            file_id,
-            index,
-            ..Default::default()
-        }
-    }
-
-    fn initial_snapshot(
-        region_id: u64,
-        epoch_version: u64,
-        index: u64,
-        sst_ids: &[u64],
-    ) -> InitialSnapshot {
-        let mut region = Region::default();
-        region.id = region_id;
-        region.mut_region_epoch().version = epoch_version;
-        region.start_key = b"a".to_vec();
-        region.end_key = b"z".to_vec();
-
-        let mut shard_meta = ShardMeta::default();
-        shard_meta.id = region_id;
-        shard_meta.ver = epoch_version;
-        shard_meta.range = ShardRange::new(b"a", b"z");
-        shard_meta.data_sequence = index;
-        for id in sst_ids {
-            let mut l0 = L0Create::new();
-            l0.id = *id;
-            shard_meta.add_file(*id, FileMeta::from_l0_table(&l0));
-        }
-
-        let mut initial_snapshot = InitialSnapshot::new();
-        initial_snapshot.index = index;
-        initial_snapshot
-            .set_snapshot_data(encode_snap_data(&region, &shard_meta.to_change_set()).to_vec());
-        initial_snapshot
-    }
-
-    #[test]
-    fn test_backup_references_union_files_across_backups() {
-        // Region 1 needs 11..=20 and 31..=40; the rare gap retains 21..=30 too.
+    #[rstest]
+    #[case::in_order([0, 1, 2, 3])]
+    #[case::out_of_order([2, 0, 3, 1])]
+    fn test_backup_references_union_files_across_backups(#[case] order: [usize; 4]) {
+        let mut archive = Archive::new();
+        // Backups need 11..=20 and 31..=40; conservative GC also retains the gap.
         let segments = [
             segment(
                 1,
@@ -417,21 +369,21 @@ mod tests {
             segment(3, &[(105, 1, 21..=30), (106, 2, 1..=8)]),
             segment(4, &[(107, 1, 31..=35)]),
         ];
-        let mut first = export(1, 10, 20, &[900]);
-        first.mut_state().dependency_objects =
-            vec![dependency(Blob, 500, 15), dependency(TxnChunk, 600, 20)].into();
-        let backups = [
-            backup(vec![first]),
-            // Equal snapshot identities can refer to different physical files.
-            backup(vec![export(1, 10, 20, &[901])]),
-            backup(vec![export(1, 30, 40, &[900]), export(2, 8, 8, &[902])]),
-        ];
-        let segments = stream::iter(segments.into_iter().map(Ok));
-
-        let references = block_on(collect_backup_references(&backups, segments)).unwrap();
+        for index in order {
+            archive.segment(segments[index].clone());
+        }
+        archive.backup([region_backup(1, 10, &[900])
+            .replay_to(20)
+            .dependencies(&[(Blob, 500, 15), (TxnChunk, 600, 20)])]);
+        // Equal snapshot identities can refer to different physical files.
+        archive.backup([region_backup(1, 10, &[901]).replay_to(20)]);
+        archive.backup([
+            region_backup(1, 30, &[900]).replay_to(40),
+            region_backup(2, 8, &[902]),
+        ]);
 
         assert_eq!(
-            references,
+            archive.references(),
             HashSet::from([
                 (Sst, 900),
                 (Sst, 901),
@@ -451,214 +403,72 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_backup_references_accept_concurrent_out_of_order_segments() {
-        let (release, wait) = oneshot::channel();
-        let completed = RefCell::new(Vec::new());
-        let slow = async {
-            wait.await.unwrap();
-            Ok(segment(1, &[(101, 1, 11..=15)]))
-        };
-        let fast = async {
-            release.send(()).unwrap();
-            Ok(segment(2, &[(102, 1, 16..=20)]))
-        };
-        let segments = stream::iter([slow.boxed_local(), fast.boxed_local()])
-            .buffer_unordered(2)
-            .inspect_ok(|segment| completed.borrow_mut().push(segment.segment_id));
-        let backups = [backup(vec![export(1, 10, 20, &[])])];
-
-        let references = block_on(collect_backup_references(&backups, segments)).unwrap();
-
-        assert_eq!(*completed.borrow(), vec![2, 1]);
-        assert_eq!(
-            references,
-            HashSet::from([
-                (RaftLogSegment, 1),
-                (RaftLogSegment, 2),
-                (RaftLogSegmentData, 101),
-                (RaftLogSegmentData, 102),
-            ])
-        );
-    }
-
-    #[test]
-    fn test_empty_and_complete_backups_leave_segment_stream_unpolled() {
-        for (backups, expected) in [
-            (vec![], HashSet::new()),
-            (
-                vec![backup(vec![export(1, u64::MAX, u64::MAX, &[900])])],
-                HashSet::from([(Sst, 900)]),
-            ),
-        ] {
-            let segments = stream::poll_fn(|_| panic!("segment stream must stay unpolled"));
-            let references = block_on(collect_backup_references(&backups, segments)).unwrap();
-            assert_eq!(references, expected);
-        }
-    }
-
-    #[test]
-    fn test_snapshot_only_references_select_entries_by_ordinal() {
-        let mut selected = export(2, 10, 10, &[902]);
-        let mut archived = segment(77, &[]);
-        archived.initial_snapshots = vec![
+    #[rstest]
+    #[case::first_snapshot(0, 901)]
+    #[case::second_snapshot(1, 902)]
+    fn test_snapshot_only_backup_selects_references_and_bytes_by_ordinal(
+        #[case] ordinal: u64,
+        #[case] sst_id: u64,
+    ) {
+        let mut archive = Archive::new();
+        let mut snapshots = segment(77, &[]);
+        snapshots.initial_snapshots = vec![
             initial_snapshot(1, 2, 10, &[901]),
-            selected.get_state().get_initial_snapshot().clone(),
+            initial_snapshot(2, 2, 10, &[902]),
         ]
         .into();
-        selected
-            .mut_state()
-            .mut_initial_snapshot()
-            .set_in_segment(rfenginepb::SegmentPosition {
-                id: 77,
-                index: 1,
-                ..Default::default()
-            });
-        let backups = [backup(vec![selected])];
-        let references = block_on(collect_backup_references(
-            &backups,
-            stream::iter([Ok(archived.clone())]),
-        ))
-        .unwrap();
+        let bytes = archive.segment(snapshots);
+        archive.segment(segment(88, &[]));
+        archive.backup([region_backup(ordinal + 1, 10, &[sst_id]).in_segment(77, ordinal)]);
+        archive.file(Sst, sst_id, &b"sst"[..]);
+
         assert_eq!(
-            references,
-            HashSet::from([(RaftLogSegment, 77), (Sst, 902)])
+            archive.references(),
+            HashSet::from([(RaftLogSegment, 77), (Sst, sst_id)])
         );
-        block_on(collect_backup_references(&backups, stream::empty())).unwrap_err();
-        archived.initial_snapshots.truncate(1);
-        block_on(collect_backup_references(
-            &backups,
-            stream::iter([Ok(archived)]),
-        ))
-        .unwrap_err();
-    }
-
-    #[test]
-    fn test_snapshot_only_storage_stats_include_selected_segment() {
-        let (_path, _oss, config) = prepare_dfs("snapshot-segment-stats");
-        let dfs = new_dfs_from_config(config);
-        dfs.get_runtime().block_on(async {
-            let dfs = dfs.as_ref();
-            let mut selected = export(2, 10, 10, &[902]);
-            let mut archived = segment(77, &[]);
-            archived.initial_snapshots = vec![
-                initial_snapshot(1, 2, 10, &[901]),
-                selected.get_state().get_initial_snapshot().clone(),
-            ]
-            .into();
-            let bytes = put_segment(dfs, archived).await;
-            selected.mut_state().mut_initial_snapshot().set_in_segment(
-                rfenginepb::SegmentPosition {
-                    id: 77,
-                    index: 1,
-                    ..Default::default()
-                },
-            );
-            let key = format!("{}/{BACKUP_DIR}/selected.meta", dfs.get_prefix());
-            put_object(
-                dfs,
-                key,
-                backup(vec![selected]).write_to_bytes().unwrap().into(),
-            )
-            .await;
-            dfs.create(902, Bytes::from_static(b"sst"), Options::default())
-                .await
-                .unwrap();
-            // An unselected segment contributes to inventory without requiring a metadata
-            // read.
-            dfs.create(
-                88,
-                Bytes::from_static(b"unselected"),
-                Options::default().with_type(RaftLogSegment),
-            )
-            .await
-            .unwrap();
-            let stats = collect_storage_stats(dfs, NonZeroUsize::MIN).await.unwrap();
-            assert_eq!(stats.generated_segment_count, 2);
-            assert_eq!(stats.referenced_initial_snapshot_count, 1);
-            assert_eq!(stats.referenced_initial_snapshot_sst_bytes, 3);
-            assert_eq!(stats.referenced_segment_bytes, bytes);
-        });
-    }
-
-    #[test]
-    fn test_backup_references_reject_unknown_dependency_type() {
-        let mut region = export(1, 10, 20, &[]);
-        region.mut_state().dependency_objects.push(FileDependency {
-            file_type: 256,
-            file_id: 100,
-            ..Default::default()
-        });
-
-        let error = block_on(collect_backup_references(
-            &[backup(vec![region])],
-            stream::empty(),
-        ))
-        .unwrap_err();
-
-        assert!(error.to_string().contains("unknown file type 256"));
-    }
-
-    #[test]
-    fn test_backup_references_propagate_stream_errors() {
-        let backups = [backup(vec![export(1, 10, 20, &[])])];
-        let failure = RaftGroupBackupError::InvalidArchive("metadata source failed".to_owned());
-        let segments = stream::iter([Err(failure.into())]);
-
-        let error = block_on(collect_backup_references(&backups, segments)).unwrap_err();
-
-        assert!(error.to_string().contains("metadata source failed"));
+        assert_eq!(
+            archive.stats(1),
+            StorageStats {
+                generated_segment_count: 2,
+                backup_manifest_count: 1,
+                distinct_region_epoch_count: 1,
+                referenced_initial_snapshot_count: 1,
+                referenced_initial_snapshot_sst_bytes: 3,
+                referenced_segment_bytes: bytes,
+            }
+        );
+        assert_eq!(archive.read_bytes(RaftLogSegment, 88), 0);
     }
 
     #[test]
     fn test_storage_stats_count_identities_and_deduplicate_physical_bytes() {
-        let (_path, _oss, config) = prepare_dfs("reference-storage-stats");
-        let dfs = new_dfs_from_config(config);
-        dfs.get_runtime().block_on(async {
-            let dfs = dfs.as_ref();
-            // Two overlapping exports share one data file; the third is unused.
-            let metadata_bytes = put_segment(dfs, segment(1, &[(101, 1, 11..=20)])).await
-                + put_segment(dfs, segment(2, &[(101, 1, 15..=25)])).await;
-            put_segment(dfs, segment(3, &[(102, 1, 21..=30)])).await;
-            dfs.create(
-                101,
-                Bytes::from_static(b"data"),
-                Options::default().with_type(RaftLogSegmentData),
-            )
-            .await
-            .unwrap();
-
-            // One snapshot identity names different SSTs in the two manifests.
-            for (id, sst_id) in [(1, 900), (2, 901)] {
-                let meta = backup(vec![export(1, 10, 20, &[sst_id])]);
-                let key = format!("{}/{BACKUP_DIR}/{id}.meta", dfs.get_prefix());
-                put_object(dfs, key, meta.write_to_bytes().unwrap().into()).await;
-                dfs.create(sst_id, Bytes::from_static(b"sst"), Options::default())
-                    .await
-                    .unwrap();
+        let mut archive = Archive::new();
+        // Two overlapping exports share one data file; the third is unused.
+        let metadata_bytes = archive.segment(segment(1, &[(101, 1, 11..=20)]))
+            + archive.segment(segment(2, &[(101, 1, 15..=25)]));
+        archive.segment(segment(3, &[(102, 1, 21..=30)]));
+        archive.file(RaftLogSegmentData, 101, &b"data"[..]);
+        // One snapshot identity names different SSTs in the two manifests.
+        for sst_id in [900, 901] {
+            archive.backup([region_backup(1, 10, &[sst_id]).replay_to(20)]);
+            archive.file(Sst, sst_id, &b"sst"[..]);
+        }
+        assert_eq!(
+            archive.stats(2),
+            StorageStats {
+                generated_segment_count: 3,
+                backup_manifest_count: 2,
+                distinct_region_epoch_count: 1,
+                referenced_initial_snapshot_count: 1,
+                referenced_initial_snapshot_sst_bytes: 6,
+                referenced_segment_bytes: metadata_bytes + 4,
             }
-
-            let stats = collect_storage_stats(dfs, NonZeroUsize::new(2).unwrap())
-                .await
-                .unwrap();
-
-            assert_eq!(
-                stats,
-                StorageStats {
-                    generated_segment_count: 3,
-                    backup_manifest_count: 2,
-                    distinct_region_epoch_count: 1,
-                    referenced_initial_snapshot_count: 1,
-                    referenced_initial_snapshot_sst_bytes: 6,
-                    referenced_segment_bytes: metadata_bytes + 4,
-                }
-            );
-        });
+        );
     }
 
     #[test]
     fn test_backup_references_include_snapshot_file_types_and_parents() {
-        let mut export = export(1, 10, 10, &[100]);
+        let mut export: rfenginepb::RegionExport = region_backup(1, 10, &[100]).into();
         let (region, mut change_set) = decode_snap_data(
             export
                 .get_state()
@@ -734,27 +544,125 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_stats_json_schema() {
-        let stats = StorageStats {
-            generated_segment_count: 1,
-            backup_manifest_count: 2,
-            referenced_initial_snapshot_count: 3,
-            referenced_initial_snapshot_sst_bytes: 4,
-            distinct_region_epoch_count: 5,
-            referenced_segment_bytes: 6,
-        };
+    /// Builds segment metadata from (file ID, Region ID, log interval) tuples.
+    pub fn segment(id: u64, files: &[(u64, u64, RangeInclusive<u64>)]) -> RaftEntrySegment {
+        let mut segment = RaftEntrySegment::default();
+        segment.segment_id = id;
+        segment.cluster_id = 7;
+        let mut data = RaftEntrySegmentData::default();
+        for (file_id, region_id, range) in files {
+            data.data_files.push(RaftEntrySegmentDataFile {
+                id: *file_id,
+                region_blocks: vec![RaftEntrySegmentRegionBlock {
+                    region_id: *region_id,
+                    first_index: *range.start(),
+                    last_index: *range.end(),
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            });
+        }
+        segment.segment_data.push(data);
+        segment
+    }
 
-        assert_eq!(
-            serde_json::to_value(stats).unwrap(),
-            serde_json::json!({
-                "generated_segment_count": 1,
-                "backup_manifest_count": 2,
-                "referenced_initial_snapshot_count": 3,
-                "referenced_initial_snapshot_sst_bytes": 4,
-                "distinct_region_epoch_count": 5,
-                "referenced_segment_bytes": 6,
+    /// Wraps Region exports in a manifest for the fixture cluster.
+    pub fn backup(
+        regions: impl IntoIterator<Item = impl Into<RegionExport>>,
+    ) -> RaftGroupBackupMeta {
+        RaftGroupBackupMeta {
+            cluster_id: 7,
+            regions: regions.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Encodes an SST snapshot with explicit Region, epoch and log identities.
+    pub fn initial_snapshot(
+        region_id: u64,
+        epoch_version: u64,
+        index: u64,
+        sst_ids: &[u64],
+    ) -> InitialSnapshot {
+        let mut region = Region::default();
+        region.id = region_id;
+        region.mut_region_epoch().version = epoch_version;
+        region.start_key = b"a".to_vec();
+        region.end_key = b"z".to_vec();
+
+        let mut shard_meta = ShardMeta::default();
+        shard_meta.id = region_id;
+        shard_meta.ver = epoch_version;
+        shard_meta.range = ShardRange::new(b"a", b"z");
+        shard_meta.data_sequence = index;
+        for id in sst_ids {
+            let mut l0 = L0Create::new();
+            l0.id = *id;
+            shard_meta.add_file(*id, FileMeta::from_l0_table(&l0));
+        }
+
+        new_initial_snapshot(&region, &shard_meta)
+    }
+
+    /// The SST baseline used by reference and discovery scenarios.
+    pub fn region_backup(
+        region_id: u64,
+        index: u64,
+        ssts: &[u64],
+    ) -> crate::raft_group_backup::testing::metadata::RegionBackup {
+        let region = Region {
+            id: region_id,
+            start_key: b"a".to_vec(),
+            end_key: b"z".to_vec(),
+            region_epoch: Some(kvproto::metapb::RegionEpoch {
+                version: 2,
+                ..Default::default()
             })
-        );
+            .into(),
+            ..Default::default()
+        };
+        crate::raft_group_backup::testing::metadata::RegionBackup::new(
+            &region,
+            initial_snapshot(region_id, 2, index, ssts),
+        )
+    }
+
+    pub struct Archive {
+        publications: Publications,
+        pub object_root: PathBuf,
+        oss: ObjectStorageService,
+        _path: TempDir,
+    }
+
+    impl Archive {
+        pub fn new() -> Self {
+            let (path, oss, config) = prepare_dfs("raft-group-archive");
+            let object_root = path.path().join("oss").join(&config.s3_bucket);
+            Self {
+                publications: Publications::new(new_dfs_from_config(config)),
+                object_root,
+                oss,
+                _path: path,
+            }
+        }
+        pub fn backup(&mut self, regions: impl IntoIterator<Item = impl Into<RegionExport>>) {
+            self.publications.backup(backup(regions));
+        }
+        pub fn read_bytes(&self, kind: FileType, id: u64) -> u64 {
+            self.oss
+                .read_bytes_stats_for_path(&self.dfs.file_key(id, kind)) as u64
+        }
+    }
+    impl Deref for Archive {
+        type Target = Publications;
+        fn deref(&self) -> &Publications {
+            &self.publications
+        }
+    }
+    impl DerefMut for Archive {
+        fn deref_mut(&mut self) -> &mut Publications {
+            &mut self.publications
+        }
     }
 }

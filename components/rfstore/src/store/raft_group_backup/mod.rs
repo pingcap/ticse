@@ -7,12 +7,5 @@ pub mod exporting;
 pub mod format;
 pub mod replay;
 
-#[cfg(test)]
-fn test_entry(index: u64, term: u64, data: &[u8]) -> raft_proto::eraftpb::Entry {
-    raft_proto::eraftpb::Entry {
-        index,
-        term,
-        data: data.to_vec().into(),
-        ..Default::default()
-    }
-}
+#[cfg(any(test, feature = "testexport"))]
+pub mod testing;

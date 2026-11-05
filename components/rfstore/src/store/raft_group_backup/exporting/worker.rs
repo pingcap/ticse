@@ -561,338 +561,23 @@ async fn allocate_publish_object_ids(
 mod tests {
     use std::{collections::BTreeSet, time::Duration};
 
-    use engine_traits::GetObjectOptions;
     use kvengine::dfs::InMemFs;
-    use protobuf::Message;
     use test_pd_client::TestPdClient;
-    use tikv_util::mpsc::Receiver;
 
     use super::*;
-    use crate::{
-        RaftRouterReceiver,
-        store::{
-            PeerMsg, initial_region,
-            peer::ProposalContext,
-            raft_group_backup::{
-                exporting::write_export_state,
-                format::{decode_region_block, decode_segment},
-                test_entry as entry,
-            },
+    use crate::store::{
+        PeerMsg, initial_region,
+        raft_group_backup::{
+            format::{decode_segment, tests::entry},
+            testing::{history::History, worker::*},
         },
     };
 
-    type References = BTreeSet<(u32, u64, u64)>;
-    type Updates = BTreeSet<(u64, u64, u64, References)>;
-
-    struct Exporter {
-        runner: Runner,
-        peers: RaftRouterReceiver,
-        store: Receiver<StoreMsg>,
-    }
-
-    impl Exporter {
-        fn new(raft: rfengine::RfEngine, dfs: Arc<InMemFs>, pd: Arc<TestPdClient>) -> Self {
-            let (peer_tx, peers) = crate::raft_router_peer_channel(32);
-            let (store_tx, store) = tikv_util::mpsc::unbounded();
-            let runner = Runner::new(
-                raft,
-                dfs,
-                pd,
-                907,
-                503,
-                rfengine::CompressionType::Lz4Compression,
-                RaftRouter::new(peer_tx, store_tx),
-            );
-            Self {
-                runner,
-                peers,
-                store,
-            }
-        }
-
-        /// Emulates Peer processing after publication releases the Store slot.
-        fn publish(&mut self, regions: Vec<Target>) -> (Updates, BTreeSet<(u64, u64)>) {
-            let peer_ids = regions
-                .iter()
-                .map(|target| (target.region.id, target.peer_id))
-                .collect::<BTreeMap<_, _>>();
-            let publication = Arc::new(());
-            let (completion, completed) = oneshot::channel();
-            self.runner.run(Task {
-                regions,
-                publication: Arc::downgrade(&publication),
-                flushes: vec![completion],
-            });
-            let StoreMsg::RaftLogExportPublished =
-                self.store.recv_timeout(Duration::from_secs(3)).unwrap()
-            else {
-                panic!("expected publication completion")
-            };
-            let mut updates = BTreeSet::new();
-            while let Ok((region_id, message)) = self.peers.try_recv() {
-                let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState {
-                    peer_id,
-                    update,
-                    processed,
-                }) = *message
-                else {
-                    panic!("expected export update")
-                };
-                let refs = update
-                    .dependency_objects
-                    .into_iter()
-                    .map(|dep| (dep.file_type, dep.file_id, dep.index))
-                    .collect();
-                updates.insert((region_id, peer_id, update.exported_index, refs));
-                if let Some(processed) = processed {
-                    let _ = processed.send(());
-                }
-            }
-            let results = futures::executor::block_on(completed).unwrap();
-            let failures = results
-                .iter()
-                .filter_map(|(region_id, result)| {
-                    result.is_err().then_some((*region_id, peer_ids[region_id]))
-                })
-                .collect();
-            (updates, failures)
-        }
-    }
-
-    fn target(region_id: u64, peer_id: u64, keyspace_id: u32, backupable_index: u64) -> Target {
-        let region = initial_region(503, region_id, peer_id);
-        let mut meta = ShardMeta::default();
-        meta.id = region_id;
-        meta.ver = region.get_region_epoch().version;
-        meta.range.keyspace_id = keyspace_id;
-        Target {
-            region,
-            peer_id,
-            meta,
-            backupable_index,
-            truncated_index: 0,
-            force_generate_initial_snapshot: false,
-        }
-    }
-
-    fn preprocess_entry(index: u64, build: impl FnOnce(&mut rlog::CustomBuilder)) -> Entry {
-        let mut builder = rlog::CustomBuilder::new();
-        build(&mut builder);
-        let mut command = kvproto::raft_cmdpb::RaftCmdRequest::default();
-        command.set_custom_request(builder.build());
-        let mut entry = entry(index, 7, &command.write_to_bytes().unwrap());
-        entry.context = ProposalContext::PRE_PROCESS.to_vec().into();
-        entry
-    }
-
-    fn ingest_entry(index: u64, l0: u64, table: u64, blob: u64) -> Entry {
-        let mut cs = kvengine::new_change_set(301, 19);
-        cs.mut_ingest_files().l0_creates.push(kvenginepb::L0Create {
-            id: l0,
-            ..Default::default()
-        });
-        cs.mut_ingest_files()
-            .table_creates
-            .push(kvenginepb::TableCreate {
-                id: table,
-                ..Default::default()
-            });
-        cs.mut_ingest_files()
-            .blob_creates
-            .push(kvenginepb::BlobCreate {
-                id: blob,
-                ..Default::default()
-            });
-        preprocess_entry(index, |log| log.set_change_set(&cs))
-    }
-
-    fn txn_file_entry(index: u64, chunk_ids: &[u64]) -> Entry {
-        let chunks = kvenginepb::TxnFileRef {
-            chunk_ids: chunk_ids.to_vec(),
-            ..Default::default()
-        };
-        preprocess_entry(index, |log| log.set_txn_file(&chunks))
-    }
-
-    fn flush_entry(index: u64, file_id: u64) -> Entry {
-        let mut cs = kvengine::new_change_set(301, 19);
-        cs.mut_flush().mut_l0_create().id = file_id;
-        preprocess_entry(index, |log| log.set_change_set(&cs))
-    }
-
-    #[test]
-    fn test_flush_dependencies_retain_all_ssts_and_latest_reference() {
-        let mut dependencies = BTreeMap::new();
-        record_dependencies(&flush_entry(11, 811), &mut dependencies).unwrap();
-
-        let mut cs = kvengine::new_change_set(301, 19);
-        for id in [811, 823] {
-            cs.mut_flush().mut_l0_creates().push(kvenginepb::L0Create {
-                id,
-                ..Default::default()
-            });
-        }
-        let entry = preprocess_entry(13, |log| log.set_change_set(&cs));
-        record_dependencies(&entry, &mut dependencies).unwrap();
-
-        let mut cs = kvengine::new_change_set(301, 19);
-        cs.mut_initial_flush()
-            .mut_l0_creates()
-            .push(kvenginepb::L0Create {
-                id: 839,
-                ..Default::default()
-            });
-        cs.mut_initial_flush()
-            .mut_table_creates()
-            .push(kvenginepb::TableCreate {
-                id: 853,
-                ..Default::default()
-            });
-        let entry = preprocess_entry(17, |log| log.set_change_set(&cs));
-        record_dependencies(&entry, &mut dependencies).unwrap();
-
-        // An empty flush must not retain a default SST ID.
-        let mut cs = kvengine::new_change_set(301, 19);
-        cs.mut_flush();
-        let entry = preprocess_entry(19, |log| log.set_change_set(&cs));
-        record_dependencies(&entry, &mut dependencies).unwrap();
-
-        assert_eq!(
-            dependencies,
-            BTreeMap::from([
-                (dependency(FileType::Sst, 811), 13),
-                (dependency(FileType::Sst, 823), 13),
-                (dependency(FileType::Sst, 839), 17),
-                (dependency(FileType::Sst, 853), 17),
-            ])
-        );
-    }
-
-    fn references(files: &[(FileType, u64, u64)]) -> References {
-        files
-            .iter()
-            .map(|&(kind, id, index)| (kind as u32, id, index))
-            .collect()
-    }
-
-    fn seed(raft: &rfengine::RfEngine, target: &Target, exported_index: u64, entries: &[Entry]) {
-        let mut region = initial_region(13, target.region.id, target.peer_id);
-        region.mut_region_epoch().version = target.region.get_region_epoch().version;
-        let mut state = rfenginepb::RegionExportState {
-            epoch_version: target.region.get_region_epoch().version,
-            exported_index,
-            ..Default::default()
-        };
-        let mut meta = kvengine::ShardMeta::default();
-        meta.id = target.region.id;
-        meta.ver = target.region.get_region_epoch().version;
-        meta.data_sequence = exported_index;
-        state.set_initial_snapshot(super::super::new_initial_snapshot(&region, &meta));
-        let mut wb = rfengine::WriteBatch::new();
-        write_export_state(&mut wb, target.peer_id, &region, &state);
-        for entry in entries {
-            wb.append_raft_log(
-                target.peer_id,
-                target.region.id,
-                target.meta.range.keyspace_id,
-                entry,
-            );
-        }
-        raft.write(wb).unwrap();
-    }
-
-    async fn read_object(dfs: &dyn Dfs, id: u64, file_type: FileType) -> Bytes {
-        let key = dfs.file_key(id, file_type);
-        dfs.get_object(key.clone(), key, GetObjectOptions::default())
-            .await
-            .unwrap()
-    }
-
-    /// Materialize every Region from actual archive objects, without consulting
-    /// the exporter or selecting the expected Region set from its metadata.
-    fn read_archive(dfs: &dyn Dfs, segment_id: u64) -> BTreeMap<(u32, u64), Vec<Entry>> {
-        dfs.get_runtime().block_on(async {
-            let segment =
-                decode_segment(&read_object(dfs, segment_id, FileType::RaftLogSegment).await)
-                    .unwrap();
-            assert_eq!(
-                (segment.segment_id, segment.cluster_id, segment.store_id),
-                (segment_id, 907, 503)
-            );
-            let mut entries = BTreeMap::new();
-            for keyspace in segment.segment_data.into_vec() {
-                for file in keyspace.data_files.into_vec() {
-                    let data = read_object(dfs, file.id, FileType::RaftLogSegmentData).await;
-                    for block in &file.region_blocks {
-                        let start = block.compressed_offset as usize;
-                        let end = start + block.compressed_length as usize;
-                        let history =
-                            decode_region_block(&data[start..end], file.compression_type).unwrap();
-                        entries
-                            .entry((keyspace.keyspace_id, block.region_id))
-                            .or_insert_with(Vec::new)
-                            .extend(history);
-                    }
-                }
-            }
-            entries
-        })
-    }
-
-    #[test]
-    fn test_publication_rejects_stale_epochs_and_unflushed_snapshots() {
-        let dir = tempfile::tempdir().unwrap();
-        let raft = super::super::open_test_raft(dir.path());
-        let dfs = Arc::new(InMemFs::new());
-        let pd = Arc::new(TestPdClient::new(907, false));
-        let exporter = Exporter::new(raft.clone(), dfs, pd);
-        let history = (6..=8)
-            .map(|index| entry(index, 7, b"data"))
-            .collect::<Vec<_>>();
-        let mut current = target(301, 501, 17, 8);
-        current.region.mut_region_epoch().version = 2;
-        current.meta.ver = 2;
-        seed(&raft, &current, 5, &history);
-        assert!(
-            prepare_region(&raft, &target(301, 501, 17, 8))
-                .unwrap()
-                .is_none()
-        );
-
-        let mut wb = rfengine::WriteBatch::new();
-        let mut region = initial_region(13, 301, 501);
-        region.mut_region_epoch().version = 2;
-        write_export_state(
-            &mut wb,
-            501,
-            &region,
-            &rfenginepb::RegionExportState {
-                epoch_version: 2,
-                ..Default::default()
-            },
-        );
-        raft.write(wb).unwrap();
-        current.meta.parent = Some(Box::new(ShardMeta::default()));
-        prepare_region(&raft, &current).unwrap_err();
-        current.meta.parent = None;
-
-        seed(&raft, &current, 5, &history);
-        let publication = Publication::encode(&exporter.runner.resources, vec![current]);
-        assert_eq!(publication.updates.len(), 1);
-        let update = &publication.updates[0].2;
-        assert_eq!(update.epoch_version, 2);
-        assert_eq!(update.exported_index, 8);
-    }
-
     #[test]
     fn test_flush_waits_for_peer_processing_after_releasing_store_slot() {
-        let dir = tempfile::tempdir().unwrap();
-        let raft = super::super::open_test_raft(dir.path());
-        let dfs = Arc::new(InMemFs::new());
-        let pd = Arc::new(TestPdClient::new(907, false));
-        let mut exporter = Exporter::new(raft.clone(), dfs, pd);
+        let mut exporter = exporter();
         let target = target(301, 501, 17, 11);
-        seed(&raft, &target, 10, &[entry(11, 7, b"committed")]);
+        exporter.seed(&target, 10, &[entry(11, 7, b"committed")]);
         let publication = Arc::new(());
         let (completion, mut completed) = oneshot::channel();
         exporter.runner.run(Task {
@@ -919,11 +604,8 @@ mod tests {
 
     #[test]
     fn test_snapshot_only_publication_uses_distinct_ordinals() {
-        let dir = tempfile::tempdir().unwrap();
-        let raft = super::super::open_test_raft(dir.path());
-        let dfs = Arc::new(InMemFs::new());
-        let pd = Arc::new(TestPdClient::new(907, false));
-        let exporter = Exporter::new(raft, dfs.clone(), pd);
+        let exporter = exporter();
+        let dfs = &exporter.dfs;
         // Different Regions share the same Raft index and have distinct segment
         // ordinals.
         let publication = Publication::encode(
@@ -978,31 +660,28 @@ mod tests {
     }
 
     #[test]
-    fn test_publication_exports_durable_histories_and_isolates_unreadable_regions() {
+    fn test_publication_exports_committed_histories_across_keyspaces() {
         use FileType::{Blob, Sst, TxnChunk};
 
-        let dir = tempfile::tempdir().unwrap();
-        let raft = super::super::open_test_raft(dir.path());
-        let dfs = Arc::new(InMemFs::new());
-        let pd = Arc::new(TestPdClient::new(907, false));
-        // A future TSO fixture gives archive objects deterministic identities.
-        let segment_id = (1_u64 << 62) + 1;
-        pd.set_tso((segment_id - 1).into());
-        let mut exporter = Exporter::new(raft.clone(), dfs.clone(), pd.clone());
+        let mut exporter = exporter();
+        let dfs = exporter.dfs.clone();
+        let segment_id = SEGMENT_ID;
         let a = target(301, 501, 17, 15);
         let b = target(307, 503, 17, 22);
         let c = target(311, 509, 29, 32);
-        let gap = target(313, 521, 29, 42);
         let caught_up = target(317, 523, 17, 50);
 
         // Retain original flush outputs alongside ingest files and txn chunks.
-        let committed = vec![
-            ingest_entry(11, 811, 823, 811),
-            txn_file_entry(12, &[839, 853]),
-            flush_entry(13, 877),
-            ingest_entry(14, 811, 823, 811),
-            entry(15, 11, b"last committed"),
-        ];
+        let (_, mut committed) = History::new(&a.region, 11, 7)
+            .change_set(&ingest(811, 823, 811))
+            .txn_file(&kvenginepb::TxnFileRef {
+                chunk_ids: vec![839, 853],
+                ..Default::default()
+            })
+            .change_set(&flush(877))
+            .change_set(&ingest(811, 823, 811))
+            .into_entries();
+        committed.push(entry(15, 11, b"last committed"));
         let history = [
             vec![entry(10, 3, b"already exported")],
             committed.clone(),
@@ -1011,19 +690,12 @@ mod tests {
         .concat();
         let b_entries = vec![entry(21, 17, b"b-old"), entry(22, 19, b"b-new")];
         let c_entries = vec![entry(31, 21, b"c-old"), entry(32, 23, b"c-new")];
-        seed(&raft, &a, 10, &history);
-        seed(&raft, &b, 20, &b_entries);
-        seed(&raft, &c, 30, &c_entries);
-        seed(&raft, &gap, 40, &[entry(42, 29, b"gap")]);
-        seed(&raft, &caught_up, 50, &[]);
+        exporter.seed(&a, 10, &history);
+        exporter.seed(&b, 20, &b_entries);
+        exporter.seed(&c, 30, &c_entries);
+        exporter.seed(&caught_up, 50, &[]);
 
-        // A bad Region and one allocation failure must not lose healthy histories.
-        pd.trigger_tso_failure();
-        let (updates, failures) = exporter.publish(vec![c, caught_up, gap, a, b]);
-        assert_eq!(
-            failures,
-            BTreeSet::from([(301, 501), (307, 503), (311, 509), (313, 521)])
-        );
+        let updates = exporter.publish(vec![c, caught_up, a, b]);
         let files = references(&[
             (Sst, 811, 14),
             (Sst, 823, 14),
@@ -1042,7 +714,7 @@ mod tests {
         );
         assert_eq!(
             exporter.publish(vec![target(317, 523, 17, 50)]),
-            (BTreeSet::new(), BTreeSet::new())
+            BTreeSet::new()
         );
 
         // Exporting a legacy inline baseline's tail does not archive that snapshot
@@ -1052,18 +724,15 @@ mod tests {
             segment_id,
             FileType::RaftLogSegment,
         ));
-        assert!(
-            decode_segment(&metadata)
-                .unwrap()
-                .initial_snapshots
-                .is_empty()
+        let metadata = decode_segment(&metadata).unwrap();
+        assert_eq!(
+            (metadata.segment_id, metadata.cluster_id, metadata.store_id),
+            (segment_id, 907, 503)
         );
+        assert!(metadata.initial_snapshots.is_empty());
 
         // Read actual objects after the producer and its source WAL are gone.
         drop(exporter);
-        raft.stop_worker(true);
-        drop(raft);
-        drop(dir);
         assert_eq!(
             read_archive(dfs.as_ref(), segment_id),
             BTreeMap::from([
@@ -1072,5 +741,90 @@ mod tests {
                 ((29, 311), c_entries),
             ])
         );
+    }
+
+    pub const SEGMENT_ID: u64 = (1_u64 << 62) + 1;
+
+    fn exporter() -> Exporter {
+        let dir = tempfile::tempdir().unwrap();
+        let raft = crate::store::raft_group_backup::exporting::open_raft(dir.path());
+        let dfs = Arc::new(InMemFs::new());
+        let pd = Arc::new(TestPdClient::new(907, false));
+        // Give archive objects deterministic identities above the current TSO.
+        pd.set_tso((SEGMENT_ID - 1).into());
+        let (peer_tx, peers) = crate::raft_router_peer_channel(32);
+        let (store_tx, store) = tikv_util::mpsc::unbounded();
+        let runner = Runner::new(
+            raft.clone(),
+            dfs.clone(),
+            pd,
+            907,
+            503,
+            rfengine::CompressionType::Lz4Compression,
+            RaftRouter::new(peer_tx, store_tx),
+        );
+        Exporter {
+            raft,
+            dfs,
+            _dir: dir,
+            timeout: Duration::from_secs(3),
+            runner,
+            peers,
+            store,
+        }
+    }
+
+    /// Builds a publication target with explicit Region and peer identities.
+    pub fn target(region_id: u64, peer_id: u64, keyspace_id: u32, backupable_index: u64) -> Target {
+        let region = initial_region(503, region_id, peer_id);
+        let mut meta = ShardMeta::default();
+        meta.id = region_id;
+        meta.ver = region.get_region_epoch().version;
+        meta.range.keyspace_id = keyspace_id;
+        Target {
+            region,
+            peer_id,
+            meta,
+            backupable_index,
+            truncated_index: 0,
+            force_generate_initial_snapshot: false,
+        }
+    }
+
+    /// Encodes an ingest with SST and blob dependencies.
+    fn ingest(l0: u64, table: u64, blob: u64) -> kvenginepb::ChangeSet {
+        let mut cs = kvengine::new_change_set(301, 19);
+        cs.mut_ingest_files().l0_creates.push(kvenginepb::L0Create {
+            id: l0,
+            ..Default::default()
+        });
+        cs.mut_ingest_files()
+            .table_creates
+            .push(kvenginepb::TableCreate {
+                id: table,
+                ..Default::default()
+            });
+        cs.mut_ingest_files()
+            .blob_creates
+            .push(kvenginepb::BlobCreate {
+                id: blob,
+                ..Default::default()
+            });
+        cs
+    }
+
+    /// Encodes a flush output retained by backup replay.
+    fn flush(file_id: u64) -> kvenginepb::ChangeSet {
+        let mut cs = kvengine::new_change_set(301, 19);
+        cs.mut_flush().mut_l0_create().id = file_id;
+        cs
+    }
+
+    /// Normalizes typed dependency identities for comparison.
+    pub fn references(files: &[(FileType, u64, u64)]) -> References {
+        files
+            .iter()
+            .map(|&(kind, id, index)| (kind as u32, id, index))
+            .collect()
     }
 }

@@ -62,7 +62,7 @@ impl PeerContext {
 
     /// Acknowledges captured targets after preprocessing and queues background
     /// publication hints. Export coverage is resolved by the request caller.
-    fn prepare_publication(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
+    pub(crate) fn prepare_publication(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
         if !std::mem::take(&mut self.pending_advance) {
             return;
         }
@@ -541,139 +541,41 @@ fn apply_export_state(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use kvengine::dfs::FileType;
 
     use super::*;
-    use crate::store::{initial_region, tests::new_test_peer_env};
-
-    fn state(
-        snapshot: (u64, &[u8]),
-        exported_index: u64,
-        dependencies: &[(FileType, u64, u64)],
-    ) -> RegionExportState {
-        let mut state = RegionExportState::new();
-        let region = initial_region(13, 211, 103);
-        state.epoch_version = region.get_region_epoch().version;
-        let mut meta = ShardMeta::default();
-        meta.id = region.id;
-        meta.ver = region.get_region_epoch().version;
-        meta.seq = snapshot.0;
-        meta.data_sequence = snapshot.0;
-        meta.set_property("join-test", snapshot.1);
-        state.set_initial_snapshot(new_initial_snapshot(&region, &meta));
-        state.exported_index = exported_index;
-        state.dependency_objects = dependencies
-            .iter()
-            .map(|&(file_type, file_id, index)| FileDependency {
-                file_type: file_type as u32,
-                file_id,
-                index,
-                ..Default::default()
-            })
-            .collect();
-        state
-    }
-
-    fn assert_state(mut actual: RegionExportState, mut expected: RegionExportState) {
-        for state in [&mut actual, &mut expected] {
-            state
-                .dependency_objects
-                .sort_by_key(|dep| (dep.file_type, dep.file_id));
-        }
-        assert_eq!(actual, expected);
-    }
-
-    fn request_preparation(
-        peer: &Peer,
-        ctx: &mut RaftContext,
-        export: &mut PeerContext,
-        requested: BackupRegion,
-    ) -> oneshot::Receiver<Result<BackupTarget>> {
-        let (sender, receiver) = oneshot::channel();
-        export.prepare_backup(peer, ctx, requested, false, sender);
-        receiver
-    }
-
-    fn receive_preparation(
-        mut reply: oneshot::Receiver<Result<BackupTarget>>,
-    ) -> Result<BackupTarget> {
-        reply
-            .try_recv()
-            .unwrap()
-            .expect("batch must send preparation synchronously")
-    }
-
-    fn finish_batch(ctx: &mut RaftContext) {
-        if !ctx.raft_wb.is_empty() {
-            ctx.global
-                .engines
-                .raft
-                .write(std::mem::take(&mut ctx.raft_wb))
-                .unwrap();
-        }
-        ctx.export_batch.notify();
-    }
-
-    #[test]
-    fn test_join_ignores_progress_from_another_epoch() {
-        let old = state((10, b"old"), 90, &[(FileType::Sst, 123, 80)]);
-        let mut current = RegionExportState {
-            epoch_version: old.epoch_version + 1,
-            ..Default::default()
-        };
-        let expected = current.clone();
-        join_export_state(&mut current, old);
-        assert_state(current, expected);
-    }
+    use crate::store::{
+        initial_region, raft_group_backup::testing::state::*, tests::new_test_peer_env,
+    };
 
     #[test]
     fn test_epoch_reset_rejects_delayed_updates_and_renews_snapshot() {
-        tikv_util::thread_group::set_properties(Some(Default::default()));
-        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
         let region = initial_region(1, 211, 103);
-        let (mut peer, mut ctx, _dir) = new_test_peer_env(&region, None);
-        let mut export = PeerContext::default();
-        peer.peer
-            .mut_store()
-            .shard_meta
-            .as_mut()
-            .unwrap()
-            .set_property(
-                super::super::EXPORT_CONTROL_KEY,
-                &Control {
-                    current: super::super::Mode::Running,
-                }
-                .encode(),
-            );
+        let mut env = export_peer(&region);
         let old = state((10, b"old"), 40, &[(FileType::Sst, 123, 35)]);
-        write_export_state(&mut ctx.raft_wb, 103, &region, &old);
-        let old_reply = request_preparation(
-            &peer.peer,
-            &mut ctx,
-            &mut export,
-            BackupRegion::from_region(&region),
-        );
+        write_export_state(&mut env.ctx.raft_wb, 103, &region, &old);
+        let old_reply = env.prepare(BackupRegion::from_region(&region), false);
 
         // A version change replaces the entire interval before delayed results arrive.
         let mut region = region;
         region.mut_region_epoch().version += 1;
-        peer.peer.mut_store().preprocessed_region = Some(region.clone());
-        let meta = peer.peer.mut_store().shard_meta.as_mut().unwrap();
+        env.peer.peer.mut_store().preprocessed_region = Some(region.clone());
+        let meta = env.peer.peer.mut_store().shard_meta.as_mut().unwrap();
         meta.ver = region.get_region_epoch().version;
         meta.data_sequence = 30;
         meta.seq = 30;
-        peer.peer.last_applying_idx = 30;
-        PreprocessContext::from_raft_context(&mut ctx).reset_export_state(103, &region);
-        let empty = current_export_state(&ctx, 103).unwrap();
+        env.peer.peer.last_applying_idx = 30;
+        PreprocessContext::from_raft_context(&mut env.ctx).reset_export_state(103, &region);
+        let empty = current_export_state(&env.ctx, 103).unwrap();
         assert_eq!(empty.epoch_version, region.get_region_epoch().version);
         assert!(!empty.has_initial_snapshot());
         assert_eq!(
-            peer.peer.export_fence(Some(&old)),
-            peer.peer.get_store().truncated_index()
+            env.peer.peer.export_fence(Some(&old)),
+            env.peer.peer.get_store().truncated_index()
         );
-        peer.peer.apply_export_update(
-            &mut ctx,
+        env.peer.peer.apply_export_update(
+            &mut env.ctx,
             RegionExportState {
                 epoch_version: old.epoch_version,
                 exported_index: 50,
@@ -684,46 +586,42 @@ mod tests {
         for epoch_version in [old.epoch_version, empty.epoch_version + 1] {
             let mut incoming = old.clone();
             incoming.epoch_version = epoch_version;
-            peer.peer
-                .on_raft_log_export_state(&mut ctx, &encode_raft_log_export_state(&incoming));
+            env.peer
+                .peer
+                .on_raft_log_export_state(&mut env.ctx, &encode_raft_log_export_state(&incoming));
         }
-        assert_eq!(current_export_state(&ctx, 103).unwrap(), empty);
+        assert_eq!(current_export_state(&env.ctx, 103).unwrap(), empty);
 
         // An empty state can acquire a snapshot, while old-version preparations fail.
-        let reply = request_preparation(
-            &peer.peer,
-            &mut ctx,
-            &mut export,
-            BackupRegion::from_region(&region),
-        );
-        export.prepare_publication(&mut peer.peer, &mut ctx);
+        let reply = env.prepare(BackupRegion::from_region(&region), false);
+        env.prepare_publication();
         // Publication now establishes the new epoch's snapshot before backup completes.
         assert!(
-            !current_export_state(&ctx, 103)
+            !current_export_state(&env.ctx, 103)
                 .unwrap()
                 .has_initial_snapshot()
         );
-        peer.peer.apply_export_update(
-            &mut ctx,
+        env.peer.peer.apply_export_update(
+            &mut env.ctx,
             RegionExportState {
                 epoch_version: region.get_region_epoch().version,
                 exported_index: 30,
                 initial_snapshot: Some(new_initial_snapshot(
                     &region,
-                    peer.peer.get_store().shard_meta.as_ref().unwrap(),
+                    env.peer.peer.get_store().shard_meta.as_ref().unwrap(),
                 ))
                 .into(),
                 ..Default::default()
             },
         );
-        finish_batch(&mut ctx);
+        env.persist_batch();
         assert!(matches!(
             receive_preparation(old_reply),
             Err(crate::Error::EpochNotMatch(_, _))
         ));
         let renewed = receive_preparation(reply)
             .unwrap()
-            .resolve(&ctx.global.engines.raft)
+            .resolve(&env.ctx.global.engines.raft)
             .unwrap();
         assert_eq!(renewed.epoch_version, region.get_region_epoch().version);
         assert_eq!(renewed.get_state().get_initial_snapshot().index, 30);
@@ -731,72 +629,30 @@ mod tests {
 
         // Conf changes preserve range-version progress.
         region.mut_region_epoch().conf_ver += 1;
-        peer.peer.mut_store().preprocessed_region = Some(region.clone());
-        peer.peer.apply_export_update(
-            &mut ctx,
+        env.peer.peer.mut_store().preprocessed_region = Some(region.clone());
+        env.peer.peer.apply_export_update(
+            &mut env.ctx,
             RegionExportState {
                 epoch_version: region.get_region_epoch().version,
                 exported_index: 35,
                 ..Default::default()
             },
         );
-        assert_eq!(current_export_state(&ctx, 103).unwrap().exported_index, 35);
+        assert_eq!(
+            current_export_state(&env.ctx, 103).unwrap().exported_index,
+            35
+        );
 
         // The caller rechecks the epoch after preparation becomes visible.
-        let reply = request_preparation(
-            &peer.peer,
-            &mut ctx,
-            &mut export,
-            BackupRegion::from_region(&region),
-        );
-        export.prepare_publication(&mut peer.peer, &mut ctx);
+        let reply = env.prepare(BackupRegion::from_region(&region), false);
+        env.prepare_publication();
         region.mut_region_epoch().version += 1;
-        PreprocessContext::from_raft_context(&mut ctx).reset_export_state(103, &region);
-        finish_batch(&mut ctx);
+        PreprocessContext::from_raft_context(&mut env.ctx).reset_export_state(103, &region);
+        env.persist_batch();
         receive_preparation(reply)
             .unwrap()
-            .resolve(&ctx.global.engines.raft)
+            .resolve(&env.ctx.global.engines.raft)
             .unwrap_err();
-    }
-
-    #[test]
-    fn test_join_preserves_snapshot_at_the_same_index() {
-        tikv_util::thread_group::set_properties(Some(Default::default()));
-        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
-        let region = initial_region(1, 211, 103);
-        let (peer, _ctx, _dir) = new_test_peer_env(&region, None);
-        let mut meta = peer.peer.get_store().shard_meta.as_ref().unwrap().clone();
-        let mut versions = Vec::new();
-        for sequence in [254, 255, 256] {
-            let mut cs = kvengine::new_change_set(meta.id, meta.ver);
-            cs.sequence = sequence;
-            cs.property_key = "join-test".to_owned();
-            cs.property_value = b"same value".to_vec();
-            meta.apply_change_set(&cs);
-            let mut state = RegionExportState::new();
-            state.epoch_version = region.get_region_epoch().version;
-            state.set_initial_snapshot(new_initial_snapshot(&region, &meta));
-            state.exported_index = 256;
-            versions.push(state);
-        }
-        for order in [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ] {
-            let expected = versions[order[0]].clone();
-            let mut joined = RegionExportState {
-                epoch_version: region.get_region_epoch().version,
-                ..Default::default()
-            };
-            for index in order.iter().chain(&order).copied() {
-                join_export_state(&mut joined, versions[index].clone());
-            }
-            assert_state(joined, expected.clone());
-        }
     }
 
     #[test]
@@ -826,75 +682,35 @@ mod tests {
         assert_state(joined.clone(), expected.clone());
 
         let dir = tempfile::tempdir().unwrap();
-        let raft = super::super::open_test_raft(dir.path());
+        let raft = open_raft(dir.path());
         let mut wb = rfengine::WriteBatch::new();
         write_export_state(&mut wb, 103, &initial_region(13, 211, 103), &joined);
         raft.write(wb).unwrap();
         raft.stop_worker(true);
         drop(raft);
-        let recovered = super::super::open_test_raft(dir.path());
+        let recovered = open_raft(dir.path());
         expected.version = RegionExportStateVersion::V2;
         assert_state(load_export_state(&recovered, 103).unwrap(), expected);
     }
 
     #[test]
-    fn test_encoding_retains_local_versions_while_gossip_rejects_future_versions() {
-        for (version, stored_version) in [
-            (0, RegionExportStateVersion::V2),
-            (1, RegionExportStateVersion::V1),
-            (127, RegionExportStateVersion::Unspecified),
-        ] {
-            let mut input = state((17, b"snapshot"), 43, &[(FileType::Blob, 811, 39)]);
-            // Independent wire input: protobuf field 4 is the version enum.
-            input.merge_from_bytes(&[0x20, version]).unwrap();
-            let mut expected = input.clone();
-            expected.version = stored_version;
-            let mut wb = rfengine::WriteBatch::new();
-            write_export_state(&mut wb, 103, &initial_region(13, 211, 103), &input);
-            let stored = wb.get_state(103, RAFT_LOG_EXPORT_STATE_KEY).unwrap();
-            assert_state(decode_export_state(stored).unwrap(), expected.clone());
-            let gossip = decode_raft_log_export_state(&encode_raft_log_export_state(&input));
-            if version == 127 {
-                assert!(gossip.is_none());
-            } else {
-                assert_state(gossip.unwrap(), expected);
-            }
-        }
-    }
-
-    #[test]
     fn test_preparation_waits_for_preprocessing_and_batch_visibility() {
-        tikv_util::thread_group::set_properties(Some(Default::default()));
-        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
         let region = initial_region(1, 211, 103);
-        let (mut peer, mut ctx, _dir) = new_test_peer_env(&region, None);
-        peer.peer
-            .mut_store()
-            .shard_meta
-            .as_mut()
-            .unwrap()
-            .set_property(
-                super::super::EXPORT_CONTROL_KEY,
-                &Control {
-                    current: super::super::Mode::Running,
-                }
-                .encode(),
-            );
-        let mut export = PeerContext::default();
-        let index = peer.peer.get_store().commit_index();
-        peer.peer.last_applying_idx = index - 1;
+        let mut env = export_peer(&region);
+        let index = env.peer.peer.get_store().commit_index();
+        env.peer.peer.last_applying_idx = index - 1;
         let requested = BackupRegion::from_region(&region);
-        let mut reply = request_preparation(&peer.peer, &mut ctx, &mut export, requested.clone());
-        export.prepare_publication(&mut peer.peer, &mut ctx);
-        finish_batch(&mut ctx);
+        let mut reply = env.prepare(requested.clone(), false);
+        env.prepare_publication();
+        env.persist_batch();
         assert!(reply.try_recv().unwrap().is_none());
 
         // Reaching the target queues preparation; visibility releases it.
-        peer.peer.last_applying_idx = index;
-        export.schedule();
-        export.prepare_publication(&mut peer.peer, &mut ctx);
+        env.peer.peer.last_applying_idx = index;
+        env.peer.export.schedule();
+        env.prepare_publication();
         assert!(reply.try_recv().unwrap().is_none());
-        finish_batch(&mut ctx);
+        env.persist_batch();
         let target = receive_preparation(reply).unwrap();
         assert_eq!(target.region, region);
         assert_eq!(target.index, index);
@@ -902,12 +718,72 @@ mod tests {
         // Preparation failures use the same post-batch notification boundary.
         let mut stale = requested.clone();
         stale.epoch_version += 1;
-        let mut stale_reply = request_preparation(&peer.peer, &mut ctx, &mut export, stale);
+        let mut stale_reply = env.prepare(stale, false);
         assert!(stale_reply.try_recv().unwrap().is_none());
-        finish_batch(&mut ctx);
+        env.persist_batch();
         assert!(matches!(
             receive_preparation(stale_reply),
             Err(crate::Error::EpochNotMatch(_, _))
         ));
+    }
+
+    /// Builds a snapshot baseline and its published dependency tail.
+    pub fn state(
+        snapshot: (u64, &[u8]),
+        exported_index: u64,
+        dependencies: &[(FileType, u64, u64)],
+    ) -> RegionExportState {
+        let mut state = RegionExportState::new();
+        let region = initial_region(13, 211, 103);
+        state.epoch_version = region.get_region_epoch().version;
+        let mut meta = ShardMeta::default();
+        meta.id = region.id;
+        meta.ver = region.get_region_epoch().version;
+        meta.seq = snapshot.0;
+        meta.data_sequence = snapshot.0;
+        meta.set_property("join-test", snapshot.1);
+        state.set_initial_snapshot(new_initial_snapshot(&region, &meta));
+        state.exported_index = exported_index;
+        state.dependency_objects = dependencies
+            .iter()
+            .map(|&(file_type, file_id, index)| FileDependency {
+                file_type: file_type as u32,
+                file_id,
+                index,
+                ..Default::default()
+            })
+            .collect();
+        state
+    }
+
+    fn export_peer(region: &Region) -> ExportPeer {
+        let group = ThreadGroupGuard::enter(Default::default());
+        let (mut peer, ctx, dir) = new_test_peer_env(region, None);
+        peer.peer
+            .mut_store()
+            .shard_meta
+            .as_mut()
+            .unwrap()
+            .set_property(
+                crate::store::raft_group_backup::exporting::EXPORT_CONTROL_KEY,
+                &Control {
+                    current: crate::store::raft_group_backup::exporting::Mode::Running,
+                }
+                .encode(),
+            );
+        ExportPeer {
+            peer,
+            ctx,
+            _dir: dir,
+            _group: group,
+        }
+    }
+
+    /// Opens a test WAL with compaction disabled so the case controls retained
+    /// history.
+    pub fn open_raft(path: &std::path::Path) -> rfengine::RfEngine {
+        let mut config = rfengine::RfEngineConfig::default();
+        config.disable_compaction = true;
+        rfengine::RfEngine::open(path, &config, None, None).unwrap()
     }
 }

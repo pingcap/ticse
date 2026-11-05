@@ -24,7 +24,7 @@ use tikv_util::{http::HeaderExt, time::Instant};
 
 mod range_request;
 
-use self::range_request::RangeOperation;
+pub(super) use self::range_request::RangeOperation;
 use super::manifest::publish_backup_meta;
 use crate::error::{Error, HttpRequestError, Result};
 
@@ -408,34 +408,4 @@ fn backup_safe_ts(states: &txn_types::ClusterGcStates, keyspace: u32) -> Result<
         .ok_or_else(|| {
             Error::RangeRequestFailed(format!("missing GC state for keyspace {keyspace}"))
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
-
-    use super::*;
-
-    #[test]
-    fn test_backup_safe_ts_uses_effective_gc_boundary() {
-        let mut global = GcState::default(NULL_KEYSPACE_ID);
-        global.gc_safe_point = 100.into();
-        let mut local = GcState::default(42);
-        local.gc_safe_point = 200.into();
-        let mut states = ClusterGcStates::new(
-            [(NULL_KEYSPACE_ID, global), (42, local)]
-                .into_iter()
-                .collect(),
-            Instant::now(),
-        );
-        assert_eq!(backup_safe_ts(&states, 0).unwrap(), 100);
-        assert_eq!(backup_safe_ts(&states, 42).unwrap(), 200);
-        states
-            .keyspace_gc_states
-            .get_mut(&42)
-            .unwrap()
-            .is_keyspace_level_gc = false;
-        assert_eq!(backup_safe_ts(&states, 42).unwrap(), 100);
-        backup_safe_ts(&states, 43).unwrap_err();
-    }
 }

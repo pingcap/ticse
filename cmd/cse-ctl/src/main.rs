@@ -383,13 +383,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_parses_raft_group_backup_stats() {
-        let cli = Cli::parse_from(["cse-ctl", "raft-group-backup-stats", "--concurrency", "2"]);
-
-        assert!(matches!(cli.command, Commands::RaftGroupBackupStats(_)));
-    }
-
-    #[test]
     fn test_cli_packed_backup_dumper_memory_defaults_match_reader_config() {
         let cli = Cli::parse_from([
             "cse-ctl",

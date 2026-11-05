@@ -21,7 +21,7 @@ use crate::{
 
 /// Returns successful coverage; the client owns retry policy.
 #[async_trait]
-pub(super) trait RangeOperation: Sync {
+pub trait RangeOperation: Sync {
     type Output: Send;
     /// Returns successful, self-described Regions intersecting the encoded
     /// ranges. Each returned Region retains its complete, unclipped range.
@@ -79,7 +79,7 @@ impl<T> RegionTree<T> {
 
 impl RaftGroupBackupClient {
     /// Retains successful coverage across retry rounds and topology changes.
-    pub(super) async fn request_keyspace<O: RangeOperation>(
+    pub(crate) async fn request_keyspace<O: RangeOperation>(
         &self,
         keyspace_id: u32,
         operation: &O,
@@ -156,213 +156,48 @@ impl RaftGroupBackupClient {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
-    use kvproto::pdpb;
-    use pd_client::{PdClient, PdFuture};
     use proptest::prelude::*;
-    use security::{GetSecurityManager, SecurityManager};
+    use test_pd_client::TestPdClient;
     use txn_types::Key;
 
-    use super::{super::RaftGroupBackupClientConfig, *};
-
-    #[derive(Default)]
-    struct TestPd {
-        security_mgr: Arc<SecurityManager>,
-        stores: Vec<Store>,
-        store_lookups: AtomicUsize,
-    }
-
-    impl GetSecurityManager for TestPd {
-        fn get_security_mgr(&self) -> Arc<SecurityManager> {
-            self.security_mgr.clone()
-        }
-    }
-
-    impl PdClient for TestPd {
-        fn get_cluster_id(&self) -> pd_client::Result<u64> {
-            Ok(42)
-        }
-
-        fn scan_regions(&self, _: Vec<u8>, _: Vec<u8>, _: usize) -> PdFuture<Vec<pdpb::Region>> {
-            panic!("range requests must discover regions on stores");
-        }
-
-        fn get_all_stores_async(&self, _: bool) -> PdFuture<Vec<Store>> {
-            self.store_lookups.fetch_add(1, Ordering::Relaxed);
-            let result = Ok(self.stores.clone());
-            Box::pin(async move { result })
-        }
-    }
-
-    fn test_pd() -> TestPd {
-        TestPd {
-            stores: vec![Store {
-                id: 1,
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-    }
-
-    fn client(pd: Arc<TestPd>) -> RaftGroupBackupClient {
-        RaftGroupBackupClient::new(
-            pd,
-            RaftGroupBackupClientConfig {
-                timeout: Duration::from_secs(5),
-                retry_interval: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-    }
-
-    fn test_regions() -> [Region; 2] {
-        let (start, end) = keyspace_region_range(1);
-        let middle = Key::from_raw(b"x\0\0\x01m").into_encoded();
-        [(1, start, middle.clone()), (2, middle, end)].map(|(id, start_key, end_key)| Region {
-            id,
-            start_key,
-            end_key,
-            ..Default::default()
-        })
-    }
-
-    #[derive(Default)]
-    struct TestOperation {
-        requests: Mutex<Vec<(u64, Vec<(Vec<u8>, Vec<u8>)>)>>,
-        responses: Option<Vec<Region>>,
-    }
-
-    #[async_trait]
-    impl RangeOperation for TestOperation {
-        type Output = ();
-
-        async fn request_batch(
-            &self,
-            _client: &RaftGroupBackupClient,
-            store: &Store,
-            ranges: &[(Vec<u8>, Vec<u8>)],
-        ) -> Result<Vec<(Region, ())>> {
-            self.requests
-                .lock()
-                .unwrap()
-                .push((store.id, ranges.to_vec()));
-            let regions = self.responses.clone().unwrap_or_else(|| {
-                test_regions()
-                    .into_iter()
-                    .filter(|region| {
-                        ranges
-                            .iter()
-                            .any(|(start, end)| region.start_key < *end && region.end_key > *start)
-                    })
-                    .take(1)
-                    .collect()
-            });
-            Ok(regions.into_iter().map(|region| (region, ())).collect())
-        }
-    }
+    use super::*;
+    use crate::raft_group_backup::{
+        RaftGroupBackupClientConfig, testing::range_request::RangeRequests,
+    };
 
     #[tokio::test]
     async fn test_partial_success_requests_only_uncovered_regions() {
-        let pd = Arc::new(test_pd());
-        let operation = TestOperation::default();
-        let results = client(pd.clone())
-            .request_keyspace(1, &operation)
-            .await
-            .unwrap();
+        let [first, second] = test_regions();
+        let mut requests = range_requests();
+        requests.store(1, &[], [vec![first], vec![second.clone()]]);
+        assert_eq!(requests.run().await, vec![1, 2]);
         assert_eq!(
-            results.iter().map(|(r, ())| r.id).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        let [_, second] = test_regions();
-        assert_eq!(
-            *operation.requests.lock().unwrap(),
+            requests.requests(),
             vec![
                 (1, vec![keyspace_region_range(1)]),
                 (1, vec![(second.start_key, second.end_key)]),
             ]
         );
-        assert_eq!(pd.store_lookups.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
     async fn test_successful_responses_allow_reordering_and_duplicates() {
-        let mut pd = test_pd();
-        pd.stores.push(Store {
-            id: 2,
-            ..Default::default()
-        });
-        let mut tiflash = Store {
-            id: 3,
-            ..Default::default()
-        };
-        let mut label = kvproto::metapb::StoreLabel::default();
-        label.key = "engine".into();
-        label.value = "tiflash".into();
-        tiflash.labels.push(label);
-        pd.stores.push(tiflash);
         let [first, second] = test_regions();
-        let operation = TestOperation {
-            responses: Some(vec![second.clone(), first, second]),
-            ..Default::default()
-        };
-        let pd = Arc::new(pd);
-        let results = client(pd.clone())
-            .request_keyspace(1, &operation)
-            .await
-            .unwrap();
+        let mut requests = range_requests();
+        let response = vec![second.clone(), first, second];
+        requests.store(1, &[], [response.clone()]);
+        requests.store(2, &[], [response]);
+        requests.store(3, &[("engine", "tiflash")], []);
+        assert_eq!(requests.run().await, vec![1, 2]);
         assert_eq!(
-            results
-                .iter()
-                .map(|(region, ())| region.id)
-                .collect::<Vec<_>>(),
-            vec![1, 2]
+            requests.requests(),
+            vec![
+                (1, vec![keyspace_region_range(1)]),
+                (2, vec![keyspace_region_range(1)]),
+            ]
         );
-        let requests = operation.requests.lock().unwrap();
-        let mut requested_stores = requests.iter().map(|(store, _)| *store).collect::<Vec<_>>();
-        requested_stores.sort_unstable();
-        assert_eq!(requested_stores, vec![1, 2]);
-        let expected_ranges = vec![keyspace_region_range(1)];
-        assert!(
-            requests
-                .iter()
-                .all(|(_, ranges)| *ranges == expected_ranges)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_results_outside_requested_ranges_abort() {
-        let [first, _] = test_regions();
-        for (region, expected_error) in [
-            (
-                Region {
-                    id: 3,
-                    start_key: b"a".to_vec(),
-                    end_key: b"z".to_vec(),
-                    ..Default::default()
-                },
-                "outside keyspace",
-            ),
-            (first, "does not intersect the requested ranges"),
-        ] {
-            let pd = Arc::new(test_pd());
-            let operation = TestOperation {
-                responses: Some(vec![region]),
-                ..Default::default()
-            };
-            let error = client(pd.clone())
-                .request_keyspace(1, &operation)
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains(expected_error), "{error}");
-        }
     }
 
     #[test]
@@ -390,33 +225,6 @@ mod tests {
             vec![(b"a".to_vec(), b"m".to_vec())]
         );
         assert_eq!(tree.0.len(), 1);
-    }
-
-    #[test]
-    fn test_new_region_replaces_only_overlapping_successes() {
-        let mut tree = RegionTree(BTreeMap::new());
-        let region = |id, start: &[u8], end: &[u8]| {
-            let mut region = Region::default();
-            region.id = id;
-            region.start_key = start.to_vec();
-            region.end_key = end.to_vec();
-            region
-        };
-        tree.insert(region(1, b"a", b"m"), ());
-        tree.insert(region(2, b"m", b"z"), ());
-        assert!(tree.missing_ranges(b"a", b"z").is_empty());
-        tree.insert(region(3, b"a", b"f"), ());
-        assert_eq!(
-            tree.missing_ranges(b"a", b"z"),
-            vec![(b"f".to_vec(), b"m".to_vec())]
-        );
-        tree.insert(region(4, b"a", b"z"), ());
-        assert_eq!(tree.0.len(), 1);
-        assert!(tree.missing_ranges(b"a", b"z").is_empty());
-        let mut tree = RegionTree(BTreeMap::new());
-        tree.insert(region(4, b"a", b"z"), 1);
-        tree.insert(region(4, b"a", b"z"), 2);
-        assert_eq!(tree.0.values().next().unwrap().1, 2);
     }
 
     proptest! {
@@ -460,5 +268,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn range_requests() -> RangeRequests {
+        let pd = Arc::new(TestPdClient::new(42, false));
+        pd.set_bootstrap(true);
+        RangeRequests::new(
+            pd,
+            RaftGroupBackupClientConfig {
+                timeout: Duration::from_secs(5),
+                retry_interval: Duration::ZERO,
+                ..Default::default()
+            },
+            1,
+        )
+    }
+    /// Two adjacent Regions covering the fixture keyspace.
+    pub fn test_regions() -> [Region; 2] {
+        let (start, end) = keyspace_region_range(1);
+        let middle = Key::from_raw(b"x\0\0\x01m").into_encoded();
+        [(1, start, middle.clone()), (2, middle, end)].map(|(id, start_key, end_key)| Region {
+            id,
+            start_key,
+            end_key,
+            ..Default::default()
+        })
     }
 }

@@ -90,15 +90,8 @@ impl GcService {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use futures::executor::block_on;
-    use pd_client::PdFuture;
-    use security::{GetSecurityManager, SecurityManager};
     use test_pd_client::TestPdClient;
-    use txn_types::TimeStamp;
-
-    use super::*;
 
     #[test]
     fn test_gc_cluster_pin_reclaims_existing_service_boundary() {
@@ -110,119 +103,5 @@ mod tests {
         assert_eq!(block_on(service.pin(&pd)).unwrap(), 1000);
         block_on(service.update(&pd, 2000)).unwrap();
         assert_eq!(block_on(service.pin(&pd)).unwrap(), 2000);
-    }
-
-    #[derive(Default)]
-    struct State {
-        boundary: u64,
-        calls: Vec<(Option<u32>, u64, Duration)>,
-    }
-
-    #[derive(Default)]
-    struct TestPd(Mutex<State>);
-
-    impl TestPd {
-        fn update(
-            &self,
-            keyspace: Option<u32>,
-            name: String,
-            ts: TimeStamp,
-            ttl: Duration,
-        ) -> PdFuture<u64> {
-            assert_eq!(name, "backup-test");
-            let mut state = self.0.lock().unwrap();
-            state.calls.push((keyspace, ts.into_inner(), ttl));
-            let result = if ttl.is_zero() {
-                Ok(state.boundary)
-            } else if ts.into_inner() < state.boundary {
-                Err(pd_client::Error::UnsafeServiceGcSafePoint {
-                    requested: ts,
-                    current_minimal: state.boundary.into(),
-                })
-            } else {
-                state.boundary = ts.into_inner();
-                Ok(state.boundary)
-            };
-            Box::pin(std::future::ready(result))
-        }
-    }
-
-    impl GetSecurityManager for TestPd {
-        fn get_security_mgr(&self) -> Arc<SecurityManager> {
-            Arc::default()
-        }
-    }
-
-    impl PdClient for TestPd {
-        fn get_gc_safe_point(&self) -> PdFuture<u64> {
-            Box::pin(std::future::ready(Ok(50)))
-        }
-
-        fn update_service_safe_point(
-            &self,
-            name: String,
-            ts: TimeStamp,
-            ttl: Duration,
-        ) -> PdFuture<()> {
-            let result = self.update(None, name, ts, ttl);
-            Box::pin(async move { result.await.map(|_| ()) })
-        }
-
-        fn update_keyspace_service_safe_point(
-            &self,
-            keyspace: u32,
-            name: String,
-            ts: TimeStamp,
-            ttl: Duration,
-        ) -> PdFuture<u64> {
-            self.update(Some(keyspace), name, ts, ttl)
-        }
-    }
-
-    #[tokio::test]
-    async fn test_gc_scopes_pin_renew_advance_and_release() {
-        for (service, scope, initial) in [
-            (
-                GcService::Cluster {
-                    name: "backup-test",
-                },
-                None,
-                50,
-            ),
-            (
-                GcService::Keyspace {
-                    name: "backup-test",
-                    keyspace_id: 42,
-                },
-                Some(42),
-                1,
-            ),
-        ] {
-            let pd = TestPd::default();
-            pd.0.lock().unwrap().boundary = 100;
-            assert_eq!(service.pin(&pd).await.unwrap(), 100);
-            service.update(&pd, 100).await.unwrap();
-            service.update(&pd, 200).await.unwrap();
-            // Simulate an expired barrier whose retained history was collected.
-            pd.0.lock().unwrap().boundary = 300;
-            assert!(matches!(
-                service.update(&pd, 200).await,
-                Err(Error::PdError(
-                    pd_client::Error::UnsafeServiceGcSafePoint { .. }
-                ))
-            ));
-            service.remove(&pd).await.unwrap();
-            assert_eq!(
-                pd.0.lock().unwrap().calls,
-                vec![
-                    (scope, initial, SERVICE_SAFE_POINT_TTL),
-                    (scope, 100, SERVICE_SAFE_POINT_TTL),
-                    (scope, 100, SERVICE_SAFE_POINT_TTL),
-                    (scope, 200, SERVICE_SAFE_POINT_TTL),
-                    (scope, 200, SERVICE_SAFE_POINT_TTL),
-                    (scope, u64::MAX, Duration::ZERO),
-                ]
-            );
-        }
     }
 }

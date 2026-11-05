@@ -213,183 +213,80 @@ fn restore_entry(record: RaftEntryRecord) -> Result<Entry> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use eraftpb::EntryType::{EntryConfChange, EntryConfChangeV2};
 
     use super::*;
 
-    // Construct wire bytes independently of the production checksum writer.
-    fn checked_bytes(mut segment: RaftEntrySegment) -> Bytes {
+    #[rstest::rstest]
+    #[case::uncompressed(rfengine::CompressionType::NoCompression)]
+    #[case::lz4(rfengine::CompressionType::Lz4Compression)]
+    fn test_data_file_preserves_wire_format_and_entry_histories(
+        #[case] compression: rfengine::CompressionType,
+    ) {
+        let mut writer = SegmentDataFileWriter::new(907, compression);
+        let mut histories = [
+            (211, vec![entry(11, 5, b"alpha"), entry(12, 7, b"member")]),
+            (409, vec![entry(23, 13, b"")]),
+        ];
+        histories[0].1[0].set_entry_type(EntryConfChange);
+        histories[0].1[0].context = vec![9].into();
+        histories[0].1[1].set_entry_type(EntryConfChangeV2);
+        writer.append(101, Vec::new()).unwrap();
+        for (region, entries) in &histories {
+            writer.append(*region, entries.clone()).unwrap();
+        }
+        let (data, file) = writer.finish();
+        assert_eq!(file.compression_type, compression.to());
+        assert_eq!(file.region_blocks.len(), histories.len());
+        for (block, (region, entries)) in file.region_blocks.iter().zip(&histories) {
+            let bytes = &data[block.compressed_offset as usize
+                ..(block.compressed_offset + block.compressed_length) as usize];
+            assert_eq!(
+                decode_region_block(bytes, file.compression_type).unwrap(),
+                *entries
+            );
+            let mut legacy = RaftEntrySegment::new();
+            legacy.version = 1;
+            legacy.cluster_id = 907;
+            for entry in entries {
+                legacy.entries.push(RaftEntryRecord {
+                    region_id: *region,
+                    index: entry.index,
+                    term: entry.term,
+                    entry_type: entry.get_entry_type() as u32,
+                    proposal_context: entry.context.first().copied().unwrap_or_default() as u32,
+                    data: entry.data.to_vec(),
+                    ..Default::default()
+                });
+            }
+            let mut expected = Vec::new();
+            match compression {
+                rfengine::CompressionType::NoCompression => {
+                    expected.extend_from_slice(&checked_bytes(legacy))
+                }
+                rfengine::CompressionType::Lz4Compression => {
+                    rfengine::compress_lz4(&checked_bytes(legacy), &mut expected).unwrap();
+                }
+            }
+            assert_eq!(bytes, expected);
+        }
+    }
+
+    /// Constructs wire bytes independently of the production checksum writer.
+    pub fn checked_bytes(mut segment: RaftEntrySegment) -> Bytes {
         segment.checksum = 0;
         segment.checksum = crc32c::crc32c(&segment.write_to_bytes().unwrap());
         segment.write_to_bytes().unwrap().into()
     }
 
-    #[test]
-    fn test_snapshot_reference_selects_ordinal_and_validates_boundary() {
-        use rfenginepb::SegmentPosition;
-
-        let inline = |data: &[u8]| {
-            let mut snapshot = InitialSnapshot::new();
-            snapshot.index = 5;
-            snapshot.set_snapshot_data(data.to_vec());
-            snapshot
-        };
-        let mut segment = RaftEntrySegment::new();
-        segment.segment_id = 77;
-        segment.initial_snapshots = vec![inline(b"first"), inline(b"second")].into();
-        let reference = |id, ordinal, index| {
-            let mut snapshot = InitialSnapshot::new();
-            snapshot.index = index;
-            snapshot.set_in_segment(SegmentPosition {
-                id,
-                index: ordinal,
-                ..Default::default()
-            });
-            snapshot
-        };
-        assert_eq!(
-            snapshot_from_segment(&segment, &reference(77, 1, 5)).unwrap(),
-            &inline(b"second")
-        );
-        assert_eq!(
-            snapshot_from_segment(&segment, &reference(77, 0, 5)).unwrap(),
-            &inline(b"first")
-        );
-        for invalid in [
-            reference(78, 0, 5),
-            reference(77, 2, 5),
-            reference(77, u64::MAX, 5),
-            reference(77, 0, 6),
-        ] {
-            snapshot_from_segment(&segment, &invalid).unwrap_err();
-        }
-        segment.initial_snapshots[0].clear_snapshot_data();
-        snapshot_from_segment(&segment, &reference(77, 0, 5)).unwrap_err();
-    }
-
-    #[test]
-    fn test_data_file_preserves_wire_format_and_entry_histories() {
-        for compression in [
-            rfengine::CompressionType::NoCompression,
-            rfengine::CompressionType::Lz4Compression,
-        ] {
-            let mut writer = SegmentDataFileWriter::new(907, compression);
-            let mut histories = [
-                (
-                    211,
-                    vec![
-                        super::super::test_entry(11, 5, b"alpha"),
-                        super::super::test_entry(12, 7, b"member"),
-                    ],
-                ),
-                (409, vec![super::super::test_entry(23, 13, b"")]),
-            ];
-            histories[0].1[0].set_entry_type(EntryConfChange);
-            histories[0].1[0].context = vec![9].into();
-            histories[0].1[1].set_entry_type(EntryConfChangeV2);
-            writer.append(101, Vec::new()).unwrap();
-            for (region, entries) in &histories {
-                writer.append(*region, entries.clone()).unwrap();
-            }
-            let (data, file) = writer.finish();
-            assert_eq!(file.compression_type, compression.to());
-            assert_eq!(file.region_blocks.len(), histories.len());
-            for (block, (region, entries)) in file.region_blocks.iter().zip(&histories) {
-                let bytes = &data[block.compressed_offset as usize
-                    ..(block.compressed_offset + block.compressed_length) as usize];
-                assert_eq!(
-                    decode_region_block(bytes, file.compression_type).unwrap(),
-                    *entries
-                );
-                let mut legacy = RaftEntrySegment::new();
-                legacy.version = 1;
-                legacy.cluster_id = 907;
-                for entry in entries {
-                    legacy.entries.push(RaftEntryRecord {
-                        region_id: *region,
-                        index: entry.index,
-                        term: entry.term,
-                        entry_type: entry.get_entry_type() as u32,
-                        proposal_context: entry.context.first().copied().unwrap_or_default() as u32,
-                        data: entry.data.to_vec(),
-                        ..Default::default()
-                    });
-                }
-                let mut expected = Vec::new();
-                match compression {
-                    rfengine::CompressionType::NoCompression => {
-                        expected.extend_from_slice(&checked_bytes(legacy))
-                    }
-                    rfengine::CompressionType::Lz4Compression => {
-                        rfengine::compress_lz4(&checked_bytes(legacy), &mut expected).unwrap();
-                    }
-                }
-                assert_eq!(bytes, expected);
-            }
-        }
-    }
-
-    #[test]
-    fn test_segment_encoding_preserves_wire_format() {
-        let metadata = RaftEntrySegment {
-            version: 1,
-            segment_id: 601,
-            cluster_id: 907,
-            store_id: 503,
+    /// Builds a Raft entry with explicit position, term and payload.
+    pub fn entry(index: u64, term: u64, data: &[u8]) -> raft_proto::eraftpb::Entry {
+        raft_proto::eraftpb::Entry {
+            index,
+            term,
+            data: data.to_vec().into(),
             ..Default::default()
-        };
-        let data = encode_segment(metadata.clone()).unwrap();
-        assert_eq!(data, checked_bytes(metadata.clone()));
-        let decoded = decode_segment(&data).unwrap();
-        assert_eq!(decoded.segment_id, metadata.segment_id);
-        assert_eq!(decoded.cluster_id, metadata.cluster_id);
-        assert_eq!(decoded.store_id, metadata.store_id);
-    }
-
-    #[test]
-    fn test_block_decoder_rejects_corruption_and_unsupported_encoding() {
-        let mut segment = RaftEntrySegment::new();
-        segment.version = 1;
-        segment.segment_id = 601;
-        segment.cluster_id = 907;
-        segment.entries.push(RaftEntryRecord {
-            region_id: 211,
-            index: 31,
-            term: 17,
-            entry_type: EntryConfChange as u32,
-            proposal_context: 7,
-            data: b"independent entry".to_vec(),
-            ..Default::default()
-        });
-        let data = checked_bytes(segment.clone());
-        let entries = decode_region_block(&data, 0).unwrap();
-        assert_eq!(entries[0].get_entry_type(), EntryConfChange);
-        assert_eq!(&entries[0].context[..], &[7]);
-        decode_region_block(&data[..data.len() - 1], 0).unwrap_err();
-        decode_region_block(&data, 99).unwrap_err();
-        // Writer identity is debug provenance, outside decoder validation.
-        for (cluster_id, store_id) in [(0, 0), (908, 504), (u64::MAX, u64::MAX)] {
-            segment.cluster_id = cluster_id;
-            segment.store_id = store_id;
-            assert_eq!(
-                decode_region_block(&checked_bytes(segment.clone()), 0).unwrap(),
-                entries
-            );
         }
-        let reject = |bytes: Bytes| {
-            decode_region_block(&bytes, 0).unwrap_err();
-        };
-        segment = decode_segment(&data).unwrap();
-        segment.entries[0].term += 1;
-        reject(segment.write_to_bytes().unwrap().into());
-        segment.version += 1;
-        reject(checked_bytes(segment.clone()));
-        segment.version -= 1;
-        segment.entries[0].entry_type = 99;
-        reject(checked_bytes(segment.clone()));
-        segment.entries[0].entry_type = EntryConfChange as u32;
-        segment.entries[0].proposal_context = 256;
-        reject(checked_bytes(segment));
     }
 }

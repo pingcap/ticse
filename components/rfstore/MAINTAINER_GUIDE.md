@@ -1673,6 +1673,18 @@ Unexpected region destruction.
 - Check store FSM logs for `delay_destroy` and `DependentsEmpty`.
 
 ## Tests and references
+
+Keep stateful DSLs under `raft_group_backup::testing`, with fixtures and
+scenario values beside the [cases](src/store/raft_group_backup/exporting/worker.rs)
+in the same source file's `mod tests`; avoid separate test directories or path
+redirects.
+DSLs accept existing runtime objects and use their state; they must not depend
+on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_group_backup/testing/history.rs)
+is shared with native BR through `testexport`, following production dependencies.
+Keep wire-format expectations and the MVCC oracle independent of history construction.
+Before running tests after harness changes, repeat the dependency and redundancy
+review until a complete pass finds no further extraction or reuse to perform.
+
 Tests and references to keep handy.
 - `tests/rfstore/mod.rs` for rfstore specific tests.
 - `tests/cloud_engine` suites for integration flows.

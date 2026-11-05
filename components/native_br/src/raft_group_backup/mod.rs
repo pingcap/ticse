@@ -11,6 +11,8 @@ mod restore;
 mod segment_trace;
 mod source;
 mod stats;
+#[cfg(test)]
+mod testing;
 
 pub use client::{RaftGroupBackupClient, RaftGroupBackupClientConfig};
 pub(crate) use manifest::backup_name;

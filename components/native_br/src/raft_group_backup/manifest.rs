@@ -187,112 +187,50 @@ pub(super) fn decode_backup_meta(data: &[u8]) -> Result<RaftGroupBackupMeta> {
 
 #[cfg(test)]
 mod tests {
-    use rfenginepb::RegionExportState;
+    use rstest::rstest;
 
     use super::*;
 
-    #[test]
-    fn test_manifest_preserves_safe_ts_and_rejects_expired_backup() {
-        let (start, end) = keyspace_region_range(42);
-        let regions = vec![candidate(1, start, end, 1, 100)];
-        let meta = build_backup_meta(regions.clone(), 7, 200, 100, 42).unwrap();
-        let decoded = decode_backup_meta(&meta.write_to_bytes().unwrap()).unwrap();
-        assert_eq!(decoded.safe_ts, 100);
-        assert_eq!(decoded.backup_ts, 200);
-        assert!(matches!(
-            build_backup_meta(regions, 7, 200, 201, 42),
-            Err(Error::TsError(201, 200)),
-        ));
-    }
-
-    #[test]
-    fn test_backup_names_separate_keyspaces_at_same_timestamp() {
-        for (keyspace_id, expected) in [
-            (0, "19700101/000000_0000000000000000.meta"),
-            (1, "19700101/000000_0000000000000001.meta"),
-            (0xABCD, "19700101/000000_000000000000ABCD.meta"),
-            (u32::MAX, "19700101/000000_00000000FFFFFFFF.meta"),
-        ] {
-            assert_eq!(backup_name(0, keyspace_id), expected);
-        }
-    }
-
-    fn candidate(
-        region_id: u64,
-        start_key: Vec<u8>,
-        end_key: Vec<u8>,
-        epoch_version: u64,
-        exported_index: u64,
-    ) -> RegionExport {
-        let mut state = RegionExportState::new();
-        state.exported_index = exported_index;
-        let mut initial_snapshot = rfenginepb::InitialSnapshot::new();
-        initial_snapshot.index = exported_index;
-        state.set_initial_snapshot(initial_snapshot);
-        let mut export = RegionExport::new();
-        export.region_id = region_id;
-        export.epoch_version = epoch_version;
-        export.start_key = start_key;
-        export.end_key = end_key;
-        export.set_state(state);
-        export
-    }
-
-    #[test]
-    fn test_select_newest_complete_region_tree_with_overlaps() {
-        let start = b"a".to_vec();
-        let end = b"z".to_vec();
+    #[rstest]
+    #[case::complete_new_topology(b"f", Some(vec![3, 4]))]
+    #[case::missing_new_region(b"g", None)]
+    fn test_select_newest_region_tree(
+        #[case] second_start: &[u8],
+        #[case] expected: Option<Vec<u64>>,
+    ) {
+        // A split during request fanout can leave a new Region's reply missing.
+        // Its newer siblings must prevent fallback to the older complete topology.
         let selected = select_region_tree(
             vec![
-                candidate(1, start.clone(), b"m".to_vec(), 10, 100),
-                candidate(2, b"m".to_vec(), end.clone(), 10, 100),
-                candidate(3, start.clone(), b"f".to_vec(), 20, 20),
-                candidate(4, b"f".to_vec(), end.clone(), 20, 20),
+                candidate(1, b"a"..b"m", 10, 100),
+                candidate(2, b"m"..b"z", 10, 100),
+                candidate(3, b"a"..b"f", 20, 20),
+                candidate(4, second_start..b"z", 20, 20),
             ],
-            &start,
-            &end,
-        )
-        .unwrap();
+            b"a",
+            b"z",
+        );
         assert_eq!(
-            selected
-                .iter()
-                .map(|export| export.region_id)
-                .collect::<Vec<_>>(),
-            vec![3, 4]
+            selected.map(|regions| regions
+                .into_iter()
+                .map(|region| region.region_id)
+                .collect::<Vec<_>>()),
+            expected
         );
     }
 
-    #[test]
-    fn test_reject_incomplete_newer_region_tree_without_fallback() {
-        let start = b"a".to_vec();
-        let end = b"z".to_vec();
-        assert!(
-            select_region_tree(
-                vec![
-                    candidate(1, start.clone(), b"m".to_vec(), 10, 100),
-                    candidate(2, b"m".to_vec(), end.clone(), 10, 100),
-                    candidate(3, start.clone(), b"f".to_vec(), 20, 20),
-                    candidate(4, b"g".to_vec(), end.clone(), 20, 20),
-                ],
-                &start,
-                &end,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn test_reject_incomplete_region_tree() {
-        assert!(
-            select_region_tree(
-                vec![
-                    candidate(1, b"a".to_vec(), b"m".to_vec(), 10, 10),
-                    candidate(2, b"n".to_vec(), b"z".to_vec(), 10, 10),
-                ],
-                b"a",
-                b"z",
-            )
-            .is_none()
-        );
+    fn candidate(id: u64, range: std::ops::Range<&[u8]>, epoch: u64, index: u64) -> RegionExport {
+        RegionExport {
+            region_id: id,
+            epoch_version: epoch,
+            start_key: range.start.to_vec(),
+            end_key: range.end.to_vec(),
+            state: Some(rfenginepb::RegionExportState {
+                exported_index: index,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
     }
 }

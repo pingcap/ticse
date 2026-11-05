@@ -4291,7 +4291,7 @@ mod tests {
             .enumerate()
             .map(|(offset, (enabled, ..))| {
                 (
-                    exporting::new_test_control_request(&meta, *enabled),
+                    exporting::control_request(&meta, *enabled),
                     41 + offset as u64,
                 )
             })

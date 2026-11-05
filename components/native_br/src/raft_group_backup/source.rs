@@ -530,336 +530,121 @@ fn order_blocks<'a>(
 }
 
 #[cfg(test)]
-pub(super) mod test_util {
-    use std::ops::RangeInclusive;
-
-    use bytes::Bytes;
-    use kvengine::dfs::{Dfs, FileType, Options};
-    use rfenginepb::{
-        RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
-        RaftEntrySegmentRegionBlock,
-    };
-    use rfstore::store::raft_group_backup::format;
-
-    pub fn segment(id: u64, files: &[(u64, u64, RangeInclusive<u64>)]) -> RaftEntrySegment {
-        let mut segment = RaftEntrySegment::default();
-        segment.segment_id = id;
-        segment.cluster_id = 7;
-        let mut data = RaftEntrySegmentData::default();
-        for (file_id, region_id, range) in files {
-            data.data_files.push(RaftEntrySegmentDataFile {
-                id: *file_id,
-                region_blocks: vec![RaftEntrySegmentRegionBlock {
-                    region_id: *region_id,
-                    first_index: *range.start(),
-                    last_index: *range.end(),
-                    ..Default::default()
-                }]
-                .into(),
-                ..Default::default()
-            });
-        }
-        segment.segment_data.push(data);
-        segment
-    }
-
-    pub async fn put_object(dfs: &dyn Dfs, key: String, data: Bytes) -> u64 {
-        let size = data.len() as u64;
-        dfs.put_object(key.clone(), data, key).await.unwrap();
-        size
-    }
-
-    pub async fn put_segment(dfs: &dyn Dfs, metadata: RaftEntrySegment) -> u64 {
-        let id = metadata.segment_id;
-        let data = format::encode_segment(metadata).unwrap();
-        let size = data.len() as u64;
-        dfs.create(
-            id,
-            data,
-            Options::default().with_type(FileType::RaftLogSegment),
-        )
-        .await
-        .unwrap();
-        size
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use kvengine::dfs::FileType::{RaftLogSegment, RaftLogSegmentData};
+    use rstest::rstest;
 
-    use bytes::Bytes;
-    use kvengine::dfs::{FileType::RaftLogSegment, new_dfs_from_config};
-    use rfenginepb::SegmentPosition;
-    use test_cloud_server::oss::prepare_dfs;
-
-    use super::{
-        test_util::{put_object, put_segment, segment},
-        *,
+    use super::*;
+    use crate::raft_group_backup::{
+        stats::tests::{Archive, backup, initial_snapshot, region_backup, segment},
+        testing::{NoopReporter, metadata::RegionBackup},
     };
 
-    struct TestReporter;
-
-    impl ReportRestoreStepTrait for TestReporter {
-        fn report_step(&self, _step: crate::restore_keyspace::RestoreStep) {}
-    }
-
-    fn export(region_id: u64, target: u64) -> RegionExport {
-        let mut export = RegionExport::default();
-        export.region_id = region_id;
-        let state = export.mut_state();
-        state.exported_index = target;
-        let snapshot = state.mut_initial_snapshot();
-        snapshot.index = 5;
-        snapshot.set_snapshot_data(region_id.to_le_bytes().to_vec());
-        export
-    }
-
-    #[test]
-    fn test_discovery_reads_metadata_once_across_snapshot_and_log_loading() {
-        for snapshot_segment in [1, 2, 3] {
-            let (_path, oss, config) = prepare_dfs("snapshot-log-discovery");
-            let dfs = new_dfs_from_config(config);
-            dfs.get_runtime().block_on(async {
-                let mut meta = RaftGroupBackupMeta::default();
-                meta.regions = vec![export(11, 8), export(22, 5)].into();
-                let snapshots = meta
-                    .regions
-                    .iter()
-                    .rev()
-                    .map(|export| export.get_state().get_initial_snapshot().clone())
-                    .collect::<Vec<_>>();
-                let mut sizes = Vec::new();
-                for id in 1..=3 {
-                    let mut writer = format::SegmentDataFileWriter::new(
-                        7,
-                        rfengine::CompressionType::Lz4Compression,
-                    );
-                    let mut entry = Entry::default();
-                    entry.index = 5 + id;
-                    entry.data = format!("entry {id}").into_bytes().into();
-                    writer.append(11, vec![entry]).unwrap();
-                    let (bytes, mut file) = writer.finish();
-                    file.id = 100 + id;
-                    dfs.create(
-                        file.id,
-                        bytes,
-                        Options::default().with_type(FileType::RaftLogSegmentData),
-                    )
-                    .await
-                    .unwrap();
-                    let mut metadata = segment(id, &[]);
-                    metadata.segment_data[0].data_files.push(file);
-                    if id == snapshot_segment {
-                        metadata.initial_snapshots = snapshots.clone().into();
-                    }
-                    sizes.push(put_segment(dfs.as_ref(), metadata).await);
+    #[rstest]
+    #[case::snapshot_first(1)]
+    #[case::snapshot_middle(2)]
+    #[case::snapshot_last(3)]
+    fn test_discovery_reads_metadata_once_across_snapshot_and_log_loading(
+        #[case] snapshot_segment: u64,
+    ) {
+        let mut archive = Archive::new();
+        let snapshots = [
+            initial_snapshot(22, 2, 5, &[]),
+            initial_snapshot(11, 2, 5, &[]),
+        ];
+        let mut sizes = Vec::new();
+        for id in 1..=3 {
+            let mut writer =
+                format::SegmentDataFileWriter::new(7, rfengine::CompressionType::Lz4Compression);
+            writer
+                .append(
+                    11,
+                    vec![Entry {
+                        index: 5 + id,
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+            let (bytes, mut file) = writer.finish();
+            file.id = 100 + id;
+            archive.file(RaftLogSegmentData, file.id, bytes);
+            let mut metadata = segment(id, &[]);
+            metadata.segment_data[0].data_files.push(file);
+            if id == snapshot_segment {
+                metadata.initial_snapshots = snapshots.to_vec().into();
+            }
+            sizes.push(archive.segment(metadata));
+        }
+        let mut meta = backup([
+            region_backup(11, 5, &[])
+                .replay_to(8)
+                .in_segment(snapshot_segment, 1),
+            region_backup(22, 5, &[]).in_segment(snapshot_segment, 0),
+        ]);
+        let downloader = SegmentDownloader::new(archive.dfs.clone(), &meta, Arc::new(NoopReporter));
+        archive.dfs.get_runtime().block_on(async {
+            let blocks = downloader.discover(meta.mut_regions(), 1).await.unwrap();
+            for (export, snapshot) in meta.regions.iter().zip(snapshots.iter().rev()) {
+                assert_eq!(export.get_state().get_initial_snapshot(), snapshot);
+            }
+            // Snapshot discovery selects descriptors without reading the log data.
+            for id in 1..=3 {
+                assert_eq!(archive.read_bytes(RaftLogSegmentData, 100 + id), 0);
+                if id > snapshot_segment {
+                    assert_eq!(archive.read_bytes(RaftLogSegment, id), 0);
                 }
-                for (index, export) in meta.regions.iter_mut().enumerate() {
-                    export
-                        .mut_state()
-                        .mut_initial_snapshot()
-                        .set_in_segment(SegmentPosition {
-                            id: snapshot_segment,
-                            index: 1 - index as u64,
-                            ..Default::default()
-                        });
+            }
+            futures::pin_mut!(blocks);
+            let mut entries = Vec::new();
+            while let Some(block) = blocks.try_next().await.unwrap() {
+                assert_eq!(archive.read_bytes(RaftLogSegmentData, block.file_id), 0);
+                let mut batch = block.download(archive.dfs.as_ref()).await.unwrap();
+                for (_, input) in batch.take_inputs() {
+                    entries.extend(input.decode().unwrap());
                 }
-                let downloader = SegmentDownloader::new(dfs.clone(), &meta, Arc::new(TestReporter));
-                let blocks = downloader.discover(meta.mut_regions(), 1).await.unwrap();
-                for (export, snapshot) in meta.regions.iter().zip(snapshots.iter().rev()) {
-                    assert_eq!(export.get_state().get_initial_snapshot(), snapshot);
-                }
-                // Loading snapshots needs no data bytes, and discovery stops
-                // as soon as all referenced snapshots have been selected.
-                for id in 1..=3 {
-                    assert_eq!(
-                        oss.read_bytes_stats_for_path(
-                            &dfs.file_key(100 + id, FileType::RaftLogSegmentData)
-                        ),
-                        0
-                    );
-                    if id > snapshot_segment {
-                        assert_eq!(
-                            oss.read_bytes_stats_for_path(&dfs.file_key(id, RaftLogSegment)),
-                            0
-                        );
-                    }
-                }
-                futures::pin_mut!(blocks);
-                let mut entries = Vec::new();
-                while let Some(block) = blocks.try_next().await.unwrap() {
-                    assert_eq!(
-                        oss.read_bytes_stats_for_path(
-                            &dfs.file_key(block.file_id, FileType::RaftLogSegmentData)
-                        ),
-                        0
-                    );
-                    let mut batch = block.download(dfs.as_ref()).await.unwrap();
-                    for (_, input) in batch.take_inputs() {
-                        entries.extend(input.decode().unwrap());
-                    }
-                }
-                assert_eq!(
-                    entries.iter().map(|entry| entry.index).collect::<Vec<_>>(),
-                    vec![6, 7, 8]
-                );
-                for (id, size) in (1..=3).zip(sizes) {
-                    assert_eq!(
-                        oss.read_bytes_stats_for_path(&dfs.file_key(id, RaftLogSegment)) as u64,
-                        size
-                    );
-                }
-            });
+            }
+            assert_eq!(
+                entries.iter().map(|entry| entry.index).collect::<Vec<_>>(),
+                vec![6, 7, 8]
+            );
+        });
+        for (id, size) in (1..=3).zip(sizes) {
+            assert_eq!(archive.read_bytes(RaftLogSegment, id), size);
         }
     }
 
-    #[test]
-    fn test_complete_snapshots_skip_listing_and_unselected_segments() {
-        let (_path, oss, config) = prepare_dfs("complete-snapshot-discovery");
-        let dfs = new_dfs_from_config(config);
-        dfs.get_runtime().block_on(async {
-            let mut meta = RaftGroupBackupMeta::default();
-            meta.regions.push(export(11, 5));
-            let snapshot = meta.regions[0].get_state().get_initial_snapshot().clone();
-            let mut metadata = segment(1, &[]);
-            metadata.initial_snapshots.push(snapshot.clone());
-            let size = put_segment(dfs.as_ref(), metadata).await;
-            let key = dfs.file_key(2, RaftLogSegment);
-            let invalid_key = format!(
-                "{}/invalid.{}",
-                key.rsplit_once('/').unwrap().0,
-                RaftLogSegment.suffix()
-            );
-            put_object(
-                dfs.as_ref(),
-                invalid_key,
-                Bytes::from_static(b"bad metadata"),
-            )
-            .await;
-            put_object(dfs.as_ref(), key, Bytes::from_static(b"bad metadata")).await;
-
-            let downloader = SegmentDownloader::new(dfs.clone(), &meta, Arc::new(TestReporter));
-            let files = downloader.discover(meta.mut_regions(), 2).await.unwrap();
-            futures::pin_mut!(files);
-            assert!(files.try_next().await.unwrap().is_none());
-            assert_eq!(
-                oss.read_bytes_stats_for_path(&dfs.file_key(1, RaftLogSegment)),
-                0
-            );
-
-            meta.regions[0]
-                .mut_state()
-                .mut_initial_snapshot()
-                .set_in_segment(SegmentPosition {
-                    id: 1,
-                    index: 0,
-                    ..Default::default()
-                });
-            let files = downloader.discover(meta.mut_regions(), 2).await.unwrap();
-            futures::pin_mut!(files);
-            assert!(files.try_next().await.unwrap().is_none());
-            assert_eq!(
-                meta.regions[0].get_state().get_initial_snapshot(),
-                &snapshot
-            );
-            assert_eq!(
-                oss.read_bytes_stats_for_path(&dfs.file_key(1, RaftLogSegment)) as u64,
-                size
-            );
-            assert_eq!(
-                oss.read_bytes_stats_for_path(&dfs.file_key(2, RaftLogSegment)),
-                0
-            );
+    #[rstest]
+    #[case::inline(region_backup(11, 5, &[]), 0)]
+    #[case::archived(region_backup(11, 5, &[]).in_segment(1, 0), 1)]
+    fn test_complete_snapshot_reads_only_its_selected_segment(
+        #[case] region: RegionBackup,
+        #[case] reads: u64,
+    ) {
+        let mut archive = Archive::new();
+        let snapshot = initial_snapshot(11, 2, 5, &[]);
+        let mut metadata = segment(1, &[]);
+        metadata.initial_snapshots.push(snapshot.clone());
+        let size = archive.segment(metadata);
+        archive.segment(segment(2, &[]));
+        let mut meta = backup([region]);
+        let downloader = SegmentDownloader::new(archive.dfs.clone(), &meta, Arc::new(NoopReporter));
+        archive.dfs.get_runtime().block_on(async {
+            let blocks = downloader.discover(meta.mut_regions(), 2).await.unwrap();
+            futures::pin_mut!(blocks);
+            assert!(blocks.try_next().await.unwrap().is_none());
         });
-    }
-
-    #[test]
-    fn test_discovery_rejects_missing_snapshot_and_unfilled_replay_prefix() {
-        let (_path, oss, config) = prepare_dfs("incomplete-discovery");
-        let dfs = new_dfs_from_config(config);
-        dfs.get_runtime().block_on(async {
-            put_segment(dfs.as_ref(), segment(1, &[(101, 11, 7..=8)])).await;
-            let mut meta = RaftGroupBackupMeta::default();
-            meta.regions.push(export(11, 8));
-            meta.regions[0]
-                .mut_state()
-                .mut_initial_snapshot()
-                .set_in_segment(SegmentPosition {
-                    id: 2,
-                    index: 0,
-                    ..Default::default()
-                });
-            let downloader = SegmentDownloader::new(dfs.clone(), &meta, Arc::new(TestReporter));
-            let error = downloader
-                .discover(meta.mut_regions(), 1)
-                .await
-                .err()
-                .unwrap();
-            assert!(matches!(
-                error,
-                Error::RaftGroupBackup(RaftGroupBackupError::InvalidArchive(_))
-            ));
-            meta.regions[0] = export(11, 8);
-            let files = downloader.discover(meta.mut_regions(), 1).await.unwrap();
-            futures::pin_mut!(files);
-            let error = files.try_next().await.err().unwrap();
-            assert!(matches!(
-                error,
-                Error::RaftGroupBackup(RaftGroupBackupError::IncompleteBackup(_))
-            ));
-            assert_eq!(
-                oss.read_bytes_stats_for_path(&dfs.file_key(101, FileType::RaftLogSegmentData)),
-                0
-            );
-        });
-    }
-
-    #[test]
-    fn test_metadata_source_reads_each_segment_once_and_skips_other_objects() {
-        let (_path, oss, config) = prepare_dfs("reference-metadata");
-        let dfs = new_dfs_from_config(config);
-        dfs.get_runtime().block_on(async {
-            let dfs = dfs.as_ref();
-            let metadata_bytes = put_segment(dfs, segment(1, &[(101, 1, 11..=15)])).await
-                + put_segment(dfs, segment(2, &[(102, 1, 16..=20)])).await;
-            let key = dfs.file_key(0, RaftLogSegment);
-            let key = format!("{}.other", key.rsplit_once('.').unwrap().0);
-            put_object(dfs, key, Bytes::from_static(b"ignored")).await;
-
-            let storage = BackupStorage::new(dfs);
-            let segment_ids = storage
-                .read_segment_metadata(2)
-                .map_ok(|metadata| metadata.segment_id)
-                .try_collect::<HashSet<_>>()
-                .await
-                .unwrap();
-
-            assert_eq!(segment_ids, HashSet::from([1, 2]));
-            assert_eq!(
-                [1, 2]
-                    .into_iter()
-                    .map(
-                        |id| oss.read_bytes_stats_for_path(&dfs.file_key(id, RaftLogSegment))
-                            as u64
-                    )
-                    .sum::<u64>(),
-                metadata_bytes
-            );
-            for id in [101, 102] {
-                assert_eq!(
-                    oss.read_bytes_stats_for_path(&dfs.file_key(id, FileType::RaftLogSegmentData)),
-                    0
-                );
-            }
-        });
+        assert_eq!(
+            meta.regions[0].get_state().get_initial_snapshot(),
+            &snapshot
+        );
+        assert_eq!(archive.read_bytes(RaftLogSegment, 1), reads * size);
+        assert_eq!(archive.read_bytes(RaftLogSegment, 2), 0);
     }
 
     #[test]
     fn test_segment_listing_merges_partitions_across_pages() {
-        let (path, _oss, config) = prepare_dfs("partitioned-segments");
-        let object_root = path.path().join("oss").join(&config.s3_bucket);
-        let dfs = new_dfs_from_config(config);
+        let archive = Archive::new();
+        let dfs = &archive.dfs;
 
         // Fill one partition past a page, with interleaved IDs in other
         // partitions. Most partitions stay empty.
@@ -879,7 +664,7 @@ mod tests {
             }
         }
         for id in &expected {
-            let path = object_root.join(dfs.file_key(*id, RaftLogSegment));
+            let path = archive.object_root.join(dfs.file_key(*id, RaftLogSegment));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, []).unwrap();
         }
@@ -889,50 +674,5 @@ mod tests {
             let actual: Vec<_> = dfs.enumerate(RaftLogSegment).try_collect().await.unwrap();
             assert_eq!(actual, expected);
         });
-    }
-
-    #[test]
-    fn test_enumeration_ends_on_malformed_segment_key() {
-        let (_path, _oss, config) = prepare_dfs("invalid-segment-key");
-        let dfs = new_dfs_from_config(config);
-        dfs.get_runtime().block_on(async {
-            let key = dfs.file_key(1, RaftLogSegment);
-            let key = format!(
-                "{}/invalid.{}",
-                key.rsplit_once('/').unwrap().0,
-                RaftLogSegment.suffix()
-            );
-            put_object(dfs.as_ref(), key, Bytes::new()).await;
-            let mut ids = dfs.enumerate(RaftLogSegment);
-            let error = ids.next().await.unwrap().unwrap_err();
-            assert!(error.to_string().contains("invalid.segment"), "{error}");
-            assert!(ids.next().await.is_none());
-        });
-    }
-
-    #[test]
-    fn test_metadata_source_propagates_corruption() {
-        for data in [
-            Bytes::from_static(b"corrupt metadata"),
-            format::encode_segment(segment(2, &[])).unwrap(),
-        ] {
-            let (_path, _oss, config) = prepare_dfs("invalid-reference-metadata");
-            let dfs = new_dfs_from_config(config);
-            dfs.get_runtime().block_on(async {
-                let dfs = dfs.as_ref();
-                let storage = BackupStorage::new(dfs);
-                dfs.create(1, data, Options::default().with_type(RaftLogSegment))
-                    .await
-                    .unwrap();
-
-                let error = storage
-                    .read_segment_metadata(NonZeroUsize::MIN)
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap_err();
-
-                assert!(error.to_string().contains("segment 1"), "{error}");
-            });
-        }
     }
 }

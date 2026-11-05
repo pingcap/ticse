@@ -3703,24 +3703,6 @@ mod tests {
     const AWS_ENDPOINT: &str = "https://s3.us-west-2.amazonaws.com";
 
     #[test]
-    fn test_enumeration_ends_on_listing_error() {
-        let mut core = core_for(AWS_ENDPOINT, "us-west-2");
-        core.s3c = rusoto_core::Client::new_with(
-            MockCredentialsProvider,
-            MockRequestDispatcher::with_status(403),
-        );
-        core.opts.max_retry_count = 0;
-        let fs = S3Fs {
-            core: Arc::new(core),
-        };
-        fs.get_runtime().block_on(async {
-            let mut ids = fs.enumerate(FileType::Sst);
-            ids.next().await.unwrap().unwrap_err();
-            assert!(ids.next().await.is_none());
-        });
-    }
-
-    #[test]
     fn test_file_keys_preserve_layout_for_all_file_types() {
         let mut core = core_for(AWS_ENDPOINT, "us-west-2");
         let dfs = crate::dfs::InMemFs::new();

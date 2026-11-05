@@ -507,9 +507,9 @@ Important invariants:
 
 ### Raft-group backup and restore
 
-Raft-group backup tracks each Region's snapshot and committed Raft-log position
-independently of source Store layout. Stores batch publication. Architectural
-requirements for the replay/restore boundary:
+The [Raft-group backup developer guide](../../doc/features/raft_group_backup.md)
+covers Region snapshots, committed-log publication, and the shared restore
+pipeline. Architectural requirements for the replay/restore boundary:
 
 - Callers coordinate Raft-group backup directly through `native_br`, independently
   of cloud-worker HTTP tasks. [The client](src/raft_group_backup/client.rs) owns
@@ -1247,8 +1247,15 @@ Assess them by the data-loss, visibility, or resource-retention failures they
 detect; repeating internal rules and counters does not establish restore
 correctness. Exercise the durable producer/consumer boundary directly, keep
 case bodies focused on data history, and remove narrower cases subsumed by
-those paths. See the [snapshot fixtures](src/snapshot_test.rs) and
-[shared data oracle](../kvengine/src/test_engine.rs).
+those paths. Keep stateful DSLs directly under `raft_group_backup::testing`;
+keep unit cases and their fixtures in the same source file, inside `mod tests`.
+The [restore cases](src/raft_group_backup/restore.rs) supply scenario values and
+resources. The DSL accepts topology and the existing `RestoreContext`; its
+dependencies follow production layering. Replay uses rfstore's [history DSL](../rfstore/src/store/raft_group_backup/testing/history.rs)
+through `testexport`. Verify durable output with the independent
+[`SnapshotTestData::verify_snapshots`](../kvengine/src/test_engine.rs) oracle.
+Use complete archive objects and observed reads to test selection; missing or
+corrupt payloads need a concrete producer/consumer failure scenario.
 
 Suggested workflows:
 - `cargo test -p native_br` for unit tests.

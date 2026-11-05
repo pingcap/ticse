@@ -74,6 +74,8 @@ crc32c = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 proptest = { workspace = true }
 rand = { workspace = true }
+rfstore = { workspace = true, features = ["testexport"] }
+rstest = { workspace = true }
 test_cloud_server = { workspace = true }
 test_pd_client = { workspace = true }
 test_util = { workspace = true }

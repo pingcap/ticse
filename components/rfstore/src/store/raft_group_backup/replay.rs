@@ -561,21 +561,57 @@ mod tests {
     use kvengine::test_engine;
 
     use super::*;
-    use crate::store::peer_storage::decode_snap_data;
+    use crate::store::{
+        peer_storage::decode_snap_data,
+        raft_group_backup::{
+            exporting::open_raft, format::tests::entry, testing::history::History,
+        },
+    };
 
-    struct ReplayContextGuard;
+    #[test]
+    fn test_replay_applies_tail_and_records_final_term() {
+        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
 
-    impl Drop for ReplayContextGuard {
-        fn drop(&mut self) {
-            destroy_replay_context();
-        }
-    }
+        let committed = new_test_lock(b"committed", 20, b"committed value");
+        let pending = new_test_lock(b"pending", 40, b"pending value");
+        // Historical topology entries retain their positions without changing the
+        // Region.
+        let mut rollback = kvproto::raft_cmdpb::RaftCmdRequest::default();
+        rollback.mut_header().mut_region_epoch().version = 1;
+        rollback
+            .mut_admin_request()
+            .set_cmd_type(kvproto::raft_cmdpb::AdminCmdType::RollbackMerge);
+        rollback.mut_admin_request().mut_rollback_merge().commit = 1;
+        let mut topology = entry(6, 4, b"");
+        topology.context = crate::store::peer::ProposalContext::PRE_PROCESS
+            .to_vec()
+            .into();
+        topology.data = rollback.write_to_bytes().unwrap().into();
+        let (_, mut history) = History::new(&crate::store::initial_region(1, 1, 1), 1, 3)
+            .put(b"k", b"old value", 1..11)
+            .lock(&committed)
+            .commit(b"committed", 30)
+            .put(b"k", b"new value", 4..14)
+            .lock(&pending)
+            .into_entries();
+        history.push(topology);
+        let mut expected = SnapshotTestData::default();
+        expected.put(b"k", 11, b"old value");
+        expected.put(b"k", 14, b"new value");
+        expected.put(b"committed", 30, b"committed value");
+        expected.lock(b"pending", &pending.to_bytes());
 
-    fn empty_entry(index: u64, term: u64) -> eraftpb::Entry {
-        let mut entry = eraftpb::Entry::default();
-        entry.index = index;
-        entry.term = term;
-        entry
+        let (engine, mut replayer, shard) = replay_fixture(6);
+        let raft_dir = tempfile::tempdir().unwrap();
+        init_replay_context(engine.engine.clone(), open_raft(raft_dir.path()));
+        tikv_util::defer!(destroy_replay_context());
+        replayer.replay_entries(history).unwrap();
+        assert_eq!(replayer.consumed_index(), 6);
+        let snapshot = replayer.snapshot();
+        let (_, metadata) = decode_snap_data(snapshot.get_snapshot_data()).unwrap();
+        let meta = ShardMeta::new(engine.get_engine_id(), &metadata);
+        assert_eq!(meta.get_property(TERM_KEY).unwrap().get_u64_le(), 4);
+        expected.verify(&engine, &[shard.id]);
     }
 
     fn replay_fixture(exported_index: u64) -> (test_engine::TestEngine, Replayer, Arc<Shard>) {
@@ -596,79 +632,5 @@ mod tests {
         meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
         let replayer = Replayer::new(&engine, region, shard.clone(), meta, exported_index).unwrap();
         (test_engine, replayer, shard)
-    }
-
-    fn custom_entry(
-        index: u64,
-        kind: rlog::CustomRaftLogType,
-        build: impl FnOnce(&mut rlog::CustomBuilder),
-    ) -> eraftpb::Entry {
-        let mut builder = rlog::CustomBuilder::new();
-        builder.set_type(kind);
-        build(&mut builder);
-        let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
-        request.mut_header().mut_region_epoch().set_version(1);
-        request.set_custom_request(builder.build());
-        let mut entry = empty_entry(index, 3);
-        entry.set_data(request.write_to_bytes().unwrap().into());
-        entry
-    }
-
-    #[test]
-    fn test_replay_applies_tail_and_records_final_term() {
-        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
-        use rlog::CustomRaftLogType::{Commit, OnePc, Prewrite};
-
-        let committed = new_test_lock(b"committed", 20, b"committed value");
-        let pending = new_test_lock(b"pending", 40, b"pending value");
-        // Historical topology entries retain their positions without changing the
-        // Region.
-        let mut rollback = kvproto::raft_cmdpb::RaftCmdRequest::default();
-        rollback.mut_header().mut_region_epoch().version = 1;
-        rollback
-            .mut_admin_request()
-            .set_cmd_type(kvproto::raft_cmdpb::AdminCmdType::RollbackMerge);
-        rollback.mut_admin_request().mut_rollback_merge().commit = 1;
-        let mut topology = empty_entry(6, 4);
-        topology.context = crate::store::peer::ProposalContext::PRE_PROCESS
-            .to_vec()
-            .into();
-        topology.data = rollback.write_to_bytes().unwrap().into();
-        let history = [
-            custom_entry(1, OnePc, |log| {
-                log.append_one_pc(b"k", b"old value", false, false, 1, 11)
-            }),
-            custom_entry(2, Prewrite, |log| {
-                log.append_lock(b"committed", &committed.to_bytes())
-            }),
-            custom_entry(3, Commit, |log| log.append_commit(b"committed", 30)),
-            custom_entry(4, OnePc, |log| {
-                log.append_one_pc(b"k", b"new value", false, false, 4, 14)
-            }),
-            custom_entry(5, Prewrite, |log| {
-                log.append_lock(b"pending", &pending.to_bytes())
-            }),
-            topology,
-        ];
-        let mut expected = SnapshotTestData::default();
-        expected.put(b"k", 11, b"old value");
-        expected.put(b"k", 14, b"new value");
-        expected.put(b"committed", 30, b"committed value");
-        expected.lock(b"pending", &pending.to_bytes());
-
-        let (engine, mut replayer, shard) = replay_fixture(6);
-        let raft_dir = tempfile::tempdir().unwrap();
-        let mut config = rfengine::RfEngineConfig::default();
-        config.disable_compaction = true;
-        let raft = rfengine::RfEngine::open(raft_dir.path(), &config, None, None).unwrap();
-        init_replay_context(engine.engine.clone(), raft);
-        let _ctx = ReplayContextGuard;
-        replayer.replay_entries(history.into()).unwrap();
-        assert_eq!(replayer.consumed_index(), 6);
-        let snapshot = replayer.snapshot();
-        let (_, metadata) = decode_snap_data(snapshot.get_snapshot_data()).unwrap();
-        let meta = ShardMeta::new(engine.get_engine_id(), &metadata);
-        assert_eq!(meta.get_property(TERM_KEY).unwrap().get_u64_le(), 4);
-        expected.verify(&engine, &[shard.id]);
     }
 }

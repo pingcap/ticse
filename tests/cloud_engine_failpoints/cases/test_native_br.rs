@@ -1129,16 +1129,13 @@ fn test_worker_reconciles_raft_group_backup_config() {
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
-    let (temp_dir, _oss, dfs_config) = prepare_dfs("raft_group_backup_config_");
     let nodes = alloc_node_id_vec(3);
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
-        conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.raft_store.enable_inner_key_offset = true;
     })
-    .pd(pd_wrapper)
-    .build();
+    .pd_server_cnt(1)
+    .build_ext();
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -1189,7 +1186,7 @@ fn test_worker_reconciles_raft_group_backup_config() {
             .unwrap();
     }
 
-    let dfs = new_dfs_from_config(dfs_config);
+    let dfs = cluster.get_dfs().unwrap();
     let manifest_prefix = format!("{}/raft_group_backup/", dfs.get_prefix());
     let backups = |keyspace: u32| {
         let suffix = format!("_{keyspace:016X}.meta");
@@ -1231,7 +1228,7 @@ fn test_worker_reconciles_raft_group_backup_config() {
     );
     let mut config = cluster.tikv_worker_configs()[&worker_id].clone();
     config.raft_group_backup = vec![policy(1, 2), policy(2, 0)];
-    let path = temp_dir.path().join("worker.toml");
+    let path = cluster.path().join("worker.toml");
     let write_config = |config: &cloud_worker::Config| {
         let next = path.with_extension("next");
         std::fs::write(&next, toml::to_string(config).unwrap()).unwrap();
@@ -1352,8 +1349,13 @@ fn test_worker_reconciles_raft_group_backup_config() {
     worker.shutdown();
 }
 
-#[test]
-fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
+#[rstest::rstest]
+#[case::reuse_snapshot([false, false])]
+#[case::force_snapshot([true, true])]
+#[case::refresh_after_log_tail([false, true])]
+fn test_raft_group_backup_publishes_once_per_store_for_all_regions(
+    #[case] snapshot_schedule: [bool; 2],
+) {
     const SOURCE_KEYSPACE_ID: u32 = 1;
     const TARGET_KEYSPACE_ID: u32 = 2;
     const DATA_LEN: usize = 90;
@@ -1362,17 +1364,14 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("raft_group_backup_batch_");
     let nodes = alloc_node_id_vec(3);
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
-        conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.raft_store.enable_inner_key_offset = true;
         conf.raft_store.raft_log_export_segment_size = ReadableSize::gb(1);
     })
-    .pd(pd_wrapper)
-    .build();
+    .pd_server_cnt(1)
+    .build_ext();
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -1417,6 +1416,7 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
         },
     )
     .unwrap();
+    let dfs_config = cluster.get_node_config(nodes[0]).dfs.clone();
     let mut backup_worker = native_br::backup_worker::BackupWorker::new(
         backup::BackupConfig {
             dfs: dfs_config.clone(),
@@ -1476,7 +1476,7 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
             assert_eq!(export.end_key, encode_bytes(&region.raw_end));
         }
     });
-    let dfs = new_dfs_from_config(dfs_config.clone());
+    let dfs = cluster.get_dfs().unwrap();
     let read_segments = || {
         block_on(
             native_br::raft_group_backup::BackupStorage::new(dfs.as_ref())
@@ -1495,7 +1495,8 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions() {
     // backups for independent restore verification.
     for round in 1..=BACKUP_ROUNDS {
         client.put_kv(0..DATA_LEN, &source_key, |_| vec![round; 64]);
-        let force_generate_initial_snapshot = rand::thread_rng().gen_bool(0.5);
+        let force_generate_initial_snapshot =
+            snapshot_schedule[(round as usize - 1) % snapshot_schedule.len()];
         let backup = runtime
             .block_on(
                 backup_worker

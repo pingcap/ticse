@@ -6421,6 +6421,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rstest",
  "schema",
  "security",
  "serde",

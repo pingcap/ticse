@@ -124,11 +124,11 @@ pub fn prepare_export_control(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn request(meta: &ShardMeta, index: u64, enabled: bool) -> (kvenginepb::ChangeSet, bool) {
-        let mut cs = super::super::new_test_control_request(meta, enabled);
+        let mut cs = control_request(meta, enabled);
         let changed = prepare_export_control(&mut cs, meta, index);
         cs.sequence = index;
         (cs, changed)
@@ -169,5 +169,19 @@ mod tests {
             assert_eq!(Control::from_meta(&meta), running);
         }
         assert_eq!(running.merge((103, 17), &running, (209, 29), 61), running);
+    }
+    /// Builds an unresolved control command for preprocessing and apply tests.
+    pub fn control_request(meta: &kvengine::ShardMeta, enabled: bool) -> kvenginepb::ChangeSet {
+        let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+        cs.property_key = EXPORT_CONTROL_KEY.to_owned();
+        cs.property_value = Control {
+            current: if enabled {
+                Mode::Running
+            } else {
+                Mode::Stopped { error: None }
+            },
+        }
+        .encode();
+        cs
     }
 }

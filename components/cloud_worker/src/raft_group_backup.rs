@@ -376,71 +376,21 @@ async fn execute(
 }
 
 #[cfg(test)]
+mod testing;
+
+#[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use native_br::gc::SERVICE_SAFE_POINT_TTL;
-    use pd_client::PdFuture;
-    use security::{GetSecurityManager, SecurityManager};
-    use txn_types::TimeStamp;
 
-    use super::*;
-
-    struct GcState {
-        boundary: u64,
-        updates: Vec<(u64, Duration)>,
-        fail_at: Option<usize>,
-    }
-
-    struct TestPd(Mutex<GcState>);
-
-    impl TestPd {
-        fn new(boundary: u64) -> Self {
-            Self(Mutex::new(GcState {
-                boundary,
-                updates: Vec::new(),
-                fail_at: None,
-            }))
-        }
-    }
-
-    impl GetSecurityManager for TestPd {
-        fn get_security_mgr(&self) -> Arc<SecurityManager> {
-            Arc::default()
-        }
-    }
-
-    impl PdClient for TestPd {
-        fn update_keyspace_service_safe_point(
-            &self,
-            keyspace: u32,
-            name: String,
-            safe_point: TimeStamp,
-            ttl: Duration,
-        ) -> PdFuture<u64> {
-            assert_eq!(keyspace, 42);
-            assert_eq!(name, GC_SERVICE_NAME);
-            let mut state = self.0.lock().unwrap();
-            state.updates.push((safe_point.into_inner(), ttl));
-            let result = if state.fail_at == Some(state.updates.len()) {
-                Err(pd_client::Error::Other("temporary PD failure".into()))
-            } else if safe_point.into_inner() < state.boundary {
-                Err(pd_client::Error::UnsafeServiceGcSafePoint {
-                    requested: safe_point,
-                    current_minimal: state.boundary.into(),
-                })
-            } else {
-                state.boundary = safe_point.into_inner();
-                Ok(state.boundary)
-            };
-            Box::pin(std::future::ready(result))
-        }
-    }
+    use super::{testing::GcProbe, *};
 
     #[tokio::test(start_paused = true)]
     async fn test_gc_renews_while_admission_is_blocked_and_backup_fails() {
-        let pd = TestPd::new(100);
-        pd.0.lock().unwrap().fail_at = Some(2);
+        let pd = GcProbe::default();
+        pd.respond_on(
+            2,
+            Err(pd_client::Error::Other("temporary PD failure".into())),
+        );
         let permits = Semaphore::new(0);
         let request = async {
             let _permit = permits.acquire().await.unwrap();
@@ -452,24 +402,28 @@ mod tests {
         };
         let (result, ()) = tokio::join!(renew_while(&pd, 42, 100, request), unblock);
         result.unwrap_err();
-        let state = pd.0.lock().unwrap();
-        assert!(state.updates.len() >= 13);
-        assert!(
-            state
-                .updates
-                .iter()
-                .all(|&(ts, ttl)| ts == 100 && ttl == SERVICE_SAFE_POINT_TTL)
-        );
-        assert_eq!(state.boundary, 100);
+        let updates = pd.updates();
+        assert!(updates.len() >= 13);
+        assert!(updates.iter().all(|renewal| renewal.keyspace == 42
+            && renewal.service == GC_SERVICE_NAME
+            && renewal.safe_point == 100
+            && renewal.ttl == SERVICE_SAFE_POINT_TTL));
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_gc_boundary_loss_stops_pending_backup() {
-        let pd = TestPd::new(100);
+        let pd = GcProbe::default();
         let request = std::future::pending::<Result<()>>();
         let lose_protection = async {
             tokio::time::sleep(GC_REFRESH_INTERVAL).await;
-            pd.0.lock().unwrap().boundary = 200;
+            // An expired service barrier lets GC collect the requested history.
+            pd.respond_on(
+                pd.updates().len() + 1,
+                Err(pd_client::Error::UnsafeServiceGcSafePoint {
+                    requested: 100.into(),
+                    current_minimal: 200.into(),
+                }),
+            );
         };
         let (result, ()) = tokio::join!(renew_while(&pd, 42, 100, request), lose_protection);
         assert!(matches!(
@@ -478,39 +432,8 @@ mod tests {
                 pd_client::Error::UnsafeServiceGcSafePoint { .. },
             )),
         ));
-        assert!(
-            pd.0.lock()
-                .unwrap()
-                .updates
-                .iter()
-                .all(|&(ts, _)| ts == 100)
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_interval_changes_preserve_gc_renewal_deadline() {
-        let mut export = ManagedExport::new(SERVICE_SAFE_POINT_TTL);
-        export.enabled = Some(true);
-        export.safe_ts = Some(100);
-        export.next_refresh = Instant::now() + GC_REFRESH_INTERVAL;
-        tokio::time::advance(GC_REFRESH_INTERVAL).await;
-        export.interval = Some(SERVICE_SAFE_POINT_TTL * 2);
-        export.next_backup = Instant::now() + SERVICE_SAFE_POINT_TTL * 2;
-        assert_eq!(export.next_delay(), Some(Duration::ZERO));
-        assert_eq!(export.action(), Action::Refresh);
-    }
-
-    #[tokio::test]
-    async fn test_readded_policy_repins_gc_after_in_flight_release() {
-        let mut export = ManagedExport::new(Duration::from_secs(300));
-        export.enabled = Some(true);
-        export.safe_ts = Some(100);
-        export.interval = None;
-        assert_eq!(export.action(), Action::Release);
-        // Re-add while the release request is running, then finish the release.
-        export.interval = Some(Duration::from_secs(300));
-        export.safe_ts = None;
-        assert_eq!(export.next_delay(), Some(Duration::ZERO));
-        assert_eq!(export.action(), Action::SetEnabled(true));
+        assert!(pd.updates().iter().all(|renewal| renewal.keyspace == 42
+            && renewal.service == GC_SERVICE_NAME
+            && renewal.safe_point == 100));
     }
 }

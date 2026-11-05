@@ -1473,7 +1473,9 @@ Common symptoms and causes:
 --------------------------------------------------------------------------
 ## Testing and Validation
 
-The worker is covered by multiple test suites.
+Backup renewal timing tests use scripted RPC outcomes under a paused clock.
+The probe records TTLs without duplicating PD's GC model; worker configuration
+and backup/restore behavior are exercised through the cluster harness.
 Use targeted tests during iteration:
 
 - Remote coprocessor:

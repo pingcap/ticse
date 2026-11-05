@@ -23,8 +23,6 @@ pub mod raft_group_backup;
 mod region_scan;
 pub mod restore;
 pub mod restore_keyspace;
-#[cfg(test)]
-mod snapshot_test;
 mod tiflash;
 mod tikv;
 pub mod wal;

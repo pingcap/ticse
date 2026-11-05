@@ -19,8 +19,7 @@ use engine_traits::ObjectCache;
 use kvengine::dfs::{self, Dfs, new_dfs_from_config};
 use native_br::{
     backup::{self, BackupConfig},
-    backup_worker,
-    backup_worker::BackupWorker,
+    backup_worker::{self, BackupWorker},
     common::send_request_to_store,
     error::Error,
     limiter::ThroughputLimiter,
@@ -31,7 +30,6 @@ use native_br::{
 use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
 use rand::{Rng, seq::IteratorRandom};
 use rfengine::service_worker::DfsWorkerStatus;
-use rfenginepb::RaftGroupBackupMeta;
 use security::{GetSecurityManager, HttpClient, SecurityManager};
 use test_cloud_server::{
     client::ClusterClient,
@@ -41,7 +39,6 @@ use test_cloud_server::{
 use test_pd_client::TestPdClient;
 use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
-use txn_types::Key;
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, ON_DEMAND_BACKUP_COUNTER,
@@ -61,9 +58,13 @@ const ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100
 const MIN_RAFT_GROUP_BACKUPS: usize = 2;
 const MAX_RAFT_GROUP_BACKUPS: usize = 5;
 const RAFT_GROUP_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
+static ONLINE_SNAPSHOT_RESTORE_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+use rfenginepb::RaftGroupBackupMeta;
+use txn_types::Key;
+
 const RAFT_GROUP_BACKUP_INTERVAL: Duration = Duration::from_secs(2);
 const RAFT_GROUP_BACKUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
-static ONLINE_SNAPSHOT_RESTORE_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 async fn list_raft_group_backup_names(dfs: &dyn Dfs) -> dfs::Result<HashSet<String>> {
     let prefix = "raft_group_backup/";
@@ -86,7 +87,9 @@ async fn list_raft_group_backup_names(dfs: &dyn Dfs) -> dfs::Result<HashSet<Stri
     Ok(names)
 }
 
-pub(crate) fn create_periodic_raft_group_backups(
+/// Runs periodic publication until new manifests are available, stopping the
+/// worker on exit.
+pub fn create_periodic_raft_group_backups(
     runtime: &Runtime,
     backup_config: BackupConfig,
     pd_client: Arc<dyn PdClient>,
@@ -135,6 +138,7 @@ pub(crate) fn create_periodic_raft_group_backups(
         },
         Duration::from_secs(1),
     );
+    tikv_util::defer!(backup_worker.stop());
     let mut backups = HashMap::new();
     loop {
         if let Ok(names) = runtime.block_on(list_raft_group_backup_names(dfs)) {
@@ -156,7 +160,6 @@ pub(crate) fn create_periodic_raft_group_backups(
             }
         }
         if backups.len() >= min_backup_count {
-            backup_worker.stop();
             let mut backups = backups.into_iter().collect::<Vec<_>>();
             backups.sort_unstable_by(|(lhs_name, lhs_meta), (rhs_name, rhs_meta)| {
                 lhs_meta
@@ -167,7 +170,6 @@ pub(crate) fn create_periodic_raft_group_backups(
             return backups;
         }
         if start.saturating_elapsed() >= timeout {
-            backup_worker.stop();
             panic!(
                 "periodic raft-group backup for keyspace {} produced {} manifests within {:?}, expected at least {}",
                 keyspace_id,

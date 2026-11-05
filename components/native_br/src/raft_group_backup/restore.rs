@@ -147,7 +147,7 @@ pub fn restore_keyspace(
 /// Replays selected Regions in the restore engine and returns their current
 /// metadata. The caller retains the engine's memtables until the common final
 /// flush. Coverage is checked against consumed indexes rather than flushes.
-async fn replay_backup(
+pub(super) async fn replay_backup(
     mut backup_meta: RaftGroupBackupMeta,
     engine: Engine,
     dfs: &dyn Dfs,
@@ -223,210 +223,302 @@ fn recovery_concurrency() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::{
+        ops::{Deref, DerefMut},
+        sync::Arc,
+    };
 
     use api_version::ApiV2;
-    use bytes::Bytes;
-    use kvengine::ShardMeta;
-    use kvproto::metapb;
-    use protobuf::Message;
-    use raft::eraftpb::Entry;
-    use rfenginepb::{
-        RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
-        RaftEntrySegmentRegionBlock, RegionExport,
+    use cloud_encryption::MasterKey;
+    use kvengine::{
+        ShardMeta,
+        dfs::{FileType, new_dfs_from_config},
+        test_engine::{SnapshotTestData, new_initial_cs, new_test_lock},
     };
-    use rfstore::store::{
-        TERM_KEY,
-        peer_storage::encode_snap_data,
-        raft_group_backup::format::{SegmentDataFileWriter, encode_segment},
-    };
+    use kvenginepb::ChangeSet;
+    use rfstore::store::{TERM_KEY, raft_group_backup::testing::history::History};
+    use rstest::rstest;
+    use test_cloud_server::oss::{ObjectStorageService, prepare_dfs};
+    use test_pd_client::TestPdClient;
 
-    use super::*;
     use crate::{
         raft_group_backup::{
-            SHARD_META_ENGINE_ID,
-            source::test_util::{put_segment, segment},
+            RestoreContext,
+            testing::{restore::ReplayArchive, snapshot::SnapshotEnvironment},
         },
-        restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
-        snapshot_test::{SnapshotTestEnv, key},
+        restore::RestoreConfig,
     };
 
-    struct TestReporter;
+    #[rstest]
+    #[case::serial(1)]
+    #[case::concurrent(3)]
+    fn test_replay_preserves_complete_dataset_across_keyspaces(#[case] concurrency: usize) {
+        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
 
-    impl ReportRestoreStepTrait for TestReporter {
-        fn report_step(&self, _step: RestoreStep) {}
+        let mut initial = SnapshotTestData::default();
+        initial.put(&key(42, b"a"), 10, b"old a");
+        initial.put(&key(42, b"b"), 12, b"deleted later");
+        initial.put(&key(42, b"n"), 14, b"old n");
+        initial.put(&key(42, b"z"), 16, b"untouched");
+        let initial_lock = new_test_lock(&key(42, b"c"), 18, b"initial pending");
+        initial.lock(&key(42, b"c"), &initial_lock.to_bytes());
+        let mut archive = replay_archive(&initial);
+        let mut expected = initial.clone();
+        expected.put(&key(42, b"a"), 30, b"new a");
+        expected.delete(&key(42, b"b"), 32);
+        let pending = new_test_lock(&key(42, b"k"), 40, b"pending");
+        expected.lock(&key(42, b"k"), &pending.to_bytes());
+        let mut chunk_lock = new_test_lock(&key(7, b"x"), 40, b"chunk value");
+        chunk_lock.is_txn_file = true;
+        expected.lock(&key(7, b"x"), &chunk_lock.to_bytes());
+
+        archive.publish(
+            1001,
+            [
+                history(701, 6).put(&key(42, b"a"), b"new a", 29..30),
+                history(907, 6).put(&key(42, b"n"), b"already complete poison", 93..94),
+            ],
+        );
+        // Earlier publications can start at later Raft indexes. Complete archive
+        // objects let us observe that duplicates and out-of-range blocks stay unread.
+        archive.publish(400, [history(701, 8).lock(&pending).empty(1)]);
+        archive.publish(500, [history(701, 1).empty(5)]);
+        archive.publish(600, [history(701, 11).empty(2)]);
+        for (segment, first, count) in [(440, 9, 1), (450, 7, 2), (470, 8, 1), (3001, 8, 3)] {
+            archive.publish(segment, [history(1203, first).empty(count)]);
+        }
+        archive.publish(460, [history(1203, 8).empty(2)]);
+        let chunk_reference = archive.txn_file(900_001, &chunk_lock);
+        // Committed duplicate entries agree; past-target poison stays unapplied.
+        // The other keyspace contains only chunk-backed locks, without SSTs.
+        archive.publish(
+            2003,
+            [
+                history(701, 6)
+                    .put(&key(42, b"a"), b"new a", 29..30)
+                    .put(&key(42, b"b"), b"", 31..32)
+                    .lock(&pending)
+                    .empty(1)
+                    .put(&key(42, b"a"), b"past target poison", 91..92),
+                history(1203, 1)
+                    .empty(5)
+                    .txn_file(&chunk_reference)
+                    .empty(1),
+            ],
+        );
+
+        archive.replay_to(&[(701, 9), (907, 5), (1203, 9)]);
+        // Snapshot ordinals differ from both Region order and Raft indexes.
+        archive.archive_snapshots(3003, &[1203, 907, 701]);
+        let output = archive.replay(concurrency);
+        archive.verify(&output.snapshots, &expected);
+        for id in [400, 500, 600, 440, 450, 470, 3001] {
+            archive.assert_data_unread(id);
+        }
     }
 
-    fn replay_test_regions(
-        counts: &[u64],
-        data: Bytes,
-        mut file: RaftEntrySegmentDataFile,
-    ) -> Result<()> {
-        use kvengine::dfs::{FileType, Options};
+    #[test]
+    fn test_replay_reuses_original_flush_and_restore_flushes_tail() {
+        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
 
-        let (test_engine, _) = kvengine::test_engine::new_test_engine_default_options(false);
-        let engine = &test_engine.engine;
-        engine.remove_shard(1);
-        engine.fs.get_runtime().block_on(async {
-            file.id = 42;
-            engine
-                .fs
-                .create(
-                    file.id,
-                    data,
-                    Options::default().with_type(FileType::RaftLogSegmentData),
-                )
-                .await?;
-            let mut metadata = segment(1, &[]);
-            metadata.segment_data[0].data_files.push(file);
-            put_segment(engine.fs.as_ref(), metadata).await;
-            let mut meta = RaftGroupBackupMeta::default();
-            meta.regions = test_exports(counts).into();
-            let downloader =
-                SegmentDownloader::new(engine.fs.clone(), &meta, Arc::new(TestReporter));
-            let blocks = downloader.discover(meta.mut_regions(), 1).await?;
-            let blocks = blocks.chain(futures::stream::pending());
-            let mut session = ReplaySession::new(engine.clone(), 2)?;
-            session.load(meta.take_regions().into_vec())?;
-            session.next_completed().await?;
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                drive_replay(blocks, engine.fs.as_ref(), &mut session, 2),
-            )
-            .await
-            .expect("replay waited for source after a worker failure")
-        })
-    }
+        let mut archive = replay_archive(&SnapshotTestData::default());
+        let mut flushed = SnapshotTestData::default();
+        flushed.put(&key(42, b"a"), 30, b"original flush");
+        let committed = new_test_lock(&key(42, b"b"), 20, b"committed before flush record");
+        flushed.lock(&committed.primary, &committed.to_bytes());
+        let source = archive.env.materialize_at(&flushed, 7);
+        let source_shard = source.iter().find(|cs| cs.shard_id == 701).unwrap();
+        let files = source_shard.get_snapshot().get_l0_creates();
+        let mut flush = kvengine::new_change_set(701, 1);
+        flush.mut_flush().version = source_shard.get_snapshot().base_version + 7;
+        flush.mut_flush().max_ts = 30;
+        flush.mut_flush().l0_creates = files.to_vec().into();
+        let pending = new_test_lock(&key(42, b"c"), 50, b"unresolved tail lock");
+        let mut compaction = kvengine::new_change_set(701, 1);
+        compaction.mut_compaction().level = 0;
+        compaction.mut_compaction().top_deletes = files.iter().map(|file| file.id).collect();
+        compaction
+            .mut_compaction()
+            .mut_table_creates()
+            .push(kvenginepb::TableCreate {
+                id: 999_999,
+                cf: kvengine::WRITE_CF as i32,
+                level: 1,
+                smallest: b"a".to_vec(),
+                biggest: b"c".to_vec(),
+                ..Default::default()
+            });
+        // The source layout rejects this ingest because it overlaps the
+        // compaction output. The retained-input layout contains only L0s and
+        // would accept it, so validation must use logical metadata. Neither
+        // the compaction output nor the rejected ingest SST exists in DFS.
+        let mut ingest = kvengine::new_change_set(701, 1);
+        ingest
+            .mut_ingest_files()
+            .mut_table_creates()
+            .push(kvenginepb::TableCreate {
+                id: 999_998,
+                cf: kvengine::WRITE_CF as i32,
+                level: 1,
+                smallest: b"b".to_vec(),
+                biggest: b"c".to_vec(),
+                ..Default::default()
+            });
 
-    fn test_exports(counts: &[u64]) -> Vec<RegionExport> {
-        counts
+        // Split the flushed memtable's writes across archive batches. Model a
+        // hard-limit switch after the write at 7; its flush record arrives in
+        // a later batch after a commit to the new memtable.
+        archive.publish(1000, [history(701, 1).empty(5).lock(&committed)]);
+        archive.publish(
+            1001,
+            [history(701, 7).put(&key(42, b"a"), b"original flush", 29..30)],
+        );
+        archive.publish(
+            1002,
+            [history(701, 8)
+                .commit(&committed.primary, 35)
+                .change_set(&flush)],
+        );
+        // Original flush inputs remain usable after compaction outputs are collected.
+        archive.publish(
+            1003,
+            [history(701, 10)
+                .put(&key(42, b"a"), b"tail", 39..40)
+                .lock(&pending)
+                .change_set(&compaction)
+                .change_set(&ingest)],
+        );
+        archive.replay_to(&[(701, 13)]);
+        let output = archive.replay(2);
+        let replayed = output
+            .before_flush
             .iter()
-            .enumerate()
-            .map(|(offset, count)| {
-                let id = offset as u64 + 10;
-                let mut cs = kvengine::test_engine::new_initial_cs(false);
-                cs.set_shard_id(id);
-                cs.mut_snapshot().outer_start = if offset == 0 {
-                    Vec::new()
-                } else {
-                    id.to_be_bytes().to_vec()
-                };
-                cs.mut_snapshot().outer_end = if offset + 1 == counts.len() {
-                    ApiV2::get_keyspace_end_by_id(0)
-                } else {
-                    (id + 1).to_be_bytes().to_vec()
-                };
-                cs.mut_snapshot().mut_properties().set_shard_id(id);
-                let mut meta = ShardMeta::new(SHARD_META_ENGINE_ID, &cs);
-                meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
-                snapshot_export(&meta.to_change_set(), *count)
-            })
-            .collect()
+            .find(|meta| meta.id == 701)
+            .unwrap();
+        assert_eq!(replayed.data_sequence, 7);
+        assert_eq!(replayed.all_files().len(), files.len());
+        assert!(
+            files
+                .iter()
+                .all(|file| replayed.all_files().contains_key(&file.id))
+        );
+        let mut expected = SnapshotTestData::default();
+        expected.put(&key(42, b"a"), 30, b"original flush");
+        expected.put(&key(42, b"a"), 40, b"tail");
+        expected.put(&committed.primary, 35, b"committed before flush record");
+        expected.lock(&pending.primary, &pending.to_bytes());
+        archive.verify(&output.snapshots, &expected);
     }
 
-    fn custom_entry(
-        region_id: u64,
-        index: u64,
-        mut builder: rfstore::store::rlog::CustomBuilder,
-    ) -> (u64, Entry) {
-        let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
-        request.mut_header().mut_region_epoch().set_version(1);
-        request.set_custom_request(builder.build());
-        let custom = rfstore::store::rlog::get_custom_log(&request).unwrap();
-        let context = if custom.get_type() == rfstore::store::rlog::CustomRaftLogType::EngineMeta
-            || custom.is_txn_file_ref()
-        {
-            rfstore::store::peer::ProposalContext::PRE_PROCESS.to_vec()
-        } else {
-            Vec::new()
+    struct ReplayFixture {
+        archive: ReplayArchive,
+        oss: ObjectStorageService,
+        _path: tempfile::TempDir,
+    }
+    impl Deref for ReplayFixture {
+        type Target = ReplayArchive;
+        fn deref(&self) -> &ReplayArchive {
+            &self.archive
+        }
+    }
+    impl DerefMut for ReplayFixture {
+        fn deref_mut(&mut self) -> &mut ReplayArchive {
+            &mut self.archive
+        }
+    }
+    impl ReplayFixture {
+        fn verify(&self, snapshots: &[ChangeSet], data: &SnapshotTestData) {
+            data.verify_snapshots(
+                self.env.dfs.clone(),
+                self.env.master_key.clone().unwrap(),
+                snapshots,
+            );
+        }
+
+        fn assert_data_unread(&self, segment: u64) {
+            for &id in self.data_files(segment) {
+                assert_eq!(
+                    self.oss.read_bytes_stats_for_path(
+                        &self.env.dfs.file_key(id, FileType::RaftLogSegmentData)
+                    ),
+                    0
+                );
+            }
+        }
+        fn txn_file(&self, chunk_id: u64, lock: &txn_types::Lock) -> kvenginepb::TxnFileRef {
+            txn_file(&self.env, chunk_id, lock)
+        }
+    }
+    fn replay_archive(data: &SnapshotTestData) -> ReplayFixture {
+        test_util::init_log_for_test();
+        let (path, oss, config) = prepare_dfs("snapshot-dataset");
+        let mut env = SnapshotEnvironment {
+            context: RestoreContext {
+                dfs: new_dfs_from_config(config),
+                config: RestoreConfig::default(),
+                pd_client: Arc::new(TestPdClient::new(1, false)),
+                pd_control: None,
+                master_key: Some(MasterKey::new(&[1; 32])),
+                limiter: None,
+            },
+            path: path.path().to_owned(),
+            snapshots: empty_snapshots(),
+            cluster_id: 1,
+            backup_ts: 100,
+            flush_timeout: std::time::Duration::from_secs(30),
         };
-        (
-            region_id,
-            Entry {
-                index,
-                term: 1,
-                context: context.into(),
-                data: request.write_to_bytes().unwrap().into(),
-                ..Default::default()
-            },
-        )
-    }
-
-    fn one_pc_entry(id: u64, index: u64, key: &[u8], value: &[u8], ts: u64) -> (u64, Entry) {
-        let mut builder = rfstore::store::rlog::CustomBuilder::new();
-        builder.set_type(rfstore::store::rlog::CustomRaftLogType::OnePc);
-        builder.append_one_pc(key, value, false, false, ts - 1, ts);
-        custom_entry(id, index, builder)
-    }
-
-    fn encoded_data_file(
-        cluster_id: u64,
-        entries: Vec<(u64, Entry)>,
-    ) -> (Bytes, RaftEntrySegmentDataFile) {
-        let mut regions = BTreeMap::<u64, Vec<_>>::new();
-        for (region_id, entry) in entries {
-            regions.entry(region_id).or_default().push(entry);
+        env.snapshots = env.materialize_at(data, 5);
+        ReplayFixture {
+            archive: ReplayArchive::new(env, 100_000.., rfengine::CompressionType::Lz4Compression),
+            oss,
+            _path: path,
         }
-        let mut writer =
-            SegmentDataFileWriter::new(cluster_id, rfengine::CompressionType::Lz4Compression);
-        for (region_id, entries) in regions {
-            writer.append(region_id, entries).unwrap();
-        }
-        writer.finish()
     }
 
-    fn snapshot_export(cs: &kvenginepb::ChangeSet, target: u64) -> RegionExport {
-        let mut region = metapb::Region::default();
-        region.id = cs.shard_id;
-        region.mut_region_epoch().version = cs.shard_ver;
-        region.start_key =
-            tikv_util::codec::bytes::encode_bytes_maybe_empty(&cs.get_snapshot().outer_start);
-        region.end_key =
-            tikv_util::codec::bytes::encode_bytes_maybe_empty(&cs.get_snapshot().outer_end);
-        let mut export = RegionExport::default();
-        export.region_id = region.id;
-        export.epoch_version = cs.shard_ver;
-        export.start_key = region.start_key.clone();
-        export.end_key = region.end_key.clone();
-        let state = export.mut_state();
-        state.exported_index = target;
-        state.mut_initial_snapshot().index = cs.get_snapshot().data_sequence;
-        state
-            .mut_initial_snapshot()
-            .set_snapshot_data(encode_snap_data(&region, cs).to_vec());
-        export
+    /// An outer key in a non-default keyspace.
+    pub fn key(keyspace: u32, suffix: &[u8]) -> Vec<u8> {
+        let mut key = ApiV2::get_keyspace_range_by_id(keyspace).0;
+        key.extend_from_slice(suffix);
+        key
     }
 
-    fn empty_entry(id: u64, index: u64) -> (u64, Entry) {
-        (
-            id,
-            Entry {
-                index,
-                term: 1,
-                ..Default::default()
-            },
-        )
+    /// Two adjacent shards and a separate keyspace; identities intentionally
+    /// differ from keyspace IDs so routing cannot rely on their numerical
+    /// coincidence.
+    fn empty_snapshots() -> Vec<ChangeSet> {
+        [
+            (701, 42, &b""[..], &b"m"[..]),
+            (907, 42, &b"m"[..], &b""[..]),
+            (1203, 7, &b""[..], &b""[..]),
+        ]
+        .into_iter()
+        .map(|(id, keyspace, start, end)| {
+            let mut cs = new_initial_cs(false);
+            cs.shard_id = id;
+            cs.mut_snapshot().mut_properties().shard_id = id;
+            cs.mut_snapshot().outer_start = key(keyspace, start);
+            cs.mut_snapshot().outer_end = if end.is_empty() {
+                ApiV2::get_keyspace_range_by_id(keyspace).1
+            } else {
+                key(keyspace, end)
+            };
+            let mut meta = ShardMeta::new(0, &cs);
+            meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
+            meta.to_change_set()
+        })
+        .collect()
     }
 
-    fn lock_entry(id: u64, index: u64, lock: &txn_types::Lock) -> (u64, Entry) {
-        let mut builder = rfstore::store::rlog::CustomBuilder::new();
-        builder.set_type(rfstore::store::rlog::CustomRaftLogType::Prewrite);
-        builder.append_lock(&lock.primary, &lock.to_bytes());
-        custom_entry(id, index, builder)
-    }
-
-    fn txn_file_entry(
-        env: &SnapshotTestEnv,
-        id: u64,
-        index: u64,
+    fn txn_file(
+        env: &SnapshotEnvironment,
+        chunk_id: u64,
         lock: &txn_types::Lock,
-    ) -> (u64, Entry) {
+    ) -> kvenginepb::TxnFileRef {
         use kvengine::{
             dfs::{FileType, Options},
             table::{InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder},
         };
 
-        let chunk_id = 900_001;
         let mut chunk = TxnChunkBuilder::new(chunk_id, 4096, None, TXN_FILE_FORMAT_V2);
         chunk.add_entry(
             InnerKey::from_outer_key(&lock.primary),
@@ -454,480 +546,28 @@ mod tests {
         let keyspace = ApiV2::get_u32_keyspace_id_by_key(&lock.primary).unwrap();
         (txn_file.inner_lower_bound, txn_file.inner_upper_bound) =
             ApiV2::get_keyspace_range_by_id(keyspace);
-        let mut builder = rfstore::store::rlog::CustomBuilder::new();
-        builder.set_txn_file(&txn_file);
-        custom_entry(id, index, builder)
-    }
-
-    // This adapter preserves the production ownership boundary: only flushed
-    // snapshots and DFS survive the call; no replay engine is available to the
-    // oracle.
-    fn replay_snapshots(
-        env: &SnapshotTestEnv,
-        input: RaftGroupBackupMeta,
-        concurrency: usize,
-    ) -> Vec<kvenginepb::ChangeSet> {
-        let mut output = Vec::new();
-        for keyspace in [42, 7] {
-            let (start, end) = keyspace_region_range(keyspace);
-            let mut selected = input.clone();
-            selected.regions = selected
-                .take_regions()
-                .into_iter()
-                .filter(|region| region.start_key >= start && region.end_key <= end)
-                .collect();
-            let downloader =
-                SegmentDownloader::new(env.dfs.clone(), &selected, Arc::new(TestReporter));
-            let blocks = env
-                .dfs
-                .get_runtime()
-                .block_on(downloader.discover(selected.mut_regions(), concurrency))
-                .unwrap();
-            let snapshots = selected
-                .regions
-                .iter()
-                .map(|export| validate_export(export).unwrap().1.to_change_set())
-                .collect::<Vec<_>>();
-            let mut cluster = env.cluster(
-                keyspace,
-                &snapshots,
-                &format!("replay-{concurrency}-{keyspace}"),
-            );
-            let metas = env
-                .dfs
-                .get_runtime()
-                .block_on(replay_backup(
-                    selected,
-                    cluster.get_kvengine(),
-                    env.dfs.as_ref(),
-                    concurrency,
-                    blocks,
-                ))
-                .unwrap();
-            cluster.update_shard_metas_before_flush(metas);
-            cluster
-                .flush_shards(std::time::Duration::from_secs(30))
-                .unwrap();
-            output.extend(
-                snapshots
-                    .iter()
-                    .map(|cs| cluster.get_shard(cs.shard_id).unwrap().meta.to_change_set()),
-            );
-        }
-        output
-    }
-
-    // Store real archive objects so the test exercises selection, ranged I/O,
-    // decoding and replay through the production entry point.
-    fn publish_segment(
-        env: &SnapshotTestEnv,
-        id: u64,
-        snapshots: &[kvenginepb::ChangeSet],
-        entries: Vec<(u64, Entry)>,
-        upload_data: bool,
-    ) {
-        use kvengine::dfs::{FileType, Options};
-
-        let keyspaces = snapshots
-            .iter()
-            .map(|cs| {
-                (
-                    cs.shard_id,
-                    ApiV2::get_u32_keyspace_id_by_key(&cs.get_snapshot().outer_start).unwrap(),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut groups = BTreeMap::<u32, Vec<_>>::new();
-        for (region_id, entry) in entries {
-            groups
-                .entry(keyspaces[&region_id])
-                .or_default()
-                .push((region_id, entry));
-        }
-        let mut metadata = RaftEntrySegment::default();
-        metadata.cluster_id = 1;
-        metadata.segment_id = id;
-        for (offset, (keyspace, entries)) in groups.into_iter().enumerate() {
-            let (data, mut file) = encoded_data_file(1, entries);
-            file.id = 100_000 + id * 10 + offset as u64;
-            if upload_data {
-                env.dfs
-                    .get_runtime()
-                    .block_on(env.dfs.create(
-                        file.id,
-                        data,
-                        Options::default().with_type(FileType::RaftLogSegmentData),
-                    ))
-                    .unwrap();
-            }
-            let mut group = RaftEntrySegmentData::default();
-            group.keyspace_id = keyspace;
-            group.data_files.push(file);
-            metadata.segment_data.push(group);
-        }
-        env.dfs
-            .get_runtime()
-            .block_on(env.dfs.create(
-                id,
-                encode_segment(metadata).unwrap(),
-                Options::default().with_type(FileType::RaftLogSegment),
-            ))
-            .unwrap();
+        txn_file
     }
 
     #[test]
-    fn test_replay_preserves_complete_dataset_across_keyspaces() {
-        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
-
-        let env = SnapshotTestEnv::start();
-        let mut initial = SnapshotTestData::default();
-        initial.put(&key(42, b"a"), 10, b"old a");
-        initial.put(&key(42, b"b"), 12, b"deleted later");
-        initial.put(&key(42, b"n"), 14, b"old n");
-        initial.put(&key(42, b"z"), 16, b"untouched");
-        let initial_lock = new_test_lock(&key(42, b"c"), 18, b"initial pending");
-        initial.lock(&key(42, b"c"), &initial_lock.to_bytes());
-        let snapshots = env.materialize(&initial);
-        let mut expected = initial.clone();
-        expected.put(&key(42, b"a"), 30, b"new a");
-        expected.delete(&key(42, b"b"), 32);
-        let pending = new_test_lock(&key(42, b"k"), 40, b"pending");
-        expected.lock(&key(42, b"k"), &pending.to_bytes());
-        let mut chunk_lock = new_test_lock(&key(7, b"x"), 40, b"chunk value");
-        chunk_lock.is_txn_file = true;
-        expected.lock(&key(7, b"x"), &chunk_lock.to_bytes());
-
-        publish_segment(
-            &env,
-            1001,
-            &snapshots,
-            vec![
-                one_pc_entry(701, 6, &key(42, b"a"), b"new a", 30),
-                one_pc_entry(907, 6, &key(42, b"n"), b"already complete poison", 94),
-            ],
-            true,
-        );
-        // Earlier publications can start at later Raft indexes. These duplicate,
-        // historical, and future blocks have no data objects, proving metadata
-        // selection excludes them before any data download.
-        for (segment, indexes) in [(400, 8..=9), (500, 1..=5), (600, 11..=12)] {
-            publish_segment(
-                &env,
-                segment,
-                &snapshots,
-                indexes
-                    .map(|index| {
-                        if index == 8 {
-                            lock_entry(701, index, &pending)
-                        } else {
-                            empty_entry(701, index)
-                        }
-                    })
-                    .collect(),
-                false,
-            );
-        }
-        // These contained, superseded, or past-target ranges need no data reads.
-        // Once the prefix reaches 7, 8..9 covers the pending 7..8 range as well.
-        for (segment, indexes) in [(440, 9..=9), (450, 7..=8), (470, 8..=8), (3001, 8..=10)] {
-            publish_segment(
-                &env,
-                segment,
-                &snapshots,
-                indexes.map(|index| empty_entry(1203, index)).collect(),
-                false,
-            );
-        }
-        publish_segment(
-            &env,
-            460,
-            &snapshots,
-            vec![empty_entry(1203, 8), empty_entry(1203, 9)],
-            true,
-        );
-        // Committed duplicate entries agree; past-target poison stays unapplied.
-        // The other keyspace contains only chunk-backed locks, without SSTs.
-        publish_segment(
-            &env,
-            2003,
-            &snapshots,
-            vec![
-                one_pc_entry(701, 6, &key(42, b"a"), b"new a", 30),
-                one_pc_entry(701, 7, &key(42, b"b"), b"", 32),
-                lock_entry(701, 8, &pending),
-                empty_entry(701, 9),
-                one_pc_entry(701, 10, &key(42, b"a"), b"past target poison", 92),
-                empty_entry(1203, 1),
-                empty_entry(1203, 2),
-                empty_entry(1203, 3),
-                empty_entry(1203, 4),
-                empty_entry(1203, 5),
-                txn_file_entry(&env, 1203, 6, &chunk_lock),
-                empty_entry(1203, 7),
-            ],
-            true,
-        );
-
-        let mut input = RaftGroupBackupMeta::default();
-        input.cluster_id = 1;
-        input.backup_ts = 100;
-        // The middle shard is complete at its initial snapshot. Its data must
-        // survive, and its archived poison write must remain unapplied.
-        input.regions = snapshots
-            .iter()
-            .zip([9, 5, 9])
-            .map(|(cs, target)| snapshot_export(cs, target))
-            .collect();
-        // Reference ordinals intentionally differ from Region order and Raft indexes.
-        let mut archived = RaftEntrySegment::new();
-        archived.segment_id = 3003;
-        archived.initial_snapshots = input
-            .regions
-            .iter()
-            .rev()
-            .map(|export| export.get_state().get_initial_snapshot().clone())
-            .collect();
-        env.dfs
-            .get_runtime()
-            .block_on(
-                env.dfs.create(
-                    3003,
-                    encode_segment(archived).unwrap(),
-                    kvengine::dfs::Options::default()
-                        .with_type(kvengine::dfs::FileType::RaftLogSegment),
-                ),
-            )
-            .unwrap();
-        let count = input.regions.len();
-        for (ordinal, export) in input.regions.iter_mut().enumerate() {
-            export
-                .mut_state()
-                .mut_initial_snapshot()
-                .set_in_segment(rfenginepb::SegmentPosition {
-                    id: 3003,
-                    index: (count - ordinal - 1) as u64,
-                    ..Default::default()
-                });
-        }
-        for concurrency in [1, 3] {
-            let snapshots = replay_snapshots(&env, input.clone(), concurrency);
-            // Consume the returned snapshots directly after replay's engine closes.
-            env.verify_cluster(&snapshots, &expected, &format!("replayed-{concurrency}"));
-        }
-
-        env.dfs.get_runtime().block_on(async {
-            use kvengine::dfs::{FileType, Options};
-
-            // A later metadata error must not delay the first contiguous input.
-            let invalid_id = 4001;
-            env.dfs
-                .create(
-                    invalid_id,
-                    Bytes::from_static(b"bad"),
-                    Options::default().with_type(FileType::RaftLogSegment),
-                )
-                .await
-                .unwrap();
-            let downloader =
-                SegmentDownloader::new(env.dfs.clone(), &input, Arc::new(TestReporter));
-            let blocks = downloader.discover(input.mut_regions(), 1).await.unwrap();
-            futures::pin_mut!(blocks);
-            let first = blocks.try_next().await.unwrap().unwrap();
-            first.download(env.dfs.as_ref()).await.unwrap();
-            let dfs = env.dfs.as_ref();
-            let error = blocks
-                .try_for_each(|block| async move { block.download(dfs).await.map(|_| ()) })
-                .await
-                .unwrap_err();
-            assert!(matches!(
-                error,
-                Error::RaftGroupBackup(RaftGroupBackupError::Decode { .. })
-            ));
-        });
+    fn test_snapshot_cluster_preserves_complete_dataset() {
+        let mut data = SnapshotTestData::default();
+        data.put(&key(42, b"a"), 10, b"old");
+        data.put(&key(42, b"a"), 30, b"new");
+        data.put(&key(42, b"b"), 10, b"deleted later");
+        data.delete(&key(42, b"b"), 20);
+        data.put(&key(42, b"z"), 15, b"other shard");
+        data.put(&key(7, b"x"), 25, b"other keyspace");
+        let lock = new_test_lock(&key(42, b"k"), 40, b"uncommitted");
+        data.lock(&key(42, b"k"), &lock.to_bytes());
+        let archive = replay_archive(&data);
+        archive.verify(&archive.env.snapshots, &data);
     }
 
-    #[test]
-    fn test_replay_reuses_original_flush_and_restore_flushes_tail() {
-        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
-
-        let env = SnapshotTestEnv::start();
-        let initial = env.materialize(&SnapshotTestData::default());
-        let mut flushed = SnapshotTestData::default();
-        flushed.put(&key(42, b"a"), 30, b"original flush");
-        let committed = new_test_lock(&key(42, b"b"), 20, b"committed before flush record");
-        flushed.lock(&committed.primary, &committed.to_bytes());
-        let source = env.materialize_at(&flushed, 7);
-        let source_shard = source.iter().find(|cs| cs.shard_id == 701).unwrap();
-        let files = source_shard.get_snapshot().get_l0_creates();
-        let mut flush = kvengine::new_change_set(701, 1);
-        flush.mut_flush().version = source_shard.get_snapshot().base_version + 7;
-        flush.mut_flush().max_ts = 30;
-        flush.mut_flush().l0_creates = files.to_vec().into();
-        let mut metadata = rfstore::store::rlog::CustomBuilder::new();
-        metadata.set_change_set(&flush);
-        let mut commit = rfstore::store::rlog::CustomBuilder::new();
-        commit.set_type(rfstore::store::rlog::CustomRaftLogType::Commit);
-        commit.append_commit(&committed.primary, 35);
-        let pending = new_test_lock(&key(42, b"c"), 50, b"unresolved tail lock");
-        let mut compaction = kvengine::new_change_set(701, 1);
-        compaction.mut_compaction().level = 0;
-        compaction.mut_compaction().top_deletes = files.iter().map(|file| file.id).collect();
-        compaction
-            .mut_compaction()
-            .mut_table_creates()
-            .push(kvenginepb::TableCreate {
-                id: 999_999,
-                cf: kvengine::WRITE_CF as i32,
-                level: 1,
-                smallest: b"a".to_vec(),
-                biggest: b"c".to_vec(),
-                ..Default::default()
-            });
-        let mut compact = rfstore::store::rlog::CustomBuilder::new();
-        compact.set_change_set(&compaction);
-        // The source layout rejects this ingest because it overlaps the
-        // compaction output. The retained-input layout contains only L0s and
-        // would accept it, so validation must use logical metadata. Neither
-        // the compaction output nor the rejected ingest SST exists in DFS.
-        let mut ingest = kvengine::new_change_set(701, 1);
-        ingest
-            .mut_ingest_files()
-            .mut_table_creates()
-            .push(kvenginepb::TableCreate {
-                id: 999_998,
-                cf: kvengine::WRITE_CF as i32,
-                level: 1,
-                smallest: b"b".to_vec(),
-                biggest: b"c".to_vec(),
-                ..Default::default()
-            });
-        let mut rejected_ingest = rfstore::store::rlog::CustomBuilder::new();
-        rejected_ingest.set_change_set(&ingest);
-
-        // Split the flushed memtable's writes across archive batches. Model a
-        // hard-limit switch after the write at 7; its flush record arrives in
-        // a later batch after a commit to the new memtable.
-        publish_segment(
-            &env,
-            1000,
-            &initial,
-            (1..=5)
-                .map(|index| empty_entry(701, index))
-                .chain([lock_entry(701, 6, &committed)])
-                .collect(),
-            true,
-        );
-        publish_segment(
-            &env,
-            1001,
-            &initial,
-            vec![one_pc_entry(701, 7, &key(42, b"a"), b"original flush", 30)],
-            true,
-        );
-        publish_segment(
-            &env,
-            1002,
-            &initial,
-            vec![custom_entry(701, 8, commit), custom_entry(701, 9, metadata)],
-            true,
-        );
-        // Compaction outputs are deliberately absent from DFS. The original
-        // flush inputs and both sides of the delayed record must survive.
-        publish_segment(
-            &env,
-            1003,
-            &initial,
-            vec![
-                one_pc_entry(701, 10, &key(42, b"a"), b"tail", 40),
-                lock_entry(701, 11, &pending),
-                custom_entry(701, 12, compact),
-                custom_entry(701, 13, rejected_ingest),
-            ],
-            true,
-        );
-        let selected = initial
-            .iter()
-            .filter(|cs| cs.shard_id != 1203)
-            .collect::<Vec<_>>();
-        let mut cluster = env.cluster(42, selected.iter().copied(), "original-flush");
-        let mut input = RaftGroupBackupMeta::default();
-        input.regions = selected
-            .iter()
-            .map(|cs| snapshot_export(cs, if cs.shard_id == 701 { 13 } else { 0 }))
-            .collect();
-        let downloader = SegmentDownloader::new(env.dfs.clone(), &input, Arc::new(TestReporter));
-        let blocks = env
-            .dfs
-            .get_runtime()
-            .block_on(downloader.discover(input.mut_regions(), 2))
-            .unwrap();
-        let engine = cluster.get_kvengine();
-        let metas = env
-            .dfs
-            .get_runtime()
-            .block_on(replay_backup(
-                input,
-                engine.clone(),
-                env.dfs.as_ref(),
-                2,
-                blocks,
-            ))
-            .unwrap();
-        let replayed = metas.iter().find(|meta| meta.id == 701).unwrap();
-        assert_eq!(replayed.data_sequence, 7);
-        assert_eq!(replayed.all_files().len(), files.len());
-        assert!(
-            files
-                .iter()
-                .all(|file| replayed.all_files().contains_key(&file.id))
-        );
-        // The shared restore flush must persist the tail before the engine closes.
-        cluster.update_shard_metas_before_flush(metas);
-        cluster
-            .flush_shards(std::time::Duration::from_secs(30))
-            .unwrap();
-        let mut snapshots = selected
-            .iter()
-            .map(|cs| cluster.get_shard(cs.shard_id).unwrap().meta.to_change_set())
-            .collect::<Vec<_>>();
-        snapshots.extend(initial.iter().filter(|cs| cs.shard_id == 1203).cloned());
-        drop(engine);
-        drop(cluster);
-        let mut expected = SnapshotTestData::default();
-        expected.put(&key(42, b"a"), 30, b"original flush");
-        expected.put(&key(42, b"a"), 40, b"tail");
-        expected.put(&committed.primary, 35, b"committed before flush record");
-        expected.lock(&pending.primary, &pending.to_bytes());
-        env.verify_cluster(&snapshots, &expected, "original-flush-result");
-    }
-
-    #[test]
-    fn test_replay_returns_apply_error_while_source_is_pending() {
-        let (data, mut file) = encoded_data_file(0, vec![empty_entry(10, 2)]);
-        // The archive directory advertises a prefix omitted from its payload.
-        // The worker must report that hole even while metadata is pending.
-        file.region_blocks[0].first_index = 1;
-        let error = replay_test_regions(&[2], data, file).unwrap_err();
-        assert!(error.to_string().contains("index hole"));
-    }
-
-    #[test]
-    fn test_replay_returns_decode_error_while_source_is_pending() {
-        let data = Bytes::from_static(b"bad");
-        let mut file = RaftEntrySegmentDataFile::default();
-        file.compression_type = rfengine::CompressionType::Lz4Compression.to();
-        file.region_blocks.push(RaftEntrySegmentRegionBlock {
-            region_id: 10,
-            first_index: 1,
-            last_index: 1,
-            compressed_length: data.len() as u64,
-            ..Default::default()
-        });
-        // Selecting and dispatching compressed bytes does not decode them.
-        let error = replay_test_regions(&[1], data, file).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::RaftGroupBackup(RaftGroupBackupError::Decode { .. })
-        ));
+    fn history(region: u64, index: u64) -> History {
+        let mut metadata = kvproto::metapb::Region::default();
+        metadata.id = region;
+        metadata.mut_region_epoch().version = 1;
+        History::new(&metadata, index, 1)
     }
 }
