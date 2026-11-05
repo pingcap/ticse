@@ -16,7 +16,7 @@ use std::{collections::HashMap, convert::TryFrom, sync::Arc};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
-use http::{Response, StatusCode, header, request::Parts};
+use http::{Request, Response, StatusCode, header, request::Parts};
 use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs},
@@ -30,7 +30,9 @@ use crate::{
     common::{get_param, make_response},
     encryption,
     error::Result,
+    metrics::UPLOAD_REJECTIONS_COUNTER_VEC,
     server::Context,
+    worker_limiter::{Permit, WorkerLimiter},
 };
 pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
@@ -66,35 +68,28 @@ fn api_version_to_txn_file_format_version(v: u32) -> u16 {
 ///   Return: { "chunk_id": <chunk_id> }
 pub(crate) async fn handle_txn_chunk(
     ctx: Arc<Context>,
-    parts: Parts,
-    body: Bytes,
+    req: Request<Body>,
 ) -> hyper::Result<Response<Body>> {
-    let query = parts.uri.query().unwrap_or("");
-    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
-    let keyspace_id = match get_param::<u32>(&query_pairs, "keyspace_id") {
-        None => {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "missing keyspace id",
-            ));
-        }
-        Some(keyspace_id) => keyspace_id,
+    let (parts, body) = req.into_parts();
+    let (keyspace_id, api_version) = match parse_request(&parts) {
+        Ok(params) => params,
+        Err(response) => return Ok(response),
     };
-    let api_version = get_param::<u32>(&query_pairs, "api_version").unwrap_or(TXN_CHUNK_API_V1);
-    if !is_valid_txn_chunk_api_version(api_version) {
-        return Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            format!("invalid api_version '{}'", api_version),
-        ));
-    }
-
-    let Some(_keyspace_permit) = ctx.coprocessor_limiter.acquire_permit(keyspace_id).await else {
-        return Ok(make_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "wait permit queue full",
-        ));
+    let _permit = match acquire_permit(&ctx.txn_chunk_limiter, keyspace_id).await {
+        Ok(permit) => permit,
+        Err(response) => return Ok(response),
     };
+
+    // The spawned worker owns admission through metadata lookup and the DFS PUT,
+    // even if the HTTP waiter disconnects. Legacy GET never polls its body.
+    let body = if parts.method == http::Method::POST {
+        fail::fail_point!("worker_txn_chunk_before_body_read");
+        hyper::body::to_bytes(body).await?
+    } else {
+        drop(body);
+        Bytes::new()
+    };
+    fail::fail_point!("worker_txn_chunk_before_keyspace_info");
     let keyspace_info = match ctx
         .txn_chunk_handler
         .acquire_keyspace_info(ctx.clone(), keyspace_id)
@@ -138,6 +133,56 @@ pub(crate) async fn handle_txn_chunk(
         api_version,
     )
     .await
+}
+
+/// Validate without admission, body polling, or metadata work.
+fn parse_request(parts: &Parts) -> std::result::Result<(u32, u32), Response<Body>> {
+    if parts.method != http::Method::GET && parts.method != http::Method::POST {
+        return Err(make_response(StatusCode::BAD_REQUEST, "invalid method"));
+    }
+    let query = parts.uri.query().unwrap_or("");
+    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+    let keyspace_id = match get_param::<u32>(&query_pairs, "keyspace_id") {
+        None => {
+            return Err(make_response(
+                StatusCode::BAD_REQUEST,
+                "missing keyspace id",
+            ));
+        }
+        Some(keyspace_id) => keyspace_id,
+    };
+    let api_version = if query_pairs.contains_key("api_version") {
+        get_param::<u32>(&query_pairs, "api_version").unwrap_or(0)
+    } else {
+        TXN_CHUNK_API_V1
+    };
+    if !is_valid_txn_chunk_api_version(api_version) {
+        return Err(make_response(
+            StatusCode::BAD_REQUEST,
+            format!("invalid api_version '{}'", api_version),
+        ));
+    }
+
+    Ok((keyspace_id, api_version))
+}
+
+async fn acquire_permit(
+    limiter: &WorkerLimiter,
+    keyspace_id: u32,
+) -> std::result::Result<Permit, Response<Body>> {
+    let reason =
+        match tokio::time::timeout(limiter.wait_timeout(), limiter.acquire_permit(keyspace_id))
+            .await
+        {
+            Ok(Some(permit)) => return Ok(permit),
+            Ok(None) => "queue_full",
+            Err(_) => "wait_timeout",
+        };
+    UPLOAD_REJECTIONS_COUNTER_VEC
+        .with_label_values(&["txn_chunk", reason])
+        .inc();
+    Err(make_response(StatusCode::SERVICE_UNAVAILABLE, reason))
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -206,6 +251,7 @@ pub(crate) async fn create_txn_chunk(
     let mut txn_chunk_buf = vec![];
     txn_chunk_builder.finish(&mut txn_chunk_buf);
     let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
+    fail::fail_point!("worker_txn_chunk_before_upload");
     if let Err(err) = dfs.create(chunk_id, txn_chunk_buf.into(), opts).await {
         return Ok(make_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -284,6 +330,43 @@ mod tests {
                 .try_into()
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn test_txn_chunk_request_validation() {
+        for (method, query) in [
+            (Method::PUT, "keyspace_id=42"),
+            (Method::DELETE, "keyspace_id=42"),
+            (Method::POST, ""),
+            (Method::GET, "keyspace_id=invalid"),
+            (Method::POST, "keyspace_id=4294967296"),
+            (Method::POST, "keyspace_id=42&api_version=invalid"),
+            (Method::POST, "keyspace_id=42&api_version=3"),
+        ] {
+            let (parts, _) = http::Request::builder()
+                .method(method)
+                .uri(format!("/txn_chunk?{query}"))
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert_eq!(
+                super::parse_request(&parts).unwrap_err().status(),
+                http::StatusCode::BAD_REQUEST
+            );
+        }
+        for (method, query, expected) in [
+            (Method::GET, "keyspace_id=42", (42, 1)),
+            (Method::POST, "keyspace_id=0", (0, 1)),
+            (Method::POST, "keyspace_id=42&api_version=2", (42, 2)),
+        ] {
+            let (parts, _) = http::Request::builder()
+                .method(method)
+                .uri(format!("/txn_chunk?{query}"))
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert_eq!(super::parse_request(&parts).unwrap(), expected);
+        }
     }
 
     #[test]

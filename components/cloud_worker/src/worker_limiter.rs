@@ -162,12 +162,82 @@ impl WriteSstLimiterConfig {
     }
 }
 
+/// Restart-only transaction upload admission, independent of other worker
+/// pools.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TxnChunkLimiterConfig {
+    pub global_concurrency_factor: f64,
+    pub keyspace_concurrency_factor: f64,
+    pub max_queue_size: usize,
+    pub wait_timeout: ReadableDuration,
+}
+
+impl Default for TxnChunkLimiterConfig {
+    fn default() -> Self {
+        Self {
+            global_concurrency_factor: 6.0,
+            keyspace_concurrency_factor: 2.0,
+            max_queue_size: 32,
+            wait_timeout: ReadableDuration::secs(5),
+        }
+    }
+}
+
+impl TxnChunkLimiterConfig {
+    /// Validate factors against the process CPU quota, queue accounting, and
+    /// representable permit-wait deadlines.
+    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        self.validate_with_cpu_quota(SysQuota::cpu_cores_quota())
+    }
+
+    fn validate_with_cpu_quota(&self, cpu_quota: f64) -> Result<(), Box<dyn Error>> {
+        for factor in [
+            self.global_concurrency_factor,
+            self.keyspace_concurrency_factor,
+        ] {
+            if !factor.is_finite() || factor <= 0.0 {
+                return Err(
+                    "txn chunk concurrency factors must be finite and greater than 0".into(),
+                );
+            }
+            let permits = (cpu_quota * factor).floor();
+            // Check before the limiter's saturating float-to-usize conversion. Use
+            // an integer comparison because MAX_PERMITS can round up as f64.
+            if !permits.is_finite()
+                || permits < 0.0
+                || permits as u128 > Semaphore::MAX_PERMITS as u128
+            {
+                return Err("txn chunk effective concurrency exceeds semaphore capacity".into());
+            }
+        }
+        if self.keyspace_concurrency_factor > self.global_concurrency_factor {
+            return Err("txn chunk keyspace concurrency factor must not exceed global".into());
+        }
+        if self.max_queue_size == 0 || self.max_queue_size as u128 > i64::MAX as u128 {
+            return Err("txn chunk max queue size must be in 1..=i64::MAX".into());
+        }
+        // ReadableDuration parses through floating-point microseconds and
+        // saturates at u64::MAX for infinity or out-of-range input.
+        if self.wait_timeout.0.is_zero()
+            || self.wait_timeout.0.as_micros() >= u64::MAX as u128
+            || std::time::Instant::now()
+                .checked_add(self.wait_timeout.0)
+                .is_none()
+        {
+            return Err("txn chunk wait timeout must be positive and finite".into());
+        }
+        Ok(())
+    }
+}
+
 /// The type of worker, used for metrics and configuration
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerType {
     Coprocessor,
     Compaction,
     WriteSst,
+    TxnChunk,
 }
 
 impl WorkerType {
@@ -177,6 +247,7 @@ impl WorkerType {
             WorkerType::Coprocessor => "coprocessor",
             WorkerType::Compaction => "compaction",
             WorkerType::WriteSst => "write_sst",
+            WorkerType::TxnChunk => "txn_chunk",
         }
     }
 }
@@ -201,6 +272,10 @@ pub(crate) struct WorkerLimiter {
 
 const MIN_CONCURRENCY: usize = 2;
 
+fn concurrency(cpu_quota: f64, factor: f64) -> usize {
+    MIN_CONCURRENCY.max((cpu_quota * factor) as usize)
+}
+
 impl WorkerLimiter {
     pub fn new(
         global_concurrency_factor: f64,
@@ -211,11 +286,9 @@ impl WorkerLimiter {
         worker_type: WorkerType,
     ) -> Self {
         let cpu_cores = SysQuota::cpu_cores_quota();
-        let global_concurrency =
-            MIN_CONCURRENCY.max((cpu_cores * global_concurrency_factor) as usize);
+        let global_concurrency = concurrency(cpu_cores, global_concurrency_factor);
         let global_semaphore = Arc::new(Semaphore::new(global_concurrency));
-        let vector_index_concurrency =
-            MIN_CONCURRENCY.max((cpu_cores * vector_index_concurrency_factor) as usize);
+        let vector_index_concurrency = concurrency(cpu_cores, vector_index_concurrency_factor);
         let vector_index_semaphore = Arc::new(Semaphore::new(vector_index_concurrency));
         Self {
             keyspace_concurrency_factor,
@@ -271,8 +344,10 @@ impl WorkerLimiter {
             .keyspace_semaphores
             .entry(keyspace_id)
             .or_insert_with(|| {
-                let keyspace_concurrency = MIN_CONCURRENCY
-                    .max((SysQuota::cpu_cores_quota() * self.keyspace_concurrency_factor) as usize);
+                let keyspace_concurrency = concurrency(
+                    SysQuota::cpu_cores_quota(),
+                    self.keyspace_concurrency_factor,
+                );
                 Arc::new(Semaphore::new(keyspace_concurrency))
             })
             .clone();
@@ -311,9 +386,222 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use crate::worker_limiter::{
-        CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
-        WriteSstLimiterConfig,
+        CompactionLimiterConfig, CoprocessorLimiterConfig, TxnChunkLimiterConfig, WorkerLimiter,
+        WorkerType, WriteSstLimiterConfig,
     };
+
+    #[test]
+    fn test_txn_chunk_limiter_config_defaults_and_roundtrip() {
+        let config = TxnChunkLimiterConfig::default();
+        assert_eq!(config.global_concurrency_factor, 6.0);
+        assert_eq!(config.keyspace_concurrency_factor, 2.0);
+        assert_eq!(config.max_queue_size, 32);
+        assert_eq!(config.wait_timeout.0, Duration::from_secs(5));
+        config.validate().unwrap();
+        let worker_config: crate::Config = toml::from_str("").unwrap();
+        assert_eq!(worker_config.txn_chunk_limiter, config);
+        let encoded = toml::to_string(&worker_config).unwrap();
+        assert!(encoded.contains("[txn-chunk-limiter]"));
+        let decoded: crate::Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.txn_chunk_limiter, config);
+        toml::from_str::<TxnChunkLimiterConfig>("vector-index-concurrency-factor = 1").unwrap_err();
+    }
+
+    #[test]
+    fn test_txn_chunk_limiter_rejects_invalid_config() {
+        for factor in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ] {
+            let mut config = TxnChunkLimiterConfig::default();
+            config.global_concurrency_factor = factor;
+            assert!(
+                config.validate_with_cpu_quota(1.0).is_err(),
+                "global {}",
+                factor
+            );
+            config = TxnChunkLimiterConfig::default();
+            config.keyspace_concurrency_factor = factor;
+            assert!(
+                config.validate_with_cpu_quota(1.0).is_err(),
+                "keyspace {}",
+                factor
+            );
+        }
+        let mut config = TxnChunkLimiterConfig::default();
+        config.keyspace_concurrency_factor = config.global_concurrency_factor + 0.1;
+        assert!(config.validate().is_err());
+        config = TxnChunkLimiterConfig::default();
+        for bound in [0, usize::MAX] {
+            config.max_queue_size = bound;
+            assert!(config.validate().is_err());
+        }
+        config.max_queue_size = i64::MAX as usize;
+        config.validate().unwrap();
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            config.wait_timeout.0 = timeout;
+            assert!(config.validate().is_err());
+        }
+        for value in ["0s", "NaNs", "infs", "-1s"] {
+            if let Ok(config) =
+                toml::from_str::<TxnChunkLimiterConfig>(&format!("wait-timeout = '{value}'"))
+            {
+                assert!(config.validate().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn test_txn_chunk_limiter_effective_permit_bounds() {
+        let mut config = TxnChunkLimiterConfig::default();
+        for (quota, global, keyspace) in [(0.1, 2, 2), (0.5, 3, 2), (1.25, 7, 2), (2.75, 16, 5)] {
+            config.validate_with_cpu_quota(quota).unwrap();
+            assert_eq!(
+                super::concurrency(quota, config.global_concurrency_factor),
+                global
+            );
+            assert_eq!(
+                super::concurrency(quota, config.keyspace_concurrency_factor),
+                keyspace
+            );
+        }
+        // The f64 representation of MAX_PERMITS rounds up past the boundary.
+        config.global_concurrency_factor = tokio::sync::Semaphore::MAX_PERMITS as f64;
+        assert!(config.validate_with_cpu_quota(1.0).is_err());
+        config.global_concurrency_factor = config.global_concurrency_factor.next_down();
+        config.validate_with_cpu_quota(1.0).unwrap();
+        assert!(config.validate_with_cpu_quota(2.0).is_err());
+        config.keyspace_concurrency_factor = config.global_concurrency_factor;
+        config.validate_with_cpu_quota(1.0).unwrap();
+        assert!(config.validate_with_cpu_quota(f64::MAX).is_err());
+    }
+
+    fn txn_limiter(global: usize, keyspace: usize, queue: u64) -> WorkerLimiter {
+        let quota = SysQuota::cpu_cores_quota();
+        WorkerLimiter::new(
+            (global as f64 + 0.5) / quota,
+            (keyspace as f64 + 0.5) / quota,
+            1.0,
+            Duration::from_millis(20),
+            queue,
+            WorkerType::TxnChunk,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_txn_chunk_limiter_keyspace_isolation_and_cancelled_waiters() {
+        use futures::poll;
+
+        let limiter = txn_limiter(4, 2, 2);
+        let first = limiter.acquire_permit(42).await.unwrap();
+        let second = limiter.acquire_permit(42).await.unwrap();
+        assert_eq!(limiter.global_semaphore.available_permits(), 2);
+        {
+            let waiting = limiter.acquire_permit(42);
+            tokio::pin!(waiting);
+            assert!(poll!(&mut waiting).is_pending());
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 1);
+            // A keyspace waiter has not acquired a global permit.
+            let other = limiter.acquire_permit(43).await.unwrap();
+            assert_eq!(limiter.global_semaphore.available_permits(), 1);
+            drop(other);
+        }
+        assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+        drop((first, second));
+        assert_eq!(limiter.global_semaphore.available_permits(), 4);
+        assert_eq!(
+            limiter
+                .keyspace_semaphores
+                .get(&42)
+                .unwrap()
+                .available_permits(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn test_txn_chunk_limiter_queue_timeout_and_partial_permit_cleanup() {
+        use futures::poll;
+
+        let limiter = txn_limiter(2, 2, 1);
+        let first = limiter.acquire_permit(1).await.unwrap();
+        let second = limiter.acquire_permit(1).await.unwrap();
+        {
+            // Keyspace 2 has capacity, so this holds a partial keyspace permit
+            // while waiting for global capacity. Queue accounting must cover both.
+            let waiting = limiter.acquire_permit(2);
+            tokio::pin!(waiting);
+            assert!(poll!(&mut waiting).is_pending());
+            assert_eq!(
+                limiter
+                    .keyspace_semaphores
+                    .get(&2)
+                    .unwrap()
+                    .available_permits(),
+                1
+            );
+            assert!(limiter.acquire_permit(3).await.is_none());
+        }
+        assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            limiter
+                .keyspace_semaphores
+                .get(&2)
+                .unwrap()
+                .available_permits(),
+            2
+        );
+        assert!(
+            tokio::time::timeout(limiter.wait_timeout(), limiter.acquire_permit(2))
+                .await
+                .is_err()
+        );
+        assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            limiter
+                .keyspace_semaphores
+                .get(&2)
+                .unwrap()
+                .available_permits(),
+            2
+        );
+        drop((first, second));
+        assert!(limiter.acquire_permit(2).await.is_some());
+        assert_eq!(limiter.global_semaphore.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_txn_chunk_limiter_is_independent_of_other_pools() {
+        let txn = txn_limiter(2, 2, 2);
+        let others: Vec<_> = [
+            WorkerType::Compaction,
+            WorkerType::Coprocessor,
+            WorkerType::WriteSst,
+        ]
+        .iter()
+        .map(|worker_type| WorkerLimiter {
+            worker_type: *worker_type,
+            ..txn_limiter(2, 2, 2)
+        })
+        .collect();
+        let mut other_permits = Vec::new();
+        for limiter in &others {
+            other_permits.push(limiter.acquire_permit(42).await.unwrap());
+            other_permits.push(limiter.acquire_permit(42).await.unwrap());
+        }
+        let first = txn.acquire_permit(42).await.unwrap();
+        let second = txn.acquire_permit(42).await.unwrap();
+        drop(other_permits);
+        for limiter in &others {
+            assert_eq!(limiter.global_semaphore.available_permits(), 2);
+            assert!(limiter.acquire_permit(42).await.is_some());
+        }
+        drop((first, second));
+    }
 
     #[test]
     fn test_coprocessor_limiter_validate_default_ok() {
