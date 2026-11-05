@@ -159,6 +159,12 @@ impl TenantStoreLimiter {
         let mode = Mode::parse(mode).expect("validated tenant-aware mode");
         let policy = Policy::new(burst, max_pending_bytes, now);
         Self::publish_burst_window(&policy);
+        STATE
+            .with_label_values(&["wal_rate_control_enabled"])
+            .set(1.0);
+        STATE
+            .with_label_values(&["backend_recovery_wal_gate_blocked"])
+            .set(0.0);
         Arc::new(Self {
             store,
             state: Mutex::new(State {
@@ -218,17 +224,18 @@ impl TenantStoreLimiter {
     /// Publishes intent. New requests wait during ledger handoff; old receipts
     /// retain their original accounting owner through completion/cancellation.
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
-        self.update_config(Some(mode), None, None)
+        self.update_config(Some(mode), None, None, None)
     }
 
-    /// Prevalidates and applies mode, burst and latency-target intent under one
-    /// state lock. It never grants work, runs feedback or resets byte
-    /// ownership.
+    /// Prevalidates and applies mode, burst, latency target and WAL feedback
+    /// intent under one state lock. It never grants work, runs feedback or
+    /// resets byte ownership.
     pub fn update_config(
         &self,
         mode: Option<&str>,
         burst: Option<Duration>,
         backend_target: Option<Duration>,
+        wal_rate_control: Option<bool>,
     ) -> Result<(), String> {
         let mode = mode.map(Mode::parse).transpose()?;
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
@@ -242,7 +249,7 @@ impl TenantStoreLimiter {
                 "tenant-aware-backend-ready-latency-target must be between 1ms and 1s".to_owned(),
             );
         }
-        let (mode_changed, burst_changed, target_changed) = {
+        let (mode_changed, burst_changed, target_changed, wal_changed) = {
             let mut state = self.state.lock();
             let managed = state.managed;
             let burst_changed = burst.is_some_and(|burst| {
@@ -253,6 +260,17 @@ impl TenantStoreLimiter {
             if burst_changed {
                 Self::publish_burst_window(&state.policy);
             }
+            let wal_changed = wal_rate_control.is_some_and(|enabled| {
+                state.policy.update_wal_rate_control(
+                    enabled,
+                    Instant::now(),
+                    self.pressure(),
+                    managed,
+                )
+            });
+            if wal_changed {
+                self.publish_policy(state.policy.snapshot());
+            }
             let mode_changed = mode.is_some_and(|mode| state.desired != mode);
             let target_changed =
                 backend_target.is_some_and(|target| state.backend_target != target);
@@ -262,7 +280,7 @@ impl TenantStoreLimiter {
                     .with_label_values(&["backend_target_seconds"])
                     .set(target.as_secs_f64());
             }
-            if mode_changed || target_changed {
+            if mode_changed || target_changed || wal_changed {
                 let target = state.backend_target;
                 self.backend_observer.reset(target);
                 state.policy.reset_backend_evidence(target, Instant::now());
@@ -274,7 +292,7 @@ impl TenantStoreLimiter {
                     .with_label_values(&["transition"])
                     .set(f64::from(state.managed != (mode == Mode::Enforce)));
             }
-            (mode_changed, burst_changed, target_changed)
+            (mode_changed, burst_changed, target_changed, wal_changed)
         };
         if mode.is_some() {
             EVENTS.with_label_values(&["mode_requested"]).inc();
@@ -285,7 +303,12 @@ impl TenantStoreLimiter {
         if target_changed {
             EVENTS.with_label_values(&["backend_target_updated"]).inc();
         }
-        if mode_changed || burst_changed || target_changed {
+        if wal_changed {
+            EVENTS
+                .with_label_values(&["wal_rate_control_updated"])
+                .inc();
+        }
+        if mode_changed || burst_changed || target_changed || wal_changed {
             self.work.notify_one();
         }
         if mode_changed {
@@ -305,6 +328,12 @@ impl TenantStoreLimiter {
     #[cfg(test)]
     pub fn backend_ready_target(&self) -> Duration {
         self.state.lock().backend_target
+    }
+
+    /// Effective WAL rate feedback intent, including idle Legacy updates.
+    #[cfg(test)]
+    pub fn wal_rate_control_enabled(&self) -> bool {
+        self.state.lock().policy.snapshot().wal_rate_control_enabled
     }
 
     /// Starts observation after flow-control waits. The returned guard retains
@@ -570,7 +599,15 @@ impl TenantStoreLimiter {
             ("wal_compacted_epoch", snapshot.wal_compacted_epoch as f64),
             ("wal_ring_len", snapshot.wal_ring_len as f64),
             ("wal_reuse_headroom", snapshot.wal_reuse_headroom as f64),
+            (
+                "wal_rate_control_enabled",
+                f64::from(snapshot.wal_rate_control_enabled),
+            ),
             ("wal_rate_limit_bytes", snapshot.wal_rate_limit),
+            (
+                "backend_recovery_wal_gate_blocked",
+                f64::from(snapshot.backend_recovery_wal_gate_blocked),
+            ),
             ("wal_cuts", snapshot.wal_cuts as f64),
             ("wal_recoveries", snapshot.wal_recoveries as f64),
             ("wal_probe_recoveries", snapshot.wal_probe_recoveries as f64),

@@ -451,6 +451,10 @@ Why this design exists:
 - Request receipts retain their accounting owner across online configuration
   changes. Mode handoffs drain old requests and debt; burst changes settle the
   old refill window and clamp only positive credit, preserving outstanding debt.
+  Removing the last finite budget must still repay old limited debt without
+  accumulating positive credit. WAL feedback can be observation-only online;
+  this removes both its cap and backend-recovery headroom gate, never the writer
+  guard. Re-enabling learns a fresh WAL cap without changing byte ownership.
   Cancellation refunds only known-unsubmitted tenant grants; an indeterminate
   engine result retains outstanding accounting just as it retains the latch.
 - Sample backend readiness at the final callback's entrance, before cleanup

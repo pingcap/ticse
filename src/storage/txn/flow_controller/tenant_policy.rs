@@ -111,6 +111,7 @@ pub struct Snapshot {
     pub wal_compacted_epoch: u32,
     pub wal_ring_len: usize,
     pub wal_reuse_headroom: usize,
+    pub wal_rate_control_enabled: bool,
     pub wal_rate_limit: f64,
     pub wal_cuts: u64,
     pub wal_recoveries: u64,
@@ -125,6 +126,8 @@ pub struct Snapshot {
     /// Low-headroom cuts from repeated eligible observations of unchanged
     /// epochs.
     pub wal_low_headroom_time_cuts: u64,
+    /// Whether WAL headroom alone closes the backend recovery gate.
+    pub backend_recovery_wal_gate_blocked: bool,
     pub backend_rate_limit: f64,
     pub backend_cuts: u64,
     pub backend_probes: u64,
@@ -282,6 +285,9 @@ pub struct Policy {
     memory_rate: f64,
     bypass_rate: f64,
     limited_rate: f64,
+    // Retire old limited debt after the last finite cap disappears. This
+    // rate never creates positive credit or throttles unrestricted grants.
+    debt_repayment_rate: f64,
     last_refill: Instant,
     last_control: Option<Instant>,
     last_recovery_step: Instant,
@@ -297,6 +303,7 @@ pub struct Policy {
     growth_cuts: u64,
     growth_healthy_since: Option<Instant>,
     growth_idle_since: Option<Instant>,
+    wal_rate_control_enabled: bool,
     wal_pressure: Option<WalPressureSnapshot>,
     wal_previous: Option<WalPressureSnapshot>,
     // C-only observations must not consume progress since the last rotation.
@@ -357,6 +364,7 @@ impl Policy {
             memory_rate: f64::INFINITY,
             bypass_rate: 0.0,
             limited_rate: 0.0,
+            debt_repayment_rate: 0.0,
             last_refill: now,
             last_control: None,
             last_recovery_step: now,
@@ -372,6 +380,7 @@ impl Policy {
             growth_cuts: 0,
             growth_healthy_since: None,
             growth_idle_since: None,
+            wal_rate_control_enabled: true,
             wal_pressure: None,
             wal_previous: None,
             wal_last_rotation: None,
@@ -529,7 +538,7 @@ impl Policy {
 
     /// Returns a grant only when its write is known not to have been submitted.
     pub fn refund(&mut self, grant: Grant, now: Instant) {
-        self.refill(now, self.limited_rate, true);
+        self.refill_managed(now);
         self.retire(&grant, now);
         if grant.charge != 0 {
             self.balance = (self.balance + grant.charge as f64).min(self.capacity());
@@ -588,13 +597,61 @@ impl Policy {
         true
     }
 
+    /// Changes WAL feedback without changing queued requests or receipt
+    /// ownership. Each transition starts a new decision history; raw source
+    /// observations and cumulative counters remain available while feedback
+    /// is disabled.
+    pub fn update_wal_rate_control(
+        &mut self,
+        enabled: bool,
+        now: Instant,
+        pressure: Pressure,
+        allow_grant: bool,
+    ) -> bool {
+        if self.wal_rate_control_enabled == enabled {
+            return false;
+        }
+        self.refill_for_mode(now, pressure, allow_grant);
+        self.wal_rate_control_enabled = enabled;
+        self.wal_rate_limit = f64::INFINITY;
+        self.wal_previous = None;
+        self.wal_last_rotation = None;
+        self.wal_cut_epoch = None;
+        self.wal_recovery_epoch = None;
+        self.wal_healthy_since = None;
+        self.wal_idle_since = None;
+        self.wal_low_headroom_since = None;
+        self.wal_last_recovery = now;
+        self.wal_last_cut = now;
+        // Recompute the effective budget before the next possible grant.
+        self.last_control = None;
+        true
+    }
+
+    fn backend_wal_recovery_allowed(&self) -> bool {
+        !self.wal_rate_control_enabled
+            || self
+                .wal_pressure
+                .is_none_or(|wal| wal.reuse_headroom() >= 3)
+    }
+
     fn refill_for_mode(&mut self, now: Instant, pressure: Pressure, allow_grant: bool) {
-        let rate = if allow_grant {
-            self.limited_rate
+        if allow_grant {
+            self.refill_managed(now);
         } else {
-            finite_rate(pressure)
-        };
-        self.refill(now, rate, allow_grant);
+            self.refill(now, finite_rate(pressure), false);
+        }
+    }
+
+    fn refill_managed(&mut self, now: Instant) {
+        if self.total_rate.is_infinite() {
+            self.refill(now, self.debt_repayment_rate, false);
+            if self.balance >= 0.0 {
+                self.debt_repayment_rate = 0.0;
+            }
+        } else {
+            self.refill(now, self.limited_rate, true);
+        }
     }
 
     fn refill(&mut self, now: Instant, rate: f64, credit_allowed: bool) {
@@ -809,6 +866,9 @@ impl Policy {
     }
 
     fn observe_wal(&mut self, now: Instant, pressure: Pressure, tick: u64) {
+        if !self.wal_rate_control_enabled {
+            return;
+        }
         let Some(wal) = self.wal_pressure else {
             self.wal_previous = None;
             self.wal_last_rotation = None;
@@ -1051,9 +1111,7 @@ impl Policy {
                 safe_to_recover: recovering
                     && !self.global_fallback
                     && emergency.is_none()
-                    && self
-                        .wal_pressure
-                        .is_none_or(|wal| wal.reuse_headroom() >= 3),
+                    && self.backend_wal_recovery_allowed(),
                 min_rate: pressure.min_rate.max(1.0),
             };
             self.backend_feedback.observe(now, sample, conditions);
@@ -1070,6 +1128,9 @@ impl Policy {
                     || trials.contains_key(keyspace)
                     || now.saturating_duration_since(tenant.last_activity) < IDLE_RETENTION
             });
+        }
+        if self.limited_rate > 0.0 {
+            self.debt_repayment_rate = self.limited_rate;
         }
         if self.total_rate.is_infinite() && !self.global_fallback {
             for tenant in self.tenants.values_mut() {
@@ -1392,6 +1453,7 @@ impl Policy {
             wal_compacted_epoch: self.wal_pressure.map_or(0, |wal| wal.compacted_epoch_id),
             wal_ring_len: self.wal_pressure.map_or(0, |wal| wal.epoch_rotate_len),
             wal_reuse_headroom: self.wal_pressure.map_or(0, |wal| wal.reuse_headroom()),
+            wal_rate_control_enabled: self.wal_rate_control_enabled,
             wal_rate_limit: self.wal_rate_limit,
             wal_cuts: self.wal_cuts,
             wal_recoveries: self.wal_recoveries,
@@ -1400,6 +1462,7 @@ impl Policy {
             wal_headroom_two_cuts: self.wal_headroom_two_cuts,
             wal_low_headroom_cuts: self.wal_low_headroom_cuts,
             wal_low_headroom_time_cuts: self.wal_low_headroom_time_cuts,
+            backend_recovery_wal_gate_blocked: !self.backend_wal_recovery_allowed(),
             backend_rate_limit: self.backend_feedback.rate,
             backend_cuts: self.backend_feedback.cuts,
             backend_probes: self.backend_feedback.probes,
@@ -1625,6 +1688,161 @@ mod wal_tests {
         assert_eq!(policy.snapshot().pending_requests, 1);
         assert_eq!(policy.snapshot().wal_rate_limit, 950.0);
         (policy, eligible, pending)
+    }
+
+    #[test]
+    fn test_disabled_wal_keeps_raw_observations_without_feedback_actions() {
+        let origin = Instant::now();
+        let (mut policy, now, _) = queued_low_headroom(origin);
+        let before = policy.snapshot();
+        assert!(policy.update_wal_rate_control(
+            false,
+            now,
+            pressure(now, f64::INFINITY, 500),
+            false
+        ));
+        for second in 1..=20 {
+            let time = now + Duration::from_secs(second);
+            policy.set_wal_pressure(Some(wal(12 + second as u32, 9)));
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        }
+        let after = policy.snapshot();
+        assert!(!after.wal_rate_control_enabled);
+        assert!(after.wal_source_available);
+        assert_eq!(after.wal_current_epoch, 32);
+        assert!(after.wal_rate_limit.is_infinite());
+        assert!(after.total_rate.is_infinite());
+        assert!(!after.backend_recovery_wal_gate_blocked);
+        assert_eq!(after.wal_cuts, before.wal_cuts);
+        assert_eq!(after.wal_recoveries, before.wal_recoveries);
+        assert_eq!(after.wal_steady_rotations, before.wal_steady_rotations);
+        assert_eq!(
+            after.wal_low_headroom_time_cuts,
+            before.wal_low_headroom_time_cuts
+        );
+    }
+
+    #[test]
+    fn test_wal_reenable_relearns_instead_of_reusing_previous_cap() {
+        let origin = Instant::now();
+        let (mut policy, now, _) = queued_low_headroom(origin);
+        let old_cap = policy.wal_rate_limit;
+        policy.update_wal_rate_control(false, now, pressure(now, f64::INFINITY, 500), false);
+        let time = now + Duration::from_secs(10);
+        for second in 6..=10 {
+            record(&mut policy, 1, 10_000, now + Duration::from_secs(second));
+        }
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        policy.update_wal_rate_control(true, time, pressure(time, f64::INFINITY, 500), false);
+        assert!(policy.wal_rate_limit.is_infinite());
+        assert!(policy.wal_previous.is_none());
+        assert!(policy.wal_cut_epoch.is_none());
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        assert!(policy.wal_rate_limit > old_cap);
+        assert_eq!(policy.wal_cuts, 2);
+        let cut_at = policy.wal_last_cut;
+        assert!(!policy.update_wal_rate_control(
+            true,
+            time + Duration::from_secs(1),
+            pressure(time, f64::INFINITY, 500),
+            false
+        ));
+        assert_eq!(policy.wal_last_cut, cut_at);
+    }
+
+    #[test]
+    fn test_disabling_only_finite_cap_retires_debt_without_positive_credit() {
+        let origin = Instant::now();
+        let (mut policy, now, _) = queued_low_headroom(origin);
+        let grant = policy
+            .tick(now, pressure(now, f64::INFINITY, 500), true)
+            .pop()
+            .unwrap();
+        assert!(grant.limited);
+        policy.complete(grant, now);
+        let debt = policy.balance;
+        let old_rate = policy.limited_rate;
+        assert!(debt < 0.0);
+        assert!(old_rate > 0.0);
+        policy.update_wal_rate_control(false, now, pressure(now, f64::INFINITY, 500), true);
+        policy.tick(now, pressure(now, f64::INFINITY, 500), true);
+        assert_eq!(policy.balance, debt);
+        assert_eq!(policy.limited_rate, 0.0);
+        assert!(!policy.drained());
+        let later = now + Duration::from_secs(1);
+        policy.tick(later, pressure(later, f64::INFINITY, 500), true);
+        assert!((policy.balance - (debt + old_rate)).abs() < 0.001);
+        let repaid = later + Duration::from_secs(1000);
+        policy.tick(repaid, pressure(repaid, f64::INFINITY, 500), true);
+        assert_eq!(policy.balance, 0.0);
+        assert!(policy.drained());
+        policy.tick(
+            repaid + Duration::from_secs(1000),
+            pressure(repaid, f64::INFINITY, 500),
+            true,
+        );
+        assert_eq!(policy.balance, 0.0);
+    }
+
+    #[test]
+    fn test_wal_toggle_retains_pending_receipts_and_refund_ownership() {
+        let origin = Instant::now();
+        let (mut policy, now, _) = queued_low_headroom(origin);
+        let grant = policy
+            .tick(now, pressure(now, f64::INFINITY, 500), true)
+            .pop()
+            .unwrap();
+        let pending = policy.enqueue(2, 64, now).unwrap();
+        let before = policy.snapshot();
+        for enabled in [false, true, false, true] {
+            policy.update_wal_rate_control(enabled, now, pressure(now, f64::INFINITY, 500), true);
+            let after = policy.snapshot();
+            assert_eq!(after.balance, before.balance);
+            assert_eq!(after.pending_requests, before.pending_requests);
+            assert_eq!(after.inflight_bytes, before.inflight_bytes);
+            assert_eq!(after.inflight_requests, before.inflight_requests);
+        }
+        assert!(policy.cancel_pending(pending, now));
+        assert!(!policy.cancel_pending(pending, now));
+        policy.update_wal_rate_control(false, now, pressure(now, f64::INFINITY, 500), true);
+        policy.tick(now, pressure(now, f64::INFINITY, 500), true);
+        policy.refund(grant, now);
+        assert!(policy.drained());
+        assert_eq!(policy.balance, 0.0);
+    }
+
+    #[test]
+    fn test_backend_recovery_at_headroom_two_requires_wal_feedback_disabled() {
+        let origin = Instant::now();
+        for enabled in [true, false] {
+            let (mut policy, now, _) = queued_low_headroom(origin);
+            policy.set_wal_pressure(Some(wal(12, 10)));
+            policy.backend_feedback.rate = 400.0;
+            policy.update_wal_rate_control(enabled, now, pressure(now, f64::INFINITY, 500), false);
+            policy.reset_backend_evidence(super::super::backend_ready::DEFAULT_TARGET, now);
+            for second in (2..=14).step_by(2) {
+                let time = now + Duration::from_secs(second);
+                policy.set_backend_observation(BackendObservation {
+                    observed_at: time,
+                    successes: 200,
+                    slow: 0,
+                    healthy: 200,
+                    sample_buckets: 20,
+                    slow_buckets: 0,
+                    unknown: 0,
+                    pending: 0,
+                    oldest_pending_age: Duration::ZERO,
+                    success_age: Duration::ZERO,
+                });
+                policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+            }
+            assert_eq!(policy.backend_feedback.probes, u64::from(!enabled));
+            assert_eq!(policy.snapshot().backend_recovery_wal_gate_blocked, enabled);
+            assert_eq!(
+                policy.backend_feedback.rate,
+                if enabled { 400.0 } else { 420.0 }
+            );
+        }
     }
 
     #[test]
@@ -2502,6 +2720,7 @@ mod tests {
     fn test_burst_update_settles_old_credit_and_does_not_fill_larger_bucket() {
         let now = Instant::now();
         let mut p = policy(now);
+        p.total_rate = 1000.0;
         p.limited_rate = 1000.0;
         p.balance = 15.0;
         p.memory_rate = 1500.0;
@@ -2553,6 +2772,7 @@ mod tests {
     fn test_burst_update_repays_only_elapsed_debt_and_unmanaged_never_keeps_credit() {
         let now = Instant::now();
         let mut p = policy(now);
+        p.total_rate = 1000.0;
         p.limited_rate = 1000.0;
         p.balance = -100.0;
         assert!(p.update_burst_window(

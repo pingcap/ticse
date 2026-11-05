@@ -17,12 +17,14 @@ same-version workload comparison, with scheduler and Raft IO fairness enabled.
 tenant-aware-mode = "legacy"
 tenant-aware-burst-window = "20ms"
 tenant-aware-backend-ready-latency-target = "5ms"
+tenant-aware-wal-rate-control-enabled = true
 tenant-aware-metrics-keyspaces = []
 ```
 
 `legacy` remains the default. `observe` computes classifications but still uses
 the legacy bucket. `enforce` uses tenant selection and the managed byte bucket.
-The mode, burst window and backend-ready latency target are online configurable. Observe and enforce require enabled flow
+The mode, burst window, backend-ready latency target and WAL rate feedback
+switch are online configurable. Observe and enforce require enabled flow
 control and a positive Store soft memory limit. The burst window accepts 1 ms
 through 1 s; it bounds accumulated positive credit, not legal command size.
 The metrics allowlist accepts at most 128 distinct keyspaces. Classification
@@ -31,7 +33,7 @@ includes all tracked keyspaces, regardless of that allowlist.
 An online burst change settles elapsed credit using the old window and current
 accounting owner, then caps positive credit at the new capacity. Increasing the
 window does not fill the bucket immediately; decreasing it never erases debt.
-Mode, burst and latency target in one update are validated before any mutation
+Mode, burst, latency target and WAL feedback in one update are validated before any mutation
 and applied under one controller lock. The target accepts 1 ms through 1 s.
 Pending FIFO,
 issued receipts, refunds, feedback clocks and the ledger handoff remain intact.
@@ -40,6 +42,18 @@ requests and runs no pressure feedback. Unmanaged Legacy/observe retain no
 positive credit; a mode handoff still uses its existing accounting owner.
 With no enabled StoreLimiter, the window may be configured without creating a
 controller; non-legacy mode still requires an enabled StoreLimiter.
+
+`tenant-aware-wal-rate-control-enabled = false` makes WAL pressure observation
+only: epoch/ring observations continue, but WAL cuts and recovery actions stop,
+its effective byte cap is infinite, and WAL headroom no longer blocks backend
+recovery. Backend latency, memory and emergency conditions still apply. The
+engine writer guard is unchanged. Toggling the switch invalidates old WAL
+learning and backend healthy/bad windows; re-enabling learns from new pressure
+and actual grants rather than restoring a stale cap. Cumulative counters,
+pending requests and receipt ownership remain intact. If this removes the last
+finite budget, old limited debt continues repayment at its previous limited
+rate, capped at zero credit; unrestricted requests do not spend this debt-only
+repayment balance.
 
 ## Request and accounting contract
 
@@ -259,7 +273,7 @@ Recovery requires fresh, sufficient small-write samples: none above target and
 at least 99% below 70% of target, no unknown observations and no overdue live
 probe. Ten seconds of these healthy observations permit a 5% increase only while
 this cap binds, limited demand is queued, memory is healthy and WAL reuse
-headroom is at least three when a WAL source exists. Recovery does not require
+headroom is at least three when WAL rate feedback is enabled and a source exists. Recovery does not require
 a new compacted epoch. A new explicit slow sample or target-overdue probe during
 this tentative increase withdraws only that increase at the normal 100 ms
 control cadence; it need not wait for the stronger sustained-cut condition.
@@ -303,6 +317,10 @@ only actual online window changes, not initialization or same-value updates.
 Other Legacy policy gauges may still retain their last observed values.
 WAL fields expose source availability, current/compacted epochs, effective ring
 length, reuse headroom, the byte cap and its cut/recovery counts.
+`wal_rate_control_enabled` reports online intent; `wal_rate_limit_bytes` is
+infinite while disabled. `backend_recovery_wal_gate_blocked` reports only the
+WAL headroom recovery condition, not whether every other recovery condition is
+healthy. `wal_rate_control_updated` counts actual switch changes.
 `wal_probe_recoveries` counts steps without new compaction progress, excluding
 compaction-credit steps and idle cap removal. `wal_steady_rotations` counts
 headroom-two epoch-advance observations retaining a finite cap because compaction

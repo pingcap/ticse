@@ -80,7 +80,14 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             let backend_target = flow_control
                 .remove("tenant_aware_backend_ready_latency_target")
                 .map(ReadableDuration::from);
-            if mode.is_some() || burst.is_some() || backend_target.is_some() {
+            let wal_rate_control = flow_control
+                .remove("tenant_aware_wal_rate_control_enabled")
+                .map(bool::from);
+            if mode.is_some()
+                || burst.is_some()
+                || backend_target.is_some()
+                || wal_rate_control.is_some()
+            {
                 self.scheduler
                     .lock()
                     .unwrap()
@@ -88,6 +95,7 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
                         mode.as_deref(),
                         burst.map(|v| v.0),
                         backend_target.map(|v| v.0),
+                        wal_rate_control,
                     )?;
             }
         }

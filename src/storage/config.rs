@@ -466,8 +466,8 @@ pub struct Config {
     /// Startup-only fairness policy, independent of read-pool scheduling.
     #[online_config(skip)]
     pub scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig,
-    // Only the tenant-aware mode and burst window support online changes;
-    // pressure thresholds and the metrics allowlist remain startup-only.
+    // Tenant policy controls support online changes; pressure thresholds and
+    // the metrics allowlist remain startup-only.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
     // TODO: Do not support online config currently.
@@ -674,6 +674,9 @@ pub struct FlowControlConfig {
     /// Target for small foreground writes from submission to final callback;
     /// includes quorum/apply/CDC and excludes the subsequent scheduler wake.
     pub tenant_aware_backend_ready_latency_target: ReadableDuration,
+    /// Enables independent WAL rate feedback and its backend-recovery gate.
+    /// Disabling it preserves WAL observation and the engine's writer guard.
+    pub tenant_aware_wal_rate_control_enabled: bool,
     /// Bounded metric detail only; classification always includes every tenant.
     #[online_config(skip)]
     pub tenant_aware_metrics_keyspaces: Vec<u32>,
@@ -720,6 +723,7 @@ impl Default for FlowControlConfig {
             tenant_aware_mode: "legacy".to_owned(),
             tenant_aware_burst_window: ReadableDuration::millis(20),
             tenant_aware_backend_ready_latency_target: ReadableDuration::millis(5),
+            tenant_aware_wal_rate_control_enabled: true,
             tenant_aware_metrics_keyspaces: Vec::new(),
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
@@ -1058,6 +1062,13 @@ mod tests {
             config.tenant_aware_backend_ready_latency_target,
             ReadableDuration::millis(5)
         );
+        assert!(config.tenant_aware_wal_rate_control_enabled);
+        assert!(
+            toml::from_str::<FlowControlConfig>("")
+                .unwrap()
+                .tenant_aware_wal_rate_control_enabled
+        );
+        config.tenant_aware_wal_rate_control_enabled = false;
         for mode in ["legacy", "observe", "enforce"] {
             config.tenant_aware_mode = mode.to_owned();
             config.tenant_aware_metrics_keyspaces = vec![0, 1, u32::MAX];

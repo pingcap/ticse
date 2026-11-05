@@ -484,12 +484,16 @@
 ## and enforce require flow control and a positive soft Store memory limit.
 # tenant-aware-mode = "legacy"
 
-## Startup-only positive credit window, between 1ms and 1s. A legal request
+## Online positive credit window, between 1ms and 1s. A legal request
 ## larger than this window uses one full byte debt, not an extra token bucket.
 # tenant-aware-burst-window = "20ms"
 # Target from small foreground write submission to final callback, including
 # quorum/apply/CDC, excluding the subsequent scheduler wake. Online: 1ms..1s.
 # tenant-aware-backend-ready-latency-target = "5ms"
+
+## Online WAL entrance-rate feedback. False retains epoch observations and
+## writer safety guards, but removes its cap and backend-recovery headroom gate.
+# tenant-aware-wal-rate-control-enabled = true
 
 ## Startup-only metric detail, at most 128 unique IDs. All active keyspaces
 ## participate in classification, even when they are absent from this list.

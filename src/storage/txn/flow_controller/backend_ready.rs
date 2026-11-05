@@ -191,7 +191,7 @@ impl Observer {
         }
     }
 
-    /// Invalidates decision evidence on a mode/target change, while retaining
+    /// Invalidates decision evidence on a control change, while retaining
     /// every pending probe and all request accounting outside this publisher.
     pub fn reset(&self, target: Duration) {
         let mut observations = self.observations.lock();
