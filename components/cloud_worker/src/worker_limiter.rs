@@ -176,10 +176,10 @@ pub struct TxnChunkLimiterConfig {
 impl Default for TxnChunkLimiterConfig {
     fn default() -> Self {
         Self {
-            global_concurrency_factor: 6.0,
-            keyspace_concurrency_factor: 2.0,
+            global_concurrency_factor: 24.0,
+            keyspace_concurrency_factor: 8.0,
             max_queue_size: 32,
-            wait_timeout: ReadableDuration::secs(5),
+            wait_timeout: ReadableDuration::secs(30),
         }
     }
 }
