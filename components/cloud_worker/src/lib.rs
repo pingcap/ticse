@@ -1212,8 +1212,7 @@ pub struct Config {
     pub black_list: BlackListConfigWithReqTypes,
     /// Observes the disk backing `data_dir`; requires a restart to change.
     pub io_capacity: tikv::storage::config::IoCapacityConfig,
-    /// Restart-only transaction upload admission; coprocessor limits do not
-    /// apply.
+    /// Restart-only transaction upload admission;
     pub txn_chunk_limiter: TxnChunkLimiterConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.

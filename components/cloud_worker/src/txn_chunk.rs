@@ -83,13 +83,11 @@ pub(crate) async fn handle_txn_chunk(
     // The spawned worker owns admission through metadata lookup and the DFS PUT,
     // even if the HTTP waiter disconnects. Legacy GET never polls its body.
     let body = if parts.method == http::Method::POST {
-        fail::fail_point!("worker_txn_chunk_before_body_read");
         hyper::body::to_bytes(body).await?
     } else {
         drop(body);
         Bytes::new()
     };
-    fail::fail_point!("worker_txn_chunk_before_keyspace_info");
     let keyspace_info = match ctx
         .txn_chunk_handler
         .acquire_keyspace_info(ctx.clone(), keyspace_id)
@@ -251,7 +249,6 @@ pub(crate) async fn create_txn_chunk(
     let mut txn_chunk_buf = vec![];
     txn_chunk_builder.finish(&mut txn_chunk_buf);
     let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
-    fail::fail_point!("worker_txn_chunk_before_upload");
     if let Err(err) = dfs.create(chunk_id, txn_chunk_buf.into(), opts).await {
         return Ok(make_response(
             StatusCode::INTERNAL_SERVER_ERROR,

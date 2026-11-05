@@ -272,22 +272,12 @@ Design rationale:
 ### WorkerLimiter
 
 - Global semaphore limits total concurrent work.
-- Transaction chunks have a separate `txn_chunk_limiter`; coprocessor,
-  compaction and SST pools do not gate them. Its restart-only
-  `[txn-chunk-limiter]` factors default to global 6 and keyspace 2, with
-  `max(2, floor(CPU quota * factor))` active permits. The queue defaults to 32
-  waiters and the whole permit wait to 5s. Queue overflow and timeout return
-  503, counted by `tikv_worker_upload_rejections_total` with
-  `endpoint="txn_chunk"` and `reason="queue_full"` or `reason="wait_timeout"`;
-  existing limiter metrics use `type="txn_chunk"`.
-- Per-keyspace semaphores bound active work, not waiting-queue fairness. A
-  keyspace can fill the txn queue; the minimum of two permits also limits
-  isolation on small CPU quotas. Separate pools do not reserve CPU, DFS
-  bandwidth or memory.
+- Per-keyspace semaphores prevent a single keyspace from monopolizing
+  worker capacity.
 - Vector-index compaction has its own semaphore and is fail-fast.
 
 Design rationale:
-- Keyspace isolation is needed for multi-tenant environments.
+- Keyspace fairness is required for multi-tenant environments.
 - Vector-index compaction is CPU heavy and must not queue long.
 - Use semaphores instead of queues to keep timeouts simple.
 
@@ -861,10 +851,8 @@ and store them in DFS for later commit.
 ### Key flow
 
 1. Client sends `/txn_chunk` POST with keyspace id.
-2. Worker validates method/query, then acquires dedicated keyspace and global
-   txn permits before polling the body. Both permits remain worker-owned through
-   metadata and upload even if the HTTP waiter disappears. Legacy GET resolves
-   encryption under the same admission but never consumes its body.
+2. Worker validates the request and acquires dedicated global and per-keyspace
+   txn admission before reading the body.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
@@ -873,12 +861,14 @@ and store them in DFS for later commit.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
 
+Admission remains held through metadata lookup and upload, including after a
+client disconnect. Legacy GET follows the same admission and metadata flow
+without reading its body.
+
 ### Why per-keyspace permits
 
-- Bound a keyspace's active encoding and DFS work.
-- Coprocessor overrides no longer tune txn uploads; migrate those overrides to
-  `[txn-chunk-limiter]`. Admission limits concurrency only: txn bodies/builders
-  are not yet charged to shared memory and body reads have no upload deadline.
+- Prevent a single keyspace from exhausting CPU and memory.
+- Protect DFS from overload due to large uploads.
 
 ### Encryption key handling
 
