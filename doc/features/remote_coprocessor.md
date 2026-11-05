@@ -76,8 +76,8 @@ this order:
    load. Remote pays an object-store read per range, so random-read requests
    such as IndexLookUp table-side tasks run slower there.
 3. Otherwise the request offloads when its estimated blocks size reaches
-   `remote-coprocessor-min-blocks-size` (lowered for long queries), or when its
-   lazy remote pattern window says so.
+   `remote-coprocessor-min-blocks-size` (lowered for long queries). A request
+   with a lazy remote pattern also needs its pattern window to say so.
 
 Requests with at least `remote-coprocessor-num-ranges` ranges estimate their
 blocks size from an evenly spaced sample of that many ranges.
@@ -102,7 +102,8 @@ these reasons:
 - `few_blocks_per_range`: the estimated blocks size per range is below
   `remote-coprocessor-min-blocks-size-per-range`.
 
-Requests below the blocks-size minimum run locally without a reason. The metric
+On a CPU that is not idle, requests below the blocks-size minimum run locally
+without a reason. The metric
 records a single primary reason per decision, so its per-reason QPS sums to the
 total decision QPS without double counting.
 
