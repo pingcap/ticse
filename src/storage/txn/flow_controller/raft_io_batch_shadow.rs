@@ -22,6 +22,9 @@ const MIN_BATCHES: u64 = 64;
 const BASELINE_WINDOWS: usize = 30;
 const MAX_SPARSE_WINDOWS: u64 = 5;
 const BUSY_FRACTION: f64 = 0.9;
+const MODERATE_BUSY_FRACTION: f64 = 0.95;
+const MODERATE_WINDOWS: usize = 5;
+const MODERATE_REQUIRED: usize = 4;
 const BAD_WINDOWS: u64 = 3;
 const INITIAL_GRANT_SECONDS: u64 = 5;
 const HEALTHY_SECONDS: u64 = 10;
@@ -138,8 +141,33 @@ struct Evidence {
     seconds: u64,
     overloaded: bool,
     severe_batch: bool,
+    moderate_batch: Option<bool>,
     healthy: bool,
     stalled_batch: Option<u64>,
+}
+
+#[derive(Default)]
+struct Moderate {
+    second: u64,
+    valid: usize,
+    recent: [bool; MODERATE_WINDOWS],
+}
+
+impl Moderate {
+    fn observe(&mut self, second: u64, qualified: bool) -> bool {
+        if self.second.checked_add(1) != Some(second) {
+            *self = Self::default();
+        }
+        self.second = second;
+        self.valid = (self.valid + 1).min(MODERATE_WINDOWS);
+        self.recent.rotate_left(1);
+        self.recent[MODERATE_WINDOWS - 1] = qualified;
+        qualified && self.valid == MODERATE_WINDOWS && self.qualified() >= MODERATE_REQUIRED
+    }
+
+    fn qualified(&self) -> usize {
+        self.recent.iter().filter(|&&sample| sample).count()
+    }
 }
 
 struct GrantHistory {
@@ -161,6 +189,8 @@ struct Decisions {
     next_change: u64,
     last_stalled_batch: Option<u64>,
     last_cut_factor: f64,
+    last_cut_moderate: bool,
+    moderate: Moderate,
 }
 
 impl Default for Decisions {
@@ -178,6 +208,8 @@ impl Default for Decisions {
             next_change: 0,
             last_stalled_batch: None,
             last_cut_factor: 0.0,
+            last_cut_moderate: false,
+            moderate: Moderate::default(),
         }
     }
 }
@@ -194,6 +226,7 @@ impl Decisions {
         self.bad = 0;
         self.healthy = 0;
         self.grant_history = None;
+        self.moderate = Moderate::default();
     }
 
     fn observe_grant(&mut self, second: u64, tenant: Option<u32>) {
@@ -226,11 +259,29 @@ impl Decisions {
 
     fn evaluate(&mut self, second: u64, load: &Load, evidence: Evidence) -> &'static str {
         self.other_rate_floor = load.min_rate.max(load.bypass_budget / 0.9);
-        if evidence.overloaded && load.competition {
+        let hard = evidence.overloaded && load.competition;
+        let moderate = if let Some(qualified) = evidence.moderate_batch
+            && self.cap.is_finite()
+            && self.cap < load.safety_rate
+            && load.competition
+            && !evidence.healthy
+            && self.probe_from.is_none()
+        {
+            self.moderate.observe(second, qualified && load.queued)
+        } else {
+            self.moderate = Moderate::default();
+            false
+        };
+        if hard || moderate {
             self.healthy = 0;
-            self.bad = (self.bad + 1).min(BAD_WINDOWS);
-            if self.bad < BAD_WINDOWS {
-                return "high_evidence";
+            if hard {
+                self.bad = (self.bad + 1).min(BAD_WINDOWS);
+                // Give a pending hard cut priority over a moderate one.
+                if self.bad < BAD_WINDOWS {
+                    return "high_evidence";
+                }
+            } else {
+                self.bad = 0;
             }
             // The byte ledger divides by five even during ramp-up. Wait until
             // one dominant tenant has been granting across the whole interval.
@@ -250,6 +301,7 @@ impl Decisions {
                 self.cap = previous;
                 self.next_change = second + ROLLBACK_DELAY;
                 self.last_stalled_batch = evidence.stalled_batch;
+                self.moderate = Moderate::default();
                 return "would_rollback";
             }
             // A first cut still requires a grant below independent safety.
@@ -264,7 +316,7 @@ impl Decisions {
             }
             let rate = load.grant.min(load.safety_rate).min(self.cap);
             let anchor = self.anchor.unwrap_or(load.grant);
-            let cut_factor = if evidence.severe_batch {
+            let cut_factor = if hard && evidence.severe_batch {
                 SEVERE_CUT_FACTOR
             } else {
                 CUT_FACTOR
@@ -278,6 +330,8 @@ impl Decisions {
             self.next_change = second + CUT_INTERVAL;
             self.last_stalled_batch = evidence.stalled_batch;
             self.last_cut_factor = cut_factor;
+            self.last_cut_moderate = !hard;
+            self.moderate = Moderate::default();
             return "would_cut";
         }
 
@@ -308,6 +362,7 @@ impl Decisions {
         }
         self.healthy = 0;
         self.probe_from = None;
+        self.moderate = Moderate::default();
         if nonbinding {
             self.cap = f64::INFINITY;
             self.anchor = None;
@@ -537,6 +592,7 @@ impl Shadow {
             window.merge(self.sparse.window);
             window_seconds += self.sparse.seconds;
             if window.batches() < MIN_BATCHES {
+                self.decisions.moderate = Moderate::default();
                 if window_seconds >= MAX_SPARSE_WINDOWS {
                     return self.skip("insufficient_samples");
                 }
@@ -549,7 +605,8 @@ impl Shadow {
             }
             self.sparse = Sparse::default();
         }
-        let busy = window.busy_seconds() >= BUSY_FRACTION * window_seconds as f64;
+        let busy_seconds = window.busy_seconds();
+        let busy = busy_seconds >= BUSY_FRACTION * window_seconds as f64;
         let backed_up = window.backlogged_batches != 0;
         let enough_batches = window.batches() >= MIN_BATCHES;
         let p95 = window.p95().filter(|_| enough_batches);
@@ -558,6 +615,9 @@ impl Shadow {
             overloaded: (busy || backed_up) && (stalled.is_some() || p95.is_some_and(|p| p > high)),
             // A long in-flight age alone does not choose the faster cut.
             severe_batch: p95.is_some_and(|p| p >= high * 2),
+            moderate_batch: p95
+                .filter(|_| window_seconds == 1)
+                .map(|p| busy_seconds >= MODERATE_BUSY_FRACTION && p > baseline.low),
             healthy: !busy
                 && selection_queue_quiet(&window)
                 && stalled.is_none()
@@ -598,6 +658,14 @@ impl Shadow {
             ("healthy_seconds", self.decisions.healthy as f64),
             ("candidate_rate_bytes_per_sec", self.decisions.cap),
             ("last_cut_factor", self.decisions.last_cut_factor),
+            (
+                "last_cut_moderate",
+                f64::from(self.decisions.last_cut_moderate),
+            ),
+            (
+                "moderate_qualified_windows",
+                self.decisions.moderate.qualified() as f64,
+            ),
             ("high_jitter_multiplier", self.high_jitter_multiplier),
             (
                 "min_anchor_rate_ratio",
@@ -656,6 +724,7 @@ mod tests {
             seconds: 1,
             overloaded: true,
             severe_batch: false,
+            moderate_batch: None,
             healthy: false,
             stalled_batch,
         }
@@ -666,8 +735,17 @@ mod tests {
             seconds: 1,
             overloaded: false,
             severe_batch: false,
+            moderate_batch: None,
             healthy: true,
             stalled_batch: None,
+        }
+    }
+
+    fn moderate(qualified: bool) -> Evidence {
+        Evidence {
+            moderate_batch: Some(qualified),
+            healthy: false,
+            ..healthy()
         }
     }
 
@@ -932,6 +1010,100 @@ mod tests {
             assert_eq!(decisions.cap, expected_cap);
             assert_eq!(decisions.last_cut_factor, expected_factor);
         }
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_moderate_cut_requires_four_of_five_with_current_evidence() {
+        let mut decisions = Decisions {
+            cap: 100.0,
+            anchor: Some(100.0),
+            ..Decisions::default()
+        };
+        let mut load = mixed_load();
+        load.queued = true;
+        for second in 1..5 {
+            assert_eq!(decisions.evaluate(second, &load, moderate(true)), "neutral");
+        }
+        assert_eq!(decisions.evaluate(5, &load, moderate(false)), "neutral");
+        assert_eq!(decisions.cap, 100.0);
+        assert_eq!(decisions.evaluate(6, &load, moderate(true)), "would_cut");
+        assert_eq!(decisions.cap, 90.0);
+        assert!(decisions.last_cut_moderate);
+        assert_eq!(decisions.last_cut_factor, CUT_FACTOR);
+        assert_eq!(decisions.moderate.qualified(), 0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_moderate_history_resets_on_gap_and_healthy_window() {
+        let mut decisions = Decisions {
+            cap: 100.0,
+            anchor: Some(100.0),
+            ..Decisions::default()
+        };
+        let mut load = mixed_load();
+        load.queued = true;
+        for second in 1..5 {
+            decisions.evaluate(second, &load, moderate(true));
+        }
+        assert_eq!(decisions.evaluate(6, &load, moderate(true)), "neutral");
+        assert_eq!(decisions.moderate.qualified(), 1);
+        for second in 7..10 {
+            decisions.evaluate(second, &load, moderate(true));
+        }
+        assert_eq!(decisions.evaluate(10, &load, healthy()), "healthy");
+        assert_eq!(decisions.moderate.qualified(), 0);
+        assert_eq!(decisions.evaluate(11, &load, moderate(true)), "neutral");
+        assert_eq!(decisions.cap, 100.0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_moderate_does_not_start_a_cap_or_cancel_a_probe() {
+        let mut decisions = Decisions::default();
+        let mut load = mixed_load();
+        load.queued = true;
+        for second in 1..=6 {
+            assert_eq!(decisions.evaluate(second, &load, moderate(true)), "neutral");
+        }
+        assert!(decisions.cap.is_infinite());
+        assert_eq!(decisions.moderate.qualified(), 0);
+
+        decisions.cap = 105.0;
+        decisions.probe_from = Some(100.0);
+        for second in 7..=12 {
+            assert_eq!(decisions.evaluate(second, &load, moderate(true)), "neutral");
+        }
+        assert_eq!(decisions.cap, 105.0);
+        assert_eq!(decisions.probe_from, Some(100.0));
+        assert_eq!(decisions.moderate.qualified(), 0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_moderate_yields_to_a_pending_hard_cut() {
+        let mut decisions = Decisions {
+            cap: 100.0,
+            anchor: Some(100.0),
+            ..Decisions::default()
+        };
+        let mut load = mixed_load();
+        load.queued = true;
+        for second in 1..5 {
+            decisions.evaluate(second, &load, moderate(true));
+        }
+        for second in 5..7 {
+            let evidence = Evidence {
+                moderate_batch: Some(true),
+                ..high(None)
+            };
+            assert_eq!(decisions.evaluate(second, &load, evidence), "high_evidence");
+        }
+        assert_eq!(decisions.cap, 100.0);
+        let severe = Evidence {
+            severe_batch: true,
+            ..high(None)
+        };
+        assert_eq!(decisions.evaluate(7, &load, severe), "would_cut");
+        assert_eq!(decisions.cap, 80.0);
+        assert!(!decisions.last_cut_moderate);
     }
 
     #[test]

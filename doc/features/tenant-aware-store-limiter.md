@@ -342,6 +342,13 @@ After active WAL protection clears, new sustained physical overload can cut
 below that WAL cap. Active memory protection and fresh WAL cuts still veto
 Raft IO decisions.
 
+After the Raft IO cap binds, the controller can continue reducing the cap
+while local writes still queue. It requires at least four of five consecutive
+valid one-second windows, including the current one, with the batch worker at
+least 95% busy and physical batch P95 above the recovery threshold. This
+uses the same physical observations and gives a 10% cut. In-progress high
+pressure takes precedence. This continuation cannot establish the first cap.
+
 `tenant-aware-raft-io-min-anchor-rate-ratio` ranges from 0.10 to
 1.0 inclusive. Each cut stops at the largest of the Store minimum, the actual
 grant rate at the first cut times this ratio, and estimated bypass demand
@@ -382,6 +389,8 @@ healthy. `wal_rate_control_updated` counts actual switch changes.
 the configured switches. `raft_io_rate_limit_bytes` and `raft_io_rate_binding`
 show the applied Raft IO cap and whether it limits `B`. `backend_control_active`
 shows whether backend-ready control is effective.
+The Raft IO shadow gauges `moderate_qualified_windows` and `last_cut_moderate`
+show recent qualifying windows and whether the last cut used them.
 `wal_probe_recoveries` counts steps without new compaction progress, excluding
 compaction-credit steps and idle cap removal. `wal_steady_rotations` counts
 headroom-two epoch-advance observations retaining a finite cap because compaction
