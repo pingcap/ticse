@@ -519,10 +519,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
             conf.kvengine.remote_worker_addr = cop_worker_url.clone();
             conf.kvengine.remote_coprocessor_addr = cop_worker_url;
             conf.kvengine.remote_coprocessor_min_blocks_size = switches.remote_cop_min_block_size;
-            // Keep requests on the offload path regardless of local CPU and of how
-            // few blocks each range reads.
+            // Keep requests on the offload path regardless of local CPU.
             conf.kvengine.remote_coprocessor_load_aware = false;
-            conf.kvengine.remote_coprocessor_min_blocks_per_range = 0;
         }
     }
 }

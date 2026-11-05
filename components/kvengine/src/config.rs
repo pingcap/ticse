@@ -154,15 +154,8 @@ pub struct Config {
     /// remote worker.
     pub remote_coprocessor_min_blocks_size: usize,
 
-    /// Requests that read fewer SST blocks per range than this run locally
-    /// whatever the CPU load, because remote pays an object-store read per
-    /// range. Default 6: a point estimates to about one block per level over
-    /// L1-L3 (the estimate skips L0), so this is 2 per level. Zero disables it.
-    pub remote_coprocessor_min_blocks_per_range: usize,
-
-    /// Requests with at least this many ranges estimate their blocks size from
-    /// an evenly spaced sample of at most this many ranges, which bounds the
-    /// cost.
+    /// Deprecated and ignored: a request with more than one range always runs
+    /// locally.
     pub remote_coprocessor_num_ranges: usize,
 
     /// The minimum duration for a coprocessor request to be run on remote.
@@ -334,7 +327,6 @@ impl Default for Config {
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
-            remote_coprocessor_min_blocks_per_range: 6,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(200),
             remote_coprocessor_topn_max_pushdown_rows:

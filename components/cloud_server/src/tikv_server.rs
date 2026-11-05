@@ -1047,7 +1047,6 @@ impl TikvServer {
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
         copr.configure_remote_coprocessor(
             kvengine_config.clone(),
-            self.raw_engines.kv.opts.table_builder_options.block_size,
             self.resource_controller.clone(),
         );
         let copr_config_manager = copr.config_manager();

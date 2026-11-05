@@ -71,17 +71,12 @@ this order:
 
 1. With `remote-coprocessor-load-aware` on and the TiKV process CPU ratio idle,
    the request runs locally whatever its size.
-2. A request that reads fewer than `remote-coprocessor-min-blocks-per-range`
-   SST blocks per range runs locally whatever the CPU load. Remote pays an
-   object-store read per range, so random-read requests such as IndexLookUp
-   table-side tasks run slower there. The block size is
-   `rocksdb.writecf.block-size`, which kvengine uses to build SSTs.
+2. A request with more than one range runs locally whatever the CPU load.
+   Remote pays an object-store read per range, so multi-range requests such as
+   IndexLookUp table-side tasks usually run slower there.
 3. Otherwise the request offloads when its estimated blocks size reaches
    `remote-coprocessor-min-blocks-size` (lowered for long queries). A request
    with a lazy remote pattern also needs its pattern window to say so.
-
-Requests with at least `remote-coprocessor-num-ranges` ranges estimate their
-blocks size from an evenly spaced sample of at most that many ranges.
 
 `tikv_coprocessor_remote_decision_total{result,reason}` records one primary,
 low-cardinality reason for each decision. Requests routed remotely use these
@@ -100,11 +95,11 @@ The first three appear only when load-aware is off. Requests kept local use
 these reasons:
 
 - `cpu_idle`: the load-aware state prefers local execution.
-- `few_blocks_per_range`: the estimated SST blocks per range are fewer than
-  `remote-coprocessor-min-blocks-per-range`.
+- `multiple_ranges`: the request has more than one range. The check runs
+  before the blocks-size estimate, so it covers small requests too.
 
-On a CPU that is not idle, requests below the blocks-size minimum run locally
-without a reason. The metric records a single primary reason per decision, so
+On a CPU that is not idle, single-range requests below the blocks-size minimum
+run locally without a reason. The metric records a single primary reason per decision, so
 its per-reason QPS sums to the total decision QPS without double counting.
 
 `tikv_coprocessor_remote_decision_duration_seconds{reason}` records the process
