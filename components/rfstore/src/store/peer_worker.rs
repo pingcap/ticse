@@ -6897,6 +6897,7 @@ mod tests {
 
     #[test]
     fn test_stale_witness_inbox_releases_replaced_peer_and_completes_callback() {
+        use kvproto::raft_cmdpb::RaftCmdRequest;
         use trace_event::types::TraceContext;
 
         for replacement_id in [None, Some(1), Some(4)] {
