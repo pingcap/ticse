@@ -776,8 +776,10 @@ fn test_serde_custom_tikv_config() {
             previous_master_key: MasterKeyConfig::Plaintext,
         },
         master_key: Default::default(),
+        trusted_kms_endpoints: Vec::new(),
     };
     value.backup = BackupConfig {
+        enable: true,
         num_threads: 456,
         batch_size: 7,
         sst_max_size: ReadableSize::mb(789),

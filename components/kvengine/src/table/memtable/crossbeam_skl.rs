@@ -371,13 +371,6 @@ impl SkipList {
         }
     }
 
-    /// Checks for a physical key, including tombstones, in `[start, end)`.
-    pub fn has_key_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
-        self.data
-            .lower_bound(Included(start.deref()))
-            .is_some_and(|entry| entry.key().as_ref() < end.deref())
-    }
-
     /// Creates a forward iterator for flushing this permanently sealed map.
     ///
     /// Unlike the concurrent iterator, this path borrows the immutable version

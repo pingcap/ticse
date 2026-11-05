@@ -613,6 +613,7 @@ path = "/master/key/path"
 type = "plaintext"
 
 [backup]
+enable = true
 num-threads = 456
 batch-size = 7
 s3-multi-part-size = "15MB"
