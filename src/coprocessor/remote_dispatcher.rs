@@ -2456,7 +2456,8 @@ mod tests {
     fn test_load_aware_remote_offload_uses_resource_control_total_cpu_signal() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut resource_control_config = resource_control::Config::default();
-        resource_control_config.enabled = true;
+        // Load-aware reads the total CPU even when resource control is disabled.
+        resource_control_config.enabled = false;
         resource_control_config.stats_interval = ReadableDuration(Duration::from_secs(1));
         let resource_controller = ResourceController::new(resource_control_config.clone());
         let remote_ctx = RemoteContext::new(
