@@ -27,6 +27,8 @@ const INITIAL_GRANT_SECONDS: u64 = 5;
 const HEALTHY_SECONDS: u64 = 10;
 const CUT_INTERVAL: u64 = 5;
 const ROLLBACK_DELAY: u64 = 20;
+const CUT_FACTOR: f64 = 0.9;
+const SEVERE_CUT_FACTOR: f64 = 0.8;
 
 lazy_static! {
     static ref STATE: GaugeVec = register_gauge_vec!(
@@ -135,6 +137,7 @@ struct Sparse {
 struct Evidence {
     seconds: u64,
     overloaded: bool,
+    severe_batch: bool,
     healthy: bool,
     stalled_batch: Option<u64>,
 }
@@ -157,6 +160,7 @@ struct Decisions {
     probe_from: Option<f64>,
     next_change: u64,
     last_stalled_batch: Option<u64>,
+    last_cut_factor: f64,
 }
 
 impl Default for Decisions {
@@ -173,6 +177,7 @@ impl Default for Decisions {
             probe_from: None,
             next_change: 0,
             last_stalled_batch: None,
+            last_cut_factor: 0.0,
         }
     }
 }
@@ -247,17 +252,24 @@ impl Decisions {
                 self.last_stalled_batch = evidence.stalled_batch;
                 return "would_rollback";
             }
-            // Independent protection already constrains the bucket. A new
-            // IO cut would only add a second response to that same episode.
-            if self.cap >= load.safety_rate
-                && (self.cap.is_finite() || load.grant >= load.safety_rate)
+            // A first cut still requires a grant below independent safety.
+            // An existing cap can become nonbinding when safety contracts.
+            // Fresh physical pressure after the safety veto clears may then
+            // tighten the IO cap from the lower, already effective rate.
+            if self.cap.is_infinite()
                 && load.safety_rate.is_finite()
+                && load.grant >= load.safety_rate
             {
                 return "safety_binding";
             }
             let rate = load.grant.min(load.safety_rate).min(self.cap);
             let anchor = self.anchor.unwrap_or(load.grant);
-            let candidate = (rate * 0.9).max(self.rate_floor(anchor));
+            let cut_factor = if evidence.severe_batch {
+                SEVERE_CUT_FACTOR
+            } else {
+                CUT_FACTOR
+            };
+            let candidate = (rate * cut_factor).max(self.rate_floor(anchor));
             if candidate >= rate {
                 return "at_floor";
             }
@@ -265,6 +277,7 @@ impl Decisions {
             self.anchor = Some(anchor);
             self.next_change = second + CUT_INTERVAL;
             self.last_stalled_batch = evidence.stalled_batch;
+            self.last_cut_factor = cut_factor;
             return "would_cut";
         }
 
@@ -543,6 +556,8 @@ impl Shadow {
         let evidence = Evidence {
             seconds: window_seconds,
             overloaded: (busy || backed_up) && (stalled.is_some() || p95.is_some_and(|p| p > high)),
+            // A long in-flight age alone does not choose the faster cut.
+            severe_batch: p95.is_some_and(|p| p >= high * 2),
             healthy: !busy
                 && selection_queue_quiet(&window)
                 && stalled.is_none()
@@ -582,6 +597,7 @@ impl Shadow {
             ),
             ("healthy_seconds", self.decisions.healthy as f64),
             ("candidate_rate_bytes_per_sec", self.decisions.cap),
+            ("last_cut_factor", self.decisions.last_cut_factor),
             ("high_jitter_multiplier", self.high_jitter_multiplier),
             (
                 "min_anchor_rate_ratio",
@@ -639,6 +655,7 @@ mod tests {
         Evidence {
             seconds: 1,
             overloaded: true,
+            severe_batch: false,
             healthy: false,
             stalled_batch,
         }
@@ -648,6 +665,7 @@ mod tests {
         Evidence {
             seconds: 1,
             overloaded: false,
+            severe_batch: false,
             healthy: true,
             stalled_batch: None,
         }
@@ -832,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn test_raft_io_batch_shadow_does_not_cut_under_binding_safety() {
+    fn test_raft_io_batch_shadow_defers_first_cut_under_binding_safety() {
         let mut decisions = Decisions::default();
         let mut load = mixed_load();
         load.safety_rate = 100.0;
@@ -854,14 +872,66 @@ mod tests {
             "would_cut"
         );
         assert_eq!(decisions.cap, 90.0);
+    }
 
+    #[test]
+    fn test_raft_io_batch_shadow_cuts_dormant_cap_under_fresh_overload() {
+        let mut decisions = Decisions {
+            cap: 90.0,
+            anchor: Some(100.0),
+            ..Decisions::default()
+        };
+        let mut load = mixed_load();
         load.safety_rate = 80.0;
-        load.grant = 75.0;
+        for second in 1..BAD_WINDOWS {
+            assert_eq!(
+                decisions.evaluate(second, &load, high(None)),
+                "high_evidence"
+            );
+            assert_eq!(decisions.cap, 90.0);
+        }
         assert_eq!(
-            decide(&mut decisions, ready + 1 + CUT_INTERVAL, &load, high(None),),
-            "safety_binding"
+            decisions.evaluate(BAD_WINDOWS, &load, high(None)),
+            "would_cut"
         );
-        assert_eq!(decisions.cap, 90.0);
+        assert_eq!(decisions.cap, 80.0 * 0.9);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_cuts_severe_batches_faster_within_floor() {
+        for (severe_batch, min_rate, expected_cap, expected_factor) in [
+            (false, 1.0, 90.0, CUT_FACTOR),
+            (true, 1.0, 80.0, SEVERE_CUT_FACTOR),
+            (true, 85.0, 85.0, SEVERE_CUT_FACTOR),
+        ] {
+            let mut decisions = Decisions {
+                cap: 100.0,
+                anchor: Some(100.0),
+                ..Decisions::default()
+            };
+            let load = Load {
+                min_rate,
+                ..mixed_load()
+            };
+            for second in 1..BAD_WINDOWS {
+                assert_eq!(
+                    decisions.evaluate(second, &load, high(None)),
+                    "high_evidence"
+                );
+            }
+            assert_eq!(decisions.cap, 100.0);
+            assert_eq!(decisions.last_cut_factor, 0.0);
+            let evidence = Evidence {
+                severe_batch,
+                ..high(None)
+            };
+            assert_eq!(
+                decisions.evaluate(BAD_WINDOWS, &load, evidence),
+                "would_cut"
+            );
+            assert_eq!(decisions.cap, expected_cap);
+            assert_eq!(decisions.last_cut_factor, expected_factor);
+        }
     }
 
     #[test]
@@ -914,6 +984,62 @@ mod tests {
             shadow.decisions.evaluate(4, &load, high(None)),
             "high_evidence"
         );
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_active_wal_and_wal_cuts_break_evidence() {
+        let mut load = mixed_load();
+        load.safety_rate = 80.0;
+        load.grant = 78.0;
+        let before = Safety {
+            memory: false,
+            wal: false,
+            wal_epoch: Some(1),
+            wal_cuts: 0,
+            learning_blocked: false,
+        };
+        for safety in [
+            Safety {
+                wal: true,
+                ..before
+            },
+            Safety {
+                wal_cuts: 1,
+                ..before
+            },
+        ] {
+            let mut shadow = Shadow::new(Arc::default());
+            shadow.decisions.cap = 90.0;
+            shadow.decisions.anchor = Some(100.0);
+            for second in 1..BAD_WINDOWS {
+                shadow.decisions.evaluate(second, &load, high(None));
+            }
+            let mut context = WindowContext::default();
+            context.observe(Some(safety), Some(before), None);
+            assert_eq!(
+                shadow.evaluate(
+                    BAD_WINDOWS,
+                    RaftIoBatchWindow::default(),
+                    context,
+                    mixed_load(),
+                ),
+                "wal_protection"
+            );
+            assert_eq!(shadow.decisions.bad, 0);
+            assert_eq!(shadow.cap(), 90.0);
+            for second in BAD_WINDOWS + 1..BAD_WINDOWS * 2 {
+                assert_eq!(
+                    shadow.decisions.evaluate(second, &load, high(None)),
+                    "high_evidence"
+                );
+            }
+            assert_eq!(
+                shadow
+                    .decisions
+                    .evaluate(BAD_WINDOWS * 2, &load, high(None)),
+                "would_cut"
+            );
+        }
     }
 
     #[test]

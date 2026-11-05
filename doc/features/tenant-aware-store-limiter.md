@@ -334,7 +334,15 @@ Three bad windows provide pressure evidence. The first rate cut also requires
 five seconds of evidence from consecutive recent grant observations for the
 same dominant local tenant under competition. This ties the cap to traffic the
 Store can control. The resulting rate uses the existing tenant selection and
-limited bucket. `tenant-aware-raft-io-min-anchor-rate-ratio` ranges from 0.10 to
+limited bucket. A cut reduces the current grant or lower budget by 10%.
+If the qualifying window's completed-batch P95 is at least twice the high
+threshold, the cut is 20%. Both cuts need the same sustained evidence.
+An earlier, still-finite WAL cap can leave an existing Raft IO cap inactive.
+After active WAL protection clears, new sustained physical overload can cut
+below that WAL cap. Active memory protection and fresh WAL cuts still veto
+Raft IO decisions.
+
+`tenant-aware-raft-io-min-anchor-rate-ratio` ranges from 0.10 to
 1.0 inclusive. Each cut stops at the largest of the Store minimum, the actual
 grant rate at the first cut times this ratio, and estimated bypass demand
 divided by 0.9. A lower ratio allows deeper cuts while these other floors hold.
