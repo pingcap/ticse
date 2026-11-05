@@ -2216,6 +2216,7 @@ impl RaftWorker {
             || !self.deferred_peer_inboxes.is_empty()
         {
             let mut pending = mem::take(&mut self.deferred_peer_inboxes);
+            self.discard_stale_witness_inboxes(&mut pending);
             if let Some(inbox) = self.take_deferred_witness_control() {
                 pending.push_front(inbox);
             }
@@ -2232,6 +2233,41 @@ impl RaftWorker {
                 inbox.process(&mut self.ctx, &self.apply_pool, statistics);
             });
         }
+    }
+
+    /// A deferred inbox can outlive removal or split-time replacement, even
+    /// when the replacement uses the same peer ID. Wait for admission and
+    /// owner completions before releasing that inbox and its callbacks.
+    fn discard_stale_witness_inboxes(&mut self, pending: &mut VecDeque<PeerInbox>) {
+        if pending.is_empty()
+            || self.ctx.cfg.store_capability != StoreCapability::LogOnly
+            || self.witness_pre_step.is_blocked()
+            || self.witness_pre_step_work.is_some()
+            || self.deferred_peer_trigger.is_some()
+            || self
+                .ctx
+                .global
+                .witness_drain_owner
+                .as_ref()
+                .is_some_and(|owner| owner.record().is_some())
+        {
+            return;
+        }
+
+        pending.retain_mut(|inbox| {
+            let region_id = inbox.peer.peer_fsm.lock().unwrap().region_id();
+            if self
+                .ctx
+                .try_get_peer(region_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.peer_fsm, &inbox.peer.peer_fsm))
+            {
+                return true;
+            }
+            for message in inbox.msgs.drain(..) {
+                self.handle_missing_peer_message(region_id, *message);
+            }
+            false
+        });
     }
 
     /// The retained recovery control gets the first input after physical clear,
@@ -2382,7 +2418,11 @@ impl RaftWorker {
             self.batch_msg_count += 1;
             return;
         }
-        match *msg {
+        self.handle_missing_peer_message(region_id, *msg);
+    }
+
+    fn handle_missing_peer_message(&mut self, region_id: u64, msg: PeerMsg) {
+        match msg {
             PeerMsg::RaftMessage(msg) => {
                 self.router.send_store(StoreMsg::RaftMessage(msg));
             }
