@@ -906,7 +906,7 @@ impl TxnChunkInner {
         let content_len = data.len() - 4;
         let checksum = (&data[content_len..]).get_u32_le();
         let content = data.slice(..data.len() - 4);
-        let got_checksum = ChecksumType::from(checksum_type).checksum(&content);
+        let got_checksum = ChecksumType::try_from(checksum_type)?.checksum(&content);
         if checksum != got_checksum {
             if let Some(path) = file.path().as_ref() {
                 let res = std::fs::remove_file(path);
