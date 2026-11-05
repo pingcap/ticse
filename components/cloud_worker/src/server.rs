@@ -1,6 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{error::Error as StdError, future::Future, sync::Arc, time::Duration};
+use std::{
+    convert::{Infallible, TryFrom},
+    error::Error as StdError,
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
@@ -9,11 +15,12 @@ use dashmap::DashMap;
 use flate2::{Compression, write::GzEncoder};
 use http::{
     HeaderValue, Method, Request, Response, StatusCode,
-    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
     request::Parts,
 };
 use hyper::{
     Body,
+    body::HttpBody,
     server::accept::Accept,
     service::{make_service_fn, service_fn},
 };
@@ -69,6 +76,7 @@ use tikv_util::{
 };
 use tipb::DagRequest;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
     set_tls_tracker_token,
@@ -131,6 +139,7 @@ pub(crate) struct Context {
 
 impl Context {
     fn memory_pressure(&self) -> bool {
+        fail::fail_point!("worker_cop_memory_pressure", |_| true);
         matches!(&self.ia_ctx, IaCtx::Enabled(manager, _) if manager.memory_pressure())
     }
 
@@ -674,6 +683,124 @@ fn memory_pressure_response() -> hyper::Response<hyper::Body> {
     )
 }
 
+/// Keeps a request or response's memory charge until its last byte view drops.
+struct CoprocessorBuffer {
+    data: Bytes,
+    _memory_guard: MemoryLimiterGuard,
+}
+
+impl AsRef<[u8]> for CoprocessorBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+async fn read_coprocessor_body(
+    mut body: Body,
+    limiter: &MemoryLimiter,
+    ia_ctx: &IaCtx,
+) -> Result<Bytes, Response<Body>> {
+    let receive = async {
+        let (received, length) = match body.size_hint().exact() {
+            Some(length) => (None, length),
+            None => {
+                // Older HTTPS clients lose the size hint in their body bridge.
+                // Bound reception, then charge before decoding or queuing.
+                let data = collect_coprocessor_body(&mut body, limiter.capacity()).await?;
+                let length = data.len() as u64;
+                (Some(data), length)
+            }
+        };
+        let admission = match ia_ctx {
+            IaCtx::Enabled(manager, _) => manager.acquire_memory(length, limiter).await,
+            _ => limiter.acquire(length),
+        };
+        let memory_guard = admission.map_err(|_| {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+            crate::common::make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "worker memory budget exhausted by request body",
+            )
+        })?;
+        let data = match received {
+            Some(data) => data,
+            None => collect_coprocessor_body(&mut body, length).await?,
+        };
+        Ok(Bytes::from_owner(CoprocessorBuffer {
+            data,
+            _memory_guard: memory_guard,
+        }))
+    };
+    tokio::time::timeout(DEFAULT_COP_TIMEOUT, receive)
+        .await
+        .map_err(|_| {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                .body_read_timeout
+                .inc();
+            crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
+        })?
+}
+
+async fn collect_coprocessor_body(body: &mut Body, limit: u64) -> Result<Bytes, Response<Body>> {
+    let length = body.size_hint().exact();
+    let mut first = Bytes::new();
+    let mut buffer = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|_| {
+            crate::common::make_response(StatusCode::BAD_REQUEST, "failed to read request body")
+        })?;
+        if chunk.len() as u64 > limit - (first.len() + buffer.len()) as u64 {
+            let status = if length.is_some() {
+                StatusCode::BAD_REQUEST
+            } else {
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return Err(crate::common::make_response(
+                status,
+                "request body exceeds length limit",
+            ));
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        if buffer.is_empty() && first.is_empty() {
+            first = chunk;
+            continue;
+        }
+        let reservation = if let Some(length) = length {
+            let capacity = usize::try_from(length).unwrap_or(usize::MAX);
+            buffer.try_reserve_exact(capacity - buffer.len())
+        } else {
+            buffer.try_reserve(first.len() + chunk.len())
+        };
+        reservation.map_err(|_| {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                .body_allocation_failure
+                .inc();
+            crate::common::make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "failed to allocate request body",
+            )
+        })?;
+        buffer.extend_from_slice(&first);
+        first = Bytes::new();
+        buffer.extend_from_slice(&chunk);
+    }
+    let data = if buffer.is_empty() {
+        first
+    } else {
+        buffer.into()
+    };
+    if length.is_some_and(|length| data.len() as u64 != length) {
+        return Err(crate::common::make_response(
+            StatusCode::BAD_REQUEST,
+            "body length mismatch",
+        ));
+    }
+    Ok(data)
+}
+
 async fn handle_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
@@ -682,12 +809,35 @@ async fn handle_coprocessor(
     // Reject new requests before allocating their buffered body.
     if ctx.memory_pressure() {
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        record_remote_cop_outcome(
+            RemoteCopRequestType::Unknown,
+            RemoteCopRequestOutcome::failure,
+        );
         return Ok(memory_pressure_response());
     }
-    let body = hyper::body::to_bytes(body).await?;
+    let body = match read_coprocessor_body(body, &ctx.memory_limiter, &ctx.ia_ctx).await {
+        Ok(body) => body,
+        Err(response) => {
+            if response.status().is_server_error() {
+                record_remote_cop_outcome(
+                    RemoteCopRequestType::Unknown,
+                    RemoteCopRequestOutcome::failure,
+                );
+            }
+            return Ok(response);
+        }
+    };
+    let cancellation = CancellationToken::new();
+    let cancel_on_disconnect = cancellation.clone();
+    defer! {{
+        cancel_on_disconnect.cancel();
+        fail::fail_point!("worker_cop_http_waiter_dropped");
+    }}
+    // Cancel queued admission on disconnect. Started snapshot preparation
+    // retains its owners in the execution task until it drains.
     spawn_and_await(
         ctx.thread_pool.clone(),
-        handle_remote_coprocessor(ctx, parts, body),
+        handle_remote_coprocessor(ctx, parts, body, cancellation),
     )
     .await
 }
@@ -769,12 +919,59 @@ async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Respo
 /// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
 const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 
+const COP_RESPONSE_CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Accounts completed results without discarding work when the budget is full.
+/// Execution admission observes this charge; transmission holds no task permit.
+fn make_coprocessor_response(
+    response: &kvproto::coprocessor::Response,
+    limiter: &MemoryLimiter,
+) -> protobuf::ProtobufResult<Response<Body>> {
+    let content_length = response.compute_size() as usize;
+    let memory_guard = limiter.charge(content_length as u64);
+    let mut data = Bytes::from_owner(CoprocessorBuffer {
+        data: response.write_to_bytes()?.into(),
+        _memory_guard: memory_guard,
+    });
+    let body = if content_length <= COP_RESPONSE_CHUNK_SIZE {
+        Body::from(data)
+    } else {
+        let limiter = limiter.clone();
+        Body::wrap_stream(futures::stream::iter(std::iter::from_fn(move || {
+            if data.is_empty() {
+                return None;
+            }
+            let chunk = if data.len() <= COP_RESPONSE_CHUNK_SIZE {
+                // The final copy has its own allocation and charge. Shared
+                // source slices retain the full source charge until drained.
+                let memory_guard = limiter.charge(data.len() as u64);
+                let chunk = Bytes::from_owner(CoprocessorBuffer {
+                    data: Bytes::copy_from_slice(&data),
+                    _memory_guard: memory_guard,
+                });
+                data = Bytes::new();
+                chunk
+            } else {
+                data.split_to(COP_RESPONSE_CHUNK_SIZE)
+            };
+            Some(Ok::<_, Infallible>(chunk))
+        })))
+    };
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_LENGTH, content_length)
+        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+        .body(body)
+        .unwrap())
+}
+
 // Return `StatusCode::SERVICE_UNAVAILABLE` to indicate that the request can be
 // retried later.
 async fn handle_remote_coprocessor(
     ctx: Arc<Context>,
     parts: Parts,
     req_body: Bytes,
+    cancellation: CancellationToken,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let accept_pb = parts.headers.is_accept_protobuf();
     let decode_res = decode_remote_cop_request(req_body.chunk());
@@ -804,8 +1001,17 @@ async fn handle_remote_coprocessor(
     }
     let deadline = Deadline::from_now(timeout);
 
-    let res =
-        tokio::time::timeout(timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await;
+    let res = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.cancelled.inc();
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+            return http_response!(StatusCode::SERVICE_UNAVAILABLE, "coprocessor request cancelled");
+        }
+        res = tokio::time::timeout(
+            timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id),
+        ) => res,
+    };
     match res {
         Ok(Some(_permit)) => {
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
@@ -858,7 +1064,7 @@ async fn handle_remote_coprocessor_internal(
     accept_pb: bool,
     request_type: RemoteCopRequestType,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    if ctx.memory_pressure() {
+    if ctx.memory_pressure() || ctx.memory_limiter.acquire(0).is_err() {
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
         record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return Ok(memory_pressure_response());
@@ -1086,10 +1292,10 @@ async fn handle_remote_coprocessor_internal(
             }
             _ => {}
         }
-        match response.write_to_bytes() {
-            Ok(response_data) => {
+        match make_coprocessor_response(&response, &ctx.memory_limiter) {
+            Ok(response) => {
                 record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::success);
-                http_response!(http::StatusCode::OK, response_data)
+                Ok(response)
             }
             Err(err) => {
                 error!("{} serialize response failed, error {:?}", tag, err);
@@ -1214,10 +1420,189 @@ fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
 #[cfg(test)]
 mod tests {
     use kvproto::coprocessor::Request;
-    use tikv_util::config::ReadableSize;
+    use tikv_util::config::{ReadableDuration, ReadableSize};
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
+
+    #[test]
+    fn test_concurrent_coprocessor_bodies_reclaim_separate_reservations() {
+        use kvengine::{
+            dfs::{FileType, InMemFs, Options},
+            ia::{types::FileSegmentIdent, util::IaConfig},
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_str().unwrap().into(),
+            ia_segment_store: crate::IaSegmentStore::Memory,
+            ia: IaConfig {
+                mem_cap: ReadableSize(4).into(),
+                memory_main_queue_cap: ReadableSize(60).into(),
+                segment_size: 1,
+                freq_update_interval: ReadableDuration::millis(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fs = Arc::new(InMemFs::new());
+        let limiter = MemoryLimiter::new(64, None);
+        let ia_ctx = crate::create_ia_ctx(&config, fs.clone(), runtime.handle(), &limiter).unwrap();
+        let IaCtx::Enabled(manager, _) = &ia_ctx else {
+            panic!("expected memory store");
+        };
+        runtime.block_on(async {
+            for id in 1..=48 {
+                fs.create(id, Bytes::from_static(b"x"), Options::default())
+                    .await
+                    .unwrap();
+                // Promote cache entries so the small queue does not trim them.
+                for _ in 0..3 {
+                    drop(
+                        manager
+                            .get_segment_handle(
+                                FileSegmentIdent::new(id, 0, 1),
+                                FileType::Sst,
+                                None,
+                                true,
+                                true,
+                            )
+                            .await
+                            .unwrap(),
+                    );
+                    manager.flush_tasks(Duration::from_secs(5)).await.unwrap();
+                }
+            }
+            assert_eq!(limiter.used(), 48);
+            for chunked in [false, true] {
+                let body = Body::from(vec![0; 65]);
+                let body = if chunked {
+                    Body::wrap_stream(body)
+                } else {
+                    body
+                };
+                assert_eq!(
+                    read_coprocessor_body(body, &limiter, &ia_ctx)
+                        .await
+                        .unwrap_err()
+                        .status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+                assert_eq!(limiter.used(), 48);
+            }
+            let occupied = limiter.acquire(16).unwrap();
+
+            // Keep every admitted body alive: all sixteen need distinct quota
+            // from reclaimable cache, not quota released by another request.
+            let bodies = futures::future::join_all(
+                (0..16).map(|_| read_coprocessor_body(Body::from(vec![0; 2]), &limiter, &ia_ctx)),
+            )
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+            assert_eq!(limiter.used(), 64);
+            drop(bodies);
+
+            // FIFO must own the next body's quota before its waiter resumes.
+            // A real IA prefetch can then reclaim other cache, not this guard.
+            let mut admission = Box::pin(read_coprocessor_body(
+                Body::from(vec![0; 40]),
+                &limiter,
+                &ia_ctx,
+            ));
+            let ready = futures::poll!(&mut admission);
+            manager.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            assert_eq!(limiter.used(), 64);
+            let segments = [(FileSegmentIdent::new(100, 0, 1), FileType::Sst)];
+            let prefetch = manager.reserve_prefetch(&segments).await.unwrap().unwrap();
+            let body = match ready {
+                std::task::Poll::Ready(body) => body,
+                std::task::Poll::Pending => admission.await,
+            }
+            .unwrap();
+            assert_eq!(body.len(), 40);
+            assert!(limiter.used() <= limiter.capacity());
+            drop(body);
+            drop(prefetch);
+
+            // Dropping a waiter also releases quota held in an unread reply.
+            let mut cancelled = Box::pin(read_coprocessor_body(
+                Body::from(vec![0; 48]),
+                &limiter,
+                &ia_ctx,
+            ));
+            let ready = futures::poll!(&mut cancelled);
+            manager.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            assert_eq!(limiter.used(), 64);
+            drop(ready);
+            drop(cancelled);
+            assert_eq!(limiter.used(), 16);
+            drop(occupied);
+            // Eviction must leave reader-held backing charged until release.
+            let pinned = manager
+                .get_segment_handle(
+                    FileSegmentIdent::new(1, 0, 1),
+                    FileType::Sst,
+                    None,
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+            let rejected = read_coprocessor_body(Body::from(vec![0; 64]), &limiter, &ia_ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(limiter.used(), 1);
+            drop(pinned);
+            assert_eq!(limiter.used(), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn test_coprocessor_response_charges_shared_backing_and_detached_tail() {
+        for size in [0, COP_RESPONSE_CHUNK_SIZE * 2 + 17] {
+            let limiter = MemoryLimiter::new(1, None);
+            let mut message = kvproto::coprocessor::Response::default();
+            message.set_data((0..size).map(|i| (i % 251) as u8).collect());
+            let expected = message.write_to_bytes().unwrap();
+            let length = expected.len();
+            // Completed work is delivered even above capacity. New work is
+            // refused until the transport releases the charged backing.
+            let response = make_coprocessor_response(&message, &limiter).unwrap();
+            assert_eq!(response.headers()[CONTENT_LENGTH], length.to_string());
+            assert_eq!(limiter.used(), length as u64);
+            if length > 0 {
+                assert!(limiter.acquire(1).is_err());
+            }
+            let mut body = response.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                assert!(chunk.len() <= COP_RESPONSE_CHUNK_SIZE);
+                if length > COP_RESPONSE_CHUNK_SIZE && received.len() + chunk.len() == length {
+                    assert_eq!(
+                        limiter.used(),
+                        chunk.len() as u64,
+                        "tail pins source backing"
+                    );
+                }
+                received.extend_from_slice(&chunk);
+            }
+            assert_eq!(received, expected);
+            assert_eq!(limiter.used(), 0);
+
+            // Hyper can retain a yielded view after dropping the body.
+            let response = make_coprocessor_response(&message, &limiter).unwrap();
+            let mut body = response.into_body();
+            let retained = body.data().await.transpose().unwrap();
+            drop(body);
+            assert_eq!(limiter.used(), length as u64);
+            drop(retained);
+            assert_eq!(limiter.used(), 0);
+        }
+    }
 
     #[test]
     fn test_tls_worker_authorization_restricts_anonymous_requests() {

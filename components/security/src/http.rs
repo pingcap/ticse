@@ -595,6 +595,14 @@ fn convert_request(req: hyper::Request<Body>) -> Result<http1::Request<Hyper1Bod
         builder = builder.header(name, value);
     }
 
+    // StreamBody loses the byte size hint, so preserve known framing first.
+    if !parts.headers.contains_key(http::header::CONTENT_LENGTH)
+        && !parts.headers.contains_key(http::header::TRANSFER_ENCODING)
+    {
+        if let Some(length) = hyper::body::HttpBody::size_hint(&body).exact() {
+            builder = builder.header(http1::header::CONTENT_LENGTH, length);
+        }
+    }
     let body = StreamBody::new(
         body.map(|chunk| chunk.map(Frame::data).map_err(Error::Hyper))
             .boxed(),
@@ -1043,6 +1051,37 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
+
+    #[test]
+    fn test_convert_request_preserves_body_framing() {
+        let unknown = Body::wrap_stream(Body::from("test"));
+        for (body, header, expected_length) in [
+            (Body::from("test"), None, Some("4")),
+            (Body::from("test"), Some(("content-length", "9")), Some("9")),
+            (
+                Body::from("test"),
+                Some(("transfer-encoding", "chunked")),
+                None,
+            ),
+            (unknown, None, None),
+        ] {
+            let mut request = Request::post("https://localhost/coprocessor");
+            if let Some((name, value)) = header {
+                request = request.header(name, value);
+            }
+            let converted = convert_request(request.body(body).unwrap()).unwrap();
+            assert_eq!(
+                converted
+                    .headers()
+                    .get(http1::header::CONTENT_LENGTH)
+                    .map(|value| value.to_str().unwrap()),
+                expected_length,
+            );
+            if let Some((name, value)) = header {
+                assert_eq!(converted.headers()[name], value);
+            }
+        }
+    }
 
     // Generate certificates at test time so validity never depends on checked-in
     // fixture dates. Every leaf has a localhost SAN independent of its subject CN.
