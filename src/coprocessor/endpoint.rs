@@ -1089,7 +1089,7 @@ impl<E: Engine> Endpoint<E> {
                             .get(context.get_keyspace_id(), 0)
                             .is_some()
                     })
-                    .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &ranges, &dag));
+                    .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &dag));
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
@@ -4944,6 +4944,7 @@ mod tests {
             remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
             remote_coprocessor_load_aware: false,
+            remote_coprocessor_min_blocks_size_per_range: 0,
             ..KvEngineConfig::default()
         })));
 
@@ -4988,6 +4989,7 @@ mod tests {
             remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
             remote_coprocessor_load_aware: false,
+            remote_coprocessor_min_blocks_size_per_range: 0,
             ..KvEngineConfig::default()
         })));
 
@@ -6657,6 +6659,7 @@ mod tests {
             remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
             remote_coprocessor_load_aware: false,
+            remote_coprocessor_min_blocks_size_per_range: 0,
             ..KvEngineConfig::default()
         })));
 

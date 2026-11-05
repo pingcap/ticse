@@ -64,27 +64,47 @@ remote-coprocessor-topn-max-pushdown-rows = 50000
 
 The tikv-server encodes the offload request with related memtable and snapshot data, and then dispatches the encoded request to worker using http/https.
 
-### Offload decision reasons
+### Offload decision
+
+TiKV decides where a DAG or DB9 request that passes the static checks runs, in
+this order:
+
+1. With `remote-coprocessor-load-aware` on and the TiKV process CPU ratio idle,
+   the request runs locally whatever its size.
+2. A request whose estimated blocks size per range is below
+   `remote-coprocessor-min-blocks-size-per-range` runs locally whatever the CPU
+   load. Remote pays an object-store read per range, so random-read requests
+   such as IndexLookUp table-side tasks run slower there.
+3. Otherwise the request offloads when its estimated blocks size reaches
+   `remote-coprocessor-min-blocks-size` (lowered for long queries), or when its
+   lazy remote pattern window says so.
+
+Requests with at least `remote-coprocessor-num-ranges` ranges estimate their
+blocks size from an evenly spaced sample of that many ranges.
 
 `tikv_coprocessor_remote_decision_total{result,reason}` records one primary,
-low-cardinality reason for each request that reaches the load-aware routing
-decision. Requests routed remotely use these reasons:
+low-cardinality reason for each decision. Requests routed remotely use these
+reasons:
 
 - `blocks_size`: the estimated blocks size reaches the configured minimum.
-- `num_ranges`: the range count reaches the configured shortcut threshold.
 - `long_query_blocks_size`: query age lowers the minimum blocks-size threshold.
 - `lazy_pattern_blocks_size` / `lazy_pattern_duration`: historical executions
   of a lazy remote pattern exceed the size or duration threshold. Size takes
   precedence when both match.
-- `load_aware_force_blocks_size` / `load_aware_force_num_ranges`: a load-aware
-  force threshold bypasses the CPU preference.
 - `cpu_busy`: the load-aware state allows remote execution after a busy signal.
 - `no_cpu_signal`: no usable CPU signal is available, so routing fails open to
   remote execution.
 
-Local decisions use `cpu_idle`. The metric records a single primary reason per
-decision, so its per-reason QPS sums to the total decision QPS without double
-counting.
+The first three appear only when load-aware is off. Requests kept local use
+these reasons:
+
+- `cpu_idle`: the load-aware state prefers local execution.
+- `few_blocks_per_range`: the estimated blocks size per range is below
+  `remote-coprocessor-min-blocks-size-per-range`.
+
+Requests below the blocks-size minimum run locally without a reason. The metric
+records a single primary reason per decision, so its per-reason QPS sums to the
+total decision QPS without double counting.
 
 ### tikv-worker side
 
