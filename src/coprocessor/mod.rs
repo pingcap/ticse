@@ -192,6 +192,28 @@ impl HandlerOutput {
         }
     }
 
+    /// A finished response charged to both its trace node and the owning
+    /// coprocessor request until the output is dropped.
+    pub(crate) fn ready_with_trace_for_cop_request(
+        response: coppb::Response,
+        trace: &Arc<MemoryTrace>,
+        request_tracker: &Arc<tikv_alloc::CopRequestMemoryTracker>,
+    ) -> Self {
+        let data_capacity = response_tracked_heap_size(&response);
+        let mut response = trace.trace_guard(response, data_capacity);
+        if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+            response.retrack_for_cop_request(
+                &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+                request_tracker,
+                data_capacity,
+            );
+        }
+        Self {
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+
     /// A finished response that already carries its memory-trace guard; the
     /// guard is passed through unchanged.
     pub(crate) fn ready_traced(mut response: TracedResponse) -> Self {

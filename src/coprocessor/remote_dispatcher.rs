@@ -30,6 +30,7 @@ use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
+use tikv_alloc::{CopRequestMemoryTracker, MemoryCharge};
 use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
@@ -138,15 +139,57 @@ pub struct RemoteRequest {
     pub key: String,
     pub cop_req: Vec<u8>,
     pub req_body: Bytes,
+    pub(crate) request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
+    pub(crate) cop_req_memory_charge: Option<MemoryCharge>,
+    pub(crate) req_body_memory_charge: Option<MemoryCharge>,
 }
 
-pub async fn remote_request(
+impl RemoteRequest {
+    pub(crate) fn set_request_memory_tracker(
+        &mut self,
+        request_memory_tracker: Arc<CopRequestMemoryTracker>,
+    ) {
+        self.cop_req_memory_charge = (!self.cop_req.is_empty()).then(|| {
+            charge_remote_dispatch_memory(&request_memory_tracker, self.cop_req.capacity())
+        });
+        self.request_memory_tracker = Some(request_memory_tracker);
+    }
+
+    pub(crate) fn set_req_body(
+        &mut self,
+        req_body: Vec<u8>,
+        req_body_memory_charge: Option<MemoryCharge>,
+    ) {
+        self.req_body = Bytes::from(req_body);
+        self.req_body_memory_charge = req_body_memory_charge;
+    }
+
+    pub(crate) fn request_memory_tracker(&self) -> Option<&Arc<CopRequestMemoryTracker>> {
+        self.request_memory_tracker.as_ref()
+    }
+}
+
+/// A response body whose TiKV-owned allocation is charged until decoding ends.
+pub(crate) struct TrackedRemoteResponseBody {
+    pub bytes: Vec<u8>,
+    pub memory_charge: Option<MemoryCharge>,
+}
+
+/// A decoded response retains the encoded-body charge until the caller has
+/// attached the response to its output tracker.
+pub(crate) struct TrackedRemoteResponse {
+    pub response: Response,
+    pub body_memory_charge: Option<MemoryCharge>,
+}
+
+pub(crate) async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
-) -> Result<Vec<u8>> {
+    request_memory_tracker: Option<&Arc<CopRequestMemoryTracker>>,
+) -> Result<TrackedRemoteResponseBody> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
@@ -156,6 +199,7 @@ pub async fn remote_request(
         .body(hyper::Body::from(req_body))
         .map_err(|e| Error::Other(e.to_string()))?;
     let client = remote_ctx.client.clone();
+    let request_memory_tracker = request_memory_tracker.cloned();
     remote_ctx
         .runtime
         .spawn(async move {
@@ -178,7 +222,18 @@ pub async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(body.to_vec())
+                let body_memory_charge = request_memory_tracker
+                    .as_ref()
+                    .map(|tracker| charge_remote_dispatch_memory(tracker, body.len()));
+                let bytes = body.to_vec();
+                let bytes_memory_charge = request_memory_tracker
+                    .as_ref()
+                    .map(|tracker| charge_remote_dispatch_memory(tracker, bytes.capacity()));
+                drop(body_memory_charge);
+                Ok(TrackedRemoteResponseBody {
+                    bytes,
+                    memory_charge: bytes_memory_charge,
+                })
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
@@ -187,13 +242,13 @@ pub async fn remote_request(
         .map_err(|err| Error::Other(format!("{tag} join remote request task failed: {err:?}")))?
 }
 
-pub async fn remote_handle_request(
+pub(crate) async fn remote_handle_request(
     req_type: &str,
     tag: &str,
     remote_ctx: &RemoteContext,
     remote_req: &RemoteRequest,
     deadline: Deadline,
-) -> Result<Response> {
+) -> Result<TrackedRemoteResponse> {
     info!("handle {} request, {}", req_type, tag);
     let req_body = remote_req.req_body.clone();
     let worker_url = remote_ctx
@@ -201,9 +256,17 @@ pub async fn remote_handle_request(
         .value()
         .remote_worker_addr
         .clone();
-    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline).await?;
+    let mut resp_body = remote_request(
+        remote_ctx,
+        &worker_url,
+        tag,
+        req_body,
+        deadline,
+        remote_req.request_memory_tracker.as_ref(),
+    )
+    .await?;
     let mut resp = Response::default();
-    resp.merge_from_bytes(&resp_body)
+    resp.merge_from_bytes(&resp_body.bytes)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
 
     debug_assert!(
@@ -211,15 +274,18 @@ pub async fn remote_handle_request(
         "unexpected error in remote cop resp: {:?}",
         resp
     );
-    Ok(resp)
+    Ok(TrackedRemoteResponse {
+        response: resp,
+        body_memory_charge: resp_body.memory_charge.take(),
+    })
 }
 
-pub async fn remote_handle_request_with_retry(
+pub(crate) async fn remote_handle_request_with_retry(
     req_type: &str,
     tag: &str,
     remote_ctx: &RemoteContext,
     remote_req: &RemoteRequest,
-) -> Result<Response> {
+) -> Result<TrackedRemoteResponse> {
     let deadline = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
     let mut backoff =
         ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
@@ -594,6 +660,7 @@ pub(crate) fn try_remote_dag_handler(
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
     paging_size: Option<u64>,
+    request_memory_tracker: Arc<CopRequestMemoryTracker>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
     let candidate = evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
@@ -658,6 +725,7 @@ pub(crate) fn try_remote_dag_handler(
             worker_addr,
             tag,
             req_ctx.deadline,
+            request_memory_tracker,
         )
         .into_boxed(),
     )
@@ -668,6 +736,7 @@ pub(crate) fn try_remote_db9_handler(
     db9: &Db9DagRequest,
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
+    request_memory_tracker: Arc<CopRequestMemoryTracker>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
     if !is_remote_db9_static_candidate(db9) {
@@ -726,6 +795,7 @@ pub(crate) fn try_remote_db9_handler(
             worker_addr,
             tag,
             req_ctx.deadline,
+            request_memory_tracker,
         )
         .into_boxed(),
     )
@@ -1135,6 +1205,7 @@ pub struct RemoteDagDispatcher {
     tag: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
+    request_memory_tracker: Arc<CopRequestMemoryTracker>,
 }
 
 impl RemoteDagDispatcher {
@@ -1147,6 +1218,7 @@ impl RemoteDagDispatcher {
         worker_addr: String,
         tag: String,
         deadline: Deadline,
+        request_memory_tracker: Arc<CopRequestMemoryTracker>,
     ) -> Self {
         Self {
             req,
@@ -1158,6 +1230,7 @@ impl RemoteDagDispatcher {
             tag,
             exec_details: None,
             deadline,
+            request_memory_tracker,
         }
     }
 
@@ -1185,16 +1258,21 @@ impl RemoteDagDispatcher {
         Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
+    async fn dispatch(&self, deadline: Deadline) -> Result<(TrackedRemoteResponseBody, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body, met_newer_ts) = encode_remote_request_body(
-            &cop_req,
-            &self.ranges,
-            self.req.start_ts,
-            &self.snap,
-            false,
-        );
+        let _cop_req_memory_charge =
+            charge_remote_dispatch_memory(&self.request_memory_tracker, cop_req.capacity());
+        let (_, req_body, met_newer_ts, req_body_memory_charge) =
+            encode_remote_request_body_with_tracker(
+                &cop_req,
+                &self.ranges,
+                self.req.start_ts,
+                &self.snap,
+                false,
+                Some(&self.request_memory_tracker),
+            );
         let req_body = Bytes::from(req_body);
+        let _req_body_memory_charge = req_body_memory_charge;
 
         let mut remote_service_unavailable_backoff =
             ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
@@ -1213,6 +1291,7 @@ impl RemoteDagDispatcher {
                 &self.tag,
                 req_body.clone(),
                 deadline,
+                Some(&self.request_memory_tracker),
             )
             .await
             {
@@ -1263,9 +1342,8 @@ impl RequestHandler for RemoteDagDispatcher {
         let ret = self.dispatch(self.deadline).await;
         match ret {
             Ok((data, met_newer_ts)) => {
-                let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
-                resp.merge_from_bytes(&data).unwrap();
+                resp.merge_from_bytes(&data.bytes).unwrap();
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1281,18 +1359,27 @@ impl RequestHandler for RemoteDagDispatcher {
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
-                Ok(HandlerOutput::ready_traced(
-                    MEMTRACE_ROOT.trace_guard(resp, memory_size),
-                ))
+                let output = HandlerOutput::ready_with_trace_for_cop_request(
+                    resp,
+                    &MEMTRACE_ROOT,
+                    &self.request_memory_tracker,
+                );
+                drop(data);
+                observe_cop_request_memory(&self.request_memory_tracker);
+                Ok(output)
             }
             Err(Error::Other(e)) => {
                 error!("{} remote coprocessor failed, error {}", self.tag, e);
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.set_other_error(e);
-                Ok(HandlerOutput::ready(resp))
+                let output =
+                    HandlerOutput::ready_for_cop_request(resp, &self.request_memory_tracker);
+                observe_cop_request_memory(&self.request_memory_tracker);
+                Ok(output)
             }
             Err(e) => {
                 error!("{} remote coprocessor failed, error {:?}", self.tag, e);
+                observe_cop_request_memory(&self.request_memory_tracker);
                 Err(e)
             }
         }
@@ -1501,10 +1588,52 @@ pub fn encode_remote_request_body(
     snap: &SnapAccess,
     cache_key: bool,
 ) -> (String, Vec<u8>, bool) {
-    let (mem_data, met_newer_ts) = snap.build_mem_data(ranges, start_ts);
-    let (key, snap_data) = snap.marshal(ranges, true, cache_key);
-    let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
+    let (key, req_body, met_newer_ts, _) =
+        encode_remote_request_body_with_tracker(cop_req, ranges, start_ts, snap, cache_key, None);
     (key, req_body, met_newer_ts)
+}
+
+pub(crate) fn encode_remote_request_body_with_tracker(
+    cop_req: &[u8],
+    ranges: &[(Bytes, Bytes)],
+    start_ts: u64,
+    snap: &SnapAccess,
+    cache_key: bool,
+    request_memory_tracker: Option<&Arc<CopRequestMemoryTracker>>,
+) -> (String, Vec<u8>, bool, Option<MemoryCharge>) {
+    let (mem_data, met_newer_ts) = snap.build_mem_data(ranges, start_ts);
+    let _mem_data_memory_charge = request_memory_tracker
+        .map(|tracker| charge_remote_dispatch_memory(tracker, mem_data.capacity()));
+    let (key, snap_data) = snap.marshal(ranges, true, cache_key);
+    let _snap_data_memory_charge = request_memory_tracker
+        .map(|tracker| charge_remote_dispatch_memory(tracker, snap_data.capacity()));
+    let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
+    let req_body_memory_charge = request_memory_tracker
+        .map(|tracker| charge_remote_dispatch_memory(tracker, req_body.capacity()));
+    (key, req_body, met_newer_ts, req_body_memory_charge)
+}
+
+pub(crate) fn encode_remote_cop_request_with_tracker(
+    cop_req: &[u8],
+    mem_data: &[u8],
+    snap_data: &[u8],
+    request_memory_tracker: &Arc<CopRequestMemoryTracker>,
+) -> (Vec<u8>, MemoryCharge) {
+    let _mem_data_memory_charge =
+        charge_remote_dispatch_memory(request_memory_tracker, mem_data.len());
+    let _snap_data_memory_charge =
+        charge_remote_dispatch_memory(request_memory_tracker, snap_data.len());
+    let req_body = encode_remote_cop_request(cop_req, mem_data, snap_data);
+    let req_body_memory_charge =
+        charge_remote_dispatch_memory(request_memory_tracker, req_body.capacity());
+    (req_body, req_body_memory_charge)
+}
+
+fn charge_remote_dispatch_memory(
+    request_memory_tracker: &Arc<CopRequestMemoryTracker>,
+    bytes: usize,
+) -> MemoryCharge {
+    COPR_REMOTE_DISPATCH_MEMORY.charge_for_request(bytes as u64, request_memory_tracker)
 }
 
 pub fn encode_remote_cop_request(cop_req: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {

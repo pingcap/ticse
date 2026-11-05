@@ -20,13 +20,21 @@ use super::metrics::COPR_KEYSPACE_MEMORY_REJECT_TOTAL;
 pub(super) struct CopMemoryAdmission {
     keyspace_trackers: Arc<Mutex<HashMap<u32, Arc<CopKeyspaceMemoryTracker>>>>,
     keyspace_fairness_enabled: Arc<AtomicBool>,
+    memory_quota: Arc<MemoryQuota>,
+    reject_threshold: f64,
 }
 
 impl CopMemoryAdmission {
-    pub(super) fn new(keyspace_fairness_enabled: bool) -> Self {
+    pub(super) fn new(
+        keyspace_fairness_enabled: bool,
+        memory_quota: Arc<MemoryQuota>,
+        reject_threshold: f64,
+    ) -> Self {
         Self {
             keyspace_trackers: Arc::new(Mutex::new(HashMap::new())),
             keyspace_fairness_enabled: Arc::new(AtomicBool::new(keyspace_fairness_enabled)),
+            memory_quota,
+            reject_threshold,
         }
     }
 
@@ -35,7 +43,11 @@ impl CopMemoryAdmission {
         keyspace_trackers
             .retain(|_, tracker| tracker.active_requests() > 0 || tracker.current_bytes() > 0);
         let keyspace_tracker = keyspace_trackers.entry(keyspace_id).or_default().clone();
-        Arc::new(CopRequestMemoryTracker::for_keyspace(keyspace_tracker))
+        let tracker = Arc::new(CopRequestMemoryTracker::for_keyspace(keyspace_tracker));
+        tracker.set_memory_limit_bytes(
+            (self.memory_quota.capacity() as f64 * self.reject_threshold) as u64,
+        );
+        tracker
     }
 
     pub(super) fn keyspace_fairness_enabled(&self) -> bool {
@@ -126,7 +138,7 @@ mod tests {
         let mut mgr = CopConfigManager::new(
             max_resp.clone(),
             quota.clone(),
-            CopMemoryAdmission::new(false),
+            CopMemoryAdmission::new(false, quota.clone(), 0.9),
         );
 
         let mut change: ConfigChange = HashMap::new();
@@ -154,13 +166,29 @@ mod tests {
     fn test_dispatch_skips_none_quota() {
         let max_resp = Arc::new(AtomicU64::new(0));
         let quota = Arc::new(MemoryQuota::new(ReadableSize::mb(99).0 as _));
-        let mut mgr =
-            CopConfigManager::new(max_resp, quota.clone(), CopMemoryAdmission::new(false));
+        let mut mgr = CopConfigManager::new(
+            max_resp,
+            quota.clone(),
+            CopMemoryAdmission::new(false, quota.clone(), 0.9),
+        );
 
         let mut change: ConfigChange = HashMap::new();
         change.insert("end_point_memory_quota".to_owned(), ConfigValue::None);
         mgr.dispatch(change).unwrap();
 
         assert_eq!(quota.capacity(), ReadableSize::mb(99).0 as usize);
+    }
+
+    #[test]
+    fn request_tracker_records_quota_times_reject_threshold() {
+        let quota = Arc::new(MemoryQuota::new(1_000));
+        let admission = CopMemoryAdmission::new(false, quota.clone(), 0.9);
+
+        let tracker = admission.new_request_tracker(7);
+        assert_eq!(tracker.memory_limit_bytes(), 900);
+
+        quota.set_capacity(2_000);
+        let tracker = admission.new_request_tracker(7);
+        assert_eq!(tracker.memory_limit_bytes(), 1_800);
     }
 }

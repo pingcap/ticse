@@ -52,8 +52,10 @@ use crate::{
     coprocessor::{
         MEMTRACE_ANALYZE,
         dag::TikvStorage,
+        metrics::observe_cop_request_memory,
         remote_dispatcher::{
-            RemoteContext, encode_remote_cop_request, remote_handle_request_with_retry,
+            RemoteContext, encode_remote_cop_request, encode_remote_cop_request_with_tracker,
+            remote_handle_request_with_retry,
         },
         *,
     },
@@ -130,13 +132,24 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                     snap.get_kvengine_snap()
                         .unwrap()
                         .marshal(kv_ranges.as_slice(), false, true);
-                let req_body = encode_remote_cop_request(
-                    &remote_req.cop_req,
-                    Vec::default().as_slice(),
-                    &snap_bytes,
-                );
+                let req_body_memory_tracker = remote_req.request_memory_tracker().cloned();
+                let (req_body, req_body_memory_charge) =
+                    if let Some(request_memory_tracker) = req_body_memory_tracker.as_ref() {
+                        let (body, charge) = encode_remote_cop_request_with_tracker(
+                            &remote_req.cop_req,
+                            &[],
+                            &snap_bytes,
+                            request_memory_tracker,
+                        );
+                        (body, Some(charge))
+                    } else {
+                        (
+                            encode_remote_cop_request(&remote_req.cop_req, &[], &snap_bytes),
+                            None,
+                        )
+                    };
                 remote_req.key = format!("analyze:{}:{}", key, start_ts);
-                remote_req.req_body = Bytes::from(req_body);
+                remote_req.set_req_body(req_body, req_body_memory_charge);
             });
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
@@ -390,11 +403,15 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
             self.local_handle_request().await.map(|data| {
                 let mut resp = Response::default();
                 resp.set_data(data);
-                resp
+                super::super::remote_dispatcher::TrackedRemoteResponse {
+                    response: resp,
+                    body_memory_charge: None,
+                }
             })
         };
         match ret {
-            Ok(mut resp) => {
+            Ok(mut remote_response) => {
+                let mut resp = remote_response.response;
                 info!(
                     "analyze response data size {}, takes {:?}, {}",
                     resp.data.len(),
@@ -404,16 +421,48 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                 if is_remote {
                     self.remote_exec_details = resp.exec_details_v2.take();
                 }
-                Ok(HandlerOutput::ready_with_trace(resp, &MEMTRACE_ANALYZE))
+                let output = if let Some(request_memory_tracker) =
+                    self.remote_req.request_memory_tracker()
+                {
+                    HandlerOutput::ready_with_trace_for_cop_request(
+                        resp,
+                        &MEMTRACE_ANALYZE,
+                        request_memory_tracker,
+                    )
+                } else {
+                    HandlerOutput::ready_with_trace(resp, &MEMTRACE_ANALYZE)
+                };
+                drop(remote_response.body_memory_charge.take());
+                if let Some(request_memory_tracker) = self.remote_req.request_memory_tracker() {
+                    observe_cop_request_memory(request_memory_tracker);
+                }
+                Ok(output)
             }
             Err(Error::Other(e)) => {
                 error!("analyze other failed, {} error {}", tag, e,);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
-                Ok(HandlerOutput::ready(resp))
+                let output = if let Some(request_memory_tracker) =
+                    self.remote_req.request_memory_tracker()
+                {
+                    HandlerOutput::ready_with_trace_for_cop_request(
+                        resp,
+                        &MEMTRACE_ANALYZE,
+                        request_memory_tracker,
+                    )
+                } else {
+                    HandlerOutput::ready_with_trace(resp, &MEMTRACE_ANALYZE)
+                };
+                if let Some(request_memory_tracker) = self.remote_req.request_memory_tracker() {
+                    observe_cop_request_memory(request_memory_tracker);
+                }
+                Ok(output)
             }
             Err(e) => {
                 error!("analyze failed, {} error {:?}", tag, e,);
+                if let Some(request_memory_tracker) = self.remote_req.request_memory_tracker() {
+                    observe_cop_request_memory(request_memory_tracker);
+                }
                 Err(e)
             }
         }

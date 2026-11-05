@@ -12,6 +12,7 @@ pub enum CopRequestMemoryCategory {
     ScanBatch = 0,
     SimpleAggrState = 1,
     Output = 2,
+    RemoteDispatch = 3,
 }
 
 impl CopRequestMemoryCategory {
@@ -21,11 +22,12 @@ impl CopRequestMemoryCategory {
             Self::ScanBatch => "scan_batch",
             Self::SimpleAggrState => "simple_aggr_state",
             Self::Output => "output",
+            Self::RemoteDispatch => "remote_dispatch",
         }
     }
 }
 
-const COP_REQUEST_MEMORY_CATEGORY_COUNT: usize = 3;
+const COP_REQUEST_MEMORY_CATEGORY_COUNT: usize = 4;
 
 /// Current estimated Coprocessor memory held by one keyspace.
 #[derive(Debug, Default)]
@@ -84,6 +86,7 @@ impl Default for MemoryTracker {
 pub struct CopRequestMemoryTracker {
     current_bytes: AtomicU64,
     peak_bytes: AtomicU64,
+    memory_limit_bytes: AtomicU64,
     current_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
     peak_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
     keyspace_tracker: Option<Arc<CopKeyspaceMemoryTracker>>,
@@ -98,6 +101,7 @@ impl CopRequestMemoryTracker {
         Self {
             current_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
+            memory_limit_bytes: AtomicU64::new(0),
             current_bytes_by_category: std::array::from_fn(|_| AtomicU64::new(0)),
             peak_bytes_by_category: std::array::from_fn(|_| AtomicU64::new(0)),
             keyspace_tracker: Some(keyspace_tracker),
@@ -112,6 +116,17 @@ impl CopRequestMemoryTracker {
     /// Returns the peak estimated bytes held by this request.
     pub fn peak_bytes(&self) -> u64 {
         self.peak_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Sets the request's configured memory limit for request-memory metrics.
+    pub fn set_memory_limit_bytes(&self, bytes: u64) {
+        self.memory_limit_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Returns the request's configured memory limit for request-memory
+    /// metrics.
+    pub fn memory_limit_bytes(&self) -> u64 {
+        self.memory_limit_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns the current estimated bytes held by this request category.
@@ -273,5 +288,44 @@ impl Drop for MemoryCharge {
         if let Some(request_tracker) = &self.request_tracker {
             request_tracker.subtract(self.bytes, self.request_category);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{
+        CopKeyspaceMemoryTracker, CopRequestMemoryCategory, CopRequestMemoryTracker, MemoryTracker,
+    };
+
+    #[test]
+    fn remote_dispatch_charge_updates_request_and_keyspace_until_drop() {
+        let keyspace_tracker = Arc::new(CopKeyspaceMemoryTracker::default());
+        let request_tracker = Arc::new(CopRequestMemoryTracker::for_keyspace(Arc::clone(
+            &keyspace_tracker,
+        )));
+        let global_tracker = Arc::new(MemoryTracker::for_cop_request_category(
+            CopRequestMemoryCategory::RemoteDispatch,
+        ));
+
+        let mut charge = global_tracker.charge_for_request(32, &request_tracker);
+        assert_eq!(global_tracker.current_bytes(), 32);
+        assert_eq!(request_tracker.current_bytes(), 32);
+        assert_eq!(
+            request_tracker.current_bytes_by_category(CopRequestMemoryCategory::RemoteDispatch),
+            32
+        );
+        assert_eq!(keyspace_tracker.current_bytes(), 32);
+
+        charge.resize(48);
+        assert_eq!(global_tracker.current_bytes(), 48);
+        assert_eq!(request_tracker.current_bytes(), 48);
+        assert_eq!(keyspace_tracker.current_bytes(), 48);
+
+        drop(charge);
+        assert_eq!(global_tracker.current_bytes(), 0);
+        assert_eq!(request_tracker.current_bytes(), 0);
+        assert_eq!(keyspace_tracker.current_bytes(), 0);
     }
 }

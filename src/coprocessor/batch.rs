@@ -66,7 +66,7 @@ impl BatchTaskOutput {
                     let data_capacity = self.response.data.capacity();
                     self.response.retrace(data_capacity);
                 }
-                Err(error) => make_error_batch_response(&mut self.response, error),
+                Err(error) => make_error_batch_response(&mut self.response, error, None),
             }
         }
         self.response

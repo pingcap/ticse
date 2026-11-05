@@ -891,8 +891,11 @@ impl<E: Engine> Endpoint<E> {
             .uses_coprocessor_concurrency_limiter()
             .then(|| Arc::new(Semaphore::new(cfg.end_point_max_concurrency)));
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
-        let memory_admission =
-            CopMemoryAdmission::new(cfg.coprocessor_memory_keyspace_fairness_enabled);
+        let memory_admission = CopMemoryAdmission::new(
+            cfg.coprocessor_memory_keyspace_fairness_enabled,
+            memory_quota.clone(),
+            cfg.coprocessor_memory_reject_threshold,
+        );
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
         register_coprocessor_tracked_memory_metrics();
         let status_addr = if cfg.advertise_status_addr.is_empty() {
@@ -1196,19 +1199,24 @@ impl<E: Engine> Endpoint<E> {
                     .cop_request_memory_page_drain_enabled
                     .then_some(self.cop_request_memory_page_drain_threshold);
                 builder = Box::new(move |snap, req_ctx| {
+                    let local_req_ctx = req_ctx.clone();
+                    let local_memory_admission = memory_admission.clone();
+                    let local_keyspace_id = local_req_ctx.context.get_keyspace_id();
+                    let request_memory_tracker =
+                        local_memory_admission.new_request_tracker(local_keyspace_id);
                     let remote_handler = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
                         &dag,
                         req_ctx,
                         remote_ctx,
                         paging_size,
+                        Arc::clone(&request_memory_tracker),
                     );
                     let remote_tag = snap
                         .get_kvengine_snap()
                         .map(|snap| remote_cop_request_tag(snap, req_ctx))
                         .unwrap_or_else(|| "remote_dag".to_owned());
 
-                    let local_req_ctx = req_ctx.clone();
                     let local_region_info_accessor = region_info_accessor.clone();
                     let local_concurrency_manager = concurrency_manager.clone();
                     let local_scan_limiter = scan_limiter.clone();
@@ -1217,8 +1225,7 @@ impl<E: Engine> Endpoint<E> {
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
                     let local_memory_page_drain_threshold = memory_page_drain_threshold;
-                    let local_memory_admission = memory_admission.clone();
-                    let local_keyspace_id = local_req_ctx.context.get_keyspace_id();
+                    let local_request_memory_tracker = Arc::clone(&request_memory_tracker);
                     let local_is_cache_enabled = req.get_is_cache_enabled();
                     let local_batch_row_limit = batch_row_limit;
                     let local_start_ts = start_ts;
@@ -1255,9 +1262,7 @@ impl<E: Engine> Endpoint<E> {
                         )
                         .quota_limiter(local_quota_limiter)
                         .scan_limiter(local_scan_limiter)
-                        .cop_request_memory_tracker(
-                            local_memory_admission.new_request_tracker(local_keyspace_id),
-                        )
+                        .cop_request_memory_tracker(local_request_memory_tracker)
                         .cop_request_memory_page_drain_threshold(local_memory_page_drain_threshold)
                         .data_version(data_version)
                         .build::<F>()
@@ -1328,13 +1333,17 @@ impl<E: Engine> Endpoint<E> {
                     );
                 }
                 let concurrency_manager = self.concurrency_manager.clone();
+                let memory_admission = self.memory_admission.clone();
                 builder = Box::new(move |snap, req_ctx| {
+                    let request_memory_tracker =
+                        memory_admission.new_request_tracker(req_ctx.context.get_keyspace_id());
                     if !is_streaming {
                         if let Some(handler) = try_remote_db9_handler(
                             snap.get_kvengine_snap(),
                             &db9,
                             req_ctx,
                             remote_ctx,
+                            Arc::clone(&request_memory_tracker),
                         ) {
                             with_tls_tracker(|tracker| {
                                 // Remote handlers must mark the request before returning so the
@@ -1398,7 +1407,12 @@ impl<E: Engine> Endpoint<E> {
                 };
                 let remote_ctx = self.remote_ctx.clone();
                 let quota_limiter = self.quota_limiter.clone();
+                let memory_admission = self.memory_admission.clone();
                 builder = Box::new(move |snap, req_ctx| {
+                    let request_memory_tracker =
+                        memory_admission.new_request_tracker(req_ctx.context.get_keyspace_id());
+                    let mut remote_req = remote_req;
+                    remote_req.set_request_memory_tracker(Arc::clone(&request_memory_tracker));
                     statistics::analyze::AnalyzeContext::<_, F>::new_with_quota(
                         analyze,
                         req_ctx.ranges.clone(),
@@ -1448,7 +1462,12 @@ impl<E: Engine> Endpoint<E> {
                     ..Default::default()
                 };
                 let remote_ctx = self.remote_ctx.clone();
+                let memory_admission = self.memory_admission.clone();
                 builder = Box::new(move |snap, req_ctx| {
+                    let request_memory_tracker =
+                        memory_admission.new_request_tracker(req_ctx.context.get_keyspace_id());
+                    let mut remote_req = remote_req;
+                    remote_req.set_request_memory_tracker(Arc::clone(&request_memory_tracker));
                     checksum::ChecksumContext::new(
                         checksum,
                         req_ctx.ranges.clone(),
@@ -1877,7 +1896,10 @@ impl<E: Engine> Endpoint<E> {
                 record_network_out_bytes(resp_size);
                 output
             }
-            Err(e) => HandlerOutput::ready(make_error_response(e)),
+            Err(e) => HandlerOutput::ready(make_error_response_for_keyspace(
+                e,
+                Some(tracker.req_ctx.context.get_keyspace_id()),
+            )),
         };
         output.response.set_exec_details(exec_details);
         if !output.response.has_exec_details_v2() {
@@ -2079,14 +2101,15 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
         let overload_protector = self.overload_protector.clone();
         let start_ts = req.start_ts;
+        let keyspace_id = req.get_context().get_keyspace_id();
         if let Some(protector) = &overload_protector {
             if let Some(stats) = protector.is_overloaded(start_ts) {
                 let store_id = req.get_context().get_peer().get_store_id();
                 return async move {
-                    make_error_response(Error::OverloadProtection(format!(
-                        "{:?} on store {}",
-                        stats, store_id
-                    )))
+                    make_error_response_for_keyspace(
+                        Error::OverloadProtection(format!("{:?} on store {}", stats, store_id)),
+                        Some(keyspace_id),
+                    )
                     .into()
                 }
                 .boxed();
@@ -2155,7 +2178,7 @@ impl<E: Engine> Endpoint<E> {
             let _tracker_guard = tracker_guard;
             let res = match result_of_future {
                 Err(e) => {
-                    let mut res = make_error_response(e);
+                    let mut res = make_error_response_for_keyspace(e, Some(keyspace_id));
                     let batch_res = result_of_batch.collect::<Vec<_>>().await;
                     res.set_batch_responses(batch_res.into());
                     res.into()
@@ -2167,7 +2190,9 @@ impl<E: Engine> Endpoint<E> {
                         execute_batch_tasks_serially,
                     )
                     .await;
-                    let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
+                    let mut res = handle_res.unwrap_or_else(|e| {
+                        make_error_response_for_keyspace(e, Some(keyspace_id)).into()
+                    });
                     res.set_batch_responses(batch_res.into());
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         let exec_details_v2 = res.mut_exec_details_v2();
@@ -2206,6 +2231,7 @@ impl<E: Engine> Endpoint<E> {
             .map(|task| Self::make_store_batch_request(&base_req, task))
             .collect();
         for (cur_req, task_id) in batch_reqs.into_iter() {
+            let keyspace_id = cur_req.get_context().get_keyspace_id();
             let request_info = RequestInfo::new(
                 cur_req.get_context(),
                 RequestType::Unknown,
@@ -2250,7 +2276,7 @@ impl<E: Engine> Endpoint<E> {
                                 });
                             }
                             Err(e) => {
-                                make_error_batch_response(&mut response, e);
+                                make_error_batch_response(&mut response, e, Some(keyspace_id));
                             }
                         }
                         GLOBAL_TRACKERS.with_tracker(cur_tracker, |tracker| {
@@ -2269,7 +2295,7 @@ impl<E: Engine> Endpoint<E> {
                     set_tls_tracker_token(previous_tracker);
                     drop(tracker_guard);
                     batch_futs.push(future::Either::Right(async move {
-                        make_error_batch_response(&mut response, e);
+                        make_error_batch_response(&mut response, e, Some(keyspace_id));
                         response
                     }));
                 }
@@ -2364,7 +2390,10 @@ impl<E: Engine> Endpoint<E> {
 
                 match result {
                     Err(e) => {
-                        let mut resp = make_error_response(e);
+                        let mut resp = make_error_response_for_keyspace(
+                            e,
+                            Some(tracker.req_ctx.context.get_keyspace_id()),
+                        );
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
                         let resp_bytes = resp.get_data().len() as u64;
@@ -2468,6 +2497,7 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
+        let keyspace_id = req.get_context().get_keyspace_id();
         let max_resp_size = if req.get_tp() == REQ_TYPE_DB9_DAG {
             self.max_resp_size.load(Ordering::Relaxed)
         } else {
@@ -2479,7 +2509,9 @@ impl<E: Engine> Endpoint<E> {
 
         futures::stream::once(futures::future::ready(result_of_stream))
             .try_flatten()
-            .or_else(|e| futures::future::ok(make_error_response(e)))
+            .or_else(move |e| {
+                futures::future::ok(make_error_response_for_keyspace(e, Some(keyspace_id)))
+            })
             .map(|item: std::result::Result<_, ()>| item.unwrap())
     }
 
@@ -3283,7 +3315,7 @@ pub async fn prefetch_ia_remote_segments(
 }
 
 macro_rules! make_error_response_common {
-    ($resp:expr, $tag:expr, $e:expr) => {{
+    ($resp:expr, $tag:expr, $e:expr, $keyspace_id:expr) => {{
         match $e {
             Error::Region(e) => {
                 $tag = storage::get_tag_from_header(&e);
@@ -3359,27 +3391,35 @@ macro_rules! make_error_response_common {
                 $resp.set_other_error($e.to_string());
             }
         };
-        COPR_REQ_ERROR.with_label_values(&[$tag]).inc();
+        inc_cop_request_error($tag, $keyspace_id);
     }};
 }
 
-pub(super) fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: Error) {
+pub(super) fn make_error_batch_response(
+    batch_resp: &mut coppb::StoreBatchTaskResponse,
+    e: Error,
+    keyspace_id: Option<u32>,
+) {
     debug!(
         "batch cop task error-response";
         "err" => %e
     );
     let tag;
-    make_error_response_common!(batch_resp, tag, e);
+    make_error_response_common!(batch_resp, tag, e, keyspace_id);
 }
 
 pub fn make_error_response(e: Error) -> coppb::Response {
+    make_error_response_for_keyspace(e, None)
+}
+
+fn make_error_response_for_keyspace(e: Error, keyspace_id: Option<u32>) -> coppb::Response {
     debug!(
         "error-response";
         "err" => %e
     );
     let tag;
     let mut resp = coppb::Response::default();
-    make_error_response_common!(resp, tag, e);
+    make_error_response_common!(resp, tag, e, keyspace_id);
     resp
 }
 
@@ -3457,7 +3497,7 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             resp.set_region_error(errorpb);
         }
     };
-    COPR_REQ_ERROR.with_label_values(&[tag]).inc();
+    inc_cop_request_error(tag, None);
     resp
 }
 
@@ -9521,7 +9561,7 @@ mod tests {
                 1_000,
                 0.95,
                 1,
-                &CopMemoryAdmission::new(false),
+                &CopMemoryAdmission::new(false, Arc::new(MemoryQuota::new(1_000)), 0.95),
             ),
             Err(Error::MemoryQuotaExceeded)
         ));
@@ -9763,7 +9803,7 @@ mod tests {
     fn test_make_error_batch_response_cpu_throttled() {
         let msg = "[CPU throttle] Low priority DAG global CPU quota exhausted";
         let mut resp = coppb::StoreBatchTaskResponse::new();
-        make_error_batch_response(&mut resp, Error::CpuThrottled(msg.to_string()));
+        make_error_batch_response(&mut resp, Error::CpuThrottled(msg.to_string()), None);
 
         let region_err = resp.get_region_error();
         assert!(region_err.has_server_is_busy());

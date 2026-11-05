@@ -19,8 +19,9 @@ use tipb::{ChecksumAlgorithm, ChecksumRequest, ChecksumResponse};
 use crate::{
     coprocessor::{
         dag::TikvStorage,
+        metrics::observe_cop_request_memory,
         remote_dispatcher::{
-            RemoteContext, RemoteRequest, encode_remote_request_body,
+            RemoteContext, RemoteRequest, encode_remote_request_body_with_tracker,
             remote_handle_request_with_retry,
         },
         *,
@@ -59,15 +60,18 @@ impl<S: Snapshot> ChecksumContext<S> {
                     );
                     kv_ranges.push(kv_range)
                 }
-                let (key, req_body, _) = encode_remote_request_body(
-                    &remote_req.cop_req,
-                    kv_ranges.as_slice(),
-                    start_ts,
-                    snap.get_kvengine_snap().unwrap(),
-                    true,
-                );
+                let request_memory_tracker = remote_req.request_memory_tracker().cloned();
+                let (key, req_body, _, req_body_memory_charge) =
+                    encode_remote_request_body_with_tracker(
+                        &remote_req.cop_req,
+                        kv_ranges.as_slice(),
+                        start_ts,
+                        snap.get_kvengine_snap().unwrap(),
+                        true,
+                        request_memory_tracker.as_ref(),
+                    );
                 remote_req.key = format!("checksum:{}", key);
-                remote_req.req_body = Bytes::from(req_body);
+                remote_req.set_req_body(req_body, req_body_memory_charge);
             });
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
@@ -161,11 +165,15 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
             self.local_handle_request().await.map(|data| {
                 let mut resp = Response::default();
                 resp.set_data(data);
-                resp
+                crate::coprocessor::remote_dispatcher::TrackedRemoteResponse {
+                    response: resp,
+                    body_memory_charge: None,
+                }
             })
         };
         match ret {
-            Ok(mut resp) => {
+            Ok(mut remote_response) => {
+                let mut resp = remote_response.response;
                 info!(
                     "checksum response data size {}, takes {:?}, {}",
                     resp.data.len(),
@@ -175,16 +183,40 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
                 if is_remote {
                     self.remote_exec_details = resp.exec_details_v2.take();
                 }
-                Ok(HandlerOutput::ready(resp))
+                let output = if let Some(request_memory_tracker) =
+                    self.remote_req.request_memory_tracker()
+                {
+                    HandlerOutput::ready_for_cop_request(resp, request_memory_tracker)
+                } else {
+                    HandlerOutput::ready(resp)
+                };
+                drop(remote_response.body_memory_charge.take());
+                if let Some(request_memory_tracker) = self.remote_req.request_memory_tracker() {
+                    observe_cop_request_memory(request_memory_tracker);
+                }
+                Ok(output)
             }
             Err(Error::Other(e)) => {
                 error!("checksum other failed, {} error {}", tag, e,);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
-                Ok(HandlerOutput::ready(resp))
+                let output = if let Some(request_memory_tracker) =
+                    self.remote_req.request_memory_tracker()
+                {
+                    HandlerOutput::ready_for_cop_request(resp, request_memory_tracker)
+                } else {
+                    HandlerOutput::ready(resp)
+                };
+                if let Some(request_memory_tracker) = self.remote_req.request_memory_tracker() {
+                    observe_cop_request_memory(request_memory_tracker);
+                }
+                Ok(output)
             }
             Err(e) => {
                 error!("checksum failed, {} error {:?}", tag, e,);
+                if let Some(request_memory_tracker) = self.remote_req.request_memory_tracker() {
+                    observe_cop_request_memory(request_memory_tracker);
+                }
                 Err(e)
             }
         }

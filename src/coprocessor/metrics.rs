@@ -107,6 +107,12 @@ pub(crate) fn is_user_read_req(req_tag: ReqTag) -> bool {
 }
 
 lazy_static! {
+    /// Current estimated dispatcher-owned memory held by TiKV remote Cop requests.
+    pub static ref COPR_REMOTE_DISPATCH_MEMORY: Arc<tikv_alloc::MemoryTracker> = Arc::new(
+        tikv_alloc::MemoryTracker::for_cop_request_category(
+            tikv_alloc::CopRequestMemoryCategory::RemoteDispatch,
+        )
+    );
     pub static ref COPR_REQ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_request_duration_seconds",
         "Bucketed histogram of coprocessor request duration",
@@ -145,8 +151,8 @@ lazy_static! {
         auto_flush_from!(COPR_REQ_HANDLER_BUILD_TIME, CoprReqHistogram);
     pub static ref COPR_REQ_ERROR: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_request_error",
-        "Total number of push down request error.",
-        &["reason"]
+        "Total number of push down request errors by reason and keyspace.",
+        &["reason", "keyspace"]
     )
     .unwrap();
     pub static ref COPR_SCAN_KEYS: HistogramVec = register_histogram_vec!(
@@ -248,9 +254,9 @@ lazy_static! {
     .unwrap();
     pub static ref COPR_REQUEST_MEMORY_BYTES: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_request_memory_bytes",
-        "Peak estimated tracked memory per coprocessor request by category",
+        "Peak estimated tracked memory per coprocessor request by category; limit is the configured coprocessor memory quota multiplied by the reject threshold",
         &["category"],
-        exponential_buckets(1024.0, 2.0, 21).unwrap(),
+        exponential_buckets(1024.0, 2.0, 25).unwrap(),
     )
     .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
@@ -273,6 +279,7 @@ pub fn observe_cop_request_memory(tracker: &tikv_alloc::CopRequestMemoryTracker)
         CopRequestMemoryCategory::ScanBatch,
         CopRequestMemoryCategory::SimpleAggrState,
         CopRequestMemoryCategory::Output,
+        CopRequestMemoryCategory::RemoteDispatch,
     ] {
         COPR_REQUEST_MEMORY_BYTES
             .with_label_values(&[category.as_str()])
@@ -281,6 +288,18 @@ pub fn observe_cop_request_memory(tracker: &tikv_alloc::CopRequestMemoryTracker)
     COPR_REQUEST_MEMORY_BYTES
         .with_label_values(&["total"])
         .observe(tracker.peak_bytes() as f64);
+    COPR_REQUEST_MEMORY_BYTES
+        .with_label_values(&["limit"])
+        .observe(tracker.memory_limit_bytes() as f64);
+}
+
+pub(crate) fn inc_cop_request_error(reason: &str, keyspace_id: Option<u32>) {
+    let keyspace_id = keyspace_id
+        .map(|keyspace_id| keyspace_id.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    COPR_REQ_ERROR
+        .with_label_values(&[reason, &keyspace_id])
+        .inc();
 }
 
 make_static_metric! {
@@ -480,6 +499,7 @@ pub fn register_coprocessor_tracked_memory_metrics() {
                 ("scan_batch", &*COPR_SCAN_BATCH_MEMORY),
                 ("simple_aggr_state", &*COPR_SIMPLE_AGGR_STATE_MEMORY),
                 ("output", &*COPR_OUTPUT_MEMORY),
+                ("remote_dispatch", &*COPR_REMOTE_DISPATCH_MEMORY),
             ] {
                 let current_bytes = tracker.current_bytes();
                 self.gauges
@@ -531,4 +551,5 @@ pub fn coprocessor_tracked_memory_bytes() -> u64 {
         .current_bytes()
         .saturating_add(COPR_SIMPLE_AGGR_STATE_MEMORY.current_bytes())
         .saturating_add(COPR_OUTPUT_MEMORY.current_bytes())
+        .saturating_add(COPR_REMOTE_DISPATCH_MEMORY.current_bytes())
 }
