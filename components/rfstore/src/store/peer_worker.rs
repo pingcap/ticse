@@ -6967,6 +6967,11 @@ mod tests {
                 let mut region = region.clone();
                 region.mut_peers()[0].set_id(peer_id);
                 region.mut_region_epoch().set_version(2);
+                // Split preprocessing installs the child's Raft and shard
+                // metadata before the Store registers the new instance.
+                let engines = &worker.ctx.global.engines;
+                prepare_bootstrap_cluster(engines, &region, peer_id).unwrap();
+                engines.kv.remove_shard(region.get_id());
                 make_peer(&region)
             });
             worker.ctx.insert_peer(1, old.clone());
