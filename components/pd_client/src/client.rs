@@ -119,7 +119,10 @@ impl futures::Stream for KeyspacesReceiver {
     ) -> std::task::Poll<Option<Self::Item>> {
         std::pin::Pin::new(&mut self.0).poll_next(cx).map(|item| {
             item.map(|response| {
-                let mut response = response?;
+                let mut response = response.map_err(|err| match Error::Grpc(err) {
+                    err if grpc_error_is_unimplemented(&err) => Error::Incompatible,
+                    err => err,
+                })?;
                 check_resp_header(response.get_header())?;
                 Ok(response.take_keyspaces().into())
             })

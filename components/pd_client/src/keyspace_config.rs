@@ -30,11 +30,20 @@ use std::{
 
 use futures::{Stream, StreamExt, compat::Future01CompatExt};
 use kvproto::keyspacepb::KeyspaceMeta;
+use rand::Rng;
 use tikv_util::{info, timer::GLOBAL_TIMER_HANDLE, warn};
 
-use crate::{Error, PdClient, Result, grpc_error_is_unimplemented};
+use crate::{Error, PdClient, Result};
 
-const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Each subscription makes PD load every keyspace, so retries back off
+/// exponentially from this delay, with jitter, up to `MAX_RETRY_DELAY`.
+#[cfg(not(test))]
+const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const MIN_RETRY_DELAY: Duration = Duration::from_millis(10);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// A watch that lasts this long resets the backoff.
+const STABLE_WATCH_DURATION: Duration = Duration::from_secs(30);
 
 /// Values of registered keyspace config keys, synced from PD.
 ///
@@ -57,8 +66,9 @@ impl KeyspaceConfigWatcher {
         }
     }
 
-    /// Whether the full keyspace list has been received. Before that, a
-    /// missing value does not mean the keyspace leaves the key unset.
+    /// Whether a full keyspace list has been received. Before that, a missing
+    /// value does not mean the keyspace leaves the key unset. It stays true
+    /// while the watch reconnects, and values keep their last known state.
     pub fn is_synced(&self) -> bool {
         self.synced.load(Ordering::Acquire)
     }
@@ -76,25 +86,29 @@ impl KeyspaceConfigWatcher {
 
     /// Watch keyspace metadata from PD, reconnecting after a failed or ended
     /// stream. Returns if PD does not support the watch; the config then
-    /// never becomes synced.
+    /// never becomes synced. Drop the future to stop watching.
     pub async fn run(self: Arc<Self>, pd_client: Arc<dyn PdClient>) {
+        let mut failures = 0;
         loop {
+            let started_at = Instant::now();
             let result = match pd_client.watch_keyspaces().await {
                 Ok(stream) => self.apply_stream(stream).await,
                 Err(err) => Err(err),
             };
             match result {
                 Ok(()) => info!("watch keyspaces stream ended"),
-                Err(err)
-                    if matches!(err, Error::Incompatible) || grpc_error_is_unimplemented(&err) =>
-                {
-                    warn!("PD does not support watching keyspaces"; "err" => ?err);
+                Err(Error::Incompatible) => {
+                    warn!("PD does not support watching keyspaces");
                     return;
                 }
                 Err(err) => warn!("watch keyspaces failed"; "err" => ?err),
             }
+            if started_at.elapsed() >= STABLE_WATCH_DURATION {
+                failures = 0;
+            }
+            failures += 1;
             let _ = GLOBAL_TIMER_HANDLE
-                .delay(Instant::now() + RETRY_INTERVAL)
+                .delay(Instant::now() + retry_delay(failures))
                 .compat()
                 .await;
         }
@@ -131,11 +145,44 @@ impl KeyspaceConfigWatcher {
     }
 }
 
+fn retry_delay(failures: u32) -> Duration {
+    let delay = (MIN_RETRY_DELAY * (1 << failures.min(5))).min(MAX_RETRY_DELAY);
+    delay.mul_f64(rand::thread_rng().gen_range(0.8..1.2))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use futures::{executor::block_on, stream};
+    use grpcio::{RpcStatus, RpcStatusCode};
 
     use super::*;
+    use crate::{KeyspacesStream, PdFuture};
+
+    /// Serves one prepared stream per subscription, then reports that PD does
+    /// not support the watch.
+    struct MockPd(Mutex<Vec<Vec<Result<Vec<KeyspaceMeta>>>>>);
+
+    impl security::GetSecurityManager for MockPd {}
+
+    impl PdClient for MockPd {
+        fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+            let mut streams = self.0.lock().unwrap();
+            let result = if streams.is_empty() {
+                Err(Error::Incompatible)
+            } else {
+                Ok(Box::pin(stream::iter(streams.remove(0))) as KeyspacesStream)
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    fn unavailable() -> Error {
+        Error::Grpc(grpcio::Error::RpcFailure(RpcStatus::new(
+            RpcStatusCode::UNAVAILABLE,
+        )))
+    }
 
     fn meta(id: u32, config: &[(&str, &str)]) -> KeyspaceMeta {
         let mut meta = KeyspaceMeta::default();
@@ -176,11 +223,38 @@ mod tests {
         let watcher = KeyspaceConfigWatcher::new(vec!["ratio".to_string()]);
         let responses = vec![
             Ok(vec![meta(1, &[("ratio", "0.5")])]),
-            Err(Error::Incompatible),
+            Err(unavailable()),
             Ok(vec![meta(1, &[("ratio", "0.1")])]),
         ];
         let result = block_on(watcher.apply_stream(stream::iter(responses)));
-        assert!(matches!(result, Err(Error::Incompatible)));
+        assert!(matches!(result, Err(Error::Grpc(_))));
         assert_eq!(watcher.get(1, "ratio").as_deref(), Some("0.5"));
+    }
+
+    #[test]
+    fn test_keyspace_config_reconnects_and_reloads_full_list() {
+        // The first watch fails after its full list. The reconnected watch
+        // lists keyspace 1 without the key, which was cleared in the gap.
+        let pd = MockPd(Mutex::new(vec![
+            vec![Ok(vec![meta(1, &[("ratio", "0.5")])]), Err(unavailable())],
+            vec![Ok(vec![meta(1, &[]), meta(2, &[("ratio", "0.2")])])],
+        ]));
+        let watcher = Arc::new(KeyspaceConfigWatcher::new(vec!["ratio".to_string()]));
+        // `run` returns once the mock reports that the watch is unsupported.
+        block_on(watcher.clone().run(Arc::new(pd)));
+        assert!(watcher.is_synced());
+        assert_eq!(watcher.get(1, "ratio"), None);
+        assert_eq!(watcher.get(2, "ratio").as_deref(), Some("0.2"));
+    }
+
+    #[test]
+    fn test_keyspace_config_never_syncs_without_pd_support() {
+        let watcher = Arc::new(KeyspaceConfigWatcher::new(vec!["ratio".to_string()]));
+        block_on(
+            watcher
+                .clone()
+                .run(Arc::new(MockPd(Mutex::new(Vec::new())))),
+        );
+        assert!(!watcher.is_synced());
     }
 }
