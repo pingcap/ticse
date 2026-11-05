@@ -322,6 +322,12 @@ Why this matters.
 - Cloud workloads require safe online tuning without restarts.
 - The status server exposes config updates and validation.
 
+Invariant.
+- Configs that select a program to execute or the user it runs as must be
+  `#[online_config(skip)]`, so `POST /config` cannot change them. For example,
+  `backup.hadoop` is deploy-time only because HDFS backups execute
+  `{backup.hadoop.home}/bin/hdfs`.
+
 ## Identity, StoreIdent, and bootstrap
 cloud_server owns store identity and bootstrap decisions.
 This logic lives in `node.rs` and is invoked during `init_servers`.

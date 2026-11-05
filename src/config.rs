@@ -2018,7 +2018,7 @@ mod readpool_tests {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct HadoopConfig {
@@ -2043,7 +2043,9 @@ pub struct BackupConfig {
     // Do not expose this config to user.
     // It used to debug s3 503 error.
     pub s3_multi_part_size: ReadableSize,
-    #[online_config(submodule)]
+    // Deploy-time only: HDFS backups execute `{home}/bin/hdfs` (optionally via
+    // `sudo -u {linux_user}`), so these paths must not be changeable online.
+    #[online_config(skip)]
     pub hadoop: HadoopConfig,
 }
 
@@ -3748,7 +3750,10 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
             .rev()
             .collect();
         if helper(fields, &TIKVCONFIG_TYPED)? {
-            dst.insert(name.replace('_', "-"), format!("\"{}\"", value));
+            // Escape the value so that it cannot end the string and add other
+            // configs to the file. Trim quotes as `to_change_value` does.
+            let value = toml::Value::String(value.trim_matches('"').to_owned());
+            dst.insert(name.replace('_', "-"), value.to_string());
         } else {
             dst.insert(name.replace('_', "-"), value);
         }
@@ -4650,6 +4655,57 @@ mod tests {
             .unwrap();
         assert!(!txn_info_logging_enabled());
         assert!(!cfg_controller.get_current().log.txn_info_logging);
+    }
+
+    #[test]
+    fn test_backup_hadoop_config_cannot_be_changed_online() {
+        let (cfg, dir) = TikvConfig::with_tmp().unwrap();
+        let cfg_controller = ConfigController::new(cfg);
+        cfg_controller.register(Module::Backup, Box::new(DummyCfgMgr));
+
+        for (name, value) in [
+            ("backup.hadoop.home", "/tmp/attacker"),
+            ("backup.hadoop.linux-user", "root"),
+        ] {
+            let err = cfg_controller.update_config(name, value).unwrap_err();
+            assert_eq!(err.to_string(), "config hadoop can not be changed");
+        }
+        assert_eq!(
+            cfg_controller.get_current().backup.hadoop,
+            HadoopConfig::default()
+        );
+        // A rejected change must not be persisted for the next restart.
+        assert!(!dir.path().join(LAST_CONFIG_FILE).exists());
+
+        // Other backup configs remain online-changeable.
+        cfg_controller
+            .update_config("backup.batch-size", "16")
+            .unwrap();
+        assert_eq!(cfg_controller.get_current().backup.batch_size, 16);
+    }
+
+    #[test]
+    fn test_online_string_config_round_trips_through_config_file() {
+        for value in [
+            "x\"\n[backup.hadoop]\nhome = \"/tmp/attacker",
+            "C:\\worker",
+            "http://worker:1",
+        ] {
+            let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+            let cfg_path = cfg.cfg_path.clone();
+            let cfg_controller = ConfigController::new(cfg);
+            cfg_controller.register(Module::Kvengine, Box::new(DummyCfgMgr));
+
+            cfg_controller
+                .update_config("kvengine.remote-worker-addr", value)
+                .unwrap();
+
+            // The value must stay a single string after a restart reloads the
+            // file, rather than adding configs that cannot be changed online.
+            let reloaded = TikvConfig::from_file(Path::new(&cfg_path), None).unwrap();
+            assert_eq!(reloaded.kvengine.remote_worker_addr, value);
+            assert_eq!(reloaded.backup.hadoop, HadoopConfig::default());
+        }
     }
 
     #[test]
