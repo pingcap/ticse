@@ -968,18 +968,27 @@ impl MasterKeyConfig {
         result
     }
 
-    /// Rewraps an existing master key plaintext using the configured KMS
-    /// vendor.
-    pub async fn rewrap_master_key(&self, plain_text: &[u8]) -> Result<cloud::EncryptedKey> {
+    /// Rewraps an existing master key using the configured KMS
+    /// vendor. Keys protected by a real KMS cannot be downgraded to the test
+    /// vendor, which stores the key in plaintext.
+    pub async fn rewrap_master_key(&self, master_key: &MasterKey) -> Result<cloud::EncryptedKey> {
         let start = Instant::now_coarse();
         defer! {
             MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
         };
         let vendor = self.parsed_vendor();
+        if vendor == Some(KmsVendor::Test) && master_key.uses_real_kms_vendor() {
+            return Err(EncryptionKeyError::InvalidEncryptionState(
+                "cannot rewrap a KMS-protected master key with the test vendor".to_owned(),
+            ));
+        }
+        let plain_text = master_key.export();
         match vendor {
             Some(KmsVendor::Aws) => {
                 let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                kms.encrypt_data_key(plain_text).await.map_err(Into::into)
+                kms.encrypt_data_key(plain_text.as_ref())
+                    .await
+                    .map_err(Into::into)
             }
             Some(KmsVendor::Aliyun) => {
                 // TODO: support Aliyun master key encryption.
@@ -3031,7 +3040,10 @@ mod tests {
         let runtime = new_test_runtime();
         let master_key_plaintext = vec![7u8; 32];
         let encrypted_key = runtime
-            .block_on(config.rewrap_master_key(&master_key_plaintext))
+            .block_on(config.rewrap_master_key(&MasterKey::new_with_kms_vendor(
+                &master_key_plaintext,
+                KmsVendor::Test,
+            )))
             .unwrap();
         config.cipher_text = base64::encode(encrypted_key.to_vec());
 
@@ -3039,6 +3051,24 @@ mod tests {
             .block_on(config.decrypt(false /* is_legacy */))
             .unwrap();
         assert_eq!(decoded_master_key.export().as_ref(), master_key_plaintext);
+    }
+
+    #[test]
+    fn test_rewrap_master_key_rejects_kms_to_test_downgrade() {
+        let runtime = new_test_runtime();
+        for vendor in [KmsVendor::Aws, KmsVendor::Aliyun, KmsVendor::Gcp] {
+            let master_key = MasterKey::new_with_kms_vendor(&[7; 32], vendor);
+            for target_vendor in ["test", "Test", "TEST"] {
+                let config = MasterKeyConfig {
+                    vendor: target_vendor.to_owned(),
+                    ..Default::default()
+                };
+                let err = runtime
+                    .block_on(config.rewrap_master_key(&master_key))
+                    .unwrap_err();
+                assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+            }
+        }
     }
 
     #[test]

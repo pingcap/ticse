@@ -542,20 +542,13 @@ fn run_case(engine: &TestEngine, applier_tx: &mpsc::Sender<ApplyTask>, case: Cas
         case.resolve_at,
         ResolveAt::PositionedWrite | ResolveAt::AdvancingWrite
     );
-    let writable_has_old_rows = matches!(
-        case.writable_write,
-        WriteSource::AtRangeStart | WriteSource::AtTarget | WriteSource::AtLastRangeKey
-    );
     // Forward cursors below the inclusive start must seek. Reverse cursors
     // exactly at the exclusive upper bound can instead advance past that key.
     let boundary_needs_seek = case.immutable_write == WriteSource::BeforeRange
         || case.writable_write == WriteSource::BeforeRange
         || (!case.desc && before_range);
     let expected_seeks = usize::from(
-        !case.positioned_before_scan
-            || commits_before_write_position
-            || writable_has_old_rows
-            || boundary_needs_seek,
+        !case.positioned_before_scan || commits_before_write_position || boundary_needs_seek,
     );
     assert_eq!(
         scanner.stats.write.seek, expected_seeks,
