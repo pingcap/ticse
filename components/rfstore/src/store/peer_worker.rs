@@ -1361,7 +1361,7 @@ impl IoPersistUnitMetrics {
 struct SelectedIoBatch {
     estimated_bytes: usize,
     special: bool,
-    backlogged: bool,
+    queued_after_selection: bool,
 }
 
 pub(crate) struct IoWorker {
@@ -1613,7 +1613,7 @@ impl IoWorker {
             let selected = batch_started.then(|| SelectedIoBatch {
                 estimated_bytes: total_estimated_size,
                 special: batch_special,
-                backlogged: self.pending.len() != 0 || !self.receiver.is_empty(),
+                queued_after_selection: self.pending.len() != 0 || !self.receiver.is_empty(),
             });
             self.handle_tasks(tasks, selected);
         }
@@ -1707,7 +1707,8 @@ impl IoWorker {
                     finished,
                     selected.estimated_bytes,
                     selected.special,
-                    selected.backlogged || !self.receiver.is_empty(),
+                    selected.queued_after_selection,
+                    !self.receiver.is_empty(),
                 );
                 let kind = if selected.special {
                     "special"

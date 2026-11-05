@@ -278,9 +278,8 @@ impl Shadow {
             .last_sample
             .map(|last| now.saturating_duration_since(last));
         if elapsed.is_some_and(|elapsed| elapsed < POLL_INTERVAL) {
-            // Do not lose a mode change or a safety action between normal polls.
-            self.context.observe(safety, self.previous_safety, None);
-            self.previous_safety = safety;
+            // A mode handoff invalidates the window even between polls.
+            self.context.invalid |= safety.is_none();
             return;
         }
         self.last_sample = Some(now);
@@ -316,6 +315,10 @@ impl Shadow {
                     (
                         "window_backlogged_batches",
                         closed.backlogged_batches as f64,
+                    ),
+                    (
+                        "window_selection_backlogged_batches",
+                        closed.selection_backlogged_batches as f64,
                     ),
                     ("window_busy_seconds", closed.busy_seconds()),
                     ("window_p95_seconds", seconds(closed.p95())),
@@ -375,7 +378,7 @@ impl Shadow {
                 || window.small_batches() < MIN_BATCHES
                 || window.small_batches() * 10 < ordinary * 9
                 || window.special_batches != 0
-                || window.backlogged_batches * 10 > ordinary
+                || !selection_queue_quiet(&window)
                 || window.busy_seconds() >= BUSY_FRACTION
             {
                 return "baseline_unqualified";
@@ -426,7 +429,7 @@ impl Shadow {
             overloaded: (busy || backed_up)
                 && (stalled.is_some() || p95.is_some_and(|p| p > baseline.high)),
             healthy: !busy
-                && !backed_up
+                && selection_queue_quiet(&window)
                 && stalled.is_none()
                 && p95.is_some_and(|p| p <= baseline.low),
             stalled_batch: stalled,
@@ -456,6 +459,12 @@ impl Shadow {
             set(field, value);
         }
     }
+}
+
+fn selection_queue_quiet(window: &RaftIoBatchWindow) -> bool {
+    // New work often arrives during persist even when every selection drains
+    // the queue. Calibrate and recover against work left behind at selection.
+    window.selection_backlogged_batches * 10 <= window.batches()
 }
 
 fn set(field: &str, value: f64) {
