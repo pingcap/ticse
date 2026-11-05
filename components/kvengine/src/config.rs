@@ -330,7 +330,7 @@ impl Default for Config {
                 * 3
                 * 2,
             remote_coprocessor_num_ranges: 2048,
-            remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_min_process_duration: ReadableDuration::millis(200),
             remote_coprocessor_topn_max_pushdown_rows:
                 DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
             remote_coprocessor_load_aware: true,
