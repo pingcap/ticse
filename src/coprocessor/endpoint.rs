@@ -4943,6 +4943,7 @@ mod tests {
             remote_coprocessor_min_blocks_size: 0,
             remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
@@ -4986,6 +4987,7 @@ mod tests {
             remote_coprocessor_min_blocks_size: 0,
             remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
@@ -6654,6 +6656,7 @@ mod tests {
             remote_coprocessor_min_blocks_size: 0,
             remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
@@ -6787,8 +6790,6 @@ mod tests {
             remote_coprocessor_load_aware: true,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
-            remote_coprocessor_load_aware_force_blocks_size: 256 * 1024 * 1024,
-            remote_coprocessor_load_aware_force_num_ranges: 2,
             ..KvEngineConfig::default()
         }));
         let total_cpu_monitor = controller.total_cpu_monitor();

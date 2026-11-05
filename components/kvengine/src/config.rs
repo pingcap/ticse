@@ -177,13 +177,11 @@ pub struct Config {
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_busy_threshold: f64,
 
-    /// Requests whose estimated blocks size exceeds this threshold still
-    /// offload even when the local CPU is currently idle.
+    /// Deprecated and ignored: an idle CPU keeps every request local.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_blocks_size: usize,
 
-    /// Requests whose range count exceeds this higher threshold still offload
-    /// even when the local CPU is currently idle.
+    /// Deprecated and ignored: an idle CPU keeps every request local.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_num_ranges: usize,
 
@@ -321,7 +319,7 @@ impl Default for Config {
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
             remote_coprocessor_topn_max_pushdown_rows:
                 DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
-            remote_coprocessor_load_aware: false,
+            remote_coprocessor_load_aware: true,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
@@ -407,23 +405,6 @@ impl Config {
             return Err(
                 "remote-coprocessor-load-aware-idle-threshold must be smaller than \
                  remote-coprocessor-load-aware-busy-threshold"
-                    .into(),
-            );
-        }
-        if self.remote_coprocessor_load_aware_force_blocks_size
-            < self.remote_coprocessor_min_blocks_size
-        {
-            return Err(
-                "remote-coprocessor-load-aware-force-blocks-size must be greater than or equal to \
-                 remote-coprocessor-min-blocks-size"
-                    .into(),
-            );
-        }
-        if self.remote_coprocessor_load_aware_force_num_ranges < self.remote_coprocessor_num_ranges
-        {
-            return Err(
-                "remote-coprocessor-load-aware-force-num-ranges must be greater than or equal to \
-                 remote-coprocessor-num-ranges"
                     .into(),
             );
         }
@@ -516,22 +497,6 @@ mod tests {
 
         config.remote_coprocessor_load_aware_idle_threshold = 0.5;
         config.remote_coprocessor_load_aware_busy_threshold = 1.1;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_validate_remote_coprocessor_force_offload_threshold() {
-        let mut config = Config::default();
-        config.remote_coprocessor_load_aware_force_blocks_size =
-            config.remote_coprocessor_min_blocks_size - 1;
-        assert!(config.validate().is_err());
-
-        config.remote_coprocessor_load_aware_force_blocks_size =
-            config.remote_coprocessor_min_blocks_size;
-        config.validate().unwrap();
-
-        config.remote_coprocessor_load_aware_force_num_ranges =
-            config.remote_coprocessor_num_ranges - 1;
         assert!(config.validate().is_err());
     }
 
