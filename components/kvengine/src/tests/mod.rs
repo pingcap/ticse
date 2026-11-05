@@ -329,6 +329,146 @@ fn test_destroy_range() {
     wait_for_destroying_range();
 }
 
+fn gc_state(id: u32, independent: bool, ts: u64) -> GcState {
+    GcState::new(
+        id,
+        independent,
+        ts.into(),
+        ts.into(),
+        vec![],
+        Instant::now(),
+    )
+}
+
+#[test]
+fn test_gc_watch_default_requires_its_own_state() {
+    use txn_types::GcStateChange::{Removed, Upsert};
+
+    // Watch ignores populated legacy caches, including the null fallback.
+    let legacy = Arc::new(DashMap::new());
+    legacy.insert(7, 107);
+    let (engine, _) = new_test_engine_opt_with_legacy_gc_safe_point_cache(
+        false,
+        DEF_BLOCK_SIZE,
+        "",
+        legacy,
+        |opts| opts.enable_watch_gc_states = true,
+    );
+    #[allow(deprecated)]
+    engine.update_managed_safe_ts(110);
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+    assert!(!engine.fallback_to_legacy_gc_api());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    engine.apply_gc_states_changes(true, vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
+
+    engine.apply_gc_states_changes(
+        false,
+        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10))],
+    );
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        100
+    );
+    engine.apply_gc_states_changes(false, vec![Removed(DEFAULT_KEYSPACE_ID)]);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    // Known unified scopes retain their own value when null is absent.
+    engine.apply_gc_states_changes(
+        false,
+        vec![
+            Removed(NULL_KEYSPACE_ID),
+            Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10)),
+            Upsert(gc_state(2, false, 20)),
+        ],
+    );
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 20);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+}
+
+#[test]
+fn test_gc_watch_changes_preserve_order_and_reset_absent_scopes() {
+    use txn_types::GcStateChange::{Removed, Upsert};
+
+    let (engine, _) = new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+        opts.enable_watch_gc_states = true;
+    });
+    let state = |id, independent, ts: u64| {
+        Upsert(GcState::new(
+            id,
+            independent,
+            ts.into(),
+            ts.into(),
+            vec![],
+            Instant::now(),
+        ))
+    };
+    engine.apply_gc_states_changes(
+        true,
+        vec![
+            state(1, true, 10),
+            state(NULL_KEYSPACE_ID, false, 30),
+            state(2, false, 0),
+        ],
+    );
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 10);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert_eq!(engine.get_gc_safe_point(3).into_inner(), 0);
+    assert_eq!(engine.gc_safe_points_for_keyspaces([2, 3]), vec![(2, 0)]);
+
+    engine.apply_gc_states_changes(
+        false,
+        vec![state(1, true, 20), Removed(1), state(1, true, 25)],
+    );
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 25);
+    engine.apply_gc_states_changes(false, vec![Removed(1)]);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
+
+    // PD's latest received GC boundary wins, including decreases. A lower
+    // transaction safe point must not suppress a later GC advance.
+    for (gc, txn) in [(100, 120), (99, 130), (101, 119), (110, 140)] {
+        engine.apply_gc_states_changes(
+            false,
+            vec![Upsert(GcState::new(
+                1,
+                true,
+                gc.into(),
+                txn.into(),
+                vec![],
+                Instant::now(),
+            ))],
+        );
+        assert_eq!(engine.get_gc_safe_point(1).into_inner(), gc);
+    }
+    // Reset discards absent scopes, and removals do not retain tombstones.
+    engine.apply_gc_states_changes(true, vec![state(4, true, 40)]);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(4).into_inner(), 40);
+    engine.apply_gc_states_changes(false, vec![Removed(4), state(4, true, 0)]);
+    assert_eq!(engine.gc_safe_points_for_keyspaces([4, 5]), vec![(4, 0)]);
+    assert_eq!(engine.gc_states_cache_len(), 1);
+}
+
 #[test]
 fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
     ::test_util::init_log_for_test();
@@ -340,6 +480,11 @@ fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
         "",
         ks_safe_point_v2_cache,
         |_| {},
+    );
+    assert!(!engine.fallback_to_legacy_gc_api());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
     );
 
     #[allow(deprecated)]
@@ -393,7 +538,12 @@ fn test_new_shard_version_keeps_store_usage_stats() {
     );
 
     let shard = engine.get_shard(1).unwrap();
+    let old_cached_stats = shard.store_usage_stats.read().unwrap().clone();
     let new_shard = engine.new_shard_version(&shard, shard.get_write_sequence() + 1);
+    assert_eq!(
+        *new_shard.store_usage_stats.read().unwrap(),
+        old_cached_stats
+    );
     engine.insert_shard(Arc::new(new_shard));
 
     let new_stats = engine.collect_store_usage_stats();
@@ -438,6 +588,106 @@ fn test_shard_registry_reclaims_single_replaced_shard() {
     assert!(
         old_shard_ref.upgrade().is_none(),
         "a replaced shard should not wait for another registry retirement"
+    );
+}
+
+#[test]
+fn test_commit_merge_left_source_updates_keyspace_id() {
+    ::test_util::init_log_for_test();
+    let (engine, apply_tx) = new_test_engine_opt(false, DEF_BLOCK_SIZE, "");
+
+    // Split the initial shard into whole-keyspace shards for keyspaces 1 and 2.
+    let split_keys = vec![keyspace_prefix(1), keyspace_prefix(2), keyspace_prefix(3)];
+    let mut splitter = Splitter::new(split_keys, IdVer::new(1, 1), 1, apply_tx);
+    let handle = thread::spawn(move || {
+        splitter.run();
+    });
+    assert!(try_wait(|| engine.shards.len() == 4, 5), "split failed");
+    handle.join().unwrap();
+    let find_shard = |outer_start: Vec<u8>| {
+        engine
+            .get_all_shard_id_vers()
+            .into_iter()
+            .map(|id_ver| engine.get_shard(id_ver.id).unwrap())
+            .find(|shard| shard.outer_start.as_ref() == outer_start.as_slice())
+            .unwrap()
+    };
+    let source_shard = find_shard(keyspace_prefix(1));
+    let target_shard = find_shard(keyspace_prefix(2));
+    assert_eq!(source_shard.outer_end.as_ref(), keyspace_prefix(2));
+    assert_eq!(target_shard.outer_end.as_ref(), keyspace_prefix(3));
+    assert_eq!(target_shard.keyspace_id, 2);
+
+    // Prepare merge on the source shard, which is on the left of the target.
+    let source_ver = source_shard.ver;
+    engine
+        .prepare_merge(
+            source_shard.id,
+            source_ver,
+            source_shard.get_write_sequence() + 1,
+        )
+        .unwrap();
+    let mut source_cs = kvenginepb::ChangeSet::new();
+    source_cs.set_shard_id(source_shard.id);
+    source_cs.set_shard_ver(source_ver + 1);
+    let snap = source_cs.mut_snapshot();
+    snap.set_outer_start(source_shard.outer_start.to_vec());
+    snap.set_outer_end(source_shard.outer_end.to_vec());
+    snap.set_base_version(source_shard.get_base_version());
+    snap.set_data_sequence(source_shard.get_write_sequence());
+    let prepared_cs = engine
+        .prepare_change_set(
+            source_cs,
+            PrepareOpts {
+                prepare_type: FilePrepareType::Local {
+                    transit_from_ia: false,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Commit merge on the target shard.
+    engine
+        .commit_merge(
+            target_shard.id,
+            target_shard.ver,
+            &prepared_cs,
+            target_shard.get_write_sequence() + 1,
+        )
+        .unwrap();
+
+    // The merged range starts at keyspace 1, so the cached keyspace id must
+    // follow it. A stale target keyspace id makes the two-keyspace range look
+    // like a partial single-keyspace range.
+    let merged_shard = engine.get_shard(target_shard.id).unwrap();
+    assert_eq!(merged_shard.outer_start.as_ref(), keyspace_prefix(1));
+    assert_eq!(merged_shard.outer_end.as_ref(), keyspace_prefix(3));
+    assert_eq!(merged_shard.keyspace_id, 1);
+    assert_eq!(merged_shard.get_data().range.keyspace_id, 1);
+    assert_ne!(
+        merged_shard.keyspace_id,
+        merged_shard.range.get_end_keyspace_id()
+    );
+
+    // Reindex the surviving shard so removing the old keyspace preserves it.
+    assert!(
+        engine
+            .get_keyspace_shards(1)
+            .unwrap()
+            .contains(&target_shard.id)
+    );
+    assert!(engine.get_keyspace_shards(2).unwrap().is_empty());
+    assert!(engine.remove_keyspace_shards(2).unwrap().is_empty());
+    assert!(engine.get_shard(target_shard.id).is_some());
+
+    // Normal shard removal must also clear its new keyspace membership.
+    assert!(engine.remove_shard(target_shard.id));
+    assert!(
+        !engine
+            .get_keyspace_shards(1)
+            .unwrap()
+            .contains(&target_shard.id)
     );
 }
 
@@ -490,6 +740,23 @@ fn test_collect_store_usage_stats_matches_full_stats() {
             }
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
+                && store_usage_stats.num_shards == engine_stats.num_shards
+                && store_usage_stats.num_initial_flushed_shards
+                    == engine_stats.num_initial_flushed_shard
+                && store_usage_stats.num_active_shards == engine_stats.num_active_shards
+                && store_usage_stats.num_compacting_shards == engine_stats.num_compacting_shards
+                && store_usage_stats.num_pending_compaction_shards
+                    == engine_stats.num_pending_compaction_shards
+                && store_usage_stats.num_has_del_prefixes_shards
+                    == engine_stats.num_has_del_prefixes_shards
+                && store_usage_stats.num_inner_key_shards == engine_stats.num_inner_key_shards
+                && store_usage_stats.mem_tables_count == engine_stats.mem_tables_count
+                && store_usage_stats.open_files == engine_stats.open_files
+                && store_usage_stats.txn_file_locks == engine_stats.txn_file_locks
+                && store_usage_stats.engine_metrics
+                    == EngineMetricsStats::from_full_engine_stats(&engine_stats)
+                && store_usage_stats.ready_destroy_range_shards
+                    == engine_stats.ready_destroy_range_shards
                 && store_usage_stats.row_size
                     + engine_stats
                         .columnar_levels
@@ -519,6 +786,61 @@ fn test_collect_store_usage_stats_matches_full_stats() {
 }
 
 #[test]
+fn test_collect_store_usage_stats_exports_engine_metrics() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+
+    engine.collect_store_usage_stats();
+
+    let metric_names = prometheus::gather()
+        .into_iter()
+        .map(|family| family.get_name().to_owned())
+        .collect::<HashSet<_>>();
+    for expected in [
+        "kv_engine_shards_total",
+        "kv_engine_initial_flushed_shards",
+        "kv_engine_active_shards",
+        "kv_engine_compacting_shards",
+        "kv_engine_pending_compaction_shards",
+        "kv_engine_has_del_prefixes_shards",
+        "kv_engine_inner_key_shards",
+        "kv_engine_ready_destroy_range_shards",
+        "kv_engine_mem_tables_count",
+        "kv_engine_l0_tables_count",
+        "kv_engine_l0_tables_size_bytes",
+        "kv_engine_blob_tables_count",
+        "kv_engine_in_use_blob_size_bytes",
+        "kv_engine_total_blob_size_bytes",
+        "kv_engine_partial_l0_count",
+        "kv_engine_partial_blob_count",
+        "kv_engine_partial_ln_count",
+        "kv_engine_cf_level_num_files",
+        "kv_engine_cf_level_total_sizes_bytes",
+        "kv_engine_index_size_bytes",
+        "kv_engine_filter_size_bytes",
+        "kv_engine_open_files",
+        "kv_engine_max_ts",
+        "kv_engine_entries",
+        "kv_engine_old_entries",
+        "kv_engine_tombstones",
+        "kv_engine_kv_size_bytes",
+        "kv_engine_txn_file_locks",
+        "kv_engine_columnar_files_count",
+        "kv_engine_columnar_data_size_bytes",
+        "kv_engine_vector_index_file_count",
+        "kv_engine_vector_index_data_size_bytes",
+        "kv_engine_ia_shards_total",
+        "kv_engine_ia_sst_tables_total",
+    ] {
+        assert!(
+            metric_names.contains(expected),
+            "missing exported metric family {}",
+            expected
+        );
+    }
+}
+
+#[test]
 fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
     ::test_util::init_log_for_test();
     let ks_safe_point_v2_cache = Arc::new(DashMap::new());
@@ -543,6 +865,29 @@ fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
     assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 90);
     assert_eq!(engine.get_gc_safe_point(7).into_inner(), 107);
     assert_eq!(engine.get_gc_safe_point(8).into_inner(), 90);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+
+    let snapshot = || {
+        ClusterGcStates::new(
+            std::iter::once((NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, false, 100))).collect(),
+            Instant::now(),
+        )
+    };
+    engine.update_cluster_gc_states_cache(snapshot());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 107);
+    assert!(engine.set_fallback_to_legacy_gc_api(false));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        100
+    );
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 0);
 }
 
 #[test]
@@ -2353,6 +2698,45 @@ fn test_refresh_stats_with_memtables() {
     assert_eq!(load_u64(&shard.sst_max_ts), 150);
     assert_eq!(load_u64(&shard.max_ts), 220);
     assert_eq!(shard.get_max_ts(), 220);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_l0_size_preserves_split_boundary_estimates(#[case] enable_inner_key_off: bool) {
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(shard.get_data().get_l0_total_size(), 0);
+
+    let tables = [0, 10].map(|begin| {
+        let file = new_l0table_file(
+            &engine,
+            31 + begin as u64,
+            [begin; NUM_CFS],
+            [begin + 10; NUM_CFS],
+            100,
+            [false; NUM_CFS],
+        );
+        L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+            .unwrap()
+            .unwrap()
+    });
+    let sizes = tables.each_ref().map(|table| table.size());
+    for (begin, end, expected) in [
+        (0, 20, sizes[0] + sizes[1]),
+        (0, 15, sizes[0] + sizes[1] / 2),
+        (5, 15, sizes[0] / 2 + sizes[1] / 2),
+    ] {
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_l0_tbls(tables.to_vec());
+        builder.set_range(ShardRange::new(
+            &engine.key_builder.i_to_outer_key(begin),
+            &engine.key_builder.i_to_outer_key(end),
+        ));
+        let data = builder.build();
+        assert_eq!(data.get_l0_total_size(), expected);
+        assert_eq!(data.get_l0_total_size(), data.get_l0_stats().data_size);
+    }
 }
 
 #[test]

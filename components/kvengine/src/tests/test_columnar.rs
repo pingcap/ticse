@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashMap,
@@ -60,6 +72,355 @@ use crate::{
 
 const COLUMNAR_COMPACTION_WAIT_TIME: usize = 10;
 const COLUMNAR_COMPACTION_IDLE_WAIT_TIME: usize = 30;
+
+#[rstest::rstest]
+#[case(false, None)]
+#[case(true, None)]
+#[case(false, Some(0))]
+#[case(true, Some(0))]
+#[case(false, Some(1))]
+#[case(true, Some(1))]
+#[case(false, Some(2))]
+#[case(true, Some(2))]
+fn test_version_column_aliases_read_same_values(
+    #[case] common_handle: bool,
+    #[case] level: Option<usize>,
+) {
+    use tidb_query_datatype::{
+        FieldTypeFlag,
+        codec::{Datum, datum, table::EXTRA_COMMIT_TS_COL_ID},
+    };
+
+    use crate::table::columnar::{
+        ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
+    };
+
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 42;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, common_handle);
+    let versions = [100, 200, i64::MAX as u64 + 1, u64::MAX];
+
+    // Build canonical -1024 data with clean packs, including unsigned timestamps.
+    let schema_file = SchemaFile::open(Arc::new(InMemFile::new(
+        allocate_id(),
+        build_schema_file(keyspace_id, 10, vec![schema.clone()], 0).into(),
+    )))
+    .unwrap();
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(10, 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    if let Some(level) = level {
+        let mut block = Block::new(&schema);
+        for (handle, &version) in versions.iter().enumerate() {
+            if common_handle {
+                block.handles.push_value(&i_to_common_handle(handle as i32));
+            } else {
+                block.handles.push_value(&(handle as i64).to_le_bytes());
+            }
+            block.versions.push_version(version, false);
+            block.columns[0].push_value(&(handle as i64).to_le_bytes());
+            block.columns[1].push_value(b"value");
+        }
+        let file_id = allocate_id();
+        let opts = ColumnarTableBuildOptions {
+            pack_max_row_count: 2,
+            ..Default::default()
+        };
+        let mut table_builder =
+            ColumnarTableBuilder::new(schema.clone(), opts, None, file_id, level as u32);
+        let mut offset = 0;
+        while offset < block.length() {
+            offset = table_builder.append_block(&block, offset);
+        }
+        let mut file_builder = ColumnarFileBuilder::new(file_id, Some(100.into()), None);
+        file_builder.add_table(table_builder);
+        let (data, _) = file_builder.build();
+        let file = ColumnarFile::open(
+            Arc::new(InMemFile::new(file_id, data.into())),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            file.get_table(table_id)
+                .version_column
+                .col_info
+                .get_column_id(),
+            -1024
+        );
+        let mut levels = ColumnarLevels::new();
+        levels.add_file(level, file);
+        builder.set_columnar_levels(levels);
+    } else {
+        // Exercise the row-store fallback through the same columnar entry point.
+        let mut wb = WriteBatch::new(shard_id);
+        for (handle, &version) in versions.iter().enumerate() {
+            let row_key = if common_handle {
+                tidb_query_datatype::codec::table::encode_common_handle_row_key(
+                    table_id,
+                    &i_to_common_handle(handle as i32),
+                )
+            } else {
+                encode_row_key(table_id, handle as i64)
+            };
+            let key = [keyspace_prefix(keyspace_id), row_key].concat();
+            let value = datum::encode_value(
+                &mut EvalContext::default(),
+                &[
+                    Datum::I64(1),
+                    Datum::I64(handle as i64),
+                    Datum::I64(2),
+                    Datum::Bytes(b"value".to_vec()),
+                ],
+            )
+            .unwrap();
+            wb.put(WRITE_CF, &key, &value, 0, &[], version);
+        }
+        write_data(wb, &apply_tx);
+    }
+    shard.set_data(builder.build());
+    let snap = shard.new_snap_access();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let mut range = tipb::KeyRange::default();
+    let row_key = |handle| {
+        if common_handle {
+            tidb_query_datatype::codec::table::encode_common_handle_row_key(
+                table_id,
+                &i_to_common_handle(handle),
+            )
+        } else {
+            encode_row_key(table_id, handle as i64)
+        }
+    };
+    range.set_low([keyspace_prefix(keyspace_id), row_key(0)].concat());
+    range.set_high([keyspace_prefix(keyspace_id), row_key(4)].concat());
+    let scan_ctx = TableScanCtx::new(tipb::Executor::default(), vec![]);
+
+    for read_ts in [150, u64::MAX] {
+        let expected: Vec<_> = versions.iter().copied().filter(|&v| v <= read_ts).collect();
+        let version_bytes = |versions: &[u64]| {
+            let mut bytes = vec![0; versions.len()];
+            for version in versions {
+                bytes.extend_from_slice(&version.to_le_bytes());
+            }
+            bytes
+        };
+        for version_id in [VERSION_COL_ID as i64, EXTRA_COMMIT_TS_COL_ID] {
+            let mut columns = schema.columns.clone();
+            let mut version_column = new_version_column_info();
+            version_column.set_column_id(version_id);
+            columns.push(version_column);
+            let projected = snap.new_schema_from_columns(table_id, &columns).unwrap();
+            assert_eq!(projected.columns, schema.columns);
+            let version_info = projected.find_column_by_id(version_id).unwrap();
+            assert_eq!(version_info.get_tp(), FieldTypeTp::LongLong as i32);
+            assert!(version_info.flag().contains(FieldTypeFlag::UNSIGNED));
+            assert!(projected.find_column_by_id(-6).is_none());
+
+            // The regular entry point must disable clean read for either alias.
+            let mut reader = snap
+                .new_columnar_mvcc_reader(table_id, &columns, None, read_ts, None)
+                .unwrap()
+                .unwrap();
+            if common_handle {
+                block_on(reader.set_handle_range(&[], &[255])).unwrap();
+            } else {
+                block_on(reader.set_int_handle_range(i64::MIN, None)).unwrap();
+            }
+            let block = block_on(reader.read_all());
+            assert_eq!(block.length(), expected.len());
+            for (row, &version) in expected.iter().enumerate() {
+                assert_eq!(block.get_column(version_id).get_version(row), version);
+                assert_eq!(
+                    block.get_column(1).get_not_null_value(row).get_i64_le(),
+                    row as i64
+                );
+                assert_eq!(block.get_column(2).get_not_null_value(row), b"value");
+            }
+
+            let mut ffi_reader = CloudColumnarReader::new(
+                runtime.handle().clone(),
+                snap.clone(),
+                IaCtx::disabled(&crate::ia::util::IaConfig::default()),
+                table_id,
+                vec![range.clone()],
+                &columns,
+                &scan_ctx,
+                None,
+                None,
+                read_ts,
+            )
+            .unwrap();
+            let mut offset = 0;
+            loop {
+                let rows = ffi_reader.ffi_read_block(10).unwrap();
+                if rows == 0 {
+                    break;
+                }
+                assert_eq!(
+                    ffi_reader.ffi_read_column(version_id),
+                    version_bytes(&expected[offset..offset + rows])
+                );
+                assert_eq!(
+                    ffi_reader.ffi_read_column(version_id),
+                    ffi_reader.ffi_read_version()
+                );
+                offset += rows;
+            }
+            assert_eq!(offset, expected.len());
+
+            // Check both ownership modes, including simultaneous aliases in each batch.
+            let split_row_key = if common_handle {
+                tidb_query_datatype::codec::table::encode_common_handle_row_key(
+                    table_id,
+                    &i_to_common_handle(2),
+                )
+            } else {
+                encode_row_key(table_id, 2)
+            };
+            let split_key = [keyspace_prefix(keyspace_id), split_row_key].concat();
+            let mut left_range = range.clone();
+            left_range.set_high(split_key.clone());
+            let mut right_range = range.clone();
+            right_range.set_low(split_key);
+            let tables = [left_range, right_range]
+                .iter()
+                .cloned()
+                .map(|range| TableCtx {
+                    table_id,
+                    ranges: vec![range],
+                })
+                .collect::<Vec<_>>();
+            let other_id = if version_id == VERSION_COL_ID as i64 {
+                EXTRA_COMMIT_TS_COL_ID
+            } else {
+                VERSION_COL_ID as i64
+            };
+            // Single aliases need one read order; dual aliases exercise both.
+            for (dual_alias, concurrency, reverse_alias_reads) in [
+                (false, 0, false),
+                (false, 2, false),
+                (true, 0, false),
+                (true, 0, true),
+                (true, 2, false),
+                (true, 2, true),
+            ] {
+                let mut projected_columns = columns.clone();
+                if dual_alias {
+                    let mut other_version = new_version_column_info();
+                    other_version.set_column_id(other_id);
+                    projected_columns.push(other_version);
+                }
+                let mut reader = CloudColumnarReaders::new(
+                    runtime.handle().clone(),
+                    snap.clone(),
+                    tables.clone(),
+                    projected_columns.clone(),
+                    scan_ctx.clone(),
+                    None,
+                    None,
+                    IaCtx::disabled(&crate::ia::util::IaConfig::default()),
+                    read_ts,
+                    concurrency,
+                )
+                .unwrap();
+                let mut seen = HashSet::default();
+                loop {
+                    let rows = reader.ffi_read_block(1).unwrap();
+                    if rows == 0 {
+                        break;
+                    }
+                    let handles = reader.ffi_read_column(1);
+                    assert_eq!(handles.len(), rows * 9);
+                    let batch_versions = handles[rows..]
+                        .chunks_exact(8)
+                        .map(|mut bytes| {
+                            let handle = bytes.get_i64_le() as usize;
+                            assert!(seen.insert(handle));
+                            assert!(versions[handle] <= read_ts);
+                            versions[handle]
+                        })
+                        .collect::<Vec<_>>();
+                    let expected_bytes = version_bytes(&batch_versions);
+                    assert_eq!(expected_bytes.len(), rows * 9);
+                    if dual_alias {
+                        let ids = if reverse_alias_reads {
+                            [other_id, version_id]
+                        } else {
+                            [version_id, other_id]
+                        };
+                        for id in ids {
+                            assert_eq!(reader.ffi_read_column(id), expected_bytes);
+                        }
+                    } else {
+                        assert_eq!(reader.ffi_read_column(version_id), expected_bytes);
+                    }
+                }
+                assert_eq!(seen.len(), expected.len());
+            }
+
+            // Both aliases address the same pending early column, including fallback.
+            let early_ids = [HANDLE_COL_ID as i64, version_id, 1];
+            let mut lm_reader = CloudColumnarReader::new(
+                runtime.handle().clone(),
+                snap.clone(),
+                IaCtx::disabled(&crate::ia::util::IaConfig::default()),
+                table_id,
+                vec![range.clone()],
+                &columns,
+                &scan_ctx,
+                None,
+                None,
+                read_ts,
+            )
+            .unwrap();
+            assert_eq!(
+                lm_reader
+                    .ffi_is_late_materialization_supported(&early_ids)
+                    .unwrap(),
+                level == Some(2)
+            );
+            let mut offset = 0;
+            while let Some((batch_id, rows, _)) =
+                lm_reader.ffi_read_early_block(10, &early_ids).unwrap()
+            {
+                for id in [VERSION_COL_ID as i64, EXTRA_COMMIT_TS_COL_ID] {
+                    assert_eq!(
+                        lm_reader.ffi_read_early_column(batch_id, id).unwrap(),
+                        version_bytes(&expected[offset..offset + rows])
+                    );
+                }
+                offset += rows;
+                lm_reader
+                    .ffi_discard_late_materialization_batch(batch_id)
+                    .unwrap();
+                if level != Some(2) {
+                    // This baseline fallback delivers the first batch only; re-entry
+                    // returns the initialized legacy-reader guard for either alias.
+                    let error = lm_reader.ffi_read_early_block(10, &early_ids).unwrap_err();
+                    assert!(error.to_string().contains(
+                        "cannot switch an initialized legacy reader to late materialization"
+                    ));
+                    break;
+                }
+            }
+            if level == Some(2) {
+                assert_eq!(offset, expected.len());
+            } else {
+                assert!(offset > 0);
+            }
+        }
+    }
+}
 
 fn wait_columnar_compaction_idle(engine: &crate::Engine, shard: &crate::Shard) -> bool {
     try_wait(
@@ -1420,9 +1781,15 @@ fn new_blob_sst_table_for_columnar(
     begin: usize,
     end: usize,
     version: u64,
-) -> (SsTable, BlobTable) {
+    remap: bool,
+) -> (SsTable, table::blobtable::BlobTables) {
     let sst_id = engine.id_allocator.alloc_id(1).unwrap()[0];
     let blob_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let physical_id = if remap {
+        engine.id_allocator.alloc_id(1).unwrap()[0]
+    } else {
+        blob_id
+    };
     let block_size = engine.opts.table_builder_options.block_size;
     let mut sst_builder = table::sstable::builder::Builder::new(
         sst_id,
@@ -1455,7 +1822,7 @@ fn new_blob_sst_table_for_columnar(
         .unwrap();
     runtime
         .block_on(fs.create(
-            blob_id,
+            physical_id,
             blob_data.clone(),
             dfs::Options::default().with_type(FileType::Blob),
         ))
@@ -1466,12 +1833,18 @@ fn new_blob_sst_table_for_columnar(
         cloud_encryption::EncryptionState::Disabled,
     )
     .unwrap();
-    let blob_table = BlobTable::new(Arc::new(InMemFile::new(blob_id, blob_data))).unwrap();
-    (sst, blob_table)
+    let blob_table = BlobTable::new(Arc::new(InMemFile::new(physical_id, blob_data))).unwrap();
+    let mut tables = table::blobtable::BlobTables::from(HashMap::from([(physical_id, blob_table)]));
+    if remap {
+        tables.id_map.insert(blob_id, physical_id);
+    }
+    (sst, tables)
 }
 
-#[test]
-fn test_columnar_major_compaction_reads_blob_values() {
+#[rstest::rstest]
+#[case::identity(false)]
+#[case::mapped(true)]
+fn test_columnar_major_compaction_reads_blob_values(#[case] remap: bool) {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
@@ -1499,12 +1872,12 @@ fn test_columnar_major_compaction_reads_blob_values() {
 
     // Install row data whose values all live in a blob table, as if an
     // earlier compaction had separated them.
-    let (sst, blob_table) = new_blob_sst_table_for_columnar(&engine, table_id, 0, 500, 100);
+    let (sst, blob_table) = new_blob_sst_table_for_columnar(&engine, table_id, 0, 500, 100, remap);
     let mut write_cf = ShardCf::new(WRITE_CF);
     write_cf.set_level(LevelHandler::new(2, vec![sst]));
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
-    builder.set_blob_tbls(HashMap::from([(blob_table.id(), blob_table)]));
+    builder.set_blob_tbls(blob_table);
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
     builder.set_persisted_version(SnapVersion::new(0, 1));
     shard.set_data(builder.build());

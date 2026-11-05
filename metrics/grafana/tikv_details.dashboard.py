@@ -5178,6 +5178,40 @@ def CoprocessorDetail() -> RowPanel:
             metric="tikv_coprocessor_mem_lock_check_duration_seconds",
         ),
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Offload Decisions",
+                description="The final load-aware routing decisions for coprocessor requests",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_decision_total",
+                            by_labels=["result", "reason"],
+                        ),
+                        legend_format="{{result}}-{{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Analyze Batches",
+                description="The remote Analyze batches that use V2, fall back to V1 by reason, or fail",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_analyze_batch_total",
+                            by_labels=["result", "reason"],
+                        ),
+                        legend_format="{{result}} {{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 
@@ -9101,6 +9135,19 @@ def BackupImport() -> RowPanel:
             label_selector='name=~"(b.*k.*w.*k.*|backup_io)"',
             by_labels=["instance", "name"],
         )
+        + [
+            graph_panel(
+                title="Backup Auto Throttle Limit",
+                description="Backup thread-pool soft limit (threads) selected by auto throttling",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_backup_softlimit"),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            )
+        ]
     )
     layout.row(
         [

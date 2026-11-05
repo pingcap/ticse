@@ -24,7 +24,6 @@ use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
 use memory_profile::MemoryProfileAutoDumpConfig;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
-use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
 use raftstore::{
     coprocessor::Config as CopConfig,
@@ -1197,6 +1196,13 @@ pub struct FairnessConfig {
     /// the others. It also reschedules long tasks more often, so the scheduling
     /// overhead a task pays grows as the slice shrinks.
     pub max_time_slice_us: u64,
+    /// Maximum number of keyspaces that get their own fair-queue group.
+    ///
+    /// `0` gives every keyspace its own group. A nonzero value `K` bounds the
+    /// groups to `K` heavy keyspaces plus `K / 2` lanes shared by all other
+    /// keyspaces, so scheduling cost does not grow with the keyspace count.
+    #[online_config(skip)]
+    pub max_active_keyspaces: usize,
 }
 
 impl Default for FairnessConfig {
@@ -1208,6 +1214,7 @@ impl Default for FairnessConfig {
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
             max_time_slice_us: DEFAULT_MAX_TIME_SLICE_US,
+            max_active_keyspaces: 0,
         }
     }
 }
@@ -1225,6 +1232,16 @@ impl FairnessConfig {
         }
         if self.max_tasks_per_keyspace <= 1 {
             return Err(format!("{prefix}.max-tasks-per-keyspace should be > 1").into());
+        }
+        if self.max_active_keyspaces != 0
+            && !yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.contains(&self.max_active_keyspaces)
+        {
+            return Err(format!(
+                "{prefix}.max-active-keyspaces should be 0 or between {} and {}",
+                yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.start(),
+                yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.end()
+            )
+            .into());
         }
         if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
             .contains(&self.max_time_slice_us)
@@ -1257,8 +1274,6 @@ pub struct UnifiedReadPoolConfig {
     #[online_config(skip)]
     pub max_tasks_per_worker: usize,
     pub auto_adjust_pool_size: bool,
-    // FIXME: Add more configs when they are effective in yatp
-    pub use_tokio: bool,
     /// Enables per-keyspace YATP metrics independently of keyspace fairness.
     /// Disabled by default to avoid unbounded metric cardinality.
     #[online_config(skip)]
@@ -1308,13 +1323,6 @@ impl UnifiedReadPoolConfig {
         if self.max_tasks_per_worker <= 1 {
             return Err("readpool.unified.max-tasks-per-worker should be > 1".into());
         }
-        // disable auto_adjust_pool_size when tokio is used.
-        if self.use_tokio && self.auto_adjust_pool_size {
-            return Err("auto_adjust_pool_size is not supported when tokio is used".into());
-        }
-        if self.use_tokio && self.keyspace_fairness.enabled {
-            return Err("enable_keyspace_fairness is not supported when tokio is used".into());
-        }
         let fairness_max_read_cpu_ratio = self.keyspace_fairness.max_read_cpu_ratio;
         if fairness_max_read_cpu_ratio != 0.0
             && !(MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO..1.0)
@@ -1346,7 +1354,6 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
-            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         }
@@ -1356,11 +1363,6 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
-
-    #[test]
-    fn test_default_uses_yatp() {
-        assert!(!UnifiedReadPoolConfig::default().use_tokio);
-    }
 
     #[test]
     fn test_fairness_max_read_cpu_ratio_is_online_config() {
@@ -1388,7 +1390,6 @@ mod unified_read_pool_tests {
             stack_size: ReadableSize::mb(2),
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
-            use_tokio: true,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         };
@@ -1442,18 +1443,7 @@ mod unified_read_pool_tests {
         };
         invalid_cfg.validate().unwrap_err();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
-            use_tokio: true,
-            keyspace_fairness: FairnessConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            ..cfg
-        };
-        invalid_cfg.validate().unwrap_err();
-
         let cfg = UnifiedReadPoolConfig {
-            use_tokio: false,
             keyspace_fairness: FairnessConfig {
                 enabled: true,
                 ..Default::default()
@@ -1533,6 +1523,28 @@ mod unified_read_pool_tests {
             let invalid_cfg = UnifiedReadPoolConfig {
                 keyspace_fairness: FairnessConfig {
                     max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
+
+        for max_active_keyspaces in [0, 2, 16, 32] {
+            let valid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_active_keyspaces,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            valid_cfg.validate().unwrap();
+        }
+
+        for max_active_keyspaces in [1, 33] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_active_keyspaces,
                     ..cfg.keyspace_fairness
                 },
                 ..cfg
@@ -1842,7 +1854,6 @@ mod readpool_tests {
             stack_size: ReadableSize::mb(0),
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
-            use_tokio: true,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         };
@@ -1891,7 +1902,6 @@ mod readpool_tests {
     fn test_keyspace_fairness_validated_when_unified_gate_is_disabled() {
         let cfg = ReadPoolConfig {
             unified: UnifiedReadPoolConfig {
-                use_tokio: false,
                 keyspace_fairness: FairnessConfig {
                     enabled: true,
                     slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
@@ -2020,6 +2030,9 @@ pub struct HadoopConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct BackupConfig {
+    /// Enables the legacy BR Backup gRPC service. Requires a restart.
+    #[online_config(skip)]
+    pub enable: bool,
     pub num_threads: usize,
     pub batch_size: usize,
     pub sst_max_size: ReadableSize,
@@ -2068,6 +2081,7 @@ impl Default for BackupConfig {
     fn default() -> Self {
         let cpu_num = SysQuota::cpu_cores_quota();
         Self {
+            enable: false,
             // use at most 50% of vCPU by default
             num_threads: (cpu_num * 0.5).clamp(1.0, 8.0) as usize,
             batch_size: 8,
@@ -2525,47 +2539,6 @@ impl ConfigManager for MemoryConfigManager {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct QuotaConfig {
-    pub foreground_cpu_time: usize,
-    pub foreground_write_bandwidth: ReadableSize,
-    pub foreground_read_bandwidth: ReadableSize,
-    pub max_delay_duration: ReadableDuration,
-    pub background_cpu_time: usize,
-    pub background_write_bandwidth: ReadableSize,
-    pub background_read_bandwidth: ReadableSize,
-    pub enable_auto_tune: bool,
-}
-
-impl Default for QuotaConfig {
-    fn default() -> Self {
-        Self {
-            foreground_cpu_time: 0,
-            foreground_write_bandwidth: ReadableSize(0),
-            foreground_read_bandwidth: ReadableSize(0),
-            max_delay_duration: ReadableDuration::millis(500),
-            background_cpu_time: 0,
-            background_write_bandwidth: ReadableSize(0),
-            background_read_bandwidth: ReadableSize(0),
-            enable_auto_tune: false,
-        }
-    }
-}
-
-impl QuotaConfig {
-    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        const MAX_DELAY_DURATION: ReadableDuration = ReadableDuration::micros(u64::MAX / 1000);
-
-        if self.max_delay_duration > MAX_DELAY_DURATION {
-            return Err(format!("quota.max-delay-duration must <= {}", MAX_DELAY_DURATION).into());
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct TikvConfig {
     #[doc(hidden)]
     #[serde(skip_serializing)]
@@ -2626,9 +2599,6 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     pub memory: MemoryConfig,
-
-    #[online_config(submodule)]
-    pub quota: QuotaConfig,
 
     #[online_config(submodule)]
     pub readpool: ReadPoolConfig,
@@ -2708,9 +2678,6 @@ pub struct TikvConfig {
     pub dfs: DFSConfig,
 
     #[online_config(submodule)]
-    pub overload: OverloadConfig,
-
-    #[online_config(submodule)]
     pub resource_control: ResourceControlConfig,
 
     #[online_config(skip)]
@@ -2737,7 +2704,6 @@ impl Default for TikvConfig {
             recovery_mode: false,
             log: LogConfig::default(),
             memory: MemoryConfig::default(),
-            quota: QuotaConfig::default(),
             readpool: ReadPoolConfig::default(),
             server: ServerConfig::default(),
             metric: MetricConfig::default(),
@@ -2760,7 +2726,6 @@ impl Default for TikvConfig {
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
-            overload: OverloadConfig::default(),
             resource_control: ResourceControlConfig::default(),
             memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
         }
@@ -2921,7 +2886,6 @@ impl TikvConfig {
         self.gc.validate()?;
         self.resolved_ts.validate()?;
         self.resource_metering.validate()?;
-        self.quota.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
         if !self.kvengine.enable_crossbeam_memtable
@@ -3784,7 +3748,10 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
             .rev()
             .collect();
         if helper(fields, &TIKVCONFIG_TYPED)? {
-            dst.insert(name.replace('_', "-"), format!("\"{}\"", value));
+            // Match to_change_value's quote normalization and keep the value
+            // as a single-line TOML string, so it cannot inject config entries.
+            let value = toml::to_string(value.trim_matches('"'))?;
+            dst.insert(name.replace('_', "-"), value);
         } else {
             dst.insert(name.replace('_', "-"), value);
         }
@@ -3815,10 +3782,8 @@ pub enum Module {
     Cdc,
     ResolvedTs,
     ResourceMetering,
-    Overload,
     ResourceControl,
     BackupStream,
-    Quota,
     Kvengine,
     Log,
     Memory,
@@ -3849,9 +3814,7 @@ impl From<&str> for Module {
             "cdc" => Module::Cdc,
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
-            "overload" => Module::Overload,
             "resource_control" => Module::ResourceControl,
-            "quota" => Module::Quota,
             "kvengine" => Module::Kvengine,
             "log" => Module::Log,
             "memory" => Module::Memory,
@@ -3977,10 +3940,9 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::TryInto, sync::Arc, time::Duration};
+    use std::{convert::TryInto, sync::Arc};
 
     use case_macros::*;
-    use futures::executor::block_on;
     use grpcio::ResourceQuota;
     use itertools::Itertools;
     use slog::Level;
@@ -3988,7 +3950,6 @@ mod tests {
     use tikv_util::{
         config::VersionTrack,
         logger::{get_log_level, txn_info_logging_enabled},
-        quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
         sys::SysQuota,
     };
 
@@ -4386,6 +4347,7 @@ mod tests {
             ("rocksdb.xxx.block-cache-size".to_owned(), "50MB".to_owned()),
             ("rocksdb.block-cache-size".to_owned(), "50MB".to_owned()),
             // not support change config
+            ("backup.enable".to_owned(), "true".to_owned()),
             (
                 "raftstore.raft-heartbeat-ticks".to_owned(),
                 "100".to_owned(),
@@ -4393,6 +4355,10 @@ mod tests {
             ("raftstore.prevote".to_owned(), "false".to_owned()),
             (
                 "raftstore.enable-cmek-auto-rotation".to_owned(),
+                "true".to_owned(),
+            ),
+            (
+                "raftstore.enable-watch-gc-states".to_owned(),
                 "true".to_owned(),
             ),
         ];
@@ -4407,13 +4373,9 @@ mod tests {
             "resource-control.max-read-cpu-ratio".to_owned(),
             "0.9".to_owned(),
         );
-        let change = to_config_change(change).unwrap();
-        let ConfigValue::Module(resource_control) = &change["resource_control"] else {
-            panic!("resource-control change should be a module");
-        };
         assert_eq!(
-            resource_control.get("max_read_cpu_ratio"),
-            Some(&ConfigValue::F64(0.9))
+            to_config_change(change).unwrap_err().to_string(),
+            "config max_read_cpu_ratio can not be changed"
         );
 
         let mut change = HashMap::new();
@@ -4463,6 +4425,30 @@ mod tests {
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
         assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
+    }
+
+    #[test]
+    fn test_to_toml_encode_escapes_strings_and_preserves_quoted_values() {
+        for (name, value) in [
+            ("kvengine.remote-worker-addr", "http://worker:1234"),
+            ("kvengine.remote-worker-addr", r#"C:\worker\"quoted"\path"#),
+            (
+                "kvengine.remote-worker-addr",
+                "line one\n[security]\nkey = \"value\"\nline two",
+            ),
+            ("kvengine.remote-worker-addr", "\u{0}\u{8}\u{c}\r\t\u{7f}"),
+            ("kvengine.remote-worker-addr", "worker-中文-🔐"),
+            ("raftstore.pd-heartbeat-tick-interval", "\"1h\""),
+            ("gc.max-write-bytes-per-sec", "\"100MB\""),
+            ("rocksdb.defaultcf.titan.blob-run-mode", "\"read-only\""),
+        ] {
+            let encoded =
+                to_toml_encode(HashMap::from([(name.to_owned(), value.to_owned())])).unwrap();
+            let encoded = &encoded[name];
+            assert_eq!(encoded.lines().count(), 1);
+            let decoded: toml::Value = toml::from_str(&format!("value = {encoded}")).unwrap();
+            assert_eq!(decoded["value"].as_str().unwrap(), value.trim_matches('"'));
+        }
     }
 
     #[test]
@@ -4711,147 +4697,6 @@ mod tests {
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].0.as_str(), "blob_run_mode");
         assert_eq!(diff[0].1.as_str(), "fallback");
-    }
-
-    #[test]
-    fn test_change_quota_config() {
-        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
-        cfg.quota.foreground_cpu_time = 1000;
-        cfg.quota.foreground_write_bandwidth = ReadableSize::mb(128);
-        cfg.quota.foreground_read_bandwidth = ReadableSize::mb(256);
-        cfg.quota.background_cpu_time = 1000;
-        cfg.quota.background_write_bandwidth = ReadableSize::mb(128);
-        cfg.quota.background_read_bandwidth = ReadableSize::mb(256);
-        cfg.quota.max_delay_duration = ReadableDuration::secs(1);
-        cfg.validate().unwrap();
-
-        let quota_limiter = Arc::new(QuotaLimiter::new(
-            cfg.quota.foreground_cpu_time,
-            cfg.quota.foreground_write_bandwidth,
-            cfg.quota.foreground_read_bandwidth,
-            cfg.quota.background_cpu_time,
-            cfg.quota.background_write_bandwidth,
-            cfg.quota.background_read_bandwidth,
-            cfg.quota.max_delay_duration,
-            false,
-        ));
-        let cfg_controller = ConfigController::new(cfg.clone());
-        cfg_controller.register(
-            Module::Quota,
-            Box::new(QuotaLimitConfigManager::new(quota_limiter.clone())),
-        );
-
-        cfg_controller
-            .update_config("quota.max-delay-duration", "213504d")
-            .unwrap_err();
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        cfg_controller
-            .update_config("quota.foreground-cpu-time", "2000")
-            .unwrap();
-        cfg.quota.foreground_cpu_time = 2000;
-        assert_eq!(cfg_controller.get_current(), cfg);
-        assert_eq!(quota_limiter.cputime_limiter(true), 2_000_000.0);
-
-        cfg_controller
-            .update_config("quota.foreground-write-bandwidth", "256MB")
-            .unwrap();
-        cfg.quota.foreground_write_bandwidth = ReadableSize::mb(256);
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        let mut sample = quota_limiter.new_sample(true);
-        sample.add_read_bytes(ReadableSize::mb(32).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
-        assert_eq!(should_delay, Duration::from_millis(125));
-
-        cfg_controller
-            .update_config("quota.foreground-read-bandwidth", "512MB")
-            .unwrap();
-        cfg.quota.foreground_read_bandwidth = ReadableSize::mb(512);
-        assert_eq!(cfg_controller.get_current(), cfg);
-        let mut sample = quota_limiter.new_sample(true);
-        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
-        assert_eq!(should_delay, Duration::from_millis(500));
-
-        cfg_controller
-            .update_config("quota.background-cpu-time", "2000")
-            .unwrap();
-        cfg.quota.background_cpu_time = 2000;
-        assert_eq!(cfg_controller.get_current(), cfg);
-        assert_eq!(quota_limiter.cputime_limiter(false), 2_000_000.0);
-
-        cfg_controller
-            .update_config("quota.background-write-bandwidth", "256MB")
-            .unwrap();
-        cfg.quota.background_write_bandwidth = ReadableSize::mb(256);
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        let mut sample = quota_limiter.new_sample(false);
-        sample.add_read_bytes(ReadableSize::mb(32).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
-        assert_eq!(should_delay, Duration::from_millis(125));
-
-        cfg_controller
-            .update_config("quota.background-read-bandwidth", "512MB")
-            .unwrap();
-        cfg.quota.background_read_bandwidth = ReadableSize::mb(512);
-        assert_eq!(cfg_controller.get_current(), cfg);
-        let mut sample = quota_limiter.new_sample(false);
-        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
-        assert_eq!(should_delay, Duration::from_millis(500));
-
-        cfg_controller
-            .update_config("quota.max-delay-duration", "50ms")
-            .unwrap();
-        cfg.quota.max_delay_duration = ReadableDuration::millis(50);
-        assert_eq!(cfg_controller.get_current(), cfg);
-        let mut sample = quota_limiter.new_sample(true);
-        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
-        assert_eq!(should_delay, Duration::from_millis(50));
-
-        let mut sample = quota_limiter.new_sample(false);
-        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
-        assert_eq!(should_delay, Duration::from_millis(50));
-
-        cfg_controller
-            .update_config("quota.enable-auto-tune", "true")
-            .unwrap();
-        cfg.quota.enable_auto_tune = true;
-        assert_eq!(cfg_controller.get_current(), cfg);
-        assert!(quota_limiter.auto_tune_enabled());
-    }
-
-    #[test]
-    fn test_legacy_admission_config_round_trip() {
-        let cfg: TikvConfig = toml::from_str(
-            r#"
-                [quota]
-                foreground-cpu-time = 1000
-                foreground-read-bandwidth = "256MB"
-                max-delay-duration = "250ms"
-
-                [overload]
-                enable = true
-                max-keys = 100000000
-                max-data-size = "8GB"
-            "#,
-        )
-        .unwrap();
-
-        assert_eq!(cfg.quota.foreground_cpu_time, 1000);
-        assert_eq!(cfg.quota.foreground_read_bandwidth, ReadableSize::mb(256));
-        assert_eq!(cfg.quota.max_delay_duration, ReadableDuration::millis(250));
-        assert!(cfg.overload.enable);
-        assert_eq!(cfg.overload.max_keys, 100_000_000);
-        assert_eq!(cfg.overload.max_data_size, ReadableSize::gb(8));
-
-        let encoded = toml::to_string_pretty(&cfg).unwrap();
-        assert!(encoded.contains("[quota]"));
-        assert!(encoded.contains("[overload]"));
     }
 
     struct DummyCfgMgr;
@@ -5248,7 +5093,6 @@ mod tests {
         let mut cfg = TikvConfig::default();
         cfg.readpool.storage.use_unified_pool = Some(true);
         cfg.readpool.coprocessor.use_unified_pool = Some(true);
-        cfg.readpool.unified.use_tokio = false;
         cfg.readpool.unified.keyspace_fairness.enabled = true;
         cfg.resource_control.enabled = false;
 
@@ -5262,7 +5106,6 @@ mod tests {
         let mut legacy_gate_cfg = TikvConfig::default();
         legacy_gate_cfg.readpool.storage.use_unified_pool = Some(false);
         legacy_gate_cfg.readpool.coprocessor.use_unified_pool = Some(false);
-        legacy_gate_cfg.readpool.unified.use_tokio = false;
         legacy_gate_cfg.readpool.unified.keyspace_fairness.enabled = true;
         legacy_gate_cfg.resource_control.enabled = false;
         legacy_gate_cfg.storage.use_separated_scheduler_pool = false;
@@ -5550,6 +5393,123 @@ mod tests {
     }
 
     #[test]
+    fn test_backup_rpc_disabled_by_default() {
+        for content in ["", "[backup]", "[backup]\nbatch-size = 4"] {
+            let cfg: TikvConfig = toml::from_str(content).unwrap();
+            assert!(!cfg.backup.enable);
+        }
+
+        let cfg: TikvConfig = toml::from_str("[backup]\nenable = true").unwrap();
+        assert!(cfg.backup.enable);
+    }
+
+    #[test]
+    fn test_trusted_kms_endpoints_require_restart_and_reject_online_updates() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.security.trusted_kms_endpoints = vec![security::TrustedKmsEndpoint {
+            vendor: "aws".to_owned(),
+            region: "us-east-1".to_owned(),
+            endpoint: "http://127.0.0.1:4566".to_owned(),
+        }];
+        cfg.write_to_file(&cfg.cfg_path).unwrap();
+        let original = fs::read(&cfg.cfg_path).unwrap();
+        let controller = ConfigController::new(cfg.clone());
+
+        // Online updates must neither change the live policy nor persist a new
+        // policy that would silently become trusted on the next restart.
+        for field in [
+            "security.trusted-kms-endpoints",
+            "security.trusted-kms-endpoints.0.endpoint",
+        ] {
+            controller.update_config(field, "[]").unwrap_err();
+            assert_eq!(controller.get_current().security, cfg.security);
+            assert_eq!(fs::read(&cfg.cfg_path).unwrap(), original);
+        }
+
+        // An administrator's file change takes effect only when loaded for a
+        // new process, not through the online file-reload path.
+        let mut next = cfg.clone();
+        next.security.trusted_kms_endpoints[0].endpoint = "http://127.0.0.1:4567".to_owned();
+        next.write_to_file(&next.cfg_path).unwrap();
+        controller.update_from_toml_file().unwrap();
+        assert_eq!(controller.get_current().security, cfg.security);
+        let restarted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        restarted.security.validate().unwrap();
+        assert_eq!(restarted.security, next.security);
+    }
+
+    #[test]
+    fn test_online_config_string_update_cannot_persist_trusted_kms_endpoint() {
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        // A valid existing config can omit the new policy and end a section
+        // with an online string field, allowing raw quotes to inject a table.
+        fs::write(
+            &cfg.cfg_path,
+            format!(
+                "[storage]\ndata-dir = {}\n[kvengine]\nremote-worker-addr = \"\"\n",
+                toml::to_string(&cfg.storage.data_dir).unwrap(),
+            ),
+        )
+        .unwrap();
+        let controller = ConfigController::new(cfg.clone());
+        let value = concat!(
+            "\"\n[[security.trusted-kms-endpoints]]\n",
+            "vendor = \"aws\"\nregion = \"us-east-1\"\n",
+            "endpoint = \"http://127.0.0.1:4566\"\n#",
+        );
+        controller
+            .update_config("kvengine.remote-worker-addr", value)
+            .unwrap();
+
+        // Reload the persisted file: the payload must remain a string, and
+        // the startup-only policy must stay unchanged after a restart.
+        let mut restarted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        restarted.validate().unwrap();
+        let current = controller.get_current();
+        assert_eq!(restarted.security, current.security);
+        assert!(restarted.security.trusted_kms_endpoints.is_empty());
+        assert_eq!(
+            restarted.kvengine.remote_worker_addr,
+            value.trim_matches('"')
+        );
+        assert_eq!(
+            restarted.kvengine.remote_worker_addr,
+            current.kvengine.remote_worker_addr,
+        );
+    }
+
+    #[test]
+    fn test_online_config_update_preserves_trusted_kms_array_tables() {
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        // The array header can follow another table without a [security]
+        // parent header. Missing server settings must be inserted before it.
+        fs::write(
+            &cfg.cfg_path,
+            format!(
+                "[storage]\ndata-dir = {}\n[server]\n\
+                 [[security.trusted-kms-endpoints]]\nvendor = \"aws\"\n\
+                 region = \"us-east-1\"\nendpoint = \"http://127.0.0.1:4566\"\n",
+                toml::to_string(&cfg.storage.data_dir).unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut cfg = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        cfg.validate().unwrap();
+        let path = cfg.cfg_path.clone();
+        let policy = cfg.security.clone();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("server.max-grpc-send-msg-len", "16777216")
+            .unwrap();
+
+        let mut restarted = TikvConfig::from_file(Path::new(&path), None).unwrap();
+        restarted.validate().unwrap();
+        assert_eq!(restarted.server.max_grpc_send_msg_len, 16777216);
+        assert_eq!(restarted.security, policy);
+        assert_eq!(controller.get_current().security, policy);
+    }
+
+    #[test]
     fn test_config_template_is_valid() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5692,7 +5652,6 @@ mod tests {
         cfg.server.grpc_concurrency = default_cfg.server.grpc_concurrency;
         cfg.server.grpc_raft_conn_num = default_cfg.server.grpc_raft_conn_num;
         cfg.server.background_thread_count = default_cfg.server.background_thread_count;
-        cfg.server.end_point_max_concurrency = default_cfg.server.end_point_max_concurrency;
         cfg.storage.scheduler_worker_pool_size = default_cfg.storage.scheduler_worker_pool_size;
         cfg.raft_store.apply_batch_system.pool_size =
             default_cfg.raft_store.apply_batch_system.pool_size;

@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashSet,
@@ -16,7 +28,9 @@ use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
     ia::util::IaConfig,
     metrics::{
-        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+        ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL,
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL, ENGINE_IA_SYNC_READ_COUNTER,
+        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
         ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER,
     },
     table::{
@@ -374,6 +388,14 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     // Statistics.
     let stats = WorkloadStats::collect();
+    assert_eq!(stats.streaming_backward_reads, 0, "{:?}", stats);
+    if !use_builtin_dfs && !switches.enable_oss_chaos {
+        assert!(
+            stats.streamed_compactions > 0,
+            "no compaction streamed its inputs: {:?}",
+            stats
+        );
+    }
     let region_number = pd_client.get_regions_number();
     let stdout = std::io::stdout();
     writeln!(
@@ -566,6 +588,11 @@ fn prepare_cluster(
                 kv_target_file_size: KV_TARGET_FILE_SIZE,
                 cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
                 pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),
+                // Read every compaction the cluster sends by segment, so the read order
+                // is checked on real request shapes such as post-split merges.
+                // OSS chaos fails segment GETs, which is fail-stop by design.
+                streaming_enabled: !switches.enable_oss_chaos,
+                streaming_min_streamed_input_size: ReadableSize(0),
                 ..Default::default()
             },
         );
@@ -851,6 +878,8 @@ struct WorkloadStats {
     gc_resolved_locks: usize,
     remote_compact_exceed_memory_limit: u64,
     rfengine_dfs_worker_unhealthy: u64,
+    streamed_compactions: u64,
+    streaming_backward_reads: u64,
 }
 
 impl WorkloadStats {
@@ -875,8 +904,25 @@ impl WorkloadStats {
         let manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
         let gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .lower_bound
+                .get()
+                + ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                    .measured
+                    .get();
         let rfengine_dfs_worker_unhealthy = RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER.get();
+        let streamed_compactions = ENGINE_COMPACTION_STREAMING_DECISION_TOTAL.streamed.get()
+            + ENGINE_COMPACTION_STREAMING_DECISION_TOTAL
+                .streamed_clamped
+                .get();
+        let streaming_backward_reads = ["sst", "blob"]
+            .iter()
+            .map(|file_type| {
+                ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
+                    .with_label_values(&[file_type])
+                    .get()
+            })
+            .sum();
 
         Self {
             write_count,
@@ -900,6 +946,8 @@ impl WorkloadStats {
             gc_resolved_locks,
             remote_compact_exceed_memory_limit,
             rfengine_dfs_worker_unhealthy,
+            streamed_compactions,
+            streaming_backward_reads,
         }
     }
 }

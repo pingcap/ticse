@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 mod metrics;
 
@@ -822,7 +834,7 @@ pub enum KmsVendor {
     Test,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct MasterKeyConfig {
@@ -835,6 +847,26 @@ pub struct MasterKeyConfig {
     pub endpoint: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub encryption_context: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for MasterKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep an unset cipher text empty so logs distinguish it from a
+        // configured key.
+        let cipher_text = if self.cipher_text.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("MasterKeyConfig")
+            .field("cipher_text", &cipher_text)
+            .field("key_id", &self.key_id)
+            .field("region", &self.region)
+            .field("vendor", &self.vendor)
+            .field("endpoint", &self.endpoint)
+            .field("encryption_context", &self.encryption_context)
+            .finish()
+    }
 }
 
 impl MasterKeyConfig {
@@ -936,18 +968,27 @@ impl MasterKeyConfig {
         result
     }
 
-    /// Rewraps an existing master key plaintext using the configured KMS
-    /// vendor.
-    pub async fn rewrap_master_key(&self, plain_text: &[u8]) -> Result<cloud::EncryptedKey> {
+    /// Rewraps an existing master key using the configured KMS
+    /// vendor. Keys protected by a real KMS cannot be downgraded to the test
+    /// vendor, which stores the key in plaintext.
+    pub async fn rewrap_master_key(&self, master_key: &MasterKey) -> Result<cloud::EncryptedKey> {
         let start = Instant::now_coarse();
         defer! {
             MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
         };
         let vendor = self.parsed_vendor();
+        if vendor == Some(KmsVendor::Test) && master_key.uses_real_kms_vendor() {
+            return Err(EncryptionKeyError::InvalidEncryptionState(
+                "cannot rewrap a KMS-protected master key with the test vendor".to_owned(),
+            ));
+        }
+        let plain_text = master_key.export();
         match vendor {
             Some(KmsVendor::Aws) => {
                 let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                kms.encrypt_data_key(plain_text).await.map_err(Into::into)
+                kms.encrypt_data_key(plain_text.as_ref())
+                    .await
+                    .map_err(Into::into)
             }
             Some(KmsVendor::Aliyun) => {
                 // TODO: support Aliyun master key encryption.
@@ -2999,7 +3040,10 @@ mod tests {
         let runtime = new_test_runtime();
         let master_key_plaintext = vec![7u8; 32];
         let encrypted_key = runtime
-            .block_on(config.rewrap_master_key(&master_key_plaintext))
+            .block_on(config.rewrap_master_key(&MasterKey::new_with_kms_vendor(
+                &master_key_plaintext,
+                KmsVendor::Test,
+            )))
             .unwrap();
         config.cipher_text = base64::encode(encrypted_key.to_vec());
 
@@ -3007,6 +3051,24 @@ mod tests {
             .block_on(config.decrypt(false /* is_legacy */))
             .unwrap();
         assert_eq!(decoded_master_key.export().as_ref(), master_key_plaintext);
+    }
+
+    #[test]
+    fn test_rewrap_master_key_rejects_kms_to_test_downgrade() {
+        let runtime = new_test_runtime();
+        for vendor in [KmsVendor::Aws, KmsVendor::Aliyun, KmsVendor::Gcp] {
+            let master_key = MasterKey::new_with_kms_vendor(&[7; 32], vendor);
+            for target_vendor in ["test", "Test", "TEST"] {
+                let config = MasterKeyConfig {
+                    vendor: target_vendor.to_owned(),
+                    ..Default::default()
+                };
+                let err = runtime
+                    .block_on(config.rewrap_master_key(&master_key))
+                    .unwrap_err();
+                assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+            }
+        }
     }
 
     #[test]
@@ -4224,5 +4286,21 @@ mod tests {
             loaded_data_key.decrypt(&encrypted, 999, 1, &mut decrypted);
             assert_eq!(decrypted, b"roundtrip test");
         }
+    }
+
+    #[test]
+    fn test_master_key_config_debug_redacts_cipher_text() {
+        let config = MasterKeyConfig {
+            cipher_text: "wrapped-master-key".to_string(),
+            key_id: "kms-key-id".to_string(),
+            ..Default::default()
+        };
+        let debug_str = format!("{:?}", config);
+        assert!(!debug_str.contains("wrapped-master-key"), "{}", debug_str);
+        assert!(debug_str.contains("[REDACTED]"), "{}", debug_str);
+        assert!(debug_str.contains("kms-key-id"), "{}", debug_str);
+
+        let debug_str = format!("{:?}", MasterKeyConfig::default());
+        assert!(!debug_str.contains("[REDACTED]"), "{}", debug_str);
     }
 }

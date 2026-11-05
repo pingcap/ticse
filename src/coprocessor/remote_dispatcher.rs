@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::VecDeque,
@@ -15,18 +27,19 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use codec::number::NumberDecoder;
 use http::{StatusCode, header};
 use kvengine::{KvEngineConfig, LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_HEADER};
 use kvproto::{
-    coprocessor::{KeyRange, Response},
+    coprocessor::{KeyRange, Request, Response},
     db9_coprocessor::{Db9DagRequest, Db9ScanKind},
     kvrpcpb::ExecDetailsV2,
     metapb,
 };
 use protobuf::Message;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
+use resource_metering::{FutureExt, ResourceTagFactory};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
@@ -36,23 +49,29 @@ use tikv_util::{
     config::VersionTrack,
     deadline::Deadline,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
-    memory::HeapSize,
+    memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
+    time::Instant,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
 use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, HandlerOutput, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext,
-        RequestHandler, Result, decode_query_digest, metrics::*,
+        Error, HandlerOutput, MEMTRACE_ANALYZE, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
+        ReqContext, RequestHandler, Result, TracedResponse, decode_query_digest, metrics::*,
     },
-    storage::{mvcc::NewerTsCheckState, txn::check_locks},
+    storage::{Snapshot, mvcc::NewerTsCheckState, txn::check_locks},
 };
 
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 
 pub const REMOTE_COP_FORMAT_V1: u32 = 1;
+const REMOTE_COP_HEADER_LEN: usize = 4 * mem::size_of::<u32>();
+/// Leading `u32` of a V2 body: one Analyze batch envelope wrapping several
+/// opaque V1 bodies. Each decoder rejects the other marker, so a V2 body can
+/// never be mistaken for a V1 request.
+pub const REMOTE_COP_FORMAT_V2: u32 = 2;
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
@@ -957,7 +976,6 @@ impl RemoteThenLocalFallbackDagHandler {
         );
         let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
             local.handle_request(),
-            None,
             runtime_check_handle,
             cpu_metrics_ctx.resource_debug,
             cpu_metrics_ctx.keyspace_id,
@@ -1438,8 +1456,550 @@ pub fn encode_remote_request_body(
     (key, req_body, met_newer_ts)
 }
 
+/// V2 `version`, `serial`, and `top-len`; see `decode_remote_analyze_batch`.
+const REMOTE_ANALYZE_BATCH_HEADER_LEN: usize = 3 * mem::size_of::<u32>();
+/// V2 child `task-id` and `body-len`; see `decode_remote_analyze_batch`.
+const REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN: usize = mem::size_of::<u64>() + mem::size_of::<u32>();
+
+/// A V2 envelope after strict validation.
+pub struct DecodedRemoteAnalyzeBatch<'a> {
+    /// Whether worker items execute one at a time in envelope order.
+    pub execute_serially: bool,
+    /// The top request's opaque V1 remote-coprocessor body.
+    pub top: &'a [u8],
+    /// Child task IDs and their opaque V1 bodies, in envelope order.
+    pub children: Vec<(u64, &'a [u8])>,
+}
+
+/// Decodes a V2 batch envelope. Integers are little-endian.
+///
+/// ```text
+/// +---------+--------+---------+-----+-------------+---------+-----+---------+
+/// | version | serial | top-len | top | child-count | child 1 | ... | child N |
+/// |   u32   |  u32   |   u32   |     |     u32     |         |     |         |
+/// +---------+--------+---------+-----+-------------+---------+-----+---------+
+///
+/// child:
+/// +---------+----------+------+
+/// | task-id | body-len | body |
+/// |   u64   |   u32    |      |
+/// +---------+----------+------+
+/// ```
+pub fn decode_remote_analyze_batch(body: &[u8]) -> Result<DecodedRemoteAnalyzeBatch<'_>> {
+    // A child body is never empty.
+    const MIN_CHILD_LEN: usize = REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN + 1;
+    let mut input = body;
+    let invalid = || Error::Other("failed to decode remote Analyze batch".to_owned());
+    if input.remaining() < REMOTE_ANALYZE_BATCH_HEADER_LEN
+        || input.get_u32_le() != REMOTE_COP_FORMAT_V2
+    {
+        return Err(invalid());
+    }
+    let execute_serially = match input.get_u32_le() {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid()),
+    };
+    let top_len = input.get_u32_le() as usize;
+    let top_and_child_count_len = top_len
+        .checked_add(mem::size_of::<u32>())
+        .ok_or_else(|| invalid())?;
+    if top_len == 0 || input.remaining() < top_and_child_count_len {
+        return Err(invalid());
+    }
+    let top = &input[..top_len];
+    input.advance(top_len);
+    let child_count = input.get_u32_le() as usize;
+    // `child_count` comes from the sender, so reject a count that the remaining
+    // bytes cannot hold before `with_capacity` allocates for it.
+    if child_count == 0 || child_count > input.remaining() / MIN_CHILD_LEN {
+        return Err(invalid());
+    }
+    let mut children = Vec::with_capacity(child_count);
+    for _ in 0..child_count {
+        if input.remaining() < REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN {
+            return Err(invalid());
+        }
+        let task_id = input.get_u64_le();
+        let body_len = input.get_u32_le() as usize;
+        if body_len == 0 || input.remaining() < body_len {
+            return Err(invalid());
+        }
+        children.push((task_id, &input[..body_len]));
+        input.advance(body_len);
+    }
+    if input.has_remaining() {
+        return Err(invalid());
+    }
+    Ok(DecodedRemoteAnalyzeBatch {
+        execute_serially,
+        top,
+        children,
+    })
+}
+
+/// Runs a remote Analyze request as a request handler, and keeps the worker's
+/// execution details for `collect_scan_statistics`.
+pub(super) struct RemoteAnalyzeHandler<Snap> {
+    /// The request, which a V2 batch can send in place of this handler.
+    pub(super) request: Arc<RemoteAnalyzeRequest<Snap>>,
+    exec_details: Option<ExecDetailsV2>,
+}
+
+impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
+    pub(super) fn new(
+        snapshot: Snap,
+        request: Request,
+        req_ctx: &ReqContext,
+        remote_ctx: RemoteContext,
+        memory_quota: Arc<MemoryQuota>,
+        resource_tag_factory: ResourceTagFactory,
+    ) -> Result<Self> {
+        let ranges = req_ctx
+            .ranges
+            .iter()
+            .map(|range| {
+                (
+                    Bytes::copy_from_slice(&range.start),
+                    Bytes::copy_from_slice(&range.end),
+                )
+            })
+            .collect::<Vec<_>>();
+        let (key, data) = snapshot
+            .get_kvengine_snap()
+            .ok_or_else(|| Error::Other("remote Analyze requires a cloud snapshot".to_owned()))?
+            .marshal(&ranges, false, true);
+        let mut quota = OwnedAllocated::new(Arc::clone(&memory_quota));
+        quota.alloc(data.len())?;
+        let data = Bytes::from_owner(QuotaBytesOwner {
+            data: Bytes::from(data),
+            _quota: quota,
+        });
+        Ok(Self {
+            request: Arc::new(RemoteAnalyzeRequest {
+                request,
+                key: format!("analyze:{}:{}", key, req_ctx.txn_start_ts.into_inner()),
+                snapshot: data,
+                _snapshot_lease: snapshot,
+                remote_ctx,
+                memory_quota,
+                deadline: req_ctx.deadline,
+                resource_tag_factory,
+            }),
+            exec_details: None,
+        })
+    }
+
+    /// Takes the worker's response to `request` as this handler's output.
+    pub(super) fn handle_remote_response(&mut self, mut response: TracedResponse) -> HandlerOutput {
+        self.exec_details = response.exec_details_v2.take();
+        HandlerOutput::ready_traced(response)
+    }
+}
+
+#[async_trait]
+impl<Snap: Snapshot + 'static> RequestHandler for RemoteAnalyzeHandler<Snap> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
+        let response = self.request.send().await?;
+        Ok(self.handle_remote_response(response))
+    }
+
+    fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+        if let Some(details) = self.exec_details.take() {
+            let scan = details.get_scan_detail_v2();
+            dest.processed_size += scan.processed_versions_size as usize;
+            dest.write.processed_keys += scan.processed_versions as usize;
+            dest.write.next += scan.total_versions as usize;
+            dest.total_size += scan.total_versions_size as usize;
+        }
+    }
+}
+
+/// A remote Analyze request prepared over its snapshot. Each attempt to send
+/// it encodes a new body from these parts.
+pub(super) struct RemoteAnalyzeRequest<Snap> {
+    request: Request,
+    /// Names the request in log lines (`analyze:<snapshot>:<start_ts>`).
+    key: String,
+    snapshot: Bytes,
+    _snapshot_lease: Snap,
+    remote_ctx: RemoteContext,
+    memory_quota: Arc<MemoryQuota>,
+    deadline: Deadline,
+    resource_tag_factory: ResourceTagFactory,
+}
+
+impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
+    /// Sends the request alone over the V1 route.
+    pub(super) async fn send(self: &Arc<Self>) -> Result<TracedResponse> {
+        let request = Arc::clone(self);
+        run_on_remote_runtime(
+            &self.remote_ctx,
+            "remote Analyze",
+            async move {
+                let remote_ctx = &request.remote_ctx;
+                let worker_url = remote_ctx.active_worker_addr().ok_or_else(|| {
+                    Error::Other("remote Analyze worker is unavailable".to_owned())
+                })?;
+                let tag = format!("is remote true url [{worker_url}] [{}]", request.key);
+                let (request, worker_url, tag) = (&*request, worker_url.as_str(), tag.as_str());
+                let memory_quota = &request.memory_quota;
+                let start_time = Instant::now_coarse();
+                let result = retry_remote_analyze(tag, request.deadline, move || async move {
+                    info!("handle analyze request, {}", tag);
+                    let body = request.encode()?;
+                    let response = post_remote_analyze(remote_ctx, worker_url, tag, &body).await?;
+                    let status = response.status();
+                    // The worker reports its own errors as a coprocessor
+                    // response with status 500, which goes back to TiDB.
+                    if status.is_success() || response.headers().is_content_type_protobuf() {
+                        read_remote_analyze_response(response.into_body(), Arc::clone(memory_quota))
+                            .await
+                    } else {
+                        Err(remote_analyze_error(
+                            status,
+                            response.into_body(),
+                            Arc::clone(memory_quota),
+                        )
+                        .await)
+                    }
+                })
+                .await
+                .and_then(|body| decode_analyze_response(&body, tag));
+                match &result {
+                    Ok(response) => info!(
+                        "analyze response data size {}, takes {:?}, {}",
+                        response.get_data().len(),
+                        start_time.saturating_elapsed(),
+                        tag,
+                    ),
+                    Err(Error::Other(error)) => {
+                        error!("analyze other failed, {} error {}", tag, error)
+                    }
+                    Err(error) => error!("analyze failed, {} error {:?}", tag, error),
+                }
+                result
+            }
+            .in_resource_metering_tag(
+                self.resource_tag_factory
+                    .new_tag(self.request.get_context()),
+            ),
+        )
+        .await
+    }
+
+    /// Encodes the V1 body for one attempt. The body carries the time left
+    /// before the deadline, so the worker gets the remaining budget.
+    pub(super) fn encode(&self) -> Result<Bytes> {
+        let remaining = self.deadline.check()?;
+        let mut request = self.request.clone();
+        request
+            .mut_context()
+            .set_max_execution_duration_ms((remaining.as_millis() as u64).max(1));
+        let cop_req = request
+            .write_to_bytes()
+            .map_err(|error| Error::Other(error.to_string()))?;
+        let snapshot = &self.snapshot;
+        let mut quota = OwnedAllocated::new(Arc::clone(&self.memory_quota));
+        quota.alloc(REMOTE_COP_HEADER_LEN + cop_req.len() + snapshot.len())?;
+        let body = encode_remote_cop_request(&cop_req, &[], snapshot);
+        Ok(Bytes::from_owner(QuotaBytesOwner {
+            data: Bytes::from(body),
+            _quota: quota,
+        }))
+    }
+}
+
+/// Tries the worker's V2 Analyze route and decodes its combined response.
+///
+/// An inner `Err` tells the caller to use V1, and why. Network or service
+/// failures, response quota exhaustion, and undecodable responses remain
+/// request errors.
+pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
+    execute_serially: bool,
+    top: &RemoteAnalyzeRequest<Snap>,
+    children: &[(u64, Arc<RemoteAnalyzeRequest<Snap>>)],
+) -> Result<std::result::Result<TracedResponse, AnalyzeBatchFallback>> {
+    let (remote_ctx, memory_quota) = (&top.remote_ctx, &top.memory_quota);
+    // Like the unary route, read the worker address when sending. The batch
+    // route is the sibling of the worker's `/coprocessor` route; for another
+    // address the batch route is unknown, so the batch uses V1.
+    let Some(worker_url) = remote_ctx.active_worker_addr().and_then(|url| {
+        url.strip_suffix("/coprocessor")
+            .map(|base| format!("{base}/coprocessor/batch"))
+    }) else {
+        return Ok(Err(AnalyzeBatchFallback::Unsupported));
+    };
+    let encode = || {
+        let top = top.encode()?;
+        let children = children
+            .iter()
+            .map(|(id, request)| request.encode().map(|body| (*id, body)))
+            .collect::<Result<Vec<_>>>()?;
+        try_encode_remote_analyze_batch(execute_serially, &top, &children, Arc::clone(memory_quota))
+    };
+    let tag = format!("remote Analyze batch [{worker_url}]");
+    let (worker_url, tag) = (worker_url.as_str(), tag.as_str());
+    let mut dispatched = false;
+    let body = retry_remote_analyze(tag, top.deadline, || {
+        // Rebuild only the envelope, not the snapshots, so the worker gets the
+        // remaining budget after each backoff. If the quota cannot hold the
+        // first envelope, the caller falls back to V1.
+        let envelope = encode();
+        let first_attempt = !mem::replace(&mut dispatched, true);
+        async move {
+            let envelope = match envelope {
+                Ok(envelope) => envelope,
+                Err(Error::MemoryQuotaExceeded) if first_attempt => {
+                    return Ok(Err(AnalyzeBatchFallback::MemoryQuota));
+                }
+                Err(error) => return Err(error),
+            };
+            let response = post_remote_analyze(remote_ctx, worker_url, tag, &envelope).await?;
+            match response.status() {
+                StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
+                    Ok(Err(AnalyzeBatchFallback::Unsupported))
+                }
+                status if status.is_success() => {
+                    read_remote_analyze_response(response.into_body(), Arc::clone(memory_quota))
+                        .await
+                        .map(Ok)
+                }
+                status => Err(remote_analyze_error(
+                    status,
+                    response.into_body(),
+                    Arc::clone(memory_quota),
+                )
+                .await),
+            }
+        }
+    })
+    .await?;
+    let body = match body {
+        Ok(body) => body,
+        Err(fallback) => return Ok(Err(fallback)),
+    };
+    decode_analyze_response(&body, tag).map(Ok)
+}
+
+/// Why a remote Analyze batch uses V1. `as_str` gives its metric label.
+#[derive(Clone, Copy)]
+pub(super) enum AnalyzeBatchFallback {
+    /// A task cannot be prepared, so it has no request to send.
+    TaskNotPrepared,
+    /// The request memory quota cannot hold the first envelope.
+    MemoryQuota,
+    /// V2 is not available for this worker: its address does not name the
+    /// `/coprocessor` route, so no request is sent, or the worker returned 404
+    /// (no batch route) or 422 (it does not batch this request type).
+    Unsupported,
+}
+
+impl AnalyzeBatchFallback {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskNotPrepared => "task_not_prepared",
+            Self::MemoryQuota => "memory_quota",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Runs `future` on the remote runtime. Dropping the returned future aborts
+/// it.
+pub(super) async fn run_on_remote_runtime<T: Send + 'static>(
+    remote_ctx: &RemoteContext,
+    name: &str,
+    future: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn_on(future, &remote_ctx.runtime);
+    tasks
+        .join_next()
+        .await
+        .expect("one task was spawned")
+        .map_err(|error| Error::Other(format!("{name} task failed: {error:?}")))?
+}
+
+/// Retries `attempt` after network failures and 503 responses with the V1
+/// backoff, until `deadline`.
+async fn retry_remote_analyze<T, F, Fut>(tag: &str, deadline: Deadline, mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    tokio::time::timeout_at(deadline.to_tokio_instant(), async move {
+        let mut backoff =
+            ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
+        loop {
+            match attempt().await {
+                Err(error @ Error::RemoteNetwork(_))
+                | Err(error @ Error::RemoteServiceUnavailable(_)) => match backoff.next_delay() {
+                    Ok(delay) => sleep_async(delay).await,
+                    Err(_) => {
+                        warn!("{}: retry limit exceeded", tag; "backoff" => ?backoff);
+                        return Err(error);
+                    }
+                },
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        warn!("{}: deadline is exceeded", tag);
+        Error::DeadlineExceeded
+    })?
+}
+
+async fn post_remote_analyze(
+    remote_ctx: &RemoteContext,
+    worker_url: &str,
+    tag: &str,
+    body: &Bytes,
+) -> Result<hyper::Response<hyper::Body>> {
+    let request = hyper::Request::builder()
+        .method(hyper::Method::POST)
+        .uri(worker_url)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
+        .header(DFS_REMOTE_CACHE_ADDR_HEADER, remote_ctx.status_addr.clone())
+        .body(hyper::Body::from(body.clone()))
+        .map_err(|error| Error::Other(format!("{tag}: {error}")))?;
+    remote_ctx
+        .client
+        .request(request)
+        .await
+        .map_err(|error| Error::RemoteNetwork(error.to_string()))
+}
+
+async fn read_remote_analyze_response(
+    mut body: hyper::Body,
+    memory_quota: Arc<MemoryQuota>,
+) -> Result<Bytes> {
+    use hyper::body::HttpBody;
+    let initial = body.size_hint().exact().unwrap_or(0) as usize;
+    let mut quota = OwnedAllocated::new(memory_quota);
+    quota.alloc(initial)?;
+    let mut buffer = BytesMut::with_capacity(initial);
+    quota.alloc(buffer.capacity().saturating_sub(initial))?;
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|error| Error::RemoteNetwork(error.to_string()))?;
+        let required = buffer.len() + chunk.len();
+        if required > buffer.capacity() {
+            let old_capacity = buffer.capacity();
+            let capacity = required.max(old_capacity.saturating_mul(2));
+            // Reserve before growing: both allocations can coexist during a copy.
+            quota.alloc(capacity)?;
+            buffer.reserve(capacity - buffer.len());
+            quota.alloc(buffer.capacity().saturating_sub(capacity))?;
+            quota.free(old_capacity);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from_owner(QuotaBytesOwner {
+        data: buffer.freeze(),
+        _quota: quota,
+    }))
+}
+
+/// Reads a failed response into the error that it reports. A 503 becomes
+/// `RemoteServiceUnavailable`, which `retry_remote_analyze` retries.
+async fn remote_analyze_error(
+    status: StatusCode,
+    body: hyper::Body,
+    memory_quota: Arc<MemoryQuota>,
+) -> Error {
+    let body = match read_remote_analyze_response(body, memory_quota).await {
+        Ok(body) => body,
+        Err(error) => return error,
+    };
+    let message = String::from_utf8_lossy(&body).into_owned();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        Error::RemoteServiceUnavailable(message)
+    } else {
+        Error::Other(message)
+    }
+}
+
+fn decode_analyze_response(body: &[u8], tag: &str) -> Result<TracedResponse> {
+    let mut response = Response::default();
+    response
+        .merge_from_bytes(body)
+        .map_err(|error| Error::Other(format!("{tag}: decode response failed: {error:?}")))?;
+    let capacity = response
+        .get_batch_responses()
+        .iter()
+        .fold(response.data.capacity(), |sum, item| {
+            sum.saturating_add(item.data.capacity())
+        });
+    Ok(MEMTRACE_ANALYZE.trace_guard(response, capacity))
+}
+
+/// Bytes with the memory charge for them. Hyper can retain a `Bytes` clone
+/// after the request future has ended, so the charge goes with the backing
+/// owner, not with that future.
+struct QuotaBytesOwner {
+    data: Bytes,
+    _quota: OwnedAllocated,
+}
+
+impl AsRef<[u8]> for QuotaBytesOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Encodes one envelope after charging its exact length to `memory_quota`.
+fn try_encode_remote_analyze_batch(
+    execute_serially: bool,
+    top: &[u8],
+    children: &[(u64, Bytes)],
+    memory_quota: Arc<MemoryQuota>,
+) -> Result<Bytes> {
+    // The header, the top body, the child count, and each child's header and
+    // body.
+    let encoded_len = REMOTE_ANALYZE_BATCH_HEADER_LEN
+        + top.len()
+        + mem::size_of::<u32>()
+        + children
+            .iter()
+            .map(|(_, body)| REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN + body.len())
+            .sum::<usize>();
+    let mut quota = OwnedAllocated::new(memory_quota);
+    quota.alloc(encoded_len)?;
+    let encoded = encode_remote_analyze_batch(execute_serially, top, children, encoded_len);
+    Ok(Bytes::from_owner(QuotaBytesOwner {
+        data: Bytes::from(encoded),
+        _quota: quota,
+    }))
+}
+
+/// Encodes a V2 Analyze envelope of `encoded_len` bytes. Every length fits a
+/// `u32`: a batch has at most nine bodies, each one Region's request.
+fn encode_remote_analyze_batch(
+    execute_serially: bool,
+    top: &[u8],
+    children: &[(u64, Bytes)],
+    encoded_len: usize,
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(encoded_len);
+    output.put_u32_le(REMOTE_COP_FORMAT_V2);
+    output.put_u32_le(u32::from(execute_serially));
+    output.put_u32_le(top.len() as u32);
+    output.extend_from_slice(top);
+    output.put_u32_le(children.len() as u32);
+    for (task_id, body) in children {
+        output.put_u64_le(*task_id);
+        output.put_u32_le(body.len() as u32);
+        output.extend_from_slice(body);
+    }
+    debug_assert_eq!(output.len(), encoded_len);
+    output
+}
+
 pub fn encode_remote_cop_request(cop_req: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
-    let extra_len = 4 * 4;
+    let extra_len = REMOTE_COP_HEADER_LEN;
     let mut req_body: Vec<u8> =
         Vec::with_capacity(extra_len + cop_req.len() + mem_data.len() + snap_data.len());
     req_body.put_u32_le(REMOTE_COP_FORMAT_V1);
@@ -1880,6 +2440,98 @@ mod tests {
         assert_eq!(cop_req, "cop_req".as_bytes());
         assert_eq!(mem_data, "".as_bytes());
         assert_eq!(snap_data, "snap_data".as_bytes());
+    }
+
+    fn encoded_remote_analyze_batch(
+        serial: bool,
+        top: &[u8],
+        children: &[(u64, &[u8])],
+    ) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        encoded.put_u32_le(REMOTE_COP_FORMAT_V2);
+        encoded.put_u32_le(u32::from(serial));
+        encoded.put_u32_le(top.len() as u32);
+        encoded.extend_from_slice(top);
+        encoded.put_u32_le(children.len() as u32);
+        for (task_id, body) in children {
+            encoded.put_u64_le(*task_id);
+            encoded.put_u32_le(body.len() as u32);
+            encoded.extend_from_slice(body);
+        }
+        encoded
+    }
+
+    fn valid_remote_analyze_batch() -> Vec<u8> {
+        encoded_remote_analyze_batch(
+            true,
+            b"top",
+            &[(7, b"first".as_slice()), (8, b"second".as_slice())],
+        )
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_decode_preserves_flags_ids_and_order() {
+        let children = [(7, b"first".as_slice()), (8, b"second".as_slice())];
+        for serial in [false, true] {
+            let encoded = encoded_remote_analyze_batch(serial, b"top", &children);
+            let decoded = decode_remote_analyze_batch(&encoded).unwrap();
+            assert_eq!(decoded.execute_serially, serial);
+            assert_eq!(decoded.top, b"top");
+            assert_eq!(decoded.children, children);
+        }
+    }
+
+    fn corrupt_remote_analyze_batch(range: std::ops::Range<usize>, value: u32) -> Vec<u8> {
+        let mut encoded = valid_remote_analyze_batch();
+        encoded[range].copy_from_slice(&value.to_le_bytes());
+        encoded
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_envelope_charges_its_length() {
+        let children = [(7, Bytes::from_static(b"child"))];
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let envelope =
+            try_encode_remote_analyze_batch(false, b"top", &children, Arc::clone(&quota)).unwrap();
+        assert_eq!(quota.in_use(), envelope.len());
+
+        assert!(matches!(
+            try_encode_remote_analyze_batch(
+                false,
+                b"top",
+                &children,
+                Arc::new(MemoryQuota::new(envelope.len() - 1)),
+            ),
+            Err(Error::MemoryQuotaExceeded)
+        ));
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_decode_rejects_malformed_inputs() {
+        let mut trailing = valid_remote_analyze_batch();
+        trailing.push(0);
+        let malformed = [
+            corrupt_remote_analyze_batch(0..4, REMOTE_COP_FORMAT_V1),
+            corrupt_remote_analyze_batch(4..8, 2),
+            encoded_remote_analyze_batch(true, b"", &[(7, b"first".as_slice())]),
+            encoded_remote_analyze_batch(true, b"top", &[]),
+            // The second child makes the body long enough for the child count,
+            // so only the empty-body check can reject the first child.
+            encoded_remote_analyze_batch(
+                true,
+                b"top",
+                &[(7, b"".as_slice()), (8, b"second".as_slice())],
+            ),
+            trailing,
+        ];
+        for encoded in malformed {
+            assert!(decode_remote_analyze_batch(&encoded).is_err());
+        }
+
+        let encoded = valid_remote_analyze_batch();
+        for truncated_len in 0..encoded.len() {
+            assert!(decode_remote_analyze_batch(&encoded[..truncated_len]).is_err());
+        }
     }
 
     #[test]

@@ -68,7 +68,7 @@ impl KeyspaceTaskObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::yatp_pool::{create_keyspace_metrics, metrics::*};
+    use crate::yatp_pool::{KeyspaceMetricsKey, create_keyspace_metrics, metrics::*};
 
     fn exported_keyspace_series(pool: &str, keyspace: &str) -> usize {
         prometheus::gather()
@@ -91,9 +91,13 @@ mod tests {
     fn test_task_metrics_cleanup_preserves_pending_tasks_and_unregisters_all_series() {
         const NAME: &str = "task-metrics-cleanup";
         let registry = create_keyspace_metrics(NAME);
-        let mut pending = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(1));
+        let mut pending = KeyspaceTaskObserver::new(
+            registry.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1)),
+        );
         pending.on_poll_end(Duration::from_micros(1), Duration::from_micros(2), false);
-        drop(KeyspaceTaskObserver::new(registry.get_keyspace_metrics(2)));
+        drop(KeyspaceTaskObserver::new(
+            registry.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(2)),
+        ));
         assert_eq!(exported_keyspace_series(NAME, "1"), 7);
         assert_eq!(exported_keyspace_series(NAME, "2"), 7);
         let now = crate::yatp_pool::now_coarse_secs() + 700;
@@ -103,7 +107,7 @@ mod tests {
         drop(pending);
         assert_eq!(registry.clear_inactive_keyspace_metrics(now, 600), 1);
         assert_eq!(exported_keyspace_series(NAME, "1"), 0);
-        let recreated = registry.get_keyspace_metrics(1);
+        let recreated = registry.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1));
         assert_eq!(exported_keyspace_series(NAME, "1"), 7);
         assert_eq!(
             YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC
@@ -125,7 +129,9 @@ mod tests {
     fn test_dispatch_wait_includes_first_dispatch_but_excludes_suspension_and_repolls() {
         const NAME: &str = "task-metrics-dispatch";
         let registry = create_keyspace_metrics(NAME);
-        let mut observer = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(17));
+        let mut observer = KeyspaceTaskObserver::new(
+            registry.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(17)),
+        );
         let first = Instant::now();
         observer.record_dispatch(Some(first), Some(Duration::from_millis(1)));
         // Several immediate repolls are still one dispatch.
@@ -143,7 +149,9 @@ mod tests {
     fn test_completed_task_wall_time_sums_polls_and_excludes_suspension() {
         const NAME: &str = "task-metrics-active-wall";
         let registry = create_keyspace_metrics(NAME);
-        let mut observer = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(17));
+        let mut observer = KeyspaceTaskObserver::new(
+            registry.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(17)),
+        );
         let wall = YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
             .with_label_values(&[NAME, "17"]);
         let counter =
@@ -166,7 +174,9 @@ mod tests {
     fn test_cancelled_task_keeps_poll_usage_without_completed_task_sample() {
         const NAME: &str = "task-metrics-cancelled";
         let registry = create_keyspace_metrics(NAME);
-        let mut observer = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(17));
+        let mut observer = KeyspaceTaskObserver::new(
+            registry.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(17)),
+        );
         observer.on_poll_end(Duration::from_micros(10), Duration::from_micros(30), false);
         drop(observer);
         assert_eq!(

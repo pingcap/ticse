@@ -98,6 +98,37 @@ lazy_static! {
     ).unwrap();
 }
 
+lazy_static! {
+    pub static ref YATP_POOL_FAIR_QUEUE_ACTIVE_KEYSPACE_COUNT_GAUGE_VEC: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_yatp_pool_fair_queue_active_keyspace_count",
+            "Current number of keyspaces with dedicated groups in the YATP keyspace fair pool's active set.",
+            &["name"]
+        )
+        .unwrap();
+    pub static ref YATP_POOL_FAIR_QUEUE_KEYSPACE_PROMOTIONS_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_yatp_pool_fair_queue_keyspace_promotions_total",
+            "Total number of keyspaces promoted from shared lanes to dedicated groups.",
+            &["name"]
+        )
+        .unwrap();
+    pub static ref YATP_POOL_FAIR_QUEUE_KEYSPACE_REPLACEMENTS_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_yatp_pool_fair_queue_keyspace_replacements_total",
+            "Total number of active keyspaces replaced by heavier keyspaces from shared lanes.",
+            &["name"]
+        )
+        .unwrap();
+    pub static ref YATP_POOL_FAIR_QUEUE_LANE_TASK_MIGRATIONS_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_yatp_pool_fair_queue_lane_task_migrations_total",
+            "Total number of queued task slices moved from a shared lane to the dedicated group of their promoted keyspace.",
+            &["name"]
+        )
+        .unwrap();
+}
+
 /// Creates cached Prometheus handles shared by read and write YATP pools.
 /// The caller must periodically clean inactive handles independently of queue
 /// maintenance, including when fairness is disabled.
@@ -106,9 +137,8 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
     let remove_pool_name = pool_name.to_owned();
     KeyspaceMetrics::new(
         YATP_POOL_KEYSPACE_FAIR_GROUP_COUNT_GAUGE_VEC.with_label_values(&[pool_name]),
-        move |keyspace_id| {
-            let keyspace_id = keyspace_id.to_string();
-            let labels = [create_pool_name.as_str(), keyspace_id.as_str()];
+        move |keyspace_label| {
+            let labels = [create_pool_name.as_str(), keyspace_label];
             KeyspaceInnerMetrics::new(
                 YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC.with_label_values(&labels),
                 YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAITS_HISTOGRAM_VEC
@@ -122,9 +152,8 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
                     .with_label_values(&labels),
             )
         },
-        move |keyspace_id| {
-            let keyspace_id = keyspace_id.to_string();
-            let labels = [remove_pool_name.as_str(), keyspace_id.as_str()];
+        move |keyspace_label| {
+            let labels = [remove_pool_name.as_str(), keyspace_label];
             let _ = YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ = YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC.remove_label_values(&labels);

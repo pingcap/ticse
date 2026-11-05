@@ -606,6 +606,11 @@ Preprocess for change sets.
 - Ingest change sets check overlap (unless legacy ingest).
 - `kvengine::Engine::meta_committed` is invoked for bookkeeping.
 
+Legacy SST conversion consumes caller-supplied metadata and records. Validation
+failures must return through the proposal callback before a change set is
+proposed: the process panic hook terminates the node even for a worker-thread
+panic. See [`ingest.rs`](src/store/ingest.rs) for the conversion boundary.
+
 Meta persistence strategy.
 - Full metadata is stored under `KV_ENGINE_META_KEY` in rfengine.
 - Diffs are stored under `KV_ENGINE_META_DIFF_KEY` when enabled.
@@ -1149,6 +1154,32 @@ PD tasks issued by rfstore.
 - Read and write flow statistics.
 - Role change notifications.
 - Safe ts updates and sync region queries.
+
+GC state synchronization.
+- `raftstore.enable-watch-gc-states` is startup-only and defaults off; Starter
+  opts in. When enabled, one store-owned task publishes Watch updates in order.
+  All failures retry Watch, including unsupported-API errors, to avoid an
+  unexpected increase in PD load from full polling. With the flag off, the
+  original GetAll -> Legacy v1/v2 path remains intact.
+- Disconnection retains the readable cache. The first valid response, even an
+  empty one, clears historical entries before rebuilding the cache. Missing
+  scopes use zero until their states arrive; see kvengine's
+  [safe point rules](../kvengine/MAINTAINER_GUIDE.md#154-safe-point-integration).
+- Retries use exponential backoff with jitter. Failure history resets only after
+  an accepted stream has remained stable, including silent time, so short-lived
+  streams cannot repeatedly trigger full initial loads at the shortest delay.
+- Store shutdown synchronously releases the subscription and retry timer even
+  if the executor has stopped. An in-progress synchronous cache update can delay
+  shutdown. See the [Watch task](src/store/worker/gc_states.rs) for ownership and
+  retry details.
+
+Watch compatibility and limitations.
+- PD must support Watch before enabling the option. Before downgrading PD to a
+  version without Watch, disable the flag and restart CSE or roll CSE back first.
+  Switching Starter to full polling requires PD-load evaluation.
+- PD does not yet publish all keyspace lifecycle changes. Deleted/disabled
+  entries may stay cached, and new ordinary unified-GC keyspaces may remain at
+  zero until reconnection. Runtime GC-mode changes are unsupported.
 
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
