@@ -1045,6 +1045,14 @@ Certificate gating.
 - Authorization runs per request, including on reused connections and before
   failpoint dispatch. See [authorization.rs](src/status_server/authorization.rs).
 
+KMS destination trust is separate from HTTP authentication. Before gen-meta
+accesses key material, a request-supplied endpoint must exactly match a
+`security.trusted-kms-endpoints` entry (vendor names are case-insensitive).
+An empty endpoint uses the vendor's normal defaults and trusted deployment
+configuration, including environment variables and profiles. The trusted list
+requires a restart; online config updates cannot change it. This policy does
+not authorize callers or grant access to destination KMS keys.
+
 Allowlist behavior.
 - With a nonempty allowlist, supported certificates and renewal templates use
   UTF8String or PrintableString CNs; legacy DirectoryString encodings are rejected
@@ -1127,6 +1135,15 @@ Design note.
 - Expensive operations run on blocking threads or via worker tasks.
 
 ### Concurrency control in status server
+For real-timestamp `/kvengine/snapshot` cache validation, check locks before
+reading the captured memtable generation's live started version. Return 304
+only when it is no newer than the snapshot's captured `SnapVersion` and both
+client sequences match. Using the shard's current memtable is unsafe: a switch
+can replace the changed generation with a new one whose watermark is zero.
+`SnapAccess` also resamples the write sequence after acquiring `ShardData` so
+snapshot construction cannot pair an old sequence with that new generation.
+Legacy maximum-timestamp requests retain their upgrade-compatible behavior.
+
 Some endpoints limit concurrency explicitly.
 The DFS file read path combines a configurable in-flight request limit with
 kvengine's non-blocking cache-read memory admission.
