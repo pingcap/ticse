@@ -586,7 +586,9 @@ UNIT_TEST_PACKAGES := \
 	cloud_server pd_client api_version security \
 	concurrency_manager cdc \
 	trace_event txn_types \
-	merged_engine replication_worker
+	merged_engine replication_worker \
+	tidb_query_datatype tidb_query_expr tidb_query_executors \
+	resource_control encryption_conf_change
 UNIT_TEST_PACKAGES_STR := $(foreach p,$(UNIT_TEST_PACKAGES),-p $(p))
 
 # UNIT_TEST_PACKAGES crates that declare a `failpoints` feature. Read the package
