@@ -53,6 +53,7 @@ use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_ob
 use pd_client::{
     INVALID_ID, PdClient, RpcClient,
     keyspace::init_keyspace_manager,
+    keyspace_config::KeyspaceConfigWatcher,
     metrics::{init_keyspace_size_metric, init_store_size_metric, store_size_gauge_vec},
     pd_control::PdControl,
 };
@@ -115,7 +116,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
-    ia_cache_ratio::{IA_CACHE_RATIO_FETCH_INTERVAL, IaCacheRatioFetcher},
+    ia_cache_ratio::{KEYSPACE_CONFIG_IA_CACHE_RATIO, KeyspaceConfigCacheRatios},
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -548,7 +549,7 @@ impl TikvServer {
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
-        self.init_ia_cache_ratio_fetcher();
+        self.init_ia_cache_ratio_watcher();
         self.run_server(server_config.clone());
         self.run_status_server(server_config);
         spawn_auto_dump_observer(
@@ -1356,8 +1357,8 @@ impl TikvServer {
             });
     }
 
-    /// Read keyspace IA cache ratios from PD when IA keyspace isolation is on.
-    fn init_ia_cache_ratio_fetcher(&mut self) {
+    /// Sync keyspace IA cache ratios from PD when IA keyspace isolation is on.
+    fn init_ia_cache_ratio_watcher(&mut self) {
         let kvengine::context::IaCtx::Enabled(ia_mgr, _) = self.raw_engines.kv.ia_ctx().clone()
         else {
             return;
@@ -1365,9 +1366,16 @@ impl TikvServer {
         if !ia_mgr.keyspace_isolation_enabled() {
             return;
         }
-        let mut fetcher = IaCacheRatioFetcher::new(self.pd_client.clone(), ia_mgr);
+        let watcher = Arc::new(KeyspaceConfigWatcher::new(vec![
+            KEYSPACE_CONFIG_IA_CACHE_RATIO.to_owned(),
+        ]));
         self.background_worker
-            .spawn_interval_task(IA_CACHE_RATIO_FETCH_INTERVAL, move || fetcher.fetch());
+            .spawn_async_task(watcher.clone().run(self.pd_client.clone()));
+        if let Err(err) =
+            ia_mgr.set_keyspace_cache_ratios(Box::new(KeyspaceConfigCacheRatios(watcher)))
+        {
+            warn!("set IA keyspace cache ratios failed"; "err" => ?err);
+        }
     }
 
     fn run_server(&mut self, server_config: Arc<VersionTrack<ServerConfig>>) {

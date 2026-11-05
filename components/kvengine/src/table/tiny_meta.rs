@@ -1805,6 +1805,7 @@ mod tests {
                 ia_file1.mgr.clone(),
                 Some(&cached),
                 true,
+                0,
             )
             .unwrap();
             assert_eq!(reopened.segment_offsets, ia_file1.segment_offsets);

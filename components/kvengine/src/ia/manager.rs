@@ -20,7 +20,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
@@ -323,6 +323,18 @@ pub struct IaManagerOptions {
     pub transition_wait_timeout: Duration,
 }
 
+/// Per-keyspace IA cache ratios, such as the `ia_cache_ratio` keyspace config
+/// synced from PD.
+pub trait KeyspaceCacheRatios: Send + Sync {
+    /// Whether the ratios cover every keyspace. Until then, a missing ratio
+    /// does not mean the keyspace uses the global ratio.
+    fn is_synced(&self) -> bool;
+
+    /// Returns the valid ratio that `keyspace_id` sets, or `None` to use the
+    /// global ratio.
+    fn cache_ratio(&self, keyspace_id: u32) -> Option<f64>;
+}
+
 impl IaManagerOptions {
     /// Validate queue targets without treating their sum as reserved memory.
     pub fn validate_memory_store(&self) -> Result<()> {
@@ -552,8 +564,7 @@ impl IaManager {
             transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
-            keyspace_cache_ratios: Mutex::new(None),
-            ia_keyspace_ids: Mutex::new(None),
+            keyspace_cache_ratios: OnceLock::new(),
             restored_segments: Mutex::new(Vec::new()),
         });
 
@@ -630,12 +641,9 @@ pub struct IaManagerCore {
 
     sync_read_counter: Arc<()>,
 
-    /// Keyspace cache ratios read from PD keyspace meta. `None` until the
-    /// first read, which keeps keyspace queues out of reconciliation.
-    keyspace_cache_ratios: Mutex<Option<HashMap<u32, f64>>>,
-    /// Keyspaces with IA data in the latest data-size report. `None` before
-    /// the first report.
-    ia_keyspace_ids: Mutex<Option<Vec<u32>>>,
+    /// Source of keyspace cache ratios. Keyspace queues are not reconciled
+    /// until it is set and synced.
+    keyspace_cache_ratios: OnceLock<Box<dyn KeyspaceCacheRatios>>,
     /// Restored main-store segments waiting for keyspace attribution.
     restored_segments: Mutex<Vec<FileSegmentIdent>>,
 }
@@ -755,21 +763,12 @@ impl IaManagerCore {
         self.fifo.finish_restore()
     }
 
-    /// Replace the keyspace cache ratios read from PD keyspace meta. A
-    /// keyspace missing from `ratios` uses the global ratio. Keyspace
-    /// capacities are reconciled only after the first call.
-    pub fn set_keyspace_cache_ratios(&self, ratios: HashMap<u32, f64>) -> Result<()> {
-        for &ratio in ratios.values() {
-            validate_cache_capacity_ratio(ratio)?;
-        }
-        *self.keyspace_cache_ratios.lock().unwrap() = Some(ratios);
-        Ok(())
-    }
-
-    /// Returns the keyspaces with IA data in the latest data-size report, or
-    /// `None` before the first report.
-    pub fn ia_keyspace_ids(&self) -> Option<Vec<u32>> {
-        self.ia_keyspace_ids.lock().unwrap().clone()
+    /// Set the source of keyspace cache ratios. Keyspace capacities are
+    /// reconciled only after it is synced. It can be set once.
+    pub fn set_keyspace_cache_ratios(&self, ratios: Box<dyn KeyspaceCacheRatios>) -> Result<()> {
+        self.keyspace_cache_ratios
+            .set(ratios)
+            .map_err(|_| Error::IaMgr("keyspace cache ratios are already set".into()))
     }
 
     /// Keyspace ID of the main queue that admits a new segment of
@@ -1428,18 +1427,17 @@ impl IaManagerCore {
     /// by the disk budget, and each keyspace's target is its proportional
     /// share. The FIFO moves each keyspace queue toward its target, shrinking
     /// it by at most the shrink step per round, and publishes the node total.
-    /// Skipped until restore finishes and keyspace ratios are read.
+    /// Skipped until restore finishes and keyspace ratios are synced.
     fn notify_keyspace_data_sizes(
         &self,
         data_sizes: &HashMap<u32, u64>,
         total: u64,
         available: u64,
     ) -> Result<()> {
-        *self.ia_keyspace_ids.lock().unwrap() = Some(data_sizes.keys().copied().collect());
         let Some(cache_size) = self.fifo.main_queue_size() else {
             return Ok(());
         };
-        let Some(ratios) = self.keyspace_cache_ratios.lock().unwrap().clone() else {
+        let Some(ratios) = self.keyspace_cache_ratios.get().filter(|r| r.is_synced()) else {
             return Ok(());
         };
         let main_queue_max_cap =
@@ -1447,7 +1445,7 @@ impl IaManagerCore {
                 .main_queue_max_cap(total, available, Some(cache_size))?;
         let wanted = Self::wanted_keyspace_caps(
             data_sizes,
-            &ratios,
+            |keyspace_id| ratios.cache_ratio(keyspace_id),
             self.opts.cache_cap_to_total_data_size_ratio.load(),
             self.opts.segment_size * MAIN_QUEUE_MIN_SEGMENT_COUNT,
         );
@@ -1467,14 +1465,14 @@ impl IaManagerCore {
     /// its own ratio uses `global_ratio`.
     fn wanted_keyspace_caps(
         data_sizes: &HashMap<u32, u64>,
-        ratios: &HashMap<u32, f64>,
+        ratio_of: impl Fn(u32) -> Option<f64>,
         global_ratio: f64,
         floor: i64,
     ) -> HashMap<u32, i64> {
         data_sizes
             .iter()
             .map(|(&keyspace_id, &size)| {
-                let ratio = ratios.get(&keyspace_id).copied().unwrap_or(global_ratio);
+                let ratio = ratio_of(keyspace_id).unwrap_or(global_ratio);
                 let cap = Self::desired_main_queue_cap(size, ratio).max(floor);
                 (keyspace_id, cap)
             })
@@ -5210,6 +5208,22 @@ pub mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TestCacheRatios {
+        synced: AtomicBool,
+        ratios: Mutex<HashMap<u32, f64>>,
+    }
+
+    impl KeyspaceCacheRatios for Arc<TestCacheRatios> {
+        fn is_synced(&self) -> bool {
+            self.synced.load(Ordering::Relaxed)
+        }
+
+        fn cache_ratio(&self, keyspace_id: u32) -> Option<f64> {
+            self.ratios.lock().unwrap().get(&keyspace_id).copied()
+        }
+    }
+
     fn flush_fifo(mgr: &IaManager) {
         let sync = mgr.clone();
         mgr.runtime_handle().block_on(async move {
@@ -5239,7 +5253,9 @@ pub mod tests {
             assert!(get_queue_item(&mgr, ident).is_none());
         }
         assert_eq!(mgr.fifo.main_queue_size(), None);
-        mgr.set_keyspace_cache_ratios(HashMap::new()).unwrap();
+        let ratios = Arc::new(TestCacheRatios::default());
+        ratios.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_ratios(Box::new(ratios)).unwrap();
         let caps = mgr.cache_queue_capacities();
         mgr.notify_keyspace_data_sizes(&HashMap::from([(301, GIB)]), 0, 0)
             .unwrap();
@@ -5274,20 +5290,20 @@ pub mod tests {
             .unwrap();
         flush_fifo(&mgr);
 
-        // No reconciliation before the first ratio read, but the report tells
-        // the ratio reader which keyspaces to read.
+        // No reconciliation without a ratio source, or before it syncs.
         let sizes = HashMap::from([(401, 800 * GIB), (402, 100 * GIB)]);
         let caps = mgr.cache_queue_capacities();
-        assert_eq!(mgr.ia_keyspace_ids(), None);
         mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), caps);
-        let mut keyspace_ids = mgr.ia_keyspace_ids().unwrap();
-        keyspace_ids.sort_unstable();
-        assert_eq!(keyspace_ids, vec![401, 402]);
+        let ratios = Arc::new(TestCacheRatios::default());
+        mgr.set_keyspace_cache_ratios(Box::new(ratios.clone()))
+            .unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), caps);
 
         // A: 800 GiB * 0.5, B: 100 GiB * 0.2. The 420 GiB total fits disk-cap.
-        mgr.set_keyspace_cache_ratios(HashMap::from([(401, 0.5), (402, 0.2)]))
-            .unwrap();
+        *ratios.ratios.lock().unwrap() = HashMap::from([(401, 0.5), (402, 0.2)]);
+        ratios.synced.store(true, Ordering::Relaxed);
         mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (420 * GIB) as i64);
@@ -5298,10 +5314,7 @@ pub mod tests {
         mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (210 * GIB) as i64);
-        assert!(
-            mgr.set_keyspace_cache_ratios(HashMap::from([(401, -1.0)]))
-                .is_err()
-        );
+        assert!(mgr.set_keyspace_cache_ratios(Box::new(ratios)).is_err());
     }
 
     #[test]
@@ -5311,7 +5324,8 @@ pub mod tests {
         let ratios = HashMap::from([(1, 0.5), (2, 0.2)]);
         // Keyspace 3 uses the global ratio; keyspace 4 wants less than the
         // floor and gets the floor.
-        let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, &ratios, 0.1, 256);
+        let wanted =
+            IaManagerCore::wanted_keyspace_caps(&sizes, |id| ratios.get(&id).copied(), 0.1, 256);
         assert_eq!(
             wanted,
             HashMap::from([(1, 400 * gib), (2, 20 * gib), (3, gib), (4, 256)])
@@ -5358,18 +5372,12 @@ pub mod tests {
             .unwrap()
         };
 
-        // Fixed capacity ignores the setting, so data-size reports take the
-        // shared-queue path and never record keyspaces.
-        let keyspace_sizes = HashMap::from([(1, GIB)]);
+        // Fixed capacity ignores the setting and keeps the shared queue.
         let mgr = new_mgr(false);
         assert!(!mgr.keyspace_isolation_enabled());
-        let _ = mgr.notify_data_sizes(GIB, &keyspace_sizes, 0, 0);
-        assert_eq!(mgr.ia_keyspace_ids(), None);
         drop(mgr);
 
         let mgr = new_mgr(true);
         assert!(mgr.keyspace_isolation_enabled());
-        mgr.notify_data_sizes(GIB, &keyspace_sizes, 0, 0).unwrap();
-        assert_eq!(mgr.ia_keyspace_ids(), Some(vec![1]));
     }
 }

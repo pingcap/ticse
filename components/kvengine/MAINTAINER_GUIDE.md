@@ -1656,7 +1656,7 @@ Why:
   `dynamic-capacity`, so storage nodes use it and the cloud worker does not)
   gives each keyspace its own main queue; the small queue stays shared. A keyspace with local IA data wants
   `max(ia_size * ratio, 256 segments)`, where the ratio is `ia_cache_ratio` in
-  PD keyspace meta (read by cloud_server every 60s) or the global ratio. The
+  PD keyspace meta (kept in sync by cloud_server through `WatchKeyspaces`) or the global ratio. The
   node target is the wanted total clamped by disk-cap, and each keyspace's
   target is its proportional share. The FIFO thread moves each queue toward its
   target: a shrink is at most `cache-capacity-shrink-step` per keyspace per
@@ -1668,7 +1668,7 @@ Why:
   do not move it. Local filenames carry no keyspace, so startup only indexes
   restored segments, and `Engine::open` attributes them from shard file lists
   after `load_shards` (orphans are removed) before restore finishes.
-  Reconciliation waits for that restore and for the first complete ratio read.
+  Reconciliation waits for that restore and for the first full keyspace list.
 - The ratio-derived main queue target is rounded down to a `1 GiB` boundary
   before the existing segment-count floor and disk-cap ceiling are applied.
   Startup and online updates both reject non-finite or negative ratios. Online
