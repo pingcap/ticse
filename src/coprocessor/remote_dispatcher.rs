@@ -495,6 +495,10 @@ fn record_remote_decision(reason: RemoteDecisionReason, is_remote: bool, cpu_rat
     COPR_REMOTE_DECISION_TOTAL
         .with_label_values(&[if is_remote { "remote" } else { "local" }, reason.as_str()])
         .inc();
+    // The endpoint labels the request's duration with this reason when it finishes.
+    ::tracker::with_tls_tracker(|tracker| {
+        tracker.req_info.remote_decision_reason = reason.as_str();
+    });
 }
 
 impl RemoteDecisionReason {

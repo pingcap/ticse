@@ -1774,12 +1774,13 @@ impl<E: Engine> Endpoint<E> {
         handler.collect_scan_statistics(&mut storage_stats);
         let total_size = storage_stats.total_size;
         tracker.collect_storage_statistics(storage_stats);
-        let final_is_remote = {
-            let mut final_is_remote = is_remote;
+        let (final_is_remote, remote_decision_reason) = {
+            let (mut final_is_remote, mut remote_decision_reason) = (is_remote, "");
             GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
                 final_is_remote = tracker.req_info.is_remote;
+                remote_decision_reason = tracker.req_info.remote_decision_reason;
             });
-            final_is_remote
+            (final_is_remote, remote_decision_reason)
         };
         if is_remote && !final_is_remote {
             Self::refund_remote_dispatch_precharge_if_local(
@@ -1795,6 +1796,12 @@ impl<E: Engine> Endpoint<E> {
         // task suspending duration.
         let processed_time =
             Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
+        // Remote runs are skipped: their process time excludes the cop-worker wait.
+        if !remote_decision_reason.is_empty() && !final_is_remote {
+            COPR_REMOTE_DECISION_DURATION_HISTOGRAM
+                .with_label_values(&[remote_decision_reason])
+                .observe(processed_time.as_secs_f64());
+        }
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(

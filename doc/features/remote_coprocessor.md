@@ -106,6 +106,11 @@ Requests below the blocks-size minimum run locally without a reason. The metric
 records a single primary reason per decision, so its per-reason QPS sums to the
 total decision QPS without double counting.
 
+`tikv_coprocessor_remote_decision_duration_seconds{reason}` records the process
+time of each request that got a reason and ran locally, including remote
+requests that fell back to local. Remote runs are not recorded, because their
+process time on TiKV excludes the wait for the cop-worker.
+
 ### tikv-worker side
 
 The tikv-worker using `/coprocessor` endpoint to handle the offload request.
