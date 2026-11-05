@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{intrinsics::likely, iter::Iterator as StdIterator, ops::Deref};
 
@@ -233,12 +245,6 @@ impl SkipListExt {
 
     pub fn get_skl(&self) -> SkipList {
         self.skl.clone()
-    }
-
-    /// Checks only the skiplist for a physical key in `[start, end)`, including
-    /// tombstones. Transaction files are excluded.
-    pub fn has_skl_key_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
-        self.skl.has_key_in_range(start, end)
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {

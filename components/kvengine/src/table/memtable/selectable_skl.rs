@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{marker::PhantomData, sync::Arc};
 
@@ -114,14 +126,6 @@ impl SkipList {
         match &self.inner {
             SkipListInner::Arena(list) => Box::new(list.new_iterator(reversed)),
             SkipListInner::Crossbeam(list) => Box::new(list.new_iterator(reversed)),
-        }
-    }
-
-    /// Checks for a physical key, including tombstones, in `[start, end)`.
-    pub fn has_key_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
-        match &self.inner {
-            SkipListInner::Arena(list) => list.has_key_in_range(start, end),
-            SkipListInner::Crossbeam(list) => list.has_key_in_range(start, end),
         }
     }
 
@@ -249,53 +253,5 @@ impl SkipList {
             SkipListInner::Arena(list) => list.data_max_ts(),
             SkipListInner::Crossbeam(list) => list.data_max_ts(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::*;
-    use crate::table::{BIT_DELETE, memtable::WriteBatch};
-
-    #[rstest]
-    #[case(MemTableImplementation::Arena)]
-    #[case(MemTableImplementation::Crossbeam)]
-    fn test_range_probe_observes_physical_keys(#[case] implementation: MemTableImplementation) {
-        let list = SkipList::with_implementation(implementation, None);
-        let has_key = |start: &[u8], end: &[u8]| {
-            list.has_key_in_range(
-                InnerKey::from_inner_buf(start),
-                InnerKey::from_inner_buf(end),
-            )
-        };
-        assert!(!has_key(b"a", b"z"));
-
-        let mut batch = WriteBatch::new();
-        for key in [b"b", b"d"] {
-            batch.put(InnerKey::from_inner_buf(key), 0, &[], 10, b"value");
-        }
-        list.put_batch(&mut batch, None, 0);
-
-        for (start, end, expected) in [
-            (b"a", b"b", false),
-            (b"a", b"c", true),
-            (b"b", b"c", true),
-            (b"c", b"d", false),
-            (b"c", b"e", true),
-            (b"e", b"z", false),
-            (b"b", b"b", false),
-            (b"d", b"b", false),
-        ] {
-            assert_eq!(has_key(start, end), expected, "range {start:?}..{end:?}");
-        }
-
-        // A fresh probe must observe a newly inserted physical key even if
-        // its value is a tombstone.
-        let mut tombstone = WriteBatch::new();
-        tombstone.put(InnerKey::from_inner_buf(b"c"), BIT_DELETE, &[], 11, &[]);
-        list.put_batch_preserve_tombstones(&mut tombstone, 0);
-        assert!(has_key(b"c", b"d"));
     }
 }

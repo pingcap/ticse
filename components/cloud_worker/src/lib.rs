@@ -505,7 +505,7 @@ fn start_server_impl(
         strict_file_memory_quota_wait_timeout,
     });
     let memory_pressure_observer = spawn_memory_pressure_observer(&ctx);
-    let acceptor = security_mgr.acceptor_with_cn_check(incoming).unwrap();
+    let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
 
     if config.schema_manager.enabled {
@@ -1633,6 +1633,33 @@ report-wru = false
         let dumped = toml::to_string_pretty(&cfg).unwrap();
         assert!(!dumped.contains("\nreport-wru = true"));
         assert!(dumped.contains("[load-data]\nreport-wru = false"));
+    }
+
+    #[test]
+    fn test_replication_meta_pack_enablement_deserialization() {
+        let cases = [
+            ("", true),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nmax-pending = 1000",
+                true,
+            ),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nenabled = true",
+                true,
+            ),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nenabled = false",
+                false,
+            ),
+        ];
+
+        for (toml, expected) in cases {
+            let config: Config = toml::from_str(toml).unwrap();
+            assert_eq!(
+                config.replication_worker.merged_engine.meta_pack.enabled, expected,
+                "config: {toml}"
+            );
+        }
     }
 
     #[test]
