@@ -290,19 +290,23 @@ fn is_authorized(
     ) || is_http_client_authorized(config, peer_identity)
 }
 
-// Helper function to spawn a task on the thread pool and await its result
-async fn spawn_and_await<F, T>(thread_pool: tokio::runtime::Handle, f: F) -> T
+/// Runs an HTTP handler on the worker runtime, preserving handler results and
+/// returning HTTP 500 on join failure. Dropping this waiter detaches the task
+/// without aborting it or releasing its owned resources.
+async fn spawn_and_await<F>(
+    thread_pool: tokio::runtime::Handle,
+    f: F,
+) -> hyper::Result<hyper::Response<Body>>
 where
-    F: Future<Output = T> + Send + 'static,
-    T: Send + 'static + std::fmt::Debug,
+    F: Future<Output = hyper::Result<hyper::Response<Body>>> + Send + 'static,
 {
-    let handle = thread_pool.spawn(tikv_util::init_task_local(f));
-    match handle.await {
-        Ok(res) => res,
-        Err(err) => {
-            panic!("spawn and await failed: {:?}", err);
-        }
-    }
+    thread_pool
+        .spawn(tikv_util::init_task_local(f))
+        .await
+        .unwrap_or_else(|err| {
+            error!("worker task failed"; "err" => %err);
+            http_response!(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        })
 }
 
 async fn handle_compaction(
@@ -317,6 +321,10 @@ async fn handle_compaction(
     }
     let comp_req = result.unwrap();
 
+    defer! {{
+        fail::fail_point!("worker_compact_http_waiter_dropped");
+    }}
+
     let keyspace_id = 0; // Keyspace is not supported yet.
     // Try to acquire a permit with timeout
     let timeout = ctx.compaction_limiter.wait_timeout();
@@ -324,7 +332,15 @@ async fn handle_compaction(
         tokio::time::timeout(timeout, ctx.compaction_limiter.acquire_permit(keyspace_id)).await;
 
     match res {
-        Ok(Some(_permit)) => handle_compaction_internal(ctx, comp_req).await,
+        Ok(Some(permit)) => {
+            // Detaching the HTTP waiter must not release admission while preparation
+            // or execution (including DFS retries) is still running.
+            spawn_and_await(ctx.thread_pool.clone(), async move {
+                let _permit = permit;
+                handle_compaction_internal(ctx, comp_req).await
+            })
+            .await
+        }
         Ok(None) => {
             // Queue is full
             REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
@@ -474,6 +490,8 @@ async fn reserve_memory_and_open_inputs(
         &tag,
     )?;
 
+    fail::fail_point!("worker_compact_before_open_inputs");
+
     // Opened here rather than inside the compaction so the reservation can
     // measure the real segment and block sizes.
     let streamed_inputs = match segment_fetcher {
@@ -526,15 +544,14 @@ async fn reserve_memory_and_open_inputs(
 
 /// Execute a remote compaction request submitted by a tikv node.
 ///
-/// Performs three layers of admission control before building a
-/// `CompactionCtx` and delegating to `kvengine::local_compact` on a
-/// thread-pool worker.
+/// Runs preparation and `local_compact` in the admitted worker task.
+/// Vector-index permits and memory guards stay owned here until execution
+/// finishes, even if the HTTP waiter disconnects.
 async fn execute_remote_compaction(
     ctx: Arc<Context>,
     comp_req: CompactionRequest,
     id_allocator: Arc<dyn IdAllocator>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let thread_pool = ctx.thread_pool.clone();
     let dfs = ctx.dfs.clone();
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
@@ -580,7 +597,7 @@ async fn execute_remote_compaction(
             None
         };
 
-    let (streamed_inputs, mem_limiter_guards) =
+    let (streamed_inputs, _mem_limiter_guards) =
         match reserve_memory_and_open_inputs(&ctx, &comp_req).await {
             Ok(admitted) => admitted,
             Err(resp) => return Ok(resp),
@@ -638,15 +655,10 @@ async fn execute_remote_compaction(
         max_inflight_upload_size,
     };
 
-    // The actual compaction runs asynchronously on the thread pool.
-    let task = thread_pool.spawn(tikv_util::init_task_local(async move {
-        tikv_util::set_current_region(comp_ctx.req.shard_id);
-        let _guards = mem_limiter_guards;
-        local_compact(&comp_ctx).await
-    }));
-
-    match task.await {
-        Ok(Ok(cs)) => {
+    tikv_util::set_current_region(comp_ctx.req.shard_id);
+    fail::fail_point!("worker_compact_before_execute");
+    match local_compact(&comp_ctx).await {
+        Ok(cs) => {
             // serialized as `pb::ChangeSet` in the HTTP response body.
             let data = cs.write_to_bytes().unwrap();
             Ok(hyper::Response::builder()
@@ -654,7 +666,7 @@ async fn execute_remote_compaction(
                 .body(data.into())
                 .unwrap())
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             let err_str = e.to_string();
             error!("compaction failed {}", err_str);
             let (status, body) = match &e {
@@ -669,15 +681,6 @@ async fn execute_remote_compaction(
             };
             Ok(hyper::Response::builder()
                 .status(status)
-                .body(body)
-                .unwrap())
-        }
-        Err(join_err) => {
-            let err_str = join_err.to_string();
-            error!("compaction failed {}", err_str);
-            let body = hyper::Body::from(err_str);
-            Ok(hyper::Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .body(body)
                 .unwrap())
         }
@@ -1473,6 +1476,64 @@ mod tests {
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
+
+    #[test]
+    fn test_spawn_and_await_preserves_http_responses_and_handler_errors() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for status in [
+                StatusCode::OK,
+                StatusCode::BAD_REQUEST,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ] {
+                let response = spawn_and_await(runtime.handle().clone(), async move {
+                    http_response!(status, "handler response")
+                })
+                .await
+                .unwrap();
+                assert_eq!(response.status(), status);
+                let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+                assert_eq!(body.as_ref(), b"handler response");
+            }
+
+            let (sender, body) = Body::channel();
+            sender.abort();
+            let error = hyper::body::to_bytes(body).await.unwrap_err();
+            let expected = error.to_string();
+            let result = spawn_and_await(runtime.handle().clone(), async move {
+                Err::<Response<Body>, _>(error)
+            })
+            .await;
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        });
+    }
+
+    #[test]
+    fn test_spawn_and_await_join_failure_returns_500_and_releases_owned_memory() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        // A stopped runtime produces a real JoinError without triggering the
+        // process-wide panic hook or changing it for concurrently running tests.
+        drop(runtime);
+        let limiter = MemoryLimiter::new(32, None);
+        let guard = limiter.acquire(32).unwrap();
+        let response = futures::executor::block_on(spawn_and_await(handle, async move {
+            let _guard = guard;
+            http_response!(StatusCode::OK, "must not run")
+        }))
+        .unwrap();
+        assert_eq!(limiter.used(), 0);
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body =
+            futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("cancelled"));
+        let _guard = limiter.acquire(32).unwrap();
+    }
 
     #[test]
     fn test_tls_worker_authorization_restricts_anonymous_requests() {
