@@ -899,7 +899,8 @@ impl MasterKeyConfig {
     }
 
     /// Generates a new master key and its encrypted form using the configured
-    /// KMS vendor.
+    /// KMS vendor. The plaintext test vendor is only available in unit tests or
+    /// with the `testexport` feature.
     pub async fn generate_new_master_key(&self) -> Result<(MasterKey, cloud::EncryptedKey)> {
         let start = Instant::now_coarse();
         defer! {
@@ -949,6 +950,7 @@ impl MasterKeyConfig {
                 | Some(KmsVendor::Gcp) => {
                     Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
                 }
+                #[cfg(any(test, feature = "testexport"))]
                 Some(KmsVendor::Test) => {
                     let mut master_key = self.key_id.as_bytes().to_vec();
                     master_key.resize(32, 11);
@@ -958,7 +960,7 @@ impl MasterKeyConfig {
                         master_key_ciphertext,
                     ))
                 }
-                None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
+                _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
             }
         }
         .await;
@@ -970,7 +972,8 @@ impl MasterKeyConfig {
 
     /// Rewraps an existing master key using the configured KMS
     /// vendor. Keys protected by a real KMS cannot be downgraded to the test
-    /// vendor, which stores the key in plaintext.
+    /// vendor, which stores the key in plaintext and is only available in unit
+    /// tests or with the `testexport` feature.
     pub async fn rewrap_master_key(&self, master_key: &MasterKey) -> Result<cloud::EncryptedKey> {
         let start = Instant::now_coarse();
         defer! {
@@ -994,6 +997,7 @@ impl MasterKeyConfig {
                 // TODO: support Aliyun master key encryption.
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
+            #[cfg(any(test, feature = "testexport"))]
             Some(KmsVendor::Test) => {
                 cloud::EncryptedKey::new(plain_text.to_vec()).map_err(Into::into)
             }

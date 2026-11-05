@@ -5195,6 +5195,21 @@ def CoprocessorDetail() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Remote Analyze Batches",
+                description="The remote Analyze batches that use V2, fall back to V1 by reason, or fail",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_analyze_batch_total",
+                            by_labels=["result", "reason"],
+                        ),
+                        legend_format="{{result}} {{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
         ]
     )
     return layout.row_panel
