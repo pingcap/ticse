@@ -280,11 +280,11 @@ impl TableMeta {
         decompression_budget = decompression_budget
             .checked_sub(descriptor_size)
             .ok_or(Error::InvalidFileSize)?;
-        let (handle_column, remained) = ColumnMeta::parse(buf, &mut decompression_budget)?;
-        buf = remained;
-        let (version_column, remained) = ColumnMeta::parse(buf, &mut decompression_budget)?;
-        buf = remained;
-        if handle_column.col_info.get_column_id() != HANDLE_COL_ID as i64
+        let handle_column = ColumnMeta::parse(&mut buf, &mut decompression_budget)?;
+        let version_column = ColumnMeta::parse(&mut buf, &mut decompression_budget)?;
+        // Integer primary-key handles retain their schema column ID.
+        let handle_col_id = handle_column.col_info.get_column_id();
+        if is_version_column(handle_col_id)
             || handle_column.nullable
             || !matches!(handle_column.fixed_size, 0 | 8)
             || version_column.col_info.get_column_id() != VERSION_COL_ID as i64
@@ -296,13 +296,13 @@ impl TableMeta {
         }
         let mut columns = HashMap::default();
         for _ in 0..(num_cols - 3) {
-            let (col, remained) = ColumnMeta::parse(buf, &mut decompression_budget)?;
-            buf = remained;
+            let col = ColumnMeta::parse(&mut buf, &mut decompression_budget)?;
             let id =
                 i32::try_from(col.col_info.get_column_id()).map_err(|_| Error::InvalidFileSize)?;
             // These are declared row counts. The reader also checks each loaded
             // pack's actual row count before positioning a cursor in it.
             if id == HANDLE_COL_ID
+                || i64::from(id) == handle_col_id
                 || is_version_column(id as i64)
                 || col.rows() != handle_column.rows()
                 || (col.fixed_size > 0
@@ -315,11 +315,7 @@ impl TableMeta {
         let compressed_handle_idx_buf = read_length_prefixed(&mut buf)?;
         let uncompressed_buf =
             decompress_metadata_pack(compressed_handle_idx_buf, &mut decompression_budget)?;
-        let mut handle_index_buf = ColumnBuffer::new(
-            HANDLE_COL_ID,
-            handle_column.fixed_size,
-            handle_column.nullable,
-        );
+        let mut handle_index_buf = ColumnBuffer::new_from_col_info(&handle_column.col_info);
         let remain = handle_index_buf.parse(&uncompressed_buf)?;
         let num_packs = handle_column.pack_offsets.num_packs();
         let handle_count = handle_index_buf.length();
@@ -735,13 +731,10 @@ impl ColumnMeta {
         }
     }
 
-    pub(crate) fn parse<'a>(
-        mut buf: &'a [u8],
-        decompression_budget: &mut usize,
-    ) -> Result<(Self, &'a [u8])> {
+    pub(crate) fn parse(buf: &mut &[u8], decompression_budget: &mut usize) -> Result<Self> {
         let pack_offsets = PackOffsets::parse(buf).ok_or(Error::InvalidFileSize)?;
-        take_bytes(&mut buf, pack_offsets.compute_size())?;
-        let col_info_buf = read_length_prefixed(&mut buf)?;
+        take_bytes(buf, pack_offsets.compute_size())?;
+        let col_info_buf = read_length_prefixed(buf)?;
         let mut col_info = ColumnInfo::new();
         col_info
             .merge_from_bytes(col_info_buf)
@@ -753,7 +746,7 @@ impl ColumnMeta {
         let col_id = i32::try_from(col_info.get_column_id()).map_err(|_| Error::InvalidFileSize)?;
         let fixed_size = get_fixed_size(&col_info);
         let nullable = get_nullable(&col_info);
-        let min_max_buf = read_length_prefixed(&mut buf)?;
+        let min_max_buf = read_length_prefixed(buf)?;
         let min_max_opt = if !min_max_buf.is_empty() {
             if !can_build_min_max(&col_info) {
                 return Err(Error::InvalidFileSize);
@@ -788,18 +781,15 @@ impl ColumnMeta {
             None
         };
         // Reserved column properties use the same length-prefixed framing.
-        read_length_prefixed(&mut buf)?;
-        Ok((
-            Self {
-                col_info,
-                fixed_size,
-                nullable,
-                pack_offsets,
-                min_max: min_max_opt,
-                compressed_min_max_pack: vec![],
-            },
-            buf,
-        ))
+        read_length_prefixed(buf)?;
+        Ok(Self {
+            col_info,
+            fixed_size,
+            nullable,
+            pack_offsets,
+            min_max: min_max_opt,
+            compressed_min_max_pack: vec![],
+        })
     }
 
     // num_packs(4) | pack_offsets | num_old_packs(4) | old_pack_offsets |
@@ -2532,14 +2522,14 @@ pub(crate) fn decompress_pack(buf: &[u8], out_buf: &mut AVec<u8>) -> Result<()> 
 
 fn decompress_pack_with_limit(mut buf: &[u8], out_buf: &mut AVec<u8>, limit: usize) -> Result<()> {
     check_pack_size(buf.len())?;
-    let checksum_offset = buf.len().checked_sub(4).ok_or(Error::InvalidFileSize)?;
+    let checksum_offset = buf.len() - 4; // check_pack_size validated the framing length.
     let checksum = (&buf[checksum_offset..]).get_u32_le();
     buf = &buf[..checksum_offset];
     if crc32fast::hash(buf) != checksum {
         return Err(Error::InvalidChecksum("columnar pack".into()));
     }
-    let (&compression_type, payload) = buf.split_last().ok_or(Error::InvalidFileSize)?;
-    if compression_type != LZ4_COMPRESSION {
+    let (payload, compression_type) = buf.split_at(buf.len() - 1);
+    if compression_type[0] != LZ4_COMPRESSION {
         return Err(Error::Other("unsupported columnar compression".into()));
     }
     buf = payload;

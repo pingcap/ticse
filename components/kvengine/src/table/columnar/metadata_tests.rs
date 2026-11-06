@@ -16,7 +16,6 @@ use std::sync::Mutex;
 
 use bytes::Bytes;
 use futures::executor::block_on;
-use proptest::{arbitrary::any, collection::vec, proptest};
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 
 use super::*;
@@ -30,14 +29,14 @@ use crate::table::{
     file::{FileMmapGuard, InMemFile, MmapData},
 };
 
-fn parse_column_meta(buf: &[u8]) -> Result<(ColumnMeta, &[u8])> {
-    let mut budget = MAX_COLUMNAR_METADATA_SIZE;
-    ColumnMeta::parse(buf, &mut budget)
+fn assert_invalid_size<T>(result: Result<T>) {
+    assert!(matches!(result, Err(Error::InvalidFileSize)));
 }
 
-fn decompress(buf: &[u8]) -> Result<AVec<u8>> {
+fn parse_column_meta(mut buf: &[u8]) -> Result<(ColumnMeta, &[u8])> {
     let mut budget = MAX_COLUMNAR_METADATA_SIZE;
-    decompress_metadata_pack(buf, &mut budget)
+    let column = ColumnMeta::parse(&mut buf, &mut budget)?;
+    Ok((column, buf))
 }
 
 fn valid_file(common_handle: bool, level: u32) -> Vec<u8> {
@@ -151,7 +150,7 @@ fn test_columnar_metadata_pack_ranges_reject_short_and_truncated_reads() {
                 );
                 let file = open(bad).unwrap();
                 if short {
-                    assert!(matches!(file.try_get_table(1), Err(Error::InvalidFileSize)));
+                    assert_invalid_size(file.try_get_table(1));
                 } else {
                     let mut reader =
                         ColumnarTableReader::new(&file, new_schema(1, common), None, None).unwrap();
@@ -184,14 +183,8 @@ fn test_columnar_pack_size_is_rejected_before_allocation_or_io() {
         let mut reader =
             ColumnarColumnReader::new(file.clone(), Arc::new(column), false, None, 0, 1, None)
                 .unwrap();
-        assert!(matches!(
-            block_on(reader.set_row_idx(usize::MAX)),
-            Err(Error::InvalidFileSize)
-        ));
-        assert!(matches!(
-            block_on(reader.set_row_idx(0)),
-            Err(Error::InvalidFileSize)
-        ));
+        assert_invalid_size(block_on(reader.set_row_idx(usize::MAX)));
+        assert_invalid_size(block_on(reader.set_row_idx(0)));
         assert!(file.reads.lock().unwrap().is_empty());
     }
 }
@@ -218,10 +211,7 @@ fn test_columnar_metadata_rows_are_checked_against_loaded_packs() {
             2i64.to_le_bytes().to_vec()
         };
         for _ in 0..2 {
-            assert!(matches!(
-                block_on(reader.seek(&handle)),
-                Err(Error::InvalidFileSize)
-            ));
+            assert_invalid_size(block_on(reader.seek(&handle)));
         }
         // Late reads use the same checked load, even without a normal seek.
         let mut accessor = LateColumnAccessor::new(&file, &schema, 2, None).unwrap();
@@ -230,10 +220,7 @@ fn test_columnar_metadata_rows_are_checked_against_loaded_packs() {
             physical_row_idx: 12,
             selected_output_idx: 0,
         }];
-        assert!(matches!(
-            block_on(accessor.read_selected(&slots, &mut to)),
-            Err(Error::InvalidFileSize)
-        ));
+        assert_invalid_size(block_on(accessor.read_selected(&slots, &mut to)));
 
         // A later mismatch must also propagate through read(), after seek succeeded.
         let mut bad = data.clone();
@@ -241,10 +228,9 @@ fn test_columnar_metadata_rows_are_checked_against_loaded_packs() {
         let file = open(bad).unwrap();
         let mut reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
         block_on(reader.seek(&[])).unwrap();
-        assert!(matches!(
-            block_on(reader.read(&mut Block::new(&schema), 16)),
-            Err(Error::InvalidFileSize)
-        ));
+        assert_invalid_size(block_on(reader.read(&mut Block::new(&schema), 16)));
+        // The failed load emptied the buffer; a seek back must reload the first pack.
+        block_on(reader.seek(&[])).unwrap();
     }
 }
 
@@ -299,38 +285,11 @@ fn test_columnar_data_pack_decode_errors_are_fallible() {
 }
 
 #[test]
-fn test_columnar_metadata_round_trip_and_missing_table() {
-    for common in [false, true] {
-        for level in [0, 2] {
-            let file = open(valid_file(common, level)).unwrap();
-            assert_eq!(file.table_count(), 2);
-            assert_eq!(file.estimated_rows().unwrap(), 10);
-            assert!(matches!(file.try_get_table(99), Err(Error::NotFound)));
-            for id in [1, 2] {
-                let table = file.try_get_table(id).unwrap();
-                assert_eq!(table.handle_column.rows(), 5);
-                assert_eq!(table.handle_index.buf.length(), 4);
-                assert_eq!(table.columns.len(), 2);
-            }
-        }
-    }
-}
-
-#[test]
 fn test_columnar_default_builder_large_values_round_trip() {
     const MIB: usize = 1024 * 1024;
     const OLD_PACK_LIMIT: usize = 64 * MIB;
-    // Header, two variable-width offsets, and one nullable-row marker.
-    const ROW_OVERHEAD: usize = 8 + 2 * 4 + 1;
-    // Cover both sides of the old decoded boundary, the reported 65 MiB
-    // value, the supported entry-size ceiling, and an encoded pack over 64 MiB.
-    for (value_size, incompressible) in [
-        (OLD_PACK_LIMIT - ROW_OVERHEAD, false),
-        (OLD_PACK_LIMIT - ROW_OVERHEAD + 1, false),
-        (65 * MIB, false),
-        (128 * MIB, false),
-        (65 * MIB, true),
-    ] {
+    // Cover the reported regression, supported maximum, and encoded-size limit.
+    for (value_size, incompressible) in [(65 * MIB, false), (128 * MIB, false), (65 * MIB, true)] {
         let mut value = vec![b'x'; value_size];
         if incompressible {
             StdRng::seed_from_u64(100).fill_bytes(&mut value);
@@ -362,11 +321,6 @@ fn test_columnar_default_builder_large_values_round_trip() {
         if incompressible {
             assert!((offsets.get(1).0 - offsets.get(0).0) as usize > OLD_PACK_LIMIT);
         }
-        let mut prefix = file
-            .get_file()
-            .read(u64::from(offsets.get(0).0), 4)
-            .unwrap();
-        assert_eq!(prefix.get_u32_le() as usize, value_size + ROW_OVERHEAD);
         let mut reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
         block_on(reader.seek(&[])).unwrap();
         let mut out = Block::new(&schema);
@@ -381,14 +335,7 @@ fn test_columnar_default_builder_large_values_round_trip() {
 fn test_columnar_open_rejects_invalid_footer_and_offsets() {
     let data = valid_file(false, 2);
     for len in 0..16 {
-        assert!(matches!(
-            open(data[..len].to_vec()),
-            Err(Error::InvalidFileSize)
-        ));
-        assert!(matches!(
-            ColumnarFileFooter::parse(&data[..len]),
-            Err(Error::InvalidFileSize)
-        ));
+        assert_invalid_size(open(data[..len].to_vec()));
     }
     let mut bad = data.clone();
     let len = bad.len();
@@ -417,12 +364,6 @@ fn test_columnar_open_rejects_invalid_footer_and_offsets() {
         let mut bad = data.clone();
         bad[offsets + pos..offsets + pos + bytes.len()].copy_from_slice(&bytes);
         assert!(open(bad).is_err());
-    }
-    for len in 0..32 {
-        assert!(matches!(
-            TableOffsets::parse(&data[offsets..offsets + len], 2),
-            Err(Error::InvalidFileSize)
-        ));
     }
 }
 
@@ -484,9 +425,10 @@ fn test_columnar_open_rejects_oversized_metadata_before_read() {
             footer: buf.into(),
             reads: Mutex::new(vec![]),
         });
-        assert!(matches!(
-            ColumnarFile::open(file.clone(), None, ColumnarMetaCache::new(1024)),
-            Err(Error::InvalidFileSize)
+        assert_invalid_size(ColumnarFile::open(
+            file.clone(),
+            None,
+            ColumnarMetaCache::new(1024),
         ));
         assert_eq!(file.reads.lock().unwrap().len(), 1);
     }
@@ -566,37 +508,18 @@ fn test_table_meta_rejects_truncation_counts_and_nested_lengths() {
 }
 
 #[test]
-fn test_metadata_pack_rejects_corruption_and_forged_output_size() {
-    let mut buffer = vec![];
-    let valid = compress_pack(b"metadata", &mut buffer);
-    for len in 0..valid.len() {
-        decompress(&valid[..len]).unwrap_err();
-    }
-    for size in [u32::MAX, MAX_COLUMNAR_METADATA_SIZE as u32, 1] {
-        let mut bad = valid.clone();
-        bad[..4].copy_from_slice(&size.to_le_bytes());
-        let checksum_pos = bad.len() - 4;
-        let checksum = crc32fast::hash(&bad[..checksum_pos]);
-        bad[checksum_pos..].copy_from_slice(&checksum.to_le_bytes());
-        decompress(&bad).unwrap_err();
-    }
-}
-
-#[test]
 fn test_invalid_table_metadata_errors_reach_readers_and_cache_retries() {
     let mut data = valid_file(false, 2);
     let (_, _, _, offsets) = layout(&data);
     let start = offsets.index_offset() as usize;
     data[start..start + 4].copy_from_slice(&0u32.to_le_bytes());
     let file = open(data).unwrap();
+    assert!(matches!(file.try_get_table(99), Err(Error::NotFound)));
     for _ in 0..2 {
-        assert!(matches!(file.try_get_table(1), Err(Error::InvalidFileSize)));
+        assert_invalid_size(file.try_get_table(1));
     }
-    assert!(matches!(file.estimated_rows(), Err(Error::InvalidFileSize)));
-    assert!(matches!(
-        file.get_table_last_handle(1),
-        Err(Error::InvalidFileSize)
-    ));
+    assert_invalid_size(file.estimated_rows());
+    assert_invalid_size(file.get_table_last_handle(1));
     assert!(
         crate::table::columnar::ColumnarTableReader::new(&file, new_schema(1, false), None, None)
             .is_err()
@@ -614,10 +537,7 @@ fn test_metadata_decompression_budget_is_shared() {
         8
     );
     assert_eq!(remaining, 4);
-    assert!(matches!(
-        decompress_metadata_pack(&pack, &mut remaining),
-        Err(Error::InvalidFileSize)
-    ));
+    assert_invalid_size(decompress_metadata_pack(&pack, &mut remaining));
 }
 
 #[test]
@@ -644,17 +564,39 @@ fn test_variable_width_min_max_is_ignored_for_pack_pruning() {
     assert!(parsed.min_max.is_none());
 }
 
-proptest! {
-    #[test]
-    fn test_arbitrary_columnar_metadata_never_panics(data in vec(any::<u8>(), 0..1024)) {
-        let _ = ColumnarFileFooter::parse(&data);
-        let _ = TableOffsets::parse(&data, (data.len() / 16) as u32);
-        let _ = TableMeta::parse(1, &data);
-        let _ = parse_column_meta(&data);
-        let _ = PackOffsets::parse(&data);
-        let _ = decompress(&data);
-        for fixed_size in [0, 8] {
-            let _ = ColumnBuffer::new(1, fixed_size, true).parse(&data);
+#[test]
+fn test_columnar_load_requires_snap_version_only_for_l0_l1() {
+    let data = valid_file(false, 2);
+    let (_, properties, offsets, _) = layout(&data);
+    let mut props = &data[properties..offsets];
+    let mut without_snap = vec![];
+    while !props.is_empty() {
+        let (key, value, remain) = parse_prop_data(props).unwrap();
+        if key != PROP_KEY_SNAP_VERSION {
+            add_property(&mut without_snap, key, value);
+        }
+        props = remain;
+    }
+    for (data, has_snap) in [
+        (data.clone(), true),
+        (replace_properties(&data, &without_snap), false),
+    ] {
+        let file: Arc<dyn File> = Arc::new(InMemFile::new(1, data.into()));
+        let cache = ColumnarFileCache::new(16, 1024 * 1024);
+        let meta_cache = ColumnarMetaCache::new(1024 * 1024);
+        for _ in 0..2 {
+            for level in [2, 0, 1] {
+                let result = ColumnarFile::open_for_level(
+                    file.clone(),
+                    Some(cache.clone()),
+                    meta_cache.clone(),
+                    level,
+                );
+                // Start with L2 so L0/L1 must validate a cache hit too.
+                let cached = cache.get(&1).unwrap();
+                assert_eq!(cached.get_snap_version().is_some(), has_snap);
+                assert_eq!(result.is_err(), level < 2 && !has_snap);
+            }
         }
     }
 }

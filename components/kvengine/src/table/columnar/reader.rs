@@ -565,10 +565,10 @@ impl ColumnarColumnReader {
         if row_idx > self.col_meta.rows() {
             return Err(table::Error::InvalidFileSize);
         }
-        if self.pack_row_start <= row_idx && row_idx < self.pack_row_end {
-            if row_idx - self.pack_row_start >= self.pack_buffer.length() {
-                return Err(table::Error::InvalidFileSize);
-            }
+        if self.pack_buffer.length() > 0
+            && self.pack_row_start <= row_idx
+            && row_idx < self.pack_row_end
+        {
             self.row_idx_in_pack = row_idx - self.pack_row_start;
             return Ok(());
         }

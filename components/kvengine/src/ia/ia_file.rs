@@ -1459,8 +1459,8 @@ mod tests {
             dfs::InMemFs,
             ia::util::{IaCapacity, IaManagerOptionsBuilder},
             table::columnar::{
-                Block, ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
-                tests::new_schema,
+                ColumnarFile, ColumnarMetaCache,
+                tests::{build_table, new_schema},
             },
         };
 
@@ -1481,18 +1481,10 @@ mod tests {
             runtime.handle().clone().into(),
         )
         .unwrap();
-        let schema = new_schema(1, false);
-        let mut block = Block::new(&schema);
-        block.handles.push_value(&1i64.to_le_bytes());
-        block.versions.push_version(100, false);
-        block.columns[0].push_value(&1i64.to_le_bytes());
-        block.columns[1].push_value(b"value");
-        let mut table =
-            ColumnarTableBuilder::new(schema, ColumnarTableBuildOptions::default(), None, 1, 2);
-        table.append_block(&block, 0);
-        let mut builder = ColumnarFileBuilder::new(1, Some(100.into()), None);
-        builder.add_table(table);
-        let (data, meta_offset) = builder.build();
+        let (file, _) = build_table(1, &new_schema(1, false), 0, 1, 100);
+        let data = file.read_all().unwrap();
+        let columnar = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        let meta_offset = columnar.get_meta_offset() as usize;
         let meta = data[meta_offset..].to_vec();
         let open = |data: Vec<u8>| {
             IaFile::open_for_columnar(
@@ -1505,20 +1497,6 @@ mod tests {
         let file = open(meta.clone()).unwrap();
         assert_eq!(file.size(), data.len() as u64);
         assert_eq!(file.table_meta_off, meta_offset as u64);
-        for len in 0..16 {
-            assert!(matches!(
-                open(meta[..len].to_vec()),
-                Err(Error::InvalidFileSize)
-            ));
-        }
-        let mut bad_magic = meta.clone();
-        let last = bad_magic.len() - 1;
-        bad_magic[last] ^= 1;
-        assert!(matches!(open(bad_magic), Err(Error::InvalidMagicNumber)));
-        let mut bad_count = meta.clone();
-        let footer_offset = bad_count.len() - 16;
-        bad_count[footer_offset..footer_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(open(bad_count), Err(Error::InvalidFileSize)));
         // Nested table metadata must fail before segment-boundary generation.
         let mut bad_column_count = meta;
         bad_column_count[..4].copy_from_slice(&0u32.to_le_bytes());

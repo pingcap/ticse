@@ -1169,31 +1169,24 @@ Why:
 - Columnar file properties persist `origin_fid`, the file ID used to derive
   encrypted pack IVs. Readers fall back to the current physical file ID for
   legacy files that predate this property.
-- Special columns exist for handle and MVCC version. Version metadata and
+- Integer primary-key handles retain their schema column IDs; synthetic handles
+  use `-1`. Special columns exist for handle and MVCC version. Version metadata and
   buffers retain ID `-1024`; read projections, predicates and FFI also accept
   TiDB's commit timestamp ID `-5`. Both IDs resolve to the dedicated version
   slot, never a regular/default-valued column, and disable pack clean read.
 - L2 pack min-max indexes include the unsigned MVCC commit timestamp column,
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
-- Metadata section maps tables and columns to pack offsets. Footer, offset-table,
-  property, and nested table metadata parsing is fallible, including IA tails.
-  Validate lengths before IO/allocation and propagate errors through readers;
-  never unwrap a metadata cache load. Individual encoded metadata regions and
-  decompressed index packs are limited to 64 MiB to bound untrusted allocations;
-  each table shares one 64 MiB budget for encoded metadata, column descriptors,
-  and decompression. Fixed-width columns align packs with the handle column;
-  variable-width columns may have different pack boundaries but equal row counts.
-- Each data pack is limited to 256 MiB both on disk and after decompression,
-  independently of the 64 MiB metadata budget. This accommodates the supported
-  128 MiB Raft entries plus soft pack-target overshoot and encoding overhead.
-  Check lengths before allocating or reading, and propagate CRC, codec and
-  buffer-framing errors. Pack offsets only declare row counts: compare each
-  decoded pack's actual rows with its metadata interval before positioning a
-  normal or late-read cursor. Reject cursor bounds violations as errors.
-- Installation and compaction that relies on LSM levels must load files through
-  `ColumnarFile::open_for_level`: L0/L1 require `snap_ver` for version ordering,
-  including on cache hits. L2 may omit it; generic `open` cannot require it.
+- File and nested table metadata, including IA tails, must be validated before
+  IO/allocation and loaded fallibly through the metadata cache. Each table has
+  a shared 64 MiB budget for encoded metadata, descriptors and decompression.
+- Data packs allow 256 MiB encoded/decoded, accommodating supported 128 MiB
+  Raft entries plus soft pack-target overshoot and framing. Decoded row counts
+  must match metadata before a reader positions its cursor. Fixed-width packs
+  align with handle packs; variable-width packs may use different boundaries
+  but must have equal total row counts.
+- Load level-dependent files through `ColumnarFile::open_for_level`: L0/L1
+  require `snap_ver` for ordering, including on cache hits; L2 may omit it.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
   back to the normal handle/version path.

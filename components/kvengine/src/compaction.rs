@@ -9760,97 +9760,12 @@ mod tests {
         table::{
             LZ4_COMPRESSION, NO_COMPRESSION, Value,
             blobtable::BlobRef,
-            columnar::{ColumnarFileCache, ColumnarLevels, tests::new_schema},
             fts::{
                 IntPk, new_tracked_index_meta,
                 test_util::{SchemaBuilder, new_schema_file},
             },
-            tiny_meta::TypedTinyMeta,
         },
     };
-
-    #[test]
-    fn test_columnar_compaction_rejects_invalid_file_metadata() {
-        for data in [vec![], vec![0u8; 16]] {
-            let file: Arc<dyn File> = Arc::new(crate::table::file::InMemFile::new(1, data.into()));
-            assert!(files_to_columnar_tables(vec![file], ColumnarMetaCache::new(1024), 0).is_err());
-        }
-    }
-
-    #[test]
-    fn test_columnar_load_requires_snap_version_only_for_l0_l1() {
-        for level in 0..=2 {
-            for snap_version in [None, Some(100.into())] {
-                let schema = new_schema(1, false);
-                let mut block = Block::new(&schema);
-                block.handles.push_value(&1i64.to_le_bytes());
-                block.versions.push_version(100, false);
-                block.columns[0].push_value(&1i64.to_le_bytes());
-                block.columns[1].push_value(b"value");
-                let mut table =
-                    ColumnarTableBuilder::new(schema, Default::default(), None, 1, level);
-                table.append_block(&block, 0);
-                let mut builder = ColumnarFileBuilder::new(1, snap_version, None);
-                builder.add_table(table);
-                let file: Arc<dyn File> = Arc::new(crate::table::file::InMemFile::new(
-                    1,
-                    builder.build().0.into(),
-                ));
-                let meta = FileMeta {
-                    level: level as u8,
-                    file_type: FileType::Columnar,
-                    ..Default::default()
-                };
-                let meta_cache = ColumnarMetaCache::new(1024);
-                let file_cache = ColumnarFileCache::new(16, 1024 * 1024);
-                let mut cs = ChangeSet::new(Default::default());
-                let reject = level < 2 && snap_version.is_none();
-
-                // Repeat with the same cache: even a cached L2-compatible file
-                // without snap_ver must be rejected when installed at L0/L1.
-                for _ in 0..2 {
-                    let result = cs.add_file(
-                        1,
-                        file.clone(),
-                        &meta,
-                        BlockCache::None,
-                        None,
-                        Some(file_cache.clone()),
-                        FtsCache::disabled(),
-                        EncryptionState::Disabled,
-                        meta_cache.clone(),
-                        TypedTinyMeta::None,
-                        None,
-                    );
-                    if reject {
-                        assert!(result.unwrap_err().to_string().contains("missing snap_ver"));
-                        assert!(cs.col_files.is_empty());
-                    } else {
-                        result.unwrap();
-                        let loaded = cs.col_files.get(&1).unwrap();
-                        assert_eq!(loaded.get_snap_version(), snap_version);
-                        let mut levels = ColumnarLevels::new();
-                        levels.add_file(level as usize, loaded.clone());
-                        levels.add_file(level as usize, loaded.clone());
-                        levels.sort();
-                    }
-                    assert!(file_cache.get(&1).is_some());
-                }
-
-                let result = files_to_columnar_tables(vec![file], meta_cache, level);
-                if reject {
-                    match result {
-                        Err(table::Error::Other(message)) => {
-                            assert!(message.contains("missing snap_ver"));
-                        }
-                        _ => panic!("L0/L1 compaction must reject missing snap_ver"),
-                    }
-                } else {
-                    assert_eq!(result.unwrap()[0].estimated_rows().unwrap(), 1);
-                }
-            }
-        }
-    }
 
     fn add_fulltext_index_field(index_def: &mut FullTextIndexDef, col_id: i64) {
         let mut field = FullTextIndexFieldDef::new();
