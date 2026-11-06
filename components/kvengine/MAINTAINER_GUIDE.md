@@ -1765,6 +1765,9 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- Each S3 runtime sizes its worker pool at construction as
+  `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
+  cgroup limits, and `TIKV_CPU_CORES_QUOTA` constrain the calculation.
 - An empty S3 endpoint selects `https://s3.<region>.amazonaws.com`; explicit
   HTTP and schemeless custom endpoints retain their existing HTTP behavior.
   AWS buckets containing dots use path-style HTTPS requests because the S3

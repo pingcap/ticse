@@ -35,7 +35,7 @@ use tikv_util::{
     box_join_err,
     config::ReadableSize,
     errors::BoxError,
-    sys::thread::ThreadBuildWrapper,
+    sys::{SysQuota, thread::ThreadBuildWrapper},
     time::{Instant, Limiter},
 };
 use tokio::runtime::Runtime;
@@ -76,6 +76,12 @@ pub const COS_STORAGE_CLASS_ARCHIVE: &str = "MAZ_ARCHIVE";
 pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING";
 
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
+
+/// Assigns one S3 runtime worker per five available CPU cores, with a minimum
+/// of two.
+fn s3_runtime_worker_threads(cpu_cores: f64) -> usize {
+    (cpu_cores as usize / 5).max(2)
+}
 const GCS_DOMAIN_STRING: &str = "storage.googleapis.com";
 const GCS_DELETED_METADATA_HEADER: &str = "x-goog-meta-deleted";
 const S3_CHECKSUM_ALGORITHM_CRC32: &str = "CRC32";
@@ -506,7 +512,7 @@ impl S3FsCore {
         read_only: bool,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(s3_runtime_worker_threads(SysQuota::cpu_cores_quota()))
             .enable_all()
             .thread_name("s3-client")
             .with_sys_hooks()
@@ -3077,6 +3083,24 @@ mod tests {
             sstable::new_filename,
         },
     };
+
+    #[test]
+    fn test_s3_runtime_workers_scale_with_available_cpu_cores() {
+        for (cpu_cores, expected_threads) in [
+            (0.5, 2),
+            (1.0, 2),
+            (8.0, 2),
+            (10.0, 2),
+            (14.9, 2),
+            (15.0, 3),
+            (16.0, 3),
+            (31.9, 6),
+            (32.0, 6),
+            (64.0, 12),
+        ] {
+            assert_eq!(s3_runtime_worker_threads(cpu_cores), expected_threads);
+        }
+    }
 
     #[test]
     fn test_s3_endpoint_defaults_to_https_and_preserves_custom_endpoints() {
