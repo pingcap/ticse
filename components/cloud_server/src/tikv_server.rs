@@ -53,6 +53,7 @@ use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_ob
 use pd_client::{
     INVALID_ID, PdClient, RpcClient,
     keyspace::init_keyspace_manager,
+    keyspace_config::KeyspaceConfigWatcher,
     metrics::{init_keyspace_size_metric, init_store_size_metric, store_size_gauge_vec},
     pd_control::PdControl,
 };
@@ -401,6 +402,10 @@ impl TikvServer {
         let background_worker = WorkerBuilder::new("background")
             .thread_count(thread_count)
             .create();
+        // The one keyspace config watcher of this TiKV. Components that read
+        // keyspace config take it from here instead of watching PD themselves.
+        background_worker
+            .spawn_async_task(Arc::new(KeyspaceConfigWatcher::default()).run(pd_client.clone()));
 
         let resolver =
             resolve::new_resolver(Arc::clone(&pd_client), &background_worker, router.clone());
