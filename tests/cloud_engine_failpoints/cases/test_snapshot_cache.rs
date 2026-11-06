@@ -279,7 +279,6 @@ fn check_snapshot_cache_rejects_resolve(crossbeam: bool, race: SnapshotRace) {
         ia_ctx: IaCtx::Disabled(engine.transition_limiter()),
         prepare_type: PrepareType::SstOnly,
         read_columnar: false,
-        prepare_on_caller: false,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
         encryption_key_manager: engine.get_encryption_key_manager(),
