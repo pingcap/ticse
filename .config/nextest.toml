@@ -3,8 +3,6 @@
 unsafe-recover-clear = { max-threads = 1 }
 
 [profile.ci]
-# Bound concurrent cluster fixtures as the unit package selection grows.
-test-threads = 16
 retries = 3
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 3 } # Timeout 3m.
@@ -28,7 +26,6 @@ slow-timeout = { period = "60s", terminate-after = 15 } # Timeout 15m.
 failure-output = "final"
 
 [profile.coverage]
-test-threads = 16
 retries = 5
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 3 } # Timeout 3m.
