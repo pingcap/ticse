@@ -383,6 +383,7 @@ mod tests {
         time::Duration,
     };
 
+    use futures::FutureExt;
     use tikv_util::sys::SysQuota;
 
     use crate::worker_limiter::{
@@ -462,6 +463,71 @@ mod tests {
         config.keyspace_concurrency_factor = config.global_concurrency_factor;
         config.validate_with_cpu_quota(1.0).unwrap();
         assert!(config.validate_with_cpu_quota(f64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_worker_limiter_acquisition_cancellation_restores_waiting_and_permits() {
+        for waiting_keyspace in [1, 3] {
+            let quota = SysQuota::cpu_cores_quota();
+            let limiter = WorkerLimiter::new(
+                4.5 / quota,
+                2.5 / quota,
+                1.0,
+                Duration::from_secs(10),
+                8,
+                WorkerType::Coprocessor,
+            );
+            let mut holders = Vec::new();
+            for keyspace_id in [1, 1, 2, 2] {
+                holders.push(
+                    limiter
+                        .acquire_permit(keyspace_id)
+                        .now_or_never()
+                        .flatten()
+                        .expect("configured capacity must be immediately available"),
+                );
+            }
+
+            // Keyspace 1 waits at the first gate; keyspace 3 owns a partial
+            // permit while waiting at the global gate.
+            let mut waiter = Box::pin(limiter.acquire_permit(waiting_keyspace));
+            assert!(futures::poll!(&mut waiter).is_pending());
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 1);
+            let semaphore = limiter.keyspace_semaphores.get(&waiting_keyspace).unwrap();
+            let expected = if waiting_keyspace == 1 { 0 } else { 1 };
+            assert_eq!(semaphore.available_permits(), expected);
+            drop(semaphore);
+
+            // Dropping the acquisition future must immediately release waiting
+            // accounting and any partial permit.
+            drop(waiter);
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+            let expected = if waiting_keyspace == 1 { 0 } else { 2 };
+            assert_eq!(
+                limiter
+                    .keyspace_semaphores
+                    .get(&waiting_keyspace)
+                    .unwrap()
+                    .available_permits(),
+                expected
+            );
+            assert_eq!(limiter.global_semaphore.available_permits(), 0);
+            holders.clear();
+            assert_eq!(limiter.global_semaphore.available_permits(), 4);
+            for semaphore in limiter.keyspace_semaphores.iter() {
+                assert_eq!(semaphore.available_permits(), 2);
+            }
+
+            // Recovery also exercises the queue bound's internal accounting.
+            for keyspace_id in [waiting_keyspace, waiting_keyspace, 2, 2] {
+                let mut acquire = Box::pin(limiter.acquire_permit(keyspace_id));
+                match futures::poll!(&mut acquire) {
+                    std::task::Poll::Ready(Some(permit)) => holders.push(permit),
+                    _ => panic!("cancelled acquisition must leave full capacity available"),
+                }
+            }
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]

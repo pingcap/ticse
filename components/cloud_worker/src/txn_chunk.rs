@@ -305,7 +305,7 @@ mod tests {
 
     use bytes::{Buf, BufMut};
     use cloud_encryption::EncryptionState;
-    use futures::{StreamExt, executor::block_on};
+    use futures::{FutureExt, StreamExt, executor::block_on};
     use http::Method;
     use kvengine::{
         GLOBAL_SHARD_END_KEY, Iterator, UserMeta, dfs,
@@ -316,9 +316,78 @@ mod tests {
         },
     };
 
-    use crate::txn_chunk::{
-        CreateTxnChunkResp, KeyspaceInfo, TARGET_BLOCK_SIZE_DEF, create_txn_chunk,
+    use crate::{
+        txn_chunk::{CreateTxnChunkResp, KeyspaceInfo, TARGET_BLOCK_SIZE_DEF, create_txn_chunk},
+        worker_limiter::{WorkerLimiter, WorkerType},
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn test_txn_chunk_permit_deadline_covers_keyspace_and_global_waits() {
+        use std::{task::Poll, time::Duration};
+
+        use tikv_util::sys::SysQuota;
+
+        let quota = SysQuota::cpu_cores_quota();
+        let limiter = WorkerLimiter::new(
+            4.5 / quota,
+            2.5 / quota,
+            1.0,
+            Duration::from_secs(10),
+            8,
+            WorkerType::TxnChunk,
+        );
+        let acquire = |keyspace_id| {
+            limiter
+                .acquire_permit(keyspace_id)
+                .now_or_never()
+                .flatten()
+                .expect("configured capacity must be immediately available")
+        };
+        let first = acquire(1);
+        let second = acquire(1);
+        let third = acquire(2);
+        let fourth = acquire(2);
+
+        // Queue a global waiter first, so it takes the next released global slot.
+        let mut global_waiter = Box::pin(limiter.acquire_permit(3));
+        assert!(futures::poll!(&mut global_waiter).is_pending());
+        let start = tokio::time::Instant::now();
+        let mut waiter = Box::pin(super::acquire_permit(&limiter, 1));
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        // The txn request spends six seconds waiting for its keyspace permit.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        drop(first);
+        let global_holder = match futures::poll!(&mut global_waiter) {
+            Poll::Ready(Some(permit)) => permit,
+            _ => panic!("the earlier global waiter must receive the released slot"),
+        };
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        // Its global wait gets only the remaining four seconds, not a new timeout.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let response = match futures::poll!(&mut waiter) {
+            Poll::Ready(Err(response)) => response,
+            _ => panic!("the original deadline must cover both semaphore waits"),
+        };
+        assert_eq!(tokio::time::Instant::now() - start, Duration::from_secs(10));
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+            "wait_timeout"
+        );
+        drop((second, third, fourth, global_holder));
+
+        // Both keyspace slots and all global slots must be usable after timeout.
+        let mut recovered = Vec::new();
+        for keyspace_id in [1, 1, 3, 3] {
+            let mut acquire = Box::pin(limiter.acquire_permit(keyspace_id));
+            match futures::poll!(&mut acquire) {
+                Poll::Ready(Some(permit)) => recovered.push(permit),
+                _ => panic!("timeout must return every partially acquired permit"),
+            }
+        }
+    }
 
     fn txn_chunk_format_version(chunk_data: &[u8]) -> u16 {
         // Footer layout:

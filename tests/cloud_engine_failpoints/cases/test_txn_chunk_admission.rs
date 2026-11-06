@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use cloud_worker::CloudWorker;
+use cloud_worker::{CloudWorker, WorkerType};
 use http::StatusCode;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -47,6 +47,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_limits(2, 1, Duration::from_millis(500))
+    }
+
+    fn with_limits(global_capacity: usize, queue_size: usize, timeout: Duration) -> Self {
         test_util::init_log_for_test();
         let (temp, oss, dfs_config) = prepare_dfs("txn-chunk-admission");
         let pd = PdWrapper::new_test(1, &SecurityConfig::default(), None);
@@ -56,7 +60,7 @@ impl Fixture {
         .pd(pd)
         .build();
         cluster.wait_region_replicated(&[], 1);
-        cluster.new_client().split_keyspace(1);
+        cluster.new_client().split_keyspaces([1, 2, 3]);
         let mut options = TikvWorkerOptions {
             register: false,
             ..Default::default()
@@ -69,11 +73,16 @@ impl Fixture {
             .next()
             .unwrap()
             .clone();
-        config.txn_chunk_limiter.global_concurrency_factor = 2.5 / SysQuota::cpu_cores_quota();
-        config.txn_chunk_limiter.keyspace_concurrency_factor =
-            config.txn_chunk_limiter.global_concurrency_factor;
-        config.txn_chunk_limiter.max_queue_size = 1;
-        config.txn_chunk_limiter.wait_timeout = ReadableDuration::millis(500);
+        let two_permits = 2.5 / SysQuota::cpu_cores_quota();
+        config.txn_chunk_limiter.global_concurrency_factor =
+            (global_capacity as f64 + 0.5) / SysQuota::cpu_cores_quota();
+        config.txn_chunk_limiter.keyspace_concurrency_factor = two_permits;
+        config.txn_chunk_limiter.max_queue_size = queue_size;
+        config.txn_chunk_limiter.wait_timeout = ReadableDuration(timeout);
+        config.coprocessor_limiter.global_concurrency_factor = two_permits;
+        config.coprocessor_limiter.keyspace_concurrency_factor = two_permits;
+        config.compaction_limiter.global_concurrency_factor = two_permits;
+        config.write_sst_limiter.global_concurrency_factor = two_permits;
         config.validate().unwrap();
         let addr = config.addr.clone();
         let mut worker = CloudWorker::new(config, None, 2, cluster.get_pure_pd_client());
@@ -117,12 +126,21 @@ impl Fixture {
     }
 
     fn post(&self, valid: bool) -> TcpStream {
-        let mut stream = self.connect("POST", "keyspace_id=1");
+        self.post_keyspace(1, valid)
+    }
+
+    fn post_keyspace(&self, keyspace_id: u32, valid: bool) -> TcpStream {
+        let mut stream = self.connect("POST", &format!("keyspace_id={keyspace_id}"));
         // CRC32 of an empty payload is zero; a nonzero CRC exercises error cleanup.
         self.runtime
             .block_on(stream.write_all(&[u8::from(!valid), 0, 0, 0]))
             .unwrap();
         stream
+    }
+
+    fn complete_upload(&self, mut stream: TcpStream) {
+        self.runtime.block_on(stream.write_all(&[0; 4])).unwrap();
+        self.response(stream, StatusCode::OK);
     }
 
     fn wait_for(&self, predicate: impl Fn() -> bool) {
@@ -175,6 +193,145 @@ fn rejected(reason: &str) -> f64 {
         "tikv_worker_upload_rejections_total",
         &[("endpoint", "txn_chunk"), ("reason", reason)],
     )
+}
+
+#[test]
+fn test_txn_chunk_keyspace_saturation_leaves_global_capacity_for_other_keyspaces() {
+    let fixture = Fixture::with_limits(4, 8, Duration::from_secs(10));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = reads.clone();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_txn_chunk_before_body_read", move || {
+            reads_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+    // Keyspace 1 is full, but two global slots remain available.
+    let first = fixture.connect("POST", "keyspace_id=1");
+    fixture.wait_for(|| reads.load(Ordering::SeqCst) == 1);
+    let second = fixture.connect("POST", "keyspace_id=1");
+    fixture.wait_for(|| reads.load(Ordering::SeqCst) == 2);
+    let waiter = fixture.connect("POST", "keyspace_id=1");
+    fixture.wait_for(|| waiting() == 1.0);
+
+    // A different real keyspace completes while keyspace 1 is still queued.
+    fixture.response(fixture.post_keyspace(2, true), StatusCode::OK);
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert_eq!(waiting(), 1.0);
+
+    // Releasing a keyspace slot admits its waiter and leaves all work drainable.
+    fixture.complete_upload(first);
+    fixture.wait_for(|| reads.load(Ordering::SeqCst) == 4);
+    fixture.complete_upload(second);
+    fixture.complete_upload(waiter);
+    assert_eq!(waiting(), 0.0);
+}
+
+#[test]
+fn test_txn_chunk_global_wait_timeout_releases_partial_keyspace_permits() {
+    let fixture = Fixture::with_limits(4, 8, Duration::from_secs(2));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let metadata = Arc::new(AtomicUsize::new(0));
+    let reads_cb = reads.clone();
+    let metadata_cb = metadata.clone();
+    let _guard = FailpointGuard::new()
+        .cfg_callback("worker_txn_chunk_before_body_read", move || {
+            reads_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .cfg_callback("worker_txn_chunk_before_keyspace_info", move || {
+            metadata_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+    // Fill global admission across keyspaces without consuming keyspace 3 slots.
+    let mut holders = Vec::new();
+    for keyspace_id in [1, 1, 2, 2] {
+        holders.push(fixture.connect("POST", &format!("keyspace_id={keyspace_id}")));
+        fixture.wait_for(|| reads.load(Ordering::SeqCst) == holders.len());
+    }
+    let timeout_before = rejected("wait_timeout");
+    let first_waiter = fixture.connect("POST", "keyspace_id=3");
+    fixture.wait_for(|| waiting() == 1.0);
+    let second_waiter = fixture.connect("POST", "keyspace_id=3");
+    fixture.wait_for(|| waiting() == 2.0);
+
+    // Both requests can own keyspace permits, but neither can start its body.
+    for waiter in [first_waiter, second_waiter] {
+        let response = fixture.response(waiter, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.contains("wait_timeout"));
+    }
+    assert_eq!(rejected("wait_timeout"), timeout_before + 2.0);
+    assert_eq!(waiting(), 0.0);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(metadata.load(Ordering::SeqCst), 0);
+    for holder in holders {
+        fixture.complete_upload(holder);
+    }
+
+    // Regain both keyspace 3 slots and every global slot, not just one permit.
+    let mut recovered = Vec::new();
+    for keyspace_id in [3, 3, 1, 1] {
+        recovered.push(fixture.connect("POST", &format!("keyspace_id={keyspace_id}")));
+        fixture.wait_for(|| reads.load(Ordering::SeqCst) == 4 + recovered.len());
+    }
+    assert_eq!(waiting(), 0.0);
+    for holder in recovered {
+        fixture.complete_upload(holder);
+    }
+}
+
+#[test]
+fn test_txn_chunk_admission_is_independent_of_other_worker_pools() {
+    let fixture = Fixture::new();
+    let worker = fixture.worker.as_ref().unwrap();
+    let other_pools = [
+        WorkerType::Coprocessor,
+        WorkerType::Compaction,
+        WorkerType::WriteSst,
+    ];
+    let acquire = |worker_type| {
+        fixture.runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                worker.acquire_worker_permit(worker_type, 1),
+            )
+            .await
+            .expect("independent pool must retain its capacity")
+            .unwrap()
+        })
+    };
+
+    // Hold all admission in unrelated live pools, not separately built limiters.
+    let mut permits = Vec::new();
+    for pool in other_pools {
+        permits.push(acquire(pool));
+        permits.push(acquire(pool));
+        let excess = worker.acquire_worker_permit(pool, 1);
+        tokio::pin!(excess);
+        fixture.runtime.block_on(async {
+            assert!(futures::poll!(&mut excess).is_pending());
+        });
+    }
+    fixture.response(fixture.post(true), StatusCode::OK);
+    permits.clear();
+
+    // Txn saturation must leave all unrelated admission available in return.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = reads.clone();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_txn_chunk_before_body_read", move || {
+            reads_cb.fetch_add(1, Ordering::SeqCst);
+        });
+    let first = fixture.connect("POST", "keyspace_id=1");
+    fixture.wait_for(|| reads.load(Ordering::SeqCst) == 1);
+    let second = fixture.connect("POST", "keyspace_id=1");
+    fixture.wait_for(|| reads.load(Ordering::SeqCst) == 2);
+    for pool in other_pools {
+        permits.push(acquire(pool));
+        permits.push(acquire(pool));
+    }
+    fixture.complete_upload(first);
+    fixture.complete_upload(second);
+    drop(permits);
+    fixture.response(fixture.post(true), StatusCode::OK);
 }
 
 #[test]

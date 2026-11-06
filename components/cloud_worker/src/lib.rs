@@ -81,6 +81,10 @@ use tikv_util::{
 };
 use tokio::sync::oneshot;
 pub use txn_chunk::CreateTxnChunkResp;
+#[cfg(not(feature = "testexport"))]
+use worker_limiter::WorkerType;
+#[cfg(feature = "testexport")]
+pub use worker_limiter::WorkerType;
 
 use crate::{
     common::{Running, RunningController},
@@ -91,7 +95,7 @@ use crate::{
     txn_chunk::TxnChunkHandler,
     worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, TxnChunkLimiterConfig, WorkerLimiter,
-        WorkerType, WriteSstLimiterConfig,
+        WriteSstLimiterConfig,
     },
     worker_scaler::{
         LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV, WorkerScaler, WorkerScalerConfig,
@@ -860,6 +864,23 @@ impl CloudWorker {
         }
         // Final shutdown sequence for all background tasks (centralized macro)
         shutdown_runtimes!(self.hyper_runtime, self.thread_pool);
+    }
+
+    #[cfg(feature = "testexport")]
+    /// Acquire admission from this worker's live pool for isolation tests.
+    pub async fn acquire_worker_permit(
+        &self,
+        worker_type: WorkerType,
+        keyspace_id: u32,
+    ) -> Option<worker_limiter::Permit> {
+        let ctx = self.ctx.as_ref().expect("worker has not started");
+        let limiter = match worker_type {
+            WorkerType::Coprocessor => &ctx.coprocessor_limiter,
+            WorkerType::Compaction => &ctx.compaction_limiter,
+            WorkerType::WriteSst => &ctx.write_sst_manager.limiter,
+            WorkerType::TxnChunk => &ctx.txn_chunk_limiter,
+        };
+        limiter.acquire_permit(keyspace_id).await
     }
 
     #[cfg(feature = "testexport")]
