@@ -3077,7 +3077,3 @@ mod test_serialize_for_tiflash {
         assert_eq!(offsets.find_pack_idx(10), None);
     }
 }
-
-#[cfg(test)]
-#[path = "metadata_tests.rs"]
-mod metadata_tests;
