@@ -888,6 +888,34 @@ Why this matters.
 - Ensures consistent latency and failure metrics.
 - Minimizes per method boilerplate using macros.
 
+### Transaction RPC compatibility
+Transaction RPCs carry a caller declaration in `Context`. By default, the
+executing node checks the binary-wide supported range before any transaction
+work; a rejected request returns a structured region error and no partial
+response payload.
+
+`server.enable-txn-protocol-admission` defaults to true and can be changed
+online as an emergency escape hatch. Disabling it bypasses global version
+rejection while retaining caller audit, bypass metrics, and rate-limited
+warnings. Invalid-request validation and shared-lock feature enforcement
+remain active.
+
+Shared-lock wrappers require a declaration that supports them. The
+`storage.allow-legacy-shared-lock-declaration` setting is a restart-only,
+version-zero-only migration exemption: it never widens global admission and it
+does not treat a legacy caller as shared-lock capable. It must be disabled
+after callers have upgraded.
+
+Forwarding preserves the original Context. The executing node applies its own
+admission setting and startup-fixed shared-lock policy.
+
+BatchCommands checks each request before it enters GET coalescing; one rejected
+request must not affect other request IDs on the stream. Async ResolveLock may
+acknowledge successful admission before background execution. Its background
+work preserves the declaration and normalized origin, and treats an
+incompatible shared-lock result as a failed execution rather than reporting
+completion.
+
 Thread load tracking.
 - KvService receives a ThreadLoadPool used to record gRPC thread load.
 - The load signal is used to report system pressure and guide batching.

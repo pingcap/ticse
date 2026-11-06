@@ -4,12 +4,12 @@
 use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
-    Snapshot, Statistics,
+    Snapshot,
     mvcc::SnapshotReader,
     txn::{
         ProcessResult, Result,
         commands::{
-            Command, CommandExt, ReadCommand, TypedCommand, find_mvcc_infos_by_key,
+            Command, CommandExt, ReadCommand, ReadContext, TypedCommand, find_mvcc_infos_by_key,
             find_mvcc_infos_by_key_async,
         },
     },
@@ -41,10 +41,10 @@ impl CommandExt for MvccByKey {
 #[maybe_async::async_trait]
 impl<S: Snapshot + 'static> ReadCommand<S> for MvccByKey {
     #[maybe_async]
-    async fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult> {
+    async fn process_read(self, snapshot: S, context: ReadContext<'_>) -> Result<ProcessResult> {
         let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
         let result = find_mvcc_infos_by_key(&mut reader, &self.key, TimeStamp::max()).await;
-        statistics.add(&reader.take_statistics());
+        context.statistics.add(&reader.take_statistics());
         let (lock, writes, values) = result?;
         Ok(ProcessResult::MvccKey {
             mvcc: MvccInfo {

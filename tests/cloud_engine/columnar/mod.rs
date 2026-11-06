@@ -74,6 +74,7 @@ use tidb_query_datatype::{
     },
     expr::EvalContext,
 };
+use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK;
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
@@ -990,6 +991,7 @@ fn test_dump_snapshot_skips_shared_lock_wrapper() {
     );
 
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let eval_ctx = Mutex::new(EvalContext::default());
     client.put_kv(
         0..100,

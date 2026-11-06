@@ -91,6 +91,21 @@ async fn check_command_batch_reschedule_async(completed_keys: usize) {
     }
 }
 
+/// Converts a shared-lock declaration rejection into the transaction error
+/// hierarchy used by command execution.
+pub(crate) fn validate_shared_lock_declaration(
+    txn_protocol_guard: crate::storage::txn_protocol::TxnProtocolGuard,
+) -> Result<()> {
+    txn_protocol_guard
+        .require_shared_lock()
+        .map_err(|err| {
+            crate::storage::mvcc::Error::from(
+                crate::storage::mvcc::ErrorInner::IncompatibleRequest(err),
+            )
+        })
+        .map_err(crate::storage::txn::Error::from)
+}
+
 /// Store Transaction scheduler commands.
 ///
 /// Learn more about our transaction system at
@@ -647,9 +662,27 @@ pub struct WriteContext<'a, L: LockManager> {
     pub extra_op: ExtraOp,
     /// EXTRA_CF scan mode captured when the scheduler starts this command.
     pub extra_cf_scan_mode: crate::storage::config::ExtraCfScanMode,
+    /// Startup-fixed feature policy of the executing scheduler instance.
+    pub txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy,
     pub statistics: &'a mut Statistics,
     pub async_apply_prewrite: bool,
     pub txn_status_cache: &'a TxnStatusCache,
+}
+
+pub struct ReadContext<'a> {
+    pub statistics: &'a mut Statistics,
+    /// Startup-fixed feature policy of the executing scheduler instance.
+    pub txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy,
+}
+
+impl<'a> ReadContext<'a> {
+    /// Creates the strict execution context used by direct command tests.
+    pub fn strict(statistics: &'a mut Statistics) -> Self {
+        Self {
+            statistics,
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
+        }
+    }
 }
 
 pub struct ReaderWithStats<'a, S: Snapshot> {
@@ -740,14 +773,14 @@ impl Command {
     pub(super) async fn process_read<S: Snapshot + 'static>(
         self,
         snapshot: S,
-        statistics: &mut Statistics,
+        context: ReadContext<'_>,
     ) -> Result<ProcessResult> {
         match self {
-            Command::ResolveLockReadPhase(t) => t.process_read(snapshot, statistics).await,
-            Command::ResolveLockAsync(t) => t.process_read(snapshot, statistics).await,
-            Command::MvccByKey(t) => t.process_read(snapshot, statistics).await,
-            Command::MvccByStartTs(t) => t.process_read(snapshot, statistics).await,
-            Command::PessimisticRollbackReadPhase(t) => t.process_read(snapshot, statistics).await,
+            Command::ResolveLockReadPhase(t) => t.process_read(snapshot, context).await,
+            Command::ResolveLockAsync(t) => t.process_read(snapshot, context).await,
+            Command::MvccByKey(t) => t.process_read(snapshot, context).await,
+            Command::MvccByStartTs(t) => t.process_read(snapshot, context).await,
+            Command::PessimisticRollbackReadPhase(t) => t.process_read(snapshot, context).await,
             _ => panic!("unsupported read command"),
         }
     }
@@ -858,17 +891,17 @@ impl Debug for Command {
 #[maybe_async::async_trait]
 pub trait ReadCommand<S: Snapshot>: CommandExt {
     #[maybe_async]
-    async fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult>;
+    async fn process_read(self, snapshot: S, context: ReadContext<'_>) -> Result<ProcessResult>;
 }
 
 #[macro_export]
 macro_rules! command_process_read {
-    ($cmd:expr, $snapshot:expr, $statistics:expr) => {{
+    ($cmd:expr, $snapshot:expr, $context:expr) => {{
         // Local snapshots still need the async path to reach cooperative safe points.
         if $snapshot.is_sync() && !tikv_util::cooperative_safe_points_active() {
-            $cmd.process_read($snapshot, $statistics)
+            $cmd.process_read($snapshot, $context)
         } else {
-            $cmd.process_read_async($snapshot, $statistics).await
+            $cmd.process_read_async($snapshot, $context).await
         }
     }};
 }
@@ -1013,7 +1046,12 @@ mod fairness_tests {
                 let snapshot = snapshot.clone();
                 let mut future = Box::pin(async {
                     let mut statistics = Default::default();
-                    command_process_read!(cmd, snapshot, &mut statistics)
+                    let context = super::ReadContext {
+                        statistics: &mut statistics,
+                        txn_protocol_policy:
+                            crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
+                    };
+                    command_process_read!(cmd, snapshot, context)
                 });
                 let waker = noop_waker();
                 let mut cx = Context::from_waker(&waker);
@@ -1097,6 +1135,7 @@ pub mod test_util {
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1238,6 +1277,7 @@ pub mod test_util {
             concurrency_manager,
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1264,6 +1304,7 @@ pub mod test_util {
             concurrency_manager,
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),

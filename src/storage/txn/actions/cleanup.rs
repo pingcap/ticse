@@ -72,6 +72,7 @@ pub async fn cleanup<S: Snapshot>(
                     .expect("shared lock entry must exist for current txn");
                 let expire_time = lock.ts.physical() + lock.ttl;
                 if expire_time >= current_ts.physical() {
+                    reader.validate_shared_lock_declaration()?;
                     return Err(ErrorInner::KeyIsLocked(
                         shared_locks.into_lock_info(key.into_raw()?),
                     )
@@ -383,6 +384,35 @@ pub mod tests {
         must_succeed(&mut engine, key, 20, 0);
         must_unlocked_from_cloud(&mut engine, key);
         must_get_rollback_ts(&mut engine, key, 20);
+    }
+
+    #[test]
+    fn test_cleanup_without_ttl_check_allows_legacy_shared_lock_declaration() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let key = b"k-shared-cleanup-legacy";
+        write_shared_prewrite_locks(&engine, key, b"primary", &[10]);
+
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(crate::storage::txn_protocol::TXN_PROTOCOL_VERSION_LEGACY + 1);
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new(TimeStamp::zero()));
+        let mut reader = SnapshotReader::new_with_ctx(10.into(), snapshot, &ctx);
+        cleanup(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            TimeStamp::zero(),
+            false,
+        )
+        .unwrap();
+
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
+        assert!(shared_lock_lifecycle);
+        let mut data = WriteData::from_modifies(txn.into_modifies());
+        data.extra.req_type = ReqType::Rollback;
+        data.set_shared_lock_lifecycle(shared_lock_lifecycle);
+        write(&engine, &ctx, data);
+        must_unlocked_from_cloud(&mut engine, key);
     }
 
     #[test]

@@ -34,6 +34,9 @@ use pd_client::{
 use rand::prelude::*;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
+use tikv::storage::txn_protocol::{
+    TXN_PROTOCOL_VERSION_LEGACY, TXN_PROTOCOL_VERSION_MAX, TXN_PROTOCOL_VERSION_SHARED_LOCK,
+};
 use tikv_client::TimestampExt;
 use tikv_util::{
     codec::bytes::encode_bytes, config::ReadableDuration, info, store::new_learner_peer,
@@ -125,6 +128,82 @@ fn it_works() {
         .unwrap();
     client.verify_data_with_ref_store();
 
+    cluster.stop();
+}
+
+#[test]
+fn test_txn_protocol_version_propagates_to_lock_resolver() {
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+
+    assert_eq!(client.txn_protocol_version, TXN_PROTOCOL_VERSION_LEGACY);
+    assert_eq!(
+        client
+            .lock_resolver
+            .as_ref()
+            .unwrap()
+            .txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_LEGACY
+    );
+
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    assert_eq!(
+        client.txn_protocol_version,
+        TXN_PROTOCOL_VERSION_SHARED_LOCK
+    );
+    assert_eq!(
+        client
+            .lock_resolver
+            .as_ref()
+            .unwrap()
+            .txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_SHARED_LOCK
+    );
+
+    let cloned = client.clone();
+    assert_eq!(
+        cloned
+            .lock_resolver
+            .as_ref()
+            .unwrap()
+            .txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_SHARED_LOCK
+    );
+
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_LEGACY);
+    assert_eq!(client.txn_protocol_version, TXN_PROTOCOL_VERSION_LEGACY);
+    assert_eq!(
+        client
+            .lock_resolver
+            .as_ref()
+            .unwrap()
+            .txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_LEGACY
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_store_registers_txn_protocol_range_on_bootstrap_and_restart() {
+    let node_id = alloc_node_id_vec(1)[0];
+    let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let store_id = cluster.get_store_id(node_id);
+    let pd_client = cluster.get_pd_client();
+
+    let assert_range = || {
+        let store = pd_client.get_store(store_id).unwrap();
+        assert!(store.has_txn_protocol_version_range(), "store {store:?}");
+        let range = store.get_txn_protocol_version_range();
+        assert_eq!(range.get_min(), TXN_PROTOCOL_VERSION_LEGACY);
+        assert_eq!(range.get_max(), TXN_PROTOCOL_VERSION_MAX);
+    };
+    assert_range();
+
+    cluster.restart_node(node_id, Duration::ZERO, false, |_, _| {});
+    assert_range();
     cluster.stop();
 }
 

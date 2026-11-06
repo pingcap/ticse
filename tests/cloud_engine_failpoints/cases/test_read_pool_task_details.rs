@@ -4,11 +4,12 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use api_version::ApiV2;
 use futures::{SinkExt, StreamExt, executor::block_on};
-use grpcio::WriteFlags;
+use grpcio::{CallOption, WriteFlags};
 use kvproto::{
     coprocessor::{KeyRange, Request as CopRequest, Response as CopResponse, StoreBatchTask},
     kvrpcpb::{
@@ -25,6 +26,10 @@ use tikv::{
     read_pool::test_util::{
         PoolTaskMetricsSyncObserverGuard, SpawnIdMockGuard, set_pool_task_metrics_sync_observer,
         set_spawn_task_id_mock,
+    },
+    storage::txn_protocol::{
+        TXN_PROTOCOL_VERSION_LEGACY, TXN_PROTOCOL_VERSION_MAX, TXN_PROTOCOL_VERSION_MIN,
+        TXN_PROTOCOL_VERSION_SHARED_LOCK,
     },
 };
 use tipb::{AnalyzeColumnsReq, AnalyzeReq, AnalyzeType};
@@ -373,9 +378,11 @@ fn send_batch_commands(
     store_id: u64,
     requests: Vec<(u64, BatchCommandsRequestRequest)>,
 ) -> HashMap<u64, BatchCommandsResponseResponse> {
-    let request_count = requests.len();
+    let request_ids = requests.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     let kv_client = client.get_kv_client(store_id);
-    let (mut sender, mut receiver) = kv_client.batch_commands().unwrap();
+    let (mut sender, mut receiver) = kv_client
+        .batch_commands_opt(CallOption::default().timeout(Duration::from_secs(10)))
+        .unwrap();
     let mut batch_request = BatchCommandsRequest::default();
     for (id, request) in requests {
         batch_request.mut_request_ids().push(id);
@@ -383,17 +390,40 @@ fn send_batch_commands(
     }
     block_on(sender.send((batch_request, WriteFlags::default()))).unwrap();
 
+    let responses = take_batch_responses(&mut receiver, &request_ids);
+    block_on(sender.close()).unwrap();
+    responses
+}
+
+fn take_batch_responses(
+    receiver: &mut grpcio::ClientDuplexReceiver<kvproto::tikvpb::BatchCommandsResponse>,
+    expected_ids: &[u64],
+) -> HashMap<u64, BatchCommandsResponseResponse> {
+    let expected_count = expected_ids.len();
+    let expected_ids = expected_ids.iter().copied().collect::<HashSet<_>>();
+    assert_eq!(
+        expected_ids.len(),
+        expected_count,
+        "duplicate expected response IDs"
+    );
+
     let mut responses = HashMap::new();
-    while responses.len() < request_count {
+    while responses.len() < expected_ids.len() {
         let mut batch_response = block_on(receiver.next())
             .expect("batch commands response stream ended early")
             .unwrap();
         let ids = batch_response.take_request_ids();
         let commands: Vec<_> = batch_response.take_responses().into();
         assert_eq!(ids.len(), commands.len());
-        responses.extend(ids.into_iter().zip(commands));
+        for (id, command) in ids.into_iter().zip(commands) {
+            assert!(expected_ids.contains(&id), "unexpected response ID {}", id);
+            assert!(
+                responses.insert(id, command).is_none(),
+                "duplicate response ID {}",
+                id
+            );
+        }
     }
-    block_on(sender.close()).unwrap();
     responses
 }
 
@@ -629,6 +659,136 @@ fn test_read_pool_task_details_match_their_requests() {
             response.get_get().get_exec_details_v2(),
         );
     }
+
+    // The failpoint forces the ReqBatcher path independent of read-pool load.
+    // An incompatible child is rejected before dispatch while the remaining
+    // normal-priority Gets share one KvBatchGetCommand task.
+    let protocol_batch_spawn_id = 1011;
+    let mut protocol_requests = Vec::new();
+    let mut protocol_identities = HashMap::new();
+    let mut protocol_spawn_targets = Vec::new();
+    for (id, txn_protocol_version) in [
+        (300, TXN_PROTOCOL_VERSION_LEGACY),
+        (301, TXN_PROTOCOL_VERSION_MAX + 1),
+        (302, TXN_PROTOCOL_VERSION_SHARED_LOCK),
+        (303, TXN_PROTOCOL_VERSION_SHARED_LOCK),
+    ] {
+        let key = test_key(format!("read-pool-task-details/txn-protocol-{id}").as_bytes());
+        let tag = [
+            tag_prefix.as_slice(),
+            format!("txn-protocol-{id}").as_bytes(),
+        ]
+        .concat();
+        let (mut context, region_id, store_id) =
+            tagged_context(&mut client, &key, &tag, CommandPri::Normal);
+        context.set_txn_protocol_version(txn_protocol_version);
+        assert_eq!(store_id, batch_command_store_id);
+        if txn_protocol_version <= TXN_PROTOCOL_VERSION_SHARED_LOCK {
+            protocol_spawn_targets.push((tag.clone(), region_id));
+            protocol_identities.insert(id, (tag, region_id));
+        }
+        protocol_requests.push((id, batch_commands_get(get_request(context, &key, read_ts))));
+    }
+    spawn_id_mock.expect(protocol_batch_spawn_id, protocol_spawn_targets);
+
+    let kv_client = client.get_kv_client(batch_command_store_id);
+    let (mut sender, mut receiver) = kv_client
+        .batch_commands_opt(CallOption::default().timeout(Duration::from_secs(10)))
+        .unwrap();
+    let mut request = BatchCommandsRequest::default();
+    for (id, command) in protocol_requests {
+        request.mut_request_ids().push(id);
+        request.mut_requests().push(command);
+    }
+    block_on(sender.send((request, WriteFlags::default()))).unwrap();
+
+    let mut responses = take_batch_responses(&mut receiver, &[300, 301, 302, 303]);
+    spawn_id_mock.assert_used(protocol_batch_spawn_id);
+    for (sync_sequence, id) in [300, 302, 303].iter().copied().enumerate() {
+        let response = responses.remove(&id).unwrap();
+        assert!(response.has_get(), "{:?}", response);
+        assert!(!response.get_get().has_region_error(), "{:?}", response);
+        let (tag, region_id) = protocol_identities.remove(&id).unwrap();
+        assert_pool_task_details(
+            &observed,
+            ExpectedPoolTaskSync {
+                spawn_id: protocol_batch_spawn_id,
+                tracker_sync_sequence: sync_sequence as u64 + 1,
+            },
+            &tag,
+            region_id,
+            RequestType::KvBatchGetCommand,
+            response.get_get().get_exec_details_v2(),
+        );
+    }
+    let response = responses.remove(&301).unwrap();
+    assert!(response.has_get(), "{:?}", response);
+    let incompatible = response
+        .get_get()
+        .get_region_error()
+        .get_incompatible_request();
+    assert!(
+        response
+            .get_get()
+            .get_region_error()
+            .has_incompatible_request(),
+        "{:?}",
+        response
+    );
+    assert_eq!(
+        incompatible.get_provided_txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_MAX + 1
+    );
+    assert_eq!(
+        incompatible.get_min_compatible_txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_MIN
+    );
+    assert_eq!(
+        incompatible.get_max_compatible_txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_MAX
+    );
+
+    // The same stream remains usable after a rejected child response.
+    let protocol_next_spawn_id = 1012;
+    let protocol_next_key = test_key(b"read-pool-task-details/txn-protocol-next");
+    let protocol_next_tag = [tag_prefix.as_slice(), b"txn-protocol-next"].concat();
+    let (mut context, region_id, store_id) = tagged_context(
+        &mut client,
+        &protocol_next_key,
+        &protocol_next_tag,
+        CommandPri::Normal,
+    );
+    context.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    assert_eq!(store_id, batch_command_store_id);
+    spawn_id_mock.expect(
+        protocol_next_spawn_id,
+        [(protocol_next_tag.clone(), region_id)],
+    );
+    let mut request = BatchCommandsRequest::default();
+    request.set_request_ids(vec![304]);
+    request.set_requests(
+        vec![batch_commands_get(get_request(
+            context,
+            &protocol_next_key,
+            read_ts,
+        ))]
+        .into(),
+    );
+    block_on(sender.send((request, WriteFlags::default()))).unwrap();
+    let mut responses = take_batch_responses(&mut receiver, &[304]);
+    spawn_id_mock.assert_used(protocol_next_spawn_id);
+    let response = responses.remove(&304).unwrap();
+    assert!(response.has_get(), "{:?}", response);
+    assert!(!response.get_get().has_region_error(), "{:?}", response);
+    assert_pool_task_details(
+        &observed,
+        ExpectedPoolTaskSync::single(protocol_next_spawn_id),
+        &protocol_next_tag,
+        region_id,
+        RequestType::KvBatchGetCommand,
+        response.get_get().get_exec_details_v2(),
+    );
+    block_on(sender.close()).unwrap();
 
     // Split three empty table ranges so the DAG parent and child tasks have the
     // same tag but distinct region identities.

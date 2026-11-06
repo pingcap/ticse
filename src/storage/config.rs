@@ -469,6 +469,11 @@ pub struct Config {
     pub low_space_threshold_max: ReadableSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
+    /// Allows legacy transaction callers to use shared-lock semantics during
+    /// a controlled rollout. This is startup-only and never exempts protocol
+    /// version 1 callers.
+    #[online_config(skip)]
+    pub allow_legacy_shared_lock_declaration: bool,
     /// Interval to batch async region-level resolve-lock requests.
     ///
     /// Setting this to 0 disables the async resolve-lock path. Requests marked
@@ -540,6 +545,7 @@ impl Default for Config {
             low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
             low_space_threshold_max: ReadableSize::gb(200),
             enable_async_apply_prewrite: false,
+            allow_legacy_shared_lock_declaration: false,
             scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
             check_backup_ts: true,

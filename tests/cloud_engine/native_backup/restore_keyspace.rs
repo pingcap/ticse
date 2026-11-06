@@ -59,7 +59,7 @@ use test_cloud_server::{
     },
 };
 use test_pd_client::PdWrapper;
-use tikv::config::TikvConfig;
+use tikv::{config::TikvConfig, storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK};
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::{ReadableDuration, ReadableSize},
@@ -570,6 +570,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         txn_file_max_chunk_size: Some(1024),
         ..Default::default()
     });
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     client.split_keyspace(keyspace_id);
 
     // Import data
@@ -846,6 +847,7 @@ fn test_restore_keyspace_discards_committed_shared_secondary_lock_metadata() {
         cluster.create_keyspace(&CreateKeyspaceOptions::default(), Duration::from_secs(10)),
     );
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     client.split_keyspace(keyspace_id);
 
     let i_to_key = gen_keyspace_key(keyspace_id);

@@ -823,6 +823,7 @@ impl KeyspaceTestService {
             ref_store: Arc::new(Mutex::new(RefStore::default())),
             max_ts: Default::default(),
             async_commit: false,
+            txn_protocol_version: 0,
             lock_resolver: None,
             txn_file_helper: None,
         }

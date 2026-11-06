@@ -33,7 +33,7 @@ use kvengine::{
     },
 };
 use kvproto::{
-    kvrpcpb,
+    errorpb, kvrpcpb,
     kvrpcpb::{
         BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PrewriteRequest,
         PrewriteRequestPessimisticAction, ResolveLockRequest, TxnHeartBeatRequest,
@@ -58,8 +58,12 @@ use test_cloud_server::{
     util::Mutation,
 };
 use test_pd_client::PdWrapper;
+use tikv::storage::txn_protocol::{
+    TXN_PROTOCOL_VERSION_LEGACY, TXN_PROTOCOL_VERSION_MAX, TXN_PROTOCOL_VERSION_SHARED_LOCK,
+};
 use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
 
+use super::helper::{new_lock_mutation, new_shared_lock_mutation};
 use crate::{
     TestEncryptionMode, alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val,
     i_to_val_opt,
@@ -3429,6 +3433,311 @@ fn test_txn_file_lock_rejects_normal_rpc_then_commits() {
     cluster.stop();
 }
 
+#[test]
+fn test_txn_file_shared_lock_wrappers_require_protocol_declaration() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let dfs = cluster.get_dfs().unwrap();
+    let mut client = cluster.new_client();
+
+    let shared_primary = i_to_tidb_key(10);
+    let shared_key = i_to_tidb_key(11);
+    let shared_start_ts = prewrite_shared_holder(&mut client, &shared_primary, &shared_key);
+
+    // Optimistic txn-file prewrite detects a shared wrapper before creating
+    // txn-file metadata or returning a KeyError wrapper to an old caller.
+    let optimistic_start_ts = client.get_ts().into_inner();
+    let optimistic_chunks =
+        build_txn_files_with_key_fn(&dfs, optimistic_start_ts, 0, 100, |index| {
+            if index == 0 {
+                shared_key.clone()
+            } else {
+                i_to_tidb_key(index + 100)
+            }
+        });
+    for version in [TXN_PROTOCOL_VERSION_LEGACY, 1] {
+        let (ctx, kv_client) =
+            prepare_region_ctx_with_txn_protocol(&mut client, &shared_key, version);
+        let req = build_txn_file_prewrite_req(
+            ctx,
+            i_to_tidb_key(100),
+            optimistic_start_ts,
+            optimistic_chunks.clone(),
+        );
+        let resp = kv_client.kv_prewrite(&req).unwrap();
+        assert!(resp.has_region_error(), "response {:?}", resp);
+        assert_txn_protocol_incompatible(resp.get_region_error(), version);
+        assert!(resp.get_errors().is_empty(), "response {:?}", resp);
+        assert_shared_holder(&mut client, &shared_key, shared_start_ts);
+    }
+
+    let (ctx, kv_client) = prepare_region_ctx_with_txn_protocol(
+        &mut client,
+        &shared_key,
+        TXN_PROTOCOL_VERSION_SHARED_LOCK,
+    );
+    let req = build_txn_file_prewrite_req(
+        ctx,
+        i_to_tidb_key(100),
+        optimistic_start_ts,
+        optimistic_chunks,
+    );
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(!resp.has_region_error(), "response {:?}", resp);
+    assert!(
+        resp.get_errors().iter().any(|error| error.has_locked()),
+        "response {:?}",
+        resp
+    );
+    assert_shared_holder(&mut client, &shared_key, shared_start_ts);
+
+    // Pessimistic txn-file prewrite reaches the entry checker rather than the
+    // optimistic conflict scan. Its protocol error must use the same envelope.
+    let pessimistic_start_ts = client.get_ts().into_inner();
+    let pessimistic_chunks = build_txn_files_with_chunk_id_and_key_fn(
+        &dfs,
+        pessimistic_start_ts + 1,
+        0,
+        100,
+        |index| {
+            if index == 0 {
+                shared_key.clone()
+            } else {
+                i_to_tidb_key(index + 200)
+            }
+        },
+        |_| PessimisticAction::DoCheck,
+    );
+    for version in [TXN_PROTOCOL_VERSION_LEGACY, 1] {
+        let (ctx, kv_client) =
+            prepare_region_ctx_with_txn_protocol(&mut client, &shared_key, version);
+        let mut req = build_txn_file_prewrite_req(
+            ctx,
+            i_to_tidb_key(200),
+            pessimistic_start_ts,
+            pessimistic_chunks.clone(),
+        );
+        req.set_for_update_ts(pessimistic_start_ts);
+        let resp = kv_client.kv_prewrite(&req).unwrap();
+        assert!(resp.has_region_error(), "response {:?}", resp);
+        assert_txn_protocol_incompatible(resp.get_region_error(), version);
+        assert!(resp.get_errors().is_empty(), "response {:?}", resp);
+        assert_shared_holder(&mut client, &shared_key, shared_start_ts);
+    }
+
+    let (ctx, kv_client) = prepare_region_ctx_with_txn_protocol(
+        &mut client,
+        &shared_key,
+        TXN_PROTOCOL_VERSION_SHARED_LOCK,
+    );
+    let mut req = build_txn_file_prewrite_req(
+        ctx,
+        i_to_tidb_key(200),
+        pessimistic_start_ts,
+        pessimistic_chunks,
+    );
+    req.set_for_update_ts(pessimistic_start_ts);
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(!resp.has_region_error(), "response {:?}", resp);
+    assert!(
+        resp.get_errors().iter().any(|error| error.has_locked()),
+        "response {:?}",
+        resp
+    );
+    assert_shared_holder(&mut client, &shared_key, shared_start_ts);
+
+    // Txn-file CheckTxnStatus reconstructs the same shared wrapper from the
+    // txn-file command path and must not leak it as a KeyError to old callers.
+    for version in [TXN_PROTOCOL_VERSION_LEGACY, 1] {
+        let (ctx, kv_client) =
+            prepare_region_ctx_with_txn_protocol(&mut client, &shared_key, version);
+        let mut req = CheckTxnStatusRequest::default();
+        req.set_context(ctx);
+        req.set_primary_key(shared_key.clone());
+        req.set_lock_ts(shared_start_ts);
+        req.set_caller_start_ts(shared_start_ts);
+        req.set_current_ts(client.get_ts().into_inner());
+        req.set_is_txn_file(true);
+        let resp = kv_client.kv_check_txn_status(&req).unwrap();
+        assert!(resp.has_region_error(), "response {:?}", resp);
+        assert_txn_protocol_incompatible(resp.get_region_error(), version);
+        assert!(!resp.has_error(), "response {:?}", resp);
+    }
+
+    let (ctx, kv_client) = prepare_region_ctx_with_txn_protocol(
+        &mut client,
+        &shared_key,
+        TXN_PROTOCOL_VERSION_SHARED_LOCK,
+    );
+    let mut req = CheckTxnStatusRequest::default();
+    req.set_context(ctx);
+    req.set_primary_key(shared_key.clone());
+    req.set_lock_ts(shared_start_ts);
+    req.set_caller_start_ts(shared_start_ts);
+    req.set_current_ts(client.get_ts().into_inner());
+    req.set_is_txn_file(true);
+    let resp = kv_client.kv_check_txn_status(&req).unwrap();
+    assert!(!resp.has_region_error(), "response {:?}", resp);
+    assert!(resp.get_error().has_locked(), "response {:?}", resp);
+
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    client
+        .kv_rollback(
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(shared_primary),
+                new_shared_lock_mutation(shared_key),
+            ]),
+            shared_start_ts.into(),
+        )
+        .unwrap();
+    cluster.stop();
+}
+
+#[test]
+fn test_txn_file_wrappers_honor_legacy_declaration_exemption() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+        cfg.storage.allow_legacy_shared_lock_declaration = true;
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let dfs = cluster.get_dfs().unwrap();
+    let mut client = cluster.new_client();
+
+    let shared_primary = i_to_tidb_key(30);
+    let shared_key = i_to_tidb_key(31);
+    let shared_start_ts = prewrite_shared_holder(&mut client, &shared_primary, &shared_key);
+
+    let optimistic_start_ts = client.get_ts().into_inner();
+    let optimistic_chunks =
+        build_txn_files_with_key_fn(&dfs, optimistic_start_ts, 0, 100, |index| {
+            if index == 0 {
+                shared_key.clone()
+            } else {
+                i_to_tidb_key(index + 300)
+            }
+        });
+    let (ctx, kv_client) =
+        prepare_region_ctx_with_txn_protocol(&mut client, &shared_key, TXN_PROTOCOL_VERSION_LEGACY);
+    let req = build_txn_file_prewrite_req(
+        ctx,
+        i_to_tidb_key(300),
+        optimistic_start_ts,
+        optimistic_chunks,
+    );
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(!resp.has_region_error(), "response {:?}", resp);
+    assert!(
+        resp.get_errors().iter().any(|error| error.has_locked()),
+        "response {:?}",
+        resp
+    );
+
+    let pessimistic_start_ts = client.get_ts().into_inner();
+    let pessimistic_chunks = build_txn_files_with_chunk_id_and_key_fn(
+        &dfs,
+        pessimistic_start_ts + 1,
+        0,
+        100,
+        |index| {
+            if index == 0 {
+                shared_key.clone()
+            } else {
+                i_to_tidb_key(index + 400)
+            }
+        },
+        |_| PessimisticAction::DoCheck,
+    );
+    let (ctx, kv_client) =
+        prepare_region_ctx_with_txn_protocol(&mut client, &shared_key, TXN_PROTOCOL_VERSION_LEGACY);
+    let mut req = build_txn_file_prewrite_req(
+        ctx,
+        i_to_tidb_key(400),
+        pessimistic_start_ts,
+        pessimistic_chunks,
+    );
+    req.set_for_update_ts(pessimistic_start_ts);
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(!resp.has_region_error(), "response {:?}", resp);
+    assert!(
+        resp.get_errors().iter().any(|error| error.has_locked()),
+        "response {:?}",
+        resp
+    );
+
+    let (ctx, kv_client) =
+        prepare_region_ctx_with_txn_protocol(&mut client, &shared_key, TXN_PROTOCOL_VERSION_LEGACY);
+    let mut req = CheckTxnStatusRequest::default();
+    req.set_context(ctx);
+    req.set_primary_key(shared_key.clone());
+    req.set_lock_ts(shared_start_ts);
+    req.set_caller_start_ts(shared_start_ts);
+    req.set_current_ts(client.get_ts().into_inner());
+    req.set_is_txn_file(true);
+    let resp = kv_client.kv_check_txn_status(&req).unwrap();
+    assert!(!resp.has_region_error(), "response {:?}", resp);
+    assert!(resp.get_error().has_locked(), "response {:?}", resp);
+
+    assert_shared_holder(&mut client, &shared_key, shared_start_ts);
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    client
+        .kv_rollback(
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(shared_primary),
+                new_shared_lock_mutation(shared_key),
+            ]),
+            shared_start_ts.into(),
+        )
+        .unwrap();
+    cluster.stop();
+}
+
+#[test]
+fn test_txn_file_resolve_lock_accepts_valid_rollback_status() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let dfs = cluster.get_dfs().unwrap();
+    let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+
+    let primary = i_to_tidb_key(500);
+    let start_ts = client.get_ts().into_inner();
+    let chunks =
+        build_txn_files_with_key_fn(&dfs, start_ts, 0, 100, |index| i_to_tidb_key(index + 500));
+    let (ctx, kv_client) = prepare_region_ctx_with_txn_protocol(
+        &mut client,
+        &primary,
+        TXN_PROTOCOL_VERSION_SHARED_LOCK,
+    );
+    let req = build_txn_file_prewrite_req(ctx, primary.clone(), start_ts, chunks);
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && resp.get_errors().is_empty(),
+        "response {:?}",
+        resp
+    );
+
+    let (ctx, kv_client) = prepare_region_ctx_with_txn_protocol(
+        &mut client,
+        &primary,
+        TXN_PROTOCOL_VERSION_SHARED_LOCK,
+    );
+    let mut req = ResolveLockRequest::default();
+    req.set_context(ctx);
+    req.set_keys(vec![primary].into());
+    req.set_start_version(start_ts);
+    req.set_is_txn_file(true);
+    let resp = kv_client.kv_resolve_lock(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && !resp.has_error(),
+        "response {:?}",
+        resp
+    );
+
+    cluster.stop();
+}
+
 fn make_txn_mutations<KeyF, OpF>(
     value: &str,
     start: usize,
@@ -3509,6 +3818,99 @@ fn prepare_region_ctx(
     let ctx = client.new_rpc_ctx(region_id, key).unwrap();
     let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
     (region_id, ctx, kv_client)
+}
+
+fn prepare_region_ctx_with_txn_protocol(
+    client: &mut ClusterClient,
+    key: &[u8],
+    txn_protocol_version: u32,
+) -> (kvrpcpb::Context, TikvClient) {
+    let (_, mut ctx, kv_client) = prepare_region_ctx(client, key);
+    ctx.set_txn_protocol_version(txn_protocol_version);
+    (ctx, kv_client)
+}
+
+fn assert_txn_protocol_incompatible(resp: &errorpb::Error, version: u32) {
+    assert!(resp.has_incompatible_request(), "response {:?}", resp);
+    let incompatible = resp.get_incompatible_request();
+    assert_eq!(incompatible.get_provided_txn_protocol_version(), version);
+    assert_eq!(
+        incompatible.get_min_compatible_txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_SHARED_LOCK
+    );
+    assert_eq!(
+        incompatible.get_max_compatible_txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_MAX
+    );
+}
+
+fn prewrite_shared_holder(client: &mut ClusterClient, primary: &[u8], shared_key: &[u8]) -> u64 {
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    let (_, errors) = client
+        .kv_pessimistic_lock(
+            primary.to_vec().into(),
+            vec![primary.to_vec().into()],
+            start_ts,
+            6_000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "errors {:?}", errors);
+    let (_, errors) = client
+        .kv_shared_pessimistic_lock(
+            primary.to_vec().into(),
+            vec![shared_key.to_vec().into()],
+            start_ts,
+            6_000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "errors {:?}", errors);
+
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary.to_vec().into(),
+            Some(&vec![shared_key.to_vec().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(primary.to_vec()),
+                new_shared_lock_mutation(shared_key.to_vec()),
+            ]),
+            &mut txn,
+            PrewriteExt {
+                for_update_ts,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    start_ts.into_inner()
+}
+
+fn assert_shared_holder(client: &mut ClusterClient, key: &[u8], start_ts: u64) {
+    let (ctx, kv_client) =
+        prepare_region_ctx_with_txn_protocol(client, key, TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    let mut req = kvrpcpb::ScanLockRequest::default();
+    req.set_context(ctx);
+    req.set_start_key(key.to_vec());
+    req.set_end_key([key, &[0]].concat());
+    req.set_max_version(u64::MAX);
+    req.set_limit(10);
+    let resp = kv_client.kv_scan_lock(&req).unwrap();
+    assert!(
+        resp.get_locks().iter().any(|lock| {
+            lock.get_lock_type() == kvrpcpb::Op::SharedLock
+                && lock
+                    .get_shared_lock_infos()
+                    .iter()
+                    .any(|holder| holder.get_lock_version() == start_ts)
+        }),
+        "response {:?}",
+        resp
+    );
 }
 
 fn build_txn_file_prewrite_req(

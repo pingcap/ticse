@@ -107,6 +107,7 @@ scheduler-use-tokio = false
 scheduler-enable-yatp-keyspace-metrics = true
 enable-get-in-read-pool = true
 enable-async-apply-prewrite = true
+allow-legacy-shared-lock-declaration = true
 scheduler-async-resolve-lock-batch-interval = "1s"
 max-txn-file-locks-per-region = 0
 reserve-space = "10GB"

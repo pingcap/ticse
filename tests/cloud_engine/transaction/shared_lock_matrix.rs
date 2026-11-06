@@ -11,6 +11,7 @@ use test_cloud_server::{
     ServerCluster,
     client::{ClusterClient, TxnMutations},
 };
+use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK;
 use txn_types::{TimeStamp, WriteType};
 
 use super::helper::{
@@ -25,6 +26,7 @@ fn new_single_node_cluster() -> (ServerCluster, ClusterClient) {
     });
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
     (cluster, client)

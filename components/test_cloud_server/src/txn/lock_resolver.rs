@@ -119,6 +119,15 @@ impl LockResolver {
         }
     }
 
+    pub(crate) fn set_txn_protocol_version(&mut self, version: u32) {
+        self.cluster_client.set_txn_protocol_version(version);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn txn_protocol_version(&self) -> u32 {
+        self.cluster_client.txn_protocol_version
+    }
+
     pub fn resolve_locks(&mut self, opts: ResolveLocksOptions) -> Result<ResolveLockResult> {
         let mut res = ResolveLockResult::default();
         // TODO: use a LRU cache and put it in LockResolver to share with all txns.

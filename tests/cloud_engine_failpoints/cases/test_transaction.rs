@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -31,7 +31,7 @@ use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{
         self, ApiVersion, Context, GetLockWaitInfoRequest, Op, PessimisticRollbackRequest,
-        WriteConflictReason,
+        RequestOrigin, WriteConflictReason,
     },
 };
 use matches::assert_matches;
@@ -44,6 +44,7 @@ use test_cloud_server::{
     util::Mutation,
 };
 use test_pd_client::PdClientExt;
+use tikv::storage::txn_protocol::{TXN_PROTOCOL_VERSION_LEGACY, TXN_PROTOCOL_VERSION_SHARED_LOCK};
 use tikv_util::config::ReadableDuration;
 use txn_types::TimeStamp;
 
@@ -193,6 +194,7 @@ fn acquire_shared_secondary(
     start_ts: TimeStamp,
     for_update_ts: TimeStamp,
 ) {
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let (_, primary_errors) = client
         .kv_pessimistic_lock(
             primary.to_vec().into(),
@@ -752,6 +754,37 @@ fn send_async_region_resolve_lock(
     start_ts: u64,
     commit_ts: u64,
 ) {
+    let resp =
+        send_async_region_resolve_lock_response(client, representative_key, start_ts, commit_ts);
+    assert!(
+        !resp.has_region_error() && !resp.has_error(),
+        "resp {:?}",
+        resp
+    );
+}
+
+fn send_async_region_resolve_lock_response(
+    client: &mut ClusterClient,
+    representative_key: &[u8],
+    start_ts: u64,
+    commit_ts: u64,
+) -> kvrpcpb::ResolveLockResponse {
+    send_async_region_resolve_lock_response_with_origin(
+        client,
+        representative_key,
+        start_ts,
+        commit_ts,
+        RequestOrigin::RequestOriginUnknown,
+    )
+}
+
+fn send_async_region_resolve_lock_response_with_origin(
+    client: &mut ClusterClient,
+    representative_key: &[u8],
+    start_ts: u64,
+    commit_ts: u64,
+    request_origin: RequestOrigin,
+) -> kvrpcpb::ResolveLockResponse {
     let region = client.get_region_by_key(representative_key);
     let (mut region_meta, leader) = block_on(client.pd_client().get_region_leader_by_id(region.id))
         .unwrap()
@@ -759,6 +792,7 @@ fn send_async_region_resolve_lock(
     let mut ctx = client.new_rpc_ctx(region.id, representative_key).unwrap();
     ctx.set_region_epoch(region_meta.take_region_epoch());
     ctx.set_peer(leader);
+    ctx.set_request_origin(request_origin);
     let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
     let txn_info = kvrpcpb::TxnInfo {
@@ -771,12 +805,280 @@ fn send_async_region_resolve_lock(
     req.set_is_async(true);
     req.set_txn_infos(vec![txn_info].into());
 
-    let resp = kv_client.kv_resolve_lock(&req).unwrap();
-    assert!(
-        !resp.has_region_error() && !resp.has_error(),
-        "resp {:?}",
-        resp
+    kv_client.kv_resolve_lock(&req).unwrap()
+}
+
+#[test]
+fn test_async_resolve_lock_keeps_pending_batches_isolated_by_declaration() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client) = new_shared_lock_test_cluster();
+    let primary = i_to_key(710);
+    let shared_key = i_to_key(711);
+    let shared_key_end = i_to_key(712);
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    acquire_shared_secondary(&mut client, &primary, &shared_key, start_ts, for_update_ts);
+
+    // Both requests target the same transaction and origin. A declaration-less
+    // request must not absorb the supported one while it is pending; otherwise
+    // the duplicate status would be discarded and only the incompatible batch
+    // would run.
+    let (failed, release, failure_guard) =
+        cfg_block_once_with_timeout("async_batch_resolve_lock_background_task_failed");
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_LEGACY);
+    let legacy_resp = send_async_region_resolve_lock_response_with_origin(
+        &mut client,
+        &shared_key,
+        start_ts.into_inner(),
+        0,
+        RequestOrigin::RequestOriginTiDb,
     );
+    assert!(
+        !legacy_resp.has_region_error() && !legacy_resp.has_error(),
+        "response {:?}",
+        legacy_resp
+    );
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    let supported_resp = send_async_region_resolve_lock_response_with_origin(
+        &mut client,
+        &shared_key,
+        start_ts.into_inner(),
+        0,
+        RequestOrigin::RequestOriginTiDb,
+    );
+    assert!(
+        !supported_resp.has_region_error() && !supported_resp.has_error(),
+        "response {:?}",
+        supported_resp
+    );
+    failed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("legacy batch should run independently and fail");
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    must_shared_lock_holders(&mut client, &shared_key, &shared_key_end, &[start_ts]);
+    release
+        .send(())
+        .expect("legacy batch should still be paused at completion");
+    drop(failure_guard);
+
+    assert!(
+        try_wait(
+            || {
+                let mut check_client = cluster.new_client();
+                check_client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+                scan_locks_in_range(
+                    &mut check_client,
+                    shared_key.as_slice(),
+                    shared_key_end.as_slice(),
+                    u64::MAX,
+                    10,
+                )
+                .is_empty()
+            },
+            10,
+        ),
+        "supported declaration should execute after the legacy batch fails"
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_async_resolve_lock_keeps_pending_batches_isolated_by_origin() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client) = new_shared_lock_test_cluster();
+    let primary = i_to_key(713);
+    let shared_key = i_to_key(714);
+    let shared_key_end = i_to_key(715);
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    acquire_shared_secondary(&mut client, &primary, &shared_key, start_ts, for_update_ts);
+
+    let scheduled = Arc::new(AtomicUsize::new(0));
+    let scheduled_clone = scheduled.clone();
+    let _schedule_guard =
+        FailpointGuard::new().cfg_callback("before_async_batch_resolve_lock_schedule", move || {
+            scheduled_clone.fetch_add(1, Ordering::SeqCst);
+        });
+    for origin in [
+        RequestOrigin::RequestOriginTiDb,
+        RequestOrigin::RequestOriginTiCdc,
+    ]
+    .iter()
+    {
+        let resp = send_async_region_resolve_lock_response_with_origin(
+            &mut client,
+            &shared_key,
+            start_ts.into_inner(),
+            0,
+            *origin,
+        );
+        assert!(
+            !resp.has_region_error() && !resp.has_error(),
+            "response {:?}",
+            resp
+        );
+    }
+    assert!(
+        try_wait(|| scheduled.load(Ordering::SeqCst) == 2, 10,),
+        "different origins should be scheduled as separate pending batches"
+    );
+    assert!(
+        try_wait(
+            || {
+                let mut check_client = cluster.new_client();
+                check_client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+                scan_locks_in_range(
+                    &mut check_client,
+                    shared_key.as_slice(),
+                    shared_key_end.as_slice(),
+                    u64::MAX,
+                    10,
+                )
+                .is_empty()
+            },
+            10,
+        ),
+        "both origin-specific batches should complete"
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_async_resolve_lock_merges_same_origin_and_declaration() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client) = new_shared_lock_test_cluster();
+    let key_1 = i_to_key(716);
+    let key_2 = i_to_key(717);
+    let key_end = i_to_key(718);
+    let txn_1 = client.get_ts();
+    let txn_2 = client.get_ts();
+    for (key, start_ts) in [(&key_1, txn_1), (&key_2, txn_2)].iter() {
+        let txn = TxnMutations::from_normal(vec![Mutation {
+            key: (*key).to_vec().into(),
+            value: b"async-merge".to_vec().into(),
+            op: Op::Put,
+            ..Default::default()
+        }]);
+        client
+            .kv_prewrite_with_retry(txn.primary(), None, txn, *start_ts)
+            .unwrap();
+    }
+
+    let scheduled = Arc::new(AtomicUsize::new(0));
+    let scheduled_clone = scheduled.clone();
+    let _schedule_guard =
+        FailpointGuard::new().cfg_callback("before_async_batch_resolve_lock_schedule", move || {
+            scheduled_clone.fetch_add(1, Ordering::SeqCst);
+        });
+    for (key, start_ts) in [(&key_1, txn_1), (&key_2, txn_2)].iter() {
+        let resp = send_async_region_resolve_lock_response_with_origin(
+            &mut client,
+            key,
+            start_ts.into_inner(),
+            0,
+            RequestOrigin::RequestOriginTiDb,
+        );
+        assert!(
+            !resp.has_region_error() && !resp.has_error(),
+            "response {:?}",
+            resp
+        );
+    }
+    assert!(
+        try_wait(
+            || {
+                let mut check_client = cluster.new_client();
+                scan_locks_in_range(
+                    &mut check_client,
+                    key_1.as_slice(),
+                    key_end.as_slice(),
+                    u64::MAX,
+                    10,
+                )
+                .is_empty()
+            },
+            10,
+        ),
+        "same origin and declaration should resolve both transactions"
+    );
+    assert_eq!(
+        scheduled.load(Ordering::SeqCst),
+        1,
+        "same origin and declaration should merge into one background batch"
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_async_resolve_lock_keeps_declaration_and_clears_failed_inflight() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client) = new_shared_lock_test_cluster();
+    let primary = i_to_key(720);
+    let shared_key = i_to_key(721);
+    let shared_key_end = i_to_key(722);
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+
+    client.set_txn_protocol_version(2);
+    acquire_shared_secondary(&mut client, &primary, &shared_key, start_ts, for_update_ts);
+
+    // The front RPC acknowledges asynchronous admission. The failpoint is
+    // reached only after the worker has completed the command, removed its
+    // inflight token, and observed the incompatible shared-lock declaration.
+    client.set_txn_protocol_version(0);
+    let (failed, release, failure_guard) =
+        cfg_block_once_with_timeout("async_batch_resolve_lock_background_task_failed");
+    send_async_region_resolve_lock(&mut client, &shared_key, start_ts.into_inner(), 0);
+    failed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("legacy async ResolveLock should finish with incompatibility");
+    client.set_txn_protocol_version(2);
+    must_shared_lock_holders(&mut client, &shared_key, &shared_key_end, &[start_ts]);
+    release
+        .send(())
+        .expect("background task should still be waiting at the failpoint");
+    drop(failure_guard);
+
+    // A second legacy signal for the same holder must be scheduled again. If
+    // the failed task had retained its inflight entry, it would remain blocked
+    // and this completion failpoint would not be reached.
+    client.set_txn_protocol_version(0);
+    let (failed, release, failure_guard) =
+        cfg_block_once_with_timeout("async_batch_resolve_lock_background_task_failed");
+    send_async_region_resolve_lock(&mut client, &shared_key, start_ts.into_inner(), 0);
+    failed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a retried legacy async ResolveLock should be scheduled again");
+    release
+        .send(())
+        .expect("retried background task should still be waiting at the failpoint");
+    drop(failure_guard);
+
+    // A supported declaration executes the same request successfully.
+    client.set_txn_protocol_version(2);
+    send_async_region_resolve_lock(&mut client, &shared_key, start_ts.into_inner(), 0);
+    assert!(
+        try_wait(
+            || {
+                let mut check_client = cluster.new_client();
+                check_client.set_txn_protocol_version(2);
+                scan_locks_in_range(
+                    &mut check_client,
+                    shared_key.as_slice(),
+                    shared_key_end.as_slice(),
+                    u64::MAX,
+                    10,
+                )
+                .is_empty()
+            },
+            10,
+        ),
+        "supported async ResolveLock should remove the shared holder"
+    );
+
+    cluster.stop();
 }
 
 fn update_async_resolve_lock_batch_interval(status_addr: String, interval: &str) {
@@ -815,6 +1117,45 @@ fn test_async_region_resolve_lock_online_batch_interval_update() {
     let mut client = cluster.new_client();
 
     update_async_resolve_lock_batch_interval(cluster.status_addr(node_id), "0s");
+
+    // With a zero interval, an async region ResolveLock takes the synchronous
+    // fallback. It must preserve the original declaration through the read
+    // and write phases, so a legacy caller sees the same structured rejection
+    // that it would receive from a normal region resolve.
+    let shared_primary = i_to_key(18);
+    let shared_key = i_to_key(19);
+    let shared_start_ts = client.get_ts();
+    let shared_for_update_ts = client.get_ts();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    acquire_shared_secondary(
+        &mut client,
+        &shared_primary,
+        &shared_key,
+        shared_start_ts,
+        shared_for_update_ts,
+    );
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_LEGACY);
+    let resp = send_async_region_resolve_lock_response(
+        &mut client,
+        &shared_key,
+        shared_start_ts.into_inner(),
+        0,
+    );
+    assert!(resp.has_region_error(), "resp {:?}", resp);
+    assert!(
+        resp.get_region_error().has_incompatible_request(),
+        "resp {:?}",
+        resp
+    );
+    assert_eq!(
+        resp.get_region_error()
+            .get_incompatible_request()
+            .get_provided_txn_protocol_version(),
+        TXN_PROTOCOL_VERSION_LEGACY
+    );
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+    must_shared_lock_holders(&mut client, &shared_key, &i_to_key(20), &[shared_start_ts]);
+
     let key = i_to_key(20);
     let value = b"async-resolve-fallback".to_vec();
     let start_ts = client.get_ts();

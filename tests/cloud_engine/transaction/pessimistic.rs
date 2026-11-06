@@ -27,6 +27,7 @@ use test_cloud_server::{
     client::{MutateOptions, PrewriteExt, TxnMutations},
     util::Mutation,
 };
+use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK;
 use txn_types::{LockType, NULL_KEYSPACE_ID, WriteType};
 
 use super::{helper::*, util::*};
@@ -81,6 +82,7 @@ fn acquire_shared_secondary(
     start_ts: txn_types::TimeStamp,
     for_update_ts: txn_types::TimeStamp,
 ) {
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let (_, primary_errors) = client
         .kv_pessimistic_lock(
             primary.to_vec().into(),
@@ -365,6 +367,7 @@ fn test_shared_lock_lifecycle_with_multiple_holders() {
         });
         cluster.wait_region_replicated(&[], 1);
         let mut client = cluster.new_client();
+        client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
         let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
         client.split_keyspace(keyspace_id);
 
@@ -530,6 +533,7 @@ fn test_shared_lock_survives_restart() {
         });
         cluster.wait_region_replicated(&[], 1);
         let mut client = cluster.new_client();
+        client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
         let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
         client.split_keyspace(keyspace_id);
 
@@ -638,6 +642,7 @@ fn test_shared_lock_survives_restart() {
         cluster.wait_region_replicated(&key, 1);
 
         let mut restarted_client = cluster.new_client();
+        restarted_client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
         let start_ts_3 = restarted_client.get_ts();
         let for_update_ts_3 = restarted_client.get_ts();
         let (_results, key_errors) = restarted_client
@@ -707,6 +712,7 @@ fn test_shared_and_exclusive_pessimistic_locks_conflict() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 
@@ -796,6 +802,7 @@ fn test_external_exclusive_nowait_on_shared_lock_returns_locked() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 
@@ -1388,6 +1395,7 @@ fn test_shared_lock_upgrade_fast_path_and_first_retry() {
         });
         cluster.wait_region_replicated(&[], 1);
         let mut client = cluster.new_client();
+        client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
         let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
         client.split_keyspace(keyspace_id);
 

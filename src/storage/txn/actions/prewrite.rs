@@ -87,6 +87,9 @@ pub async fn prewrite<S: Snapshot>(
             (None, mutation.check_lock(lock, pessimistic_action)?)
         }
         Some(Either::Right(mut shared_locks)) => {
+            if !shared_locks.contains_start_ts(reader.start_ts) || mutation.is_shared_lock {
+                reader.validate_shared_lock_declaration()?;
+            }
             if shared_locks.contains_start_ts(reader.start_ts) {
                 if !mutation.is_shared_lock {
                     return Err(ErrorInner::Other(box_err!(

@@ -100,6 +100,21 @@ fn test_update_config_txn_file_lock_limit() {
             .scheduler_async_resolve_lock_batch_interval,
         ReadableDuration::ZERO
     );
+
+    assert!(
+        cfg_controller
+            .update(change(
+                "storage.allow-legacy-shared-lock-declaration",
+                "true",
+            ))
+            .is_err()
+    );
+    assert!(
+        !cfg_controller
+            .get_current()
+            .storage
+            .allow_legacy_shared_lock_declaration
+    );
 }
 
 #[test]

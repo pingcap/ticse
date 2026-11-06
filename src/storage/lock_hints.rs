@@ -247,6 +247,41 @@ mod tests {
     }
 
     #[test]
+    fn test_named_origins_filter_hints_and_preserve_defaults() {
+        for (name, origin) in [
+            ("ticdc", RequestOrigin::RequestOriginTiCdc),
+            ("br", RequestOrigin::RequestOriginBr),
+            ("tiflash", RequestOrigin::RequestOriginTiFlash),
+        ] {
+            let mut context = Context::default();
+            context.set_request_origin(origin);
+            context.set_committed_locks(vec![1]);
+            context.set_resolved_locks(vec![2]);
+
+            let mut filtered = context.clone();
+            LockHintConfig::default().filter(&mut filtered);
+            assert!(filtered.get_committed_locks().is_empty(), "{}", name);
+            assert_eq!(filtered.get_resolved_locks(), &[2], "{name}");
+
+            for denied in [format!("!{name}"), format!("*,!{name}")] {
+                let mut filtered = context.clone();
+                LockHintConfig::new(name, &denied)
+                    .unwrap()
+                    .filter(&mut filtered);
+                assert_eq!(filtered.get_committed_locks(), &[1], "{name}");
+                assert!(filtered.get_resolved_locks().is_empty(), "{}", denied);
+
+                let mut filtered = context.clone();
+                LockHintConfig::new(&denied, name)
+                    .unwrap()
+                    .filter(&mut filtered);
+                assert!(filtered.get_committed_locks().is_empty(), "{}", denied);
+                assert_eq!(filtered.get_resolved_locks(), &[2], "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn test_origin_rules_deduplicate_names() {
         let policy =
             AllowedOrigins::parse("tidb,unknown,tidb,!unknown,!tidb,!unknown,unknown").unwrap();

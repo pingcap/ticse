@@ -61,6 +61,14 @@ use crate::storage::{
 
 const TXN_FILE_LOCK_LIMIT_REACHED_REASON: &str = "txn file lock limit reached";
 
+fn validate_shared_lock_declaration(
+    txn_protocol_guard: crate::storage::txn_protocol::TxnProtocolGuard,
+) -> MvccResult<()> {
+    txn_protocol_guard
+        .require_shared_lock()
+        .map_err(|err| ErrorInner::IncompatibleRequest(err).into())
+}
+
 pub(crate) fn reject_new_txn_file_prewrite_by_lock_limit(
     start_ts: u64,
     region_id: u64,
@@ -503,6 +511,7 @@ impl TxnFileCommand {
         &mut self,
         snap_access: &SnapAccess,
         concurrency_manager: &ConcurrencyManager,
+        txn_protocol_guard: crate::storage::txn_protocol::TxnProtocolGuard,
     ) -> MvccResult<ProcessResult> {
         self.txn_file().validate()?;
 
@@ -540,6 +549,7 @@ impl TxnFileCommand {
                         ));
                     }
                     Either::Right(shared_locks) => {
+                        validate_shared_lock_declaration(txn_protocol_guard)?;
                         return Err(
                             ErrorInner::KeyIsLocked(shared_locks.into_lock_info(key)).into()
                         );
@@ -592,6 +602,7 @@ impl TxnFileCommand {
         snap_access: &SnapAccess,
         concurrency_manager: &ConcurrencyManager,
         extra_cf_scan_mode: crate::storage::config::ExtraCfScanMode,
+        txn_protocol_guard: crate::storage::txn_protocol::TxnProtocolGuard,
     ) -> MvccResult<ProcessResult> {
         self.txn_file().validate()?;
 
@@ -653,6 +664,7 @@ impl TxnFileCommand {
                 for_update_ts,
                 primary_key: self.lock_prefix.as_ref().unwrap().primary.clone(),
                 current_raw_key,
+                txn_protocol_guard,
             };
             self.txn_file()
                 .iter_check_entries(snap_access.data_bound(), &mut checker)
@@ -954,6 +966,7 @@ impl TxnFileCommand {
         current_ts: TimeStamp,
         caller_start_ts: TimeStamp,
         concurrency_manager: &ConcurrencyManager,
+        txn_protocol_guard: crate::storage::txn_protocol::TxnProtocolGuard,
     ) -> MvccResult<ProcessResult> {
         update_max_ts_from_check_txn_status(
             concurrency_manager,
@@ -973,6 +986,7 @@ impl TxnFileCommand {
                     );
                 }
                 Either::Right(shared_locks) => {
+                    validate_shared_lock_declaration(txn_protocol_guard)?;
                     let raw_key = primary_key.clone().into_raw()?;
                     return Err(
                         ErrorInner::KeyIsLocked(shared_locks.into_lock_info(raw_key)).into(),
@@ -1252,6 +1266,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         let write_bytes = self.write_bytes();
         let cmd = mem::take(&mut self.inner_cmd).unwrap();
         let ctx = cmd.ctx().clone();
+        let txn_protocol_guard = context.txn_protocol_policy.for_request(&ctx);
         debug!("txn file process write"; "cmd" => ?cmd, "start_ts" => self.start_ts, "txn_file_snapshot" => ?self.txn_file_snapshot, "ctx" => ?ctx, "snap" => ?snap);
 
         self.validate_and_refresh_non_prewrite_lock(&cmd, snap)?;
@@ -1263,7 +1278,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         };
         let pr = match *cmd {
             Command::Prewrite(_) => {
-                self.process_prewrite(snap, &txn.concurrency_manager)
+                self.process_prewrite(snap, &txn.concurrency_manager, txn_protocol_guard)
                     .await?
             }
             Command::PrewritePessimistic(_) => {
@@ -1271,6 +1286,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
                     snap,
                     &txn.concurrency_manager,
                     context.extra_cf_scan_mode,
+                    txn_protocol_guard,
                 )
                 .await?
             }
@@ -1294,6 +1310,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
                     check_txn_status.current_ts,
                     check_txn_status.caller_start_ts,
                     &txn.concurrency_manager,
+                    txn_protocol_guard,
                 )
                 .await?
             }
@@ -1549,6 +1566,7 @@ struct TxnFilePessimisticActionChecker {
     reader: crate::storage::mvcc::reader::CloudReader,
     primary_key: Vec<u8>,
     current_raw_key: Vec<u8>,
+    txn_protocol_guard: crate::storage::txn_protocol::TxnProtocolGuard,
 }
 
 impl TxnFilePessimisticActionChecker {
@@ -1841,6 +1859,7 @@ impl TxnFilePessimisticActionChecker {
             match lock_or_shared {
                 Either::Left(lock) => self.check_lock(lock, action)?,
                 Either::Right(shared_locks) => {
+                    validate_shared_lock_declaration(self.txn_protocol_guard)?;
                     return Err(MvccError::from(ErrorInner::KeyIsLocked(
                         shared_locks.into_lock_info(self.current_raw_key.clone()),
                     )));

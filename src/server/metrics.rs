@@ -710,27 +710,31 @@ pub fn get_txn_rpc_origin(ctx: &Context) -> TxnRpcOrigin {
 
 /// Records the declared transaction protocol and caller origin for one RPC.
 pub fn record_txn_protocol_caller_audit(
-    ctx: &Context,
     command: TxnRpcCommand,
+    origin: TxnRpcOrigin,
     declaration_state: TxnRpcDeclarationState,
 ) {
     TXN_PROTOCOL_CALLER_AUDIT_COUNTER
         .get(command)
-        .get(get_txn_rpc_origin(ctx))
+        .get(origin)
         .get(declaration_state)
         .inc();
 }
 
 /// Records a transaction protocol compatibility rejection.
 pub fn record_txn_protocol_incompatible_rejection(
-    ctx: &Context,
     command: TxnRpcCommand,
+    origin: TxnRpcOrigin,
     required_semantic: &'static str,
     reason: &'static str,
 ) {
-    let origin = get_txn_rpc_origin(ctx).get_str();
     TXN_PROTOCOL_INCOMPATIBLE_REJECTION_COUNTER_VEC
-        .with_label_values(&[command.get_str(), origin, required_semantic, reason])
+        .with_label_values(&[
+            command.get_str(),
+            origin.get_str(),
+            required_semantic,
+            reason,
+        ])
         .inc();
 }
 
@@ -747,9 +751,12 @@ pub fn record_txn_protocol_admission_bypass(
 }
 
 /// Records a transaction request rejected before it reaches the scheduler.
-pub fn record_invalid_txn_request(ctx: &Context, command: TxnRpcCommand, reason: &'static str) {
-    let origin = get_txn_rpc_origin(ctx).get_str();
+pub fn record_invalid_txn_request(
+    command: TxnRpcCommand,
+    origin: TxnRpcOrigin,
+    reason: &'static str,
+) {
     TXN_PROTOCOL_INVALID_REQUEST_COUNTER_VEC
-        .with_label_values(&[command.get_str(), origin, reason])
+        .with_label_values(&[command.get_str(), origin.get_str(), reason])
         .inc();
 }

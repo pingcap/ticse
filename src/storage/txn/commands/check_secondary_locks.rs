@@ -71,7 +71,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
 
         let mut txn = MvccTxn::new(self.start_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(self.start_ts, snapshot, &self.ctx),
+            SnapshotReader::new_with_ctx_and_policy(
+                self.start_ts,
+                snapshot,
+                &self.ctx,
+                context.txn_protocol_policy,
+            ),
             context.statistics,
         );
         let mut released_locks = ReleasedLocks::new();
@@ -116,6 +121,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                 Some(Either::Right(mut shared_locks))
                     if shared_locks.contains_start_ts(self.start_ts) =>
                 {
+                    reader.validate_shared_lock_declaration()?;
                     let lock = shared_locks
                         .get_lock(&self.start_ts)
                         .map_err(crate::storage::mvcc::Error::from)?
@@ -275,7 +281,14 @@ pub mod tests {
             commands::WriteCommand, scheduler::DEFAULT_EXECUTION_DURATION_LIMIT, tests::*,
             txn_status_cache::TxnStatusCache,
         },
+        txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK,
     };
+
+    fn shared_lock_context() -> Context {
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+        ctx
+    }
 
     #[cfg(test)]
     fn write_shared_locks<E: Engine>(engine: &E, key: &[u8], start_ts: impl Into<TimeStamp>) {
@@ -323,7 +336,7 @@ pub mod tests {
         let lock_ts = lock_ts.into();
         let cm = ConcurrencyManager::new(lock_ts);
         let command = crate::storage::txn::commands::CheckSecondaryLocks {
-            ctx: Context::default(),
+            ctx: shared_lock_context(),
             keys: vec![Key::from_raw(key)],
             start_ts: lock_ts,
             deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
@@ -335,6 +348,7 @@ pub mod tests {
                 concurrency_manager: cm,
                 extra_op: Default::default(),
                 extra_cf_scan_mode: Default::default(),
+                txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                 statistics: &mut Default::default(),
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -351,7 +365,7 @@ pub mod tests {
         lock_ts: impl Into<TimeStamp>,
         expect_status: SecondaryLocksStatus,
     ) {
-        let ctx = Context::default();
+        let ctx = shared_lock_context();
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let lock_ts = lock_ts.into();
         let cm = ConcurrencyManager::new(lock_ts);
@@ -369,6 +383,7 @@ pub mod tests {
                     concurrency_manager: cm,
                     extra_op: Default::default(),
                     extra_cf_scan_mode: Default::default(),
+                    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -460,6 +475,8 @@ pub mod tests {
                         concurrency_manager: cm.clone(),
                         extra_op: Default::default(),
                         extra_cf_scan_mode: Default::default(),
+                        txn_protocol_policy:
+                            crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                         statistics: &mut Default::default(),
                         async_apply_prewrite: false,
                         txn_status_cache: &TxnStatusCache::new_for_test(),

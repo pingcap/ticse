@@ -778,6 +778,8 @@ mod tests {
                         concurrency_manager: ConcurrencyManager::new(10.into()),
                         extra_op: Default::default(),
                         extra_cf_scan_mode: Default::default(),
+                        txn_protocol_policy:
+                            crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                         statistics: &mut statistics,
                         async_apply_prewrite: false,
                         txn_status_cache: &txn_status_cache,

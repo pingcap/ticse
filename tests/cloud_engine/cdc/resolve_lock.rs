@@ -33,7 +33,7 @@ use test_cloud_server::{
     util::Mutation,
 };
 use test_util::alloc_port;
-use tikv::config::TikvConfig;
+use tikv::{config::TikvConfig, storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK};
 use tikv_client::TimestampExt as _;
 use tikv_util::config::ReadableDuration;
 use txn_types::{LockType, TimeStamp, WriteType};
@@ -262,6 +262,7 @@ fn test_resolve_lock() {
         || "wait replication worker store registered".into(),
     );
     let rep_txn_client = rt.block_on(keyspace_svc.new_txn_client());
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
 
     // Create transaction states on upstream:
     // 1) not committed, with both Put and Delete locks

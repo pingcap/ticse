@@ -10,6 +10,7 @@ use std::{
 };
 
 use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
+use error_code::ErrorCodeExt;
 use futures::{
     compat::Future01CompatExt,
     future::{self, BoxFuture, Future, FutureExt, TryFutureExt},
@@ -50,7 +51,7 @@ use tikv::{
         SecondaryLocksStatus, Storage, TxnStatus,
         errors::{
             extract_committed, extract_key_error, extract_key_errors, extract_region_error,
-            map_kv_pairs,
+            extract_region_error_from_error, map_kv_pairs,
         },
         kv::Engine,
         lock_manager::LockManager,
@@ -157,6 +158,7 @@ fn check_txn_protocol_admission(
     admission_config: &TxnProtocolAdmissionConfig,
 ) -> Option<errorpb::Error> {
     let declaration = ctx.get_txn_protocol_version();
+    let origin = get_txn_rpc_origin(ctx);
     if ctx.get_request_origin() == RequestOrigin::RequestOriginUnknown
         && should_log_txn_protocol_warning(&LAST_UNKNOWN_TXN_PROTOCOL_ORIGIN_WARNING_SECS)
     {
@@ -165,7 +167,7 @@ fn check_txn_protocol_admission(
             "command" => command.get_str(),
             "region_id" => ctx.get_region_id(),
             "caller" => %caller,
-            "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+            "request_origin" => origin.get_str(),
             "raw_request_origin" => ctx.get_request_origin() as i32,
             "txn_protocol_version" => declaration,
             "request_source" => ctx.get_request_source(),
@@ -174,7 +176,7 @@ fn check_txn_protocol_admission(
     }
     match tikv::storage::txn_protocol::check_admission(ctx) {
         Some(rejection) => {
-            record_txn_protocol_caller_audit(ctx, command, TxnRpcDeclarationState::out_of_range);
+            record_txn_protocol_caller_audit(command, origin, TxnRpcDeclarationState::out_of_range);
             if !admission_config.is_enabled() {
                 record_txn_protocol_admission_bypass(
                     ctx,
@@ -188,7 +190,7 @@ fn check_txn_protocol_admission(
                         "command" => command.get_str(),
                         "region_id" => ctx.get_region_id(),
                         "caller" => %caller,
-                        "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+                        "request_origin" => origin.get_str(),
                         "raw_request_origin" => ctx.get_request_origin() as i32,
                         "txn_protocol_version" => declaration,
                         "request_source" => ctx.get_request_source(),
@@ -200,8 +202,8 @@ fn check_txn_protocol_admission(
                 return None;
             }
             record_txn_protocol_incompatible_rejection(
-                ctx,
                 command,
+                origin,
                 "global_version",
                 "txn_protocol_version_out_of_range",
             );
@@ -211,7 +213,7 @@ fn check_txn_protocol_admission(
                     "command" => command.get_str(),
                     "region_id" => ctx.get_region_id(),
                     "caller" => %caller,
-                    "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+                    "request_origin" => origin.get_str(),
                     "raw_request_origin" => ctx.get_request_origin() as i32,
                     "txn_protocol_version" => declaration,
                     "request_source" => ctx.get_request_source(),
@@ -229,7 +231,7 @@ fn check_txn_protocol_admission(
                 } else {
                     TxnRpcDeclarationState::valid
                 };
-            record_txn_protocol_caller_audit(ctx, command, declaration_state);
+            record_txn_protocol_caller_audit(command, origin, declaration_state);
             None
         }
     }
@@ -241,14 +243,15 @@ fn reject_invalid_txn_request(
     command: TxnRpcCommand,
     reason: &'static str,
 ) -> KeyError {
-    record_invalid_txn_request(ctx, command, reason);
+    let origin = get_txn_rpc_origin(ctx);
+    record_invalid_txn_request(command, origin, reason);
     if should_log_txn_protocol_warning(&LAST_INVALID_TXN_REQUEST_WARNING_SECS) {
         warn!(
             "transaction RPC request is invalid";
             "command" => command.get_str(),
             "region_id" => ctx.get_region_id(),
             "caller" => %caller,
-            "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+            "request_origin" => origin.get_str(),
             "raw_request_origin" => ctx.get_request_origin() as i32,
             "txn_protocol_version" => ctx.get_txn_protocol_version(),
             "request_source" => ctx.get_request_source(),
@@ -258,6 +261,26 @@ fn reject_invalid_txn_request(
     let mut error = KeyError::default();
     error.set_abort(format!("invalid_txn_request:{reason}"));
     error
+}
+
+fn record_shared_lock_incompatible_rejection_from_region_error(
+    command: TxnRpcCommand,
+    origin: TxnRpcOrigin,
+    error: &errorpb::Error,
+) {
+    if error.has_incompatible_request()
+        && error
+            .get_incompatible_request()
+            .get_min_compatible_txn_protocol_version()
+            == tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK
+    {
+        record_txn_protocol_incompatible_rejection(
+            command,
+            origin,
+            "shared_lock",
+            "txn_protocol_version_out_of_range",
+        );
+    }
 }
 
 fn validate_resolve_lock_req(req: &ResolveLockRequest) -> Option<&'static str> {
@@ -2437,6 +2460,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let txn_rpc_origin = get_txn_rpc_origin(req.get_context());
     let ctx = req.get_context();
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
@@ -2466,6 +2490,11 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         let v = v.await;
         let mut resp = ScanLockResponse::default();
         if let Some(err) = extract_region_error(&v) {
+            record_shared_lock_incompatible_rejection_from_region_error(
+                TxnRpcCommand::scan_lock,
+                txn_rpc_origin,
+                &err,
+            );
             resp.set_region_error(err);
         } else {
             match v {
@@ -2600,6 +2629,21 @@ macro_rules! set_invalid_txn_request_error {
     };
 }
 
+fn set_pessimistic_lock_error(resp: &mut PessimisticLockResponse, error: &tikv::storage::Error) {
+    // PessimisticLock nests command errors inside an otherwise successful
+    // scheduler result, so the common region-error extraction cannot see them.
+    // Only protocol incompatibility changes the response envelope; other inner
+    // errors retain the legacy KeyError encoding.
+    let region_error = (error.error_code() == error_code::storage::TXN_PROTOCOL_INCOMPATIBLE)
+        .then(|| extract_region_error_from_error(error))
+        .flatten();
+    if let Some(region_error) = region_error {
+        resp.set_region_error(region_error);
+    } else {
+        resp.set_errors(vec![extract_key_error(error)].into());
+    }
+}
+
 macro_rules! txn_command_future {
     ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, validate_txn_req: |$validation_req:ident| $invalid_reason:expr; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
         txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {
@@ -2678,6 +2722,7 @@ macro_rules! txn_command_future {
             txn_protocol_admission: &TxnProtocolAdmissionConfig,
         ) -> BoxFuture<'static, ServerResult<$resp_ty>> {
             let ctx = $req.get_context();
+            let txn_rpc_origin = get_txn_rpc_origin(ctx);
             if let Some(err) = check_txn_protocol_admission(
                 ctx,
                 $caller,
@@ -2712,9 +2757,21 @@ macro_rules! txn_command_future {
                 };
                 let mut $resp = $resp_ty::default();
                 if let Some(err) = extract_region_error(&$v) {
+                    record_shared_lock_incompatible_rejection_from_region_error(
+                        TxnRpcCommand::$command,
+                        txn_rpc_origin,
+                        &err,
+                    );
                     $resp.set_region_error(err);
                 } else {
                     $else_branch;
+                    if $resp.has_region_error() {
+                        record_shared_lock_incompatible_rejection_from_region_error(
+                            TxnRpcCommand::$command,
+                            txn_rpc_origin,
+                            $resp.get_region_error(),
+                        );
+                    }
                 }
                 Ok($resp)
             })
@@ -2742,7 +2799,7 @@ txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, Pes
             }
             Err(e) => resp.set_errors(vec![e.extract_key_error()].into()),
         },
-        Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
+        Err(e) | Ok(Err(e)) => set_pessimistic_lock_error(&mut resp, &e),
     }
 });
 txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, pessimistic_rollback,
@@ -2977,7 +3034,15 @@ mod tests {
 
     use futures::{channel::oneshot, executor::block_on};
     use slog::slog_warn;
-    use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_MAX;
+    use tikv::storage::{
+        Error as StorageError, ErrorInner as StorageErrorInner,
+        kv::{Error as KvError, ErrorInner as KvErrorInner},
+        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner},
+        txn::{Error as TxnError, ErrorInner as TxnErrorInner},
+        txn_protocol::{
+            IncompatibleRequest, TXN_PROTOCOL_VERSION_LEGACY, TXN_PROTOCOL_VERSION_MAX,
+        },
+    };
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
@@ -3038,6 +3103,38 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn test_pessimistic_lock_incompatible_error_uses_region_error() {
+        let error = StorageError::from(StorageErrorInner::Txn(TxnError::from(
+            TxnErrorInner::Mvcc(MvccError::from(MvccErrorInner::IncompatibleRequest(
+                IncompatibleRequest::require_shared_lock(TXN_PROTOCOL_VERSION_LEGACY),
+            ))),
+        )));
+        let mut response = PessimisticLockResponse::default();
+
+        set_pessimistic_lock_error(&mut response, &error);
+
+        assert!(response.has_region_error());
+        assert!(response.get_region_error().has_incompatible_request());
+        assert!(response.get_errors().is_empty());
+    }
+
+    #[test]
+    fn test_pessimistic_lock_other_region_error_uses_key_error() {
+        let mut region_error = errorpb::Error::default();
+        region_error.set_not_leader(Default::default());
+        let error = StorageError::from(StorageErrorInner::Kv(KvError::from(
+            KvErrorInner::Request(region_error),
+        )));
+        let mut response = PessimisticLockResponse::default();
+
+        assert!(extract_region_error_from_error(&error).is_some());
+        set_pessimistic_lock_error(&mut response, &error);
+
+        assert!(!response.has_region_error());
+        assert_eq!(response.get_errors().len(), 1);
     }
 
     #[test]

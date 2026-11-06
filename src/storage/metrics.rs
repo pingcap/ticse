@@ -591,6 +591,11 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref ASYNC_RESOLVE_LOCK_INCOMPATIBLE_COUNTER: IntCounter = register_int_counter!(
+        "tikv_async_resolve_lock_incompatible_total",
+        "Total async resolve-lock batches stopped by transaction protocol incompatibility."
+    )
+    .unwrap();
     pub static ref KV_COMMAND_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_storage_command_total",
         "Total number of commands received.",

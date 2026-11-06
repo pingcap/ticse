@@ -264,6 +264,14 @@ impl CommandExt for Prewrite {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Prewrite {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+        let txn_protocol_guard = context.txn_protocol_policy.for_request(&self.ctx);
+        if self
+            .mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::SharedLock(..)))
+        {
+            crate::storage::txn::commands::validate_shared_lock_declaration(txn_protocol_guard)?;
+        }
         if !self.txn_file_chunks.is_empty()
             && self
                 .mutations
@@ -452,6 +460,14 @@ impl CommandExt for PrewritePessimistic {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PrewritePessimistic {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+        let txn_protocol_guard = context.txn_protocol_policy.for_request(&self.ctx);
+        if self
+            .mutations
+            .iter()
+            .any(|(mutation, _)| matches!(mutation, Mutation::SharedLock(..)))
+        {
+            crate::storage::txn::commands::validate_shared_lock_declaration(txn_protocol_guard)?;
+        }
         if !self.txn_file_chunks.is_empty()
             && self
                 .mutations
@@ -549,11 +565,12 @@ impl<K: PrewriteKind> Prewriter<K> {
             MvccTxn::new(self.start_ts, context.concurrency_manager)
         };
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx_and_scan_mode(
+            SnapshotReader::new_with_ctx_and_scan_mode_and_guard(
                 self.start_ts,
                 snapshot,
                 &self.ctx,
                 context.extra_cf_scan_mode,
+                context.txn_protocol_policy.for_request(&self.ctx),
             ),
             context.statistics,
         );
@@ -1060,8 +1077,15 @@ mod tests {
             },
             txn_status_cache::TxnStatusCache,
         },
+        txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK,
         types::TxnStatus,
     };
+
+    fn shared_lock_context() -> Context {
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
+        ctx
+    }
 
     fn inner_test_prewrite_skip_constraint_check(pri_key_number: u8, write_num: usize) {
         let mut mutations = Vec::default();
@@ -1645,7 +1669,7 @@ mod tests {
                 false,
                 AssertionLevel::Off,
                 vec![],
-                Context::default(),
+                shared_lock_context(),
             ),
         )
         .unwrap_err();
@@ -1669,7 +1693,7 @@ mod tests {
                 false,
                 AssertionLevel::Off,
                 vec![],
-                Context::default(),
+                shared_lock_context(),
             ),
         )
         .unwrap_err();
@@ -1693,7 +1717,7 @@ mod tests {
                 true,
                 AssertionLevel::Off,
                 vec![],
-                Context::default(),
+                shared_lock_context(),
             ),
         )
         .unwrap_err();
@@ -1728,7 +1752,7 @@ mod tests {
                 false,
                 AssertionLevel::Off,
                 vec![1],
-                Context::default(),
+                shared_lock_context(),
             ),
         )
         .unwrap_err();
@@ -1752,7 +1776,7 @@ mod tests {
                 false,
                 AssertionLevel::Off,
                 vec![1],
-                Context::default(),
+                shared_lock_context(),
             ),
         )
         .unwrap_err();
@@ -1778,7 +1802,7 @@ mod tests {
             false,
             false,
             false,
-            Context::default(),
+            shared_lock_context(),
         )
         .cmd
         .process_write(
@@ -1788,6 +1812,7 @@ mod tests {
                 concurrency_manager: cm.clone(),
                 extra_op: ExtraOp::Noop,
                 extra_cf_scan_mode: Default::default(),
+                txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                 statistics: &mut statistics,
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1814,7 +1839,7 @@ mod tests {
             false,
             AssertionLevel::Off,
             vec![],
-            Context::default(),
+            shared_lock_context(),
         );
         let snap = engine.snapshot(Default::default()).unwrap();
         let ret = cmd
@@ -1826,6 +1851,7 @@ mod tests {
                     concurrency_manager: cm,
                     extra_op: ExtraOp::Noop,
                     extra_cf_scan_mode: Default::default(),
+                    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                     statistics: &mut statistics,
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1857,7 +1883,7 @@ mod tests {
             false,
             false,
             false,
-            Context::default(),
+            shared_lock_context(),
         )
         .cmd
         .process_write(
@@ -1867,6 +1893,7 @@ mod tests {
                 concurrency_manager: cm.clone(),
                 extra_op: ExtraOp::Noop,
                 extra_cf_scan_mode: Default::default(),
+                txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                 statistics: &mut statistics,
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1901,7 +1928,7 @@ mod tests {
             false,
             AssertionLevel::Off,
             vec![],
-            Context::default(),
+            shared_lock_context(),
         );
         let ret = cmd
             .cmd
@@ -1912,6 +1939,7 @@ mod tests {
                     concurrency_manager: cm,
                     extra_op: ExtraOp::Noop,
                     extra_cf_scan_mode: Default::default(),
+                    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                     statistics: &mut statistics,
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1944,6 +1972,7 @@ mod tests {
                     concurrency_manager: ConcurrencyManager::new(10.into()),
                     extra_op: ExtraOp::Noop,
                     extra_cf_scan_mode: Default::default(),
+                    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2123,6 +2152,7 @@ mod tests {
                 concurrency_manager: cm.clone(),
                 extra_op: ExtraOp::Noop,
                 extra_cf_scan_mode: Default::default(),
+                txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                 statistics: &mut statistics,
                 async_apply_prewrite: case.async_apply_prewrite,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2236,6 +2266,7 @@ mod tests {
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2265,6 +2296,7 @@ mod tests {
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2350,6 +2382,7 @@ mod tests {
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2383,6 +2416,7 @@ mod tests {
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2656,6 +2690,7 @@ mod tests {
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2681,6 +2716,7 @@ mod tests {
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2889,6 +2925,7 @@ mod tests {
             concurrency_manager: ConcurrencyManager::new(20.into()),
             extra_op: ExtraOp::Noop,
             extra_cf_scan_mode: Default::default(),
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),

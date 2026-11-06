@@ -95,13 +95,24 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         context: WriteContext<'_, L>,
     ) -> Result<WriteResult> {
         let is_background = self.is_background;
+        let txn_protocol_policy = context.txn_protocol_policy;
         let (ctx, txn_status, key_locks) = (self.ctx, self.txn_status, self.key_locks);
 
         let mut txn = MvccTxn::new(TimeStamp::zero(), context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(TimeStamp::zero(), snapshot, &ctx),
+            SnapshotReader::new_with_ctx_and_policy(
+                TimeStamp::zero(),
+                snapshot,
+                &ctx,
+                txn_protocol_policy,
+            ),
             context.statistics,
         );
+        // Compatible callers need no extra lock lookup before commit/cleanup.
+        let needs_shared_lock_check = txn_protocol_policy
+            .for_request(&ctx)
+            .require_shared_lock()
+            .is_err();
 
         let mut scan_key = self.scan_key.take();
         let rows = key_locks.len();
@@ -113,6 +124,16 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             let commit_ts = *txn_status
                 .get(&current_lock.ts)
                 .expect("txn status not found");
+
+            // Strict version 0/1 callers need this extra read to reject a matching
+            // shared-lock holder before commit/cleanup can mutate it. Version 2
+            // is the normal steady state and skips this read; the duplicate-read
+            // overhead for transitional callers is an accepted tradeoff.
+            if needs_shared_lock_check
+                && matches!(reader.load_lock(&current_key)?, Some(tikv_util::Either::Right(shared_locks)) if shared_locks.contains_start_ts(current_lock.ts))
+            {
+                reader.validate_shared_lock_declaration()?;
+            }
 
             let released = if commit_ts.is_zero() {
                 tikv_util::txn_info!(trace_event::types::Category::WriteDetails,

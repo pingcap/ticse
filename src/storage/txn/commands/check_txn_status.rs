@@ -94,7 +94,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
 
         let mut txn = MvccTxn::new(self.lock_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(self.lock_ts, snapshot, &self.ctx),
+            SnapshotReader::new_with_ctx_and_policy(
+                self.lock_ts,
+                snapshot,
+                &self.ctx,
+                context.txn_protocol_policy,
+            ),
             context.statistics,
         );
 
@@ -171,6 +176,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
             // Shared locks are secondary-only. Unrelated holders must not hide this
             // transaction's commit or rollback record.
             Some(Either::Right(shared_locks)) if shared_locks.contains_start_ts(self.lock_ts) => {
+                reader.validate_shared_lock_declaration()?;
                 return Err(crate::storage::mvcc::Error::from(
                     crate::storage::mvcc::ErrorInner::PrimaryMismatch(
                         shared_locks.into_lock_info(self.primary_key.clone().into_raw()?),
@@ -336,13 +342,16 @@ pub mod tests {
         resolving_pessimistic_lock: bool,
         status_pred: impl FnOnce(TxnStatus) -> bool,
     ) {
-        let ctx = Context::default();
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(
+            crate::storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK,
+        );
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let current_ts = current_ts.into();
         let cm = ConcurrencyManager::new(current_ts);
         let lock_ts: TimeStamp = lock_ts.into();
         let command = crate::storage::txn::commands::CheckTxnStatus {
-            ctx: Context::default(),
+            ctx: ctx.clone(),
             primary_key: Key::from_raw(primary_key),
             lock_ts,
             caller_start_ts: caller_start_ts.into(),
@@ -362,6 +371,7 @@ pub mod tests {
                     concurrency_manager: cm,
                     extra_op: Default::default(),
                     extra_cf_scan_mode: Default::default(),
+                    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -395,7 +405,10 @@ pub mod tests {
         force_sync_commit: bool,
         resolving_pessimistic_lock: bool,
     ) -> txn::Error {
-        let ctx = Context::default();
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(
+            crate::storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK,
+        );
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let current_ts = current_ts.into();
         let cm = ConcurrencyManager::new(current_ts);
@@ -421,6 +434,7 @@ pub mod tests {
                     concurrency_manager: cm,
                     extra_op: Default::default(),
                     extra_cf_scan_mode: Default::default(),
+                    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),

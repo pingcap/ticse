@@ -745,6 +745,7 @@ impl ServerCluster {
             ref_store: self.ref_store.clone(),
             max_ts: Default::default(),
             async_commit: false,
+            txn_protocol_version: 0,
             lock_resolver,
             txn_file_helper,
         }
