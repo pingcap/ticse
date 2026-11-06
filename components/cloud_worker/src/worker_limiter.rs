@@ -441,7 +441,8 @@ mod tests {
     #[test]
     fn test_txn_chunk_limiter_effective_permit_bounds() {
         let mut config = TxnChunkLimiterConfig::default();
-        for (quota, global, keyspace) in [(0.1, 2, 2), (0.5, 3, 2), (1.25, 7, 2), (2.75, 16, 5)] {
+        for (quota, global, keyspace) in [(0.1, 2, 2), (0.5, 12, 4), (1.25, 30, 10), (2.75, 66, 22)]
+        {
             config.validate_with_cpu_quota(quota).unwrap();
             assert_eq!(
                 super::concurrency(quota, config.global_concurrency_factor),
