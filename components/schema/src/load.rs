@@ -109,7 +109,14 @@ async fn load_db_tables(
 
         for (key, value) in pairs {
             let mut suffix = &key[prefix_len..];
-            let field = decode_bytes(&mut suffix, false).unwrap();
+            let field = match decode_bytes(&mut suffix, false) {
+                Ok(field) => field,
+                Err(err) => {
+                    warn!("load schema: invalid table meta key";
+                        "key" => log_wrappers::Value::key(&key), "err" => ?err);
+                    continue;
+                }
+            };
             if !field.starts_with(M_TABLE_PREFIX) {
                 continue;
             }
