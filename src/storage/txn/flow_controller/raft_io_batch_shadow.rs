@@ -56,12 +56,62 @@ pub(super) struct Load {
     pub competition: bool,
     /// Dominant tenant during local competition with actual recent grants.
     pub dominant_granting: Option<u32>,
+    /// A bounded group of heavy local writers with lighter traffic alongside
+    /// it.
+    pub multi: Option<MultiAttribution>,
     /// Whether local prepared writes are still waiting for admission.
     pub queued: bool,
     pub bypass_budget: f64,
     /// The independent memory and WAL ceiling before applying the IO cap.
     pub safety_rate: f64,
     pub min_rate: f64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Cohort {
+    Pair([u32; 2]),
+    Triple([u32; 3]),
+}
+
+impl Cohort {
+    fn size(self) -> u8 {
+        match self {
+            Self::Pair(_) => 2,
+            Self::Triple(_) => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MultiAttribution {
+    pub cohort: Cohort,
+    pub grant_share: f64,
+    pub grants_qualified: bool,
+    pub bypass_budget: f64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Competition {
+    #[default]
+    None,
+    Single,
+    Multi(Cohort),
+}
+
+impl Competition {
+    fn cohort(self) -> Option<Cohort> {
+        match self {
+            Self::Multi(cohort) => Some(cohort),
+            _ => None,
+        }
+    }
+
+    fn bypass_budget(self, load: &Load) -> f64 {
+        match load.multi {
+            Some(multi) if self.cohort() == Some(multi.cohort) => multi.bypass_budget,
+            _ => load.bypass_budget,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -134,7 +184,7 @@ impl Baseline {
 struct Sparse {
     window: RaftIoBatchWindow,
     seconds: u64,
-    competition: bool,
+    competition: Competition,
 }
 
 struct Evidence {
@@ -170,8 +220,14 @@ impl Moderate {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GrantSource {
+    Single(u32),
+    Multi(Cohort),
+}
+
 struct GrantHistory {
-    tenant: u32,
+    source: GrantSource,
     first: u64,
     last: u64,
 }
@@ -181,6 +237,8 @@ struct Decisions {
     healthy: u64,
     recovering_nonbinding: bool,
     grant_history: Option<GrantHistory>,
+    competition: Competition,
+    limited_cohort: Option<Cohort>,
     anchor: Option<f64>,
     min_anchor_rate_ratio: f64,
     other_rate_floor: f64,
@@ -200,6 +258,8 @@ impl Default for Decisions {
             healthy: 0,
             recovering_nonbinding: false,
             grant_history: None,
+            competition: Competition::None,
+            limited_cohort: None,
             anchor: None,
             min_anchor_rate_ratio: TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
             other_rate_floor: 0.0,
@@ -229,19 +289,19 @@ impl Decisions {
         self.moderate = Moderate::default();
     }
 
-    fn observe_grant(&mut self, second: u64, tenant: Option<u32>) {
-        let Some(tenant) = tenant else {
+    fn observe_grant(&mut self, second: u64, source: Option<GrantSource>) {
+        let Some(source) = source else {
             self.grant_history = None;
             return;
         };
         if let Some(history) = &mut self.grant_history
-            && history.tenant == tenant
+            && history.source == source
             && second == history.last + 1
         {
             history.last = second;
         } else {
             self.grant_history = Some(GrantHistory {
-                tenant,
+                source,
                 first: second,
                 last: second,
             });
@@ -257,13 +317,51 @@ impl Decisions {
             .max(anchor * self.min_anchor_rate_ratio)
     }
 
+    fn competition(&self, load: &Load) -> Competition {
+        // Once throttled, the same heavy writers may own fewer actual grants.
+        // Continue to recognize them while offered or queued demand qualifies.
+        if let Some(multi) = load.multi
+            && self.limited_cohort == Some(multi.cohort)
+        {
+            return Competition::Multi(multi.cohort);
+        }
+        if load.competition {
+            return Competition::Single;
+        }
+        match load.multi {
+            Some(multi) if multi.grants_qualified => Competition::Multi(multi.cohort),
+            _ => Competition::None,
+        }
+    }
+
+    fn observe_load(&mut self, second: u64, load: &Load, competition: Competition) {
+        if self.competition != competition
+            && (self.competition.cohort().is_some() || competition.cohort().is_some())
+        {
+            self.clear_streaks();
+        }
+        self.competition = competition;
+        let source = match competition {
+            Competition::None => None,
+            Competition::Single => load.dominant_granting.map(GrantSource::Single),
+            Competition::Multi(cohort) => load
+                .multi
+                .filter(|multi| multi.grants_qualified)
+                .map(|_| GrantSource::Multi(cohort)),
+        };
+        self.observe_grant(second, source);
+    }
+
     fn evaluate(&mut self, second: u64, load: &Load, evidence: Evidence) -> &'static str {
-        self.other_rate_floor = load.min_rate.max(load.bypass_budget / 0.9);
-        let hard = evidence.overloaded && load.competition;
+        let competition = self.competition(load);
+        let cohort = competition.cohort();
+        self.other_rate_floor = load.min_rate.max(competition.bypass_budget(load) / 0.9);
+        let competing = competition != Competition::None;
+        let hard = evidence.overloaded && competing;
         let moderate = if let Some(qualified) = evidence.moderate_batch
             && self.cap.is_finite()
             && self.cap < load.safety_rate
-            && load.competition
+            && competing
             && !evidence.healthy
             && self.probe_from.is_none()
         {
@@ -283,8 +381,7 @@ impl Decisions {
             } else {
                 self.bad = 0;
             }
-            // The byte ledger divides by five even during ramp-up. Wait until
-            // one dominant tenant has been granting across the whole interval.
+            // The byte ledger divides by five even during ramp-up.
             if self.cap.is_infinite() && self.grant_history_seconds() < INITIAL_GRANT_SECONDS {
                 return "awaiting_grant_history";
             }
@@ -303,6 +400,12 @@ impl Decisions {
                 self.last_stalled_batch = evidence.stalled_batch;
                 self.moderate = Moderate::default();
                 return "would_rollback";
+            }
+            // A new attribution needs fresh grant history before making a cut.
+            // Rolling back a probe only restores the previous stable rate.
+            if cohort != self.limited_cohort && self.grant_history_seconds() < INITIAL_GRANT_SECONDS
+            {
+                return "awaiting_grant_history";
             }
             // A first cut still requires a grant below independent safety.
             // An existing cap can become nonbinding when safety contracts.
@@ -326,6 +429,7 @@ impl Decisions {
                 return "at_floor";
             }
             self.cap = candidate;
+            self.limited_cohort = cohort;
             self.anchor = Some(anchor);
             self.next_change = second + CUT_INTERVAL;
             self.last_stalled_batch = evidence.stalled_batch;
@@ -366,6 +470,7 @@ impl Decisions {
         if nonbinding {
             self.cap = f64::INFINITY;
             self.anchor = None;
+            self.limited_cohort = None;
             return "would_release";
         }
         self.probe_from = Some(self.cap);
@@ -487,6 +592,7 @@ impl Shadow {
             let reason = if !context.invalid && self.second == snapshot.second.checked_sub(1) {
                 let closed = snapshot.closed.unwrap();
                 let load = load();
+                let competition = self.decisions.competition(&load);
                 for (field, value) in [
                     ("window_batches", closed.batches() as f64),
                     ("window_small_batches", closed.small_batches() as f64),
@@ -506,12 +612,30 @@ impl Shadow {
                         seconds(context.oldest.map(|(_, age)| age)),
                     ),
                     ("local_active_tenants", load.active as f64),
-                    ("local_competition", f64::from(load.competition)),
+                    (
+                        "local_competition",
+                        f64::from(competition != Competition::None),
+                    ),
+                    (
+                        "local_cohort_size",
+                        f64::from(competition.cohort().map_or(0, Cohort::size)),
+                    ),
+                    (
+                        "local_cohort_grant_share",
+                        load.multi.map_or(0.0, |multi| multi.grant_share),
+                    ),
+                    (
+                        "local_cohort_grants_qualified",
+                        f64::from(load.multi.is_some_and(|multi| multi.grants_qualified)),
+                    ),
                     ("local_grant_bytes_per_sec", load.grant),
                     ("local_offered_bytes_per_sec", load.demand),
                     ("local_queued", f64::from(load.queued)),
                     ("local_safety_rate_bytes_per_sec", load.safety_rate),
-                    ("bypass_budget_bytes_per_sec", load.bypass_budget),
+                    (
+                        "bypass_budget_bytes_per_sec",
+                        competition.bypass_budget(&load),
+                    ),
                 ] {
                     set(field, value);
                 }
@@ -574,11 +698,12 @@ impl Shadow {
             return "baseline_learning";
         };
 
-        if self.sparse.seconds != 0 && self.sparse.competition != load.competition {
+        let competition = self.decisions.competition(&load);
+        if self.sparse.seconds != 0 && self.sparse.competition != competition {
             self.sparse = Sparse::default();
             self.decisions.clear_streaks();
         }
-        self.decisions.observe_grant(second, load.dominant_granting);
+        self.decisions.observe_load(second, &load, competition);
         let high = baseline.high(self.high_jitter_multiplier);
         let stalled = context
             .oldest
@@ -599,7 +724,7 @@ impl Shadow {
                 self.sparse = Sparse {
                     window,
                     seconds: window_seconds,
-                    competition: load.competition,
+                    competition,
                 };
                 return "collecting_samples";
             }
@@ -712,6 +837,7 @@ mod tests {
             demand: 110.0,
             competition: true,
             dominant_granting: Some(1),
+            multi: None,
             queued: false,
             bypass_budget: 5.0,
             safety_rate: f64::INFINITY,
@@ -755,7 +881,8 @@ mod tests {
         load: &Load,
         evidence: Evidence,
     ) -> &'static str {
-        decisions.observe_grant(second, load.dominant_granting);
+        let competition = decisions.competition(load);
+        decisions.observe_load(second, load, competition);
         decisions.evaluate(second, load, evidence)
     }
 
@@ -785,7 +912,9 @@ mod tests {
         shadow.decisions.bad = 2;
         shadow.decisions.healthy = 8;
         shadow.decisions.next_change = 6;
-        shadow.decisions.observe_grant(1, Some(1));
+        shadow
+            .decisions
+            .observe_grant(1, Some(GrantSource::Single(1)));
 
         shadow.update_tuning(Some(1.5), None);
         let baseline = shadow.baseline.as_ref().unwrap();
@@ -895,6 +1024,137 @@ mod tests {
         );
         assert_eq!(decisions.anchor, Some(100.0));
         assert_eq!(decisions.cap, 90.0);
+    }
+
+    fn multi_load(cohort: Cohort) -> Load {
+        Load {
+            active: usize::from(cohort.size()) + 1,
+            competition: false,
+            dominant_granting: None,
+            multi: Some(MultiAttribution {
+                cohort,
+                grant_share: 0.95,
+                grants_qualified: true,
+                bypass_budget: 5.0,
+            }),
+            bypass_budget: 95.0,
+            ..mixed_load()
+        }
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_continues_a_limited_cohort_after_grant_share_falls() {
+        let mut decisions = Decisions::default();
+        let cohort = Cohort::Pair([1, 2]);
+        let mut load = multi_load(cohort);
+        for second in 1..=INITIAL_GRANT_SECONDS {
+            assert_ne!(
+                decide(&mut decisions, second, &load, high(None)),
+                "would_cut"
+            );
+        }
+        let first_cut = INITIAL_GRANT_SECONDS + 1;
+        assert_eq!(
+            decide(&mut decisions, first_cut, &load, high(None)),
+            "would_cut"
+        );
+        assert_eq!(decisions.cap, 90.0);
+        assert_eq!(decisions.limited_cohort, Some(cohort));
+
+        load.grant = 80.0;
+        load.queued = true;
+        let multi = load.multi.as_mut().unwrap();
+        multi.grant_share = 0.75;
+        multi.grants_qualified = false;
+        for second in first_cut + 1..first_cut + CUT_INTERVAL {
+            assert_eq!(
+                decide(&mut decisions, second, &load, moderate(true)),
+                "neutral"
+            );
+        }
+        assert_eq!(
+            decide(
+                &mut decisions,
+                first_cut + CUT_INTERVAL,
+                &load,
+                moderate(true),
+            ),
+            "would_cut"
+        );
+        assert_eq!(decisions.cap, 72.0);
+        assert!(decisions.last_cut_moderate);
+
+        load.multi = None;
+        load.queued = false;
+        load.demand = 20.0;
+        let recovery_start = first_cut + CUT_INTERVAL + 1;
+        for second in recovery_start..recovery_start + HEALTHY_SECONDS - 1 {
+            assert_eq!(decide(&mut decisions, second, &load, healthy()), "healthy");
+        }
+        assert_eq!(
+            decide(
+                &mut decisions,
+                recovery_start + HEALTHY_SECONDS - 1,
+                &load,
+                healthy(),
+            ),
+            "would_release"
+        );
+        assert!(decisions.cap.is_infinite());
+        assert_eq!(decisions.limited_cohort, None);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_requalifies_replacement_cohort_before_cutting() {
+        let original = Cohort::Pair([1, 2]);
+        let replacement = Cohort::Triple([2, 3, 4]);
+        let mut decisions = Decisions {
+            cap: 90.0,
+            anchor: Some(100.0),
+            limited_cohort: Some(original),
+            ..Decisions::default()
+        };
+        let load = multi_load(replacement);
+        for second in 1..=INITIAL_GRANT_SECONDS {
+            assert_ne!(
+                decide(&mut decisions, second, &load, high(None)),
+                "would_cut"
+            );
+            assert_eq!(decisions.limited_cohort, Some(original));
+            assert_eq!(decisions.cap, 90.0);
+        }
+        assert_eq!(
+            decide(&mut decisions, INITIAL_GRANT_SECONDS + 1, &load, high(None)),
+            "would_cut"
+        );
+        assert_eq!(decisions.limited_cohort, Some(replacement));
+        assert_eq!(decisions.cap, 81.0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_rolls_back_probe_before_requalifying_cohort() {
+        let original = Cohort::Pair([1, 2]);
+        let replacement = Cohort::Pair([2, 3]);
+        let mut decisions = Decisions {
+            cap: 94.5,
+            probe_from: Some(90.0),
+            anchor: Some(100.0),
+            limited_cohort: Some(original),
+            ..Decisions::default()
+        };
+        let load = multi_load(replacement);
+        for second in 1..BAD_WINDOWS {
+            assert_eq!(
+                decide(&mut decisions, second, &load, high(None)),
+                "high_evidence"
+            );
+        }
+        assert_eq!(
+            decide(&mut decisions, BAD_WINDOWS, &load, high(None)),
+            "would_rollback"
+        );
+        assert_eq!(decisions.cap, 90.0);
+        assert_eq!(decisions.limited_cohort, Some(original));
     }
 
     #[test]

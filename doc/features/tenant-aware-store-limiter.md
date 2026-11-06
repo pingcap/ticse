@@ -331,10 +331,17 @@ The threshold is `max(2 × H, H + multiplier × J)`.
 Lowering it can detect sustained pressure earlier when jitter sets the threshold.
 
 Three bad windows provide pressure evidence. The first rate cut also requires
-five seconds of evidence from consecutive recent grant observations for the
-same dominant local tenant under competition. This ties the cap to traffic the
-Store can control. The resulting rate uses the existing tenant selection and
-limited bucket. A cut reduces the current grant or lower budget by 10%.
+five seconds of recent grants from the same dominant local tenant or the same
+group of heavy writers. A Store can attribute pressure to two or three heavy
+writers when they account for at least 80% of recent demand and grants, and
+the largest remaining writer has less than half the demand of the smallest
+heavy writer. The group must meet the Store minimum grant rate and a lighter
+writer must remain active. This ties the cap to traffic the Store can control.
+Once a group is throttled, continued demand from that group can support later
+cuts even if its grant share falls. Changing the attributed group clears the
+streaks and requires fresh grant history before another cut. The shared bucket
+still uses the existing tenant selection policy. A cut reduces the current
+grant or lower budget by 10%.
 If the qualifying window's completed-batch P95 is at least twice the high
 threshold, the cut is 20%. Both cuts need the same sustained evidence.
 An earlier, still-finite WAL cap can leave an existing Raft IO cap inactive.
@@ -391,6 +398,10 @@ show the applied Raft IO cap and whether it limits `B`. `backend_control_active`
 shows whether backend-ready control is effective.
 The Raft IO shadow gauges `moderate_qualified_windows` and `last_cut_moderate`
 show recent qualifying windows and whether the last cut used them.
+`local_cohort_size` reports the selected group size, with zero when the
+controller is using single-tenant evidence or has no attribution.
+`local_cohort_grant_share` and `local_cohort_grants_qualified` describe the
+current candidate group's grant evidence.
 `wal_probe_recoveries` counts steps without new compaction progress, excluding
 compaction-credit steps and idle cap removal. `wal_steady_rotations` counts
 headroom-two epoch-advance observations retaining a finite cap because compaction

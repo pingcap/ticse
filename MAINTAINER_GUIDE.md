@@ -464,7 +464,9 @@ Why this design exists:
   independent of the policy and memory-source freshness independent of timers.
 - Raft IO rate control uses the Store's physical batch observer and leaves
   callback latency in observation only. It limits local foreground writers
-  through the same byte ledger and defers to global memory fallback. A
+  through the same byte ledger and defers to global memory fallback. Two or
+  three heavy writers can qualify together while lighter traffic is active.
+  Keep the attributed group stable across first-cut grant observations. A
   nonbinding memory recovery cap must allow Raft IO recovery to proceed.
   See [the byte-accounting and fallback contract](doc/features/tenant-aware-store-limiter.md).
 

@@ -17,7 +17,10 @@ use super::{
         Conditions as BackendConditions, Feedback as BackendFeedback,
         Observation as BackendObservation,
     },
-    raft_io_batch_shadow::{Load as RaftIoLoad, Safety as RaftIoSafety},
+    raft_io_batch_shadow::{
+        Cohort as RaftIoCohort, Load as RaftIoLoad, MultiAttribution as RaftIoMultiAttribution,
+        Safety as RaftIoSafety,
+    },
 };
 
 const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
@@ -36,6 +39,8 @@ const RECOVERY_RATE_FACTOR: f64 = 1.1;
 const WAL_RATE_FACTOR: f64 = 0.95;
 const WAL_RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
 const WAL_LOW_HEADROOM_CUT_INTERVAL: Duration = Duration::from_secs(2);
+const RAFT_IO_DOMINANT_SHARE: f64 = 0.8;
+const RAFT_IO_COHORT_OUTSIDE_LOAD_RATIO: f64 = 0.5;
 
 /// Bounded reasons why a tenant is retained or being released.
 pub const EXIT_STATES: &[&str] = &[
@@ -259,6 +264,95 @@ impl Rates {
         self.offered()
             .max(self.granted_short)
             .max(self.granted_long)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RaftIoCandidate {
+    keyspace: u32,
+    demand: f64,
+    rates: Rates,
+}
+
+impl RaftIoCandidate {
+    fn has_recent_traffic(self) -> bool {
+        self.rates.offered_short > 0.0 || self.rates.granted_short > 0.0
+    }
+}
+
+#[derive(Default)]
+struct RaftIoCandidates {
+    // The fourth writer bounds the load outside the largest possible cohort.
+    largest: [Option<RaftIoCandidate>; 4],
+    demand: f64,
+    reserve: f64,
+    recent_writers: usize,
+}
+
+impl RaftIoCandidates {
+    fn observe(&mut self, candidate: RaftIoCandidate) {
+        self.demand += candidate.demand;
+        self.reserve += candidate.rates.load();
+        self.recent_writers += usize::from(candidate.has_recent_traffic());
+        // The policy iterates by keyspace ID, so ties already have stable order.
+        if let Some(index) = self
+            .largest
+            .iter()
+            .position(|old| old.is_none_or(|old| candidate.demand > old.demand))
+        {
+            self.largest[index..].rotate_right(1);
+            self.largest[index] = Some(candidate);
+        }
+    }
+
+    fn attribution(&self, grant: f64, min_rate: f64) -> Option<RaftIoMultiAttribution> {
+        let [Some(first), Some(second), Some(third), fourth] = self.largest else {
+            return None;
+        };
+        // Require a distinct lighter writer outside the heavy group. Avoid
+        // assigning the shared backlog to an arbitrary subset of equal writers.
+        let (cohort, count) = if third.demand < second.demand * RAFT_IO_COHORT_OUTSIDE_LOAD_RATIO {
+            let mut ids = [first.keyspace, second.keyspace];
+            ids.sort_unstable();
+            (RaftIoCohort::Pair(ids), 2)
+        } else if fourth.is_some_and(|outside| {
+            outside.demand < third.demand * RAFT_IO_COHORT_OUTSIDE_LOAD_RATIO
+        }) {
+            let mut ids = [first.keyspace, second.keyspace, third.keyspace];
+            ids.sort_unstable();
+            (RaftIoCohort::Triple(ids), 3)
+        } else {
+            return None;
+        };
+        let mut cohort_demand = 0.0;
+        let mut cohort_grant = 0.0;
+        let mut cohort_reserve = 0.0;
+        let mut recent_writers = 0;
+        let mut all_granting = true;
+        for writer in self.largest[..count].iter().flatten() {
+            cohort_demand += writer.demand;
+            cohort_grant += writer.rates.granted_long;
+            cohort_reserve += writer.rates.load();
+            recent_writers += usize::from(writer.has_recent_traffic());
+            all_granting &= writer.rates.granted_short > 0.0;
+        }
+        if recent_writers == self.recent_writers
+            || cohort_demand < self.demand * RAFT_IO_DOMINANT_SHARE
+        {
+            return None;
+        }
+        Some(RaftIoMultiAttribution {
+            cohort,
+            grant_share: if grant > 0.0 {
+                cohort_grant / grant
+            } else {
+                0.0
+            },
+            grants_qualified: all_granting
+                && cohort_grant >= min_rate
+                && cohort_grant >= grant * RAFT_IO_DOMINANT_SHARE,
+            bypass_budget: (self.reserve - cohort_reserve).max(0.0),
+        })
     }
 }
 
@@ -843,6 +937,7 @@ impl Policy {
             (0, 0.0, 0.0, 0.0, 0.0);
         let mut dominant_load = 0.0;
         let mut dominant_granting = None;
+        let mut candidates = RaftIoCandidates::default();
         for (&keyspace, tenant) in &self.tenants {
             let rates = tenant.rates(tick);
             let current =
@@ -853,6 +948,13 @@ impl Policy {
             }
             active += 1;
             demand += rates.offered();
+            candidates.observe(RaftIoCandidate {
+                keyspace,
+                demand: rates
+                    .offered()
+                    .max(tenant.pending_bytes as f64 / HEALTHY_WINDOW.as_secs_f64()),
+                rates,
+            });
             if rates.granted_long > dominant {
                 other_load += dominant_load;
                 dominant = rates.granted_long;
@@ -862,13 +964,15 @@ impl Policy {
                 other_load += rates.load();
             }
         }
-        let competition = active >= 2 && dominant >= min_rate && dominant >= 0.8 * grant;
+        let competition =
+            active >= 2 && dominant >= min_rate && dominant >= RAFT_IO_DOMINANT_SHARE * grant;
         RaftIoLoad {
             active,
             grant,
             demand,
             competition,
             dominant_granting: dominant_granting.filter(|_| competition),
+            multi: candidates.attribution(grant, min_rate),
             bypass_budget: other_load,
             safety_rate: self.memory_rate.min(self.wal_rate_limit),
             queued: self.has_pending(),
@@ -3087,6 +3191,62 @@ mod tests {
         assert_eq!(grant.id, queued);
         p.refund(grant, now);
         assert!(p.drained());
+    }
+
+    #[test]
+    fn test_raft_io_load_identifies_heavy_writers_with_a_lighter_tenant() {
+        let now = Instant::now();
+        let mut policy = policy(now);
+        record_load(&mut policy, 7, 1000, now);
+        record_load(&mut policy, 2, 900, now);
+        record_load(&mut policy, 1, 10, now);
+
+        let load = policy.raft_io_shadow_load(now, 100.0);
+        assert!(!load.competition);
+        let multi = load.multi.unwrap();
+        assert_eq!(multi.cohort, RaftIoCohort::Pair([2, 7]));
+        assert!(multi.grants_qualified);
+        assert_eq!(multi.bypass_budget, 10.0);
+
+        record_load(&mut policy, 9, 1100, now);
+        let load = policy.raft_io_shadow_load(now, 100.0);
+        assert!(!load.competition);
+        let multi = load.multi.unwrap();
+        assert_eq!(multi.cohort, RaftIoCohort::Triple([2, 7, 9]));
+        assert!(multi.grants_qualified);
+        assert_eq!(multi.bypass_budget, 10.0);
+    }
+
+    #[test]
+    fn test_raft_io_load_does_not_pick_a_subset_of_comparable_writers() {
+        let now = Instant::now();
+        let mut policy = policy(now);
+        for keyspace in 1..=5 {
+            record_load(&mut policy, keyspace, 1000, now);
+            let load = policy.raft_io_shadow_load(now, 100.0);
+            assert!(!load.competition);
+            assert!(load.multi.is_none());
+        }
+    }
+
+    #[test]
+    fn test_raft_io_load_retains_cohort_demand_when_actual_grants_decline() {
+        let now = Instant::now();
+        let mut policy = policy(now);
+        for keyspace in [2, 7] {
+            policy.record_offered(keyspace, 1000, now);
+            policy.record_observed(keyspace, 10, now);
+        }
+        policy.record_offered(1, 10, now);
+        policy.record_observed(1, 30, now);
+
+        let load = policy.raft_io_shadow_load(now, 1.0);
+        assert!(!load.competition);
+        let multi = load.multi.unwrap();
+        assert_eq!(multi.cohort, RaftIoCohort::Pair([2, 7]));
+        assert!(!multi.grants_qualified);
+        assert_eq!(multi.grant_share, 0.4);
+        assert_eq!(multi.bypass_budget, 30.0);
     }
 
     #[test]
