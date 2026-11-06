@@ -116,7 +116,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
-    ia_cache_ratio::{KEYSPACE_CONFIG_IA_CACHE_RATIO, KeyspaceConfigCacheRatios},
+    ia_cache_ratio::KeyspaceConfigCacheRatios,
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -201,6 +201,8 @@ pub struct TikvServer {
     // is Some when config.cdc.enable.
     check_leader_worker: Option<Worker>,
     background_worker: Worker,
+    /// Keyspace config synced from PD, shared by every component that reads it.
+    keyspace_config_watcher: Arc<KeyspaceConfigWatcher>,
     io_rate_limiter: Arc<IoRateLimiter>,
     flow_controller: Arc<FlowController>,
     resource_controller: ResourceController,
@@ -405,8 +407,8 @@ impl TikvServer {
             .create();
         // The one keyspace config watcher of this TiKV. Components that read
         // keyspace config take it from here instead of watching PD themselves.
-        background_worker
-            .spawn_async_task(Arc::new(KeyspaceConfigWatcher::default()).run(pd_client.clone()));
+        let keyspace_config_watcher = Arc::new(KeyspaceConfigWatcher::default());
+        background_worker.spawn_async_task(keyspace_config_watcher.clone().run(pd_client.clone()));
 
         let resolver =
             resolve::new_resolver(Arc::clone(&pd_client), &background_worker, router.clone());
@@ -522,6 +524,7 @@ impl TikvServer {
             env,
             check_leader_worker,
             background_worker,
+            keyspace_config_watcher,
             io_rate_limiter,
             flow_controller: Arc::new(flow_controller),
             resource_controller,
@@ -553,7 +556,7 @@ impl TikvServer {
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
-        self.init_keyspace_config_watcher();
+        self.init_ia_keyspace_cache_ratios();
         self.run_server(server_config.clone());
         self.run_status_server(server_config);
         spawn_auto_dump_observer(
@@ -1361,33 +1364,18 @@ impl TikvServer {
             });
     }
 
-    /// Starts the one `WatchKeyspaces` subscription of this TiKV. It syncs the
-    /// keyspace config keys of every component that reads keyspace config, and
-    /// each component gets the same watcher. It is not started when no
-    /// component needs keyspace config.
-    fn init_keyspace_config_watcher(&mut self) {
-        let mut keys = vec![];
-        // IA reads per-keyspace cache ratios only when keyspace isolation is on.
-        let ia_mgr = match self.raw_engines.kv.ia_ctx() {
-            kvengine::context::IaCtx::Enabled(ia_mgr, _) if ia_mgr.keyspace_isolation_enabled() => {
-                keys.push(KEYSPACE_CONFIG_IA_CACHE_RATIO.to_owned());
-                Some(ia_mgr.clone())
-            }
-            _ => None,
+    /// Hands the keyspace config watcher to IA as the source of per-keyspace
+    /// cache ratios when IA keyspace isolation is on.
+    fn init_ia_keyspace_cache_ratios(&mut self) {
+        let kvengine::context::IaCtx::Enabled(ia_mgr, _) = self.raw_engines.kv.ia_ctx() else {
+            return;
         };
-        if keys.is_empty() {
+        if !ia_mgr.keyspace_isolation_enabled() {
             return;
         }
-
-        let watcher = Arc::new(KeyspaceConfigWatcher::new(keys));
-        self.background_worker
-            .spawn_async_task(watcher.clone().run(self.pd_client.clone()));
-        if let Some(ia_mgr) = ia_mgr {
-            if let Err(err) =
-                ia_mgr.set_keyspace_cache_ratios(Box::new(KeyspaceConfigCacheRatios(watcher)))
-            {
-                warn!("set IA keyspace cache ratios failed"; "err" => ?err);
-            }
+        let ratios = KeyspaceConfigCacheRatios(self.keyspace_config_watcher.clone());
+        if let Err(err) = ia_mgr.set_keyspace_cache_ratios(Box::new(ratios)) {
+            warn!("set IA keyspace cache ratios failed"; "err" => ?err);
         }
     }
 
