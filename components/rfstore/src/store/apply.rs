@@ -1176,6 +1176,26 @@ impl Applier {
         cs: Option<kvenginepb::ChangeSet>,
     ) -> std::result::Result<(RaftCmdResponse, ApplyResult, Vec<Request>, CdcExtra), ApplyLogError>
     {
+        // Preprocess errors are returned to the caller, but committed entries
+        // still reach apply. Reject again before writing shard properties.
+        let cs = if cl.get_type() == CustomRaftLogType::EngineMeta {
+            let cs = cs.unwrap_or_else(|| cl.get_change_set().unwrap());
+            if cs.get_property_key() == ENCRYPTION_META_KEY
+                && ctx
+                    .engine
+                    .get_shard(self.region_id())
+                    .is_some_and(|shard| shard.get_property(ENCRYPTION_KEY).is_some())
+            {
+                return Err(Error::Other(box_err!(
+                    "cannot enable CMEK on legacy-encrypted region {}",
+                    self.region_id()
+                ))
+                .into());
+            }
+            Some(cs)
+        } else {
+            cs
+        };
         let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;

@@ -1050,6 +1050,9 @@ Encryption flow.
   - CMEK/keyspace-aware `ENCRYPTION_META_KEY`
 - Mixed-mode metadata is intentionally avoided for now:
   - shard/snapshot state should carry only one encryption property format
+  - online CMEK enable rejects legacy Regions at HTTP generation and again at
+    ordered Raft preprocessing and apply of metadata property changes; rejected
+    preprocess entries still reach apply. Snapshot/restore replacement is separate.
   - if both properties appear unexpectedly, the runtime prefers
     `ENCRYPTION_META_KEY` and warns
   - the process latch is only a best-effort signal for enabling encryption on
