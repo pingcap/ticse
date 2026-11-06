@@ -328,6 +328,18 @@
 ## The default value is 1s.
 # end-point-slow-log-threshold = "1s"
 
+[server.rpc-worker]
+## Offload BatchCommands request decoding from the gRPC executor to the unified
+## read pool. This option can be updated online and applies to streams created
+## after the update. Streams without the `tikv-keyspace-id` metadata header keep
+## both directions on the gRPC executor.
+# request-enabled = false
+
+## Offload BatchCommands response encoding from the gRPC executor to the unified
+## read pool. This option can be updated online and applies to streams created
+## after the update.
+# response-enabled = false
+
 [storage]
 ## The path to RocksDB directory.
 # data-dir = "./"

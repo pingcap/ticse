@@ -4033,7 +4033,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::config::ServerConfigManager;
+    use crate::server::config::{RpcWorkerSwitches, ServerConfigManager};
 
     #[test]
     fn test_case_macro() {
@@ -4912,11 +4912,13 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.server.rpc_worker);
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                rpc_worker_switches.clone(),
                 Box::new(DummyCfgMgr),
             )),
         );
@@ -4946,6 +4948,30 @@ mod tests {
         check_cfg(&cfg);
 
         cfg_controller
+            .update_config("server.rpc-worker.request-enabled", "true")
+            .unwrap();
+        cfg.server.rpc_worker.request_enabled = true;
+        assert!(rpc_worker_switches.request_enabled());
+        assert!(!rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.rpc-worker.response-enabled", "true")
+            .unwrap();
+        cfg.server.rpc_worker.response_enabled = true;
+        assert!(rpc_worker_switches.request_enabled());
+        assert!(rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.rpc-worker.request-enabled", "false")
+            .unwrap();
+        cfg.server.rpc_worker.request_enabled = false;
+        assert!(!rpc_worker_switches.request_enabled());
+        assert!(rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
             .update_config("server.dfs-file-read-concurrency", "0")
             .unwrap_err();
         check_cfg(&cfg);
@@ -4967,6 +4993,7 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.server.rpc_worker);
 
         let (cop_tx, cop_rx) = channel::unbounded();
         let cop_manager = TestConfigManager(cop_tx);
@@ -4975,6 +5002,7 @@ mod tests {
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                rpc_worker_switches,
                 Box::new(cop_manager),
             )),
         );

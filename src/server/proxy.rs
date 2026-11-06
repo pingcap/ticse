@@ -17,13 +17,18 @@ use std::{
 };
 
 use collections::HashMap;
-use grpcio::{CallOption, Channel, ChannelBuilder, Environment, MetadataBuilder, RpcContext};
+use grpcio::{
+    CallOption, Channel, ChannelBuilder, Environment, Metadata, MetadataBuilder, RpcContext,
+};
 use kvproto::tikvpb::TikvClient;
 use security::SecurityManager;
 
 use crate::server::Config;
 
 const FORWARD_METADATA_KEY: &str = "tikv-forwarded-host";
+
+/// gRPC metadata carrying the decimal keyspace ID of the request's codec.
+pub const KEYSPACE_ID_METADATA_KEY: &str = "tikv-keyspace-id";
 
 /// Checks if the message is supposed to send to another address.
 pub fn get_target_address<'a>(ctx: &'a RpcContext<'_>) -> &'a str {
@@ -53,6 +58,39 @@ pub fn build_forward_option(target_address: &str) -> CallOption {
         .unwrap();
     let metadata = builder.build();
     CallOption::default().headers(metadata)
+}
+
+/// Copies the metadata that must survive RPC forwarding.
+///
+/// Only whitelisted metadata keys are preserved. In particular, the keyspace
+/// ID has to reach the store that decodes and handles the request.
+fn forwarded_metadata(metadata: &Metadata) -> Metadata {
+    // Metadata keys that must survive RPC forwarding. Keep this list limited
+    // to metadata the receiving store needs to process the request. Loop-control
+    // metadata such as `tikv-forwarded-host` must not be forwarded.
+    const FORWARDED_METADATA_KEYS: &[&str] = &[KEYSPACE_ID_METADATA_KEY];
+    let mut builder = MetadataBuilder::new();
+    for (key, value) in metadata.iter() {
+        if !FORWARDED_METADATA_KEYS.contains(&key) {
+            continue;
+        }
+        if let Ok(value) = str::from_utf8(value) {
+            let _ = builder.add_str(key, value);
+        }
+    }
+    builder.build()
+}
+
+/// Builds the call option for forwarding an RPC to another store.
+///
+/// Only metadata needed to process the forwarded request is propagated.
+pub fn build_forwarded_call_option(ctx: &RpcContext<'_>) -> CallOption {
+    let metadata = forwarded_metadata(ctx.request_headers());
+    if metadata.is_empty() {
+        CallOption::default()
+    } else {
+        CallOption::default().headers(metadata)
+    }
 }
 
 #[derive(Clone)]
@@ -181,9 +219,10 @@ macro_rules! forward_unary {
     ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident) => {{
         let addr = $crate::server::get_target_address(&$ctx);
         if !addr.is_empty() {
+            let opt = $crate::server::build_forwarded_call_option(&$ctx);
             $ctx.spawn($proxy.call_on(addr, move |client| {
                 let f = paste::paste! {
-                    client.[<$func _async>](&$req).unwrap()
+                    client.[<$func _async_opt>](&$req, opt).unwrap()
                 };
                 client.spawn(async move {
                     let res = match f.await {
@@ -209,21 +248,28 @@ macro_rules! forward_unary {
 }
 
 /// Redirect the duplex RPC if necessary.
+/// Configures response batching before applying the caller's sink adapter.
 #[macro_export]
 macro_rules! forward_duplex {
-    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident) => {{
+    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident, $adapt_resp:expr) => {{
         let addr = $crate::server::get_target_address(&$ctx);
         if !addr.is_empty() {
+            let opt = $crate::server::build_forwarded_call_option(&$ctx);
+            $resp.enhance_batch(true);
+            let $resp = ($adapt_resp)($resp);
             $ctx.spawn($proxy.call_on(addr, move |client| {
-                let (mut forward_req, forward_resp) = client.$func().unwrap();
+                let (mut forward_req, forward_resp) = paste::paste! {
+                    client.[<$func _opt>](opt).unwrap()
+                };
                 client.spawn(async move {
                     let bridge_req = async move {
+                        futures::pin_mut!($req);
                         forward_req.enhance_batch(true);
                         forward_req.send_all(&mut $req.map(|i| i.map(|i| (i, WriteFlags::default())))).await?;
                         forward_req.close().await
                     };
                     let bridge_resp = async move {
-                        $resp.enhance_batch(true);
+                        futures::pin_mut!($resp);
                         $resp.send_all(&mut forward_resp.map(|i| i.map(|i| (i, WriteFlags::default())))).await?;
                         $resp.close().await
                     };
@@ -240,4 +286,36 @@ macro_rules! forward_duplex {
             return;
         }
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(entries: &[(&str, &str)]) -> Metadata {
+        let mut builder = MetadataBuilder::with_capacity(entries.len());
+        for (key, value) in entries {
+            builder.add_str(key, value).unwrap();
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn test_forwarded_metadata_keeps_only_keyspace_id() {
+        let metadata = metadata(&[("unrelated", "value"), (KEYSPACE_ID_METADATA_KEY, "42")]);
+
+        let forwarded = forwarded_metadata(&metadata);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(
+            forwarded.get(0),
+            Some((KEYSPACE_ID_METADATA_KEY, b"42".as_slice()))
+        );
+    }
+
+    #[test]
+    fn test_forwarded_metadata_without_keyspace_id_is_empty() {
+        let metadata = metadata(&[("unrelated", "value")]);
+
+        assert!(forwarded_metadata(&metadata).is_empty());
+    }
 }
