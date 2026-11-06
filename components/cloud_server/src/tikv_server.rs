@@ -549,7 +549,7 @@ impl TikvServer {
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
-        self.init_ia_cache_ratio_watcher();
+        self.init_keyspace_config_watcher();
         self.run_server(server_config.clone());
         self.run_status_server(server_config);
         spawn_auto_dump_observer(
@@ -1357,24 +1357,33 @@ impl TikvServer {
             });
     }
 
-    /// Sync keyspace IA cache ratios from PD when IA keyspace isolation is on.
-    fn init_ia_cache_ratio_watcher(&mut self) {
-        let kvengine::context::IaCtx::Enabled(ia_mgr, _) = self.raw_engines.kv.ia_ctx().clone()
-        else {
-            return;
+    /// Starts the one `WatchKeyspaces` subscription of this TiKV. It syncs the
+    /// keyspace config keys of every component that reads keyspace config, and
+    /// each component gets the same watcher. It is not started when no
+    /// component needs keyspace config.
+    fn init_keyspace_config_watcher(&mut self) {
+        let mut keys = vec![];
+        // IA reads per-keyspace cache ratios only when keyspace isolation is on.
+        let ia_mgr = match self.raw_engines.kv.ia_ctx() {
+            kvengine::context::IaCtx::Enabled(ia_mgr, _) if ia_mgr.keyspace_isolation_enabled() => {
+                keys.push(KEYSPACE_CONFIG_IA_CACHE_RATIO.to_owned());
+                Some(ia_mgr.clone())
+            }
+            _ => None,
         };
-        if !ia_mgr.keyspace_isolation_enabled() {
+        if keys.is_empty() {
             return;
         }
-        let watcher = Arc::new(KeyspaceConfigWatcher::new(vec![
-            KEYSPACE_CONFIG_IA_CACHE_RATIO.to_owned(),
-        ]));
+
+        let watcher = Arc::new(KeyspaceConfigWatcher::new(keys));
         self.background_worker
             .spawn_async_task(watcher.clone().run(self.pd_client.clone()));
-        if let Err(err) =
-            ia_mgr.set_keyspace_cache_ratios(Box::new(KeyspaceConfigCacheRatios(watcher)))
-        {
-            warn!("set IA keyspace cache ratios failed"; "err" => ?err);
+        if let Some(ia_mgr) = ia_mgr {
+            if let Err(err) =
+                ia_mgr.set_keyspace_cache_ratios(Box::new(KeyspaceConfigCacheRatios(watcher)))
+            {
+                warn!("set IA keyspace cache ratios failed"; "err" => ?err);
+            }
         }
     }
 
