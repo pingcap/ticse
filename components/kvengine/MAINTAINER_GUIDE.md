@@ -864,8 +864,15 @@ Why:
 ### 13.2 Loading Parent Shards
 
 - During recovery, parent shards are loaded if a child references them.
-- Keep parent shards only long enough to seed child data.
-- Parent memtables can be shared to avoid data loss during split recovery.
+- A parent must replay completely before children inherit its memtables, serve
+  reads, apply their own logs, or complete initial flush.
+- Online children retry unavailable parent keys on their existing apply path;
+  siblings share one serialized replay. Recovery targets the unregistered old
+  parent, never a same-ID live child or its current-key registration.
+- Capture versioned parent metadata before startup finishes. During deferred
+  replay, hold rfengine's dependency read lock only while copying log entries.
+  Initial-flush dependency removal waits for local inheritance; snapshot/destroy
+  drop obsolete inheritance and release its deferred dependency.
 
 Why:
 

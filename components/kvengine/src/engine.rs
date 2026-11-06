@@ -97,6 +97,34 @@ impl Debug for Engine {
     }
 }
 
+/// Shared by split children; the closure is removed only after complete replay.
+pub(crate) struct ParentRecovery {
+    shard: Arc<Shard>,
+    recover: Mutex<Option<ParentRecoverFn>>,
+}
+
+type ParentRecoverFn = Box<dyn Fn(&Engine) -> Result<()> + Send>;
+
+/// A durable metadata update can release its dependency after inheritance.
+pub(crate) struct ChildRecovery {
+    parent: Arc<ParentRecovery>,
+    release_dependency: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Drop for ChildRecovery {
+    fn drop(&mut self) {
+        if let Some(release) = self.release_dependency.get_mut().unwrap().take() {
+            release();
+        }
+    }
+}
+
+impl ParentRecovery {
+    fn is_complete(&self) -> bool {
+        self.recover.lock().unwrap().is_none()
+    }
+}
+
 impl Engine {
     #[inline]
     pub fn db_dirs(&self) -> &[PathBuf] {
@@ -193,6 +221,7 @@ impl Engine {
                 .collector(seize::Collector::new().batch_size(SHARD_REGISTRY_RECLAIM_BATCH_SIZE))
                 .build(),
             keyspace_shards: DashMap::new(),
+            pending_parent_recoveries: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
             flush_tx,
@@ -285,6 +314,46 @@ impl Engine {
         Ok(en)
     }
 
+    /// Retries parent replay on the child's existing serialized apply path.
+    /// A sibling already replaying the parent never blocks this apply worker.
+    pub fn try_finish_parent_recovery(&self, id_ver: IdVer) -> bool {
+        let Some(parent) = self
+            .pending_parent_recoveries
+            .get(&id_ver)
+            .map(|p| p.parent.clone())
+        else {
+            return true;
+        };
+        let Ok(mut recovery) = parent.recover.try_lock() else {
+            return false;
+        };
+        if let Some(recover) = recovery.as_ref() {
+            match recover(self) {
+                Ok(()) => *recovery = None,
+                Err(Error::EncryptionKeyUnavailable(_)) => return false,
+                Err(err) => {
+                    warn!("{} parent recovery failed: {:?}", parent.shard.tag(), err);
+                    return false;
+                }
+            }
+        }
+        drop(recovery);
+        if let Some((_, pending)) = self.pending_parent_recoveries.remove(&id_ver) {
+            if let Ok(shard) = self.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                if shard.is_recovering_parent() {
+                    shard.add_parent_data(parent.shard.clone());
+                    shard.recovering_parent.store(false, Ordering::Release);
+                    self.refresh_shard_states(&shard);
+                    if let Err(err) = self.trigger_flush(&shard) {
+                        warn!("{} flush after parent recovery: {:?}", shard.tag(), err);
+                    }
+                }
+            }
+            drop(pending);
+        }
+        true
+    }
+
     // This method is also used by native-br for cluster restore.
     pub fn load_shards(
         &self,
@@ -302,7 +371,7 @@ impl Engine {
         for meta in metas.values() {
             if let Some(parent) = &meta.parent {
                 let id_ver = IdVer::new(parent.id, parent.ver);
-                if !parents.contains_key(&id_ver) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = parents.entry(id_ver) {
                     info!("load parent of {}", meta.tag());
                     tikv_util::set_current_region(id_ver.id);
                     let parent_shard = Arc::new(self.load_parent_shard(
@@ -311,18 +380,31 @@ impl Engine {
                         recoverer.meta_pack_reader(),
                     )?);
 
-                    // Ingest the parent shard before recovery, as recoverer depends on the shard
-                    // existing in kvengine.
-                    let normal_shard = self.insert_shard(parent_shard.clone());
-                    recoverer.recover(self, &parent_shard, parent, true)?;
-                    parents.insert(IdVer::new(parent.id, parent.ver), parent_shard);
-                    // Do not keep the parent in the engine as we only use the parent's mem-table
-                    // for children.
-                    if let Some(normal_shard) = normal_shard {
-                        self.insert_shard(normal_shard);
-                    } else {
-                        self.remove_shard(parent.id);
-                    }
+                    let recovery_handler = recoverer.prepare_parent_recovery(&parent_shard)?;
+                    let can_defer = !self.opts.for_restore && recoverer.can_defer_parent_recovery();
+                    let complete = match recovery_handler.recover(self, &parent_shard, parent, true)
+                    {
+                        Ok(()) => true,
+                        Err(Error::EncryptionKeyUnavailable(_)) if can_defer => false,
+                        Err(err) => return Err(err),
+                    };
+                    let recovery_meta = parent.clone();
+                    let recovery_shard = parent_shard.clone();
+                    entry.insert(Arc::new(ParentRecovery {
+                        shard: parent_shard,
+                        recover: Mutex::new(if complete {
+                            None
+                        } else {
+                            Some(Box::new(move |engine| {
+                                recovery_handler.recover(
+                                    engine,
+                                    &recovery_shard,
+                                    &recovery_meta,
+                                    true,
+                                )
+                            }))
+                        }),
+                    }));
                 }
             }
         }
@@ -351,13 +433,21 @@ impl Engine {
             let load_table_filter = load_table_filter.clone();
             spawn_anonymous_thread_with!(move || {
                 tikv_util::set_current_region(meta.id);
+                let pending = parent_shard.as_ref().filter(|p| !p.is_complete()).cloned();
                 let shard = engine
-                    .load_and_ingest_shard(&meta, load_table_filter, recoverer.meta_pack_reader())
+                    .load_and_ingest_shard(
+                        &meta,
+                        load_table_filter,
+                        recoverer.meta_pack_reader(),
+                        pending.clone(),
+                    )
                     .unwrap();
-                if let Some(parent) = parent_shard {
-                    shard.add_parent_data(parent)
+                if pending.is_none() {
+                    if let Some(parent) = parent_shard {
+                        shard.add_parent_data(parent.shard.clone());
+                    }
+                    recoverer.recover(&engine, &shard, &meta, false).unwrap();
                 }
-                recoverer.recover(&engine, &shard, &meta, false).unwrap();
                 token_tx.send(true).unwrap();
             });
         }
@@ -455,6 +545,7 @@ impl Engine {
             Arc::strong_count(&self.core)
         );
         self.shutting_down.store(true, Ordering::Release);
+        self.pending_parent_recoveries.clear();
         if !self.opts.for_restore {
             self.compact_tx.send(CompactMsg::Stop).unwrap();
         }
@@ -505,6 +596,7 @@ pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
     pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
+    pub(crate) pending_parent_recoveries: DashMap<IdVer, ChildRecovery>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
@@ -547,6 +639,31 @@ impl Drop for EngineCore {
 }
 
 impl EngineCore {
+    /// Called only after metadata allowing removal has been persisted.
+    /// Initial flush can reach this point before local inheritance finishes.
+    pub fn release_parent_dependency(
+        &self,
+        parent_id: u64,
+        child_id: u64,
+        release: impl FnOnce() + Send + 'static,
+    ) {
+        if let Some(shard) = self.get_shard(child_id) {
+            if let Some(pending) = self.pending_parent_recoveries.get(&shard.id_ver()) {
+                if pending.parent.shard.id == parent_id {
+                    *pending.release_dependency.lock().unwrap() = Some(Box::new(release));
+                    return;
+                }
+            }
+        }
+        release();
+    }
+
+    /// Drops obsolete inheritance when a durable snapshot or peer removal
+    /// supersedes it.
+    pub fn cancel_parent_recovery(&self, id_ver: IdVer) {
+        self.pending_parent_recoveries.remove(&id_ver);
+    }
+
     pub fn set_engine_id(&self, engine_id: u64) {
         self.engine_id.store(engine_id, Ordering::Release);
     }
@@ -637,6 +754,7 @@ impl EngineCore {
         meta: &ShardMeta,
         table_filter: Option<LoadTableFilterFn>,
         meta_pack_reader: Option<&MetaPackReader>,
+        pending_parent: Option<Arc<ParentRecovery>>,
     ) -> Result<Arc<Shard>> {
         if let Some(shard) = self.get_shard(meta.id) {
             let write_seq = shard.get_write_sequence();
@@ -657,9 +775,22 @@ impl EngineCore {
                 ..Default::default()
             },
         )?;
-        self.ingest(change_set, false)?;
-        let shard = self.get_shard(meta.id);
-        Ok(shard.unwrap())
+        if let Some(parent) = pending_parent {
+            let shard = Arc::new(self.new_shard_from_change_set(change_set, false));
+            shard.recovering_parent.store(true, Ordering::Release);
+            self.pending_parent_recoveries.insert(
+                shard.id_ver(),
+                ChildRecovery {
+                    parent,
+                    release_dependency: Mutex::new(None),
+                },
+            );
+            self.insert_shard_and_refresh(shard.clone());
+            Ok(shard)
+        } else {
+            self.ingest(change_set, false)?;
+            Ok(self.get_shard(meta.id).unwrap())
+        }
     }
 
     /// Load parent shard for recovery.
@@ -681,12 +812,12 @@ impl EngineCore {
                 ..Default::default()
             },
         )?;
-        let shard = self.new_shard_from_change_set(change_set);
+        let shard = self.new_shard_from_change_set(change_set, true);
         shard.refresh_states();
         Ok(shard)
     }
 
-    fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
+    fn new_shard_from_change_set(&self, cs: ChangeSet, is_parent: bool) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
         let shard = Shard::new_for_ingest(
             engine_id,
@@ -694,6 +825,7 @@ impl EngineCore {
             self.opts.clone(),
             &self.master_key,
             self.encryption_key_manager.clone(),
+            !is_parent,
         );
         let data = shard.get_data();
         info!(
@@ -735,7 +867,7 @@ impl EngineCore {
     }
 
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
-        let shard = Arc::new(self.new_shard_from_change_set(cs));
+        let shard = Arc::new(self.new_shard_from_change_set(cs, false));
         shard.set_active(active);
         self.insert_keyspace_shard(shard.keyspace_id, shard.id);
         let shards = self.shards.pin();
@@ -749,6 +881,7 @@ impl EngineCore {
                 for mem_tbl in old_mem_tbls.drain(..) {
                     self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
                 }
+                self.cancel_parent_recovery(old.id_ver());
                 shard.clone()
             } else {
                 info!(
@@ -873,6 +1006,7 @@ impl EngineCore {
         let x = shards.remove(&shard_id).cloned();
         drop(shards);
         if let Some(shard) = x {
+            self.cancel_parent_recovery(shard.id_ver());
             if let Some(shards) = self.keyspace_shard_ids(shard.keyspace_id) {
                 shards.wl().remove(&shard_id);
             }
@@ -890,7 +1024,9 @@ impl EngineCore {
 
         let shards = self.shards.pin();
         for shard_id in &shard_ids {
-            shards.remove(shard_id);
+            if let Some(shard) = shards.remove(shard_id) {
+                self.cancel_parent_recovery(shard.id_ver());
+            }
         }
         Some(shard_ids)
     }
@@ -986,6 +1122,9 @@ impl EngineCore {
     }
 
     fn trigger_initial_flush(&self, shard: &Shard) -> Result<()> {
+        if shard.is_recovering_parent() {
+            return Ok(());
+        }
         let mut mem_tbls = vec![];
         let data = shard.get_data();
         if !data.unloaded_tbls.is_empty() {

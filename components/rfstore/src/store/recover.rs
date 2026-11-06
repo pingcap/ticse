@@ -9,6 +9,7 @@ use cloud_encryption::{
     EncryptionKey, EncryptionKeyError, EncryptionState, KmsRequestMode, ToEncryptionState,
 };
 use collections::HashSet;
+use fail::fail_point;
 use kvengine::{
     Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
     collect_snap_lock_txn_file_refs,
@@ -48,9 +49,17 @@ pub struct RecoverHandler {
     contained_region_ids: Option<HashSet<u64>>,
     files_in_blacklist: Vec<u64>,
     merged_engine: bool,
+    parent_recovery: Option<Arc<ParentRecoveryMeta>>,
 
     meta_pack_scheduler: Option<MetaPackScheduler>,
     meta_pack_reader: Option<MetaPackReader>,
+}
+
+/// Versioned states can disappear when a live snapshot replaces the parent.
+/// Capture them before the store starts; log fetches may still return errors.
+struct ParentRecoveryMeta {
+    region: metapb::Region,
+    preprocessed_index: u64,
 }
 
 pub const BLACK_LIST_FILE: &str = "black_list_file";
@@ -121,8 +130,15 @@ impl BlackList {
 fn defer_encryption_recover(
     tag: impl std::fmt::Display,
     index: u64,
-    _err: EncryptionKeyError,
+    err: EncryptionKeyError,
+    can_defer: bool,
 ) -> kvengine::Result<()> {
+    if !can_defer {
+        return Err(kvengine::Error::EncryptionKeyUnavailable(format!(
+            "{} recovery paused at raft index {}: {}",
+            tag, index, err
+        )));
+    }
     warn!(
         "[CMEK] {} defer startup recover at encrypted raft cmd {}; live apply will retry until key resolution succeeds",
         tag,
@@ -146,6 +162,7 @@ impl RecoverHandler {
             contained_region_ids: None,
             files_in_blacklist: vec![],
             merged_engine: false,
+            parent_recovery: None,
             meta_pack_scheduler: None,
             meta_pack_reader: None,
         }
@@ -247,7 +264,9 @@ impl RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
     ) -> kvengine::Result<()> {
-        let kms_mode = if !is_parent && !self.merged_engine && !ctx.engine.opts.for_restore {
+        // An unregistered parent has no live applier to finish skipped history.
+        let can_defer = !is_parent;
+        let kms_mode = if !self.merged_engine && !ctx.engine.opts.for_restore {
             KmsRequestMode::Background
         } else {
             KmsRequestMode::Blocking
@@ -256,14 +275,41 @@ impl RecoverHandler {
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
         let apply_state = RaftApplyState::new(applied_index, applied_index_term);
-        let (region_meta, preprocessed_index) = self.load_region_meta(shard.id, shard.ver);
+        let (region_meta, preprocessed_index) =
+            match self.parent_recovery.as_ref().filter(|_| is_parent) {
+                Some(parent) => (parent.region.clone(), parent.preprocessed_index),
+                None => self.load_region_meta(shard.id, shard.ver),
+            };
         let low_idx = applied_index + 1;
         let high_idx = preprocessed_index + 1;
         info!("{} recover: [{}, {})", tag, low_idx, high_idx,);
+        // A disabled tenant must not repeatedly fetch its whole parent log range.
+        let parent_snap = if is_parent && low_idx < high_idx {
+            Some(shard.try_new_snap_access_with_mode(kms_mode)?)
+        } else {
+            None
+        };
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let peer_id = self.get_peer_id(shard.id);
-        self.rf_engine
-            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries, None)
+        let mut fetch = || {
+            self.rf_engine.fetch_raft_entries_to(
+                peer_id,
+                low_idx,
+                high_idx,
+                None,
+                &mut entries,
+                None,
+            )
+        };
+        let mut fetched = None;
+        if is_parent {
+            // Snapshot/destroy may remove the last dependency concurrently.
+            // Keep its existing read lock until entries are copied; replay then
+            // owns the entries and needs no deferred GC callbacks.
+            self.rf_engine
+                .with_dependents(shard.id, |_| fetched = Some(fetch()));
+        }
+        fetched.unwrap_or_else(fetch)
             .map_err(|e| {
                 let stats = self.rf_engine.get_peer_stats(peer_id);
                 let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
@@ -282,9 +328,14 @@ impl RecoverHandler {
             return Ok(());
         }
 
-        let snap = match shard.try_new_snap_access_with_mode(kms_mode) {
+        let snap = match parent_snap
+            .map_or_else(|| shard.try_new_snap_access_with_mode(kms_mode), Ok)
+        {
             Ok(snap) => snap,
-            Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
+            Err(err @ kvengine::Error::EncryptionKeyUnavailable(_)) => {
+                if !can_defer {
+                    return Err(err);
+                }
                 warn!(
                     "[CMEK] {} defer startup recover before building snapshot at raft index {}; live apply will retry until key resolution succeeds",
                     tag,
@@ -297,7 +348,15 @@ impl RecoverHandler {
         let encryption_key = snap.get_encryption_key();
         let mut applier =
             Applier::new_for_recover(self.store_id, region_meta, snap, apply_state, kms_mode);
+        if is_parent {
+            applier.recovery_shard = Some(shard.clone());
+        }
 
+        fail_point!("parent_recovery_after_snapshot", is_parent, |_| {
+            Err(kvengine::Error::EncryptionKeyUnavailable(
+                "injected parent recovery pause".to_owned(),
+            ))
+        });
         for e in &entries {
             if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
                 continue;
@@ -307,7 +366,7 @@ impl RecoverHandler {
             let req = match applier.parse_cmd(e) {
                 Ok(req) => req,
                 Err(err) => {
-                    return defer_encryption_recover(tag, ctx.exec_log_index, err);
+                    return defer_encryption_recover(tag, ctx.exec_log_index, err, can_defer);
                 }
             };
             if req.get_header().get_region_epoch().version != shard.ver {
@@ -360,6 +419,12 @@ impl RecoverHandler {
                     ) {
                         Ok(_) => {}
                         Err(ApplyLogError::EncryptionPause(_)) => {
+                            if !can_defer {
+                                return Err(kvengine::Error::EncryptionKeyUnavailable(format!(
+                                    "{} recovery paused at custom log {}",
+                                    tag, ctx.exec_log_index
+                                )));
+                            }
                             warn!(
                                 "[CMEK] {} defer startup recover at custom raft log {}; live apply will retry until key resolution succeeds",
                                 tag, ctx.exec_log_index,
@@ -384,6 +449,20 @@ impl RecoverHandler {
 }
 
 impl kvengine::RecoverHandler for RecoverHandler {
+    fn can_defer_parent_recovery(&self) -> bool {
+        !self.merged_engine
+    }
+
+    fn prepare_parent_recovery(&self, shard: &Shard) -> kvengine::Result<Self> {
+        let (region, preprocessed_index) = self.load_region_meta(shard.id, shard.ver);
+        let mut recoverer = self.clone();
+        recoverer.parent_recovery = Some(Arc::new(ParentRecoveryMeta {
+            region,
+            preprocessed_index,
+        }));
+        Ok(recoverer)
+    }
+
     fn recover(
         &self,
         engine: &Engine,

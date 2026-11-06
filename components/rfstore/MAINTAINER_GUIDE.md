@@ -1051,10 +1051,12 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
-- If replay reaches an encrypted raft command that cannot be parsed or
-  decrypted because of an encryption error, startup recovery defers the
-  remaining work to live apply so the process can start and the affected region
-  can enter encryption apply pause.
+- Ordinary shard replay may defer encryption failures to live apply. Parent
+  replay must report them as incomplete because it has no live peer.
+- Online children retry incomplete parents through apply maintenance. The
+  existing encryption pause at index zero fences all child logs until complete
+  inheritance; reads and initial flush are gated in kvengine. A persisted
+  replacement snapshot supersedes this inheritance.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

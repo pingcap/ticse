@@ -171,3 +171,5 @@ pub(crate) fn cfg_notify_after(
 }
 
 mod test_cmek_key_lookup;
+
+mod test_cmek_parent_recovery;

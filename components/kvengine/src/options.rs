@@ -383,6 +383,16 @@ pub trait IdAllocator: Sync + Send {
 }
 
 pub trait RecoverHandler: Clone + Send {
+    /// Whether live apply can resume children after deferred parent replay.
+    fn can_defer_parent_recovery(&self) -> bool {
+        false
+    }
+
+    /// Captures the immutable inputs needed to replay one parent after startup.
+    fn prepare_parent_recovery(&self, _shard: &Shard) -> Result<Self> {
+        Ok(self.clone())
+    }
+
     // Recovers from the shard's state to the state that is stored in the toState
     // property. So the Engine has a chance to execute pre-split command.
     // If toState is nil, the implementation should recovers to the latest state.

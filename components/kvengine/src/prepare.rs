@@ -167,6 +167,7 @@ impl EngineCore {
             engine_id: AtomicU64::new(1),
             shards: papaya::HashMap::new(),
             keyspace_shards: DashMap::new(),
+            pending_parent_recoveries: DashMap::new(),
             opts,
             per_keyspace_configs: Arc::new(HashMap::new()),
             flush_tx,
@@ -814,7 +815,20 @@ impl EngineCore {
         use_direct_io: bool,
         io_type: IoType,
     ) -> Result<()> {
-        let shard = self.get_shard(shard_id).unwrap();
+        let shard = self.get_shard_with_ver(shard_id, shard_ver)?;
+        self.load_unloaded_tables_for_shard(&shard, use_direct_io, io_type)
+    }
+
+    /// Loads tables into an explicit shard, including an unregistered recovery
+    /// parent. The caller must serialize modifications to the shard.
+    pub fn load_unloaded_tables_for_shard(
+        &self,
+        shard: &Shard,
+        use_direct_io: bool,
+        io_type: IoType,
+    ) -> Result<()> {
+        let shard_id = shard.id;
+        let shard_ver = shard.ver;
         let tag = shard.tag();
         let mut cs = ChangeSet::new(kvenginepb::ChangeSet::default());
         let data = shard.get_data();

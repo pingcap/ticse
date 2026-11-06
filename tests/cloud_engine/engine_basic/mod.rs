@@ -884,6 +884,7 @@ fn test_apply_observer() {
         kvengine.opts.clone(),
         &kvengine.get_master_key(),
         kvengine.get_encryption_key_manager(),
+        true,
     ));
     for i in 0..10 {
         let start = i * 10;

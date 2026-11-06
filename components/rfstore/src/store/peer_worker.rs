@@ -1003,7 +1003,7 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
 }
 
 pub(crate) struct IoWorker {
-    engine: rfengine::RfEngine,
+    engines: Engines,
     receiver: Receiver<Option<IoWorkerTask>>,
     router: RaftRouter,
     trans: Box<dyn Transport>,
@@ -1019,7 +1019,7 @@ pub(crate) struct IoWorker {
 
 impl IoWorker {
     pub(crate) fn new(
-        engine: rfengine::RfEngine,
+        engines: Engines,
         router: RaftRouter,
         trans: Box<dyn Transport>,
         max_batch_size: usize,
@@ -1036,7 +1036,7 @@ impl IoWorker {
         };
         (
             Self {
-                engine,
+                engines,
                 receiver,
                 router,
                 trans,
@@ -1133,10 +1133,10 @@ impl IoWorker {
             let wb = mem::take(&mut self.wb);
             fail_point!(
                 "rfstore_before_save_on_store_1",
-                self.engine.get_engine_id() == 1,
+                self.engines.raft.get_engine_id() == 1,
                 |_| {}
             );
-            let write_size = self.engine.persist(wb).unwrap();
+            let write_size = self.engines.raft.persist(wb).unwrap();
             // This is the only raft-side progress signal used to veto fail-fast.
             self.last_raft_append_success_at_millis
                 .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
@@ -1176,7 +1176,13 @@ impl IoWorker {
             }
 
             for (parent_id, dependent_id) in task.remove_dependents {
-                remove_dependent(&self.engine, &self.router, parent_id, dependent_id);
+                let raft = self.engines.raft.clone();
+                let router = self.router.clone();
+                self.engines
+                    .kv
+                    .release_parent_dependency(parent_id, dependent_id, move || {
+                        remove_dependent(&raft, &router, parent_id, dependent_id);
+                    });
             }
         }
         if self.trans.need_flush() {
