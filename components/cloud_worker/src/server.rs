@@ -276,19 +276,23 @@ fn is_authorized(
     ) || is_http_client_authorized(config, peer_identity)
 }
 
-// Helper function to spawn a task on the thread pool and await its result
-async fn spawn_and_await<F, T>(thread_pool: tokio::runtime::Handle, f: F) -> T
+/// Runs an HTTP handler on the worker runtime, preserving handler results and
+/// returning HTTP 500 on join failure. Dropping this waiter detaches the task
+/// without aborting it or releasing its owned resources.
+async fn spawn_and_await<F>(
+    thread_pool: tokio::runtime::Handle,
+    f: F,
+) -> hyper::Result<hyper::Response<Body>>
 where
-    F: Future<Output = T> + Send + 'static,
-    T: Send + 'static + std::fmt::Debug,
+    F: Future<Output = hyper::Result<hyper::Response<Body>>> + Send + 'static,
 {
-    let handle = thread_pool.spawn(tikv_util::init_task_local(f));
-    match handle.await {
-        Ok(res) => res,
-        Err(err) => {
-            panic!("spawn and await failed: {:?}", err);
-        }
-    }
+    thread_pool
+        .spawn(tikv_util::init_task_local(f))
+        .await
+        .unwrap_or_else(|err| {
+            error!("worker task failed"; "err" => %err);
+            http_response!(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        })
 }
 
 async fn handle_compaction(
@@ -310,7 +314,15 @@ async fn handle_compaction(
         tokio::time::timeout(timeout, ctx.compaction_limiter.acquire_permit(keyspace_id)).await;
 
     match res {
-        Ok(Some(_permit)) => handle_compaction_internal(ctx, comp_req).await,
+        Ok(Some(permit)) => {
+            // Detaching the HTTP waiter must not release admission while preparation
+            // or execution (including DFS retries) is still running.
+            spawn_and_await(ctx.thread_pool.clone(), async move {
+                let _permit = permit;
+                handle_compaction_internal(ctx, comp_req).await
+            })
+            .await
+        }
         Ok(None) => {
             // Queue is full
             REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
@@ -512,15 +524,15 @@ async fn reserve_memory_and_open_inputs(
 
 /// Execute a remote compaction request submitted by a tikv node.
 ///
-/// Performs three layers of admission control before building a
-/// `CompactionCtx` and delegating to `kvengine::local_compact` on a
-/// thread-pool worker.
+/// Runs preparation and `local_compact` in the admitted worker task.
+/// Vector-index permits and memory guards stay owned here until execution
+/// finishes, even if the HTTP waiter disconnects.
 async fn execute_remote_compaction(
     ctx: Arc<Context>,
     comp_req: CompactionRequest,
     id_allocator: Arc<dyn IdAllocator>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let thread_pool = ctx.thread_pool.clone();
+    tikv_util::set_current_region(comp_req.shard_id);
     let dfs = ctx.dfs.clone();
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
@@ -566,7 +578,7 @@ async fn execute_remote_compaction(
             None
         };
 
-    let (streamed_inputs, mem_limiter_guards) =
+    let (streamed_inputs, _mem_limiter_guards) =
         match reserve_memory_and_open_inputs(&ctx, &comp_req).await {
             Ok(admitted) => admitted,
             Err(resp) => return Ok(resp),
@@ -624,15 +636,8 @@ async fn execute_remote_compaction(
         max_inflight_upload_size,
     };
 
-    // The actual compaction runs asynchronously on the thread pool.
-    let task = thread_pool.spawn(tikv_util::init_task_local(async move {
-        tikv_util::set_current_region(comp_ctx.req.shard_id);
-        let _guards = mem_limiter_guards;
-        local_compact(&comp_ctx).await
-    }));
-
-    match task.await {
-        Ok(Ok(cs)) => {
+    match local_compact(&comp_ctx).await {
+        Ok(cs) => {
             // serialized as `pb::ChangeSet` in the HTTP response body.
             let data = cs.write_to_bytes().unwrap();
             Ok(hyper::Response::builder()
@@ -640,7 +645,7 @@ async fn execute_remote_compaction(
                 .body(data.into())
                 .unwrap())
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             let err_str = e.to_string();
             error!("compaction failed {}", err_str);
             let (status, body) = match &e {
@@ -655,15 +660,6 @@ async fn execute_remote_compaction(
             };
             Ok(hyper::Response::builder()
                 .status(status)
-                .body(body)
-                .unwrap())
-        }
-        Err(join_err) => {
-            let err_str = join_err.to_string();
-            error!("compaction failed {}", err_str);
-            let body = hyper::Body::from(err_str);
-            Ok(hyper::Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .body(body)
                 .unwrap())
         }
