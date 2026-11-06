@@ -1176,6 +1176,7 @@ impl TikvServer {
             Box::new(ServerConfigManager::new(
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
+                server.rpc_worker_switches(),
                 copr_config_manager,
             )),
         );
