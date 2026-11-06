@@ -63,8 +63,7 @@ gcp = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
-hyper-rustls = { workspace = true }
-hyper-tls = { workspace = true }
+hyper-rustls = { workspace = true, features = ["native-tokio"] }
 itertools = { workspace = true }
 keys = { workspace = true }
 kvenginepb = { workspace = true }
@@ -92,6 +91,7 @@ rusoto_core = { workspace = true }
 rusoto_credential = { workspace = true }
 rusoto_mock = { workspace = true }
 rusoto_s3 = { workspace = true }
+rustls = { workspace = true }
 schema = { workspace = true }
 security = { workspace = true }
 seize = { workspace = true }
@@ -112,6 +112,7 @@ tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
@@ -128,6 +129,7 @@ anyhow = { workspace = true }
 cloud_encryption = { workspace = true, features = ["testexport"] }
 criterion = "0.3"
 proptest = { workspace = true }
+rcgen = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 test_util = { workspace = true }

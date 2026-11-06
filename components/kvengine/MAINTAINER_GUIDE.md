@@ -1765,6 +1765,13 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- An empty S3 endpoint selects `https://s3.<region>.amazonaws.com`; explicit
+  HTTP and schemeless custom endpoints retain their existing HTTP behavior.
+  AWS buckets containing dots use path-style HTTPS requests because the S3
+  wildcard certificate cannot cover their virtual-hosted names.
+  HTTPS uses rustls with system roots, independently of gRPC's
+  `security.ca-path`. `SSL_CERT_FILE` and `SSL_CERT_DIR` override its trust store.
+  The adapter in [s3_tls.rs](src/dfs/s3_tls.rs) keeps Rusoto on Hyper 0.14.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.

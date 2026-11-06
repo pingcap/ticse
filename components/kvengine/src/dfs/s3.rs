@@ -20,7 +20,6 @@ use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, Ob
 use fail::fail_point;
 use futures::StreamExt;
 use http::StatusCode;
-use hyper_tls::HttpsConnector;
 use rusoto_core::{
     HttpClient, HttpDispatchError, Region, RusotoError,
     param::{Params, ServiceParams},
@@ -41,7 +40,7 @@ use tikv_util::{
 };
 use tokio::runtime::Runtime;
 
-use super::gcs_oauth::GcsOAuthDispatcher;
+use super::{gcs_oauth::GcsOAuthDispatcher, s3_tls::S3HttpsConnector};
 use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_S3_ERROR_COUNTER_VEC,
@@ -396,8 +395,7 @@ pub struct S3FsCore {
     runtime: Option<tokio::runtime::Runtime>,
     provider: CloudProvider,
     virtual_host: bool,
-    // `rusoto` uses https by default, but cse uses http as default protocol.
-    // This marker indicates the original endpoint has no protocol hence http should be used.
+    // Override rusoto's HTTPS default for explicit HTTP or schemeless endpoints.
     use_http: bool,
     opts: ConnOptions,
     read_only: bool, // For safety when used for recovery.
@@ -425,11 +423,11 @@ impl S3FsCore {
         config.read_buf_size(256 * 1024);
         config.pool_idle_timeout(Some(options.pool_idle_timeout.0));
         let endpoint = if endpoint.is_empty() {
-            format!("http://s3.{}.amazonaws.com", region.as_str())
+            format!("https://s3.{}.amazonaws.com", region.as_str())
         } else {
             endpoint
         };
-        let use_tls = endpoint.starts_with("https");
+        let use_tls = endpoint.starts_with("https://");
         let use_gcs_oauth = use_gcs_oauth(&endpoint, &key_id, &gcs_auth_mode);
         let gcs_token_provider = use_gcs_oauth.then(gcp::DefaultAccessTokenProvider::shared);
         let default_provider = aws::new_credentials_provider_rusoto_wrapper();
@@ -440,7 +438,7 @@ impl S3FsCore {
         http_connector.set_keepalive(Some(options.keep_alive_duration.0));
         let s3c = if use_tls {
             http_connector.enforce_http(false);
-            let https_connector = HttpsConnector::new_with_connector(http_connector);
+            let https_connector = S3HttpsConnector::new(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
                 if endpoint.contains(aliyun::DOMAIN_STRING) {
@@ -532,7 +530,10 @@ impl S3FsCore {
         // addressing, it always has a port defined at the end.
         // GCS also supports path-style addressing, which is required for
         // domain-named buckets.
-        let virtual_host = provider != CloudProvider::Gcs && !no_schema_endpoint.contains(':');
+        // S3's wildcard TLS certificate does not cover dotted bucket names.
+        let virtual_host = provider != CloudProvider::Gcs
+            && !no_schema_endpoint.contains(':')
+            && !(provider == CloudProvider::Aws && !use_http && bucket.contains('.'));
         let hostname = if virtual_host {
             format!("{}.{}", &bucket, no_schema_endpoint)
         } else {
@@ -3076,6 +3077,66 @@ mod tests {
             sstable::new_filename,
         },
     };
+
+    #[test]
+    fn test_s3_endpoint_defaults_to_https_and_preserves_custom_endpoints() {
+        for (endpoint, expected_endpoint, expected_scheme) in [
+            ("", "https://s3.us-west-2.amazonaws.com", "https"),
+            ("https://s3.example.com", "https://s3.example.com", "https"),
+            ("http://127.0.0.1:9000", "http://127.0.0.1:9000", "http"),
+            ("127.0.0.1:9000", "127.0.0.1:9000", "http"),
+        ] {
+            let fs = S3Fs::new_from_config(Config {
+                s3_endpoint: endpoint.to_owned(),
+                s3_region: "us-west-2".to_owned(),
+                s3_bucket: "test-bucket".to_owned(),
+                s3_key_id: "test-key".to_owned(),
+                s3_secret_key: "test-secret".to_owned(),
+                ..Default::default()
+            });
+            assert!(matches!(
+                &fs.region,
+                Region::Custom { endpoint, .. } if endpoint == expected_endpoint
+            ));
+            assert_eq!(fs.new_request("GET", "object").scheme(), expected_scheme);
+            assert_eq!(fs.use_http, expected_scheme == "http");
+        }
+    }
+
+    #[test]
+    fn test_s3_https_uses_path_style_for_dotted_bucket_names() {
+        for (endpoint, bucket, expected_host, expected_path) in [
+            (
+                "",
+                "bucket.with.dots",
+                "s3.us-west-2.amazonaws.com",
+                "/bucket.with.dots/object",
+            ),
+            (
+                "",
+                "bucket-without-dots",
+                "bucket-without-dots.s3.us-west-2.amazonaws.com",
+                "/object",
+            ),
+            (
+                "http://s3.us-west-2.amazonaws.com",
+                "bucket.with.dots",
+                "bucket.with.dots.s3.us-west-2.amazonaws.com",
+                "/object",
+            ),
+        ] {
+            let fs = S3Fs::new_from_config(Config {
+                s3_endpoint: endpoint.to_owned(),
+                s3_region: "us-west-2".to_owned(),
+                s3_bucket: bucket.to_owned(),
+                s3_key_id: "test-key".to_owned(),
+                s3_secret_key: "test-secret".to_owned(),
+                ..Default::default()
+            });
+            assert_eq!(fs.hostname, expected_host);
+            assert_eq!(fs.new_request("GET", "object").path, expected_path);
+        }
+    }
 
     #[test]
     fn test_s3() {

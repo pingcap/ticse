@@ -2537,9 +2537,9 @@ dependencies = [
 
 [[package]]
 name = "core-foundation-sys"
-version = "0.8.4"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e496a50fda8aacccc86d7529e2c1e0892dbd0f898a6b5645b5561b89c3210efa"
+checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core2"
@@ -4826,6 +4826,7 @@ dependencies = [
  "hyper-util",
  "log",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
@@ -5524,7 +5525,6 @@ dependencies = [
  "http 0.2.9",
  "hyper 0.14.26",
  "hyper-rustls",
- "hyper-tls",
  "itertools 0.10.5",
  "keys",
  "kvenginepb",
@@ -5547,6 +5547,7 @@ dependencies = [
  "quick-xml 0.23.1",
  "quick_cache",
  "rand 0.8.5",
+ "rcgen",
  "recovery",
  "regex",
  "rstest",
@@ -5554,6 +5555,7 @@ dependencies = [
  "rusoto_credential",
  "rusoto_mock",
  "rusoto_s3",
+ "rustls",
  "schema",
  "security",
  "seize",
@@ -5575,6 +5577,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracker",
  "txn_types",
@@ -8852,6 +8855,19 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rustls-native-certs"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcaf18a4f2be7326cd874a5fa579fae794320a0f388d365dca7e480e55f83f8a"
+dependencies = [
+ "openssl-probe",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "schannel",
+ "security-framework",
 ]
 
 [[package]]
@@ -12851,6 +12867,7 @@ dependencies = [
  "hashbrown 0.15.4",
  "hashbrown 0.16.1",
  "hyper 1.10.1",
+ "hyper-rustls",
  "hyper-util",
  "indexmap 1.6.2",
  "indexmap 2.10.0",
@@ -12903,6 +12920,7 @@ dependencies = [
  "time 0.3.47",
  "time-macros 0.2.27",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",
