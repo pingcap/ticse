@@ -1053,6 +1053,10 @@ Why:
 - `CompactionRequest::streamed_input_metas()` is the one list of streamed inputs. The
   worker gate, `open_inputs` and `estimated_peak_memory` all use it, so what
   the MemoryLimiter reserves and what compaction reads cannot disagree.
+- Metadata download batches run on the DFS runtime, like segment reads and
+  uploads, so shared HTTP connection drivers do not depend on busy compaction
+  threads. Metadata parsing stays on the compaction task, which retains admission
+  and memory guards while awaiting the batch.
 - Each read stream (one level's data blocks, its old-version data blocks, or
   one blob table) has one `PrefetchBuffer` whose cursor only moves forward.
   Its read-ahead follows how fast it is read: the deepest level of the
