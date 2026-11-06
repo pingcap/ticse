@@ -726,6 +726,20 @@ impl WorkerHttpFixture {
         )
     }
 
+    fn worker_config(&self) -> &cloud_worker::Config {
+        self.cluster.tikv_worker_configs().values().next().unwrap()
+    }
+
+    fn restart_with_memory_limit(&mut self, capacity: u64) -> cloud_worker::CloudWorker {
+        let mut config = self.worker_config().clone();
+        self.cluster.stop_tikv_workers();
+        config.memory_upper_threshold = ReadableSize(capacity).into();
+        let mut worker =
+            cloud_worker::CloudWorker::new(config, None, 4, self.cluster.get_pure_pd_client());
+        worker.start();
+        worker
+    }
+
     fn send(&self, keyspace: u32) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
         self.send_with_accept(keyspace, false)
     }
@@ -735,11 +749,15 @@ impl WorkerHttpFixture {
         keyspace: u32,
         accept_pb: bool,
     ) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
-        let body = self.body(keyspace);
-        let url = format!(
-            "http://{}/coprocessor",
-            self.cluster.tikv_worker_endpoints()[0]
-        );
+        self.send_body(hyper::Body::from(self.body(keyspace)), accept_pb)
+    }
+
+    fn send_body(
+        &self,
+        body: hyper::Body,
+        accept_pb: bool,
+    ) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
+        let url = format!("http://{}/coprocessor", self.worker_config().addr);
         self.runtime.spawn(async move {
             let mut request = http::Request::post(url);
             if accept_pb {
@@ -747,7 +765,7 @@ impl WorkerHttpFixture {
                     request.header(http::header::ACCEPT, tikv_util::http::CONTENT_TYPE_PROTOBUF);
             }
             let response = hyper::Client::new()
-                .request(request.body(hyper::Body::from(body)).unwrap())
+                .request(request.body(body).unwrap())
                 .await
                 .unwrap();
             let status = response.status();
@@ -760,10 +778,13 @@ impl WorkerHttpFixture {
 
     fn connect(&self, keyspace: u32) -> tokio::net::TcpStream {
         let body = self.body(keyspace);
-        let addr = self.cluster.tikv_worker_endpoints()[0].clone();
+        let addr = self.worker_config().addr.clone();
         self.runtime.block_on(async move {
             use tokio::io::AsyncWriteExt;
-            let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            // Keep large responses pending when the test stops reading.
+            socket.set_recv_buffer_size(32 * 1024).unwrap();
+            let mut stream = socket.connect(addr.parse().unwrap()).await.unwrap();
             let headers = format!(
                 "POST /coprocessor HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\r\n",
                 addr,
@@ -839,7 +860,7 @@ fn remote_cop_failures(reason: &str) -> f64 {
         .sum()
 }
 
-fn remote_cop_outcomes(outcome: &str) -> f64 {
+fn remote_cop_outcomes(request_type: &str, outcome: &str) -> f64 {
     prometheus::gather()
         .iter()
         .filter(|family| family.get_name() == "tikv_worker_remote_cop_requests_total")
@@ -849,7 +870,7 @@ fn remote_cop_outcomes(outcome: &str) -> f64 {
                 .get_label()
                 .iter()
                 .all(|label| match label.get_name() {
-                    "request_type" => label.get_value() == "dag",
+                    "request_type" => label.get_value() == request_type,
                     "outcome" => label.get_value() == outcome,
                     _ => true,
                 })
@@ -908,8 +929,8 @@ fn test_http_worker_disconnect_racing_completion_records_one_outcome() {
             } else {
                 guard
             };
-            let successes = remote_cop_outcomes("success");
-            let failures = remote_cop_outcomes("failure");
+            let successes = remote_cop_outcomes("dag", "success");
+            let failures = remote_cop_outcomes("dag", "failure");
             let cancelled = remote_cop_failures("cancelled");
             let prefetch_errors = remote_cop_failures("prefetch_error");
             let request = fixture.connect(1);
@@ -940,7 +961,7 @@ fn test_http_worker_disconnect_racing_completion_records_one_outcome() {
             );
             let cancellation_wins = fairness && !response_first;
             assert_eq!(
-                remote_cop_outcomes("success") - successes,
+                remote_cop_outcomes("dag", "success") - successes,
                 if cancellation_wins || response_error {
                     0.0
                 } else {
@@ -949,7 +970,7 @@ fn test_http_worker_disconnect_racing_completion_records_one_outcome() {
                 "fairness={fairness}, response_error={response_error}, response_first={response_first}"
             );
             assert_eq!(
-                remote_cop_outcomes("failure") - failures,
+                remote_cop_outcomes("dag", "failure") - failures,
                 if cancellation_wins || response_error {
                     1.0
                 } else {
@@ -996,6 +1017,84 @@ fn test_http_worker_idle_pool_runs_queue_maintenance() {
 }
 
 #[test]
+fn test_http_worker_body_and_snapshot_share_memory_budget() {
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
+        let reasons = remote_cop_failures("memory_limiter");
+        let unknown = remote_cop_outcomes("unknown", "failure");
+        let pressure = FailpointGuard::new().cfg("worker_cop_memory_pressure", "return");
+        let (status, body) = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), fixture.send(1))
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(&body[..], b"worker memory usage reached high water");
+        assert_eq!(remote_cop_failures("memory_limiter"), reasons + 1.0);
+        assert_eq!(remote_cop_outcomes("unknown", "failure"), unknown + 1.0);
+        drop(pressure);
+
+        let body_size = fixture.body(1).len() as u64;
+        let memtable_size = fixture.requests[0].1.len() as u64;
+        assert!(memtable_size > 0);
+
+        // Reject oversized bodies, then verify that a body which fits still
+        // leaves its reservation charged during snapshot admission. Cover
+        // both known lengths and old clients' chunked framing.
+        for (capacity, expected, chunked) in [
+            (body_size - 1, http::StatusCode::SERVICE_UNAVAILABLE, false),
+            (body_size, http::StatusCode::SERVICE_UNAVAILABLE, false),
+            (body_size + memtable_size, http::StatusCode::OK, false),
+            (body_size - 1, http::StatusCode::SERVICE_UNAVAILABLE, true),
+            (body_size, http::StatusCode::SERVICE_UNAVAILABLE, true),
+            (body_size + memtable_size, http::StatusCode::OK, true),
+        ] {
+            let worker = fixture.restart_with_memory_limit(capacity);
+            let mut body = fixture.body(1);
+            let body = if chunked {
+                let tail = body.split_off(body.len() / 2);
+                hyper::Body::wrap_stream(futures::stream::iter([
+                    Ok::<_, std::io::Error>(body),
+                    Ok(tail),
+                ]))
+            } else {
+                hyper::Body::from(body)
+            };
+            let failures = remote_cop_outcomes("dag", "failure");
+            let unknown = remote_cop_outcomes("unknown", "failure");
+            let reasons = remote_cop_failures("memory_limiter");
+            let response = fixture.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), fixture.send_body(body, false))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            let used = worker_gauge("tikv_worker_memory_limiter_current_used");
+            worker.shutdown();
+            assert_eq!(
+                response.0, expected,
+                "fairness={fairness}, chunked={chunked}"
+            );
+            assert_eq!(used, 0.0, "reservation retained after response");
+            assert_eq!(
+                remote_cop_outcomes("unknown", "failure") - unknown,
+                if capacity < body_size { 1.0 } else { 0.0 }
+            );
+            assert_eq!(
+                remote_cop_failures("memory_limiter") - reasons,
+                if expected.is_server_error() { 1.0 } else { 0.0 }
+            );
+            assert_eq!(
+                remote_cop_outcomes("dag", "failure") - failures,
+                if capacity == body_size { 1.0 } else { 0.0 },
+                "an exactly fitting body must reach snapshot admission"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_http_worker_disconnect_during_snapshot_keeps_admission() {
     use std::sync::mpsc;
     let fixture = WorkerHttpFixture::new(true, WorkerSnapshot::Sst, 2);
@@ -1014,7 +1113,7 @@ fn test_http_worker_disconnect_during_snapshot_keeps_admission() {
     let first = fixture.connect(1);
     started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let held = worker_gauge("tikv_worker_memory_limiter_current_used");
-    assert!(held > 0.0);
+    assert!(held > fixture.body(1).len() as f64);
     drop(first);
     disconnected_rx
         .recv_timeout(Duration::from_secs(5))
@@ -1043,6 +1142,27 @@ fn test_http_worker_disconnect_during_snapshot_keeps_admission() {
         || worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0,
         5,
         || "preparation released request admission before its downloads finished".to_owned(),
+    );
+    // A disconnected waiter releases its body without waiting for preparation.
+    let queued_bodies = worker_gauge("tikv_worker_memory_limiter_current_used");
+    let cancelled = fixture.connect(2);
+    must_wait(
+        || {
+            worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 2.0
+                && worker_gauge("tikv_worker_memory_limiter_current_used")
+                    == queued_bodies + fixture.body(2).len() as f64
+        },
+        5,
+        || "request did not enter the permit queue".to_owned(),
+    );
+    drop(cancelled);
+    must_wait(
+        || {
+            worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0
+                && worker_gauge("tikv_worker_memory_limiter_current_used") == queued_bodies
+        },
+        5,
+        || "disconnected waiter retained its body reservation".to_owned(),
     );
     assert_eq!(
         worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
@@ -1127,6 +1247,92 @@ fn test_http_worker_snapshot_error_after_cancel_or_deadline_preserves_outcome() 
             if deadline { timeouts + 1.0 } else { timeouts }
         );
         assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    }
+}
+
+#[test]
+fn test_http_worker_slow_responses_charge_memory_without_holding_permits() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    use tokio::io::AsyncReadExt;
+
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
+        let request = &mut fixture.requests[0].0;
+        let mut dag = tipb::DagRequest::default();
+        dag.merge_from_bytes(request.get_data()).unwrap();
+        dag.set_output_offsets(vec![1; 50_000]);
+        request.set_data(dag.write_to_bytes().unwrap());
+        let capacity = fixture.body(1).len() as u64 * 4;
+        let worker = fixture.restart_with_memory_limit(capacity);
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let encoders = Arc::new(AtomicUsize::new(0));
+        let observed = encoders.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let _guard =
+            FailpointGuard::new().cfg_callback("worker_cop_before_encode_response", move || {
+                if observed.fetch_add(1, Ordering::SeqCst) < 2 {
+                    entered.send(()).unwrap();
+                    OperationGate::wait(&paused);
+                }
+            });
+
+        // Admit a waiter while both execution slots are still encoding.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            held.push(fixture.connect(1));
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let waiting = fixture.send(2);
+        must_wait(
+            || worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0,
+            5,
+            || "the small request did not queue behind encoding".to_owned(),
+        );
+        gate.release();
+
+        // Finished results are delivered even above budget, without keeping
+        // execution permits while these connections stop reading their bodies.
+        fixture.runtime.block_on(async {
+            for stream in &mut held {
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                    assert!(headers.len() < 4096);
+                }
+                assert!(headers.starts_with(b"HTTP/1.1 200"));
+            }
+        });
+        let (status, _) = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(encoders.load(Ordering::SeqCst), 2);
+        assert!(worker_gauge("tikv_worker_memory_limiter_current_used") > capacity as f64);
+        assert_eq!(
+            worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
+            0.0
+        );
+        let (status, _) = fixture.runtime.block_on(fixture.send(2)).unwrap();
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+
+        // Disconnect releases response memory and admits ordinary work again.
+        drop(held);
+        must_wait(
+            || worker_gauge("tikv_worker_memory_limiter_current_used") == 0.0,
+            10,
+            || "disconnected response retained its memory charge".to_owned(),
+        );
+        fixture.finish(fixture.send(2));
+        worker.shutdown();
     }
 }
 

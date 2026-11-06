@@ -160,7 +160,7 @@ Key categories and why they exist:
   - `data_dir` is used for local caching and task metadata.
 - **Resource control**
   - `thread_pool_size_factor` scales worker runtime threads.
-  - `memory_upper_threshold` caps memory usage for snapshots and compaction.
+  - `memory_upper_threshold` sets the shared [memory budget](#memorylimiter).
   - `memory_profile_auto_dump.usage_threshold` controls when heap profile
     auto-dump is triggered (default 80%).
   - Auto dump uploads two symbolized heap profile objects per dump:
@@ -259,10 +259,11 @@ stress different resources.
 
 ### MemoryLimiter
 
-- Constructed from `memory_upper_threshold`.
-- Used when building snapshots for remote coprocessor.
-- Used when performing remote compaction.
-- Returns `SERVICE_UNAVAILABLE` for memory exhaustion.
+- Constructed from `memory_upper_threshold`; shared by request bodies, snapshots,
+  IA, compaction and response buffers.
+- Admission is checked again after permit waiting. Completed response buffers
+  retain their charge through the last shared view; in-flight work may temporarily
+  exceed capacity, while subsequent admission must fit after cache reclamation.
 
 Design rationale:
 - Snapshot construction is expensive and must be bounded.
@@ -298,7 +299,11 @@ based on size or policy.
 ### Request Flow Summary
 
 1. Hyper receives `/coprocessor` request.
-2. Body is read into memory (bytes).
+2. Known-length bodies reserve shared memory before reading. Legacy chunked
+   bodies are bounded by total capacity and charged after reception. Both retain
+   the charge through their last slice. Memory-store admission reserves quota
+   within FIFO's bounded eviction pass; its reply owns the guard until received.
+   Reclamation and reception share a 60-second deadline.
 3. Request is decoded into three parts:
    - coprocessor request protobuf.
    - in-memory table data.
@@ -310,7 +315,8 @@ based on size or policy.
 8. Optional IA prefetch for DAG requests.
 9. The coprocessor is executed via `parse_request_and_handle_remote_cop`.
 10. Metrics and logs are emitted.
-11. Response is serialized and returned.
+11. Response is serialized and returned in bounded chunks. The final chunk is
+    copied so a small transport-held tail cannot retain the complete allocation.
 
 ### Coprocessor batches
 
@@ -319,7 +325,8 @@ Analyze requests, because its items skip the unary route's DAG-only steps, the
 TopN paging rewrite and IA prefetch; full-sampling Analyze is its store-side
 caller. `server.rs` only routes the request;
 `remote_cop_batch.rs` owns its HTTP admission and execution. Its V2 envelope
-carries one top V1 body plus ordinal child task IDs and bodies. The body's
+carries one top V1 body plus ordinal child task IDs and bodies. Like the unary
+route, it returns 503 at RSS high water before reading the body. The body's
 content length is charged to the worker memory limiter before it is read. The
 combined response is not capped: `cop_max_resp_size` only bounds DAG handlers,
 so the unary Analyze route returns responses of any size, and a cap here would
@@ -349,17 +356,20 @@ item's permit, processing gauge, and body and snapshot memory charges until its
 DFS downloads and blocking file work drain. Only the item task, which can still
 be aborted, starts the scan. The worker is the only merge boundary: the
 finalizer merges compatible outputs into the top response and serializes
-non-mergeable outputs separately. It runs without a limiter permit and without
-a deadline: every item that produced a result already ran under a permit, and a
-finalizer can only start once its items are done or stopped, so item admission
-bounds finalizer concurrency. A wait or a timeout here would only hold or
+non-mergeable outputs separately. Unary and batch execution use the same handler
+output; unary materializes it immediately, while batch keeps it until merging.
+The finalizer runs without a limiter permit and without a deadline: every item
+that produced a result already ran under a permit, and a finalizer can only
+start once its items are done or stopped, so item admission bounds finalizer
+concurrency. A wait or a timeout here would only hold or
 discard results whose scans are finished; HTTP cancellation still stops it. It
 encodes the outer response under the top request's tracker and resource tag, so
 attribution covers the batch end to end. An infrastructure failure rejects the
 whole batch without starting later serial items; ordinary per-item coprocessor
 errors remain finalizer inputs. Memory pressure is an item
-outcome, not an infrastructure failure: a snapshot that the memory limiter
-rejects, or a strict file-memory-quota wait timeout, answers that item as
+outcome, not an infrastructure failure: RSS high water after the permit wait,
+a snapshot that the memory limiter rejects, or a strict file-memory-quota wait
+timeout answers that item as
 `MemoryQuotaExceeded`, which the client retries as `server_is_busy`. The unary
 route returns HTTP 503 instead, but a batch 503 would make the store repeat
 the items that finished, so a worker short of memory might never complete a
@@ -636,13 +646,15 @@ Design rationale:
 
 Key steps in `/compact`:
 - Parse JSON `CompactionRequest`.
+- Acquire a compaction permit and hand the request to the worker runtime.
 - Validate compactor version for compatibility.
 - Special-case vector-index compaction: try to acquire a
   vector-index permit without waiting.
-- Acquire a memory guard for `input_size * 2`.
+- Reserve compaction memory and prepare inputs.
 - Decrypt exported encryption key if present.
 - Build `CompactionCtx` with DFS, checksum and compression.
-- Spawn `local_compact` on the worker runtime.
+- Run `local_compact` in the same task. Keep permits and memory guards until
+  the worker finishes, even if the HTTP waiter disconnects.
 - Serialize `CompactionResponse` or return errors.
 
 Why the memory multiplier is 2x:

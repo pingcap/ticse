@@ -368,7 +368,7 @@ fn start_server_impl(
 
     // `memory_upper_threshold` represents the total cop-worker memory budget;
     // subtract block and metadata caches so the residual MemoryLimiter cap
-    // covers admitted request and memory-store bytes.
+    // covers request, memory-store, and completed-response bytes.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
     let meta_file_cache_size = config.meta_file_cache_size();
@@ -1633,6 +1633,33 @@ report-wru = false
         let dumped = toml::to_string_pretty(&cfg).unwrap();
         assert!(!dumped.contains("\nreport-wru = true"));
         assert!(dumped.contains("[load-data]\nreport-wru = false"));
+    }
+
+    #[test]
+    fn test_replication_meta_pack_enablement_deserialization() {
+        let cases = [
+            ("", true),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nmax-pending = 1000",
+                true,
+            ),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nenabled = true",
+                true,
+            ),
+            (
+                "[replication-worker.merged-engine.meta-pack]\nenabled = false",
+                false,
+            ),
+        ];
+
+        for (toml, expected) in cases {
+            let config: Config = toml::from_str(toml).unwrap();
+            assert_eq!(
+                config.replication_worker.merged_engine.meta_pack.enabled, expected,
+                "config: {toml}"
+            );
+        }
     }
 
     #[test]
