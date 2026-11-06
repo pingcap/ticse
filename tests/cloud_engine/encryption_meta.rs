@@ -1150,7 +1150,7 @@ fn test_sync_latest_encryption_meta_switch_cmek() {
 }
 
 #[test]
-fn test_enable_cmek_rejects_legacy_encrypted_region() {
+fn test_encryption_apis_reject_legacy_encrypted_region() {
     test_util::init_log_for_test();
     let keyspace_id = 1u32;
     let nodes = alloc_node_id_vec(1);
@@ -1214,47 +1214,33 @@ fn test_enable_cmek_rejects_legacy_encrypted_region() {
                 .contains("legacy-encrypted region")
         );
     });
-    // Bypass HTTP generation and submit valid CMEK metadata directly through Raft.
-    let config = KeyspaceEncryptionConfig {
-        enabled: true,
-        cmek_id: Some("random".into()),
-        vendor: Some("test".into()),
-        ..Default::default()
-    };
-    let meta = runtime
-        .block_on(rfstore::store::worker::build_encryption_meta(
-            keyspace_id,
-            10,
-            &config,
-            &runtime,
+    // Sync must reject the target Region before fetching the metadata file,
+    // including requests that bypass gen-meta and use an existing file ID.
+    let region = get_region_for_keyspace(pd_client.as_ref(), keyspace_id);
+    runtime.block_on(async {
+        let body = serde_json::json!({
+            "keyspace_id": keyspace_id,
+            "region_id": region_id,
+            "current_file_id": 0,
+            "next_file_id": 1,
+            "expected_region_version": region.get_region_epoch().get_version(),
+            "expected_region_conf_ver": region.get_region_epoch().get_conf_ver()
+        });
+        let request = Request::post(format!(
+            "http://{}/encryption/sync-latest",
+            cluster.status_addr(nodes[0])
         ))
+        .body(Body::from(body.to_string()))
         .unwrap();
-    let mut client = cluster.new_client();
-    let ctx = client.new_rpc_ctx(region_id, b"").unwrap();
-    let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
-    request.mut_header().set_region_id(region_id);
-    request.mut_header().set_peer(ctx.get_peer().clone());
-    request
-        .mut_header()
-        .set_region_epoch(ctx.get_region_epoch().clone());
-    let mut cs = kvengine::new_change_set(region_id, ctx.get_region_epoch().get_version());
-    cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_owned());
-    cs.set_property_value(meta.write_to_bytes().unwrap());
-    let mut builder = rfstore::store::CustomBuilder::new();
-    builder.set_change_set(&cs);
-    request.set_custom_request(builder.build());
-    let response = cluster.send_raft_command(request).unwrap();
-    assert!(
-        response
-            .get_header()
-            .get_error()
-            .get_message()
-            .contains("legacy-encrypted region")
-    );
-
-    // A subsequent applied command proves the rejected log cannot mutate the shard
-    // later.
-    cluster.flush_memtable(region_id).unwrap();
+        let response = Client::new().request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("legacy-encrypted region")
+        );
+    });
     let shard = engine.get_shard(region_id).unwrap();
     assert_eq!(
         shard.get_property(kvengine::ENCRYPTION_KEY).unwrap(),

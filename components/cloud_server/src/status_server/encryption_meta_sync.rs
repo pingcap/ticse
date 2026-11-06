@@ -7,7 +7,7 @@ use cloud_encryption::{
     validate_data_key_ciphertexts,
 };
 use hyper::{self, Body, Request, Response, StatusCode, header};
-use kvengine::{ENCRYPTION_META_KEY, Shard, dfs};
+use kvengine::{ENCRYPTION_KEY, ENCRYPTION_META_KEY, Shard, dfs};
 use kvproto::metapb;
 use protobuf::Message;
 use rfstore::{
@@ -327,6 +327,12 @@ impl StatusServer {
         shard: &Shard,
         existing_meta: Option<&kvenginepb::EncryptionMeta>,
     ) -> Result<SyncCheck, SyncLatestError> {
+        if shard.get_property(ENCRYPTION_KEY).is_some() {
+            return Err(SyncLatestError::PreconditionFailed(format!(
+                "cannot sync CMEK metadata to legacy-encrypted region {}",
+                request.region_id
+            )));
+        }
         Self::validate_request_with_keyspace_id(request, shard.range.keyspace_id, existing_meta)
     }
 

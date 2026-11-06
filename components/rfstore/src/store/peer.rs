@@ -3058,19 +3058,6 @@ impl PreprocessRef<'_> {
         if let Some(rejected) = rejected {
             return rejected;
         }
-        // Check preprocessed metadata so direct proposals and changes racing
-        // with the HTTP check cannot mix legacy files with CMEK metadata.
-        if cs.get_property_key() == ENCRYPTION_META_KEY
-            && self.shard_meta().get_property(ENCRYPTION_KEY).is_some()
-        {
-            return PreprocessResult::Rejected {
-                reason: RejectedReason::PreprocessError,
-                report_err: Some(Error::Other(box_err!(
-                    "cannot enable CMEK on legacy-encrypted region {}",
-                    region_id
-                ))),
-            };
-        }
         if cs.get_property_key() == ENCRYPTION_META_KEY && cs.get_property_value().is_empty() {
             warn!(
                 "[CMEK] preprocess change set: empty encryption meta is invalid";

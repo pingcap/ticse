@@ -1238,6 +1238,9 @@ Cluster and region operations.
 - Major compaction and flush control.
 
 Storage engine operations.
+- CMEK generation (`enable_cmek`) and `/encryption/sync-latest` reject target
+  Regions carrying legacy `ENCRYPTION_KEY` during request validation, before
+  generating or fetching CMEK metadata. Each rollout target is checked separately.
 - `/rfengine/backup` captures a regular lightweight-backup WAL boundary; the
   DFS worker must already be enabled and healthy.
 - `/encryption/sync-latest` structurally validates and resolves the candidate
