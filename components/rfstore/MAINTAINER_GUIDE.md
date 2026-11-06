@@ -537,6 +537,11 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   Snapshot restore and Peer destruction proceed independently of export.
   GC reaching the exported index preserves the next replay entry, so ordinary
   flushes retain the initial snapshot while Region identity stays stable.
+  Snapshot telemetry counts actual export constructions with one exclusive cause;
+  required baselines take precedence over requested refresh. Preserve the
+  distinction between an explicit reset marker and absent state. Preprocessing
+  reset calls can coalesce or occur while export is stopped, so they do not
+  represent snapshot constructions.
 - Data files precede segment metadata, including snapshot-only publications.
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
@@ -546,6 +551,8 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
 - Export-state versions gate gossip compatibility only, preserving local state
   and its GC fence when a peer sends a future version. Compatible field additions
   keep the version; a bump requires older gossip readers to skip the state.
+  A generic gossip envelope keeps export-state format changes independent of
+  kvproto.
 - Rfstore retains the existing `RegionExportState` join, gossip, and backup
   contract. Publication gossip carries progress independently of leader transfer.
   A target that missed gossip can re-export under its local GC fence; transfer

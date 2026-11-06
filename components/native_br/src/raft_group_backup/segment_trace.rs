@@ -7,8 +7,7 @@ use slog_global::info;
 use tikv_util::time::Instant;
 
 use crate::{
-    metrics::NATIVE_BR_RAFT_GROUP_BACKUP_SEGMENT_PHYSICAL_BYTES,
-    restore_keyspace::ReportRestoreStepTrait,
+    metrics::NATIVE_BR_RAFT_GROUP_BACKUP_READ_BYTES, restore_keyspace::ReportRestoreStepTrait,
 };
 
 /// Traces an object's lifetime. Releasing a segment's last reference advances
@@ -58,9 +57,16 @@ impl SegmentObjectTrace {
         }
     }
 
-    /// Records download completion before decoding or replay.
+    /// Records a metadata-object read or a compressed data-block range read.
     pub fn download_finished(&self, bytes: usize) {
-        NATIVE_BR_RAFT_GROUP_BACKUP_SEGMENT_PHYSICAL_BYTES.observe(bytes as f64);
+        let kind = if self.file_id.is_some() {
+            "data_block"
+        } else {
+            "metadata"
+        };
+        NATIVE_BR_RAFT_GROUP_BACKUP_READ_BYTES
+            .with_label_values(&[kind])
+            .observe(bytes as f64);
         info!("raft-group backup object download finished";
             "span_id" => format_args!("s{:016x}", self.span_id),
             "segment_id" => self.segment_id,

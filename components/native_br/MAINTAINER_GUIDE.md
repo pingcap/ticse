@@ -1156,6 +1156,9 @@ Restore:
 - `native_br_restore_error{type=...}`: categorized restore failures.
 - `native_br_restore_pending_data_size`: throttler queue size.
 - `native_br_restored_data_size`, `native_br_restored_kv_size`.
+- Raft-group read-size observations distinguish complete metadata objects from
+  compressed data-block ranges. Repeated reads count again; compare transfer
+  volume separately from the deduplicated storage inventory.
 
 WAL:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.

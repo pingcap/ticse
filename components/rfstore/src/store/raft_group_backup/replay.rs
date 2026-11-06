@@ -19,9 +19,10 @@ use crate::store::{
     PreprocessRef, PreprocessScene, RaftApplyState, TERM_KEY,
     metrics::{
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_ENTRY_COUNT,
-        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_BYTES, NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_COUNT,
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_RAFT_BYTES,
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_REPLAY_DURATION_SECONDS,
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_WRITTEN_BYTES,
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_WRITTEN_KEYS,
     },
     peer::get_preprocess_cmd,
     peer_storage::encode_snap_data,
@@ -525,12 +526,12 @@ impl ReplayStats {
         self.raft_bytes += entry.compute_size() as usize;
     }
 
-    fn observe(mut self, kv_bytes: u64, kv_count: u64) {
+    fn observe(mut self, written_bytes: u64, written_keys: u64) {
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_REPLAY_DURATION_SECONDS
             .observe(self.start.saturating_elapsed_secs());
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_ENTRY_COUNT.observe(self.entry_count as f64);
-        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_BYTES.observe(kv_bytes as f64);
-        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_KV_COUNT.observe(kv_count as f64);
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_WRITTEN_BYTES.observe(written_bytes as f64);
+        NATIVE_BR_RAFT_GROUP_BACKUP_REGION_WRITTEN_KEYS.observe(written_keys as f64);
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_RAFT_BYTES.observe(self.raft_bytes as f64);
         self.completed = true;
         info!("raft-group backup region replay finished";
@@ -538,8 +539,8 @@ impl ReplayStats {
             "duration_seconds" => self.start.saturating_elapsed_secs(),
             "entry_count" => self.entry_count,
             "raft_bytes" => self.raft_bytes,
-            "kv_bytes" => kv_bytes,
-            "kv_count" => kv_count);
+            "written_bytes" => written_bytes,
+            "written_keys" => written_keys);
     }
 }
 

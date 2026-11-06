@@ -1,7 +1,7 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io::Write as _,
     path::Path,
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
@@ -25,6 +25,7 @@ use native_br::{backup, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
+use rfstore::store::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER;
 use schema::schema::{StorageClass, StorageClassSpec};
 use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
@@ -101,42 +102,6 @@ struct RandomTestOptions {
     enable_raft_log_export: bool,
 }
 
-fn flush_raft_log_exports(
-    runtime: &Runtime,
-    cluster: &ServerCluster,
-    dfs_config: &DFSConfig,
-    dfs: Arc<dyn dfs::Dfs>,
-    security_conf: &SecurityConfig,
-    keyspace_id: u32,
-) {
-    let backup_config = backup::BackupConfig {
-        dfs: dfs_config.clone(),
-        security: security_conf.clone(),
-        tolerate_err: 0,
-        skip_keyspace_meta: true,
-        ..Default::default()
-    };
-    create_periodic_raft_group_backups(
-        runtime,
-        backup_config,
-        cluster.get_pd_client(),
-        dfs.as_ref(),
-        keyspace_id,
-        1,
-        Duration::from_secs(30),
-    );
-}
-
-fn flush_all_memtables(cluster: &ServerCluster) {
-    let regions = cluster.get_pd_client().get_all_regions();
-    for region in &regions {
-        cluster.flush_memtable(region.id).unwrap();
-    }
-    for region in &regions {
-        assert!(cluster.wait_for_memtable_flushed(region.id, Duration::from_secs(30)));
-    }
-}
-
 fn test_random_all_impl(options: RandomTestOptions) {
     let RandomTestOptions {
         use_builtin_dfs,
@@ -170,7 +135,6 @@ fn test_random_all_impl(options: RandomTestOptions) {
         dfs_config.clone(),
         &security_conf,
         NODES_COUNT,
-        enable_raft_log_export,
         INITIAL_KEYSPACE_COUNT,
         &switches,
         &oss,
@@ -178,6 +142,18 @@ fn test_random_all_impl(options: RandomTestOptions) {
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
+    let raft_group_backup_keyspaces = if enable_raft_log_export {
+        let count = env_param("RAFT_GROUP_BACKUP_KEYSPACE_COUNT", 3);
+        assert!(count > 0);
+        keyspace_manager
+            .get_all_keyspaces()
+            .into_iter()
+            .filter(|id| !ApiV2::is_default_keyspace(*id))
+            .choose_multiple(&mut rand::thread_rng(), count)
+    } else {
+        Vec::new()
+    };
+    info!("selected raft-group backup sources"; "keyspaces" => ?raft_group_backup_keyspaces);
 
     let load_data_config = {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
@@ -271,14 +247,19 @@ fn test_random_all_impl(options: RandomTestOptions) {
             ));
         }
         if enable_raft_log_export {
-            for _ in 0..env_param("RAFT_GROUP_BACKUP_RESTORE_CONCURRENCY", 3) {
+            let restore_concurrency = env_param("RAFT_GROUP_BACKUP_RESTORE_CONCURRENCY", 1);
+            assert!(restore_concurrency > 0);
+            let restore_permits = Arc::new(tokio::sync::Semaphore::new(restore_concurrency));
+            for keyspace_id in raft_group_backup_keyspaces {
                 handles.push(spawn_raft_group_backup_restore(
+                    keyspace_id,
                     cluster.get_pd_client(),
                     runtime.block_on(cluster.new_keyspace_client()),
                     restore_config.clone(),
                     keyspace_manager.clone(),
                     s3fs.clone(),
                     switches.enable_cmek,
+                    restore_permits.clone(),
                     TIMEOUT,
                 ));
             }
@@ -424,18 +405,6 @@ fn test_random_all_impl(options: RandomTestOptions) {
 
     if enable_raft_log_export {
         check_raft_group_backup_restore();
-        // Stabilize every shard before publishing the last partial export
-        // segment. Export-state delivery then releases any GC fence that the
-        // common cluster-stat verification is about to inspect.
-        flush_all_memtables(&cluster);
-        flush_raft_log_exports(
-            &runtime,
-            &cluster,
-            &dfs_config,
-            s3fs.clone(),
-            &security_conf,
-            keyspace_manager.get_first_keyspace().unwrap(),
-        );
     }
 
     // Verify.
@@ -473,7 +442,6 @@ fn prepare_cluster(
     mut dfs_config: DFSConfig,
     security_conf: &SecurityConfig,
     nodes_count: usize,
-    enable_raft_log_export: bool,
     initial_keyspace_count: usize,
     switches: &Switches,
     oss: &ObjectStorageService,
@@ -748,19 +716,6 @@ fn prepare_cluster(
         Some(&mut rng),
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
-    if enable_raft_log_export {
-        let backup_client = native_br::raft_group_backup::RaftGroupBackupClient::new(
-            pd_client.clone(),
-            native_br::raft_group_backup::RaftGroupBackupClientConfig {
-                timeout: Duration::from_secs(60),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        for keyspace_id in &keyspaces {
-            block_on(backup_client.set_export_enabled(*keyspace_id, true)).unwrap();
-        }
-    }
     TABLE_COUNTER.store(
         initial_keyspace_count * INITIAL_TABLE_COUNT,
         Ordering::Relaxed,
@@ -930,6 +885,7 @@ struct WorkloadStats {
     backup_tolerated_err_count: usize,
     raft_group_backup_count: usize,
     raft_group_backup_restore_count: usize,
+    raft_group_backup_snapshot_counts: BTreeMap<&'static str, u64>,
     restore_count: usize,
     online_snapshot_restore_count: usize,
     restore_tolerated_err_count: usize,
@@ -958,6 +914,16 @@ impl WorkloadStats {
         let raft_group_backup_count = RAFT_GROUP_BACKUP_COUNTER.load(Ordering::SeqCst);
         let raft_group_backup_restore_count =
             RAFT_GROUP_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
+        let raft_group_backup_snapshot_counts =
+            ["initial", "state_reset", "log_gc", "forced_refresh"]
+                .iter()
+                .map(|&reason| {
+                    let count = NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
+                        .with_label_values(&[reason])
+                        .get();
+                    (reason, count)
+                })
+                .collect();
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
         let online_snapshot_restore_count = ONLINE_SNAPSHOT_RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
@@ -984,6 +950,7 @@ impl WorkloadStats {
             backup_tolerated_err_count,
             raft_group_backup_count,
             raft_group_backup_restore_count,
+            raft_group_backup_snapshot_counts,
             restore_count,
             online_snapshot_restore_count,
             restore_tolerated_err_count,

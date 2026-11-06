@@ -30,8 +30,13 @@ use super::{
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
-        CasualMessage, StoreMsg, metrics::NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
-        peer::get_preprocess_cmd, rlog,
+        CasualMessage, StoreMsg,
+        metrics::{
+            NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER,
+            NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES,
+        },
+        peer::get_preprocess_cmd,
+        rlog,
     },
 };
 
@@ -307,18 +312,14 @@ fn prepare_region(
         {
             return Ok(None);
         }
+        let snapshot_reason = snapshot_creation_reason(current.as_ref(), region);
         let mut state = current
             .filter(|state| state.epoch_version == epoch_version)
             .unwrap_or_else(|| RegionExportState {
                 epoch_version,
                 ..Default::default()
             });
-        let snapshot_index = state.get_initial_snapshot().index;
-        let generate_snapshot = !state.has_initial_snapshot()
-            || state.exported_index < region.truncated_index
-            || (region.force_generate_initial_snapshot
-                && snapshot_index < region.meta.data_sequence);
-        if generate_snapshot {
+        if let Some(reason) = snapshot_reason {
             if !region.meta.initial_flushed()
                 || region.meta.seq.max(region.meta.data_sequence) > region.backupable_index
             {
@@ -330,6 +331,9 @@ fn prepare_region(
                 });
             }
             let snapshot = new_initial_snapshot(&region.region, &region.meta);
+            NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
+                .with_label_values(&[reason.as_str()])
+                .inc();
             let mut initial = RegionExportState {
                 epoch_version,
                 exported_index: snapshot.index,
@@ -340,7 +344,9 @@ fn prepare_region(
             state = initial;
         }
         if state.exported_index >= region.backupable_index {
-            return Ok(generate_snapshot.then_some((state, Vec::new(), true)));
+            return Ok(snapshot_reason
+                .is_some()
+                .then_some((state, Vec::new(), true)));
         }
         let index = state.exported_index;
         let mut entries = Vec::new();
@@ -353,13 +359,57 @@ fn prepare_region(
             &mut entries,
             None,
         ) {
-            Ok(_) => return Ok(Some((state, entries, generate_snapshot))),
+            Ok(_) => return Ok(Some((state, entries, snapshot_reason.is_some()))),
             Err(rfengine::Error::EntriesCompacted) if previous_index != Some(index) => {
                 previous_index = Some(index);
             }
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// Mutually exclusive causes of actual snapshot construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotReason {
+    Initial,
+    StateReset,
+    LogGc,
+    ForcedRefresh,
+}
+
+impl SnapshotReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::StateReset => "state_reset",
+            Self::LogGc => "log_gc",
+            Self::ForcedRefresh => "forced_refresh",
+        }
+    }
+}
+
+/// Selects whether and why to construct a snapshot, after rejecting stale
+/// targets. Required baselines take precedence over a requested refresh.
+/// A reset persists an empty state at the new epoch; a control change clears
+/// state entirely. This distinction survives preprocessing and restart.
+fn snapshot_creation_reason(
+    current: Option<&RegionExportState>,
+    target: &Target,
+) -> Option<SnapshotReason> {
+    let Some(state) = current else {
+        return Some(SnapshotReason::Initial);
+    };
+    if state.epoch_version < target.region.get_region_epoch().version
+        || !state.has_initial_snapshot()
+    {
+        return Some(SnapshotReason::StateReset);
+    }
+    if state.exported_index < target.truncated_index {
+        return Some(SnapshotReason::LogGc);
+    }
+    (target.force_generate_initial_snapshot
+        && state.get_initial_snapshot().index < target.meta.data_sequence)
+        .then_some(SnapshotReason::ForcedRefresh)
 }
 
 #[derive(Clone)]
@@ -534,7 +584,15 @@ async fn publish_object(
         .put_object(key.clone(), data, key)
         .await
         .map_err(|err| -> crate::Error { box_err!(err) })?;
-    NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.observe(physical_size as f64);
+    // Publication writes only complete segment metadata and data objects.
+    let kind = match file_type {
+        FileType::RaftLogSegment => "metadata",
+        FileType::RaftLogSegmentData => "data",
+        _ => unreachable!("export publication only uploads segment metadata and data"),
+    };
+    NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES
+        .with_label_values(&[kind])
+        .observe(physical_size as f64);
     Ok(())
 }
 
@@ -567,11 +625,90 @@ mod tests {
     use super::*;
     use crate::store::{
         PeerMsg, initial_region,
+        peer::PreprocessContext,
         raft_group_backup::{
             format::{decode_segment, tests::entry},
-            testing::{history::History, worker::*},
+            testing::{history::History, state::ThreadGroupGuard, worker::*},
         },
+        tests::new_test_peer_env,
     };
+
+    #[test]
+    fn test_snapshot_reason_distinguishes_persisted_reset_from_control_clear() {
+        let _group = ThreadGroupGuard::enter(Default::default());
+        let mut target = target(211, 103, 17, 30);
+        target.region = initial_region(1, 211, 103);
+        let (peer, mut ctx, _dir) = new_test_peer_env(&target.region, None);
+
+        // Publication sees the new epoch already persisted by preprocessing.
+        target.region.mut_region_epoch().version += 1;
+        target.force_generate_initial_snapshot = true;
+        PreprocessContext::from_raft_context(&mut ctx).reset_export_state(103, &target.region);
+        ctx.global
+            .engines
+            .raft
+            .write(std::mem::take(&mut ctx.raft_wb))
+            .unwrap();
+        let state = load_export_state(&ctx.global.engines.raft, 103).unwrap();
+        assert_eq!(
+            state.epoch_version,
+            target.region.get_region_epoch().version
+        );
+        assert_eq!(
+            snapshot_creation_reason(Some(&state), &target),
+            Some(SnapshotReason::StateReset)
+        );
+
+        // Enabling export after a control change needs a fresh baseline, even
+        // when the backup also requests a snapshot refresh.
+        PreprocessContext::from_raft_context(&mut ctx)
+            .clear_export_state(103, peer.peer.get_store().shard_meta.as_ref().unwrap());
+        ctx.global
+            .engines
+            .raft
+            .write(std::mem::take(&mut ctx.raft_wb))
+            .unwrap();
+        let state = load_export_state(&ctx.global.engines.raft, 103);
+        assert!(state.is_none());
+        assert_eq!(
+            snapshot_creation_reason(state.as_ref(), &target),
+            Some(SnapshotReason::Initial)
+        );
+    }
+
+    #[test]
+    fn test_snapshot_reason_preserves_gc_boundary_and_refresh_noop() {
+        let exporter = exporter();
+        let mut target = target(301, 501, 17, 30);
+        exporter.seed(&target, 10, &[]);
+        let state = load_export_state(&exporter.raft, target.peer_id).unwrap();
+        target.meta.data_sequence = 30;
+        // Ordinary flush progress keeps the baseline, including when GC has
+        // reached exactly its exported index.
+        target.truncated_index = 10;
+        assert_eq!(snapshot_creation_reason(Some(&state), &target), None);
+        target.force_generate_initial_snapshot = true;
+        assert_eq!(
+            snapshot_creation_reason(Some(&state), &target),
+            Some(SnapshotReason::ForcedRefresh)
+        );
+        // A log gap makes reconstruction necessary independently of refresh.
+        target.truncated_index = 11;
+        assert_eq!(
+            snapshot_creation_reason(Some(&state), &target),
+            Some(SnapshotReason::LogGc)
+        );
+        // An already covered snapshot makes even a forced request a no-op.
+        target.truncated_index = 10;
+        target.meta.data_sequence = 10;
+        assert_eq!(snapshot_creation_reason(Some(&state), &target), None);
+        // Covered indexes from an older epoch do not provide the new baseline.
+        target.region.mut_region_epoch().version += 1;
+        assert_eq!(
+            snapshot_creation_reason(Some(&state), &target),
+            Some(SnapshotReason::StateReset)
+        );
+    }
 
     #[test]
     fn test_flush_waits_for_peer_processing_after_releasing_store_slot() {

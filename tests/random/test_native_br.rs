@@ -1,7 +1,7 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashSet, VecDeque},
     ops::RangeInclusive,
     sync::{
         Arc, Mutex,
@@ -11,24 +11,27 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
 use cloud_worker::native_br::{
     RestoreProgressResponse, RestoreState, test_utils::NativeBrSvcClient,
 };
 use engine_traits::ObjectCache;
-use kvengine::dfs::{self, Dfs, new_dfs_from_config};
+use kvengine::dfs::{Dfs, new_dfs_from_config};
 use native_br::{
-    backup::{self, BackupConfig},
-    backup_worker::{self, BackupWorker},
+    backup::BackupConfig,
+    backup_worker::BackupWorker,
     common::send_request_to_store,
     error::Error,
+    gc::GcService,
     limiter::ThroughputLimiter,
     raft_group_backup::{self, RaftGroupBackupClient, RaftGroupBackupClientConfig},
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
 };
 use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
-use rand::{Rng, seq::IteratorRandom};
+use rand::{
+    Rng,
+    seq::{IteratorRandom, SliceRandom},
+};
 use rfengine::service_worker::DfsWorkerStatus;
 use security::{GetSecurityManager, HttpClient, SecurityManager};
 use test_cloud_server::{
@@ -38,7 +41,7 @@ use test_cloud_server::{
 };
 use test_pd_client::TestPdClient;
 use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::Semaphore};
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, ON_DEMAND_BACKUP_COUNTER,
@@ -55,348 +58,292 @@ const DFS_WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ON_DEMAND_BACKUP_RETRY_TIMES: usize = 2;
 const ONLINE_SNAPSHOT_CAPTURE_STEP: &str = "capture online snapshot";
 const ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const MIN_RAFT_GROUP_BACKUPS: usize = 2;
-const MAX_RAFT_GROUP_BACKUPS: usize = 5;
+const RAFT_GROUP_BACKUP_HISTORY_LIMIT: usize = 100;
 const RAFT_GROUP_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
 static ONLINE_SNAPSHOT_RESTORE_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
-use rfenginepb::RaftGroupBackupMeta;
-use txn_types::Key;
+#[derive(Clone, Copy, Debug)]
+enum RaftGroupBackupEvent {
+    Start,
+    Stop,
+    Backup,
+    BackupWithSnapshotRefresh,
+    Restore,
+}
 
-const RAFT_GROUP_BACKUP_INTERVAL: Duration = Duration::from_secs(2);
-const RAFT_GROUP_BACKUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-async fn list_raft_group_backup_names(dfs: &dyn Dfs) -> dfs::Result<HashSet<String>> {
-    let prefix = "raft_group_backup/";
-    let mut start_after = String::new();
-    let mut names = HashSet::new();
-    loop {
-        let (objects, _, next_start_after) = dfs.list(&start_after, Some(prefix), None).await?;
-        names.extend(objects.into_iter().filter_map(|object| {
-            object
-                .key
-                .rsplit_once(prefix)
-                .map(|(_, name)| name.to_owned())
-                .filter(|name| name.ends_with(".meta"))
-        }));
-        let Some(next_start_after) = next_start_after else {
-            break;
+impl RaftGroupBackupEvent {
+    fn choose(running: bool, has_backups: bool, can_restore: bool) -> Self {
+        use RaftGroupBackupEvent::*;
+        let weights = if running {
+            [
+                (Start, 0),
+                (Stop, 5),
+                (Backup, if has_backups { 70 } else { 80 }),
+                (BackupWithSnapshotRefresh, 15),
+                (Restore, if can_restore { 10 } else { 0 }),
+            ]
+        } else {
+            [
+                (Start, 80),
+                (Stop, 0),
+                (Backup, 0),
+                (BackupWithSnapshotRefresh, 0),
+                (Restore, if can_restore { 20 } else { 0 }),
+            ]
         };
-        start_after = next_start_after;
+        weights
+            .choose_weighted(&mut rand::thread_rng(), |(_, weight)| *weight)
+            .unwrap()
+            .0
     }
-    Ok(names)
 }
 
-/// Runs periodic publication until new manifests are available, stopping the
-/// worker on exit.
-pub fn create_periodic_raft_group_backups(
-    runtime: &Runtime,
-    backup_config: BackupConfig,
-    pd_client: Arc<dyn PdClient>,
-    dfs: &dyn Dfs,
+/// Shared source context; restores use independent targets while source events
+/// and the ordinary write workloads continue.
+struct RaftGroupBackupWorkload {
     keyspace_id: u32,
-    min_backup_count: usize,
-    timeout: Duration,
-) -> Vec<(String, RaftGroupBackupMeta)> {
-    let start = Instant::now();
-    let (keyspace_start, _) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-    let keyspace_start = Key::from_raw_maybe_unbounded(&keyspace_start)
-        .map(Key::into_encoded)
-        .unwrap_or_default();
-    let existing = loop {
-        match runtime.block_on(list_raft_group_backup_names(dfs)) {
-            Ok(names) => break names,
-            Err(err) => {
-                assert!(
-                    start.saturating_elapsed() < timeout,
-                    "failed to list existing raft-group backups within {:?}: {:?}",
-                    timeout,
-                    err,
-                );
-                sleep(RAFT_GROUP_BACKUP_POLL_INTERVAL);
-            }
+    pd_client: Arc<TestPdClient>,
+    keyspace_manager: KeyspaceManager,
+    dfs: Arc<dyn Dfs>,
+    restore_config: RestoreConfig,
+    enable_cmek: bool,
+    runtime: Runtime,
+}
+
+impl RaftGroupBackupWorkload {
+    fn gc_service(&self) -> GcService {
+        GcService::Keyspace {
+            name: "random_raft_group_backup",
+            keyspace_id: self.keyspace_id,
         }
-    };
-    let backup_client = RaftGroupBackupClient::new(
-        pd_client.clone(),
-        RaftGroupBackupClientConfig {
-            timeout: timeout.saturating_sub(start.saturating_elapsed()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    runtime
-        .block_on(backup_client.set_export_enabled(keyspace_id, true))
+    }
+
+    fn backup(&self, client: &RaftGroupBackupClient, refresh_snapshot: bool) -> KeyspaceBackup {
+        let lock = self.keyspace_manager.get_keyspace_lock(self.keyspace_id);
+        let guard = self.runtime.block_on(lock.mutex_lock());
+        let backup_ts = self
+            .runtime
+            .block_on(self.pd_client.get_tso())
+            .unwrap()
+            .into_inner();
+        let mut expected = self
+            .keyspace_manager
+            .backup_keyspace(self.keyspace_id, backup_ts);
+        // Keep in-place restore and destroy range out of capture, while allowing
+        // writes and load data after the reference state's MVCC cutoff.
+        let _guard = guard.downgrade();
+        let path = self
+            .runtime
+            .block_on(client.backup(
+                self.dfs.as_ref(),
+                self.keyspace_id,
+                backup_ts,
+                refresh_snapshot,
+            ))
+            .unwrap();
+        let prefix = format!("{}/raft_group_backup/", self.dfs.get_prefix());
+        expected.backup_name = Some(path.strip_prefix(&prefix).unwrap().to_owned());
+        self.runtime
+            .block_on(self.gc_service().update(self.pd_client.as_ref(), backup_ts))
+            .unwrap();
+        RAFT_GROUP_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        info!("random raft-group backup published";
+            "keyspace_id" => self.keyspace_id, "backup_ts" => backup_ts,
+            "backup_name" => expected.backup_name(), "refresh_snapshot" => refresh_snapshot);
+        expected
+    }
+
+    fn restore(&self, client: &mut ClusterKeyspaceClient, expected: KeyspaceBackup) {
+        let backup_name = expected.backup_name().to_owned();
+        let expected_records = expected
+            .ref_store
+            .values()
+            .filter(|value| value.is_some())
+            .count();
+        let (target_keyspace_id, target_lock_guard) = self.runtime.block_on(create_new_keyspace(
+            &self.pd_client,
+            &self.keyspace_manager,
+            self.dfs.as_ref(),
+            0,
+            0.0,
+            self.enable_cmek,
+            true,
+        ));
+        let _target_lock_guard = target_lock_guard.unwrap();
+        assert_ne!(target_keyspace_id, self.keyspace_id);
+        let restored = raft_group_backup::restore_keyspace(
+            self.keyspace_id,
+            target_keyspace_id,
+            &backup_name,
+            None,
+            raft_group_backup::RestoreContext {
+                dfs: self.dfs.clone(),
+                config: self.restore_config.clone(),
+                pd_client: self.pd_client.clone(),
+                pd_control: None,
+                master_key: None,
+                limiter: None,
+            },
+            &self.runtime,
+            Arc::new(DummyStepReporter::default()),
+        )
         .unwrap();
-    let mut backup_worker = backup_worker::BackupWorker::new_with_periodic_backup(
-        backup_config,
-        pd_client,
-        backup_worker::PeriodicBackup::RaftGroup {
-            keyspace_id,
-            interval: RAFT_GROUP_BACKUP_INTERVAL,
-            force_generate_initial_snapshot: rand::thread_rng().gen_bool(0.5),
-        },
-        Duration::from_secs(1),
-    );
-    tikv_util::defer!(backup_worker.stop());
-    let mut backups = HashMap::new();
-    loop {
-        if let Ok(names) = runtime.block_on(list_raft_group_backup_names(dfs)) {
-            for name in names.difference(&existing) {
-                if backups.contains_key(name) {
-                    continue;
-                }
-                if let Ok(meta) = raft_group_backup::load_backup_meta(dfs, name) {
-                    // Other workloads publish backups into the same directory.
-                    if meta
-                        .regions
-                        .first()
-                        .is_none_or(|r| r.start_key != keyspace_start)
-                    {
-                        continue;
-                    }
-                    backups.insert(name.clone(), meta);
-                }
-            }
-        }
-        if backups.len() >= min_backup_count {
-            let mut backups = backups.into_iter().collect::<Vec<_>>();
-            backups.sort_unstable_by(|(lhs_name, lhs_meta), (rhs_name, rhs_meta)| {
-                lhs_meta
-                    .backup_ts
-                    .cmp(&rhs_meta.backup_ts)
-                    .then_with(|| lhs_name.cmp(rhs_name))
-            });
-            return backups;
-        }
-        if start.saturating_elapsed() >= timeout {
-            panic!(
-                "periodic raft-group backup for keyspace {} produced {} manifests within {:?}, expected at least {}",
-                keyspace_id,
-                backups.len(),
-                timeout,
-                min_backup_count,
-            );
-        }
-        sleep(RAFT_GROUP_BACKUP_POLL_INTERVAL);
+        assert_eq!(restored.keyspace_id, self.keyspace_id);
+        assert_eq!(restored.target_keyspace_id, target_keyspace_id);
+        let tag = format!(
+            "raft-group backup[{}->{target_keyspace_id}][{backup_name}]",
+            self.keyspace_id
+        );
+        self.keyspace_manager
+            .restore_keyspace(&tag, expected, target_keyspace_id);
+        // TiDB skips dropped ranges; scanning them causes false positives.
+        let verified_records = try_wait_result(
+            || {
+                self.runtime
+                    .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace_id))
+            },
+            10,
+        )
+        .unwrap_or_else(|err| panic!("{} verify after restore: {:?}", tag, err));
+        assert_eq!(verified_records, expected_records);
+        RAFT_GROUP_BACKUP_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        info!("raft-group backup restore success";
+            "source_keyspace" => self.keyspace_id, "target_keyspace" => target_keyspace_id,
+            "backup_name" => backup_name, "records" => verified_records,
+            "restore_bytes" => restored.restore_bytes);
     }
 }
 
+/// Drives one source's export lifecycle and bounded backup history. Restore
+/// admission is shared across sources so slow restores do not stall capture.
 pub(crate) fn spawn_raft_group_backup_restore(
+    keyspace_id: u32,
     pd_client: Arc<TestPdClient>,
-    mut client: ClusterKeyspaceClient,
+    client: ClusterKeyspaceClient,
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     dfs: Arc<dyn Dfs>,
     enable_cmek: bool,
+    restore_permits: Arc<Semaphore>,
     timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .thread_name("raft-group-backup-restore")
-            .build()
-            .unwrap();
+        let workload = Arc::new(RaftGroupBackupWorkload {
+            keyspace_id,
+            pd_client,
+            keyspace_manager,
+            dfs,
+            restore_config,
+            enable_cmek,
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .thread_name("raft-group-backup-restore")
+                .build()
+                .unwrap(),
+        });
+        let runtime = &workload.runtime;
         let _runtime_guard = runtime.enter();
-        let backup_config = BackupConfig {
-            dfs: restore_config.dfs.clone(),
-            security: restore_config.security.clone(),
-            tolerate_err: 0,
-            skip_keyspace_meta: true,
-            ..Default::default()
-        };
-        let reporter = Arc::new(DummyStepReporter::default());
-        let mut restored_keyspaces = HashSet::new();
+        let backup_client = RaftGroupBackupClient::new(
+            workload.pd_client.clone(),
+            RaftGroupBackupClientConfig {
+                timeout: RAFT_GROUP_BACKUP_TIMEOUT,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gc = workload.gc_service();
+        let mut running = false;
+        let mut backups = VecDeque::new();
+        let mut restore_client = Some(client);
+        let mut restore_task: Option<JoinHandle<ClusterKeyspaceClient>> = None;
+        let mut event_counts = [0usize; 5];
         let mut rng = rand::thread_rng();
         let start_time = Instant::now();
-
         while let Some(remaining) = remaining_timeout(start_time, timeout) {
-            sleep(Duration::from_secs(rng.gen_range(0..5)).min(remaining));
+            // Manifest names have second granularity. Space source events far
+            // enough apart to keep every historical manifest immutable.
+            sleep(Duration::from_millis(rng.gen_range(1200..=3000)).min(remaining));
             if remaining_timeout(start_time, timeout).is_none() {
                 break;
             }
-
-            let keyspace_id = keyspace_manager
-                .ref_stores()
-                .all_keyspace_ids()
-                .into_iter()
-                .filter(|keyspace_id| !ApiV2::is_default_keyspace(*keyspace_id))
-                .filter(|keyspace_id| !restored_keyspaces.contains(keyspace_id))
-                .filter(|keyspace_id| {
-                    keyspace_manager
-                        .ref_stores()
-                        .dump(*keyspace_id)
-                        .values()
-                        .any(Option::is_some)
-                })
-                .choose(&mut rng);
-            let Some(keyspace_id) = keyspace_id else {
-                sleep(Duration::from_millis(500).min(remaining));
-                continue;
-            };
-
-            let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
-            let source_guard = runtime.block_on(lock.mutex_lock());
-            let source_ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
-            let source_records = source_ref_store
-                .values()
-                .filter(|value| value.is_some())
-                .count();
-            if source_records == 0 {
-                continue;
+            if restore_task.as_ref().is_some_and(JoinHandle::is_finished) {
+                restore_client = Some(restore_task.take().unwrap().join().unwrap());
             }
-            info!("raft-group backup restore workload start"; "keyspace_id" => keyspace_id);
-            let source_key_bytes = source_ref_store
-                .iter()
-                .filter(|(_, value)| value.is_some())
-                .map(|(key, _)| key.len())
-                .sum::<usize>();
-            let source_value_bytes = source_ref_store
-                .values()
-                .filter_map(|value| value.as_ref())
-                .map(Vec::len)
-                .sum::<usize>();
-
-            let min_backup_count = rng.gen_range(MIN_RAFT_GROUP_BACKUPS..=MAX_RAFT_GROUP_BACKUPS);
-            // Exercise control changes while topology changes and restarts continue.
-            // The keyspace lock keeps other backup callers out of the stopped window.
-            if crate::env_switch_opt("RAFT_GROUP_BACKUP_EXPORT_TOGGLE", 0) {
-                let backup_client = RaftGroupBackupClient::new(
-                    pd_client.clone(),
-                    RaftGroupBackupClientConfig {
-                        timeout: RAFT_GROUP_BACKUP_TIMEOUT,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                let stopped_client = RaftGroupBackupClient::new(
-                    pd_client.clone(),
-                    RaftGroupBackupClientConfig {
-                        max_retries: 0,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                for enabled in [true, false, true] {
-                    sleep(Duration::from_millis(rng.gen_range(0..=500)));
-                    let region_ids = runtime
-                        .block_on(backup_client.set_export_enabled(keyspace_id, enabled))
+            let can_restore = !backups.is_empty()
+                && restore_client.is_some()
+                && restore_permits.available_permits() > 0;
+            let event = RaftGroupBackupEvent::choose(running, !backups.is_empty(), can_restore);
+            info!("random raft-group backup event";
+                "keyspace_id" => keyspace_id, "event" => ?event,
+                "running" => running, "history_len" => backups.len());
+            match event {
+                RaftGroupBackupEvent::Start => {
+                    runtime
+                        .block_on(gc.pin(workload.pd_client.as_ref()))
                         .unwrap();
-                    assert!(!region_ids.is_empty());
-                    info!("random raft-group backup export control applied";
-                        "keyspace_id" => keyspace_id, "enabled" => enabled,
-                        "region_ids" => ?region_ids);
-                    if !enabled {
-                        let err = runtime
-                            .block_on(stopped_client.backup(
-                                dfs.as_ref(),
-                                keyspace_id,
-                                backup::get_backup_ts(pd_client.as_ref()).unwrap(),
-                                rng.gen_bool(0.5),
-                            ))
-                            .unwrap_err();
-                        info!("random stopped raft-group backup rejected";
-                            "keyspace_id" => keyspace_id, "error" => ?err);
+                    runtime
+                        .block_on(backup_client.set_export_enabled(keyspace_id, true))
+                        .unwrap();
+                    running = true;
+                }
+                RaftGroupBackupEvent::Stop => {
+                    runtime
+                        .block_on(backup_client.set_export_enabled(keyspace_id, false))
+                        .unwrap();
+                    runtime
+                        .block_on(gc.remove(workload.pd_client.as_ref()))
+                        .unwrap();
+                    running = false;
+                }
+                RaftGroupBackupEvent::Backup | RaftGroupBackupEvent::BackupWithSnapshotRefresh => {
+                    let expected = workload.backup(
+                        &backup_client,
+                        matches!(event, RaftGroupBackupEvent::BackupWithSnapshotRefresh),
+                    );
+                    if backups.len() == RAFT_GROUP_BACKUP_HISTORY_LIMIT {
+                        backups.pop_front();
                     }
+                    backups.push_back(expected);
+                }
+                RaftGroupBackupEvent::Restore => {
+                    // Another source can take the last permit after event selection.
+                    let Ok(permit) = restore_permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let expected = backups.iter().choose(&mut rng).unwrap().clone();
+                    let mut client = restore_client.take().unwrap();
+                    let workload = workload.clone();
+                    restore_task = Some(std::thread::spawn(move || {
+                        let _permit = permit;
+                        let _runtime_guard = workload.runtime.enter();
+                        workload.restore(&mut client, expected);
+                        client
+                    }));
                 }
             }
-            let backups = create_periodic_raft_group_backups(
-                &runtime,
-                backup_config.clone(),
-                pd_client.clone(),
-                dfs.as_ref(),
-                keyspace_id,
-                min_backup_count,
-                RAFT_GROUP_BACKUP_TIMEOUT,
-            );
-            RAFT_GROUP_BACKUP_COUNTER.fetch_add(backups.len(), Ordering::Relaxed);
-            let (backup_name, last_backup) = backups.last().unwrap();
-            let backup_name = backup_name.clone();
-            let mut expected = keyspace_manager.backup_keyspace(keyspace_id, last_backup.backup_ts);
-            // The manifest and expected state are independent of the source now.
-            // Restore and verification hold the target keyspace's own lock.
-            drop(source_guard);
-            expected.backup_name = Some(backup_name.clone());
-            let (target_keyspace_id, target_lock_guard) = runtime.block_on(create_new_keyspace(
-                &pd_client,
-                &keyspace_manager,
-                dfs.as_ref(),
-                0,
-                0.0,
-                enable_cmek,
-                true,
-            ));
-            let _target_lock_guard = target_lock_guard.unwrap();
-            assert_ne!(target_keyspace_id, keyspace_id);
-
-            let restored = raft_group_backup::restore_keyspace(
-                keyspace_id,
-                target_keyspace_id,
-                &backup_name,
-                None,
-                raft_group_backup::RestoreContext {
-                    dfs: dfs.clone(),
-                    config: restore_config.clone(),
-                    pd_client: pd_client.clone(),
-                    pd_control: None,
-                    master_key: None,
-                    limiter: None,
-                },
-                &runtime,
-                reporter.clone(),
-            )
-            .unwrap();
-            assert_eq!(restored.keyspace_id, keyspace_id);
-            assert_eq!(restored.target_keyspace_id, target_keyspace_id);
-
-            let tag =
-                format!("raft-group backup[{keyspace_id}->{target_keyspace_id}][{backup_name}]");
-            keyspace_manager.restore_keyspace(&tag, expected, target_keyspace_id);
-            // TiDB skips dropped ranges; scanning them causes false positives.
-            let verify_res = try_wait_result(
-                || {
-                    let verify_res = runtime.block_on(
-                        client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace_id),
-                    );
-                    if verify_res.is_err() {
-                        warn!(
-                            "{} verify_keyspace_with_ref_store failed (after restore): {:?}",
-                            tag, verify_res
-                        );
-                    }
-                    verify_res
-                },
-                10,
-            );
-            if verify_res.is_err() {
-                panic!(
-                    "{} verify_keyspace_with_ref_store (after restore): {:?}",
-                    tag, verify_res
-                );
-            }
-            let verified_records = verify_res.unwrap();
-            assert_eq!(verified_records, source_records);
-            restored_keyspaces.insert(keyspace_id);
-            restored_keyspaces.insert(target_keyspace_id);
-            RAFT_GROUP_BACKUP_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            info!(
-                "raft-group backup restore success";
-                "source_keyspace" => keyspace_id,
-                "target_keyspace" => target_keyspace_id,
-                "backup_count" => backups.len(),
-                "records" => verified_records,
-                "key_bytes" => source_key_bytes,
-                "value_bytes" => source_value_bytes,
-                "restore_bytes" => restored.restore_bytes,
-                "elapsed" => ?start_time.saturating_elapsed(),
-            );
+            event_counts[event as usize] += 1;
         }
-
-        info!(
-            "raft-group backup restore thread exit";
-            "restored_keyspaces" => ?restored_keyspaces,
-        );
+        // Release the export fence and this owner's GC barrier before the final
+        // cluster-stat checks, including when the last random event was Start.
+        if running {
+            runtime
+                .block_on(backup_client.set_export_enabled(keyspace_id, false))
+                .unwrap();
+        }
+        runtime
+            .block_on(gc.remove(workload.pd_client.as_ref()))
+            .unwrap();
+        if let Some(task) = restore_task {
+            task.join().unwrap();
+        }
+        info!("raft-group backup workload exit";
+            "keyspace_id" => keyspace_id,
+            "starts" => event_counts[RaftGroupBackupEvent::Start as usize],
+            "stops" => event_counts[RaftGroupBackupEvent::Stop as usize],
+            "backups" => event_counts[RaftGroupBackupEvent::Backup as usize],
+            "snapshot_refreshes" => event_counts[RaftGroupBackupEvent::BackupWithSnapshotRefresh as usize],
+            "restores" => event_counts[RaftGroupBackupEvent::Restore as usize]);
     })
 }
 
@@ -959,15 +906,13 @@ pub(crate) fn check_raft_group_backup_restore() {
     let backup_count = RAFT_GROUP_BACKUP_COUNTER.load(Ordering::SeqCst);
     let restore_count = RAFT_GROUP_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
     assert!(
-        restore_count > 1,
-        "raft-group backup restore count too small: {}",
-        restore_count
+        backup_count > 1,
+        "raft-group backup count too small: {}",
+        backup_count
     );
     assert!(
-        backup_count >= restore_count * MIN_RAFT_GROUP_BACKUPS,
-        "raft-group backup count {} is too small for {} restores",
-        backup_count,
-        restore_count
+        restore_count > 0,
+        "raft-group backup restore was not exercised"
     );
 }
 

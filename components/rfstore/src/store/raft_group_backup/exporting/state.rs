@@ -23,7 +23,7 @@ use crate::{
         metrics::{
             NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_BYTES,
             NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
-            NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
+            NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_APPLY_DURATION_SECONDS,
             NATIVE_BR_RAFT_LOG_EXPORT_STATE_BYTES,
         },
         peer::PreprocessContext,
@@ -38,7 +38,6 @@ pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapsho
     let mut snapshot = InitialSnapshot::new();
     snapshot.index = meta.data_sequence;
     snapshot.set_snapshot_data(encode_snap_data(region, &meta.to_change_set()).to_vec());
-    crate::store::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER.inc();
     snapshot
 }
 
@@ -230,12 +229,9 @@ impl Peer {
             // Make old nodes drop this as an extra message instead of stepping the
             // empty inner message as MsgHup and starting an election.
             let mut extra_msg = ExtraMessage::default();
-            // TODO: Add a dedicated export-state message to kvproto and dispatch
-            // by its type before production. MsgPreLoadRegionResponse is only a
-            // temporary carrier and must not be used in production.
-            extra_msg.set_type(ExtraMessageType::MsgPreLoadRegionResponse);
+            extra_msg.set_type(ExtraMessageType::MsgGossip);
+            extra_msg.set_gossip(data.clone());
             msg.set_extra_msg(extra_msg);
-            msg.set_extra_ctx(data.clone());
             let message_bytes = msg.compute_size() as u64;
             match trans.send(msg) {
                 Ok(()) => {
@@ -313,7 +309,7 @@ impl Peer {
 }
 
 impl PreprocessContext<'_> {
-    /// Starts a new export interval atomically with the Region version change.
+    /// Starts a new export interval in the triggering event's write batch.
     pub(crate) fn reset_export_state(&mut self, peer_id: u64, region: &Region) {
         let state = RegionExportState {
             epoch_version: region.get_region_epoch().version,
@@ -535,7 +531,7 @@ fn apply_export_state(
 ) {
     let mut wb = rfengine::WriteBatch::new();
     write_export_state(&mut wb, peer_id, region, state);
-    let timer = NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS.start_timer();
+    let timer = NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_APPLY_DURATION_SECONDS.start_timer();
     raft.apply(&wb);
     timer.observe_duration();
 }
