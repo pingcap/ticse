@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Keeps selected keyspace config entries in sync with PD.
+//! Keeps keyspace config in sync with PD.
 //!
 //! PD's `WatchKeyspaces` stream first returns the metadata of every keyspace,
 //! then the metadata of each keyspace that changes. PD never deletes keyspace
@@ -45,27 +45,18 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// A watch that lasts this long resets the backoff.
 const STABLE_WATCH_DURATION: Duration = Duration::from_secs(30);
 
-/// Values of registered keyspace config keys, synced from PD.
+/// Keyspace config synced from PD. Each TiKV runs one watcher, and components
+/// read the config through it.
 ///
-/// Only keyspaces that set at least one registered key are stored, so memory
-/// does not grow with the number of keyspaces in the cluster.
+/// Only keyspaces with a non-empty config are stored.
+#[derive(Default)]
 pub struct KeyspaceConfigWatcher {
-    keys: Vec<String>,
-    /// Registered entries of each keyspace that sets one.
+    /// Config of each keyspace that has one.
     configs: RwLock<HashMap<u32, HashMap<String, String>>>,
     synced: AtomicBool,
 }
 
 impl KeyspaceConfigWatcher {
-    /// Keep the entries of `keys`; other keyspace config entries are ignored.
-    pub fn new(keys: Vec<String>) -> Self {
-        Self {
-            keys,
-            configs: RwLock::new(HashMap::new()),
-            synced: AtomicBool::new(false),
-        }
-    }
-
     /// Whether a full keyspace list has been received. Before that, a missing
     /// value does not mean the keyspace leaves the key unset. It stays true
     /// while the watch reconnects, and values keep their last known state.
@@ -73,8 +64,8 @@ impl KeyspaceConfigWatcher {
         self.synced.load(Ordering::Acquire)
     }
 
-    /// Returns the value of the registered `key` for `keyspace_id`, or `None`
-    /// if the keyspace does not set it.
+    /// Returns the value of `key` in the config of `keyspace_id`, or `None` if
+    /// the keyspace does not set it.
     pub fn get(&self, keyspace_id: u32, key: &str) -> Option<String> {
         self.configs
             .read()
@@ -128,15 +119,10 @@ impl KeyspaceConfigWatcher {
     fn apply(&self, metas: &[KeyspaceMeta]) {
         let mut configs = self.configs.write().unwrap();
         for meta in metas {
-            let config: HashMap<_, _> = self
-                .keys
-                .iter()
-                .filter_map(|key| Some((key.clone(), meta.get_config().get(key)?.clone())))
-                .collect();
-            if config.is_empty() {
+            if meta.get_config().is_empty() {
                 configs.remove(&meta.get_id());
             } else {
-                configs.insert(meta.get_id(), config);
+                configs.insert(meta.get_id(), meta.get_config().clone());
             }
         }
         if !self.synced.swap(true, Ordering::AcqRel) {
@@ -194,33 +180,34 @@ mod tests {
     }
 
     #[test]
-    fn test_keyspace_config_keeps_registered_keys_of_changed_keyspaces() {
-        let watcher = KeyspaceConfigWatcher::new(vec!["ratio".to_string()]);
+    fn test_keyspace_config_replaces_config_of_changed_keyspaces() {
+        let watcher = KeyspaceConfigWatcher::default();
         assert!(!watcher.is_synced());
 
-        // The full list keeps only keyspaces that set a registered key.
+        // The full list keeps only keyspaces with a non-empty config.
         let full = vec![
             meta(1, &[("ratio", "0.5"), ("other", "x")]),
-            meta(2, &[("other", "y")]),
+            meta(2, &[]),
             meta(3, &[("ratio", "0.2")]),
         ];
         block_on(watcher.apply_stream(stream::iter(vec![Ok(full)]))).unwrap();
         assert!(watcher.is_synced());
         assert_eq!(watcher.get(1, "ratio").as_deref(), Some("0.5"));
-        assert_eq!(watcher.get(1, "other"), None);
+        assert_eq!(watcher.get(1, "other").as_deref(), Some("x"));
         assert_eq!(watcher.configs.read().unwrap().len(), 2);
 
-        // A change updates or removes only the listed keyspaces.
+        // A change replaces the config of only the listed keyspaces.
         let change = vec![meta(1, &[("ratio", "0.1")]), meta(3, &[])];
         block_on(watcher.apply_stream(stream::iter(vec![Ok(change)]))).unwrap();
         assert_eq!(watcher.get(1, "ratio").as_deref(), Some("0.1"));
+        assert_eq!(watcher.get(1, "other"), None);
         assert_eq!(watcher.get(3, "ratio"), None);
         assert_eq!(watcher.configs.read().unwrap().len(), 1);
     }
 
     #[test]
     fn test_keyspace_config_stops_applying_at_stream_error() {
-        let watcher = KeyspaceConfigWatcher::new(vec!["ratio".to_string()]);
+        let watcher = KeyspaceConfigWatcher::default();
         let responses = vec![
             Ok(vec![meta(1, &[("ratio", "0.5")])]),
             Err(unavailable()),
@@ -239,7 +226,7 @@ mod tests {
             vec![Ok(vec![meta(1, &[("ratio", "0.5")])]), Err(unavailable())],
             vec![Ok(vec![meta(1, &[]), meta(2, &[("ratio", "0.2")])])],
         ]));
-        let watcher = Arc::new(KeyspaceConfigWatcher::new(vec!["ratio".to_string()]));
+        let watcher = Arc::new(KeyspaceConfigWatcher::default());
         // `run` returns once the mock reports that the watch is unsupported.
         block_on(watcher.clone().run(Arc::new(pd)));
         assert!(watcher.is_synced());
@@ -249,7 +236,7 @@ mod tests {
 
     #[test]
     fn test_keyspace_config_never_syncs_without_pd_support() {
-        let watcher = Arc::new(KeyspaceConfigWatcher::new(vec!["ratio".to_string()]));
+        let watcher = Arc::new(KeyspaceConfigWatcher::default());
         block_on(
             watcher
                 .clone()
