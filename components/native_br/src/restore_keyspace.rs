@@ -3854,16 +3854,13 @@ impl BackupCluster {
         // Prepare context.
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut remove_dependents = Vec::new();
-        let mut persist_barrier = false;
         let mut apply_msgs = ApplyMsgs::default();
         let raft_cfg = rfstore::store::Config::default();
         let mut destroying = std::collections::HashSet::default();
         let mut ctx = PreprocessContext {
             store_id: old_shard.store_id,
             raft: rf_engine,
-            raft_wb: &mut raft_wb,
-            remove_dependents: &mut remove_dependents,
-            persist_barrier: &mut persist_barrier,
+            writes: rfstore::store::PreprocessWrites::offline(&mut raft_wb, &mut remove_dependents),
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
             destroying: &mut destroying,
@@ -3909,7 +3906,7 @@ impl BackupCluster {
             .raft_state
             .set_last_preprocessed_index(*preprocess_ref.preprocessed_index);
         preprocess_ref.write_raft_state(&mut ctx); // update `last_preprocessed_index` to rf_engine.
-        rf_engine.apply(ctx.raft_wb); // Do not need persist.
+        rf_engine.apply(&ctx.writes); // Do not need persist.
 
         // Get new shard.
         // TODO: In-place update `old_shard`, other than get a new one from rf_engine.

@@ -359,25 +359,8 @@ pub(crate) struct PersistUnitIoSample {
     pub(crate) queue_wait: Duration,
 }
 
-/// One independently schedulable unit of Raft persistence work.
-pub(crate) struct PersistUnit {
-    /// `None` marks an ordering barrier that must retain its position relative
-    /// to all surrounding persistence work.
-    pub(crate) keyspace_id: Option<u32>,
-    /// The sole peer in an independently schedulable unit. Global barriers
-    /// may contain several peers and do not need a single-peer identity.
-    pub(crate) peer_id: Option<u64>,
-    pub(crate) readies: Vec<PersistReady>,
-    pub(crate) raft_wb: rfengine::WriteBatch,
-    pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
-    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    pub(crate) send_time: Instant,
-    /// Set only when an observed ordinary unit is selected for a batch.
-    pub(crate) io_sample: Option<PersistUnitIoSample>,
-}
-
 pub(crate) enum IoWorkerTask {
-    PersistUnits(Vec<PersistUnit>),
+    PersistUnits(super::peer_worker::PersistUnits),
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
@@ -390,6 +373,7 @@ pub struct RaftCommand {
     pub(crate) request: RaftCmdRequest,
     pub callback: Callback,
     request_size: usize,
+    inline_mvcc: bool,
 }
 
 impl RaftCommand {
@@ -401,7 +385,22 @@ impl RaftCommand {
             callback,
             send_time,
             request_size,
+            inline_mvcc: false,
         }
+    }
+
+    /// Submits an inline transaction encoded by RaftKv for one Region. Use
+    /// this only when the command changes that Region's MVCC records and has
+    /// no metadata, file, or cross-peer persistence dependency.
+    pub fn new_inline_mvcc(request: RaftCmdRequest, callback: Callback) -> Self {
+        Self {
+            inline_mvcc: true,
+            ..Self::new(request, callback)
+        }
+    }
+
+    pub(super) fn is_inline_mvcc(&self) -> bool {
+        self.inline_mvcc
     }
 }
 

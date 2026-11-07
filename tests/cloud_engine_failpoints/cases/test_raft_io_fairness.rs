@@ -167,6 +167,68 @@ fn copy_directory(source: &Path, target: &Path) {
     }
 }
 
+struct CrashImages {
+    before: Arc<TempDir>,
+    after: Arc<TempDir>,
+}
+
+// All callers disable compaction and keep the fixture within one WAL epoch.
+// The sole IO worker refreshes the pair for each persist until the predicate
+// selects the first durable prefix exposing any part of the transition.
+fn capture_crash_images<T: Send + 'static>(
+    cluster: &Cluster<NodeCluster>,
+    io_pause: Arc<Pause>,
+    inspect: impl Fn(&rfengine::RfEngine) -> Option<T> + Send + Sync + 'static,
+) -> (CrashImages, FailpointGuard, mpsc::Receiver<T>) {
+    let images = CrashImages {
+        before: Arc::new(TempDir::new().unwrap()),
+        after: Arc::new(TempDir::new().unwrap()),
+    };
+    let source_dir = cluster.engine_dirs[&STORE_ID].path().to_path_buf();
+    let before_source_dir = source_dir.clone();
+    let before = images.before.clone();
+    let after = images.after.clone();
+    let mut image_cfg = cluster.cfg.rfengine.clone();
+    image_cfg.wal_sync_dir = after.path().join("wal").display().to_string();
+    image_cfg.wal_secondary_dir = after.path().join("wal2").display().to_string();
+    let armed = Arc::new(AtomicBool::new(false));
+    let before_armed = armed.clone();
+    let after_armed = armed.clone();
+    let (captured_tx, captured_rx) = mpsc::channel();
+    let guard = FailpointGuard::new()
+        .cfg_callback("rfstore_before_save_on_store_1", move || {
+            if before_armed.load(Ordering::Acquire) {
+                copy_directory(&before_source_dir, before.path());
+            }
+        })
+        .cfg_callback("rfstore_after_save_on_store_1", move || {
+            if !after_armed.load(Ordering::Acquire) {
+                return;
+            }
+            // Persist returned after at least one synchronous WAL copy became
+            // durable. The other copy may still have a shorter tail. Opening
+            // this image reads the WAL instead of the engine's ahead-of-IO state.
+            copy_directory(&source_dir, after.path());
+            let prefix = rfengine::RfEngine::open(
+                &after.path().join("rfengine"),
+                &image_cfg,
+                Some(after.path()),
+                None,
+            )
+            .unwrap();
+            let result = inspect(&prefix);
+            prefix.stop_worker(false);
+            drop(prefix);
+            if let Some(result) = result {
+                after_armed.store(false, Ordering::Release);
+                captured_tx.send(result).unwrap();
+                io_pause.wait();
+            }
+        });
+    armed.store(true, Ordering::Release);
+    (images, guard, captured_rx)
+}
+
 #[derive(Clone, Copy)]
 enum ChildTransition {
     Destroy,
@@ -334,46 +396,13 @@ fn check_dependency_release_crash_image(
     );
     assert!(raft.has_dependents(PARENT_ID));
 
-    let image = Arc::new(TempDir::new().unwrap());
-    let source_dir = cluster.engine_dirs[&STORE_ID].path().to_path_buf();
-    let image_dir = image.path().to_path_buf();
-    let mut image_cfg = cluster.cfg.rfengine.clone();
-    image_cfg.wal_sync_dir = image_dir.join("wal").display().to_string();
-    image_cfg.wal_secondary_dir = image_dir.join("wal2").display().to_string();
-    let armed = Arc::new(AtomicBool::new(true));
-    let capture_armed = armed.clone();
-    let io_pause = pauses.io.clone();
-    let (captured_tx, captured_rx) = mpsc::channel();
-    let capture_guard =
-        FailpointGuard::new().cfg_callback("rfstore_after_save_on_store_1", move || {
-            if !capture_armed.load(Ordering::Acquire) {
-                return;
-            }
-            // Persist returned after at least one synchronous WAL copy became
-            // durable. This callback prevents another persist; the other copy
-            // may still have a shorter tail, as after a real crash. Normal WAL
-            // recovery validates and reconciles the two copies. Their padding
-            // bytes need not match. Compaction is disabled and this fixture does
-            // not reach the WAL rotation size.
-            copy_directory(&source_dir, &image_dir);
-            let prefix = rfengine::RfEngine::open(
-                &image_dir.join("rfengine"),
-                &image_cfg,
-                Some(&image_dir),
-                None,
-            )
-            .unwrap();
+    let (images, capture_guard, captured_rx) =
+        capture_crash_images(&cluster, pauses.io.clone(), |prefix| {
             let child_independent =
-                load_raft_engine_meta(&prefix, CHILD_PEER_ID).is_none_or(|meta| !meta.has_parent());
-            let parent_destroyed = load_last_peer_state(&prefix, PARENT_PEER_ID)
+                load_raft_engine_meta(prefix, CHILD_PEER_ID).is_none_or(|meta| !meta.has_parent());
+            let parent_destroyed = load_last_peer_state(prefix, PARENT_PEER_ID)
                 .is_some_and(|state| state.get_state() == PeerState::Tombstone);
-            prefix.stop_worker(false);
-            drop(prefix);
-            if child_independent || parent_destroyed {
-                capture_armed.store(false, Ordering::Release);
-                captured_tx.send(()).unwrap();
-                io_pause.wait();
-            }
+            (child_independent || parent_destroyed).then_some(())
         });
 
     match transition {
@@ -381,6 +410,14 @@ fn check_dependency_release_crash_image(
         ChildTransition::Snapshot => replace_child_snapshot(&mut cluster, &child),
     }
     captured_rx.recv_timeout(TIMEOUT).unwrap();
+    let mut child_still_dependent = false;
+    raft.with_dependents(PARENT_ID, |dependents| {
+        child_still_dependent = dependents.contains(&CHILD_ID);
+    });
+    assert!(
+        child_still_dependent,
+        "the child edge must remain until IO completion handling"
+    );
 
     // Preserve DFS and security inputs for a completely new engine open. The
     // live node may now finish its queued work, but cannot change the image.
@@ -419,13 +456,49 @@ fn check_dependency_release_crash_image(
         assert!(!raft.has_dependents(PARENT_ID));
     }
 
+    // Before the transition was durable, recovery must still find both peers
+    // and reconstruct the child's dependency on the live parent.
+    let before = create_test_engine(
+        &cfg,
+        images.before.path(),
+        pd.clone(),
+        dfs.clone(),
+        rate_limiter.clone(),
+        master_key.clone(),
+        security.clone(),
+    );
+    must_get_equal(
+        &before.kv,
+        survivor_region,
+        &survivor_key,
+        b"survives-crash",
+    );
+    for peer_id in [PARENT_PEER_ID, CHILD_PEER_ID] {
+        assert_eq!(
+            load_last_peer_state(&before.raft, peer_id)
+                .unwrap()
+                .get_state(),
+            PeerState::Normal
+        );
+    }
+    let child_meta = load_raft_engine_meta(&before.raft, CHILD_PEER_ID).unwrap();
+    assert!(child_meta.has_parent());
+    assert_eq!(child_meta.get_parent().get_shard_id(), PARENT_ID);
+    let mut recovered_edge = false;
+    before.raft.with_dependents(PARENT_ID, |dependents| {
+        recovered_edge = dependents.contains(&CHILD_ID);
+    });
+    assert!(recovered_edge, "recovery must restore the child edge");
+    before.kv.close();
+    before.raft.stop_worker(false);
+
     // This runs RfEngine recovery and the real parent-first RecoverHandler /
     // KvEngine startup against the captured crash image, not the drained node.
     // Reintroducing eager dependency release leaves old C referencing the
     // already cleared P in this prefix and makes this open fail.
     let reopened = create_test_engine(
         &cfg,
-        image.path(),
+        images.after.path(),
         pd,
         dfs,
         rate_limiter,
@@ -448,6 +521,9 @@ fn check_dependency_release_crash_image(
                 .has_parent()
         ),
     }
+    reopened.raft.with_dependents(PARENT_ID, |dependents| {
+        assert!(!dependents.contains(&CHILD_ID));
+    });
     reopened.kv.close();
     reopened.raft.stop_worker(false);
 }
@@ -470,6 +546,26 @@ fn test_raft_io_fairness_parent_self_dependency_does_not_block_destroy() {
 #[test]
 fn test_raft_io_fairness_disabled_child_destroy_crash_image_reopens() {
     check_dependency_release_crash_image(ChildTransition::Destroy, false, false);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_child_snapshot_crash_image_reopens() {
+    check_dependency_release_crash_image(ChildTransition::Snapshot, false, false);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_parent_self_dependency_does_not_block_destroy() {
+    check_dependency_release_crash_image(ChildTransition::Destroy, true, false);
+}
+
+#[test]
+fn test_raft_io_fairness_snapshot_releases_parent_with_self_dependency() {
+    check_dependency_release_crash_image(ChildTransition::Snapshot, true, true);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_snapshot_releases_parent_with_self_dependency() {
+    check_dependency_release_crash_image(ChildTransition::Snapshot, true, false);
 }
 
 #[test]
@@ -526,6 +622,7 @@ enum MergeTarget {
     LeftKeyspace,
     RightKeyspace,
     ApiV1,
+    FromApiV1,
 }
 
 fn delete_keyspace_prefix(router: &RaftRouter, region: &metapb::Region, keyspace_id: u32) {
@@ -561,9 +658,9 @@ fn assert_keyspace_prefix_empty(engine: &kvengine::Engine, region_id: u64, keysp
     );
 }
 
-fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget) {
+fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget, fairness_enabled: bool) {
     let mut cluster = new_node_cluster(1, 1);
-    cluster.cfg.raft_store.io_worker_keyspace_fairness = true;
+    cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
     cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
     // Force independently selected peer fragments into separate persists, so
     // an accidentally split commit-merge cannot hide in one physical batch.
@@ -624,6 +721,7 @@ fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget) {
         MergeTarget::LeftKeyspace => (&right, &left),
         MergeTarget::RightKeyspace => (&left, &right),
         MergeTarget::ApiV1 => (&left, &legacy),
+        MergeTarget::FromApiV1 => (&legacy, &left),
     };
     let deleted_keys: Vec<_> = [42, 44]
         .iter()
@@ -644,7 +742,7 @@ fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget) {
     };
     cluster.must_put(legacy_key, &legacy_value);
     if !matches!(merge_target, MergeTarget::ApiV1) {
-        let key = if matches!(merge_target, MergeTarget::LeftKeyspace) {
+        let key = if target.id == left.id {
             &deleted_keys[0]
         } else {
             &deleted_keys[1]
@@ -668,62 +766,25 @@ fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget) {
     let target_version = target.get_region_epoch().get_version();
     let merged_start = source.start_key.clone().min(target.start_key.clone());
     let merged_end = source.end_key.clone().max(target.end_key.clone());
-    let image = TempDir::new().unwrap();
-    let source_dir = cluster.engine_dirs[&STORE_ID].path().to_path_buf();
-    let image_dir = image.path().to_path_buf();
-    let mut image_cfg = cluster.cfg.rfengine.clone();
-    image_cfg.wal_sync_dir = image_dir.join("wal").display().to_string();
-    image_cfg.wal_secondary_dir = image_dir.join("wal2").display().to_string();
-    let armed = Arc::new(AtomicBool::new(true));
-    let capture_armed = armed.clone();
-    let io_pause = pauses.io.clone();
-    let (captured_tx, captured_rx) = mpsc::channel();
-    let capture_guard =
-        FailpointGuard::new().cfg_callback("rfstore_after_save_on_store_1", move || {
-            if !capture_armed.load(Ordering::Acquire) {
-                return;
-            }
-            // Inspect actual durable prefixes, not rfengine's ahead-of-IO
-            // memory view. Compaction and WAL rotation cannot alter this image.
-            copy_directory(&source_dir, &image_dir);
-            let prefix = rfengine::RfEngine::open(
-                &image_dir.join("rfengine"),
-                &image_cfg,
-                Some(&image_dir),
-                None,
-            )
-            .unwrap();
-            let source_destroyed = load_last_peer_state(&prefix, source_peer_id)
+    let (images, capture_guard, captured_rx) =
+        capture_crash_images(&cluster, pauses.io.clone(), move |prefix| {
+            let source_destroyed = load_last_peer_state(prefix, source_peer_id)
                 .is_some_and(|state| state.get_state() == PeerState::Tombstone);
-            let target_merged =
-                load_last_peer_state(&prefix, target_peer_id).is_some_and(|state| {
-                    let region = state.get_region();
-                    state.get_state() == PeerState::Normal
-                        && region.get_region_epoch().get_version() > target_version
-                        && region.start_key == merged_start
-                        && region.end_key == merged_end
-                });
-            prefix.stop_worker(false);
-            drop(prefix);
+            let target_merged = load_last_peer_state(prefix, target_peer_id).is_some_and(|state| {
+                let region = state.get_region();
+                state.get_state() == PeerState::Normal
+                    && region.get_region_epoch().get_version() > target_version
+                    && region.start_key == merged_start
+                    && region.end_key == merged_end
+            });
             // Capture the first persist exposing either half of commit-merge.
             // Both halves must already be present at this exact crash boundary.
-            if source_destroyed || target_merged {
-                capture_armed.store(false, Ordering::Release);
-                captured_tx.send((source_destroyed, target_merged)).unwrap();
-                io_pause.wait();
-            }
+            (source_destroyed || target_merged).then_some((source_destroyed, target_merged))
         });
 
-    let (prepared_tx, prepared_rx) = mpsc::channel();
-    cluster.merge_region(
-        source.id,
-        target.id,
-        Callback::write(Box::new(move |result| {
-            prepared_tx.send(result.response).unwrap();
-        })),
-    );
-    let response = prepared_rx.recv_timeout(TIMEOUT).unwrap();
-    assert!(!response.get_header().has_error(), "{:?}", response);
+    // DeletePrefix can leave a background flush log awaiting commitment.
+    // Retry only the merge helper's known transient precondition failures.
+    cluster.must_try_merge(source.id, target.id);
     let durable_halves = captured_rx.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(
         durable_halves,
@@ -743,17 +804,40 @@ fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget) {
     cluster.get_engine(STORE_ID).close();
     raft.stop_worker(false);
 
+    let reopen = |path: &Path| {
+        create_test_engine(
+            &cfg,
+            path,
+            pd.clone(),
+            dfs.clone(),
+            rate_limiter.clone(),
+            master_key.clone(),
+            security.clone(),
+        )
+    };
+    // PrepareMerge is already durable, but neither half of CommitMerge is.
+    // The original ranges and both independent shards must recover together.
+    let before = reopen(images.before.path());
+    let source_state = load_last_peer_state(&before.raft, source_peer_id).unwrap();
+    let mut prepared_source = (*source).clone();
+    prepared_source.mut_region_epoch().version += 1;
+    assert_eq!(source_state.get_state(), PeerState::Merging);
+    assert_eq!(source_state.get_region(), &prepared_source);
+    assert_eq!(source_state.get_merge_state().get_target(), target);
+    let target_state = load_last_peer_state(&before.raft, target_peer_id).unwrap();
+    assert_eq!(target_state.get_state(), PeerState::Normal);
+    assert_eq!(target_state.get_region(), target);
+    for (region, keyspace_id) in [(&left, 42), (&right, 44)] {
+        assert_keyspace_prefix_empty(&before.kv, region.id, keyspace_id);
+    }
+    must_get_equal(&before.kv, legacy.id, legacy_key, &legacy_value);
+    must_get_equal(&before.kv, tail.id, &survivor_key, b"survives-merge-crash");
+    before.kv.close();
+    before.raft.stop_worker(false);
+
     // Open the captured prefix, not the gracefully drained node. Deleted
     // tenant data stays absent; live API v1 and unrelated tenant data survive.
-    let reopened = create_test_engine(
-        &cfg,
-        image.path(),
-        pd,
-        dfs,
-        rate_limiter,
-        master_key,
-        security,
-    );
+    let reopened = reopen(images.after.path());
     assert!(reopened.kv.get_shard(source.id).is_none());
     assert!(reopened.kv.get_shard(target.id).is_some());
     for (region, keyspace_id) in [(&left, 42), (&right, 44)] {
@@ -764,7 +848,12 @@ fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget) {
         };
         assert_keyspace_prefix_empty(&reopened.kv, region_id, keyspace_id);
     }
-    must_get_equal(&reopened.kv, legacy.id, legacy_key, &legacy_value);
+    let legacy_region_id = if legacy.id == source.id {
+        target.id
+    } else {
+        legacy.id
+    };
+    must_get_equal(&reopened.kv, legacy_region_id, legacy_key, &legacy_value);
     must_get_equal(
         &reopened.kv,
         tail.id,
@@ -777,15 +866,305 @@ fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget) {
 
 #[test]
 fn test_raft_io_fairness_deleted_keyspaces_merge_left_crash_image_reopens() {
-    check_deleted_keyspace_merge_crash_image(MergeTarget::LeftKeyspace);
+    check_deleted_keyspace_merge_crash_image(MergeTarget::LeftKeyspace, true);
 }
 
 #[test]
 fn test_raft_io_fairness_deleted_keyspaces_merge_right_crash_image_reopens() {
-    check_deleted_keyspace_merge_crash_image(MergeTarget::RightKeyspace);
+    check_deleted_keyspace_merge_crash_image(MergeTarget::RightKeyspace, true);
 }
 
 #[test]
 fn test_raft_io_fairness_deleted_keyspace_merges_into_api_v1_crash_image_reopens() {
-    check_deleted_keyspace_merge_crash_image(MergeTarget::ApiV1);
+    check_deleted_keyspace_merge_crash_image(MergeTarget::ApiV1, true);
+}
+
+#[test]
+fn test_raft_io_fairness_api_v1_merges_into_deleted_keyspace_crash_image_reopens() {
+    check_deleted_keyspace_merge_crash_image(MergeTarget::FromApiV1, true);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_deleted_keyspaces_merge_left_crash_image_reopens() {
+    check_deleted_keyspace_merge_crash_image(MergeTarget::LeftKeyspace, false);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_deleted_keyspaces_merge_right_crash_image_reopens() {
+    check_deleted_keyspace_merge_crash_image(MergeTarget::RightKeyspace, false);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_deleted_keyspace_merges_into_api_v1_crash_image_reopens() {
+    check_deleted_keyspace_merge_crash_image(MergeTarget::ApiV1, false);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_api_v1_merges_into_deleted_keyspace_crash_image_reopens() {
+    check_deleted_keyspace_merge_crash_image(MergeTarget::FromApiV1, false);
+}
+
+#[derive(Clone, Copy)]
+enum SplitShape {
+    WithinKeyspace,
+    KeyspaceBoundary,
+    MultipleKeyspaces,
+    ApiV1Boundary,
+}
+
+fn check_split_crash_image(shape: SplitShape, fairness_enabled: bool) {
+    let mut cluster = new_node_cluster(1, 1);
+    cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
+    cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
+    cluster.cfg.raft_store.raft_worker_max_batch_size = ReadableSize(1);
+    cluster.cfg.raft_store.io_worker_min_write_duration = ReadableDuration::millis(0);
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(60);
+    cluster.cfg.rocksdb.writecf.write_buffer_size = ReadableSize::mb(16);
+    cluster.cfg.rfengine.target_file_size = ReadableSize::mb(16);
+    cluster.cfg.rfengine.disable_compaction = true;
+    cluster.pd_client.disable_default_operator();
+    cluster.run();
+    let pauses = Pauses {
+        flush: Arc::default(),
+        io: Arc::default(),
+    };
+
+    // CSE retains the rightmost range. Cover unchanged attribution, one
+    // boundary, multiple new peers, and API v1/keyspace 0 changing to API v2.
+    if !matches!(shape, SplitShape::ApiV1Boundary) {
+        let region = cluster.get_region(b"");
+        split_at(&mut cluster, &region, 42, 4000, 4001);
+        let region = keyspace_region(&cluster, 42);
+        wait_until(
+            || {
+                cluster
+                    .get_engine(STORE_ID)
+                    .get_shard(region.id)
+                    .unwrap()
+                    .get_initial_flushed()
+            },
+            "pre-split parent flush",
+        );
+    }
+    let region = keyspace_region(&cluster, 42);
+    split_at(&mut cluster, &region, 46, PARENT_ID, PARENT_PEER_ID);
+    wait_until(
+        || {
+            cluster
+                .get_engine(STORE_ID)
+                .get_shard(PARENT_ID)
+                .unwrap()
+                .get_initial_flushed()
+        },
+        "independent parent flush",
+    );
+    let parent = keyspace_region(&cluster, 42);
+    let parent_version = parent.get_region_epoch().get_version();
+    let mut debt_key = if matches!(shape, SplitShape::ApiV1Boundary) {
+        b"api-v1-".to_vec()
+    } else {
+        ApiV2::get_txn_keyspace_prefix(42).to_vec()
+    };
+    debt_key.extend_from_slice(b"debt-before-split");
+    cluster.must_put(&debt_key, &vec![b'd'; 2 * 1024 * 1024]);
+    cluster.must_delete(&debt_key);
+    let mut split_key = ApiV2::get_txn_keyspace_prefix(42).to_vec();
+    split_key.extend_from_slice(b"payload-before-split");
+    cluster.must_put(&split_key, b"payload-survives-split");
+    let legacy = cluster.get_region(b"");
+    let legacy_key = b"api-v1-outside-split";
+    cluster.must_put(legacy_key, b"legacy-survives-split");
+    let mut survivor_key = ApiV2::get_txn_keyspace_prefix(48).to_vec();
+    survivor_key.extend_from_slice(b"outside-split");
+    cluster.must_put(&survivor_key, b"keyspace-survives-split");
+    let survivor_region = keyspace_region(&cluster, 48).id;
+    let boundaries = match shape {
+        SplitShape::WithinKeyspace => vec![(42, CHILD_ID, CHILD_PEER_ID)],
+        SplitShape::KeyspaceBoundary => vec![(44, CHILD_ID, CHILD_PEER_ID)],
+        SplitShape::MultipleKeyspaces => {
+            vec![(43, CHILD_ID, CHILD_PEER_ID), (44, 4300, 4301)]
+        }
+        SplitShape::ApiV1Boundary => vec![(42, CHILD_ID, CHILD_PEER_ID)],
+    };
+    let mut batch = BatchSplitRequest::default();
+    let mut expected_regions = Vec::new();
+    let mut start = parent.start_key.clone();
+    for (keyspace_id, region_id, peer_id) in boundaries {
+        let mut raw_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        if matches!(shape, SplitShape::WithinKeyspace) {
+            raw_key.extend_from_slice(b"split-point");
+        }
+        let key = Key::from_raw(&raw_key).into_encoded();
+        let mut split = SplitRequest::default();
+        split.set_split_key(key.clone());
+        split.set_new_region_id(region_id);
+        split.set_new_peer_ids(vec![peer_id]);
+        split.set_right_derive(true);
+        batch.mut_requests().push(split);
+        expected_regions.push((region_id, peer_id, start, key.clone()));
+        start = key;
+    }
+    expected_regions.push((parent.id, PARENT_PEER_ID, start, parent.end_key.clone()));
+
+    // Capture the first successful physical persist exposing any split
+    // participant, before its Persisted notification lets live apply continue.
+    let capture_regions = expected_regions.clone();
+    let (images, capture_guard, captured_rx) =
+        capture_crash_images(&cluster, pauses.io.clone(), move |prefix| {
+            let durable_regions: Vec<_> = capture_regions
+                .iter()
+                .map(|(region_id, peer_id, start, end)| {
+                    load_last_peer_state(prefix, *peer_id).is_some_and(|state| {
+                        let region = state.get_region();
+                        state.get_state() == PeerState::Normal
+                            && region.id == *region_id
+                            && region.get_region_epoch().get_version() > parent_version
+                            && region.start_key == *start
+                            && region.end_key == *end
+                    })
+                })
+                .collect();
+            durable_regions.contains(&true).then_some(durable_regions)
+        });
+
+    let mut admin = AdminRequest::default();
+    admin.set_cmd_type(AdminCmdType::BatchSplit);
+    admin.set_splits(batch);
+    let request = test_raftstore::new_admin_request(parent.id, parent.get_region_epoch(), admin);
+    let response = cluster.async_request(request).unwrap();
+    let durable_regions = captured_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(
+        durable_regions,
+        vec![true; expected_regions.len()],
+        "partially persisted split"
+    );
+
+    let cfg = cluster.cfg.clone();
+    let pd = cluster.pd_client.clone();
+    let dfs = cluster.get_engine(STORE_ID).get_dfs();
+    let master_key = cluster.get_engine(STORE_ID).get_master_key();
+    let rate_limiter = cluster.io_rate_limiter.clone();
+    let security = Arc::new(SecurityManager::new(&cfg.security).unwrap());
+    pauses.io.release();
+    drop(capture_guard);
+    let response = tikv_util::future::block_on_timeout(response, TIMEOUT).unwrap();
+    assert!(!response.get_header().has_error(), "{:?}", response);
+    cluster.stop_node(STORE_ID);
+    cluster.get_engine(STORE_ID).close();
+    cluster.get_raft_engine(STORE_ID).stop_worker(false);
+
+    let reopen = |path: &Path| {
+        create_test_engine(
+            &cfg,
+            path,
+            pd.clone(),
+            dfs.clone(),
+            rate_limiter.clone(),
+            master_key.clone(),
+            security.clone(),
+        )
+    };
+    // The preceding prefix must recover the unsplit parent and no child peers.
+    let before = reopen(images.before.path());
+    let parent_state = load_last_peer_state(&before.raft, PARENT_PEER_ID).unwrap();
+    assert_eq!(parent_state.get_state(), PeerState::Normal);
+    assert_eq!(parent_state.get_region(), &parent);
+    for &(region_id, peer_id, ..) in &expected_regions {
+        if region_id != parent.id {
+            assert!(load_last_peer_state(&before.raft, peer_id).is_none());
+            assert!(load_raft_engine_meta(&before.raft, peer_id).is_none());
+            assert!(before.kv.get_shard(region_id).is_none());
+        }
+    }
+    must_get_equal(&before.kv, parent.id, &split_key, b"payload-survives-split");
+    must_get_equal(&before.kv, legacy.id, legacy_key, b"legacy-survives-split");
+    must_get_equal(
+        &before.kv,
+        survivor_region,
+        &survivor_key,
+        b"keyspace-survives-split",
+    );
+    before.kv.close();
+    before.raft.stop_worker(false);
+
+    // Reopen the frozen post-persist image before the live node applies it.
+    // All split ranges and acknowledged writes must recover.
+    let reopened = reopen(images.after.path());
+    for (region_id, peer_id, start, end) in expected_regions {
+        let state = load_last_peer_state(&reopened.raft, peer_id).unwrap();
+        assert_eq!(state.get_state(), PeerState::Normal);
+        assert_eq!(state.get_region().id, region_id);
+        assert_eq!(state.get_region().start_key, start);
+        assert_eq!(state.get_region().end_key, end);
+        assert!(reopened.kv.get_shard(region_id).is_some());
+    }
+    let split_key_region = if matches!(shape, SplitShape::ApiV1Boundary) {
+        parent.id
+    } else {
+        CHILD_ID
+    };
+    must_get_equal(
+        &reopened.kv,
+        split_key_region,
+        &split_key,
+        b"payload-survives-split",
+    );
+    must_get_equal(
+        &reopened.kv,
+        if matches!(shape, SplitShape::ApiV1Boundary) {
+            CHILD_ID
+        } else {
+            legacy.id
+        },
+        legacy_key,
+        b"legacy-survives-split",
+    );
+    must_get_equal(
+        &reopened.kv,
+        survivor_region,
+        &survivor_key,
+        b"keyspace-survives-split",
+    );
+    reopened.kv.close();
+    reopened.raft.stop_worker(false);
+}
+
+#[test]
+fn test_raft_io_fairness_unchanged_keyspace_split_crash_image_reopens() {
+    check_split_crash_image(SplitShape::WithinKeyspace, true);
+}
+
+#[test]
+fn test_raft_io_fairness_keyspace_boundary_split_crash_image_reopens() {
+    check_split_crash_image(SplitShape::KeyspaceBoundary, true);
+}
+
+#[test]
+fn test_raft_io_fairness_multiple_keyspace_split_crash_image_reopens() {
+    check_split_crash_image(SplitShape::MultipleKeyspaces, true);
+}
+
+#[test]
+fn test_raft_io_fairness_api_v1_boundary_split_crash_image_reopens() {
+    check_split_crash_image(SplitShape::ApiV1Boundary, true);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_unchanged_keyspace_split_crash_image_reopens() {
+    check_split_crash_image(SplitShape::WithinKeyspace, false);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_keyspace_boundary_split_crash_image_reopens() {
+    check_split_crash_image(SplitShape::KeyspaceBoundary, false);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_multiple_keyspace_split_crash_image_reopens() {
+    check_split_crash_image(SplitShape::MultipleKeyspaces, false);
+}
+
+#[test]
+fn test_raft_io_fairness_disabled_api_v1_boundary_split_crash_image_reopens() {
+    check_split_crash_image(SplitShape::ApiV1Boundary, false);
 }

@@ -38,7 +38,17 @@ use tikv_util::{
     yatp_pool::FuturePool,
 };
 
-use super::*;
+mod fair_metrics;
+mod persist;
+#[cfg(test)]
+mod persistence_fault_model;
+#[cfg(test)]
+mod persistence_wal_recovery;
+
+pub(crate) use persist::{BarrierReason, PersistBatch};
+
+use self::fair_metrics::PersistKind;
+use super::{recovery_dependency::DependencyRelease, *};
 use crate::{
     RaftRouter,
     store::metrics::{
@@ -472,7 +482,7 @@ impl RaftWorker {
     }
 
     fn try_send_aux_task(&mut self, inboxes: &mut Vec<PeerInbox>) {
-        if !self.ctx.raft_ctx.raft_wb.is_empty() {
+        if !self.ctx.raft_ctx.persist.is_empty() {
             // The raft_wb is written by handling store messages, do not use aux worker to
             // avoid race.
             return;
@@ -913,49 +923,97 @@ impl RaftAuxWorker {
     }
 }
 
+/// IO queue units can only be built after the live batch has been sealed.
+/// Fields stay private to the persistence worker so producers cannot forge
+/// independently schedulable work from an unclassified raw write batch.
+pub(crate) struct PersistUnits(Vec<PersistUnit>);
+
+/// One scheduling unit; a missing owner marks an indivisible ordering barrier.
+struct PersistUnit {
+    barrier_reason: Option<BarrierReason>,
+    keyspace_id: Option<u32>,
+    peer_id: Option<u64>,
+    readies: Vec<PersistReady>,
+    raft_wb: WriteBatch,
+    remove_dependents: Vec<DependencyRelease>,
+    raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
+    send_time: Instant,
+    // Set only when an observed ordinary unit is selected for a batch.
+    io_sample: Option<PersistUnitIoSample>,
+}
+
 fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
-    if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() && ctx.remove_dependents.is_empty()
-    {
+    if !ctx.persist.has_work() {
         return;
     }
-    let raft_wb = mem::take(&mut ctx.raft_wb);
-    let remove_dependents = mem::take(&mut ctx.remove_dependents);
-    let persist_barrier = mem::take(&mut ctx.persist_barrier);
-    ctx.global.engines.raft.apply(&raft_wb);
-    let original = PersistUnit {
-        io_sample: None,
-        keyspace_id: None,
-        peer_id: None,
-        readies: mem::take(&mut ctx.persist_readies),
-        raft_wb,
-        remove_dependents,
-        raft_wb_entry_trackers: mem::take(&mut ctx.raft_wb_entry_trackers),
-        send_time: Instant::now(),
-    };
-    let units = build_persist_units(
-        original,
-        ctx.cfg.io_worker_keyspace_fairness,
-        persist_barrier,
-    );
+    let batch = mem::take(&mut ctx.persist);
+    ctx.global.engines.raft.apply(&batch);
+    let units = build_persist_units(batch, ctx.cfg.io_worker_keyspace_fairness);
     io_sender
         .send(Some(IoWorkerTask::PersistUnits(units)))
         .unwrap();
 }
 
-/// Split an envelope only after validating every peer's keyspace attribution.
-fn build_persist_units(
+/// Consume all writes and notifications together. A producer cannot recover a
+/// raw batch and independently claim that it was classified.
+fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUnits {
+    let parts = batch.into_parts();
+    let original = PersistUnit {
+        io_sample: None,
+        barrier_reason: None,
+        keyspace_id: None,
+        peer_id: None,
+        readies: parts.readies,
+        raft_wb: parts.raft_wb,
+        remove_dependents: parts.remove_dependents,
+        raft_wb_entry_trackers: parts.raft_wb_entry_trackers,
+        send_time: Instant::now(),
+    };
+    PersistUnits(build_envelope_units(
+        original,
+        fairness_enabled,
+        parts.barrier,
+    ))
+}
+
+/// Split an envelope only when all of these conditions hold:
+/// - Fairness is enabled, with no explicit barrier or dependency removals.
+/// - Every Ready has a matching tracker group, and all Readies for one peer
+///   agree on its keyspace.
+/// - Every appended log explicitly permits independent-peer persistence.
+/// - Each write-only peer has a known keyspace. For peers with Readies, known
+///   write-batch ownership must match; unknown ownership uses the Ready's ID.
+///
+/// Otherwise retain the complete envelope, including Ready/tracker order, as
+/// a global barrier. A known default keyspace (0) is not unknown ownership.
+/// This private structural check runs only after the live batch's mutation
+/// policy has been sealed. Ownership alone never grants producer permission.
+fn build_envelope_units(
     mut original: PersistUnit,
     fairness_enabled: bool,
-    persist_barrier: bool,
+    persist_barrier: Option<BarrierReason>,
 ) -> Vec<PersistUnit> {
-    if !fairness_enabled
-        || persist_barrier
-        || !original.remove_dependents.is_empty()
-        || original.readies.len() != original.raft_wb_entry_trackers.len()
-    {
+    if !fairness_enabled {
         return vec![original];
     }
+    let reason = if !original.remove_dependents.is_empty() {
+        persist_barrier.max(Some(BarrierReason::DependencyRelease))
+    } else if original.readies.len() != original.raft_wb_entry_trackers.len() {
+        persist_barrier.max(Some(BarrierReason::ReadyMismatch))
+    } else {
+        persist_barrier
+    };
+    if let Some(reason) = reason {
+        original.barrier_reason = Some(reason);
+        return vec![original];
+    }
+    try_split_peer_persist_units(original).unwrap_or_else(|original| vec![original])
+}
 
+/// Return the original envelope unless ownership and log permissions are known.
+fn try_split_peer_persist_units(
+    mut original: PersistUnit,
+) -> Result<Vec<PersistUnit>, PersistUnit> {
     let mut unit_positions: HashMap<u64, usize> = HashMap::new();
     let mut units: Vec<PersistUnit> = Vec::new();
     // Borrow the Readies until validation succeeds, so a barrier fallback keeps
@@ -964,13 +1022,15 @@ fn build_persist_units(
         match unit_positions.entry(ready.peer_id) {
             Entry::Occupied(position) => {
                 if units[*position.get()].keyspace_id != Some(ready.keyspace_id) {
-                    return vec![original];
+                    original.barrier_reason = Some(BarrierReason::UnknownOwnership);
+                    return Err(original);
                 }
             }
             Entry::Vacant(position) => {
                 position.insert(units.len());
                 units.push(PersistUnit {
                     io_sample: None,
+                    barrier_reason: None,
                     keyspace_id: Some(ready.keyspace_id),
                     peer_id: Some(ready.peer_id),
                     readies: Vec::with_capacity(1),
@@ -984,51 +1044,68 @@ fn build_persist_units(
     }
 
     let peer_batches = mem::take(&mut original.raft_wb).split_by_peer();
-    let requires_barrier = peer_batches.iter().any(|(peer_id, keyspace_id, _)| {
-        let ready_keyspace = unit_positions
-            .get(peer_id)
-            .and_then(|&position| units[position].keyspace_id);
-        match (*keyspace_id, ready_keyspace) {
-            (Some(batch), Some(ready)) => batch != ready,
-            (None, None) => true,
-            _ => false,
+    let barrier_reason = peer_batches
+        .iter()
+        .find_map(|(peer_id, keyspace_id, batch)| {
+            let ready_keyspace = unit_positions
+                .get(peer_id)
+                .and_then(|&position| units[position].keyspace_id);
+            let ownership_matches = match (*keyspace_id, ready_keyspace) {
+                (Some(batch), Some(ready)) => batch == ready,
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if !ownership_matches {
+                return Some(BarrierReason::UnknownOwnership);
+            }
+            // Retain a final header check in addition to the live mutation policy.
+            // Raw batches already carry a veto, including when they have no logs.
+            // Raw context shape was checked before conversion to RaftLogOp.
+            batch
+                .raft_logs()
+                .any(|log| {
+                    log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8
+                        || !ProposalContext::allows_independent_peer_persist(&[log.context])
+                })
+                .then_some(BarrierReason::UnpermittedEntry)
+        });
+    if barrier_reason.is_none() {
+        for (ready, trackers) in original
+            .readies
+            .into_iter()
+            .zip(original.raft_wb_entry_trackers)
+        {
+            let unit = &mut units[unit_positions[&ready.peer_id]];
+            unit.readies.push(ready);
+            unit.raft_wb_entry_trackers.push(trackers);
         }
-    });
-    if requires_barrier {
+        // split_by_peer sorts by peer ID. Filtering out peers with Readies retains
+        // that order for the write-only units appended after the Ready units.
+        for (peer_id, keyspace_id, raft_wb) in peer_batches {
+            if let Some(&position) = unit_positions.get(&peer_id) {
+                units[position].raft_wb = raft_wb;
+            } else {
+                units.push(PersistUnit {
+                    io_sample: None,
+                    barrier_reason: None,
+                    keyspace_id,
+                    peer_id: Some(peer_id),
+                    readies: vec![],
+                    raft_wb,
+                    remove_dependents: vec![],
+                    raft_wb_entry_trackers: vec![],
+                    send_time: original.send_time,
+                });
+            }
+        }
+        Ok(units)
+    } else {
+        original.barrier_reason = barrier_reason;
         for (_, _, peer_batch) in peer_batches {
             original.raft_wb.merge_write_batch(peer_batch);
         }
-        return vec![original];
+        Err(original)
     }
-
-    for (ready, trackers) in original
-        .readies
-        .into_iter()
-        .zip(original.raft_wb_entry_trackers)
-    {
-        let unit = &mut units[unit_positions[&ready.peer_id]];
-        unit.readies.push(ready);
-        unit.raft_wb_entry_trackers.push(trackers);
-    }
-    // split_by_peer sorts by peer ID. Filtering out peers with Readies retains
-    // that order for the write-only units appended after the Ready units.
-    for (peer_id, keyspace_id, raft_wb) in peer_batches {
-        if let Some(&position) = unit_positions.get(&peer_id) {
-            units[position].raft_wb = raft_wb;
-        } else {
-            units.push(PersistUnit {
-                io_sample: None,
-                keyspace_id,
-                peer_id: Some(peer_id),
-                readies: vec![],
-                raft_wb,
-                remove_dependents: vec![],
-                raft_wb_entry_trackers: vec![],
-                send_time: original.send_time,
-            });
-        }
-    }
-    units
 }
 
 fn for_each_raft_wb_entry_tracker(
@@ -1094,12 +1171,17 @@ const IO_FAIR_MIN_UNIT_COST: usize = 4 * 1024;
 const IO_FAIR_MAX_REJOIN_LAG: usize = 1024 * 1024;
 const IO_FAIR_LEDGER_TTL: Duration = Duration::from_secs(300);
 const IO_FAIR_LEDGER_CLEANUP_INTERVAL: u64 = 1024;
+// Sample one batch in eight for keyspace stage timings, without retaining
+// per-entry state or adding keyspace lookup to every selected unit.
+const IO_STAGE_SAMPLE_INTERVAL: u64 = 8;
 
 struct ScheduledPersist<T> {
     sequence: u64,
     peer_id: Option<u64>,
     cost: u64,
     value: T,
+    blocked_since: Option<StdInstant>,
+    barrier_wait: Option<Duration>,
 }
 
 struct KeyspacePersistQueue<T> {
@@ -1118,6 +1200,7 @@ struct ThroughputFairQueue<T> {
     keyspaces: HashMap<u32, KeyspacePersistQueue<T>>,
     pending_peers: HashMap<u64, PendingPeer>,
     barriers: VecDeque<ScheduledPersist<T>>,
+    blocked_heads: Vec<u32>,
     next_sequence: u64,
     max_throughput: u64,
     min_cost: u64,
@@ -1132,6 +1215,7 @@ impl<T> ThroughputFairQueue<T> {
             keyspaces: HashMap::new(),
             pending_peers: HashMap::new(),
             barriers: VecDeque::new(),
+            blocked_heads: vec![],
             next_sequence: 0,
             max_throughput: 0,
             min_cost: min_cost as u64,
@@ -1164,6 +1248,8 @@ impl<T> ThroughputFairQueue<T> {
             peer_id: owner.map(|(peer_id, _)| peer_id),
             cost: cost as u64,
             value,
+            blocked_since: None,
+            barrier_wait: None,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         self.len += 1;
@@ -1198,26 +1284,57 @@ impl<T> ThroughputFairQueue<T> {
         keyspace_id.is_some()
     }
 
-    fn pop(&mut self) -> Option<(T, bool, u64)> {
-        let barrier_sequence = self
-            .barriers
-            .front()
-            .map(|task| task.sequence)
-            .unwrap_or(u64::MAX);
+    fn barrier_sequence(&self) -> u64 {
+        self.barriers.front().map_or(u64::MAX, |task| task.sequence)
+    }
+
+    // An empty batch has no remaining-byte limit, so even an oversized unit
+    // can make progress. Otherwise leave a non-fitting winner in the queue.
+    fn pop(&mut self, remaining_bytes: Option<u64>) -> Option<(T, bool, u64, Option<Duration>)> {
+        let barrier_sequence = self.barrier_sequence();
+        let mut best_blocked = None;
         let selected_keyspace = self
             .keyspaces
             .iter()
             .filter_map(|(&keyspace_id, queue)| {
                 let task = queue.tasks.front()?;
-                (task.sequence < barrier_sequence).then_some((
-                    queue.throughput,
-                    task.sequence,
-                    keyspace_id,
-                ))
+                let priority = (queue.throughput, task.sequence, keyspace_id);
+                if task.sequence < barrier_sequence {
+                    Some((priority, task.cost))
+                } else {
+                    if best_blocked.is_none_or(|best| priority < best) {
+                        best_blocked = Some(priority);
+                    }
+                    None
+                }
             })
             .min();
+        let selected_size = selected_keyspace
+            .map(|(_, cost)| cost)
+            .or_else(|| self.barriers.front().map(|task| task.cost))?;
+        if remaining_bytes.is_some_and(|remaining| selected_size > remaining) {
+            return None;
+        }
 
-        if let Some((_, _, keyspace_id)) = selected_keyspace {
+        // Count only a queue head that would have won this selection with the
+        // sequence check lifted. The diagnostic does not change the winner.
+        if let Some(blocked) = best_blocked
+            .filter(|&blocked| selected_keyspace.is_none_or(|(priority, _)| blocked < priority))
+        {
+            let head = self
+                .keyspaces
+                .get_mut(&blocked.2)
+                .unwrap()
+                .tasks
+                .front_mut()
+                .unwrap();
+            if head.blocked_since.is_none() {
+                head.blocked_since = Some(StdInstant::now());
+                self.blocked_heads.push(blocked.2);
+            }
+        }
+
+        if let Some(((_, _, keyspace_id), _)) = selected_keyspace {
             let queue = self.keyspaces.get_mut(&keyspace_id).unwrap();
             let task = queue.tasks.pop_front().unwrap();
             let charged_cost = task.cost.max(self.min_cost);
@@ -1228,13 +1345,33 @@ impl<T> ThroughputFairQueue<T> {
             self.max_throughput = self.max_throughput.max(queue.throughput);
             self.len -= 1;
             self.finish_selection(task.peer_id);
-            return Some((task.value, false, charged_cost));
+            return Some((task.value, false, charged_cost, task.barrier_wait));
         }
 
         let task = self.barriers.pop_front()?;
         self.len -= 1;
         self.finish_selection(task.peer_id);
-        Some((task.value, true, task.cost.max(self.min_cost)))
+        Some((task.value, true, task.cost.max(self.min_cost), None))
+    }
+
+    /// Release waits only after the barrier's physical batch completes.
+    fn finish_barrier(&mut self, now: StdInstant) {
+        let next_barrier = self.barrier_sequence();
+        let keyspaces = &mut self.keyspaces;
+        self.blocked_heads.retain(|keyspace_id| {
+            let head = keyspaces
+                .get_mut(keyspace_id)
+                .unwrap()
+                .tasks
+                .front_mut()
+                .unwrap();
+            if head.sequence >= next_barrier {
+                return true;
+            }
+            let started = head.blocked_since.take().unwrap();
+            head.barrier_wait = Some(now.saturating_duration_since(started));
+            false
+        });
     }
 
     fn finish_selection(&mut self, peer_id: Option<u64>) {
@@ -1276,12 +1413,19 @@ impl PersistQueue {
         }
     }
 
-    fn pop(&mut self) -> Option<(PersistUnit, bool, u64, bool)> {
+    fn pop(
+        &mut self,
+        remaining_bytes: Option<u64>,
+    ) -> Option<(PersistUnit, bool, u64, Option<Duration>)> {
         match self {
-            Self::Fifo(queue) => queue.pop_front().map(|unit| (unit, false, 0, false)),
-            Self::Fair(queue) => queue
-                .pop()
-                .map(|(unit, barrier, cost)| (unit, barrier, cost, true)),
+            Self::Fifo(queue) => queue.pop_front().map(|unit| (unit, false, 0, None)),
+            Self::Fair(queue) => queue.pop(remaining_bytes),
+        }
+    }
+
+    fn finish_barrier(&mut self) {
+        if let Self::Fair(queue) = self {
+            queue.finish_barrier(StdInstant::now());
         }
     }
 
@@ -1376,6 +1520,10 @@ pub(crate) struct IoWorker {
     min_write_duration: Duration,
     pending: PersistQueue,
     pending_limit: usize,
+    keyspace_write_metrics: fair_metrics::KeyspaceWriteMetrics,
+    persist_sizes: fair_metrics::PersistSizeMetrics,
+    batch_seq: u64,
+    sampled_readies: Vec<(u32, f64)>,
     #[cfg(test)]
     fair_metrics_refresh_count: std::cell::Cell<usize>,
 
@@ -1425,6 +1573,10 @@ impl IoWorker {
                 } else {
                     io_notify_capacity
                 },
+                keyspace_write_metrics: fair_metrics::KeyspaceWriteMetrics::default(),
+                persist_sizes: fair_metrics::PersistSizeMetrics::default(),
+                batch_seq: 0,
+                sampled_readies: Vec::new(),
                 #[cfg(test)]
                 fair_metrics_refresh_count: std::cell::Cell::new(0),
                 metrics: StoreWriteMetrics::new(waterfall_metrics),
@@ -1450,11 +1602,11 @@ impl IoWorker {
         &self,
         mut io_task: PersistUnit,
         tasks: &mut Vec<PersistUnit>,
-        ordinary: bool,
+        kind: PersistKind,
     ) -> usize {
         let queue_wait = io_task.send_time.saturating_elapsed();
         self.metrics.task_wait.observe(duration_to_sec(queue_wait));
-        if ordinary
+        if matches!(kind, PersistKind::Fair)
             && !self.unit_metrics.is_empty()
             && let Some((keyspace_id, role)) = persist_unit_metric_key(&io_task)
             && let Some(metrics) = self.unit_metrics.get(&(keyspace_id, role))
@@ -1468,6 +1620,7 @@ impl IoWorker {
         }
 
         let size = io_task.raft_wb.estimated_size();
+        self.persist_sizes.observe_unit(kind, size);
         tasks.push(io_task);
         size
     }
@@ -1513,30 +1666,35 @@ impl IoWorker {
                     })) => self.update_config(max_batch_size, min_write_duration),
                     Ok(None) | Err(_) => {
                         if !tasks.is_empty() {
-                            self.handle_tasks(tasks, None);
+                            self.handle_tasks(tasks, total_estimated_size, PersistKind::Fifo, None);
                         }
                         return;
                     }
                 }
             }
             if !tasks.is_empty() {
-                self.handle_tasks(tasks, None);
+                self.handle_tasks(tasks, total_estimated_size, PersistKind::Fifo, None);
             }
         }
     }
 
     fn append_fifo_units(
         &mut self,
-        units: Vec<PersistUnit>,
+        units: PersistUnits,
         tasks: &mut Vec<PersistUnit>,
         total_estimated_size: &mut usize,
     ) {
-        for unit in units {
+        for unit in units.0 {
             if *total_estimated_size >= self.max_batch_size && !tasks.is_empty() {
-                self.handle_tasks(mem::take(tasks), None);
+                self.handle_tasks(
+                    mem::take(tasks),
+                    *total_estimated_size,
+                    PersistKind::Fifo,
+                    None,
+                );
                 *total_estimated_size = 0;
             }
-            *total_estimated_size += self.handle_io_task(unit, tasks, false);
+            *total_estimated_size += self.handle_io_task(unit, tasks, PersistKind::Fifo);
         }
     }
 
@@ -1584,8 +1742,13 @@ impl IoWorker {
             let mut total_estimated_size = 0;
             let mut batch_started = false;
             let mut batch_special = false;
+            let mut ends_at_barrier = false;
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
-                let Some((unit, barrier, charged_cost, fair)) = self.pending.pop() else {
+                let remaining_bytes = (!tasks.is_empty())
+                    .then(|| (self.max_batch_size - total_estimated_size) as u64);
+                let Some((unit, barrier, charged_cost, barrier_wait)) =
+                    self.pending.pop(remaining_bytes)
+                else {
                     break;
                 };
                 if let Some(observer) = &self.batch_observer {
@@ -1598,14 +1761,18 @@ impl IoWorker {
                         batch_special = true;
                     }
                 }
-                if fair {
-                    IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
-                    if barrier {
-                        IO_FAIR_BARRIERS.inc();
-                    }
-                }
-                total_estimated_size += self.handle_io_task(unit, &mut tasks, !barrier);
+                IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
+                let kind = if barrier {
+                    IO_FAIR_BARRIERS.inc();
+                    fair_metrics::observe_barrier(&unit);
+                    PersistKind::Barrier
+                } else {
+                    self.keyspace_write_metrics.observe(&unit, barrier_wait);
+                    PersistKind::Fair
+                };
+                total_estimated_size += self.handle_io_task(unit, &mut tasks, kind);
                 if barrier {
+                    ends_at_barrier = true;
                     break;
                 }
             }
@@ -1615,14 +1782,22 @@ impl IoWorker {
                 special: batch_special,
                 queued_after_selection: self.pending.len() != 0 || !self.receiver.is_empty(),
             });
-            self.handle_tasks(tasks, selected);
+            let kind = if ends_at_barrier {
+                PersistKind::Barrier
+            } else {
+                PersistKind::Fair
+            };
+            self.handle_tasks(tasks, total_estimated_size, kind, selected);
+            if ends_at_barrier {
+                self.pending.finish_barrier();
+            }
         }
     }
 
     fn enqueue(&mut self, task: IoWorkerTask) {
         match task {
             IoWorkerTask::PersistUnits(units) => {
-                for unit in units {
+                for unit in units.0 {
                     let key = if self.unit_metrics.is_empty() {
                         None
                     } else {
@@ -1674,11 +1849,29 @@ impl IoWorker {
         }
     }
 
-    fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>, selected: Option<SelectedIoBatch>) {
+    fn handle_tasks(
+        &mut self,
+        mut tasks: Vec<PersistUnit>,
+        selected_bytes: usize,
+        kind: PersistKind,
+        observed_selection: Option<SelectedIoBatch>,
+    ) {
+        self.batch_seq = self.batch_seq.wrapping_add(1);
+        let sample_at = self
+            .batch_seq
+            .is_multiple_of(IO_STAGE_SAMPLE_INTERVAL)
+            .then(Instant::now);
         let now = StdInstant::now();
         let mut observed_batch = false;
         for task in &mut tasks {
             observed_batch |= task.io_sample.is_some();
+            if let Some(at) = sample_at {
+                let queued = at.saturating_duration_since(task.send_time).as_secs_f64();
+                self.sampled_readies.extend(
+                    fair_metrics::marked_ready_keyspaces(task)
+                        .map(|keyspace_id| (keyspace_id, queued)),
+                );
+            }
             if !task.raft_wb.is_empty() {
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
@@ -1687,6 +1880,10 @@ impl IoWorker {
             observe_before_write(&mut task.raft_wb_entry_trackers, &self.metrics, now);
         }
 
+        if !self.wb.is_empty() {
+            self.persist_sizes
+                .observe_batch(kind, selected_bytes, self.wb.estimated_size());
+        }
         let timer = StdInstant::now();
         let mut after_write = timer;
         let mut persisted_at = None;
@@ -1698,10 +1895,10 @@ impl IoWorker {
                 |_| {}
             );
             let write_size = self.engine.persist(wb).unwrap();
-            let batch_finished = selected.as_ref().map(|_| StdInstant::now());
+            let batch_finished = observed_selection.as_ref().map(|_| StdInstant::now());
             persisted_at = observed_batch.then(Instant::now);
             if let (Some(observer), Some(selected), Some(finished)) =
-                (&self.batch_observer, selected, batch_finished)
+                (&self.batch_observer, observed_selection, batch_finished)
             {
                 let duration = observer.persisted(
                     finished,
@@ -1735,6 +1932,13 @@ impl IoWorker {
             STORE_WRITE_RAFTDB_DURATION_HISTOGRAM.observe(duration_to_sec(write_raft_db_dur));
             STORE_WRITE_TRIGGER_SIZE_HISTOGRAM.observe(write_size as f64);
         }
+        if !self.sampled_readies.is_empty() {
+            let persisted = after_write.saturating_duration_since(timer).as_secs_f64();
+            for (keyspace_id, queued) in self.sampled_readies.drain(..) {
+                self.keyspace_write_metrics
+                    .observe_io(keyspace_id, after_write, queued, persisted);
+            }
+        }
 
         // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
@@ -1767,8 +1971,20 @@ impl IoWorker {
                 self.router.send(region_id, PeerMsg::Persisted(ready));
             }
 
-            for (parent_id, dependent_id) in task.remove_dependents {
-                remove_dependent(&self.engine, &self.router, parent_id, dependent_id);
+            for release in task.remove_dependents {
+                let edge = release.edge;
+                if remove_dependent(
+                    &self.engine,
+                    &self.router,
+                    edge.parent.id,
+                    edge.dependent.id,
+                ) {
+                    edge.log(
+                        self.engine.get_engine_id(),
+                        "released_after_persist",
+                        release.cause,
+                    );
+                }
             }
         }
         if self.trans.need_flush() {
@@ -1784,6 +2000,7 @@ impl IoWorker {
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
         self.metrics.flush();
+        self.persist_sizes.flush();
     }
 }
 
@@ -2118,10 +2335,29 @@ mod tests {
         queue.push(Some((2, 2)), 1, "victim-1");
         queue.push(Some((2, 2)), 1, "victim-2");
 
-        assert_eq!(queue.pop().unwrap().0, "large");
-        assert_eq!(queue.pop().unwrap().0, "victim-1");
-        assert_eq!(queue.pop().unwrap().0, "victim-2");
-        assert_eq!(queue.pop().unwrap().0, "offender-next");
+        assert_eq!(queue.pop(None).unwrap().0, "large");
+        assert_eq!(queue.pop(None).unwrap().0, "victim-1");
+        assert_eq!(queue.pop(None).unwrap().0, "victim-2");
+        assert_eq!(queue.pop(None).unwrap().0, "offender-next");
+    }
+
+    #[test]
+    fn test_throughput_queue_defers_nonfitting_winner_without_charging() {
+        let mut queue = ThroughputFairQueue::new(IO_FAIR_MIN_UNIT_COST, IO_FAIR_MAX_REJOIN_LAG);
+        queue.push(Some((1, 1)), 256 * 1024, "first");
+        queue.push(Some((2, 2)), 300 * 1024, "winner");
+        queue.push(Some((3, 3)), 1, "smaller");
+
+        assert_eq!(queue.pop(None).unwrap().0, "first");
+        assert!(queue.pop(Some(256 * 1024)).is_none());
+        assert_eq!(queue.len, 2);
+        assert_eq!(queue.keyspaces[&2].throughput, 0);
+        assert_eq!(queue.pending_peers[&2].units, 1);
+        assert_eq!(queue.pop(None).unwrap().0, "winner");
+        assert_eq!(
+            queue.pop(Some(1)).unwrap(),
+            ("smaller", false, IO_FAIR_MIN_UNIT_COST as u64, None)
+        );
     }
 
     #[test]
@@ -2132,16 +2368,16 @@ mod tests {
         queue.push(Some((2, 2)), 0, "other-keyspace");
 
         assert_eq!(
-            queue.pop().unwrap(),
-            ("empty-first", false, IO_FAIR_MIN_UNIT_COST as u64)
+            queue.pop(None).unwrap(),
+            ("empty-first", false, IO_FAIR_MIN_UNIT_COST as u64, None)
         );
         assert_eq!(
-            queue.pop().unwrap(),
-            ("other-keyspace", false, IO_FAIR_MIN_UNIT_COST as u64)
+            queue.pop(None).unwrap(),
+            ("other-keyspace", false, IO_FAIR_MIN_UNIT_COST as u64, None)
         );
         assert_eq!(
-            queue.pop().unwrap(),
-            ("empty-next", false, IO_FAIR_MIN_UNIT_COST as u64)
+            queue.pop(None).unwrap(),
+            ("empty-next", false, IO_FAIR_MIN_UNIT_COST as u64, None)
         );
     }
 
@@ -2152,29 +2388,59 @@ mod tests {
         queue.push(None, 0, "barrier");
         queue.push(Some((2, 2)), 1, "after");
 
-        assert_eq!(queue.pop().unwrap(), ("before", false, 10));
-        assert_eq!(queue.pop().unwrap(), ("barrier", true, 1));
-        assert_eq!(queue.pop().unwrap(), ("after", false, 1));
+        assert_eq!(queue.pop(None).unwrap(), ("before", false, 10, None));
+        assert_eq!(queue.pop(None).unwrap(), ("barrier", true, 1, None));
+        assert_eq!(queue.pop(None).unwrap(), ("after", false, 1, None));
+    }
+
+    #[test]
+    fn test_barrier_wait_tracks_a_skipped_head_through_the_last_older_barrier() {
+        let mut queue = ThroughputFairQueue::new(1, 1024);
+        queue.push(Some((10, 1)), 100, "prime");
+        assert_eq!(queue.pop(None).unwrap().0, "prime");
+        queue.push(Some((10, 1)), 10, "older");
+        queue.push(None, 1, "first-fence");
+        queue.push(None, 1, "last-fence");
+        queue.push(Some((20, 2)), 1, "victim");
+        queue.push(Some((21, 2)), 1, "same-keyspace-successor");
+
+        assert_eq!(queue.pop(None).unwrap(), ("older", false, 10, None));
+        let started = queue.keyspaces[&2].tasks[0].blocked_since.unwrap();
+        assert!(queue.keyspaces[&2].tasks[1].blocked_since.is_none());
+        assert_eq!(queue.pop(None).unwrap(), ("first-fence", true, 1, None));
+        queue.finish_barrier(started + Duration::from_millis(3));
+        assert!(queue.keyspaces[&2].tasks[0].barrier_wait.is_none());
+
+        assert_eq!(queue.pop(None).unwrap(), ("last-fence", true, 1, None));
+        queue.finish_barrier(started + Duration::from_millis(5));
+        assert_eq!(
+            queue.pop(None).unwrap(),
+            ("victim", false, 1, Some(Duration::from_millis(5)))
+        );
+        assert_eq!(
+            queue.pop(None).unwrap(),
+            ("same-keyspace-successor", false, 1, None)
+        );
     }
 
     #[test]
     fn test_throughput_queue_bounds_idle_credit_and_keeps_oversize_debt() {
         let mut queue = ThroughputFairQueue::new(1, 10);
         queue.push(Some((1, 1)), 100, "large");
-        assert_eq!(queue.pop().unwrap().0, "large");
+        assert_eq!(queue.pop(None).unwrap().0, "large");
 
         queue.push(Some((1, 1)), 1, "same-keyspace");
         queue.push(Some((2, 2)), 1, "new-keyspace");
         assert_eq!(queue.keyspaces[&1].throughput, 100);
         assert_eq!(queue.keyspaces[&2].throughput, 90);
-        assert_eq!(queue.pop().unwrap().0, "new-keyspace");
+        assert_eq!(queue.pop(None).unwrap().0, "new-keyspace");
     }
 
     #[test]
     fn test_throughput_queue_fences_repeated_peer_keyspace_changes() {
         let mut queue = ThroughputFairQueue::new(1, 10);
         queue.push(Some((7, 42)), 100, "prime");
-        assert_eq!(queue.pop().unwrap().0, "prime");
+        assert_eq!(queue.pop(None).unwrap().0, "prime");
         assert!(queue.pending_peers.is_empty());
 
         queue.push(Some((7, 42)), 1, "old");
@@ -2190,15 +2456,307 @@ mod tests {
             ("unknown-owner", true),
             ("new-again", true),
         ] {
-            assert_eq!(queue.pop().unwrap(), (value, barrier, 1));
+            assert_eq!(queue.pop(None).unwrap(), (value, barrier, 1, None));
         }
         assert!(queue.pending_peers.is_empty());
         assert_eq!(queue.len, 0);
 
         // A fully drained peer needs neither ownership history nor a fence.
         queue.push(Some((7, 42)), 1, "after-drain");
-        assert_eq!(queue.pop().unwrap(), ("after-drain", false, 1));
+        assert_eq!(queue.pop(None).unwrap(), ("after-drain", false, 1, None));
         assert!(queue.pending_peers.is_empty());
+    }
+
+    #[test]
+    fn test_throughput_queue_preserves_dependencies_in_all_bounded_interleavings() {
+        const UNITS: usize = 5;
+        const ALPHABET: usize = 7; // Two peers, three keyspaces (including 0), or a barrier.
+
+        fn interleavings(
+            pushed: usize,
+            popped: usize,
+            plan: &mut [bool; UNITS * 2],
+            plans: &mut Vec<[bool; UNITS * 2]>,
+        ) {
+            if popped == UNITS {
+                plans.push(*plan);
+                return;
+            }
+            let position = pushed + popped;
+            if pushed < UNITS {
+                plan[position] = true;
+                interleavings(pushed + 1, popped, plan, plans);
+            }
+            if popped < pushed {
+                plan[position] = false;
+                interleavings(pushed, popped + 1, plan, plans);
+            }
+        }
+
+        let mut plans = Vec::new();
+        interleavings(0, 0, &mut [false; UNITS * 2], &mut plans);
+        assert_eq!(plans.len(), 42);
+        let cost_patterns = [[0; UNITS], [1, 64, 4, 128, 0], [128, 4, 64, 1, 0]];
+        let mut traces = 0;
+        let mut observed_independent_reordering = false;
+        for mut encoded in 0..ALPHABET.pow(UNITS as u32) {
+            let mut owners = [None; UNITS];
+            for owner in &mut owners {
+                let symbol = encoded % ALPHABET;
+                encoded /= ALPHABET;
+                if symbol < ALPHABET - 1 {
+                    *owner = Some((1 + symbol as u64 / 3, symbol as u32 % 3));
+                }
+            }
+            for costs in cost_patterns {
+                for plan in &plans {
+                    // Costs straddle both precharge and rejoin-credit thresholds.
+                    // The oracle below uses only semantic predecessor relations;
+                    // it does not reproduce ledger selection or migration fencing.
+                    let mut queue = ThroughputFairQueue::new(4, 8);
+                    let mut pushed = 0;
+                    let mut persisted = [false; UNITS];
+                    for &push in plan {
+                        if push {
+                            queue.push(owners[pushed], costs[pushed], pushed);
+                            pushed += 1;
+                            continue;
+                        }
+                        let (selected, barrier, ..) = queue.pop(None).unwrap();
+                        assert!(selected < pushed);
+                        assert!(!persisted[selected], "duplicate selection");
+                        for earlier in 0..selected {
+                            let same_peer = owners[earlier]
+                                .zip(owners[selected])
+                                .is_some_and(|((old_peer, _), (new_peer, _))| old_peer == new_peer);
+                            if same_peer || owners[earlier].is_none() || owners[selected].is_none()
+                            {
+                                assert!(
+                                    persisted[earlier],
+                                    "dependency {} -> {}; owners={:?}, costs={:?}, plan={:?}",
+                                    earlier, selected, owners, costs, plan
+                                );
+                            }
+                        }
+                        if owners[selected].is_none() {
+                            assert!(barrier);
+                        }
+                        observed_independent_reordering |= persisted[..selected].contains(&false);
+                        persisted[selected] = true;
+                    }
+                    assert!(persisted.iter().all(|done| *done));
+                    assert!(queue.pop(None).is_none());
+                    assert!(queue.pending_peers.is_empty());
+                    traces += 1;
+                }
+            }
+        }
+        assert_eq!(traces, 2_117_682);
+        assert!(observed_independent_reordering);
+    }
+
+    #[test]
+    fn test_live_batch_unclassified_metadata_cannot_borrow_log_permission() {
+        for metadata_first in [false, true] {
+            for merge_batches in [false, true] {
+                let mut batch = PersistBatch::new();
+                let add_metadata = |batch: &mut PersistBatch| {
+                    if merge_batches {
+                        let mut metadata = WriteBatch::new();
+                        metadata.set_state(20, 200, 2, b"global", b"value");
+                        batch.unclassified_writes().merge_write_batch(metadata);
+                    } else {
+                        batch
+                            .unclassified_writes()
+                            .set_state(20, 200, 2, b"global", b"value");
+                    }
+                };
+                if metadata_first {
+                    add_metadata(&mut batch);
+                }
+                batch.append_raft_log(10, 100, 1, &peer_migration_entry(1, false));
+                if !metadata_first {
+                    add_metadata(&mut batch);
+                }
+                batch.record_ready(
+                    PersistReady {
+                        io_metrics_role: None,
+                        region_id: 100,
+                        peer_id: 10,
+                        keyspace_id: 1,
+                        ready_number: 1,
+                        _commit_idx: 1,
+                        raft_messages: vec![],
+                    },
+                    vec![TimeTracker::default()],
+                );
+                let units = build_persist_units(batch, true).0;
+                assert_eq!(units.len(), 1);
+                assert_eq!(units[0].peer_id, None);
+                assert_eq!(units[0].keyspace_id, None);
+                assert_eq!(
+                    units[0].raft_wb.get_state(20, b"global"),
+                    Some(&b"value"[..])
+                );
+                assert_eq!(units[0].readies.len(), 1);
+                assert_eq!(units[0].raft_wb_entry_trackers[0].len(), 1);
+                units[0]
+                    .raft_wb
+                    .read_peer_logs(10, |logs| assert_eq!(logs.len(), 1));
+            }
+        }
+    }
+
+    #[test]
+    fn test_live_batch_metadata_only_with_known_ownership_is_barrier() {
+        let mut batch = PersistBatch::new();
+        batch
+            .unclassified_writes()
+            .set_state(10, 100, 1, b"shared", b"left");
+        batch
+            .unclassified_writes()
+            .set_state(20, 200, 2, b"shared", b"right");
+        let units = build_persist_units(batch, true).0;
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].peer_id, None);
+        assert_eq!(units[0].raft_wb.len(), 2);
+        assert_eq!(
+            units[0].raft_wb.get_state(10, b"shared"),
+            Some(&b"left"[..])
+        );
+        assert_eq!(
+            units[0].raft_wb.get_state(20, b"shared"),
+            Some(&b"right"[..])
+        );
+    }
+
+    #[test]
+    fn test_io_worker_unclassified_metadata_barrier_delimits_wal_batches() {
+        assert_io_worker_metadata_barrier_batch_boundary(true);
+    }
+
+    #[test]
+    fn test_io_worker_persists_nonfitting_barrier_in_separate_wal_batch() {
+        assert_io_worker_metadata_barrier_batch_boundary(false);
+    }
+
+    fn assert_io_worker_metadata_barrier_batch_boundary(barrier_fits: bool) {
+        use crate::store::tests::{MockTransport, new_test_engines};
+
+        let (engines, dir) = new_test_engines();
+        let (epoch, _) = engines.raft.get_epoch_offset();
+        let mut before = PersistBatch::new();
+        before.append_raft_log(10, 100, 1, &peer_migration_entry(1, false));
+        let mut barrier = PersistBatch::new();
+        barrier
+            .unclassified_writes()
+            .set_state(20, 200, 2, b"cross-peer", b"left");
+        barrier
+            .unclassified_writes()
+            .set_state(30, 300, 3, b"cross-peer", b"right");
+        let mut after = PersistBatch::new();
+        after.append_raft_log(40, 400, 4, &peer_migration_entry(1, false));
+        let units = [before, barrier, after].map(|batch| {
+            engines.raft.apply(&batch);
+            build_persist_units(batch, true)
+        });
+        let combined_size =
+            units[0].0[0].raft_wb.estimated_size() + units[1].0[0].raft_wb.estimated_size();
+        let max_batch_size = if barrier_fits {
+            combined_size
+        } else {
+            combined_size - 1
+        };
+        let (peer_sender, _peer_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let (mut worker, sender) = IoWorker::new(
+            engines.raft.clone(),
+            RaftRouter::new(peer_sender, store_sender),
+            Box::new(MockTransport::new()),
+            max_batch_size,
+            Duration::ZERO,
+            0,
+            false,
+            true,
+            &[],
+        );
+        for units in units {
+            sender
+                .send(Some(IoWorkerTask::PersistUnits(units)))
+                .unwrap();
+        }
+        sender.send(None).unwrap();
+        worker.run();
+        let raft_dir = engines.raft.dir.clone();
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.wal_sync_dir = engines
+            .raft
+            .wal_sync_dir
+            .as_ref()
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(engines.raft.get_epoch_offset().0, epoch);
+        drop(worker);
+        engines.kv.close();
+        engines.raft.stop_worker(false);
+        drop(engines);
+        let wal_file = std::path::Path::new(&cfg.wal_sync_dir)
+            .join(format!("{}.wal", epoch as usize % cfg.epoch_rotate_len));
+        let mut iterator = rfengine::iterator::WalIterator::new_from_reader(
+            std::io::BufReader::new(std::fs::File::open(wal_file).unwrap()),
+            epoch,
+            0,
+        );
+        let mut batches = Vec::new();
+        iterator
+            .iterate_write_batch(|batch| {
+                let mut before = false;
+                let mut after = false;
+                batch.read_peer_logs(10, |logs| before = !logs.is_empty());
+                batch.read_peer_logs(40, |logs| after = !logs.is_empty());
+                let left = batch.get_state(20, b"cross-peer").is_some();
+                let right = batch.get_state(30, b"cross-peer").is_some();
+                if before || after || left || right {
+                    batches.push((before, left, right, after));
+                }
+            })
+            .unwrap();
+        // The predecessor shares the barrier's persist only when both fit.
+        // Both metadata participants stay together, before the successor.
+        if barrier_fits {
+            assert_eq!(
+                batches,
+                [(true, true, true, false), (false, false, false, true)]
+            );
+        } else {
+            assert_eq!(
+                batches,
+                [
+                    (true, false, false, false),
+                    (false, true, true, false),
+                    (false, false, false, true)
+                ]
+            );
+        }
+        let reopened = rfengine::RfEngine::open(&raft_dir, &cfg, Some(dir.path()), None).unwrap();
+        assert_eq!(
+            reopened.get_raft_entry(10, 1),
+            Some(peer_migration_entry(1, false))
+        );
+        assert_eq!(
+            reopened.get_raft_entry(40, 1),
+            Some(peer_migration_entry(1, false))
+        );
+        assert_eq!(
+            reopened.get_state(20, b"cross-peer").as_deref(),
+            Some(&b"left"[..])
+        );
+        assert_eq!(
+            reopened.get_state(30, b"cross-peer").as_deref(),
+            Some(&b"right"[..])
+        );
+        reopened.stop_worker(false);
     }
 
     #[test]
@@ -2224,14 +2782,16 @@ mod tests {
                     &raft_proto::eraftpb::Entry {
                         index: 1,
                         term: 1,
+                        context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
                         ..Default::default()
                     },
                 );
             }
             let trackers = vec![vec![]; readies.len()];
-            let units = build_persist_units(
+            let units = build_envelope_units(
                 PersistUnit {
                     io_sample: None,
+                    barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
                     readies,
@@ -2241,7 +2801,7 @@ mod tests {
                     send_time: Instant::now(),
                 },
                 true,
-                false,
+                None,
             );
             assert_eq!(units.len(), 1);
             assert_eq!(units[0].peer_id, Some(10));
@@ -2264,40 +2824,28 @@ mod tests {
         entries: Vec<raft_proto::eraftpb::Entry>,
         ready_number: Option<u64>,
         fairness_enabled: bool,
-    ) -> Vec<PersistUnit> {
+    ) -> PersistUnits {
         let commit_index = entries.last().map_or(0, |entry| entry.index);
-        let mut raft_wb = WriteBatch::new();
+        let mut batch = PersistBatch::new();
         for entry in entries {
-            raft_wb.append_raft_log(peer_id, region_id, keyspace_id, &entry);
+            batch.append_raft_log(peer_id, region_id, keyspace_id, &entry);
         }
-        engine.apply(&raft_wb);
-        let readies: Vec<_> = ready_number
-            .into_iter()
-            .map(|ready_number| PersistReady {
-                io_metrics_role: None,
-                region_id,
-                peer_id,
-                keyspace_id,
-                ready_number,
-                _commit_idx: commit_index,
-                raft_messages: vec![],
-            })
-            .collect();
-        let trackers = vec![vec![]; readies.len()];
-        build_persist_units(
-            PersistUnit {
-                io_sample: None,
-                keyspace_id: None,
-                peer_id: None,
-                readies,
-                raft_wb,
-                remove_dependents: vec![],
-                raft_wb_entry_trackers: trackers,
-                send_time: Instant::now(),
-            },
-            fairness_enabled,
-            false,
-        )
+        if let Some(ready_number) = ready_number {
+            batch.record_ready(
+                PersistReady {
+                    io_metrics_role: None,
+                    region_id,
+                    peer_id,
+                    keyspace_id,
+                    ready_number,
+                    _commit_idx: commit_index,
+                    raft_messages: vec![],
+                },
+                vec![],
+            );
+        }
+        engine.apply(&batch);
+        build_persist_units(batch, fairness_enabled)
     }
 
     fn peer_migration_entry(
@@ -2312,6 +2860,7 @@ mod tests {
         raft_proto::eraftpb::Entry {
             index,
             term: 1,
+            context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
             data: format!("{prefix}-{index}").into_bytes().into(),
             ..Default::default()
         }
@@ -2390,6 +2939,7 @@ mod tests {
             let primer = raft_proto::eraftpb::Entry {
                 index: 1,
                 term: 1,
+                context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
                 data: vec![b'd'; 2 * 1024 * 1024].into(),
                 ..Default::default()
             };
@@ -2578,6 +3128,181 @@ mod tests {
         assert_io_worker_preserves_peer_order_across_keyspaces(1, false);
     }
 
+    #[test]
+    fn test_io_worker_recovers_log_rewrites_truncation_and_metadata_across_keyspaces() {
+        use crate::store::tests::{MockTransport, new_test_engines};
+
+        for (fairness_enabled, max_batch_size) in [
+            (false, 1),
+            (false, usize::MAX),
+            (true, 1),
+            (true, usize::MAX),
+        ] {
+            let (engines, dir) = new_test_engines();
+            let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+            let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+            let (mut worker, sender) = IoWorker::new(
+                engines.raft.clone(),
+                RaftRouter::new(peer_sender, store_sender),
+                Box::new(MockTransport::new()),
+                max_batch_size,
+                Duration::ZERO,
+                0,
+                false,
+                fairness_enabled,
+                &[],
+            );
+            let mut seed = WriteBatch::new();
+            for index in 1..=5 {
+                seed.append_raft_log(10, 100, 42, &peer_migration_entry(index, true));
+            }
+            engines.raft.write(seed).unwrap();
+            let prime = peer_migration_units(
+                &engines.raft,
+                90,
+                900,
+                42,
+                vec![raft_proto::eraftpb::Entry {
+                    index: 1,
+                    term: 1,
+                    context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
+                    data: vec![b'd'; 2 * 1024 * 1024].into(),
+                    ..Default::default()
+                }],
+                Some(1),
+                fairness_enabled,
+            );
+            sender
+                .send(Some(IoWorkerTask::PersistUnits(prime)))
+                .unwrap();
+
+            // An overwrite of an uncommitted suffix and a later snapshot-like
+            // truncation are legitimate per-peer operations, not append-only IO.
+            for (number, keyspace_id, truncate, term, indexes) in [
+                (1u64, 42u32, None, 1, vec![6, 7]),
+                (2, 44, None, 2, vec![6]),
+                (3, 42, Some(4), 2, vec![7]),
+                (4, 0, Some(9), 3, vec![10]),
+                (5, 42, None, 3, vec![11]),
+            ] {
+                let mut batch = PersistBatch::new();
+                let raft_wb = batch.unclassified_writes();
+                if let Some(index) = truncate {
+                    raft_wb.truncate_raft_log(10, 100, keyspace_id, index);
+                }
+                for index in indexes {
+                    let mut entry = peer_migration_entry(index, false);
+                    entry.term = term;
+                    raft_wb.append_raft_log(10, 100, keyspace_id, &entry);
+                }
+                raft_wb.set_state(10, 100, keyspace_id, b"last-unit", &number.to_le_bytes());
+                raft_wb.set_state(
+                    10,
+                    100,
+                    keyspace_id,
+                    format!("seen-{number}").as_bytes(),
+                    &number.to_le_bytes(),
+                );
+                let mut state = kvproto::raft_serverpb::RegionLocalState::default();
+                state.mut_region().set_id(100);
+                if keyspace_id != 0 {
+                    state.mut_region().set_start_key(
+                        txn_types::Key::from_raw(&api_version::ApiV2::get_txn_keyspace_prefix(
+                            keyspace_id,
+                        ))
+                        .into_encoded(),
+                    );
+                }
+                // Region metadata makes keyspace 0 known rather than unknown.
+                crate::store::write_peer_state(
+                    raft_wb,
+                    10,
+                    state.get_region(),
+                    kvproto::raft_serverpb::PeerState::Normal,
+                    None,
+                );
+                batch.record_ready(
+                    PersistReady {
+                        io_metrics_role: None,
+                        region_id: 100,
+                        peer_id: 10,
+                        keyspace_id,
+                        ready_number: number,
+                        _commit_idx: 0,
+                        raft_messages: vec![],
+                    },
+                    vec![],
+                );
+                engines.raft.apply(&batch);
+                let units = build_persist_units(batch, fairness_enabled);
+                assert_eq!(units.0[0].keyspace_id, None);
+                sender
+                    .send(Some(IoWorkerTask::PersistUnits(units)))
+                    .unwrap();
+            }
+            sender.send(None).unwrap();
+            worker.run();
+            let mut notifications = Vec::new();
+            while let Ok((_, message)) = peer_receiver.try_recv() {
+                if let PeerMsg::Persisted(ready) = *message {
+                    if ready.peer_id == 10 {
+                        notifications.push(ready.ready_number);
+                    }
+                }
+            }
+            assert_eq!(notifications, [1, 2, 3, 4, 5]);
+
+            let mut cfg = rfengine::RfEngineConfig::default();
+            cfg.wal_sync_dir = engines
+                .raft
+                .wal_sync_dir
+                .as_ref()
+                .unwrap()
+                .display()
+                .to_string();
+            let raft_dir = engines.raft.dir.clone();
+            drop(worker);
+            engines.kv.close();
+            engines.raft.stop_worker(false);
+            drop(engines);
+            let reopened =
+                rfengine::RfEngine::open(&raft_dir, &cfg, Some(dir.path()), None).unwrap();
+            for index in 1..=9 {
+                assert!(reopened.get_raft_entry(10, index).is_none());
+            }
+            for index in [10, 11] {
+                let mut expected = peer_migration_entry(index, false);
+                expected.term = 3;
+                assert_eq!(reopened.get_raft_entry(10, index), Some(expected));
+            }
+            assert_eq!(
+                reopened.get_state(10, b"last-unit").as_deref(),
+                Some(&5u64.to_le_bytes()[..])
+            );
+            for number in 1u64..=5 {
+                assert_eq!(
+                    reopened
+                        .get_state(10, format!("seen-{number}").as_bytes())
+                        .as_deref(),
+                    Some(&number.to_le_bytes()[..])
+                );
+            }
+            assert_eq!(
+                crate::store::load_last_peer_state(&reopened, 10)
+                    .unwrap()
+                    .get_region()
+                    .start_key,
+                txn_types::Key::from_raw(&api_version::ApiV2::get_txn_keyspace_prefix(42))
+                    .into_encoded()
+            );
+            assert_eq!(
+                reopened.get_raft_entry(90, 1).unwrap().data.len(),
+                2 * 1024 * 1024
+            );
+            reopened.stop_worker(false);
+        }
+    }
+
     fn assert_io_worker_drains_persist_units(
         keyspace_fairness: bool,
         send_stop: bool,
@@ -2611,41 +3336,31 @@ mod tests {
         // Use production unit construction: FIFO envelopes remain unattributed
         // barriers.
         for group in expected.chunks(3) {
-            let mut raft_wb = WriteBatch::new();
-            let mut readies = Vec::new();
+            let mut batch = PersistBatch::new();
             for &(peer_id, region_id, keyspace_id, index) in group {
                 let entry = raft_proto::eraftpb::Entry {
                     index,
                     term: 1,
+                    context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
                     data: format!("peer-{peer_id}-entry-{index}").into_bytes().into(),
                     ..Default::default()
                 };
-                raft_wb.append_raft_log(peer_id, region_id, keyspace_id, &entry);
-                readies.push(PersistReady {
-                    io_metrics_role: None,
-                    region_id,
-                    peer_id,
-                    keyspace_id,
-                    ready_number: index,
-                    _commit_idx: index,
-                    raft_messages: vec![],
-                });
+                batch.append_raft_log(peer_id, region_id, keyspace_id, &entry);
+                batch.record_ready(
+                    PersistReady {
+                        io_metrics_role: None,
+                        region_id,
+                        peer_id,
+                        keyspace_id,
+                        ready_number: index,
+                        _commit_idx: index,
+                        raft_messages: vec![],
+                    },
+                    vec![],
+                );
             }
-            engines.raft.apply(&raft_wb);
-            let units = build_persist_units(
-                PersistUnit {
-                    io_sample: None,
-                    keyspace_id: None,
-                    peer_id: None,
-                    readies,
-                    raft_wb,
-                    remove_dependents: vec![],
-                    raft_wb_entry_trackers: vec![vec![]; group.len()],
-                    send_time: Instant::now(),
-                },
-                keyspace_fairness,
-                false,
-            );
+            engines.raft.apply(&batch);
+            let units = build_persist_units(batch, keyspace_fairness);
             sender
                 .send(Some(IoWorkerTask::PersistUnits(units)))
                 .unwrap();
@@ -2733,19 +3448,20 @@ mod tests {
         let (mut worker, _peer, _tmp_dir) = new_test_worker();
         let ctx = &mut worker.ctx.raft_ctx;
         ctx.cfg.io_worker_keyspace_fairness = true;
-        ctx.defer_remove_dependent(100, 200);
+        let release = DependencyRelease::test_release(100, 200);
+        ctx.defer_remove_dependent(release);
         let (sender, receiver) = tikv_util::mpsc::unbounded();
 
         persist_states(ctx, &sender);
         let Some(IoWorkerTask::PersistUnits(units)) = receiver.try_recv().unwrap() else {
             panic!("expected a dependency-removal fence");
         };
-        assert_eq!(units.len(), 1);
-        assert_eq!(units[0].keyspace_id, None);
-        assert!(units[0].raft_wb.is_empty());
-        assert_eq!(units[0].remove_dependents, [(100, 200)]);
-        assert!(!ctx.persist_barrier);
-        assert!(ctx.remove_dependents.is_empty());
+        assert_eq!(units.0.len(), 1);
+        assert_eq!(units.0[0].keyspace_id, None);
+        assert!(units.0[0].raft_wb.is_empty());
+        assert_eq!(units.0[0].remove_dependents, [release]);
+        assert!(!ctx.persist.has_work());
+        assert!(!ctx.persist.is_barrier());
 
         persist_states(ctx, &sender);
         assert!(receiver.try_recv().is_err());
@@ -2774,30 +3490,23 @@ mod tests {
         // Ready-only envelopes keep this regression independent of disk speed
         // and allow the worker to drain all input in one scheduling round.
         for ready_number in 1..=ENVELOPE_COUNT {
-            let units = build_persist_units(
-                PersistUnit {
-                    io_sample: None,
-                    keyspace_id: None,
-                    peer_id: None,
-                    readies: vec![PersistReady {
-                        io_metrics_role: None,
-                        region_id: 100,
-                        peer_id: 10,
-                        keyspace_id: 42,
-                        ready_number,
-                        _commit_idx: 0,
-                        raft_messages: vec![],
-                    }],
-                    raft_wb: WriteBatch::new(),
-                    remove_dependents: vec![],
-                    raft_wb_entry_trackers: vec![vec![]],
-                    send_time: Instant::now(),
+            let mut batch = PersistBatch::new();
+            batch.record_ready(
+                PersistReady {
+                    io_metrics_role: None,
+                    region_id: 100,
+                    peer_id: 10,
+                    keyspace_id: 42,
+                    ready_number,
+                    _commit_idx: 0,
+                    raft_messages: vec![],
                 },
-                true,
-                false,
+                vec![],
             );
             sender
-                .send(Some(IoWorkerTask::PersistUnits(units)))
+                .send(Some(IoWorkerTask::PersistUnits(build_persist_units(
+                    batch, true,
+                ))))
                 .unwrap();
         }
         sender.send(None).unwrap();
@@ -2833,6 +3542,7 @@ mod tests {
                     &raft_proto::eraftpb::Entry {
                         index,
                         term: 1,
+                        context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
                         data: format!("peer-{peer_id}-{index}").into_bytes().into(),
                         ..Default::default()
                     },
@@ -2858,6 +3568,7 @@ mod tests {
             .collect();
         PersistUnit {
             io_sample: None,
+            barrier_reason: None,
             keyspace_id: None,
             peer_id: None,
             readies,
@@ -2900,12 +3611,12 @@ mod tests {
             });
         }
         engines.raft.apply(&original.raft_wb);
-        let mut units = build_persist_units(original, true, false);
+        let mut units = build_envelope_units(original, true, None);
         let leader = units.iter_mut().find(|u| u.peer_id == Some(50)).unwrap();
         leader.readies[1].io_metrics_role = Some(PersistUnitRole::Follower);
         assert_eq!(persist_unit_metric_key(leader), None);
         leader.readies[1].io_metrics_role = Some(PersistUnitRole::Leader);
-        worker.enqueue(IoWorkerTask::PersistUnits(units));
+        worker.enqueue(IoWorkerTask::PersistUnits(PersistUnits(units)));
 
         // Moving peer 30 to another keyspace while its old unit is pending
         // makes the new unit a consumer-side barrier despite its valid role.
@@ -2913,6 +3624,7 @@ mod tests {
         raft_wb.append_raft_log(30, 130, 4, &peer_migration_entry(3, false));
         engines.raft.apply(&raft_wb);
         let migration = PersistUnit {
+            barrier_reason: None,
             keyspace_id: Some(4),
             peer_id: Some(30),
             readies: vec![PersistReady {
@@ -2934,7 +3646,7 @@ mod tests {
             persist_unit_metric_key(&migration),
             Some((4, PersistUnitRole::Follower))
         );
-        worker.enqueue(IoWorkerTask::PersistUnits(vec![migration]));
+        worker.enqueue(IoWorkerTask::PersistUnits(PersistUnits(vec![migration])));
 
         for (&key, metrics) in &worker.unit_metrics {
             let expected = u64::from(matches!(
@@ -2988,10 +3700,67 @@ mod tests {
     }
 
     #[test]
+    fn test_build_persist_units_requires_permission_for_every_log() {
+        let permitted = ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec();
+        for (context, entry_type, permitted_log) in [
+            (
+                permitted.clone(),
+                raft_proto::eraftpb::EntryType::EntryNormal,
+                true,
+            ),
+            (vec![], raft_proto::eraftpb::EntryType::EntryNormal, false),
+            (vec![0], raft_proto::eraftpb::EntryType::EntryNormal, false),
+            (
+                vec![permitted[0] | 0x80],
+                raft_proto::eraftpb::EntryType::EntryNormal,
+                false,
+            ),
+            (
+                permitted,
+                raft_proto::eraftpb::EntryType::EntryConfChange,
+                false,
+            ),
+        ] {
+            let mut original = persist_envelope_with_interleaved_readies();
+            // A write-only peer, absent from the Readies, must not bypass the
+            // common gate. One unsafe log vetoes all independent peer fragments.
+            original.raft_wb.append_raft_log(
+                70,
+                170,
+                7,
+                &raft_proto::eraftpb::Entry {
+                    index: 3,
+                    term: 1,
+                    entry_type,
+                    context: context.into(),
+                    data: b"new-log-kind".to_vec().into(),
+                    ..Default::default()
+                },
+            );
+            let send_time = original.send_time;
+            let units = build_envelope_units(original, true, None);
+            if permitted_log {
+                assert_eq!(units.len(), 5);
+            } else {
+                assert_eq!(units.len(), 1);
+                assert_eq!(units[0].peer_id, None);
+                assert_eq!(units[0].keyspace_id, None);
+                assert_eq!(units[0].raft_wb.len(), 4);
+                assert_eq!(units[0].send_time, send_time);
+                assert_eq!(units[0].readies.len(), 4);
+                assert_eq!(units[0].raft_wb_entry_trackers.len(), 4);
+                units[0].raft_wb.read_peer_logs(70, |logs| {
+                    assert_eq!(logs.back().unwrap().data.as_ref(), b"new-log-kind");
+                });
+            }
+        }
+    }
+
+    #[test]
     fn test_build_persist_units_preserves_ready_trackers_and_write_only_order() {
         let original = persist_envelope_with_interleaved_readies();
         let send_time = original.send_time;
-        let units = build_persist_units(original, true, false);
+        let units = build_envelope_units(original, true, None);
         assert_eq!(
             units.iter().map(|unit| unit.peer_id).collect::<Vec<_>>(),
             vec![Some(50), Some(30), Some(90), Some(10), Some(70)]
@@ -3058,7 +3827,8 @@ mod tests {
             FairnessOff,
             ExplicitBarrier,
             RemoveDependents,
-            TrackerCountMismatch,
+            MissingTrackers,
+            ExtraTrackers,
             ConflictingReadies,
             ConflictingWriteBatch,
             UnknownWriteOnlyPeer,
@@ -3067,7 +3837,8 @@ mod tests {
             Fallback::FairnessOff,
             Fallback::ExplicitBarrier,
             Fallback::RemoveDependents,
-            Fallback::TrackerCountMismatch,
+            Fallback::MissingTrackers,
+            Fallback::ExtraTrackers,
             Fallback::ConflictingReadies,
             Fallback::ConflictingWriteBatch,
             Fallback::UnknownWriteOnlyPeer,
@@ -3078,10 +3849,13 @@ mod tests {
             match reason {
                 Fallback::FairnessOff => fairness_enabled = false,
                 Fallback::ExplicitBarrier => persist_barrier = true,
-                Fallback::RemoveDependents => original.remove_dependents.push((50, 30)),
-                Fallback::TrackerCountMismatch => {
+                Fallback::RemoveDependents => original
+                    .remove_dependents
+                    .push(DependencyRelease::test_release(50, 30)),
+                Fallback::MissingTrackers => {
                     original.raft_wb_entry_trackers.pop();
                 }
+                Fallback::ExtraTrackers => original.raft_wb_entry_trackers.push(vec![]),
                 Fallback::ConflictingReadies => original.readies[2].keyspace_id = 6,
                 Fallback::ConflictingWriteBatch => {
                     original.raft_wb.set_state(30, 130, 4, b"marker", b"value")
@@ -3102,7 +3876,11 @@ mod tests {
                 .collect();
             let expected_removals = original.remove_dependents.clone();
             let send_time = original.send_time;
-            let units = build_persist_units(original, fairness_enabled, persist_barrier);
+            let units = build_envelope_units(
+                original,
+                fairness_enabled,
+                persist_barrier.then_some(BarrierReason::UnclassifiedWrite),
+            );
             assert_eq!(units.len(), 1, "{reason:?}");
             let unit = &units[0];
             assert_eq!(unit.keyspace_id, None, "{reason:?}");
@@ -3133,12 +3911,26 @@ mod tests {
     }
 
     #[test]
-    fn test_build_persist_units_distinguishes_default_and_unknown_keyspace() {
+    fn test_build_persist_units_requires_unambiguous_keyspace_ownership() {
         use protobuf::Message;
 
-        for (has_region_meta, has_ready) in [(false, false), (true, false), (false, true)] {
+        // Exercise both sources of ownership independently. Some(0) is a
+        // known default/API-v1 peer; None has no usable ownership metadata.
+        for (batch_keyspace, ready_keyspace, expected_keyspace) in [
+            (None, None, None),
+            (None, Some(0), Some(0)),
+            (None, Some(7), Some(7)),
+            (Some(0), None, Some(0)),
+            (Some(7), None, Some(7)),
+            (Some(0), Some(0), Some(0)),
+            (Some(7), Some(7), Some(7)),
+            (Some(0), Some(7), None),
+            (Some(7), Some(0), None),
+            (Some(7), Some(8), None),
+        ] {
             let mut original = PersistUnit {
                 io_sample: None,
+                barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
                 readies: vec![],
@@ -3147,8 +3939,23 @@ mod tests {
                 raft_wb_entry_trackers: vec![],
                 send_time: Instant::now(),
             };
-            original.raft_wb.set_state(10, 100, 0, b"marker", b"value");
-            if has_region_meta {
+            let keyspace_id = batch_keyspace.unwrap_or_default();
+            original
+                .raft_wb
+                .set_state(10, 100, keyspace_id, b"marker", b"value");
+            original.raft_wb.append_raft_log(
+                10,
+                100,
+                keyspace_id,
+                &raft_proto::eraftpb::Entry {
+                    index: 1,
+                    term: 1,
+                    context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
+                    data: b"preserved-log".to_vec().into(),
+                    ..Default::default()
+                },
+            );
+            if batch_keyspace == Some(0) {
                 let mut state = kvproto::raft_serverpb::RegionLocalState::default();
                 state.mut_region().set_id(100);
                 original.raft_wb.set_state(
@@ -3159,12 +3966,12 @@ mod tests {
                     &state.write_to_bytes().unwrap(),
                 );
             }
-            if has_ready {
+            if let Some(keyspace_id) = ready_keyspace {
                 original.readies.push(PersistReady {
                     io_metrics_role: None,
                     region_id: 100,
                     peer_id: 10,
-                    keyspace_id: 0,
+                    keyspace_id,
                     ready_number: 1,
                     _commit_idx: 0,
                     raft_messages: vec![],
@@ -3173,19 +3980,39 @@ mod tests {
                     .raft_wb_entry_trackers
                     .push(vec![TimeTracker::default()]);
             }
-            let units = build_persist_units(original, true, false);
+            let expected_size = original.raft_wb.estimated_size();
+            let send_time = original.send_time;
+            let units = build_envelope_units(original, true, None);
             assert_eq!(units.len(), 1);
-            if has_region_meta || has_ready {
-                assert_eq!(units[0].keyspace_id, Some(0));
-                assert_eq!(units[0].peer_id, Some(10));
-            } else {
-                assert_eq!(units[0].keyspace_id, None);
-                assert_eq!(units[0].peer_id, None);
+            assert_eq!(
+                units[0].keyspace_id, expected_keyspace,
+                "batch={batch_keyspace:?}, Ready={ready_keyspace:?}"
+            );
+            assert_eq!(units[0].peer_id, expected_keyspace.map(|_| 10));
+            assert_eq!(units[0].send_time, send_time);
+            assert_eq!(units[0].raft_wb.estimated_size(), expected_size);
+            assert_eq!(
+                units[0].readies.len(),
+                usize::from(ready_keyspace.is_some())
+            );
+            assert_eq!(
+                units[0].raft_wb_entry_trackers.len(),
+                units[0].readies.len()
+            );
+            if let Some(ready) = units[0].readies.first() {
+                assert_eq!(Some(ready.keyspace_id), ready_keyspace);
+                assert_eq!(ready.ready_number, 1);
+                assert_eq!(units[0].raft_wb_entry_trackers[0].len(), 1);
             }
             assert_eq!(
                 units[0].raft_wb.get_state(10, b"marker"),
                 Some(&b"value"[..])
             );
+            units[0].raft_wb.read_peer_logs(10, |logs| {
+                assert_eq!(logs.len(), 1);
+                assert_eq!(logs[0].index, 1);
+                assert_eq!(&logs[0].data[..], b"preserved-log");
+            });
         }
     }
 
@@ -3200,6 +4027,7 @@ mod tests {
                 &raft_proto::eraftpb::Entry {
                     index: 1,
                     term: 1,
+                    context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
                     ..Default::default()
                 },
             );
@@ -3224,9 +4052,10 @@ mod tests {
                 raft_messages: vec![],
             },
         ];
-        let units = build_persist_units(
+        let units = build_envelope_units(
             PersistUnit {
                 io_sample: None,
+                barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
                 readies,
@@ -3236,7 +4065,7 @@ mod tests {
                 send_time: Instant::now(),
             },
             true,
-            false,
+            None,
         );
 
         assert_eq!(units.len(), 2);
@@ -3251,7 +4080,10 @@ mod tests {
     #[test]
     fn test_build_persist_units_keeps_cross_peer_barrier_atomic() {
         // Either independent barrier reason must preserve atomicity on its own.
-        for (explicit_barrier, remove_dependents) in [(true, vec![]), (false, vec![(10, 20)])] {
+        for (explicit_barrier, remove_dependents) in [
+            (true, vec![]),
+            (false, vec![DependencyRelease::test_release(10, 20)]),
+        ] {
             let mut raft_wb = WriteBatch::new();
             raft_wb.append_raft_log(
                 10,
@@ -3260,6 +4092,7 @@ mod tests {
                 &raft_proto::eraftpb::Entry {
                     index: 1,
                     term: 1,
+                    context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
                     ..Default::default()
                 },
             );
@@ -3270,12 +4103,14 @@ mod tests {
                 &raft_proto::eraftpb::Entry {
                     index: 1,
                     term: 1,
+                    context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
                     ..Default::default()
                 },
             );
-            let units = build_persist_units(
+            let units = build_envelope_units(
                 PersistUnit {
                     io_sample: None,
+                    barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
                     readies: vec![],
@@ -3285,7 +4120,7 @@ mod tests {
                     send_time: Instant::now(),
                 },
                 true,
-                explicit_barrier,
+                explicit_barrier.then_some(BarrierReason::UnclassifiedWrite),
             );
 
             assert_eq!(units.len(), 1);

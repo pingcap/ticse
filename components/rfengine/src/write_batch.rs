@@ -160,6 +160,11 @@ impl WriteBatch {
         }
     }
 
+    /// Iterates over the retained Raft logs without copying their payloads.
+    pub fn raft_logs(&self) -> impl Iterator<Item = &RaftLogOp> {
+        self.peers.values().flat_map(|peer| &peer.raft_logs)
+    }
+
     pub fn get_region_peer_map(&self) -> HashMap<u64, u64> {
         self.peers.iter().map(|(k, v)| (v.region_id, *k)).collect()
     }

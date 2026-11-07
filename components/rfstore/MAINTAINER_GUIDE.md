@@ -292,7 +292,7 @@ Apply batching.
 IO batching.
 - `IoWorker` merges multiple persistence units into one persist call.
 - This reduces fsync frequency and write amplification.
-- With `io_worker_keyspace_fairness`, `persist_states` splits ordinary work
+- With `io_worker_keyspace_fairness`, `persist_states` splits eligible work
   into per-peer `PersistUnit`s. For throughput fairness, the IO worker selects
   the keyspace with the smallest accumulated scheduling charge, then charges
   the full estimated encoded byte size, subject to a 4 KiB minimum. Rejoining
@@ -303,10 +303,19 @@ IO batching.
   turns a changed attribution into a global barrier while older units remain.
   Selection retires this tracking; the selected batch finishes before more
   input is received, so drained peers need no ownership history.
-- The physical batch-size target bounds already-selected work; the final
-  indivisible unit may exceed that target.
-- Split, commit-merge, dependent-removal, and unknown-keyspace work remain
-  barriers. Work before a barrier drains first, and no work after it can pass.
+- With fairness enabled, the IO worker persists the current batch when the
+  next selected unit would exceed the size target. An oversized unit persists
+  alone, with its full scheduling charge.
+- Live write eligibility is operation-bound: `PersistBatch` encapsulates
+  writes and completion work. Generic mutable access records a sticky barrier;
+  only audited entry, Raft-state, and Ready-continuation methods retain
+  eligibility. `pre_propose` forwards the ordinary inline MVCC permission
+  from RaftKv into the replicated entry context before encryption. The
+  generic proposal constructor leaves internal and unclassified work ordered.
+  Append, committed-entry, and stored-header checks reject missing/unknown
+  permission. Overwrite, truncation, and batch merging cannot clear a veto.
+  Split, merge, snapshots, dependency removal, and unknown ownership remain
+  barriers. Predecessors may co-batch with a barrier; successors cannot pass it.
 - Pending lookahead counts expanded units, not just channel envelopes. Stop
   draining an envelope snapshot when the pending threshold has been reached.
 - The optional `io_worker_metrics_keyspaces` allowlist records submission,
@@ -494,10 +503,12 @@ Why snapshots are gated.
 Persistence is split between the raft loop and the IO worker.
 
 In raft thread persistence.
-- `RaftContext` collects `raft_wb` and `persist_readies` per batch.
-- `persist_states` applies the write batch to rfengine and sends one or more
-  `PersistUnit`s. A unit owns the write batch fragment, persisted readies,
-  trackers, and post-persist dependency work.
+- `RaftContext` collects a controlled `PersistBatch`. A no-log metadata write
+  is conservative unless it uses a specific audited operation; valid routing
+  ownership never grants permission by itself.
+- `persist_states` transfers writes, Readies, trackers, dependency work, and
+  policy together, applies the writes to rfengine, and submits opaque validated
+  units. Only the IO builder constructs independently schedulable units.
 - Cross-peer atomic state changes remain one barrier unit.
 
 IO worker flow.
@@ -665,10 +676,11 @@ Why meta lives in rfengine.
 ## Custom raft log format
 Custom raft logs encode user data operations efficiently.
 They avoid extra lookups and minimize apply overhead.
-The physical header is `type(1) | reserved(1) | entries`; the second byte is
-reserved and currently not validated or negotiated. Rolling-upgrade safety
-therefore relies on the feature gate preventing newly introduced type bytes
-from being emitted before every apply node understands them.
+The physical header is `type(1) | reserved(1) | entries`; the apply decoder does
+not validate or negotiate the reserved byte. Independent-peer persistence
+eligibility accepts only the known zero header shape; its permission lives in
+`Entry.context`. Rolling-upgrade safety still relies on the feature gate
+preventing new type bytes before every apply node understands them.
 Type ids are append only once assigned. In particular, type id `11` is
 reserved because older builds used it for `TYPE_TRIGGER_MAJOR_COMPACTION`.
 
