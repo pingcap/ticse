@@ -122,6 +122,13 @@ pub struct Snapshot {
     pub wal_reuse_headroom: usize,
     pub wal_rate_control_enabled: bool,
     pub wal_rate_limit: f64,
+    /// One-second actual grant rate used by the latest first WAL cap seed.
+    pub wal_seed_short_rate: f64,
+    /// Startup-normalized five-second actual grant rate at that seed.
+    pub wal_seed_long_rate: f64,
+    /// Selected actual grant rate before the first WAL reduction factor.
+    /// Seed diagnostics reset when feedback is toggled or its source vanishes.
+    pub wal_seed_rate: f64,
     pub wal_cuts: u64,
     pub wal_recoveries: u64,
     /// Recovery steps taken without new compaction progress.
@@ -411,6 +418,9 @@ pub struct Policy {
     // C-only observations must not consume progress since the last rotation.
     wal_last_rotation: Option<WalPressureSnapshot>,
     wal_rate_limit: f64,
+    wal_seed_short_rate: f64,
+    wal_seed_long_rate: f64,
+    wal_seed_rate: f64,
     wal_cut_epoch: Option<u32>,
     wal_recovery_epoch: Option<u32>,
     wal_healthy_since: Option<Instant>,
@@ -490,6 +500,9 @@ impl Policy {
             wal_previous: None,
             wal_last_rotation: None,
             wal_rate_limit: f64::INFINITY,
+            wal_seed_short_rate: 0.0,
+            wal_seed_long_rate: 0.0,
+            wal_seed_rate: 0.0,
             wal_cut_epoch: None,
             wal_recovery_epoch: None,
             wal_healthy_since: None,
@@ -722,6 +735,9 @@ impl Policy {
         self.refill_for_mode(now, pressure, allow_grant);
         self.wal_rate_control_enabled = enabled;
         self.wal_rate_limit = f64::INFINITY;
+        self.wal_seed_short_rate = 0.0;
+        self.wal_seed_long_rate = 0.0;
+        self.wal_seed_rate = 0.0;
         self.wal_previous = None;
         self.wal_last_rotation = None;
         self.wal_cut_epoch = None;
@@ -921,11 +937,15 @@ impl Policy {
         }
     }
 
-    fn granted_rate(&self, tick: u64) -> f64 {
-        let (short, long) = self.tenants.values().fold((0.0, 0.0), |(short, long), t| {
+    fn granted_rates(&self, tick: u64) -> (f64, f64) {
+        self.tenants.values().fold((0.0, 0.0), |(short, long), t| {
             let rates = t.rates(tick);
             (short + rates.granted_short, long + rates.granted_long)
-        });
+        })
+    }
+
+    fn granted_rate(&self, tick: u64) -> f64 {
+        let (short, long) = self.granted_rates(tick);
         short.max(long)
     }
 
@@ -1112,6 +1132,9 @@ impl Policy {
             self.wal_previous = None;
             self.wal_last_rotation = None;
             self.wal_rate_limit = f64::INFINITY;
+            self.wal_seed_short_rate = 0.0;
+            self.wal_seed_long_rate = 0.0;
+            self.wal_seed_rate = 0.0;
             self.wal_cut_epoch = None;
             self.wal_recovery_epoch = None;
             self.wal_healthy_since = None;
@@ -1176,33 +1199,38 @@ impl Policy {
                 || (changed && (headroom <= 1 || approaching))
                 || sustained_low_headroom
             {
-                let base = if self.wal_rate_limit.is_infinite() {
+                let (base, seed) = if self.wal_rate_limit.is_infinite() {
                     // Normalize the five-second actual-grant window by the
                     // available startup history (at least one second).
                     let seconds = now
                         .saturating_duration_since(self.origin)
                         .as_secs_f64()
                         .clamp(1.0, HEALTHY_WINDOW.as_secs_f64());
-                    let granted = self
-                        .tenants
-                        .values()
-                        .map(|tenant| tenant.rates(tick).granted_long)
-                        .sum::<f64>()
-                        * HEALTHY_WINDOW.as_secs_f64()
-                        / seconds;
-                    // Low demand cannot establish capacity. In particular,
-                    // clamping it to the minimum would constrain later demand.
-                    if granted <= pressure.min_rate {
+                    let (short, long) = self.granted_rates(tick);
+                    let long = long * HEALTHY_WINDOW.as_secs_f64() / seconds;
+                    // Preserve the existing demand threshold before selecting
+                    // a seed. A thin subsecond burst alone must not start
+                    // limiting earlier with a floor-sized cap.
+                    if long <= pressure.min_rate {
                         return;
                     }
-                    granted
+                    // A long-lived policy can see a new write ramp after idle
+                    // time. Do not dilute its actual grants across five seconds
+                    // before those writers have run for that long.
+                    let granted = short.max(long);
+                    (granted, Some((short, long)))
                 } else {
                     // The cap itself may have reduced recent grants. Do not
                     // mistake that restricted traffic for a new capacity seed.
-                    self.wal_rate_limit
+                    (self.wal_rate_limit, None)
                 };
                 let next = (base * WAL_RATE_FACTOR).max(pressure.min_rate);
                 if next < self.wal_rate_limit {
+                    if let Some((short, long)) = seed {
+                        self.wal_seed_short_rate = short;
+                        self.wal_seed_long_rate = long;
+                        self.wal_seed_rate = base;
+                    }
                     self.wal_rate_limit = next;
                     self.wal_cut_epoch = Some(wal.compacted_epoch_id);
                     self.wal_recovery_epoch = Some(wal.compacted_epoch_id);
@@ -1702,6 +1730,9 @@ impl Policy {
             wal_reuse_headroom: self.wal_pressure.map_or(0, |wal| wal.reuse_headroom()),
             wal_rate_control_enabled: self.wal_rate_control_enabled,
             wal_rate_limit: self.wal_rate_limit,
+            wal_seed_short_rate: self.wal_seed_short_rate,
+            wal_seed_long_rate: self.wal_seed_long_rate,
+            wal_seed_rate: self.wal_seed_rate,
             wal_cuts: self.wal_cuts,
             wal_recoveries: self.wal_recoveries,
             wal_probe_recoveries: self.wal_probe_recoveries,
@@ -2321,6 +2352,9 @@ mod wal_tests {
         let absent = time + CONTROL_INTERVAL;
         policy.tick(absent, pressure(absent, f64::INFINITY, 500), false);
         assert!(policy.snapshot().wal_rate_limit.is_infinite());
+        assert_eq!(policy.snapshot().wal_seed_short_rate, 0.0);
+        assert_eq!(policy.snapshot().wal_seed_long_rate, 0.0);
+        assert_eq!(policy.snapshot().wal_seed_rate, 0.0);
 
         let low = time + Duration::from_secs(10);
         record(&mut policy, 1, 1, low);
@@ -2333,8 +2367,8 @@ mod wal_tests {
         let heavy = low + CONTROL_INTERVAL;
         record(&mut policy, 1, 1000, heavy);
         policy.tick(heavy, pressure(heavy, f64::INFINITY, 500), false);
-        assert!(policy.snapshot().wal_rate_limit > 100.0);
-        assert!(policy.snapshot().wal_rate_limit < 950.0);
+        assert_eq!(policy.snapshot().wal_rate_limit, 1001.0 * WAL_RATE_FACTOR);
+        assert_eq!(policy.snapshot().wal_seed_short_rate, 1001.0);
         assert_eq!(policy.snapshot().wal_cuts, 3);
         assert_eq!(policy.snapshot().wal_low_headroom_time_cuts, 1);
     }
@@ -2530,6 +2564,7 @@ mod wal_tests {
             assert!(policy.snapshot().wal_rate_limit.is_infinite());
             assert_eq!(policy.snapshot().wal_cuts, 0);
             assert_eq!(policy.snapshot().wal_recoveries, 0);
+            assert_eq!(policy.snapshot().wal_seed_rate, 0.0);
             assert_eq!(policy.wal_cut_epoch, None);
             assert_eq!(policy.wal_recovery_epoch, None);
         }
@@ -2578,6 +2613,214 @@ mod wal_tests {
         policy.tick(time, pressure(time, f64::INFINITY, 500), false);
         assert_eq!(policy.snapshot().wal_cuts, 1);
         assert_eq!(policy.snapshot().wal_rate_limit, 4750.0);
+        assert_eq!(policy.snapshot().wal_seed_short_rate, 5000.0);
+        assert_eq!(policy.snapshot().wal_seed_long_rate, 5000.0);
+        assert_eq!(policy.snapshot().wal_seed_rate, 5000.0);
+    }
+
+    #[test]
+    fn test_wal_recent_grants_do_not_lower_the_first_seed_demand_threshold() {
+        const MIB: usize = 1024 * 1024;
+        let origin = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(5), 128 * MIB, origin);
+        let time = origin + Duration::from_secs(90);
+        record(&mut policy, 2, MIB + MIB / 2, time);
+        policy.set_wal_pressure(Some(wal(12, 10)));
+        let mut source = pressure(time, f64::INFINITY, 500);
+        source.min_rate = MIB as f64;
+        let (short, long) = policy.granted_rates(policy.window_tick(time));
+        assert!(short > source.min_rate);
+        assert!(long <= source.min_rate);
+        policy.tick(time, source, false);
+        assert!(policy.snapshot().wal_rate_limit.is_infinite());
+        assert_eq!(policy.snapshot().wal_cuts, 0);
+        assert_eq!(policy.snapshot().wal_seed_rate, 0.0);
+
+        let time = time + CONTROL_INTERVAL;
+        record(&mut policy, 2, 6 * MIB, time);
+        source.observed_at = time;
+        policy.tick(time, source, false);
+        assert_eq!(policy.snapshot().wal_cuts, 1);
+        assert_eq!(policy.snapshot().wal_seed_rate, (7 * MIB + MIB / 2) as f64);
+        assert_eq!(
+            policy.snapshot().wal_rate_limit,
+            (7 * MIB + MIB / 2) as f64 * WAL_RATE_FACTOR
+        );
+    }
+
+    #[test]
+    fn test_wal_first_seed_uses_recent_actual_grants_after_long_victim_only_history() {
+        const MIB: usize = 1024 * 1024;
+        let origin = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(5), 128 * MIB, origin);
+        for second in 1..=90 {
+            let time = origin + Duration::from_secs(second);
+            record(&mut policy, 1, 32_000, time);
+            policy.set_wal_pressure(Some(wal(12, 11)));
+            let mut source = pressure(time, f64::INFINITY, 500);
+            source.min_rate = MIB as f64;
+            policy.tick(time, source, true);
+        }
+        assert!(policy.snapshot().wal_rate_limit.is_infinite());
+        assert_eq!(policy.snapshot().wal_seed_rate, 0.0);
+
+        let time = origin + Duration::from_secs(90) + CONTROL_INTERVAL;
+        record(&mut policy, 2, 7 * MIB, time);
+        record(&mut policy, 3, 8 * MIB, time);
+        policy.set_wal_pressure(Some(wal(13, 11)));
+        let mut source = pressure(time, f64::INFINITY, 500);
+        source.min_rate = MIB as f64;
+        policy.tick(time, source, true);
+
+        let snapshot = policy.snapshot();
+        let short = (15 * MIB + 32_000) as f64;
+        let long = (3 * MIB + 32_000) as f64;
+        assert_eq!(snapshot.wal_seed_short_rate, short);
+        assert_eq!(snapshot.wal_seed_long_rate, long);
+        assert_eq!(snapshot.wal_seed_rate, short);
+        assert_eq!(snapshot.wal_rate_limit, short * WAL_RATE_FACTOR);
+        assert_eq!(snapshot.wal_cuts, 1);
+
+        // Later limited grants must not replace the applied seed diagnostics.
+        let time = time + CONTROL_INTERVAL;
+        record(&mut policy, 2, 1, time);
+        policy.set_wal_pressure(Some(wal(14, 11)));
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        assert_eq!(policy.snapshot().wal_cuts, 2);
+        assert_eq!(policy.snapshot().wal_seed_short_rate, short);
+        assert_eq!(policy.snapshot().wal_seed_long_rate, long);
+        assert_eq!(policy.snapshot().wal_seed_rate, short);
+        assert_eq!(
+            policy.snapshot().wal_rate_limit,
+            short * WAL_RATE_FACTOR * WAL_RATE_FACTOR
+        );
+    }
+
+    #[test]
+    fn test_wal_first_seed_preserves_fresh_policy_history_normalization() {
+        let origin = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(5), 1 << 20, origin);
+        record(&mut policy, 1, 10_000, origin);
+        let time = origin + Duration::from_secs(2);
+        policy.set_wal_pressure(Some(wal(12, 10)));
+        policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        let snapshot = policy.snapshot();
+        assert_eq!(snapshot.wal_seed_short_rate, 0.0);
+        assert_eq!(snapshot.wal_seed_long_rate, 5000.0);
+        assert_eq!(snapshot.wal_seed_rate, 5000.0);
+        assert_eq!(snapshot.wal_rate_limit, 4750.0);
+    }
+
+    #[test]
+    fn test_wal_first_seed_uses_first_offender_grants_before_second_writer_starts() {
+        const MIB: usize = 1024 * 1024;
+        let origin = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(5), 128 * MIB, origin);
+        for second in 1..=90 {
+            let time = origin + Duration::from_secs(second);
+            record(&mut policy, 1, 32_000, time);
+            policy.set_wal_pressure(Some(wal(12, 10)));
+            let mut source = pressure(time, f64::INFINITY, 500);
+            source.min_rate = MIB as f64;
+            policy.tick(time, source, true);
+        }
+        // Victim-only demand at headroom two must not establish a floor cap.
+        assert!(policy.snapshot().wal_rate_limit.is_infinite());
+        assert_eq!(policy.snapshot().wal_seed_rate, 0.0);
+
+        let first_started = origin + Duration::from_secs(90);
+        record(
+            &mut policy,
+            2,
+            12 * MIB,
+            first_started + Duration::from_millis(100),
+        );
+        let cut_at = first_started + Duration::from_millis(976);
+        policy.set_wal_pressure(Some(wal(13, 11)));
+        let mut source = pressure(cut_at, f64::INFINITY, 500);
+        source.min_rate = MIB as f64;
+        policy.tick(cut_at, source, true);
+
+        assert!(!policy.tenants.contains_key(&3));
+        let seed = policy.snapshot();
+        let short = (12 * MIB + 32_000) as f64;
+        let long = (12 * MIB) as f64 / 5.0 + 32_000.0;
+        assert_eq!(seed.wal_seed_short_rate, short);
+        assert_eq!(seed.wal_seed_long_rate, long);
+        assert_eq!(seed.wal_seed_rate, short);
+        assert_eq!(seed.wal_rate_limit, short * WAL_RATE_FACTOR);
+        assert_eq!(seed.wal_cuts, 1);
+
+        // The second writer was not part of the first capacity observation.
+        // Its later grants cannot replace that seed or prevent a real cut.
+        let second_started = cut_at + Duration::from_millis(2997);
+        record(&mut policy, 3, 8 * MIB, second_started);
+        policy.set_wal_pressure(Some(wal(14, 11)));
+        let mut source = pressure(second_started, f64::INFINITY, 500);
+        source.min_rate = MIB as f64;
+        policy.tick(second_started, source, false);
+        let next = policy.snapshot();
+        assert_eq!(next.wal_cuts, 2);
+        assert_eq!(next.wal_seed_short_rate, seed.wal_seed_short_rate);
+        assert_eq!(next.wal_seed_long_rate, seed.wal_seed_long_rate);
+        assert_eq!(next.wal_seed_rate, seed.wal_seed_rate);
+        assert_eq!(next.wal_rate_limit, seed.wal_rate_limit * WAL_RATE_FACTOR);
+    }
+
+    #[test]
+    fn test_wal_reseed_resets_diagnostics_without_changing_receipts_or_debt() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.set_wal_pressure(Some(wal(12, 9)));
+        let first = policy.enqueue(1, 5000, now).unwrap();
+        let second = policy.enqueue(1, 5000, now).unwrap();
+        let grant = policy
+            .tick(now, pressure(now, f64::INFINITY, 500), true)
+            .pop()
+            .unwrap();
+        assert_eq!(grant.id, first);
+        assert!(grant.limited);
+        let before = policy.snapshot();
+        let position = policy.tenants[&1].virtual_bytes;
+        assert_eq!(before.balance, -5000.0);
+        assert_eq!(before.wal_seed_rate, 1000.0);
+
+        for enabled in [false, true] {
+            assert!(policy.update_wal_rate_control(
+                enabled,
+                now,
+                pressure(now, f64::INFINITY, 500),
+                false
+            ));
+            let snapshot = policy.snapshot();
+            assert_eq!(snapshot.wal_seed_short_rate, 0.0);
+            assert_eq!(snapshot.wal_seed_long_rate, 0.0);
+            assert_eq!(snapshot.wal_seed_rate, 0.0);
+            assert_eq!(snapshot.balance, before.balance);
+            assert_eq!(snapshot.pending_requests, before.pending_requests);
+            assert_eq!(snapshot.pending_bytes, before.pending_bytes);
+            assert_eq!(snapshot.inflight_requests, before.inflight_requests);
+            assert_eq!(snapshot.inflight_bytes, before.inflight_bytes);
+            assert_eq!(policy.tenants[&1].virtual_bytes, position);
+        }
+        assert!(
+            policy
+                .tick(now, pressure(now, f64::INFINITY, 500), false)
+                .is_empty()
+        );
+        let snapshot = policy.snapshot();
+        assert_eq!(snapshot.wal_seed_short_rate, 6000.0);
+        assert_eq!(snapshot.wal_seed_long_rate, 2000.0);
+        assert_eq!(snapshot.wal_seed_rate, 6000.0);
+        assert_eq!(snapshot.wal_rate_limit, 6000.0 * WAL_RATE_FACTOR);
+        assert_eq!(snapshot.balance, before.balance);
+        assert_eq!(snapshot.pending_requests, 1);
+        assert_eq!(snapshot.inflight_requests, 1);
+        assert_eq!(policy.tenants[&1].virtual_bytes, position);
+        assert!(policy.cancel_pending(second, now));
+        assert!(!policy.cancel_pending(second, now));
+        policy.refund(grant, now);
+        assert!(policy.drained());
+        assert_eq!(policy.snapshot().balance, 0.0);
     }
 
     #[test]

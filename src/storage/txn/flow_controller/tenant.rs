@@ -724,6 +724,9 @@ impl TenantStoreLimiter {
                 f64::from(snapshot.wal_rate_control_enabled),
             ),
             ("wal_rate_limit_bytes", snapshot.wal_rate_limit),
+            ("wal_seed_short_rate_bytes", snapshot.wal_seed_short_rate),
+            ("wal_seed_long_rate_bytes", snapshot.wal_seed_long_rate),
+            ("wal_seed_rate_bytes", snapshot.wal_seed_rate),
             (
                 "backend_recovery_wal_gate_blocked",
                 f64::from(snapshot.backend_recovery_wal_gate_blocked),

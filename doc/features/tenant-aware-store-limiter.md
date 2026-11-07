@@ -174,13 +174,22 @@ lag an in-progress rotating write. They describe pressure, not overwrite safety
 or engine liveness. The WAL writer's existing safety checks remain authoritative.
 
 At `H <= 2`, the controller can start limiting high-load tenants one epoch before
-the usual `H = 1` write-throttle boundary. The first cap is 95% of actual local
-grants averaged over the last five seconds, but only when that observed grant
-rate exceeds the existing Store minimum rate. Lower demand is not evidence of
+the usual `H = 1` write-throttle boundary. The first cap is 95% of the larger
+of the aggregate actual local grant rates over one second and five seconds.
+The startup-normalized five-second rate must still exceed the existing Store
+minimum before this first cap can be created; a thin burst cannot trigger it
+earlier merely because its one-second rate exceeds the minimum.
+The shorter window prevents idle history from diluting a newly arriving write
+ramp into an artificially low initial cap. Lower demand is not evidence of
 capacity: learning waits instead of creating a floor-sized cap that would later
 constrain a larger workload. Startup uses the available history, with a minimum
-one-second denominator. Offered work or SQL completion throughput cannot seed
-this cap. Once a valid cap exists, the Store minimum remains its lower bound.
+one-second denominator for the five-second window. Offered work or SQL
+completion throughput cannot seed this cap. Once a valid cap exists, the Store
+minimum remains its lower bound.
+The `wal_seed_short_rate_bytes`, `wal_seed_long_rate_bytes` and
+`wal_seed_rate_bytes` controller-state gauges retain these two rates and the
+selected seed before the 95% factor. They reset when WAL feedback is toggled or
+its pressure source disappears; finite cuts and recovery do not reseed them.
 
 Each changed epoch pair can lower an existing cap by 5%, starting from that cap.
 Recent grants may already be restricted by the cap, so they do not become a new
