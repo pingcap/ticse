@@ -247,9 +247,12 @@ Raft quorum rules, and application-level cross-Region protocols are unchanged.
 
 The bounded queue test enumerates every five-unit sequence over two peers,
 three keyspaces including 0, and an explicit global barrier: `7^5` ownership
-sequences × 42 legal push/pop interleavings × 3 cost patterns = **2,117,682
-traces**. Its oracle checks semantic same-peer/barrier predecessors, no loss or
-duplication, complete drain, and that independent reordering actually occurs.
+sequences × 42 legal push/pop interleavings × 3 cost patterns × 5 byte limits
+(0, 4, 64, 128, and unbounded) = **10,588,410 traces**. Its oracle checks
+semantic same-peer/barrier predecessors, no loss or duplication, complete
+drain, and that independent reordering actually occurs. A non-fitting selection
+retains its pending unit and starts a fresh batch. Exact fits, empty units, and
+oversized units exercise the size bound without splitting a unit.
 It does not duplicate the throughput-selection algorithm. The general ordering
 argument above, rather than this finite bound, covers longer streams.
 
@@ -261,11 +264,19 @@ persisted-ready notifications. Full rfengine/KV-engine recovery runs on both
 copies. The before image must recover the prior transition state, and the after
 image must recover every durable participant of the transition together.
 
+The 512 KiB real-worker fixture checks physical WAL batches across five
+keyspaces. Small units stop before a non-fitting successor, a Ready-only unit
+still completes, and oversized ordinary and cross-peer barrier units persist
+whole and alone. Explicit Stop and channel disconnect both drain accepted
+work. Full reopen verifies payloads, notifications, and both barrier
+participants. A separate fixture checks an exact-fit barrier and a barrier
+that exceeds the remaining space by one byte.
+
 ### Fault cuts and denominators
 
 | Layer | Defined cases | Recovery assertion |
 | --- | --- | --- |
-| [Store-local state exploration](../../components/rfstore/src/store/peer_worker/persistence_fault_model.rs) | **6,565/6,565 crash edges** from 6,719 reachable states across FIFO/fair selection and one-/three-unit batch limits. The seven-unit workload includes independent work, repeated attribution changes through keyspace 0, a split, child replacement, and parent cleanup. Each reachable phase except the stopped phase has a crash edge. An in-flight write has old-prefix and complete-batch outcomes. | At the fixed point, every reachable image and recovery preserves predecessors, atomic envelopes, notification durability, and reconstruction of the parent edge. The oracle also rejects deliberately invalid order, partial envelopes, early notifications, and a missing edge. |
+| [Store-local state exploration](../../components/rfstore/src/store/peer_worker/persistence_fault_model.rs) | **15,543/15,543 crash edges** from 15,745 reachable states. FIFO/fair selection retains one-/three-unit controls, and fair selection also uses byte limits 0, 1, 3, 4, and 8. The seven units have estimated sizes 0, 2, 3, 1, 7, 0, and 1 and include independent work, repeated attribution changes through keyspace 0, a split, child replacement, and parent cleanup. Each reachable phase except the stopped phase has a crash edge. An in-flight write has old-prefix and complete-batch outcomes. | Every reachable image and recovery preserves predecessors, atomic envelopes, notification durability, and reconstruction of the parent edge. Byte-limited batches exceed their limit only for one indivisible unit. The oracle rejects invalid ordering, partial envelopes, early notifications, missing edges, and oversized co-batches. |
 | [Real IO worker and single synchronous WAL](../../components/rfstore/src/store/peer_worker/persistence_wal_recovery.rs) | **14 images**, with fairness OFF/ON. For append in the same epoch, test the old prefix, a bad final-record checksum, and a complete record. For rotation, also test an initialized new epoch with no complete record. Each image reopens twice. | The two peers' barrier effects appear together or are both absent. Previously persisted records survive. Recovery repairs the bad tail, and the second reopen recovers the same records. |
 | [Region lifecycle](../../tests/cloud_engine_failpoints/cases/test_raft_io_fairness.rs) | **24 paired cases, 48 images**. Four split shapes, four commit-merge directions, and four child snapshot/destroy shapes, each with fairness OFF/ON. The suite also checks destruction with a residual self-edge. | The split parent and merge participants recover with their original ranges before the transition, then recover the whole transition atomically. A child recovers with its parent dependency before replacement/destruction. The recovered edge disappears only once the replacement or tombstone is durable. Acknowledged unaffected writes survive. |
 | [Background compaction](../../tests/cloud_engine_failpoints/cases/test_rfengine.rs) | Two images with different-keyspace peers, before directory sync of the compacted files and after manifest publication. This exercises the shared rfengine contract directly. | Reopen reconstructs the exact log entries and peer state from the old WAL or the published compacted files plus newer WAL. |

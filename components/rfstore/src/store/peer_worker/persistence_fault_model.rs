@@ -17,6 +17,7 @@ struct Unit {
     // None is a global barrier. Keyspace 0 is an ordinary known attribution.
     owner: Option<(u8, u8)>,
     records: Records,
+    estimated_bytes: usize,
 }
 
 const SPLIT: usize = 4;
@@ -26,31 +27,38 @@ const WORK: [Unit; 7] = [
     Unit {
         owner: Some((1, 0)),
         records: 1 << 0,
+        estimated_bytes: 0,
     },
     Unit {
         owner: Some((2, 41)),
         records: 1 << 1,
+        estimated_bytes: 2,
     },
     Unit {
         owner: Some((1, 42)),
         records: 1 << 2,
+        estimated_bytes: 3,
     },
     Unit {
         owner: Some((1, 0)),
         records: 1 << 3,
+        estimated_bytes: 1,
     },
     Unit {
         owner: None,
         // Distinct parent and child records in one atomic envelope.
         records: (1 << 4) | (1 << 5),
+        estimated_bytes: 7,
     },
     Unit {
         owner: None,
         records: 1 << 6,
+        estimated_bytes: 0,
     },
     Unit {
         owner: None,
         records: 1 << 7,
+        estimated_bytes: 1,
     },
 ];
 
@@ -72,6 +80,16 @@ fn records_for(batch: &[usize]) -> Records {
 enum Mode {
     Fifo,
     Fair,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BatchLimit {
+    Units(usize),
+    Bytes(usize),
+}
+
+fn batch_bytes(batch: &[usize]) -> usize {
+    batch.iter().map(|&index| WORK[index].estimated_bytes).sum()
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -164,14 +182,36 @@ impl State {
         heads
     }
 
-    fn select_batches(&self, mode: Mode, limit: usize, batch: Vec<usize>, next: &mut Vec<Self>) {
+    fn select_batches(
+        &self,
+        mode: Mode,
+        limit: BatchLimit,
+        batch: Vec<usize>,
+        next: &mut Vec<Self>,
+    ) {
         for index in self.heads(mode) {
+            // Model a chosen head that cannot join the current batch. Its
+            // pending state stays intact until a later selection round.
+            if let BatchLimit::Bytes(max_bytes) = limit {
+                if !batch.is_empty()
+                    && batch_bytes(&batch) + WORK[index].estimated_bytes > max_bytes
+                {
+                    let mut full = self.clone();
+                    full.phase = Phase::Selected(batch.clone());
+                    next.push(full);
+                    continue;
+                }
+            }
             let mut selected = self.clone();
             selected.pending &= !unit_bit(index);
             let mut batch = batch.clone();
             batch.push(index);
+            let at_limit = match limit {
+                BatchLimit::Units(max_units) => batch.len() == max_units,
+                BatchLimit::Bytes(max_bytes) => batch_bytes(&batch) >= max_bytes,
+            };
             if selected.pending == 0
-                || batch.len() == limit
+                || at_limit
                 || (matches!(mode, Mode::Fair) && selected.barriers & unit_bit(index) != 0)
             {
                 selected.phase = Phase::Selected(batch);
@@ -182,7 +222,7 @@ impl State {
         }
     }
 
-    fn step(&self, mode: Mode, limit: usize) -> Vec<Self> {
+    fn step(&self, mode: Mode, limit: BatchLimit) -> Vec<Self> {
         let mut next = self.clone();
         next.phase = match &self.phase {
             Phase::Idle => {
@@ -307,15 +347,29 @@ fn check(state: &State, mode: Mode) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_byte_limit(state: &State, max_bytes: usize) -> Result<(), &'static str> {
+    if let Phase::Selected(batch) | Phase::Writing(batch) = &state.phase {
+        if batch_bytes(batch) > max_bytes && batch.len() != 1 {
+            return Err("oversized unit shares a physical batch");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn test_store_local_persistence_fault_model() {
     // Freeze the denominator for this workload and these cut points. A model
     // change that adds or removes a reachable cut must update these counts.
     for (mode, limit, expected_cases) in [
-        (Mode::Fifo, 1, 1546),
-        (Mode::Fifo, 3, 1496),
-        (Mode::Fair, 1, 1970),
-        (Mode::Fair, 3, 1553),
+        (Mode::Fifo, BatchLimit::Units(1), 1546),
+        (Mode::Fifo, BatchLimit::Units(3), 1496),
+        (Mode::Fair, BatchLimit::Units(1), 1970),
+        (Mode::Fair, BatchLimit::Units(3), 1553),
+        (Mode::Fair, BatchLimit::Bytes(0), 1970),
+        (Mode::Fair, BatchLimit::Bytes(1), 1970),
+        (Mode::Fair, BatchLimit::Bytes(3), 1759),
+        (Mode::Fair, BatchLimit::Bytes(4), 1726),
+        (Mode::Fair, BatchLimit::Bytes(8), 1553),
     ] {
         let mut pending = VecDeque::from([State::initial()]);
         let mut seen = HashSet::new();
@@ -327,7 +381,10 @@ fn test_store_local_persistence_fault_model() {
             if !seen.insert(state.clone()) {
                 continue;
             }
-            assert_eq!(check(&state, mode), Ok(()), "{mode:?} {limit} {state:?}");
+            assert_eq!(check(&state, mode), Ok(()), "{mode:?} {limit:?} {state:?}");
+            if let BatchLimit::Bytes(max_bytes) = limit {
+                assert_eq!(check_byte_limit(&state, max_bytes), Ok(()), "{state:?}");
+            }
             full_recovery |=
                 matches!(state.phase, Phase::Reopening) && has_unit(state.media, CLEANUP_PARENT);
             // In the multi-unit case, B can precede A inside the same
@@ -351,10 +408,14 @@ fn test_store_local_persistence_fault_model() {
         }
         assert!(full_recovery);
         assert_eq!(independent_reordering, matches!(mode, Mode::Fair));
-        assert_eq!(multiple_units, limit > 1);
-        assert_eq!(cases, expected_cases, "{mode:?} {limit}");
+        let allows_multiple = match limit {
+            BatchLimit::Units(max_units) => max_units > 1,
+            BatchLimit::Bytes(max_bytes) => max_bytes > 1,
+        };
+        assert_eq!(multiple_units, allows_multiple);
+        assert_eq!(cases, expected_cases, "{mode:?} {limit:?}");
         eprintln!(
-            "{mode:?}, max units {limit}: {} states, {cases}/{expected_cases} fault cases checked",
+            "{mode:?}, {limit:?}: {} states, {cases} fault cases checked",
             seen.len()
         );
     }
@@ -390,4 +451,12 @@ fn test_store_local_persistence_fault_oracle_rejects_invalid_recovery() {
         check(&state, Mode::Fair),
         Err("batch order misses a predecessor")
     );
+
+    state.phase = Phase::Selected(vec![0, 1]);
+    assert_eq!(
+        check_byte_limit(&state, 1),
+        Err("oversized unit shares a physical batch")
+    );
+    state.phase = Phase::Selected(vec![1]);
+    assert_eq!(check_byte_limit(&state, 1), Ok(()));
 }

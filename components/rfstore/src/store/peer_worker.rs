@@ -2361,6 +2361,33 @@ mod tests {
     }
 
     #[test]
+    fn test_throughput_queue_serves_four_light_keyspaces_before_busy_keyspace_resumes() {
+        let mut queue = ThroughputFairQueue::new(IO_FAIR_MIN_UNIT_COST, IO_FAIR_MAX_REJOIN_LAG);
+        queue.push(Some((10, 0)), 1024 * 1024, (0, 0));
+        queue.push(Some((10, 0)), 64 * 1024, (0, 1));
+        for keyspace in 1..=4 {
+            for request in 0..2 {
+                queue.push(
+                    Some((10 + keyspace as u64, keyspace)),
+                    1,
+                    (keyspace, request),
+                );
+            }
+        }
+        assert_eq!(queue.active_keyspaces(), 5);
+        assert_eq!(queue.pop(None).unwrap().0, (0, 0));
+        assert_eq!(queue.keyspaces[&0].throughput, 1024 * 1024);
+        for request in 0..2 {
+            for keyspace in 1..=4 {
+                assert_eq!(queue.pop(Some(4096)).unwrap().0, (keyspace, request));
+            }
+        }
+        assert_eq!(queue.pop(None).unwrap().0, (0, 1));
+        assert!(queue.pending_peers.is_empty());
+        assert_eq!(queue.len, 0);
+    }
+
+    #[test]
     fn test_throughput_queue_charges_empty_units_before_next_selection() {
         let mut queue = ThroughputFairQueue::new(IO_FAIR_MIN_UNIT_COST, IO_FAIR_MAX_REJOIN_LAG);
         queue.push(Some((1, 1)), 0, "empty-first");
@@ -2499,6 +2526,9 @@ mod tests {
         let cost_patterns = [[0; UNITS], [1, 64, 4, 128, 0], [128, 4, 64, 1, 0]];
         let mut traces = 0;
         let mut observed_independent_reordering = false;
+        let mut observed_refused_unit = false;
+        let mut observed_oversized_unit = false;
+        let mut observed_exact_fit = false;
         for mut encoded in 0..ALPHABET.pow(UNITS as u32) {
             let mut owners = [None; UNITS];
             for owner in &mut owners {
@@ -2510,48 +2540,86 @@ mod tests {
             }
             for costs in cost_patterns {
                 for plan in &plans {
-                    // Costs straddle both precharge and rejoin-credit thresholds.
-                    // The oracle below uses only semantic predecessor relations;
-                    // it does not reproduce ledger selection or migration fencing.
-                    let mut queue = ThroughputFairQueue::new(4, 8);
-                    let mut pushed = 0;
-                    let mut persisted = [false; UNITS];
-                    for &push in plan {
-                        if push {
-                            queue.push(owners[pushed], costs[pushed], pushed);
-                            pushed += 1;
-                            continue;
-                        }
-                        let (selected, barrier, ..) = queue.pop(None).unwrap();
-                        assert!(selected < pushed);
-                        assert!(!persisted[selected], "duplicate selection");
-                        for earlier in 0..selected {
-                            let same_peer = owners[earlier]
-                                .zip(owners[selected])
-                                .is_some_and(|((old_peer, _), (new_peer, _))| old_peer == new_peer);
-                            if same_peer || owners[earlier].is_none() || owners[selected].is_none()
-                            {
-                                assert!(
-                                    persisted[earlier],
-                                    "dependency {} -> {}; owners={:?}, costs={:?}, plan={:?}",
-                                    earlier, selected, owners, costs, plan
+                    for limit in [0_u64, 4, 64, 128, u64::MAX] {
+                        // Costs straddle both precharge and rejoin-credit thresholds.
+                        // The oracle below uses only semantic predecessor relations;
+                        // it does not reproduce ledger selection or migration fencing.
+                        let mut queue = ThroughputFairQueue::new(4, 8);
+                        let mut pushed = 0;
+                        let mut batch_bytes = 0_u64;
+                        let mut batch_units = 0;
+                        let mut persisted = [false; UNITS];
+                        for &push in plan {
+                            if push {
+                                queue.push(owners[pushed], costs[pushed], pushed);
+                                pushed += 1;
+                                continue;
+                            }
+                            let remaining = (batch_units > 0).then(|| limit - batch_bytes);
+                            let queued = queue.len;
+                            let selection = queue.pop(remaining);
+                            let refused = selection.is_none();
+                            let (selected, barrier, ..) = selection.unwrap_or_else(|| {
+                                assert!(batch_units > 0);
+                                assert_eq!(queue.len, queued);
+                                observed_refused_unit = true;
+                                batch_bytes = 0;
+                                batch_units = 0;
+                                queue.pop(None).unwrap()
+                            });
+                            if refused {
+                                assert!(costs[selected] as u64 > remaining.unwrap());
+                            }
+                            batch_bytes += costs[selected] as u64;
+                            batch_units += 1;
+                            if batch_bytes > limit {
+                                assert_eq!(batch_units, 1);
+                                observed_oversized_unit = true;
+                            }
+                            observed_exact_fit |= batch_bytes == limit && limit > 0;
+                            assert!(selected < pushed);
+                            assert!(!persisted[selected], "duplicate selection");
+                            for earlier in 0..selected {
+                                let same_peer = owners[earlier].zip(owners[selected]).is_some_and(
+                                    |((old_peer, _), (new_peer, _))| old_peer == new_peer,
                                 );
+                                if same_peer
+                                    || owners[earlier].is_none()
+                                    || owners[selected].is_none()
+                                {
+                                    assert!(
+                                        persisted[earlier],
+                                        "dependency {} -> {}; owners={:?}, costs={:?}, plan={:?}",
+                                        earlier, selected, owners, costs, plan
+                                    );
+                                }
+                            }
+                            if owners[selected].is_none() {
+                                assert!(barrier);
+                            }
+                            observed_independent_reordering |=
+                                persisted[..selected].contains(&false);
+                            persisted[selected] = true;
+                            if barrier {
+                                queue.finish_barrier(StdInstant::now());
+                            }
+                            if barrier || batch_bytes >= limit {
+                                batch_bytes = 0;
+                                batch_units = 0;
                             }
                         }
-                        if owners[selected].is_none() {
-                            assert!(barrier);
-                        }
-                        observed_independent_reordering |= persisted[..selected].contains(&false);
-                        persisted[selected] = true;
+                        assert!(persisted.iter().all(|done| *done));
+                        assert!(queue.pop(None).is_none());
+                        assert!(queue.pending_peers.is_empty());
+                        traces += 1;
                     }
-                    assert!(persisted.iter().all(|done| *done));
-                    assert!(queue.pop(None).is_none());
-                    assert!(queue.pending_peers.is_empty());
-                    traces += 1;
                 }
             }
         }
-        assert_eq!(traces, 2_117_682);
+        assert_eq!(traces, 10_588_410);
+        assert!(observed_refused_unit);
+        assert!(observed_oversized_unit);
+        assert!(observed_exact_fit);
         assert!(observed_independent_reordering);
     }
 
@@ -2638,6 +2706,163 @@ mod tests {
     #[test]
     fn test_io_worker_persists_nonfitting_barrier_in_separate_wal_batch() {
         assert_io_worker_metadata_barrier_batch_boundary(false);
+    }
+
+    #[test]
+    fn test_io_worker_byte_limit_preserves_oversized_units_and_barriers_on_shutdown() {
+        use crate::store::tests::{MockTransport, new_test_engines};
+
+        const LIMIT: usize = 512 * 1024;
+        for send_stop in [false, true] {
+            let (engines, dir) = new_test_engines();
+            let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+            let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+            let (mut worker, sender) = IoWorker::new(
+                engines.raft.clone(),
+                RaftRouter::new(peer_sender, store_sender),
+                Box::new(MockTransport::new()),
+                LIMIT,
+                Duration::ZERO,
+                0,
+                false,
+                true,
+                &[],
+            );
+            let (epoch, _) = engines.raft.get_epoch_offset();
+            let mut expected_entries = Vec::new();
+
+            // Small writes cross the batch limit, followed by a Ready-only
+            // unit and an indivisible oversized write across five keyspaces.
+            for (peer, keyspace, payload_bytes) in [
+                (10, 0, 200 * 1024),
+                (20, 1, 200 * 1024),
+                (30, 2, 200 * 1024),
+                (40, 3, 0),
+                (50, 4, 1024 * 1024),
+            ] {
+                let entries = if payload_bytes == 0 {
+                    vec![]
+                } else {
+                    let mut entry = peer_migration_entry(1, false);
+                    entry.data = vec![peer as u8; payload_bytes].into();
+                    expected_entries.push((peer, entry.clone()));
+                    vec![entry]
+                };
+                let units = peer_migration_units(
+                    &engines.raft,
+                    peer,
+                    peer * 10,
+                    keyspace,
+                    entries,
+                    Some(1),
+                    true,
+                );
+                sender
+                    .send(Some(IoWorkerTask::PersistUnits(units)))
+                    .unwrap();
+            }
+
+            // An oversized cross-peer barrier must remain one durable batch.
+            let mut barrier = PersistBatch::new();
+            for (peer, keyspace) in [(70, 0), (80, 1)] {
+                barrier.unclassified_writes().set_state(
+                    peer,
+                    peer * 10,
+                    keyspace,
+                    b"atomic",
+                    &vec![peer as u8; 400 * 1024],
+                );
+            }
+            engines.raft.apply(&barrier);
+            sender
+                .send(Some(IoWorkerTask::PersistUnits(build_persist_units(
+                    barrier, true,
+                ))))
+                .unwrap();
+            let mut tail = peer_migration_entry(1, false);
+            tail.data = vec![60; 200 * 1024].into();
+            expected_entries.push((60, tail.clone()));
+            sender
+                .send(Some(IoWorkerTask::PersistUnits(peer_migration_units(
+                    &engines.raft,
+                    60,
+                    600,
+                    0,
+                    vec![tail],
+                    Some(1),
+                    true,
+                ))))
+                .unwrap();
+            if send_stop {
+                sender.send(None).unwrap();
+            }
+            drop(sender);
+            worker.run();
+            assert_eq!(worker.pending.len(), 0);
+            let mut notified = Vec::new();
+            while let Ok((_, message)) = peer_receiver.try_recv() {
+                let PeerMsg::Persisted(ready) = *message else {
+                    panic!("unexpected IO worker notification");
+                };
+                notified.push(ready.peer_id);
+            }
+            assert_eq!(notified, [10, 20, 30, 40, 50, 60]);
+
+            // Read the physical WAL before reopen so live engine state cannot
+            // conceal an oversized co-batch or a partially persisted barrier.
+            let raft_dir = engines.raft.dir.clone();
+            let mut cfg = rfengine::RfEngineConfig::default();
+            cfg.wal_sync_dir = engines
+                .raft
+                .wal_sync_dir
+                .as_ref()
+                .unwrap()
+                .display()
+                .to_string();
+            assert_eq!(engines.raft.get_epoch_offset().0, epoch);
+            drop(worker);
+            engines.kv.close();
+            engines.raft.stop_worker(false);
+            drop(engines);
+            let wal_file = std::path::Path::new(&cfg.wal_sync_dir)
+                .join(format!("{}.wal", epoch as usize % cfg.epoch_rotate_len));
+            let mut iterator = rfengine::iterator::WalIterator::new_from_reader(
+                std::io::BufReader::new(std::fs::File::open(wal_file).unwrap()),
+                epoch,
+                0,
+            );
+            let mut batches = Vec::new();
+            iterator
+                .iterate_write_batch(|batch| {
+                    let mut peers: Vec<_> = batch.get_region_peer_map().into_values().collect();
+                    peers.sort_unstable();
+                    // Engine bootstrap records predate this workload.
+                    if peers.iter().all(|&peer| peer < 10) {
+                        return;
+                    }
+                    if batch.estimated_size() > LIMIT {
+                        assert!(peers == [50] || peers == [70, 80]);
+                    }
+                    batches.push(peers);
+                })
+                .unwrap();
+            assert_eq!(
+                batches,
+                [vec![10, 20], vec![30], vec![50], vec![70, 80], vec![60]]
+            );
+            let reopened =
+                rfengine::RfEngine::open(&raft_dir, &cfg, Some(dir.path()), None).unwrap();
+            for (peer, entry) in expected_entries {
+                assert_eq!(reopened.get_raft_entry(peer, 1), Some(entry));
+            }
+            for peer in [70, 80] {
+                assert_eq!(
+                    reopened.get_state(peer, b"atomic").unwrap().as_ref(),
+                    vec![peer as u8; 400 * 1024]
+                );
+            }
+            reopened.stop_worker(false);
+        }
     }
 
     fn assert_io_worker_metadata_barrier_batch_boundary(barrier_fits: bool) {
