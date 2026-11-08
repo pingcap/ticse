@@ -584,7 +584,8 @@ impl TenantStoreLimiter {
         }
         if let Some(shadow) = &mut state.raft_io_batch_shadow {
             let policy = &state.policy;
-            let safety = (state.managed && target).then(|| policy.raft_io_shadow_safety(pressure));
+            let safety =
+                (state.managed && target).then(|| policy.raft_io_shadow_safety(now, pressure));
             shadow.sample(now, safety, || {
                 policy.raft_io_shadow_load(now, pressure.min_rate)
             });
@@ -734,6 +735,19 @@ impl TenantStoreLimiter {
             ("wal_cuts", snapshot.wal_cuts as f64),
             ("wal_recoveries", snapshot.wal_recoveries as f64),
             ("wal_probe_recoveries", snapshot.wal_probe_recoveries as f64),
+            (
+                "wal_probe_validation_pending",
+                f64::from(snapshot.wal_probe_epoch.is_some()),
+            ),
+            (
+                "wal_probe_epoch",
+                snapshot.wal_probe_epoch.unwrap_or(0) as f64,
+            ),
+            (
+                "wal_nonbinding_releases",
+                snapshot.wal_nonbinding_releases as f64,
+            ),
+            ("wal_rate_binding", f64::from(snapshot.wal_rate_binding)),
             ("wal_steady_rotations", snapshot.wal_steady_rotations as f64),
             (
                 "wal_headroom_two_cuts",
