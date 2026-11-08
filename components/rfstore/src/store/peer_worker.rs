@@ -1417,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn test_store_prepare_merge_wake_loses_regular_tick_registration() {
+    fn test_store_prepare_merge_wake_restores_regular_ticks() {
         use api_version::ApiV2;
         use kvproto::raft_cmdpb::{AdminCmdType, RaftCmdRequest};
         use tikv_util::codec::bytes::encode_bytes;
@@ -1458,51 +1458,30 @@ mod tests {
             ColdPeerState::Regular
         );
         worker.apply_peer_tick_schedule_updates();
+        assert!(worker.cold_region_ticker.is_empty());
         assert_eq!(
             worker.append_peer_ticks_for_segment(&mut inboxes, regular_segment),
-            0
+            1
         );
+        inboxes.inboxes.clear();
 
-        // Model the outstanding Merge obligation. Each cold sweep refreshes the
-        // peer into TempRegular, but neither side of Inbox processing is Cold.
+        // Model an already-lost registration with an outstanding merge. A cold
+        // sweep must repair it even though the peer was non-Cold before the inbox.
         peer.peer_fsm.lock().unwrap().peer.pending_merge_state = Some(Default::default());
-        for _ in 0..3 {
-            worker.cold_region_ticker.tick_segment_idx =
-                worker.cold_region_ticker.region_segment_idx(1);
-            worker.cold_region_ticker.last_tick = Instant::now() - Duration::from_secs(600);
-            assert_eq!(worker.append_cold_region_ticks(&mut inboxes), Some(1));
-            for (_, mut inbox) in inboxes.inboxes.drain() {
-                inbox.process(&mut worker.ctx, &worker.apply_pool, &mut []);
-            }
-            worker.apply_peer_tick_schedule_updates();
-            assert_eq!(
-                peer.peer_fsm.lock().unwrap().peer.cold_state(),
-                ColdPeerState::TempRegular
-            );
-            assert_eq!(
-                worker.append_peer_ticks_for_segment(&mut inboxes, regular_segment),
-                0
-            );
-        }
-
-        // Disabling cold eligibility also leaves the stale registration intact.
-        worker.ctx.cfg.cold_region.policy = ColdRegionPolicy::Disabled;
-        worker.append_msg(&mut inboxes, 1, Box::new(PeerMsg::ColdRegionTick(0)));
+        worker.set_peer_tick_schedule(1, true);
+        worker.cold_region_ticker.tick_segment_idx =
+            worker.cold_region_ticker.region_segment_idx(1);
+        worker.cold_region_ticker.last_tick = Instant::now() - Duration::from_secs(600);
+        assert_eq!(worker.append_cold_region_ticks(&mut inboxes), Some(1));
         for (_, mut inbox) in inboxes.inboxes.drain() {
             inbox.process(&mut worker.ctx, &worker.apply_pool, &mut []);
         }
         worker.apply_peer_tick_schedule_updates();
         assert_eq!(
             peer.peer_fsm.lock().unwrap().peer.cold_state(),
-            ColdPeerState::Regular
+            ColdPeerState::TempRegular
         );
-        assert_eq!(
-            worker.append_peer_ticks_for_segment(&mut inboxes, regular_segment),
-            0
-        );
-
-        // Repairing registration alone restores the regular tick source.
-        worker.set_peer_tick_schedule(1, false);
+        assert!(worker.cold_region_ticker.is_empty());
         assert_eq!(
             worker.append_peer_ticks_for_segment(&mut inboxes, regular_segment),
             1

@@ -331,7 +331,7 @@ fn test_cold_read_index_timeout_lifecycle() {
 }
 
 #[test]
-fn test_store_prepare_merge_from_cold_leader() {
+fn test_store_prepare_merge_from_cold_leader_rolls_back_automatically() {
     // Keep the same leader while the post-PrepareMerge initial flush drains.
     let (cluster, nodes, routers) = new_cluster_with_election_timeout(Duration::from_secs(10));
     let mut client = cluster.new_client();
@@ -357,9 +357,6 @@ fn test_store_prepare_merge_from_cold_leader() {
     // Force the rollback obligation that a stale target would also produce.
     // PrepareMerge itself still passes the normal leader checks and applies.
     let _guard = FailpointGuard::new().cfg("on_schedule_merge_error", "return");
-    // Hold merge checks until initial-flush commit has reached every replica.
-    let setup_guard = FailpointGuard::new().cfg("on_check_merge_not_1001", "return");
-    assert!(source.get_peers().iter().all(|peer| peer.get_id() != 1001));
     let mut request = new_admin_request(
         source.get_id(),
         source.get_region_epoch(),
@@ -372,82 +369,21 @@ fn test_store_prepare_merge_from_cold_leader() {
         req: request,
         callback: Callback::write(Box::new(move |response| tx.send(response).unwrap())),
     });
-    let cold_sweep = || {
-        for &node in &nodes {
-            routers.lock().unwrap()[&node]
-                .send_peer_msg_for_test(source.get_id(), PeerMsg::ColdRegionTick(1));
-        }
-    };
-    // Drive inbox processing without supplying any regular Raft tick. Store
-    // proposals and initial-flush events also need a later inbox to drain Ready.
+    let response = rx.recv_timeout(STATE_WAIT_TIMEOUT).unwrap().response;
+    assert!(!response.get_header().has_error(), "{:?}", response);
+
+    // Regular ticks must publish the initial-flush commit and drive quorum
+    // rollback without any test-injected ticks or a replacement leader.
     wait_until(
         || {
-            cold_sweep();
-            match rx.try_recv() {
-                Ok(response) => {
-                    assert!(
-                        !response.response.get_header().has_error(),
-                        "{:?}",
-                        response
-                    );
-                    true
-                }
-                Err(mpsc::TryRecvError::Empty) => false,
-                Err(err) => panic!("PrepareMerge callback disconnected: {}", err),
-            }
+            source_states().iter().all(|state| {
+                state.get_state() == kvproto::raft_serverpb::PeerState::Normal
+                    && !state.has_merge_state()
+                    && state.get_region().get_region_epoch().get_version()
+                        > source.get_region_epoch().get_version() + 1
+            })
         },
-        "PrepareMerge accepted and applied on the leader",
-    );
-    // Publish the initial-flush commit to followers despite skip_bcast_commit.
-    // These finite ticks do not restore the missing periodic registration.
-    wait_until(
-        || {
-            cold_sweep();
-            let ready = source_states().iter().all(|state| state.has_merge_state())
-                && nodes.iter().all(|&node| {
-                    cluster
-                        .get_kvengine(node)
-                        .get_shard(source.get_id())
-                        .is_some_and(|shard| shard.get_initial_flushed())
-                });
-            if !ready {
-                leader_router.send_peer_msg_for_test(source.get_id(), PeerMsg::Tick);
-            }
-            ready
-        },
-        "PrepareMerge and initial flush applied on all three replicas",
-    );
-    // The Store query also waits behind the setup ticks' queued merge checks.
-    cold_peer_state(&leader_router, source.get_id());
-    drop(setup_guard);
-    // Repeated cold sweeps and follower rollback requests leave the leader
-    // TempRegular, with no regular tick available to check rollback quorum.
-    let observation_deadline = Instant::now() + ELECTION_TIMEOUT * 4;
-    while Instant::now() < observation_deadline {
-        for &node in &nodes {
-            routers.lock().unwrap()[&node]
-                .send_peer_msg_for_test(source.get_id(), PeerMsg::ColdRegionTick(1));
-        }
-        assert!(source_states().iter().all(|state| state.has_merge_state()));
-        thread::sleep(STATE_QUERY_INTERVAL);
-    }
-    assert_eq!(
-        cold_peer_state(&leader_router, source.get_id()),
-        Some(ColdPeerStateKind::TempRegular),
+        "automatic rollback on all three replicas",
     );
     assert_eq!(cluster.leader_of_region(source.get_id()), Some(leader));
-
-    // Deliver only the missing leader tick; the usual quorum path rolls back.
-    wait_until(
-        || {
-            leader_router.send_peer_msg_for_test(source.get_id(), PeerMsg::Tick);
-            source_states().iter().all(|state| !state.has_merge_state())
-        },
-        "rollback after ticking the source leader",
-    );
-    assert!(source_states().iter().all(|state| {
-        state.get_state() == kvproto::raft_serverpb::PeerState::Normal
-            && state.get_region().get_region_epoch().get_version()
-                > source.get_region_epoch().get_version() + 1
-    }));
 }
