@@ -426,12 +426,24 @@ currently limits `B`; a memory emergency retains its own reason. These epochs an
 caps are local feedback observations, not per-tenant or physical-batch IO timings.
 
 Allowlisted tenant metrics include pending and inflight bytes/requests, demand,
-membership, residency and time since the last wait. The bounded
+membership, residency and time since the last wait. The
+`oldest_pending_age_seconds` field measures the age of the current FIFO head;
+it is zero for an empty queue and does not include admitted inflight writes.
+The bounded
 `tikv_tenant_store_limiter_exit_state{keyspace,state}` series identifies bypass,
 fallback, residency/cooldown, memory growth, load, budget, eligibility, old-queue
 draining or observation. Each tracked tenant has one active state; an untracked
 allowlisted tenant has all states zero. These gauges refresh every 100 ms while
 managed or observing. The last-wait age is diagnostic, not an exit prerequisite.
+
+`tikv_tenant_store_limiter_wait_seconds` retains successful Store-only waits.
+It excludes requests that expire or are cancelled before acquiring permission.
+`tikv_tenant_store_limiter_acquire_seconds{outcome,keyspace}` additionally
+records every completed acquisition or dropped acquisition future, with bounded
+outcomes `granted`, `deadline`, `full` and `cancelled`. This measurement includes
+Region eligibility and mode handoff, so it is not interchangeable with the
+Store-only histogram. Its buckets cover the common 30-second request deadline.
+Keyspace labels use the existing allowlist; other keyspaces share `other`.
 
 Byte counters distinguish offered,
 granted, completed, refunded, retained and unknown work. Managed grants are

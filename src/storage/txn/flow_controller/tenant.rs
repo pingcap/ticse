@@ -57,6 +57,13 @@ lazy_static! {
         exponential_buckets(0.000_001, 2.0, 25).unwrap()
     )
     .unwrap();
+    static ref ACQUIRE_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_tenant_store_limiter_acquire_seconds",
+        "Store permission acquisition including Region eligibility and mode handoff, for all outcomes",
+        &["outcome", "keyspace"],
+        exponential_buckets(0.000_001, 2.0, 27).unwrap()
+    )
+    .unwrap();
     static ref EVENTS: IntCounterVec = register_int_counter_vec!(
         "tikv_tenant_store_limiter_events_total",
         "Control transitions and accounting outcomes",
@@ -650,6 +657,12 @@ impl TenantStoreLimiter {
                         tenant.as_ref().map_or(0.0, |t| t.pending_requests as f64),
                     ),
                     (
+                        "oldest_pending_age_seconds",
+                        tenant
+                            .as_ref()
+                            .map_or(0.0, |t| t.oldest_pending_age_seconds),
+                    ),
+                    (
                         "inflight_bytes",
                         tenant.as_ref().map_or(0.0, |t| t.inflight_bytes as f64),
                     ),
@@ -846,6 +859,29 @@ impl TenantStoreLimiter {
         region_ready: Instant,
         deadline: TiInstant,
     ) -> Result<StorePermit, TenantWaitError> {
+        let mut observation = AcquireObservation {
+            keyspace: self.label(keyspace),
+            started: Instant::now(),
+            outcome: "cancelled",
+        };
+        let result = self
+            .acquire_inner(keyspace, bytes, region_ready, deadline)
+            .await;
+        observation.outcome = match &result {
+            Ok(_) => "granted",
+            Err(TenantWaitError::Deadline) => "deadline",
+            Err(TenantWaitError::Full) => "full",
+        };
+        result
+    }
+
+    async fn acquire_inner(
+        self: &Arc<Self>,
+        keyspace: u32,
+        bytes: usize,
+        region_ready: Instant,
+        deadline: TiInstant,
+    ) -> Result<StorePermit, TenantWaitError> {
         let mut transition = None;
         let mut waited_transition = false;
         loop {
@@ -1007,6 +1043,23 @@ impl TenantStoreLimiter {
             EVENTS.with_label_values(&["pending_cancelled"]).inc();
         }
         self.work.notify_one();
+    }
+}
+
+// Successful waits alone censor requests that time out or whose future is
+// dropped. Observe acquisition once at every exit without changing WAIT's
+// existing successful Store-only measurement or the request's accounting owner.
+struct AcquireObservation<'a> {
+    keyspace: &'a str,
+    started: Instant,
+    outcome: &'static str,
+}
+
+impl Drop for AcquireObservation<'_> {
+    fn drop(&mut self) {
+        ACQUIRE_DURATION
+            .with_label_values(&[self.outcome, self.keyspace])
+            .observe(self.started.elapsed().as_secs_f64());
     }
 }
 

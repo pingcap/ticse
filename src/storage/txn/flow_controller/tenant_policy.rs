@@ -172,6 +172,8 @@ pub struct TenantSnapshot {
     pub limited: bool,
     pub pending_bytes: usize,
     pub pending_requests: usize,
+    /// Age of the FIFO head, zero when no request is waiting for permission.
+    pub oldest_pending_age_seconds: f64,
     pub offered_rate: f64,
     pub granted_rate: f64,
     pub residency_seconds: f64,
@@ -1805,6 +1807,10 @@ impl Policy {
             limited: tenant.limited,
             pending_bytes: tenant.pending_bytes,
             pending_requests: tenant.queue.len(),
+            oldest_pending_age_seconds: tenant.queue.front().map_or(0.0, |head| {
+                now.saturating_duration_since(head.enqueued_at)
+                    .as_secs_f64()
+            }),
             offered_rate: rates.offered(),
             granted_rate: rates.granted_short.max(rates.granted_long),
             residency_seconds: if tenant.limited {

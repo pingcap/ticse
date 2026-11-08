@@ -21,6 +21,42 @@ fn policy_at(now: Instant) -> Policy {
     Policy::new(Duration::from_millis(20), 1 << 20, now)
 }
 
+#[test]
+fn test_pending_age_follows_fifo_head_after_cancellation_and_grant() {
+    let origin = Instant::now();
+    let mut policy = policy_at(origin);
+    let first = policy.enqueue(1, 100, origin).unwrap();
+    let second = policy
+        .enqueue(1, 200, origin + Duration::from_secs(2))
+        .unwrap();
+    let now = origin + Duration::from_secs(3);
+    assert_eq!(
+        policy
+            .tenant_snapshot(1, now)
+            .unwrap()
+            .oldest_pending_age_seconds,
+        3.0
+    );
+    assert!(policy.cancel_pending(first, now));
+    assert_eq!(
+        policy
+            .tenant_snapshot(1, now)
+            .unwrap()
+            .oldest_pending_age_seconds,
+        1.0
+    );
+    let grants = policy.tick(now, sample(now, 0, f64::INFINITY), true);
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].id, second);
+    let snapshot = policy.tenant_snapshot(1, now).unwrap();
+    assert_eq!(snapshot.oldest_pending_age_seconds, 0.0);
+    assert_eq!(snapshot.inflight_bytes, 200);
+    for grant in grants {
+        policy.complete(grant, now);
+    }
+    assert!(policy.drained());
+}
+
 fn record_grants(policy: &mut Policy, keyspace: u32, bytes: usize, now: Instant) {
     policy.record_offered(keyspace, bytes, now);
     policy.record_observed(keyspace, bytes, now);

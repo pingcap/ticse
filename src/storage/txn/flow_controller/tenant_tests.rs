@@ -28,6 +28,64 @@ fn deadline() -> TiInstant {
     Deadline::from_now(Duration::from_secs(60)).inner()
 }
 
+#[tokio::test]
+async fn test_acquisition_metrics_include_deadline_full_and_cancelled_requests() {
+    let keyspace = 91_019;
+    let label = keyspace.to_string();
+    let store = Arc::new(StoreLimiter::new(limiter_options()));
+    store.update_usage(&kvengine::ShardTag::default(), 0, || None);
+    let controller = TenantStoreLimiter::new(
+        store,
+        "enforce",
+        Duration::from_millis(5),
+        1 << 20,
+        &[keyspace],
+    );
+    let count = |outcome| {
+        ACQUIRE_DURATION
+            .with_label_values(&[outcome, &label])
+            .get_sample_count()
+    };
+    assert_eq!(count("granted"), 0);
+    let permit = controller
+        .acquire(keyspace, 32, Instant::now(), deadline())
+        .await
+        .unwrap();
+    assert_eq!(count("granted"), 1);
+    drop(permit);
+
+    let result = controller
+        .acquire(
+            keyspace,
+            32,
+            Instant::now(),
+            TiInstant::now_coarse() - Duration::from_secs(1),
+        )
+        .await;
+    assert!(matches!(result, Err(TenantWaitError::Deadline)));
+    assert_eq!(count("deadline"), 1);
+
+    let result = controller
+        .acquire(keyspace, 1 << 21, Instant::now(), deadline())
+        .await;
+    assert!(matches!(result, Err(TenantWaitError::Full)));
+    assert_eq!(count("full"), 1);
+
+    let mut request = Box::pin(controller.acquire(
+        keyspace,
+        32,
+        Instant::now() + Duration::from_secs(10),
+        deadline(),
+    ));
+    assert!(poll!(request.as_mut()).is_pending());
+    assert_eq!(count("cancelled"), 0);
+    drop(request);
+    assert_eq!(count("cancelled"), 1);
+    assert_eq!(count("granted"), 1);
+    assert!(controller.state.lock().policy.drained());
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+}
+
 fn new_wal_engine() -> (tempfile::TempDir, rfengine::RfEngine) {
     let directory = tempfile::tempdir().unwrap();
     let mut config = rfengine::RfEngineConfig::default();
