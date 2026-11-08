@@ -38,6 +38,7 @@ const GROWTH_RATE_FACTOR: f64 = 0.85;
 const RECOVERY_RATE_FACTOR: f64 = 1.1;
 const WAL_RATE_FACTOR: f64 = 0.95;
 const WAL_RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
+const WAL_RECOVERY_DEMAND_RATIO: f64 = 0.9;
 const RAFT_IO_DOMINANT_SHARE: f64 = 0.8;
 const RAFT_IO_COHORT_OUTSIDE_LOAD_RATIO: f64 = 0.5;
 
@@ -145,6 +146,12 @@ pub struct Snapshot {
     pub wal_probe_epoch: Option<u32>,
     pub wal_nonbinding_releases: u64,
     pub wal_rate_binding: bool,
+    /// Five-second demand plus queued bytes amortized over that window.
+    pub wal_recovery_demand_rate: f64,
+    /// Whether the latest recovery observation found enough limited demand.
+    pub wal_recovery_has_demand: bool,
+    /// A lower memory or latency cap prevents testing a higher WAL rate.
+    pub wal_recovery_blocked_by_other_cap: bool,
     /// Whether WAL headroom alone closes the backend recovery gate.
     pub backend_recovery_wal_gate_blocked: bool,
     pub backend_ready_rate_control_enabled: bool,
@@ -439,6 +446,9 @@ pub struct Policy {
     wal_headroom_two_cuts: u64,
     wal_low_headroom_cuts: u64,
     wal_nonbinding_releases: u64,
+    wal_recovery_demand_rate: f64,
+    wal_recovery_has_demand: bool,
+    wal_recovery_blocked_by_other_cap: bool,
     backend_observation: Option<BackendObservation>,
     backend_feedback: BackendFeedback,
     backend_ready_rate_control_enabled: bool,
@@ -520,6 +530,9 @@ impl Policy {
             wal_headroom_two_cuts: 0,
             wal_low_headroom_cuts: 0,
             wal_nonbinding_releases: 0,
+            wal_recovery_demand_rate: 0.0,
+            wal_recovery_has_demand: false,
+            wal_recovery_blocked_by_other_cap: false,
             backend_observation: None,
             backend_feedback: BackendFeedback::new(now),
             backend_ready_rate_control_enabled: true,
@@ -747,6 +760,9 @@ impl Policy {
         self.wal_healthy_since = None;
         self.wal_idle_since = None;
         self.wal_probe_epoch = None;
+        self.wal_recovery_demand_rate = 0.0;
+        self.wal_recovery_has_demand = false;
+        self.wal_recovery_blocked_by_other_cap = false;
         self.wal_last_recovery = now;
         self.wal_last_cut = now;
         // Recompute the effective budget before the next possible grant.
@@ -1150,6 +1166,9 @@ impl Policy {
             self.wal_healthy_since = None;
             self.wal_idle_since = None;
             self.wal_probe_epoch = None;
+            self.wal_recovery_demand_rate = 0.0;
+            self.wal_recovery_has_demand = false;
+            self.wal_recovery_blocked_by_other_cap = false;
             return;
         };
         if self
@@ -1172,7 +1191,25 @@ impl Policy {
         }
         let headroom = wal.reuse_headroom();
         let wal_is_binding = self.wal_rate_limit <= self.memory_rate
-            && self.wal_rate_limit <= pressure.rate.min(self.growth_rate_limit);
+            && self.wal_rate_limit <= pressure.rate.min(self.growth_rate_limit)
+            && self.wal_rate_limit <= self.effective_raft_io_rate_limit()
+            && (!self.backend_rate_control_active()
+                || self.wal_rate_limit <= self.backend_feedback.rate);
+        // Reclaiming an old WAL does not prove that input needs a higher cap.
+        // Use the full healthy window, rather than a short grant burst. Queued
+        // bytes retain demand when the existing cap backpressures clients.
+        let (offered, granted) = self.tenants.values().fold((0.0, 0.0), |(o, g), tenant| {
+            let rates = tenant.rates(tick);
+            (o + rates.offered_long, g + rates.granted_long)
+        });
+        self.wal_recovery_demand_rate =
+            offered.max(granted) + self.pending_bytes as f64 / HEALTHY_WINDOW.as_secs_f64();
+        self.wal_recovery_has_demand = self
+            .tenants
+            .values()
+            .any(|tenant| tenant.limited && !tenant.queue.is_empty())
+            && self.wal_recovery_demand_rate >= self.wal_rate_limit * WAL_RECOVERY_DEMAND_RATIO;
+        self.wal_recovery_blocked_by_other_cap = self.wal_rate_limit.is_finite() && !wal_is_binding;
         if headroom <= 2 {
             self.wal_healthy_since = None;
             self.wal_idle_since = None;
@@ -1257,6 +1294,8 @@ impl Policy {
         {
             self.wal_rate_limit = f64::INFINITY;
             self.wal_probe_epoch = None;
+            self.wal_recovery_has_demand = false;
+            self.wal_recovery_blocked_by_other_cap = false;
             self.wal_nonbinding_releases += 1;
             self.wal_recoveries += 1;
         } else {
@@ -1267,15 +1306,8 @@ impl Policy {
             // progress ties recovery to a future rotation. Limited demand may
             // probe without that new epoch, but memory protection must not be
             // the reason those requests are queued.
-            let caught_up_probe = wal.pending_compaction_wals() == 0
-                && self.wal_probe_epoch.is_none()
-                && self
-                    .tenants
-                    .values()
-                    .any(|tenant| tenant.limited && !tenant.queue.is_empty())
-                && wal_is_binding
-                && !self.global_fallback
-                && self.emergency_reason(pressure, now).is_none();
+            let caught_up_probe =
+                wal.pending_compaction_wals() == 0 && self.wal_probe_epoch.is_none();
             // Compaction progress can justify a step sooner. A clock-only
             // probe must observe the previous step for a full healthy window;
             // a briefly caught-up WAL must not undo several cuts in seconds.
@@ -1285,6 +1317,10 @@ impl Policy {
                 HEALTHY_WINDOW
             };
             if (compaction_credit || caught_up_probe)
+                && self.wal_recovery_has_demand
+                && wal_is_binding
+                && !self.global_fallback
+                && self.emergency_reason(pressure, now).is_none()
                 && now.saturating_duration_since(self.wal_last_recovery) >= recovery_interval
             {
                 // One bounded step consumes any new compaction credit and the
@@ -1730,6 +1766,9 @@ impl Policy {
             wal_probe_epoch: self.wal_probe_epoch,
             wal_nonbinding_releases: self.wal_nonbinding_releases,
             wal_rate_binding: self.reason == "wal_compaction" && self.wal_rate_limit.is_finite(),
+            wal_recovery_demand_rate: self.wal_recovery_demand_rate,
+            wal_recovery_has_demand: self.wal_recovery_has_demand,
+            wal_recovery_blocked_by_other_cap: self.wal_recovery_blocked_by_other_cap,
             backend_recovery_wal_gate_blocked: !self.backend_wal_recovery_allowed(),
             backend_ready_rate_control_enabled: self.backend_ready_rate_control_enabled,
             raft_io_rate_control_enabled: self.raft_io_rate_control_enabled,
@@ -2911,6 +2950,82 @@ mod wal_tests {
         policy.tick(time, pressure(time, f64::INFINITY, 500), false);
         assert_eq!(policy.snapshot().wal_rate_limit, cap);
         assert_eq!(policy.snapshot().wal_recoveries, 2);
+    }
+
+    #[test]
+    fn test_wal_compaction_progress_without_limited_demand_keeps_the_cap() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.set_wal_pressure(Some(wal(12, 10)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), false);
+        let cap = policy.snapshot().wal_rate_limit;
+        for second in 1..=30 {
+            let time = now + Duration::from_secs(second);
+            // Demand is above the release threshold but below the cap. New
+            // compaction credits must not turn unused capacity into growth.
+            record(&mut policy, 1, 600, time);
+            let epoch = 13 + second as u32 / 7;
+            policy.set_wal_pressure(Some(wal(epoch, epoch - 1)));
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+            assert_eq!(policy.snapshot().wal_rate_limit, cap);
+            assert_eq!(policy.snapshot().wal_recoveries, 0);
+            assert!(!policy.snapshot().wal_recovery_has_demand);
+        }
+    }
+
+    #[test]
+    fn test_wal_short_demand_spike_does_not_recover_an_underused_cap() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.enqueue(1, 1000, now).unwrap();
+        policy.set_wal_pressure(Some(wal(12, 10)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), false);
+        let cap = policy.snapshot().wal_rate_limit;
+        for second in 1..=15 {
+            let time = now + Duration::from_secs(second);
+            record(&mut policy, 1, 500, time);
+            if second == 7 {
+                policy.record_offered(1, 500, time);
+            }
+            let epoch = 13 + second as u32 / 3;
+            policy.set_wal_pressure(Some(wal(epoch, epoch - 1)));
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+            assert_eq!(policy.snapshot().wal_rate_limit, cap);
+            assert_eq!(policy.snapshot().wal_recoveries, 0);
+            assert_eq!(policy.snapshot().pending_requests, 1);
+        }
+    }
+
+    #[test]
+    fn test_wal_recovery_waits_for_a_lower_latency_cap_to_release() {
+        for raft_io in [false, true] {
+            let (mut policy, now) = caught_up_with_pending(Instant::now());
+            if raft_io {
+                policy.raft_io_rate_control_enabled = true;
+                policy.backend_ready_rate_control_enabled = false;
+                policy.set_raft_io_rate_limit(500.0);
+            } else {
+                policy.backend_feedback.rate = 500.0;
+            }
+            let cap = policy.snapshot().wal_rate_limit;
+            policy.set_wal_pressure(Some(wal(14, 13)));
+            for second in 1..=8 {
+                let time = now + Duration::from_secs(second);
+                policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+                assert_eq!(policy.snapshot().wal_rate_limit, cap);
+                assert_eq!(policy.snapshot().wal_recoveries, 1);
+                assert!(policy.snapshot().wal_recovery_has_demand);
+                assert!(policy.snapshot().wal_recovery_blocked_by_other_cap);
+            }
+            if raft_io {
+                policy.set_raft_io_rate_limit(f64::INFINITY);
+            } else {
+                policy.backend_feedback.rate = f64::INFINITY;
+            }
+            let time = now + Duration::from_secs(9);
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+            assert_eq!(policy.snapshot().wal_rate_limit, cap / WAL_RATE_FACTOR);
+            assert_eq!(policy.snapshot().wal_recoveries, 2);
+            assert!(!policy.snapshot().wal_recovery_blocked_by_other_cap);
+        }
     }
 
     #[test]

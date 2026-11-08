@@ -752,6 +752,18 @@ impl TenantStoreLimiter {
                 snapshot.wal_nonbinding_releases as f64,
             ),
             ("wal_rate_binding", f64::from(snapshot.wal_rate_binding)),
+            (
+                "wal_recovery_demand_rate_bytes",
+                snapshot.wal_recovery_demand_rate,
+            ),
+            (
+                "wal_recovery_has_demand",
+                f64::from(snapshot.wal_recovery_has_demand),
+            ),
+            (
+                "wal_recovery_blocked_by_other_cap",
+                f64::from(snapshot.wal_recovery_blocked_by_other_cap),
+            ),
             ("wal_steady_rotations", snapshot.wal_steady_rotations as f64),
             (
                 "wal_headroom_two_cuts",
