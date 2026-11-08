@@ -583,14 +583,18 @@ impl TenantStoreLimiter {
             self.changed.notify_waiters();
         }
         if let Some(shadow) = &mut state.raft_io_batch_shadow {
-            let policy = &state.policy;
-            let safety =
-                (state.managed && target).then(|| policy.raft_io_shadow_safety(now, pressure));
-            shadow.sample(now, safety, || {
-                policy.raft_io_shadow_load(now, pressure.min_rate)
-            });
-            if state.managed && target && policy.raft_io_rate_control_enabled() {
-                state.policy.set_raft_io_rate_limit(shadow.cap());
+            let observing = state.managed && target;
+            // drive also runs for every request. WAL nonbinding evidence
+            // scans tenant demand, so build it only at the sampling cadence.
+            if !observing || shadow.sample_due(now) {
+                let policy = &state.policy;
+                let safety = observing.then(|| policy.raft_io_shadow_safety(now, pressure));
+                shadow.sample(now, safety, || {
+                    policy.raft_io_shadow_load(now, pressure.min_rate)
+                });
+                if observing && policy.raft_io_rate_control_enabled() {
+                    state.policy.set_raft_io_rate_limit(shadow.cap());
+                }
             }
         }
         if now.duration_since(state.last_metrics) >= Duration::from_millis(100) {

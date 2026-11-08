@@ -557,11 +557,18 @@ impl Shadow {
         self.publish_decisions();
     }
 
+    /// Lets callers defer tenant scans until the next observation is due.
+    /// Mode handoffs must still call `sample` with `None` between observations.
+    pub fn sample_due(&self, now: Instant) -> bool {
+        self.last_sample
+            .is_none_or(|last| now.saturating_duration_since(last) >= POLL_INTERVAL)
+    }
+
     pub fn sample(&mut self, now: Instant, safety: Option<Safety>, load: impl FnOnce() -> Load) {
         let elapsed = self
             .last_sample
             .map(|last| now.saturating_duration_since(last));
-        if elapsed.is_some_and(|elapsed| elapsed < POLL_INTERVAL) {
+        if !self.sample_due(now) {
             // A mode handoff invalidates the window even between polls.
             self.context.invalid |= safety.is_none();
             return;
@@ -829,6 +836,21 @@ fn seconds(duration: Option<Duration>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sample_due_preserves_handoff_invalidation_between_polls() {
+        let mut shadow = Shadow::new(Arc::default());
+        let now = Instant::now();
+        assert!(shadow.sample_due(now));
+        shadow.sample(now, None, || unreachable!());
+        shadow.context.invalid = false;
+        let early = now + POLL_INTERVAL - Duration::from_millis(1);
+        assert!(!shadow.sample_due(early));
+        shadow.sample(early, None, || unreachable!());
+        assert!(shadow.context.invalid);
+        assert_eq!(shadow.last_sample, Some(now));
+        assert!(shadow.sample_due(now + POLL_INTERVAL));
+    }
 
     fn mixed_load() -> Load {
         Load {
