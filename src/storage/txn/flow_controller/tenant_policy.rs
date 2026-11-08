@@ -1042,10 +1042,17 @@ impl Policy {
     }
 
     fn wal_low_demand(&self, now: Instant) -> bool {
+        // A lower cap can hide demand for WAL capacity. Releasing behind that
+        // cap would let the next warning reseed from already-limited grants.
+        let effective_rate = self
+            .wal_rate_limit
+            .min(self.memory_rate)
+            .min(self.backend_feedback.rate)
+            .min(self.effective_raft_io_rate_limit());
         let outstanding = self.pending_bytes as f64 + self.inflight_bytes as f64;
         self.balance >= 0.0
-            && self.demand_rate(self.window_tick(now)) < self.wal_rate_limit * 0.5
-            && outstanding < self.wal_rate_limit * HEALTHY_WINDOW.as_secs_f64() * 0.5
+            && self.demand_rate(self.window_tick(now)) < effective_rate * 0.5
+            && outstanding < effective_rate * HEALTHY_WINDOW.as_secs_f64() * 0.5
     }
 
     fn demand_rate(&self, tick: u64) -> f64 {
@@ -2970,6 +2977,35 @@ mod wal_tests {
             assert_eq!(policy.snapshot().wal_recoveries, 0);
             assert!(!policy.snapshot().wal_recovery_has_demand);
         }
+    }
+
+    #[test]
+    fn test_wal_lower_io_cap_does_not_make_busy_demand_look_idle() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.set_wal_pressure(Some(wal(12, 10)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), false);
+        let cap = policy.snapshot().wal_rate_limit;
+        policy.raft_io_rate_control_enabled = true;
+        policy.backend_ready_rate_control_enabled = false;
+        policy.set_raft_io_rate_limit(100.0);
+        policy.set_wal_pressure(Some(wal(13, 12)));
+        for second in 1..=20 {
+            let time = now + Duration::from_secs(second);
+            // This flow uses the IO budget. Its lower grants are not evidence
+            // that WAL demand disappeared or that a new low seed is safe.
+            record(&mut policy, 1, 100, time);
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+            assert_eq!(policy.snapshot().wal_rate_limit, cap);
+            assert_eq!(policy.snapshot().wal_nonbinding_releases, 0);
+        }
+        for second in 21..=40 {
+            let time = now + Duration::from_secs(second);
+            record(&mut policy, 1, 1, time);
+            policy.tick(time, pressure(time, f64::INFINITY, 500), false);
+        }
+        assert!(policy.snapshot().wal_rate_limit.is_infinite());
+        assert_eq!(policy.snapshot().wal_nonbinding_releases, 1);
+        assert_eq!(policy.snapshot().total_rate, 100.0);
     }
 
     #[test]
