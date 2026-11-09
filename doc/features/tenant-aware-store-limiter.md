@@ -320,7 +320,10 @@ After ten healthy seconds, the controller can remove the cap if the queue is
 empty and either the memory budget is already as low or offered demand is
 below 90% of the Raft IO cap. Otherwise it probes a 5% increase when the Raft IO
 cap is binding and WAL probe eligibility permits a higher effective budget.
-Idle release is not a capacity probe and bypasses the WAL gate. Three new bad windows roll back the probe, with cuts spaced by
+Idle release is not a capacity probe and bypasses the WAL gate. A healthy small-write stream below the Store
+minimum byte rate still qualifies for idle release of a finite cap. It must
+still supply healthy physical-batch evidence and have no queued admission work;
+low demand alone is not evidence of healthy IO. Three new bad windows roll back the probe, with cuts spaced by
 at least five seconds and another probe held back for 20 seconds.
 
 ## Bounds, observability and limitations

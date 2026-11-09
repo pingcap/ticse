@@ -62,7 +62,7 @@ pub(super) struct Load {
     /// Whether local prepared writes are still waiting for admission.
     pub queued: bool,
     pub bypass_budget: f64,
-    /// The independent memory and WAL ceiling before applying the IO cap.
+    /// The independent memory ceiling before applying the IO cap.
     pub safety_rate: f64,
     /// Whether WAL reuse margin permits a performance-cap increase.
     pub recovery_allowed: bool,
@@ -440,7 +440,11 @@ impl Decisions {
         }
 
         self.bad = 0;
-        if !evidence.healthy || (!load.queued && load.demand <= load.min_rate) {
+        // A small foreground stream can still prove that a finite cap is idle.
+        // The demand floor prevents unnecessary capacity probes, not release.
+        if !evidence.healthy
+            || (self.cap.is_infinite() && !load.queued && load.demand <= load.min_rate)
+        {
             self.healthy = 0;
             return if evidence.overloaded {
                 "no_competition"
@@ -1522,6 +1526,67 @@ mod tests {
             );
             assert_eq!(decisions.cap.is_infinite(), memory_binding);
         }
+    }
+
+    #[test]
+    fn test_small_write_demand_releases_idle_cap_without_a_capacity_probe() {
+        let mut decisions = Decisions::default();
+        decisions.cap = 90.0;
+        decisions.anchor = Some(100.0);
+        let mut load = mixed_load();
+        load.demand = load.min_rate * 0.5;
+        load.queued = false;
+        load.recovery_allowed = false;
+        for second in 1..HEALTHY_SECONDS {
+            decide(&mut decisions, second, &load, healthy());
+            assert_eq!(decisions.cap, 90.0);
+        }
+        assert_eq!(
+            decide(&mut decisions, HEALTHY_SECONDS, &load, healthy()),
+            "would_release"
+        );
+        assert!(decisions.cap.is_infinite());
+        assert!(decisions.probe_from.is_none());
+    }
+
+    #[test]
+    fn test_small_write_demand_with_backlog_does_not_release_cap() {
+        let mut decisions = Decisions::default();
+        decisions.cap = 90.0;
+        decisions.anchor = Some(100.0);
+        let mut load = mixed_load();
+        load.demand = load.min_rate * 0.5;
+        load.queued = true;
+        load.recovery_allowed = false;
+        let mut reason = "";
+        for second in 1..=HEALTHY_SECONDS {
+            reason = decide(&mut decisions, second, &load, healthy());
+        }
+        assert_eq!(reason, "wal_recovery_blocked");
+        assert_eq!(decisions.cap, 90.0);
+    }
+
+    #[test]
+    fn test_small_write_demand_without_healthy_io_does_not_release_cap() {
+        let mut decisions = Decisions::default();
+        decisions.cap = 90.0;
+        decisions.anchor = Some(100.0);
+        let mut load = mixed_load();
+        load.demand = load.min_rate * 0.5;
+        load.queued = false;
+        for second in 1..=HEALTHY_SECONDS * 2 {
+            decide(
+                &mut decisions,
+                second,
+                &load,
+                Evidence {
+                    healthy: false,
+                    ..healthy()
+                },
+            );
+        }
+        assert_eq!(decisions.cap, 90.0);
+        assert_eq!(decisions.healthy, 0);
     }
 
     #[test]
