@@ -16,6 +16,7 @@
 mod util;
 mod check_txn_status;
 mod commit;
+mod custom_log_validation;
 mod extra_cf_differential;
 mod extra_cf_encoding;
 pub mod helper;

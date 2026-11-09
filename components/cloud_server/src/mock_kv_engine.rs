@@ -83,8 +83,8 @@ impl TestApplier {
         Self { applier, apply_ctx }
     }
 
-    fn write_data(&mut self, mut data: WriteData) {
-        let req = modifies_to_requests(&Context::default(), &mut data);
+    fn write_data(&mut self, mut data: WriteData) -> tikv_kv::Result<()> {
+        let req = modifies_to_requests(&Context::default(), &mut data)?;
         self.apply_ctx.exec_log_index += 1;
         let custom_log = CustomRaftLog::new_from_data(req.get_data());
         self.applier
@@ -95,6 +95,7 @@ impl TestApplier {
                 None,
             )
             .unwrap();
+        Ok(())
     }
 }
 
@@ -105,8 +106,7 @@ impl Runnable for Runner {
         match t {
             Task::Write(modifies, cb) => {
                 let mut applier = self.applier.lock().unwrap();
-                applier.write_data(modifies);
-                cb(Ok(()));
+                cb(applier.write_data(modifies));
             }
             Task::Snapshot(sender) => {
                 let _ = sender.send(RegionSnapshot::from_snapshot(

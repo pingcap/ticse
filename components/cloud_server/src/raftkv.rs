@@ -1,6 +1,8 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod txn_log;
+
 use std::{
     borrow::Cow,
     cell::UnsafeCell,
@@ -440,18 +442,28 @@ impl Engine for RaftKv {
             })();
         }
 
-        let req = modifies_to_requests(ctx, &mut batch);
+        let mut cmd = RaftCmdRequest::default();
+        if res.is_ok() {
+            match modifies_to_requests(ctx, &mut batch) {
+                Ok(req) => cmd.set_custom_request(req),
+                Err(err) => {
+                    error!("failed to encode transaction custom log before proposal";
+                        "region_id" => ctx.get_region_id(), "err" => %err);
+                    res = Err(err.into());
+                }
+            }
+        }
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
         if txn_extra.one_pc {
             header.set_flags(WriteBatchFlags::ONE_PC.bits());
         }
 
-        let mut cmd = RaftCmdRequest::default();
         cmd.set_header(header);
-        cmd.set_custom_request(req);
 
-        self.schedule_txn_extra(txn_extra);
+        if res.is_ok() {
+            self.schedule_txn_extra(txn_extra);
+        }
 
         let trace_ctx = TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
 
@@ -820,16 +832,19 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 ///
 /// Heartbeat
 /// modify::put cf_lock(optimistc or pessimistic)
-pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomRequest {
+pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> Result<CustomRequest> {
+    fail_point!("custom_log_encode_error", |_| Err(txn_log::invalid(
+        "injected encoding error"
+    )));
     let builder = &mut rlog::CustomBuilder::new();
     let modifies = std::mem::take(&mut data.modifies);
     let shared_lock_lifecycle = data.extra.shared_lock_lifecycle;
     if let Some(txn_file) = data.txn_file.take() {
         builder.set_txn_file(&txn_file.txn_file_ref);
-        return builder.build();
+        return Ok(builder.build());
     }
     if data.extra.one_pc {
-        build_one_pc(builder, modifies);
+        build_one_pc(builder, modifies)?;
     } else {
         match data.extra.req_type {
             ReqType::PessimisticLock => build_pessimistic_lock(builder, modifies),
@@ -847,9 +862,9 @@ pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomReque
             ReqType::ResolveLock => build_resolve_lock(builder, modifies, shared_lock_lifecycle),
             ReqType::Heartbeat => build_heartbeat(builder, modifies, shared_lock_lifecycle),
             ReqType::Noop => unreachable!("modifies: {:?}", modifies),
-        }
+        }?;
     }
-    builder.build()
+    Ok(builder.build())
 }
 
 fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
@@ -935,25 +950,28 @@ fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>
     }
 }
 
-fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) -> Result<()> {
     builder.set_type(rlog::CustomRaftLogType::PessimisticLock);
     for m in modifies {
         match m {
             Modify::PessimisticLock(key, lock) => {
                 let raw_key = key.into_raw().unwrap();
                 let val = lock.into_lock().to_bytes();
+                txn_log::check_entry_len(raw_key.len(), val.len())?;
                 builder.append_lock(&raw_key, &val);
             }
             Modify::Put(CF_LOCK, key, val) => {
                 let raw_key = key.into_raw().unwrap();
+                txn_log::check_entry_len(raw_key.len(), val.len())?;
                 builder.append_lock(&raw_key, &val);
             }
             _ => unreachable!("unexpected modify: {:?}", m),
         }
     }
+    Ok(())
 }
 
-fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
+fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) -> Result<()> {
     builder.set_type(rlog::CustomRaftLogType::Prewrite);
 
     let mut default_vals = modifies
@@ -972,36 +990,36 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
             Modify::Put(CF_LOCK, key, mut val) => {
                 let raw_key = key.into_raw().unwrap();
                 if let Some(default_val) = default_vals.remove(&raw_key) {
-                    let mut lock = match txn_types::parse_lock(&val).unwrap() {
-                        tikv_util::Either::Left(lock) => lock,
-                        tikv_util::Either::Right(_) => {
-                            panic!(
-                                "unexpected shared-lock wrapper in prewrite lock value for key {:?}; shared-lock prewrite should not carry default CF payload",
-                                raw_key
-                            );
-                        }
-                    };
+                    let (mut lock, _) = txn_types::Lock::parse_with_value_ref_checked(&val)
+                        .map_err(|_| txn_log::invalid("invalid ordinary lock"))?;
                     lock.short_value = Some(default_val);
                     val = lock.to_bytes();
+                } else if txn_types::decode_lock_type(&val)
+                    .map_err(|_| txn_log::invalid("invalid lock type"))?
+                    != LockType::Shared
+                {
+                    txn_types::Lock::parse_with_value_ref_checked(&val)
+                        .map_err(|_| txn_log::invalid("invalid ordinary lock"))?;
                 }
+                txn_log::check_entry_len(raw_key.len(), val.len())?;
                 builder.append_lock(&raw_key, &val);
             }
             Modify::Put(CF_DEFAULT, ..) => {}
             _ => unreachable!("unexpected modify {:?}", m),
         }
     }
+    Ok(())
 }
 
-// Append the legacy compact per-key commit entries. A top-level `Commit` log
-// and a top-level `ResolveLock` log both reuse this exact sub-entry encoding
-// for real committed writes, so apply sees the same `Commit { key, commit_ts }`
-// item format in both cases.
-fn append_compact_commit_entries(builder: &mut CustomBuilder, modifies: &[Modify]) {
+// Append the compact Commit payloads. ResolveLock uses the same payload
+// format with a per-record tag in append_commit_or_rollback_entries.
+fn append_compact_commit_entries(builder: &mut CustomBuilder, modifies: &[Modify]) -> Result<()> {
     for modify in modifies {
         match modify {
             Modify::Put(CF_WRITE, key, _) => {
                 let commit_ts = key.decode_ts().unwrap();
                 let raw_key = key.to_raw().unwrap();
+                txn_log::check_entry_len(raw_key.len(), 0)?;
                 builder.append_commit(&raw_key, commit_ts.into_inner());
                 // value will be fetched during applying.
             }
@@ -1011,12 +1029,17 @@ fn append_compact_commit_entries(builder: &mut CustomBuilder, modifies: &[Modify
             _ => unreachable!("unexpected modify: {:?}", modify),
         }
     }
+    Ok(())
 }
 
-fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_lock_lifecycle: bool) {
+fn build_commit(
+    builder: &mut CustomBuilder,
+    modifies: Vec<Modify>,
+    shared_lock_lifecycle: bool,
+) -> Result<()> {
     if shared_lock_lifecycle {
         build_shared_lock_modifies(builder, modifies);
-        return;
+        return Ok(());
     }
 
     // In the legacy compact `Commit` format, only `Put(CF_WRITE)` is persisted.
@@ -1025,10 +1048,11 @@ fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_lock_
     // operation.
     //
     builder.set_type(rlog::CustomRaftLogType::Commit);
-    append_compact_commit_entries(builder, &modifies);
+    append_compact_commit_entries(builder, &modifies)?;
+    Ok(())
 }
 
-fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
+fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) -> Result<()> {
     builder.set_type(rlog::CustomRaftLogType::OnePc);
 
     let deleted_lock = modifies
@@ -1059,7 +1083,8 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
                 let key = key.truncate_ts().unwrap();
                 let del_lock = deleted_lock.contains(&key);
                 let raw_key = key.into_raw().unwrap();
-                let write = WriteRef::parse(&val).unwrap();
+                let write =
+                    WriteRef::parse_checked(&val).map_err(|_| txn_log::invalid("invalid write"))?;
                 let mut value = vec![];
                 if write.write_type == WriteType::Put {
                     value = default_vals
@@ -1068,22 +1093,24 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
                 }
                 let is_extra = write.write_type == WriteType::Lock;
                 let start_ts = write.start_ts.into_inner();
+                txn_log::check_entry_len(raw_key.len(), value.len())?;
                 builder.append_one_pc(&raw_key, &value, is_extra, del_lock, start_ts, commit_ts);
             }
             Modify::Delete(CF_LOCK, _) | Modify::Put(CF_DEFAULT, ..) => {}
             _ => unreachable!("unexpected modify: {:?}", m),
         }
     }
+    Ok(())
 }
 
 fn build_pessimistic_rollback(
     builder: &mut CustomBuilder,
     modifies: Vec<Modify>,
     shared_lock_lifecycle: bool,
-) {
+) -> Result<()> {
     if shared_lock_lifecycle {
         build_shared_lock_modifies(builder, modifies);
-        return;
+        return Ok(());
     }
 
     builder.set_type(rlog::CustomRaftLogType::PessimisticRollback);
@@ -1091,20 +1118,36 @@ fn build_pessimistic_rollback(
         match modify {
             Modify::Delete(CF_LOCK, key) => {
                 let raw_key = key.into_raw().unwrap();
+                txn_log::check_entry_len(raw_key.len(), 0)?;
                 builder.append_del_lock(&raw_key);
             }
             _ => unreachable!("unexpected modify: {:?}", modify),
         }
     }
+    Ok(())
 }
 
-fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_lock_lifecycle: bool) {
+fn build_rollback(
+    builder: &mut CustomBuilder,
+    modifies: Vec<Modify>,
+    shared_lock_lifecycle: bool,
+) -> Result<()> {
     if shared_lock_lifecycle {
         build_shared_lock_modifies(builder, modifies);
-        return;
+        return Ok(());
     }
-
     builder.set_type(rlog::CustomRaftLogType::Rollback);
+    append_commit_or_rollback_entries(builder, modifies, false)
+}
+
+// ResolveLock uses the same deletion accounting as Rollback. Emit a tag for
+// every actual record, including repeated writes and trailing delete-only keys.
+// Do not deduplicate writes or infer their type from the size/order of a group.
+fn append_commit_or_rollback_entries(
+    builder: &mut CustomBuilder,
+    modifies: Vec<Modify>,
+    resolve_lock: bool,
+) -> Result<()> {
     let mut modifies = modifies;
     let mut deleted_locks = modifies
         .iter_mut()
@@ -1119,12 +1162,25 @@ fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_loc
 
     for modify in modifies {
         match modify {
-            Modify::Put(CF_WRITE, key, _) => {
-                let start_ts = key.decode_ts().unwrap().into_inner();
+            Modify::Put(CF_WRITE, key, value) => {
+                let write_ts = key.decode_ts().unwrap().into_inner();
                 let key = key.truncate_ts().unwrap();
                 let del_lock = deleted_locks.remove(&key);
                 let raw_key = key.into_raw().unwrap();
-                builder.append_rollback(&raw_key, start_ts, del_lock);
+                txn_log::check_entry_len(raw_key.len(), 0)?;
+                if resolve_lock
+                    && txn_types::Write::parse_type(&value)
+                        .map_err(|_| txn_log::invalid("invalid write type"))?
+                        != WriteType::Rollback
+                {
+                    builder.append_type(rlog::CustomRaftLogType::Commit);
+                    builder.append_commit(&raw_key, write_ts);
+                } else {
+                    if resolve_lock {
+                        builder.append_type(rlog::CustomRaftLogType::Rollback);
+                    }
+                    builder.append_rollback(&raw_key, write_ts, del_lock);
+                }
             }
             Modify::Delete(CF_LOCK, _) => {
                 // Lock deletion is carried on putting write.
@@ -1141,22 +1197,27 @@ fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_loc
     }
     for delete_only in deleted_locks {
         let raw_key = delete_only.into_raw().unwrap();
+        txn_log::check_entry_len(raw_key.len(), 0)?;
+        if resolve_lock {
+            builder.append_type(rlog::CustomRaftLogType::Rollback);
+        }
         builder.append_rollback(&raw_key, 0, true);
     }
+    Ok(())
 }
 
 fn build_check_txn_status(
     builder: &mut CustomBuilder,
     modifies: Vec<Modify>,
     shared_lock_lifecycle: bool,
-) {
+) -> Result<()> {
     if shared_lock_lifecycle {
         build_shared_lock_modifies(builder, modifies);
-        return;
+        return Ok(());
     }
 
     let tp = match &modifies[0] {
-        Modify::Put(CF_LOCK, _, v) => match non_shared_lock_type(v, "CheckTxnStatus") {
+        Modify::Put(CF_LOCK, _, v) => match non_shared_lock_type(v)? {
             LockType::Pessimistic => rlog::CustomRaftLogType::PessimisticLock,
             _ => rlog::CustomRaftLogType::Prewrite,
         },
@@ -1180,79 +1241,34 @@ fn build_check_txn_status(
         }
         rlog::CustomRaftLogType::Rollback => build_rollback(builder, modifies, false),
         _ => unreachable!(),
-    };
+    }
 }
 
 fn build_resolve_lock(
     builder: &mut CustomBuilder,
     modifies: Vec<Modify>,
     shared_lock_lifecycle: bool,
-) {
+) -> Result<()> {
     if shared_lock_lifecycle {
         build_shared_lock_modifies(builder, modifies);
-        return;
-    }
-
-    let mut grouped = HashMap::<Vec<_>, Vec<_>>::default();
-    for modify in modifies {
-        let raw_key = modify.key().to_raw().unwrap();
-        grouped.entry(raw_key).or_default().push(modify);
-    }
-    for (_, key_modifies) in grouped {
-        debug_assert!(
-            key_modifies.len() <= 2,
-            "unexpected ResolveLock modifies for one key: {:?}",
-            key_modifies
-        );
-        debug_assert!(
-            !is_reversed_resolve_lock_commit_group(&key_modifies),
-            "unexpected reversed ResolveLock commit group: {:?}",
-            key_modifies
-        );
-        if key_modifies.len() == 2 {
-            if let Modify::Put(CF_WRITE, _, value) = &key_modifies[0] {
-                let write = WriteRef::parse(value).unwrap();
-                if write.write_type != WriteType::Rollback {
-                    assert!(matches!(&key_modifies[1], Modify::Delete(CF_LOCK, _)));
-                    builder.append_type(rlog::CustomRaftLogType::Commit);
-                    // Reuse the compact Commit sub-entry inside ResolveLock so mixed
-                    // commit and stale-lock cleanup batches do not need a new persisted
-                    // log format.
-                    append_compact_commit_entries(builder, &key_modifies);
-                    continue;
-                }
-            }
-        }
-        builder.append_type(rlog::CustomRaftLogType::Rollback);
-        build_rollback(builder, key_modifies, false);
+        return Ok(());
     }
     builder.set_type(rlog::CustomRaftLogType::ResolveLock);
-}
-
-fn is_reversed_resolve_lock_commit_group(modifies: &[Modify]) -> bool {
-    if modifies.len() != 2 || !matches!(&modifies[0], Modify::Delete(CF_LOCK, _)) {
-        return false;
-    }
-    match &modifies[1] {
-        Modify::Put(CF_WRITE, _, v) => {
-            WriteRef::parse(v).unwrap().write_type != WriteType::Rollback
-        }
-        _ => false,
-    }
+    append_commit_or_rollback_entries(builder, modifies, true)
 }
 
 fn build_heartbeat(
     builder: &mut CustomBuilder,
     modifies: Vec<Modify>,
     shared_lock_lifecycle: bool,
-) {
+) -> Result<()> {
     if shared_lock_lifecycle {
         build_shared_lock_modifies(builder, modifies);
-        return;
+        return Ok(());
     }
 
     let tp = match &modifies[0] {
-        Modify::Put(CF_LOCK, _, v) => match non_shared_lock_type(v, "Heartbeat") {
+        Modify::Put(CF_LOCK, _, v) => match non_shared_lock_type(v)? {
             LockType::Pessimistic => rlog::CustomRaftLogType::PessimisticLock,
             _ => rlog::CustomRaftLogType::Prewrite,
         },
@@ -1262,24 +1278,13 @@ fn build_heartbeat(
         rlog::CustomRaftLogType::PessimisticLock => build_pessimistic_lock(builder, modifies),
         rlog::CustomRaftLogType::Prewrite => build_prewrite(builder, modifies),
         _ => unreachable!(),
-    };
+    }
 }
 
-fn non_shared_lock_type(value: &[u8], req_name: &str) -> LockType {
-    match txn_types::parse_lock(value).unwrap_or_else(|err| {
-        panic!(
-            "failed to parse {} lock bytes for cloud custom log: {:?}",
-            req_name, err
-        )
-    }) {
-        tikv_util::Either::Left(lock) => lock.lock_type,
-        tikv_util::Either::Right(_) => {
-            panic!(
-                "shared-lock bytes without shared-lock provenance in {} builder",
-                req_name
-            )
-        }
-    }
+fn non_shared_lock_type(value: &[u8]) -> Result<LockType> {
+    txn_types::Lock::parse_with_value_ref_checked(value)
+        .map(|(lock, _)| lock.lock_type)
+        .map_err(|_| txn_log::invalid("invalid ordinary lock"))
 }
 
 #[cfg(test)]
@@ -1486,7 +1491,7 @@ mod tests {
         );
         let modifies = data.modifies.clone();
         assert_eq!(data.extra.req_type, ReqType::Prewrite);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Prewrite);
         custom_log.iterate_lock(|k, v| match k {
@@ -1522,7 +1527,7 @@ mod tests {
         rx.recv().unwrap();
         let mut data = engine.take_last_write_data().unwrap();
         assert_eq!(data.extra.req_type, ReqType::Commit);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Commit);
         let mut keys = [b"k1", b"k2"].iter();
@@ -1545,7 +1550,7 @@ mod tests {
             40,
         );
         assert!(data.extra.one_pc);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::OnePc);
         let mut cnt = 0;
@@ -1567,7 +1572,7 @@ mod tests {
         let mut data = pessimistic_lock(vec![b"k1"], b"k1", 40);
         let modifies = data.modifies.clone();
         assert_eq!(data.extra.req_type, ReqType::PessimisticLock);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -1599,7 +1604,7 @@ mod tests {
             50,
         );
         assert!(data.extra.one_pc);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::OnePc);
         let mut cnt = 0;
@@ -1660,7 +1665,7 @@ mod tests {
         rx.recv().unwrap();
         let mut data = engine.take_last_write_data().unwrap();
         assert_eq!(data.extra.req_type, ReqType::ResolveLock);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::ResolveLock);
         let mut expected = HashMap::from_iter(vec![
@@ -1706,7 +1711,7 @@ mod tests {
         );
         assert_eq!(data.extra.req_type, ReqType::Prewrite);
         let modifies = data.modifies.clone();
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Prewrite);
         let mut cnt = 0;
@@ -1731,7 +1736,7 @@ mod tests {
         rx.recv().unwrap();
         let mut data = engine.take_last_write_data().unwrap();
         assert_eq!(data.extra.req_type, ReqType::Rollback);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Rollback);
         let mut cnt = 0;
@@ -1763,7 +1768,7 @@ mod tests {
         rx.recv().unwrap();
         let mut data = engine.take_last_write_data().unwrap();
         assert_eq!(data.extra.req_type, ReqType::PessimisticRollback);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -1794,7 +1799,7 @@ mod tests {
         let mut data = engine.take_last_write_data().unwrap();
         assert_eq!(data.extra.req_type, ReqType::Heartbeat);
         let modifies = data.modifies.clone();
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -1833,7 +1838,7 @@ mod tests {
         let mut data = engine.take_last_write_data().unwrap();
         assert_eq!(data.extra.req_type, ReqType::Heartbeat);
         let modifies = data.modifies.clone();
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Prewrite);
         let mut cnt = 0;
@@ -1871,7 +1876,7 @@ mod tests {
         let mut data = check_txn_status(b"k1", 90, 95, false);
         assert_eq!(data.extra.req_type, ReqType::CheckTxnStatus);
         let modifies = data.modifies.clone();
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Prewrite);
         let mut cnt = 0;
@@ -1885,7 +1890,7 @@ mod tests {
         // Rollback lock
         let mut data = check_txn_status(b"k1", 90, u64::MAX, false);
         assert_eq!(data.extra.req_type, ReqType::CheckTxnStatus);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Rollback);
         let mut cnt = 0;
@@ -1909,7 +1914,7 @@ mod tests {
         );
         let mut data = check_txn_status(b"k1", 96, 97, false);
         assert_eq!(data.extra.req_type, ReqType::CheckTxnStatus);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Rollback);
         let mut cnt = 0;
@@ -1927,7 +1932,7 @@ mod tests {
         let mut data = check_txn_status(b"k1", 100, 110, false);
         assert_eq!(data.extra.req_type, ReqType::CheckTxnStatus);
         let modifies = data.modifies.clone();
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -1943,7 +1948,7 @@ mod tests {
         // Rollback pessimistic lock
         let mut data = check_txn_status(b"k1", 100, u64::MAX, true);
         assert_eq!(data.extra.req_type, ReqType::CheckTxnStatus);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -1970,7 +1975,7 @@ mod tests {
         rx.recv().unwrap();
         let mut data = engine.take_last_write_data().unwrap();
         assert_eq!(data.extra.req_type, ReqType::CheckSecondaryLocks);
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Rollback);
         let mut cnt = 0;
@@ -1988,7 +1993,7 @@ mod tests {
         let mut data = WriteData::from_modifies(vec![]);
         data.set_req_type(ReqType::Commit);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Commit);
         let mut cnt = 0;
@@ -2010,7 +2015,7 @@ mod tests {
         ]);
         data.set_req_type(ReqType::Commit);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Commit);
         let mut entries = vec![];
@@ -2026,7 +2031,7 @@ mod tests {
             WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"stale"))]);
         data.set_req_type(ReqType::ResolveLock);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::ResolveLock);
         let mut entries = vec![];
@@ -2059,7 +2064,7 @@ mod tests {
         ]);
         data.set_req_type(ReqType::ResolveLock);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::ResolveLock);
         let mut entries = vec![];
@@ -2082,9 +2087,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "unexpected reversed ResolveLock commit group")]
-    fn test_resolve_lock_debug_asserts_reversed_commit_group() {
+    fn test_resolve_lock_accepts_reversed_commit_group() {
         let mut data = WriteData::from_modifies(vec![
             Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
             Modify::Put(
@@ -2097,33 +2100,16 @@ mod tests {
         ]);
         data.set_req_type(ReqType::ResolveLock);
 
-        let _ = modifies_to_requests(&Context::default(), &mut data);
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "unexpected ResolveLock modifies for one key")]
-    fn test_resolve_lock_debug_asserts_unexpected_three_entry_group() {
-        let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
-                CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
-                Write::new(WriteType::Put, 10.into(), None)
-                    .as_ref()
-                    .to_bytes(),
-            ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
-                CF_WRITE,
-                Key::from_raw(b"pk").append_ts(31.into()),
-                Write::new(WriteType::Put, 10.into(), None)
-                    .as_ref()
-                    .to_bytes(),
-            ),
-        ]);
-        data.set_req_type(ReqType::ResolveLock);
-
-        let _ = modifies_to_requests(&Context::default(), &mut data);
+        let request = modifies_to_requests(&Context::default(), &mut data).unwrap();
+        let log = rlog::CustomRaftLog::new_from_data(request.get_data());
+        let mut entries = vec![];
+        log.iterate_resolve_lock(|tp, key, ts, delete| {
+            entries.push((tp, key.to_vec(), ts, delete))
+        });
+        assert_eq!(
+            entries,
+            vec![(rlog::CustomRaftLogType::Commit, b"pk".to_vec(), 30, true)]
+        );
     }
 
     #[test]
@@ -2141,7 +2127,7 @@ mod tests {
         data.set_req_type(ReqType::Commit);
         data.set_shared_lock_lifecycle(true);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -2198,7 +2184,7 @@ mod tests {
         data.set_req_type(ReqType::Commit);
         data.set_shared_lock_lifecycle(true);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -2260,7 +2246,7 @@ mod tests {
         data.set_req_type(ReqType::ResolveLock);
         data.set_shared_lock_lifecycle(true);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -2317,7 +2303,7 @@ mod tests {
         data.set_req_type(ReqType::ResolveLock);
         data.set_shared_lock_lifecycle(true);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -2403,7 +2389,7 @@ mod tests {
         data.set_req_type(ReqType::ResolveLock);
         data.set_shared_lock_lifecycle(true);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data).unwrap();
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),

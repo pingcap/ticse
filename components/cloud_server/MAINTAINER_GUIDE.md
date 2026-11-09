@@ -625,6 +625,23 @@ Common pitfalls.
   `SharedLockModifies`, and rfstore apply must preserve the existing normal
   commit behavior for any ordinary `Put` or `Delete` entries replayed there.
 
+Custom-log encoding returns errors before proposal for unrepresentable field
+lengths and malformed ordinary lock/write fields that it parses. Length checks
+apply to emitted records, including locks after default values are embedded,
+not ignored auxiliary modifications. Encoding errors do not schedule txn extras
+or send proposed/committed notifications. Persisted-data parsing retains its
+existing corruption handling.
+
+ResolveLock selects each write's tag from its WriteType and appends the tag with
+that record's payload. It preserves write order and repeated writes. Lock deletes
+use the rollback writer's existing accounting, including trailing delete-only
+records. Producers retain ownership of mutation semantics and duplicate request
+handling. Shared-lock replay retains its separate encoding path.
+
+Ordinary Put locks embed the full value, including values larger than
+`SHORT_VALUE_MAX_LEN`. CheckTxnStatus rewrites that full lock. CloudReader uses
+EXTRA_CF for rollback records, so it does not return overlapped writes.
+
 ### Txn file integration
 When `WriteData` contains `txn_file`, `modifies_to_requests` stores a ref.
 The ref is carried in the custom request to rfstore.

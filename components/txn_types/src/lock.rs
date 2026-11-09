@@ -317,7 +317,28 @@ impl Lock {
     /// Parses all metadata while borrowing the embedded value. The returned
     /// lock's `short_value` is always `None`; the separate slice preserves the
     /// distinction between a missing value and an explicitly empty value.
-    fn parse_with_value_ref(mut b: &[u8]) -> Result<(Lock, Option<&[u8]>)> {
+    fn parse_with_value_ref(b: &[u8]) -> Result<(Lock, Option<&[u8]>)> {
+        Self::parse_with_value_ref_impl(b, true)
+    }
+
+    /// Parses an ordinary lock before persistence, returning errors for
+    /// truncated fields. The returned lock has no short_value; the embedded
+    /// value is borrowed separately, preserving None versus Some(empty)
+    /// without copying the value. Persisted-data readers keep their
+    /// existing corruption handling.
+    pub fn parse_with_value_ref_checked(b: &[u8]) -> Result<(Lock, Option<&[u8]>)> {
+        if decode_lock_type(b)? == LockType::Shared {
+            return Err(
+                ErrorInner::InvalidOperation("expected non-shared lock bytes".to_owned()).into(),
+            );
+        }
+        Self::parse_with_value_ref_impl(b, false)
+    }
+
+    fn parse_with_value_ref_impl(
+        mut b: &[u8],
+        panic_on_corruption: bool,
+    ) -> Result<(Lock, Option<&[u8]>)> {
         let (lock_type, primary, ts) = Lock::parse_header(&mut b)?;
         assert!(
             lock_type != LockType::Shared,
@@ -360,6 +381,9 @@ impl Lock {
             match b.read_u8()? {
                 SHORT_VALUE_PREFIX => {
                     let len = number::decode_var_u64(&mut b)?;
+                    if !panic_on_corruption && len > b.len() as u64 {
+                        return Err(ErrorInner::BadFormatLock.into());
+                    }
                     if b.len() < len as usize {
                         panic!(
                             "content len [{}] shorter than short value len [{}]",
@@ -384,7 +408,11 @@ impl Lock {
                     is_txn_file = true;
                 }
                 ROLLBACK_TS_PREFIX => {
-                    let len = number::decode_var_u64(&mut b)? as usize;
+                    let len = number::decode_var_u64(&mut b)?;
+                    if !panic_on_corruption && len > (b.len() / size_of::<u64>()) as u64 {
+                        return Err(ErrorInner::BadFormatLock.into());
+                    }
+                    let len = len as usize;
                     // Allocate one more place to avoid reallocation when pushing a new timestamp
                     // to it.
                     rollback_ts = Vec::with_capacity(len + 1);

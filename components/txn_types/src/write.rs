@@ -333,7 +333,17 @@ pub struct WriteRef<'a> {
 }
 
 impl WriteRef<'_> {
-    pub fn parse(mut b: &[u8]) -> Result<WriteRef<'_>> {
+    pub fn parse(b: &[u8]) -> Result<WriteRef<'_>> {
+        Self::parse_impl(b, true)
+    }
+
+    /// Parses a write before persistence, returning an error for a truncated
+    /// value. `parse` retains its fail-stop behavior for persisted corruption.
+    pub fn parse_checked(b: &[u8]) -> Result<WriteRef<'_>> {
+        Self::parse_impl(b, false)
+    }
+
+    fn parse_impl(mut b: &[u8], panic_on_corruption: bool) -> Result<WriteRef<'_>> {
         let write_type_bytes = b
             .read_u8()
             .map_err(|_| Error::from(ErrorInner::BadFormatWrite))?;
@@ -361,6 +371,9 @@ impl WriteRef<'_> {
                         .read_u8()
                         .map_err(|_| Error::from(ErrorInner::BadFormatWrite))?;
                     if b.len() < len as usize {
+                        if !panic_on_corruption {
+                            return Err(ErrorInner::BadFormatWrite.into());
+                        }
                         panic!(
                             "content len [{}] shorter than short value len [{}]",
                             b.len(),
