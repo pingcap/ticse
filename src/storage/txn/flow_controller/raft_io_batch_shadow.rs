@@ -117,7 +117,13 @@ impl Competition {
 #[derive(Clone, Copy)]
 pub(super) struct Safety {
     pub memory: bool,
+    /// WAL reuse congestion: low headroom, or a cut happened in the window.
+    /// Guard and rotation stalls are a poor sample of the healthy path.
     pub wal: bool,
+    /// Whether this sample's pressure decision belongs to the independent WAL
+    /// controller. Without it no WAL cap can relieve the congestion, so a
+    /// learned baseline must judge the physical batches instead of deferring.
+    pub defer_to_wal: bool,
     pub wal_epoch: Option<u32>,
     pub wal_cuts: u64,
     pub learning_blocked: bool,
@@ -128,6 +134,7 @@ struct WindowContext {
     invalid: bool,
     memory: bool,
     wal: bool,
+    defer_to_wal: bool,
     learning_blocked: bool,
     oldest: Option<(u64, Duration)>,
 }
@@ -144,8 +151,13 @@ impl WindowContext {
             return;
         };
         self.memory |= safety.memory;
-        self.wal |=
-            safety.wal || previous.is_some_and(|previous| previous.wal_cuts != safety.wal_cuts);
+        let cut = previous.is_some_and(|previous| previous.wal_cuts != safety.wal_cuts);
+        let congested = safety.wal || cut;
+        self.wal |= congested;
+        // Pair the conditions per sample. Accumulating them separately could
+        // defer a window in which WAL congestion and an owning controller never
+        // overlapped, for example across an online switch change.
+        self.defer_to_wal |= congested && safety.defer_to_wal;
         self.learning_blocked |= safety.learning_blocked
             || safety.wal_epoch.is_none()
             || previous.is_some_and(|previous| previous.wal_epoch != safety.wal_epoch);
@@ -680,7 +692,17 @@ impl Shadow {
         if context.memory {
             return self.skip("memory_protection");
         }
-        if context.wal {
+        // A congested WAL window never teaches the baseline: guard and rotation
+        // stalls do not price the healthy path. Repeated WAL cuts keep the
+        // latency signal unavailable until the baseline exists, so this gate
+        // alone can keep the feedback inactive.
+        if context.wal && self.baseline.is_none() {
+            return self.skip("wal_learning_blocked");
+        }
+        // Defer the pressure decision while an independent WAL controller owns
+        // the congestion. Without one, nothing can relieve it and the physical
+        // batches must judge it instead.
+        if context.defer_to_wal {
             return self.skip("wal_protection");
         }
         let Some(baseline) = &self.baseline else {
@@ -1421,6 +1443,7 @@ mod tests {
             Some(Safety {
                 memory: true,
                 wal: false,
+                defer_to_wal: false,
                 wal_epoch: Some(1),
                 wal_cuts: 0,
                 learning_blocked: false,
@@ -1440,31 +1463,47 @@ mod tests {
         );
     }
 
+    fn baseline_ready_shadow() -> Shadow {
+        let mut shadow = Shadow::new(Arc::default());
+        let mut observations = [Duration::from_millis(2); BASELINE_WINDOWS];
+        observations[26..].fill(Duration::from_millis(4));
+        shadow.baseline = Some(Baseline::learn(&mut observations));
+        shadow.learned_windows = BASELINE_WINDOWS;
+        shadow.decisions.cap = 90.0;
+        shadow.decisions.anchor = Some(100.0);
+        shadow
+    }
+
+    fn wal_safety(before: Safety, wal: bool, defer_to_wal: bool) -> Safety {
+        Safety {
+            wal,
+            defer_to_wal,
+            ..before
+        }
+    }
+
     #[test]
-    fn test_raft_io_batch_shadow_active_wal_and_wal_cuts_break_evidence() {
+    fn test_raft_io_batch_shadow_wal_controller_defers_pressure_windows() {
         let mut load = mixed_load();
         load.safety_rate = 80.0;
         load.grant = 78.0;
         let before = Safety {
             memory: false,
             wal: false,
+            defer_to_wal: false,
             wal_epoch: Some(1),
             wal_cuts: 0,
             learning_blocked: false,
         };
+        // Low headroom and a WAL cut both mark a window as congested.
         for safety in [
-            Safety {
-                wal: true,
-                ..before
-            },
+            wal_safety(before, true, true),
             Safety {
                 wal_cuts: 1,
-                ..before
+                ..wal_safety(before, false, true)
             },
         ] {
-            let mut shadow = Shadow::new(Arc::default());
-            shadow.decisions.cap = 90.0;
-            shadow.decisions.anchor = Some(100.0);
+            let mut shadow = baseline_ready_shadow();
             for second in 1..BAD_WINDOWS {
                 shadow.decisions.evaluate(second, &load, high(None));
             }
@@ -1494,6 +1533,82 @@ mod tests {
                 "would_cut"
             );
         }
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_wal_learning_blocked_until_baseline_ready() {
+        let before = Safety {
+            memory: false,
+            wal: false,
+            defer_to_wal: false,
+            wal_epoch: Some(1),
+            wal_cuts: 0,
+            learning_blocked: false,
+        };
+        for safety in [
+            wal_safety(before, true, true),
+            wal_safety(before, true, false),
+            Safety {
+                wal_cuts: 1,
+                ..before
+            },
+        ] {
+            // A cold baseline cannot be learned through a congested window,
+            // whether or not a WAL controller owns it.
+            let mut shadow = Shadow::new(Arc::default());
+            let mut context = WindowContext::default();
+            context.observe(Some(safety), Some(before), None);
+            assert_eq!(
+                shadow.evaluate(1, RaftIoBatchWindow::default(), context, mixed_load()),
+                "wal_learning_blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_judges_pressure_without_a_wal_controller() {
+        let before = Safety {
+            memory: false,
+            wal: false,
+            defer_to_wal: false,
+            wal_epoch: Some(1),
+            wal_cuts: 0,
+            learning_blocked: false,
+        };
+        // Congested, but no controller owns it: the learned baseline evaluates.
+        let mut shadow = baseline_ready_shadow();
+        let mut context = WindowContext::default();
+        context.observe(Some(wal_safety(before, true, false)), Some(before), None);
+        assert_eq!(
+            shadow.evaluate(1, RaftIoBatchWindow::default(), context, mixed_load()),
+            "collecting_samples"
+        );
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_wal_switch_boundary_does_not_defer() {
+        let before = Safety {
+            memory: false,
+            wal: false,
+            defer_to_wal: false,
+            wal_epoch: Some(1),
+            wal_cuts: 0,
+            learning_blocked: false,
+        };
+        // The switch turned on only after the congestion ended: the two
+        // conditions never overlapped in one sample, so the window must not
+        // defer even though both findings exist.
+        let congested_without_owner = wal_safety(before, true, false);
+        let owned_without_congestion = wal_safety(before, false, true);
+        let mut context = WindowContext::default();
+        context.observe(Some(congested_without_owner), Some(before), None);
+        context.observe(
+            Some(owned_without_congestion),
+            Some(congested_without_owner),
+            None,
+        );
+        assert!(context.wal);
+        assert!(!context.defer_to_wal);
     }
 
     #[test]

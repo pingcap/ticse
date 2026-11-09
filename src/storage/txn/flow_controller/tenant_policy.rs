@@ -1040,6 +1040,7 @@ impl Policy {
             wal: self
                 .wal_pressure
                 .is_some_and(|wal| wal.reuse_headroom() <= 1),
+            defer_to_wal: self.wal_rate_control_enabled,
             wal_epoch: self.wal_pressure.map(|wal| wal.current_epoch_id),
             wal_cuts: self.wal_cuts,
             // A finite cap alone does not mean traffic is limited. In
