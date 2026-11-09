@@ -191,52 +191,39 @@ The `wal_seed_short_rate_bytes`, `wal_seed_long_rate_bytes` and
 selected seed before the 95% factor. They reset when WAL feedback is toggled or
 its pressure source disappears; finite cuts and recovery do not reseed them.
 
-Each changed epoch pair can lower an existing cap by 5%, starting from that cap.
-Recent grants may already be restricted by the cap, so they do not become a new
-capacity seed. Repeated reads of the same pair do not multiply the cap every
-100 ms. At `H = 2`, compare compaction progress with epoch progress since the
-previous observation of an epoch advance. Keep that pair on every epoch advance,
-including at healthy headroom; C-only observations must not replace it. If C
-covered the observed E advance, the rotation is steady and retains the cap.
-Otherwise it can tighten by 5%. Comparing only to the previous poll would
-repeatedly cut a healthy sequence where C advances first and E follows. At
-`H <= 1`, each new pair may tighten again even when both advance: compaction has
-not yet restored safe margin. Cuts retain the configured minimum rate.
-
-Unchanged epochs can also remain near the writer guard for seconds. With a
-finite WAL cap that is the smallest Store budget, limited requests observed
-queued, and fresh Store pressure without an emergency or global fallback, two
-seconds of successive eligible observations permit another 5% cut. This does
-not prove uninterrupted token waiting between control visits. Actual cuts remain at least two
-seconds apart on this path. Losing any condition resets the eligibility window;
-idle demand, a tighter memory budget, and headroom two do not drive it. New epoch
-pairs retain their immediate feedback and cannot cause two cuts in one control
-visit. The interval bounds feedback frequency, not total reduction: sustained
-pressure may continue lowering the cap to the existing Store minimum. Each cut
-retains pending requests, receipts and debt, and restarts the recovery cooldown.
+An existing cap can tighten by 5% on a new producer epoch, starting from the
+cap rather than already-restricted grants. At `H = 1` or `H = 2`, compare
+compaction progress with producer progress since the previous producer rotation.
+If C covered that E advance, the closed-WAL backlog is steady and the cap is
+retained. Keep the anchor across C-only observations, including when C advances
+before E. At `H = 0`, every new producer epoch may tighten the cap because no
+reuse margin remains. All cuts retain the Store minimum rate, pending requests,
+receipts and debt. A C-only advance or repeated observation of unchanged epochs
+cannot justify another cut.
 
 Recovery uses the control clock, independently of memory observation timestamps.
-It requires `H >= 3` continuously for five seconds and real compaction progress
-since the last cut. A new compacted epoch can undo one 5% cut, at most once per
-second. A second recovery path avoids tying recovery to a future WAL rotation
-when `max(0, E - C - 1) = 0`: all closed WALs have already been compacted. If a
-limited tenant has queued requests, the controller may take the same bounded
-recovery step on the clock without requiring another compacted epoch. This probe
-is allowed only when the WAL cap is the binding budget, with no global fallback,
-stale source or
-current memory emergency. A tighter memory budget must not drive WAL probes.
+After `H >= 2` continuously for five seconds and compaction progress since the
+last cut, each fresh C advance can undo one 5% cut, at most once per second.
+This allows recovery while one closed WAL remains pending; steady writing need
+not stop before a conservative initial cap can recover. Each compaction credit
+is consumed once. Recovery requires a limited tenant with queued demand near the
+cap, WAL as the binding budget, and no global fallback or current memory
+emergency. A lower independent budget must not drive WAL recovery.
 
-New compaction credit permits at most one step per second. Without new compaction
-progress, a clock probe waits five seconds after the last recovery of either
-kind. A short caught-up interval must not reverse several earlier cuts before
-the next rotation exposes pressure again. The cap remains finite, and pending
-requests, receipts and debt retain
-their original accounting. Reaching `H <= 2` stops probes immediately and resets
-the five-second healthy window. If closed WALs remain pending, recovery still
-requires new compaction progress. Removing the cap requires an additional
-sustained low-demand condition: five seconds below half the cap, no pending or
-inflight requests, and no debt or recent limited wait. A memory flush alone cannot
-remove it.
+Without fresh compaction credit, a clock probe additionally requires `H >= 3`
+continuously for five seconds, all closed WALs reclaimed, and five seconds since
+the last recovery step. It takes the same bounded step and retains a finite cap.
+Before another clock probe, C must reach the epoch recorded at the previous
+probe. A subsequent cut does not erase that validation requirement. Headroom two
+immediately stops clock probes and resets their separate healthy window; it
+permits only compaction-credit recovery.
+
+Removing the cap requires headroom at least three, post-cut compaction progress,
+and five seconds of sustained low demand with no debt. Offered demand and
+pending plus inflight bytes must both be below half of the effective budget
+(the minimum of WAL and the other active budgets). This accounts for live small
+victim writes without treating a temporary empty queue or a lower IO cap as proof
+that WAL demand disappeared. A memory flush alone cannot remove the WAL cap.
 
 The resulting `B` uses the existing contributor selection, `U/L` partition, FIFO,
 byte virtual time, burst window and large-request debt. WAL pressure does not
@@ -413,12 +400,12 @@ controller is using single-tenant evidence or has no attribution.
 current candidate group's grant evidence.
 `wal_probe_recoveries` counts steps without new compaction progress, excluding
 compaction-credit steps and idle cap removal. `wal_steady_rotations` counts
-headroom-two epoch-advance observations retaining a finite cap because compaction
+positive-headroom producer rotations that avoid a new cut because compaction
 kept pace. Each observation counts once, including jumps over several epochs.
 `wal_headroom_two_cuts` and `wal_low_headroom_cuts` split actual cap reductions by
 their published headroom at the decision, not by measured writer sleeps.
-`wal_low_headroom_time_cuts` is the subset of low-headroom reductions triggered
-by sustained queued demand with unchanged epochs. These
+`wal_low_headroom_time_cuts` is a legacy diagnostic and remains zero: repeated
+unchanged epochs do not trigger further reductions. These
 remain pressure heuristics; rotation samples are not phase-independent capacity
 or safety proofs. An unavailable
 source is distinct from zero headroom. `wal_compaction` identifies a WAL cap that
