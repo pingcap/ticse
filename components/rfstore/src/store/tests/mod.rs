@@ -3,6 +3,7 @@
 mod test_pd_worker;
 mod test_peer_fsm;
 mod test_startup_batch;
+mod test_unsupported_input;
 
 use std::{
     collections::{HashMap, HashSet},
