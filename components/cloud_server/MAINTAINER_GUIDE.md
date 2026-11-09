@@ -1184,6 +1184,15 @@ Design note.
 - Expensive operations run on blocking threads or via worker tasks.
 
 ### Concurrency control in status server
+For real-timestamp `/kvengine/snapshot` cache validation, check locks before
+reading the captured memtable generation's live started version. Return 304
+only when it is no newer than the snapshot's captured `SnapVersion` and both
+client sequences match. Using the shard's current memtable is unsafe: a switch
+can replace the changed generation with a new one whose watermark is zero.
+`SnapAccess` also resamples the write sequence after acquiring `ShardData` so
+snapshot construction cannot pair an old sequence with that new generation.
+Legacy maximum-timestamp requests retain their upgrade-compatible behavior.
+
 Some endpoints limit concurrency explicitly.
 The DFS file read path combines a configurable in-flight request limit with
 kvengine's non-blocking cache-read memory admission.

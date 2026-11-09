@@ -477,13 +477,15 @@ Design rationale:
 
 Key steps in `/compact`:
 - Parse JSON `CompactionRequest`.
+- Acquire a compaction permit and hand the request to the worker runtime.
 - Validate compactor version for compatibility.
 - Special-case vector-index compaction: try to acquire a
   vector-index permit without waiting.
-- Acquire a memory guard for `input_size * 2`.
+- Reserve compaction memory and prepare inputs.
 - Decrypt exported encryption key if present.
 - Build `CompactionCtx` with DFS, checksum and compression.
-- Spawn `local_compact` on the worker runtime.
+- Run `local_compact` in the same task. Keep permits and memory guards until
+  the worker finishes, even if the HTTP waiter disconnects.
 - Serialize `CompactionResponse` or return errors.
 
 Why the memory multiplier is 2x:
