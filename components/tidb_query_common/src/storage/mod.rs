@@ -3,6 +3,7 @@
 
 mod range;
 pub mod ranges_iter;
+mod row_value;
 pub mod scanner;
 pub mod test_fixture;
 
@@ -11,7 +12,12 @@ use async_trait::async_trait;
 use kvproto::{coprocessor::KeyRange, metapb::Region};
 use raft;
 
-pub use self::range::*;
+pub use self::{
+    range::*,
+    row_value::{
+        BoundColumnReader, ColumnReader, ColumnRow, RequestedColumns, RowBlock, RowCell, RowValue,
+    },
+};
 use crate::error::StorageError;
 
 pub type Result<T> = std::result::Result<T, crate::error::StorageError>;
