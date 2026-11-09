@@ -367,7 +367,7 @@ pub struct Policy {
     inflight_requests: usize,
     balance: f64,
     total_rate: f64,
-    // Keep memory recovery independent of the additional WAL upper bound.
+    // Keep memory recovery independent of the optional latency feedback caps.
     memory_rate: f64,
     bypass_rate: f64,
     limited_rate: f64,

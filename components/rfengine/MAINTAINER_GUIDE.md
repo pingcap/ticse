@@ -1066,7 +1066,7 @@ for the single-budget composition and cold-start protection boundary.
   - Number of WAL epochs waiting for compaction.
   - Growth indicates compaction lag and potential throttling.
 - `raft_engine_write_throttle_duration_seconds`:
-  - Time spent throttling WAL writes due to compaction lag.
+  - Requested sleep for WAL reuse protection and the per-write guard.
 - `raft_engine_double_write_healthy`:
   - 0 indicates a double writer has fallen behind and is disabled.
 - `raft_engine_dfs_worker_healthy`:
@@ -1079,6 +1079,17 @@ for the single-budget composition and cold-start protection boundary.
   - Snapshot preparation time; influences DFS health recovery.
 
 For debugging, log messages include the engine id and region id for context.
+
+WAL throttle metrics count requested sleeps, rather than measured wall time:
+
+- `raft_engine_write_throttle_duration_seconds` observes an accumulated unsafe
+  reuse wait separately from a write's configured guard sleep.
+- `raft_engine_wal_write_throttle_duration_seconds` combines those waits into
+  one sample per throttled batch. With a 10ms guard, ordinary samples are 10ms
+  or 40ms; an unsafe rotation can add whole seconds of requested sleep.
+- Both families combine sync and async writers, with no writer label. Compare
+  wait severity as well as counts; their sums are not Store wall-time
+  utilization and do not identify a foreground or quorum critical path.
 
 ## Operational playbooks
 
