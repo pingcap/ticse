@@ -93,7 +93,6 @@ impl CoprocessorLimiterConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-#[serde(deny_unknown_fields)]
 pub struct CompactionLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
@@ -133,7 +132,6 @@ impl CompactionLimiterConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-#[serde(deny_unknown_fields)]
 pub struct WriteSstLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
@@ -165,7 +163,7 @@ impl WriteSstLimiterConfig {
 /// Restart-only transaction upload admission, independent of other worker
 /// pools.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(default, rename_all = "kebab-case")]
 pub struct TxnChunkLimiterConfig {
     pub global_concurrency_factor: f64,
     pub keyspace_concurrency_factor: f64,
