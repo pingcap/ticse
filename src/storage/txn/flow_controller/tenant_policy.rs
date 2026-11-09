@@ -37,6 +37,13 @@ const GROWTH_PRESSURE_HORIZON: Duration = Duration::from_secs(10);
 const GROWTH_RATE_FACTOR: f64 = 0.85;
 const RECOVERY_RATE_FACTOR: f64 = 1.1;
 const WAL_RATE_FACTOR: f64 = 0.95;
+/// How long the WAL controller keeps the physical-pressure decision after a cut
+/// that lowered the effective budget, so the cut can show relief first.
+const WAL_RELIEF_WINDOW: Duration = Duration::from_secs(5);
+/// Upper bound on how long one congestion episode may reserve the decision.
+/// Successive small cuts must not extend it, otherwise the Store-level Raft IO
+/// feedback could never take over.
+const WAL_MAX_YIELD: Duration = Duration::from_secs(20);
 const WAL_RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
 const WAL_RECOVERY_DEMAND_RATIO: f64 = 0.9;
 const RAFT_IO_DOMINANT_SHARE: f64 = 0.8;
@@ -122,6 +129,8 @@ pub struct Snapshot {
     pub wal_reuse_headroom: usize,
     pub wal_rate_control_enabled: bool,
     pub wal_rate_limit: f64,
+    pub wal_relief_pending: bool,
+    pub wal_relief_age_seconds: f64,
     /// One-second actual grant rate used by the latest first WAL cap seed.
     pub wal_seed_short_rate: f64,
     /// Startup-normalized five-second actual grant rate at that seed.
@@ -444,6 +453,12 @@ pub struct Policy {
     wal_probe_epoch: Option<u32>,
     wal_last_recovery: Instant,
     wal_last_cut: Instant,
+    // Deadline of the bounded observation of the latest effective WAL cut.
+    // Only cuts renew it; recoveries and probes never do.
+    wal_relief_until: Option<Instant>,
+    // First effective cut of the current congestion episode, bounding how long
+    // the episode can reserve the pressure decision.
+    wal_relief_since: Option<Instant>,
     wal_cuts: u64,
     wal_recoveries: u64,
     wal_probe_recoveries: u64,
@@ -533,6 +548,8 @@ impl Policy {
             wal_probe_epoch: None,
             wal_last_recovery: now,
             wal_last_cut: now,
+            wal_relief_until: None,
+            wal_relief_since: None,
             wal_cuts: 0,
             wal_recoveries: 0,
             wal_probe_recoveries: 0,
@@ -774,6 +791,8 @@ impl Policy {
         self.wal_recovery_demand_rate = 0.0;
         self.wal_recovery_has_demand = false;
         self.wal_recovery_blocked_by_other_cap = false;
+        self.wal_relief_until = None;
+        self.wal_relief_since = None;
         self.wal_last_recovery = now;
         self.wal_last_cut = now;
         // Recompute the effective budget before the next possible grant.
@@ -1024,6 +1043,7 @@ impl Policy {
             multi: candidates.attribution(grant, min_rate),
             bypass_budget: other_load,
             safety_rate: self.memory_rate.min(self.wal_rate_limit),
+            safety_wal: self.wal_rate_limit.is_finite() && self.wal_rate_limit < self.memory_rate,
             queued: self.has_pending(),
             min_rate,
         }
@@ -1040,7 +1060,7 @@ impl Policy {
             wal: self
                 .wal_pressure
                 .is_some_and(|wal| wal.reuse_headroom() <= 1),
-            defer_to_wal: self.wal_rate_control_enabled,
+            defer_to_wal: self.wal_relief_pending(now),
             wal_epoch: self.wal_pressure.map(|wal| wal.current_epoch_id),
             wal_cuts: self.wal_cuts,
             // A finite cap alone does not mean traffic is limited. In
@@ -1051,6 +1071,41 @@ impl Policy {
                 || (self.wal_rate_limit.is_finite() && !self.wal_low_demand(now))
                 || self.backend_feedback.rate.is_finite(),
         }
+    }
+
+    /// The effective Store budget when the WAL contribution is `wal_limit`.
+    ///
+    /// `observe_wal` runs before this cycle's memory rate update, so the
+    /// comparison around a cut uses the latest committed memory rate.
+    fn effective_budget_with(&self, wal_limit: f64) -> f64 {
+        self.memory_rate
+            .min(self.backend_feedback.rate)
+            .min(self.effective_raft_io_rate_limit())
+            .min(wal_limit)
+    }
+
+    /// Whether the independent WAL controller still owns the physical-pressure
+    /// decision: it recently lowered the *effective* budget and is inside the
+    /// bounded observation window of that cut. Recovery does not renew it, and
+    /// one congestion episode cannot reserve the decision beyond
+    /// `WAL_MAX_YIELD`.
+    fn wal_relief_pending(&self, now: Instant) -> bool {
+        if !self.wal_rate_control_enabled || !self.wal_rate_limit.is_finite() {
+            return false;
+        }
+        let Some(until) = self.wal_relief_until else {
+            return false;
+        };
+        if now >= until {
+            return false;
+        }
+        if self
+            .wal_relief_since
+            .is_some_and(|since| now.saturating_duration_since(since) > WAL_MAX_YIELD)
+        {
+            return false;
+        }
+        self.wal_rate_limit <= self.effective_budget_with(self.wal_rate_limit)
     }
 
     fn wal_low_demand(&self, now: Instant) -> bool {
@@ -1189,8 +1244,16 @@ impl Policy {
             self.wal_recovery_demand_rate = 0.0;
             self.wal_recovery_has_demand = false;
             self.wal_recovery_blocked_by_other_cap = false;
+            self.wal_relief_until = None;
+            self.wal_relief_since = None;
             return;
         };
+        if wal.reuse_headroom() > 2 {
+            // Reclamation is keeping up: this congestion episode and its
+            // reservation are over. A later cut starts a fresh episode.
+            self.wal_relief_until = None;
+            self.wal_relief_since = None;
+        }
         if self
             .wal_probe_epoch
             .is_some_and(|epoch| wal.compacted_epoch_id >= epoch)
@@ -1274,12 +1337,21 @@ impl Policy {
                 };
                 let next = (base * WAL_RATE_FACTOR).max(pressure.min_rate);
                 if next < self.wal_rate_limit {
+                    let budget_before = self.effective_budget_with(self.wal_rate_limit);
                     if let Some((short, long)) = seed {
                         self.wal_seed_short_rate = short;
                         self.wal_seed_long_rate = long;
                         self.wal_seed_rate = base;
                     }
                     self.wal_rate_limit = next;
+                    // Only a cut that lowers the effective budget reserves the
+                    // pressure decision. A cut that stays above another
+                    // domain's cap did not change what the Store may send, and
+                    // it must not gain eligibility later when that cap relaxes.
+                    if self.effective_budget_with(self.wal_rate_limit) < budget_before {
+                        self.wal_relief_until = Some(now + WAL_RELIEF_WINDOW);
+                        self.wal_relief_since.get_or_insert(now);
+                    }
                     self.wal_cut_epoch = Some(wal.compacted_epoch_id);
                     self.wal_recovery_epoch = Some(wal.compacted_epoch_id);
                     self.wal_last_recovery = now;
@@ -1758,6 +1830,7 @@ impl Policy {
 
     /// Returns bounded Store-level state for diagnostics.
     pub fn snapshot(&self) -> Snapshot {
+        let at = self.last_control.unwrap_or_else(Instant::now);
         Snapshot {
             total_rate: self.total_rate,
             bypass_rate: self.bypass_rate,
@@ -1791,6 +1864,10 @@ impl Policy {
             wal_reuse_headroom: self.wal_pressure.map_or(0, |wal| wal.reuse_headroom()),
             wal_rate_control_enabled: self.wal_rate_control_enabled,
             wal_rate_limit: self.wal_rate_limit,
+            wal_relief_pending: self.wal_relief_pending(at),
+            wal_relief_age_seconds: self.wal_relief_since.map_or(0.0, |since| {
+                at.saturating_duration_since(since).as_secs_f64()
+            }),
             wal_seed_short_rate: self.wal_seed_short_rate,
             wal_seed_long_rate: self.wal_seed_long_rate,
             wal_seed_rate: self.wal_seed_rate,
@@ -2358,6 +2435,109 @@ mod wal_tests {
         assert_eq!(policy.snapshot().wal_seed_short_rate, 1001.0);
         assert_eq!(policy.snapshot().wal_cuts, 2);
         assert_eq!(policy.snapshot().wal_low_headroom_time_cuts, 0);
+    }
+
+    #[test]
+    fn test_wal_effective_cut_reserves_the_decision_for_a_bounded_window() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.set_wal_pressure(Some(wal(12, 9)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), true);
+        assert_eq!(policy.snapshot().wal_cuts, 1);
+        assert!(policy.snapshot().wal_relief_pending);
+        assert!(policy.wal_relief_pending(now));
+        assert!(policy.snapshot().wal_relief_age_seconds < f64::EPSILON);
+
+        // The window closes on the control clock. Without a new epoch the
+        // controller cannot cut again, so only the deadline changes.
+        assert!(policy.wal_relief_pending(now + WAL_RELIEF_WINDOW - Duration::from_millis(1)));
+        let closed = now + WAL_RELIEF_WINDOW;
+        policy.tick(closed, pressure(closed, f64::INFINITY, 500), true);
+        assert_eq!(policy.snapshot().wal_cuts, 1);
+        assert!(!policy.wal_relief_pending(closed));
+        assert!(!policy.snapshot().wal_relief_pending);
+
+        // A later cut reopens the window, but one congestion episode cannot
+        // reserve the decision beyond WAL_MAX_YIELD.
+        let renewed = now + WAL_MAX_YIELD - Duration::from_secs(2);
+        policy.set_wal_pressure(Some(wal(13, 9)));
+        policy.tick(renewed, pressure(renewed, f64::INFINITY, 500), true);
+        assert_eq!(policy.snapshot().wal_cuts, 2);
+        assert!(policy.wal_relief_pending(renewed + Duration::from_secs(1)));
+        assert!(policy.wal_relief_pending(now + WAL_MAX_YIELD));
+        assert!(!policy.wal_relief_pending(now + WAL_MAX_YIELD + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn test_wal_cut_above_the_memory_budget_does_not_reserve_the_decision() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.set_wal_pressure(Some(wal(12, 9)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), true);
+        assert!(policy.wal_relief_pending(now));
+
+        // A cut above another domain's budget did not lower the effective rate.
+        policy.memory_rate = 100.0;
+        assert!(!policy.wal_relief_pending(now));
+        assert!(!policy.snapshot().wal_relief_pending);
+    }
+
+    #[test]
+    fn test_wal_cut_that_does_not_lower_the_effective_budget_never_reserves() {
+        let (mut policy, now) = seeded(Instant::now());
+        // A tighter independent cap owns the budget while the WAL cap drops
+        // from ~950 to ~902: the Store may send exactly the same bytes before
+        // and after, so the cut must not reserve anything.
+        policy.memory_rate = 100.0;
+        policy.set_wal_pressure(Some(wal(12, 9)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), true);
+        assert_eq!(policy.snapshot().wal_cuts, 1);
+        assert!(policy.snapshot().wal_rate_limit.is_finite());
+        assert!(!policy.wal_relief_pending(now));
+
+        // Relaxing that cap inside the old window must not revive the stale
+        // action: it never lowered the effective budget.
+        policy.memory_rate = f64::INFINITY;
+        assert!(!policy.wal_relief_pending(now + Duration::from_secs(1)));
+        assert!(!policy.wal_relief_pending(now + WAL_RELIEF_WINDOW - Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn test_wal_cap_equal_to_memory_does_not_own_the_first_cut() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.set_wal_pressure(Some(wal(12, 9)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), true);
+        let wal = policy.snapshot().wal_rate_limit;
+        assert!(wal.is_finite());
+
+        // Equal caps leave the decision with the resource bound: the Raft IO
+        // feedback may not treat this as a WAL-owned budget and take over.
+        policy.memory_rate = wal;
+        assert!(!policy.raft_io_shadow_load(now, 100.0).safety_wal);
+
+        // A strictly tighter WAL cap is a controller, so the Store may take
+        // over once it stops relieving pressure.
+        policy.memory_rate = wal + 1.0;
+        assert!(policy.raft_io_shadow_load(now, 100.0).safety_wal);
+    }
+
+    #[test]
+    fn test_wal_relief_reservation_ends_with_the_congestion_episode() {
+        let (mut policy, now) = seeded(Instant::now());
+        policy.set_wal_pressure(Some(wal(12, 9)));
+        policy.tick(now, pressure(now, f64::INFINITY, 500), true);
+        assert!(policy.wal_relief_pending(now));
+
+        // Reclamation caught up: the episode and its reservation are over.
+        let healthy = now + CONTROL_INTERVAL;
+        policy.set_wal_pressure(Some(wal(13, 12)));
+        policy.tick(healthy, pressure(healthy, f64::INFINITY, 500), true);
+        assert!(!policy.wal_relief_pending(healthy));
+
+        // A later rotation starts a fresh episode.
+        let recurred = healthy + CONTROL_INTERVAL;
+        policy.set_wal_pressure(Some(wal(16, 12)));
+        policy.tick(recurred, pressure(recurred, f64::INFINITY, 500), true);
+        assert_eq!(policy.snapshot().wal_cuts, 2);
+        assert!(policy.wal_relief_pending(recurred));
     }
 
     #[test]

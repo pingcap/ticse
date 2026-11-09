@@ -64,6 +64,10 @@ pub(super) struct Load {
     pub bypass_budget: f64,
     /// The independent memory and WAL ceiling before applying the IO cap.
     pub safety_rate: f64,
+    /// Whether `safety_rate` is the WAL cap. That cap is a controller, not a
+    /// hard resource bound, so a Store may take over when it is not relieving
+    /// the pressure. Memory protection keeps its veto.
+    pub safety_wal: bool,
     pub min_rate: f64,
 }
 
@@ -419,13 +423,17 @@ impl Decisions {
             {
                 return "awaiting_grant_history";
             }
-            // A first cut still requires a grant below independent safety.
-            // An existing cap can become nonbinding when safety contracts.
-            // Fresh physical pressure after the safety veto clears may then
-            // tighten the IO cap from the lower, already effective rate.
+            // A first cut still requires a grant below independent safety,
+            // unless that safety is the WAL cap and the WAL controller is no
+            // longer relieving the pressure: the Store must then be able to
+            // take over. The cut still starts from `rate` below, which keeps
+            // that cap in the budget. An existing cap can become nonbinding
+            // when safety contracts; fresh physical pressure after the safety
+            // veto clears may tighten it from the lower, effective rate.
             if self.cap.is_infinite()
                 && load.safety_rate.is_finite()
                 && load.grant >= load.safety_rate
+                && !load.safety_wal
             {
                 return "safety_binding";
             }
@@ -885,6 +893,7 @@ mod tests {
             queued: false,
             bypass_budget: 5.0,
             safety_rate: f64::INFINITY,
+            safety_wal: false,
             min_rate: 1.0,
         }
     }
@@ -1031,6 +1040,89 @@ mod tests {
         }
         assert_eq!(decide(&mut decisions, 11, &load, high(None)), "would_cut");
         assert_eq!(decisions.cap, 90.0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_takes_over_a_non_relieving_wal_budget() {
+        let mut load = mixed_load();
+        load.safety_rate = 78.0;
+        load.safety_wal = true;
+        load.grant = 78.0;
+
+        // The WAL cap binds the effective budget, so the Store starts its own
+        // cap from it instead of being vetoed as an unrelated safety cap.
+        let mut decisions = Decisions::default();
+        let mut outcome = "high_evidence";
+        for second in 1..=12 {
+            outcome = decide(&mut decisions, second, &load, high(None));
+            if outcome == "would_cut" {
+                break;
+            }
+        }
+        assert_eq!(outcome, "would_cut");
+        assert!(decisions.cap < 78.0);
+        assert!(decisions.cap >= decisions.rate_floor(78.0));
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_memory_protection_wins_over_a_wal_switch() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.decisions.bad = BAD_WINDOWS;
+        let before = Safety {
+            memory: false,
+            wal: false,
+            defer_to_wal: false,
+            wal_epoch: Some(1),
+            wal_cuts: 0,
+            learning_blocked: false,
+        };
+        // Memory protection owns the decision while the WAL switch changes
+        // inside the window; no deferral state leaks either way.
+        let mut context = WindowContext::default();
+        for defer_to_wal in [true, false] {
+            context.observe(
+                Some(Safety {
+                    memory: true,
+                    defer_to_wal,
+                    ..before
+                }),
+                Some(before),
+                None,
+            );
+        }
+        assert_eq!(
+            shadow.evaluate(
+                BAD_WINDOWS,
+                RaftIoBatchWindow::default(),
+                context,
+                mixed_load()
+            ),
+            "memory_protection"
+        );
+        assert_eq!(shadow.decisions.bad, 0);
+        assert_eq!(shadow.cap(), 90.0);
+    }
+
+    #[test]
+    fn test_raft_io_batch_shadow_keeps_the_first_cut_veto_for_a_resource_bound() {
+        let mut load = mixed_load();
+        load.safety_rate = 78.0;
+        load.safety_wal = false;
+        load.grant = 78.0;
+
+        // Memory protection is a resource bound, not a controller: the Store
+        // must keep deferring its first cut while that cap limits traffic.
+        // `safety_wal` is also false when the WAL and memory caps tie, which
+        // the policy test pins separately.
+        let mut decisions = Decisions::default();
+        let mut outcome = "";
+        for second in 1..=12 {
+            outcome = decide(&mut decisions, second, &load, high(None));
+        }
+        // The first seconds build the required grant history before the veto
+        // decides, so only the settled outcome is asserted.
+        assert_eq!(outcome, "safety_binding");
+        assert!(decisions.cap.is_infinite());
     }
 
     #[test]
