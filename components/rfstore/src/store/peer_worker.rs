@@ -178,6 +178,35 @@ impl WitnessPreStepFrontier {
         self.state != WitnessPreStepState::Open
     }
 
+    /// Region whose admission slot is currently pending, if any.
+    fn pending_region(&self) -> Option<u64> {
+        match self.state {
+            WitnessPreStepState::Pending { fence, .. } => Some(fence.region_id),
+            _ => None,
+        }
+    }
+
+    /// Reject the pending slot immediately. A Region that cannot interpret its
+    /// committed control entry can never turn this admission into a usable
+    /// owner, and the slot is Store-wide: holding it would park every other
+    /// Region's persistent input until the timeout fires.
+    fn reject_pending(&mut self, region_id: u64) -> Option<WitnessPreStepOutcome> {
+        let WitnessPreStepState::Pending {
+            generation, fence, ..
+        } = self.state
+        else {
+            return None;
+        };
+        if fence.region_id != region_id {
+            return None;
+        }
+        self.accept_completion(WitnessPreStepCompletion {
+            generation,
+            fence,
+            result: WitnessPreStepResult::Denied,
+        })
+    }
+
     /// Poll before either normal receiver. A denied or timed-out selection
     /// explicitly rejects its parked input; it is never mistaken for approval.
     fn poll_completion(&mut self) -> Vec<WitnessPreStepOutcome> {
@@ -1019,7 +1048,26 @@ impl RaftWorker {
     }
 
     fn poll_witness_pre_step_completion(&mut self) {
-        for outcome in self.witness_pre_step.poll_completion() {
+        if let Some(region_id) = self.witness_pre_step.pending_region() {
+            let blocked = self
+                .ctx
+                .try_get_peer(region_id)
+                .is_some_and(|peer| peer.peer_fsm.lock().unwrap().peer.blocked_index.is_some());
+            if blocked {
+                let outcomes: Vec<_> = self
+                    .witness_pre_step
+                    .reject_pending(region_id)
+                    .into_iter()
+                    .collect();
+                self.apply_witness_pre_step_outcomes(outcomes);
+            }
+        }
+        let outcomes = self.witness_pre_step.poll_completion();
+        self.apply_witness_pre_step_outcomes(outcomes);
+    }
+
+    fn apply_witness_pre_step_outcomes(&mut self, outcomes: Vec<WitnessPreStepOutcome>) {
+        for outcome in outcomes {
             match outcome {
                 WitnessPreStepOutcome::Admitted { fence, owner }
                     if self.witness_pre_step_fence_is_current(fence)

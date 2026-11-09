@@ -646,6 +646,38 @@ fn test_uncommitted_unknown_tail_allows_only_sealed_recovery_handoff() {
 }
 
 #[test]
+fn test_blocked_region_releases_the_worker_admission_slot() {
+    let mut fixture = Fixture::new(ACCEPTED);
+    let record = fixture.hold_owner(OwnerKind::Recovery);
+    let _outcome = fixture.attempt_unknown_ready();
+    fixture.assert_owner_evidence(&record);
+    let region = fixture.source.peer_fsm.lock().unwrap().peer.region_id;
+    let peer_id = fixture.source.peer_fsm.lock().unwrap().peer.peer_id();
+    let fence = WitnessPreStepFence {
+        region_id: region,
+        peer_id,
+        term: 6,
+        version: 1,
+        conf_ver: 1,
+    };
+    let _ = fixture.worker.witness_pre_step.begin(fence);
+    assert!(fixture.worker.witness_pre_step.is_blocked());
+    assert_eq!(
+        fixture.worker.witness_pre_step.pending_region(),
+        Some(region)
+    );
+
+    // The blocked Region can never turn this admission into a usable owner,
+    // and the slot is Store-wide. It must be released instead of parking every
+    // other Region's persistent input until the timeout fires.
+    fixture.worker.poll_witness_pre_step_completion();
+    assert!(
+        !fixture.worker.witness_pre_step.is_blocked(),
+        "a blocked Region must not keep the worker admission slot"
+    );
+}
+
+#[test]
 fn test_foreign_ready_persists_and_acknowledges_without_owner() {
     let mut fixture = Fixture::new(ACCEPTED);
     let message = fixture.foreign_append(CONTROL + 1);
