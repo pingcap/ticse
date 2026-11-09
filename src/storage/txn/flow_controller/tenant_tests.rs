@@ -119,7 +119,7 @@ async fn test_burst_update_notifies_work_without_granting_or_waking_handoff() {
     assert!(poll!(work.as_mut()).is_pending());
     assert!(poll!(changed.as_mut()).is_pending());
     controller
-        .update_config(None, Some(Duration::from_millis(5)), None, None, None, None)
+        .update_config(None, Some(Duration::from_millis(5)), None, None, None)
         .unwrap();
     assert!(poll!(work.as_mut()).is_ready());
     assert!(poll!(changed.as_mut()).is_pending());
@@ -130,14 +130,13 @@ async fn test_burst_update_notifies_work_without_granting_or_waking_handoff() {
     futures::pin_mut!(work);
     assert!(poll!(work.as_mut()).is_pending());
     controller
-        .update_config(None, Some(Duration::from_millis(5)), None, None, None, None)
+        .update_config(None, Some(Duration::from_millis(5)), None, None, None)
         .unwrap();
     assert!(poll!(work.as_mut()).is_pending());
     controller
         .update_config(
             Some("invalid"),
             Some(Duration::from_millis(20)),
-            None,
             None,
             None,
             None,
@@ -157,7 +156,7 @@ fn test_burst_and_mode_batch_validation_prevents_partial_updates() {
         Duration::from_millis(1001),
     ] {
         controller
-            .update_config(Some("enforce"), Some(burst), None, None, None, None)
+            .update_config(Some("enforce"), Some(burst), None, None, None)
             .unwrap_err();
         assert_eq!(controller.mode(), "legacy");
         assert_eq!(controller.burst_window(), Duration::from_millis(20));
@@ -166,7 +165,6 @@ fn test_burst_and_mode_batch_validation_prevents_partial_updates() {
         .update_config(
             Some("enforce"),
             Some(Duration::from_millis(5)),
-            None,
             None,
             None,
             None,
@@ -193,7 +191,6 @@ fn test_backend_target_batch_validation_keeps_mode_burst_and_receipts_atomic() {
                 Some("enforce"),
                 Some(Duration::from_millis(1)),
                 Some(target),
-                Some(false),
                 None,
                 None,
             )
@@ -210,7 +207,6 @@ fn test_backend_target_batch_validation_keeps_mode_burst_and_receipts_atomic() {
             Some("invalid"),
             Some(Duration::from_millis(1)),
             Some(Duration::from_millis(10)),
-            Some(false),
             None,
             None,
         )
@@ -224,7 +220,6 @@ fn test_backend_target_batch_validation_keeps_mode_burst_and_receipts_atomic() {
             Some("enforce"),
             Some(Duration::ZERO),
             Some(Duration::from_millis(10)),
-            Some(false),
             None,
             None,
         )
@@ -234,7 +229,6 @@ fn test_backend_target_batch_validation_keeps_mode_burst_and_receipts_atomic() {
         backend_ready::DEFAULT_TARGET
     );
     assert_eq!(controller.mode(), "legacy");
-    assert!(controller.wal_rate_control_enabled());
     assert!(controller.state.lock().policy.drained());
 }
 
@@ -252,12 +246,10 @@ async fn test_backend_target_and_mode_updates_do_not_move_byte_owners() {
             Some("enforce"),
             Some(Duration::from_millis(5)),
             Some(Duration::from_millis(10)),
-            Some(false),
             None,
             None,
         )
         .unwrap();
-    assert!(!controller.wal_rate_control_enabled());
     assert_eq!(controller.store.total_bytes_consumed(0), 64);
     assert_eq!(controller.state.lock().legacy_active, 1);
     assert_eq!(
@@ -282,12 +274,10 @@ async fn test_backend_target_and_mode_updates_do_not_move_byte_owners() {
             Some("observe"),
             Some(Duration::from_millis(1)),
             Some(Duration::from_millis(2)),
-            Some(true),
             None,
             None,
         )
         .unwrap();
-    assert!(controller.wal_rate_control_enabled());
     let after = controller.state.lock().policy.snapshot();
     assert_eq!(before.inflight_bytes, after.inflight_bytes);
     assert_eq!(before.inflight_requests, after.inflight_requests);
@@ -336,7 +326,7 @@ fn test_burst_update_preserves_selected_receipt_and_cancel_refunds_once() {
         id
     };
     controller
-        .update_config(None, Some(Duration::from_millis(5)), None, None, None, None)
+        .update_config(None, Some(Duration::from_millis(5)), None, None, None)
         .unwrap();
     {
         let state = controller.state.lock();
@@ -349,88 +339,6 @@ fn test_burst_update_preserves_selected_receipt_and_cancel_refunds_once() {
     assert!(state.waiting.is_empty());
     assert_eq!(state.policy.snapshot().inflight_bytes, 0);
     assert!(state.policy.drained());
-    assert_eq!(controller.store.total_bytes_consumed(0), 0);
-}
-
-#[tokio::test]
-async fn test_wal_toggle_notifies_once_without_waking_handoff_or_recharging_legacy() {
-    let controller = new_controller("legacy", 0);
-    let mut receipt = controller
-        .acquire(1, 64, Instant::now(), deadline())
-        .await
-        .unwrap();
-    receipt.mark_submitted();
-    for enabled in [false, true, false] {
-        let work = controller.work.notified();
-        let changed = controller.changed.notified();
-        futures::pin_mut!(work, changed);
-        assert!(poll!(work.as_mut()).is_pending());
-        assert!(poll!(changed.as_mut()).is_pending());
-        controller
-            .update_config(None, None, None, Some(enabled), None, None)
-            .unwrap();
-        assert!(poll!(work.as_mut()).is_ready());
-        assert!(poll!(changed.as_mut()).is_pending());
-        assert_eq!(controller.wal_rate_control_enabled(), enabled);
-        assert_eq!(controller.state.lock().legacy_active, 1);
-        assert_eq!(controller.state.lock().policy.snapshot().balance, 0.0);
-        assert_eq!(controller.store.total_bytes_consumed(0), 64);
-        let work = controller.work.notified();
-        futures::pin_mut!(work);
-        assert!(poll!(work.as_mut()).is_pending());
-        controller
-            .update_config(None, None, None, Some(enabled), None, None)
-            .unwrap();
-        assert!(poll!(work.as_mut()).is_pending());
-    }
-    receipt.finish(true);
-    receipt.finish(true);
-    assert_eq!(controller.state.lock().legacy_active, 0);
-    assert_eq!(controller.store.total_bytes_consumed(0), 64);
-}
-
-#[test]
-fn test_wal_toggle_keeps_selected_receipt_and_live_backend_probe() {
-    let controller = new_controller("enforce", 0);
-    let now = Instant::now();
-    let probe = controller.backend_ready_probe(64);
-    let id = {
-        let mut state = controller.state.lock();
-        let id = state.policy.enqueue(1, 64, now).unwrap();
-        state.waiting.insert(
-            id,
-            Waiting {
-                notify: None,
-                grant: None,
-            },
-        );
-        controller.drive(&mut state, now);
-        id
-    };
-    for enabled in [false, true, false] {
-        controller
-            .update_config(None, None, None, Some(enabled), None, None)
-            .unwrap();
-        let state = controller.state.lock();
-        assert_eq!(state.waiting[&id].grant.as_ref().unwrap().bytes, 64);
-        assert_eq!(state.policy.snapshot().inflight_bytes, 64);
-        assert_eq!(state.policy.snapshot().balance, 0.0);
-        assert_eq!(
-            controller.backend_observer.snapshot(Instant::now()).pending,
-            1
-        );
-    }
-    // A probe from before the toggle remains owned, but cannot supply fresh
-    // successful evidence for a recovery decision under the new gate.
-    probe.finish(true, Instant::now());
-    let observation = controller
-        .backend_observer
-        .snapshot(Instant::now() + Duration::from_secs(1));
-    assert_eq!(observation.pending, 0);
-    assert_eq!(observation.successes, 0);
-    controller.cancel(id);
-    controller.cancel(id);
-    assert!(controller.state.lock().policy.drained());
     assert_eq!(controller.store.total_bytes_consumed(0), 0);
 }
 
@@ -455,13 +363,11 @@ fn test_wal_source_binds_once_and_is_controller_local() {
     assert_eq!(snapshot.wal_compacted_epoch, source.compacted_epoch_id);
     assert_eq!(snapshot.wal_ring_len, source.epoch_rotate_len);
     assert_eq!(snapshot.wal_reuse_headroom, source.reuse_headroom());
-    assert!(snapshot.wal_rate_limit.is_infinite());
 
     let unsupported = other.state.lock().policy.snapshot();
     assert!(!unsupported.wal_source_available);
     assert_eq!(unsupported.wal_ring_len, 0);
     assert_eq!(unsupported.wal_reuse_headroom, 0);
-    assert!(unsupported.wal_rate_limit.is_infinite());
 
     // A retained controller must not keep the engine's directory lock alive.
     drop(engine);
@@ -469,90 +375,6 @@ fn test_wal_source_binds_once_and_is_controller_local() {
     config.disable_compaction = true;
     let reopened = rfengine::RfEngine::open(directory.path(), &config, None, None).unwrap();
     assert_eq!(reopened.wal_pressure_snapshot().current_epoch_id, 1);
-}
-
-#[tokio::test]
-async fn test_wal_shadow_budget_preserves_legacy_rate_and_receipt_owner() {
-    let (_directory, engine) = new_wal_engine();
-    let controller = new_controller("observe", 0);
-    controller
-        .bind_wal_pressure_source(engine.wal_pressure_observer())
-        .unwrap();
-    let mut legacy = controller
-        .acquire(1, 4096, Instant::now(), deadline())
-        .await
-        .unwrap();
-    legacy.mark_submitted();
-
-    // Publish an actual rotation while compaction remains behind. The shadow
-    // policy learns from the legacy grant but cannot change its bucket.
-    let mut entry = raft::eraftpb::Entry::default();
-    entry.set_index(1);
-    entry.set_term(1);
-    entry.set_data(vec![0; 20 << 10].into());
-    let mut batch = rfengine::WriteBatch::new();
-    batch.append_raft_log(1, 1, 1, &entry);
-    engine.write(batch).unwrap();
-    assert_eq!(engine.wal_pressure_snapshot().reuse_headroom(), 2);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            controller.tick();
-            if controller
-                .state
-                .lock()
-                .policy
-                .snapshot()
-                .wal_rate_limit
-                .is_finite()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("WAL shadow budget did not observe compaction pressure");
-    {
-        let state = controller.state.lock();
-        let snapshot = state.policy.snapshot();
-        assert!(snapshot.wal_source_available);
-        assert!(snapshot.wal_rate_limit.is_finite());
-        assert!(snapshot.wal_rate_limit > 10.0);
-        assert_eq!(snapshot.wal_cuts, 1);
-        assert_eq!(snapshot.inflight_bytes, 0);
-        assert_eq!(snapshot.balance, 0.0);
-        assert_eq!(state.legacy_active, 1);
-        assert!(!state.managed);
-    }
-    assert_eq!(controller.store.speed_limit(), f64::INFINITY);
-    assert_eq!(controller.store.total_bytes_consumed(0), 4096);
-
-    controller.set_mode("enforce").unwrap();
-    let mut victim = Box::pin(controller.acquire(2, 1, Instant::now(), deadline()));
-    assert!(poll!(victim.as_mut()).is_pending());
-    assert_eq!(controller.state.lock().legacy_active, 1);
-    legacy.finish(true);
-    controller.tick();
-    let mut victim = victim.await.unwrap();
-    assert!(matches!(&victim.owner, Some(Owner::Managed(_))));
-    assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 1);
-    assert_eq!(controller.store.total_bytes_consumed(0), 4096);
-    victim.mark_submitted();
-    victim.finish(true);
-    victim.finish(true);
-
-    controller.set_mode("legacy").unwrap();
-    controller.tick();
-    let next = controller
-        .acquire(2, 8, Instant::now(), deadline())
-        .await
-        .unwrap();
-    assert!(matches!(&next.owner, Some(Owner::Legacy)));
-    assert_eq!(controller.store.total_bytes_consumed(0), 4104);
-    drop(next);
-    assert_eq!(controller.store.total_bytes_consumed(0), 4096);
-    assert_eq!(controller.store.speed_limit(), f64::INFINITY);
-    assert!(controller.state.lock().policy.drained());
 }
 
 #[tokio::test]
@@ -689,7 +511,6 @@ async fn test_enforce_to_legacy_repay_large_request_debt_before_handoff() {
             None,
             None,
             None,
-            None,
         )
         .unwrap();
     let mut next = Box::pin(controller.acquire(2, 1, Instant::now(), deadline()));
@@ -735,7 +556,6 @@ async fn test_mode_flip_charges_each_request_once() {
             None,
             None,
             None,
-            None,
         )
         .unwrap();
     let mut waiting = Box::pin(controller.acquire(2, 32, Instant::now(), deadline()));
@@ -744,7 +564,6 @@ async fn test_mode_flip_charges_each_request_once() {
         .update_config(
             Some("observe"),
             Some(Duration::from_millis(20)),
-            None,
             None,
             None,
             None,
@@ -763,7 +582,7 @@ async fn test_mode_flip_charges_each_request_once() {
         .await
         .unwrap();
     controller
-        .update_config(None, Some(Duration::from_millis(5)), None, None, None, None)
+        .update_config(None, Some(Duration::from_millis(5)), None, None, None)
         .unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 96);
     assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 16);
@@ -866,26 +685,12 @@ async fn test_unknown_submitted_result_retains_charge_and_blocks_handoff() {
             .await
             .unwrap();
         controller
-            .update_config(
-                None,
-                Some(Duration::from_millis(5)),
-                None,
-                Some(false),
-                None,
-                None,
-            )
+            .update_config(None, Some(Duration::from_millis(5)), None, None, None)
             .unwrap();
         permit.mark_submitted();
         drop(permit);
         controller
-            .update_config(
-                None,
-                Some(Duration::from_millis(20)),
-                None,
-                Some(true),
-                None,
-                None,
-            )
+            .update_config(None, Some(Duration::from_millis(20)), None, None, None)
             .unwrap();
         controller
             .set_mode(if mode == "legacy" {

@@ -3,7 +3,7 @@
 This prototype changes who waits for the Store memory limiter. Under selective
 pressure it throttles high-load keyspaces first, leaving lower-load keyspaces
 outside that byte bucket. It combines the existing Store memory pressure curve
-with sustained memtable-growth feedback, WAL-compaction feedback and either
+with sustained memtable-growth feedback and either
 small-write backend-ready latency or local Raft IO batch feedback. It uses
 prepared write bytes for charging.
 The [Chinese design](https://pingcap.feishu.cn/wiki/UYgowKQwGiQ87Ok7Q63cWeE8nOe)
@@ -21,14 +21,13 @@ tenant-aware-backend-ready-rate-control-enabled = true
 tenant-aware-raft-io-rate-control-enabled = false
 tenant-aware-raft-io-high-jitter-multiplier = 3.0
 tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
-tenant-aware-wal-rate-control-enabled = false
 tenant-aware-metrics-keyspaces = []
 ```
 
 `legacy` remains the default. `observe` computes classifications but still uses
 the legacy bucket. `enforce` uses tenant selection and the managed byte bucket.
 The mode, burst window, backend-ready latency target, Raft IO feedback parameters
-and all three rate feedback switches are online configurable. Observe, enforce
+and both latency feedback switches are online configurable. Observe, enforce
 and Raft IO rate feedback require enabled flow control and a positive Store soft
 memory limit. Raft IO rate feedback also requires the startup settings
 `raftstore.io-worker-batch-shadow = true` and
@@ -51,26 +50,10 @@ positive credit; a mode handoff still uses its existing accounting owner.
 With no enabled StoreLimiter, the window may be configured without creating a
 controller; non-legacy mode still requires an enabled StoreLimiter.
 
-Independent WAL rate feedback is opt-in and off by default. The 2026-11-09 warm
-slow-reclaim run (2 MiB/s background reclamation, 30/30 baselines) measured
-206.42 ms victim P99 for WAL+IO against 49.68 / 54.03 ms for the two IO-only
-arms, unchanged offender completion throughput (3973 vs 3993 rows/s) and more
-writer guard waits (3,407 extra nominal 40 ms waits). A finite cap also keeps
-Raft IO baseline learning blocked while demand exists. WAL epochs, reuse
-headroom and binding observations plus the engine writer guard remain enabled,
-so the signal stays available for diagnosis and for future feedback work.
-
-`tenant-aware-wal-rate-control-enabled = false` makes WAL pressure observation
-only: epoch/ring observations continue, but WAL cuts and recovery actions stop,
-its effective byte cap is infinite, and WAL headroom no longer blocks backend
-recovery. Backend latency, memory and emergency conditions still apply. The
-engine writer guard is unchanged. Toggling the switch invalidates old WAL
-learning and backend healthy/bad windows; re-enabling learns from new pressure
-and actual grants rather than restoring a stale cap. Cumulative counters,
-pending requests and receipt ownership remain intact. If this removes the last
-finite budget, old limited debt continues repayment at its previous limited
-rate, capped at zero credit; unrestricted requests do not spend this debt-only
-repayment balance.
+The former `tenant-aware-wal-rate-control-enabled` setting is a deprecated
+no-op retained for reading older configuration files. A true value emits a
+one-time warning; it cannot install a WAL rate. Online updates of this retired
+setting are rejected. It is no longer included in the configuration template.
 
 ## Request and accounting contract
 
@@ -123,8 +106,7 @@ attribution is explicitly a proxy; those two measurements must not be confused.
 
 With fresh observations, the memory-derived budget is the lower of the legacy
 curve and an internal growth cap. The managed rate `B` is the lower of that
-memory budget, the independent WAL cap, and the selected latency cap described
-below. Recovery in one domain cannot erase the other domains' finite caps.
+memory budget and the selected latency cap described below. Recovery in one domain cannot erase the other domains' finite caps.
 Sustained growth above the soft memory limit, with shrinking headroom, lowers this
 cap using recent local grants as its starting point. Each sufficiently spaced new
 sample can lower it once, with the existing minimum rate as a floor. This can
@@ -172,74 +154,40 @@ memory window; the finite rate then grows gradually, and unlimited operation is
 restored only after pending work and debt drain. This is feedback protection,
 not a hard memory reservation or an OOM guarantee.
 
-## WAL-compaction feedback
+## WAL observations and probe eligibility
 
-The rfengine observer supplies published current epoch `E`, compacted epoch `C`
-and the opened engine's effective ring length `N`. The controller uses reuse
-headroom `H = max(0, C + N - E)`, without converting compressed WAL bytes into
-prepared write bytes. The observer retains two atomic counters, rather than the
-engine or its file lock. Its samples are not atomic pairs; current progress can
-lag an in-progress rotating write. They describe pressure, not overwrite safety
-or engine liveness. The WAL writer's existing safety checks remain authoritative.
+WAL pressure is an observation, not a byte-capacity estimate. The engine
+publishes the current epoch E, reclaimed epoch C and effective ring length.
+Reuse headroom counts reusable slots; it is not writable bytes or a throughput
+measurement. The writer's overwrite-safety checks and sleep guard remain
+unchanged.
 
-At `H <= 2`, the controller can start limiting high-load tenants one epoch before
-the usual `H = 1` write-throttle boundary. The first cap is 95% of the larger
-of the aggregate actual local grant rates over one second and five seconds.
-The startup-normalized five-second rate must still exceed the existing Store
-minimum before this first cap can be created; a thin burst cannot trigger it
-earlier merely because its one-second rate exceeds the minimum.
-The shorter window prevents idle history from diluting a newly arriving write
-ramp into an artificially low initial cap. Lower demand is not evidence of
-capacity: learning waits instead of creating a floor-sized cap that would later
-constrain a larger workload. Startup uses the available history, with a minimum
-one-second denominator for the five-second window. Offered work or SQL
-completion throughput cannot seed this cap. Once a valid cap exists, the Store
-minimum remains its lower bound.
-The `wal_seed_short_rate_bytes`, `wal_seed_long_rate_bytes` and
-`wal_seed_rate_bytes` controller-state gauges retain these two rates and the
-selected seed before the 95% factor. They reset when WAL feedback is toggled or
-its pressure source disappears; finite cuts and recovery do not reseed them.
+The independent WAL seed, byte cap, cut/probe/recovery state machine and
+pressure-deferral path have been removed. Historical tests did not establish
+repeatable incremental protection: the warm slow-reclamation run measured
+206.42ms victim P99 with joint feedback versus 49.68/54.03ms in the two IO-only
+arms. Those IO-only arms never installed an IO cap because the old WAL veto
+skipped physical pressure evaluation. These results justify retiring that
+actuator, not claiming the IO replacement has already passed validation.
 
-An existing cap can tighten by 5% on a new producer epoch, starting from the
-cap rather than already-restricted grants. At `H = 1` or `H = 2`, compare
-compaction progress with producer progress since the previous producer rotation.
-If C covered that E advance, the closed-WAL backlog is steady and the cap is
-retained. Keep the anchor across C-only observations, including when C advances
-before E. At `H = 0`, every new producer epoch may tighten the cap because no
-reuse margin remains. All cuts retain the Store minimum rate, pending requests,
-receipts and debt. A C-only advance or repeated observation of unchanged epochs
-cannot justify another cut.
+The policy retains one eligibility decision: after observing headroom at least
+three continuously for five seconds, a performance controller may probe a
+higher effective budget. Lower headroom resets that qualification. This rule
+does not calculate a rate, convert epochs to bytes, seed a cap from grants or
+lower an unlimited budget. It does not block the first IO cut, idle IO-cap
+release, or recovery from a memory emergency. IO and callback-ready feedback
+consume the same eligibility result; an increase that remains hidden behind
+another tighter cap does not raise the effective budget.
 
-Recovery uses the control clock, independently of memory observation timestamps.
-After `H >= 2` continuously for five seconds and compaction progress since the
-last cut, each fresh C advance can undo one 5% cut, at most once per second.
-This allows recovery while one closed WAL remains pending; steady writing need
-not stop before a conservative initial cap can recover. Each compaction credit
-is consumed once. Recovery requires a limited tenant with queued demand near the
-cap, WAL as the binding budget, and no global fallback or current memory
-emergency. A lower independent budget must not drive WAL recovery.
+Unhealthy WAL and rotation windows remain ineligible for healthy-baseline
+learning. A ready IO baseline can evaluate their physical batch latency;
+there is no WAL pressure owner to defer to. Actual slow-reclamation relief
+must come from an IO cut that changes the effective budget and actual grants.
 
-Without fresh compaction credit, a clock probe additionally requires `H >= 3`
-continuously for five seconds, all closed WALs reclaimed, and five seconds since
-the last recovery step. It takes the same bounded step and retains a finite cap.
-Before another clock probe, C must reach the epoch recorded at the previous
-probe. A subsequent cut does not erase that validation requirement. Headroom two
-immediately stops clock probes and resets their separate healthy window; it
-permits only compaction-credit recovery.
-
-Removing the cap requires headroom at least three, post-cut compaction progress,
-and five seconds of sustained low demand with no debt. Offered demand and
-pending plus inflight bytes must both be below half of the effective budget
-(the minimum of WAL and the other active budgets). This accounts for live small
-victim writes without treating a temporary empty queue or a lower IO cap as proof
-that WAL demand disappeared. A memory flush alone cannot remove the WAL cap.
-
-The resulting `B` uses the existing contributor selection, `U/L` partition, FIFO,
-byte virtual time, burst window and large-request debt. WAL pressure does not
-force all tenants into the limited set or reserve a second bucket. Without an
-rfengine source, the memory-only behavior remains unchanged. Observe mode only
-computes this feedback; it does not change the legacy StoreLimiter's real rate.
-No WAL guard, RegionLimiter, persistent format or admission cost model changes.
+Cold-start victim latency protection is a non-goal of this version: before a
+qualified IO baseline and tenant attribution exist, memory protection and the
+engine writer guard remain, but there is no new admission latency fallback.
+A guard-stopped-time controller would require separate design and validation.
 
 ## Backend-ready latency feedback
 
@@ -292,7 +240,7 @@ Recovery requires fresh, sufficient small-write samples: none above target and
 at least 99% below 70% of target, no unknown observations and no overdue live
 probe. Ten seconds of these healthy observations permit a 5% increase only while
 this cap binds, limited demand is queued, memory is healthy and WAL reuse
-headroom is at least three when WAL rate feedback is enabled and a source exists. Recovery does not require
+headroom has qualified for performance recovery when a source exists. Recovery does not require
 a new compacted epoch. A new explicit slow sample or target-overdue probe during
 this tentative increase withdraws only that increase at the normal 100 ms
 control cadence; it need not wait for the stronger sustained-cut condition.
@@ -341,7 +289,8 @@ group of heavy writers. A Store can attribute pressure to two or three heavy
 writers when they account for at least 80% of recent demand and grants, and
 the largest remaining writer has less than half the demand of the smallest
 heavy writer. The group must meet the Store minimum grant rate and a lighter
-writer must remain active. This ties the cap to traffic the Store can control.
+writer must remain active. Attribution and bad-window evidence accumulate concurrently.
+This ties the cap to traffic the Store can control.
 Once a group is throttled, continued demand from that group can support later
 cuts even if its grant share falls. Changing the attributed group clears the
 streaks and requires fresh grant history before another cut. The shared bucket
@@ -349,10 +298,9 @@ still uses the existing tenant selection policy. A cut reduces the current
 grant or lower budget by 10%.
 If the qualifying window's completed-batch P95 is at least twice the high
 threshold, the cut is 20%. Both cuts need the same sustained evidence.
-An earlier, still-finite WAL cap can leave an existing Raft IO cap inactive.
-After active WAL protection clears, new sustained physical overload can cut
-below that WAL cap. Active memory protection and fresh WAL cuts still veto
-Raft IO decisions.
+The independent safety rate contains only memory protection. WAL reuse
+pressure cannot veto pressure evaluation or the first IO cut once a baseline
+exists. Memory protection retains its first-cut veto.
 
 After the Raft IO cap binds, the controller can continue reducing the cap
 while local writes still queue. It requires at least four of five consecutive
@@ -369,9 +317,10 @@ Changing the Raft IO rate switch resets its control history,
 while the learned baseline and request accounting remain intact.
 
 After ten healthy seconds, the controller can remove the cap if the queue is
-empty and either the memory/WAL budget is already as low or offered demand is
+empty and either the memory budget is already as low or offered demand is
 below 90% of the Raft IO cap. Otherwise it probes a 5% increase when the Raft IO
-cap is binding. Three new bad windows roll back the probe, with cuts spaced by
+cap is binding and WAL probe eligibility permits a higher effective budget.
+Idle release is not a capacity probe and bypasses the WAL gate. Three new bad windows roll back the probe, with cuts spaced by
 at least five seconds and another probe held back for 20 seconds.
 
 ## Bounds, observability and limitations
@@ -391,12 +340,12 @@ published at initialization and when the window changes, even in idle Legacy;
 capacity otherwise follows policy rate updates. `burst_window_updated` counts
 only actual online window changes, not initialization or same-value updates.
 Other Legacy policy gauges may still retain their last observed values.
-WAL fields expose source availability, current/compacted epochs, effective ring
-length, reuse headroom, the byte cap and its cut/recovery counts.
-`wal_rate_control_enabled` reports online intent; `wal_rate_limit_bytes` is
-infinite while disabled. `backend_recovery_wal_gate_blocked` reports only the
-WAL headroom recovery condition, not whether every other recovery condition is
-healthy. `wal_rate_control_updated` counts actual switch changes.
+WAL fields expose source availability, current/compacted epochs, effective
+ring length and reuse headroom. `wal_recovery_blocked` reports only the shared
+performance-probe eligibility; it does not mean that grants or idle release
+are blocked. WAL action/rate gauges and `wal_protection` decisions are removed.
+`wal_learning_blocked` identifies an excluded cold-baseline window;
+`wal_recovery_blocked` in IO decisions identifies a denied upward probe.
 `raft_io_rate_control_enabled` and `backend_ready_rate_control_enabled` report
 the configured switches. `raft_io_rate_limit_bytes` and `raft_io_rate_binding`
 show the applied Raft IO cap and whether it limits `B`. `backend_control_active`
@@ -407,20 +356,6 @@ show recent qualifying windows and whether the last cut used them.
 controller is using single-tenant evidence or has no attribution.
 `local_cohort_grant_share` and `local_cohort_grants_qualified` describe the
 current candidate group's grant evidence.
-`wal_probe_recoveries` counts steps without new compaction progress, excluding
-compaction-credit steps and idle cap removal. `wal_steady_rotations` counts
-positive-headroom producer rotations that avoid a new cut because compaction
-kept pace. Each observation counts once, including jumps over several epochs.
-`wal_headroom_two_cuts` and `wal_low_headroom_cuts` split actual cap reductions by
-their published headroom at the decision, not by measured writer sleeps.
-`wal_low_headroom_time_cuts` is a legacy diagnostic and remains zero: repeated
-unchanged epochs do not trigger further reductions. These
-remain pressure heuristics; rotation samples are not phase-independent capacity
-or safety proofs. An unavailable
-source is distinct from zero headroom. `wal_compaction` identifies a WAL cap that
-currently limits `B`; a memory emergency retains its own reason. These epochs and
-caps are local feedback observations, not per-tenant or physical-batch IO timings.
-
 Allowlisted tenant metrics include pending and inflight bytes/requests, demand,
 membership, residency and time since the last wait. The
 `oldest_pending_age_seconds` field measures the age of the current FIFO head;
@@ -455,7 +390,7 @@ use the new `granted` byte counter for enforce-mode grant rates.
 The controller only covers local foreground writes through this control point.
 It cannot directly throttle replicated follower traffic, background work or writes
 already admitted downstream. RegionLimiter may still delay victims independently.
-WAL feedback covers local reuse/compaction pressure, Raft IO feedback covers
+WAL observations constrain performance-probe eligibility; Raft IO feedback covers
 local physical writes, and callback-ready feedback indirectly observes the
 required quorum. Each Store can use its local Raft IO signal to limit its own
 foreground writers. Backend fairness cannot preempt an already formed persist

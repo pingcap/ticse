@@ -1039,6 +1039,12 @@ Long-lived consumers should retain `wal_pressure_observer`, which shares only
 the epoch counters, rather than the engine. It does not retain engine resources
 and can return the last published values after shutdown without proving liveness.
 
+The tenant-aware StoreLimiter consumes these observations only to qualify
+healthy learning windows and upward performance probes. It no longer derives
+or installs an independent WAL byte rate. Writer safety and epoch reuse rules
+remain unchanged. See the [StoreLimiter contract](../../doc/features/tenant-aware-store-limiter.md)
+for the single-budget composition and cold-start protection boundary.
+
 - `raft_engine_pending_compaction_wals`:
   - Number of WAL epochs waiting for compaction.
   - Growth indicates compaction lag and potential throttling.

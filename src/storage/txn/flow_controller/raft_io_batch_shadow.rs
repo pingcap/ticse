@@ -64,10 +64,8 @@ pub(super) struct Load {
     pub bypass_budget: f64,
     /// The independent memory and WAL ceiling before applying the IO cap.
     pub safety_rate: f64,
-    /// Whether `safety_rate` is the WAL cap. That cap is a controller, not a
-    /// hard resource bound, so a Store may take over when it is not relieving
-    /// the pressure. Memory protection keeps its veto.
-    pub safety_wal: bool,
+    /// Whether WAL reuse margin permits a performance-cap increase.
+    pub recovery_allowed: bool,
     pub min_rate: f64,
 }
 
@@ -121,15 +119,10 @@ impl Competition {
 #[derive(Clone, Copy)]
 pub(super) struct Safety {
     pub memory: bool,
-    /// WAL reuse congestion: low headroom, or a cut happened in the window.
+    /// WAL reuse congestion excludes unhealthy baseline samples.
     /// Guard and rotation stalls are a poor sample of the healthy path.
     pub wal: bool,
-    /// Whether this sample's pressure decision belongs to the independent WAL
-    /// controller. Without it no WAL cap can relieve the congestion, so a
-    /// learned baseline must judge the physical batches instead of deferring.
-    pub defer_to_wal: bool,
     pub wal_epoch: Option<u32>,
-    pub wal_cuts: u64,
     pub learning_blocked: bool,
 }
 
@@ -138,7 +131,6 @@ struct WindowContext {
     invalid: bool,
     memory: bool,
     wal: bool,
-    defer_to_wal: bool,
     learning_blocked: bool,
     oldest: Option<(u64, Duration)>,
 }
@@ -155,13 +147,8 @@ impl WindowContext {
             return;
         };
         self.memory |= safety.memory;
-        let cut = previous.is_some_and(|previous| previous.wal_cuts != safety.wal_cuts);
-        let congested = safety.wal || cut;
-        self.wal |= congested;
-        // Pair the conditions per sample. Accumulating them separately could
-        // defer a window in which WAL congestion and an owning controller never
-        // overlapped, for example across an online switch change.
-        self.defer_to_wal |= congested && safety.defer_to_wal;
+        self.wal |=
+            safety.wal || previous.is_some_and(|previous| previous.wal_epoch != safety.wal_epoch);
         self.learning_blocked |= safety.learning_blocked
             || safety.wal_epoch.is_none()
             || previous.is_some_and(|previous| previous.wal_epoch != safety.wal_epoch);
@@ -423,17 +410,10 @@ impl Decisions {
             {
                 return "awaiting_grant_history";
             }
-            // A first cut still requires a grant below independent safety,
-            // unless that safety is the WAL cap and the WAL controller is no
-            // longer relieving the pressure: the Store must then be able to
-            // take over. The cut still starts from `rate` below, which keeps
-            // that cap in the budget. An existing cap can become nonbinding
-            // when safety contracts; fresh physical pressure after the safety
-            // veto clears may tighten it from the lower, effective rate.
+            // Memory protection retains its first-cut veto.
             if self.cap.is_infinite()
                 && load.safety_rate.is_finite()
                 && load.grant >= load.safety_rate
-                && !load.safety_wal
             {
                 return "safety_binding";
             }
@@ -484,15 +464,23 @@ impl Decisions {
         if self.cap.is_infinite() || self.healthy < HEALTHY_SECONDS || second < self.next_change {
             return "healthy";
         }
-        self.healthy = 0;
         self.probe_from = None;
         self.moderate = Moderate::default();
         if nonbinding {
+            self.healthy = 0;
             self.cap = f64::INFINITY;
             self.anchor = None;
             self.limited_cohort = None;
             return "would_release";
         }
+        // WAL margin gates only a probe that raises the effective budget.
+        // Idle release above is not a capacity probe and must remain possible.
+        if !load.recovery_allowed
+            && (self.cap * 1.05).min(load.safety_rate) > self.cap.min(load.safety_rate)
+        {
+            return "wal_recovery_blocked";
+        }
+        self.healthy = 0;
         self.probe_from = Some(self.cap);
         self.cap *= 1.05;
         self.next_change = second + CUT_INTERVAL;
@@ -707,12 +695,6 @@ impl Shadow {
         if context.wal && self.baseline.is_none() {
             return self.skip("wal_learning_blocked");
         }
-        // Defer the pressure decision while an independent WAL controller owns
-        // the congestion. Without one, nothing can relieve it and the physical
-        // batches must judge it instead.
-        if context.defer_to_wal {
-            return self.skip("wal_protection");
-        }
         let Some(baseline) = &self.baseline else {
             let ordinary = window.batches();
             if second < self.started + WARMUP_SECONDS
@@ -893,7 +875,7 @@ mod tests {
             queued: false,
             bypass_budget: 5.0,
             safety_rate: f64::INFINITY,
-            safety_wal: false,
+            recovery_allowed: true,
             min_rate: 1.0,
         }
     }
@@ -1040,89 +1022,6 @@ mod tests {
         }
         assert_eq!(decide(&mut decisions, 11, &load, high(None)), "would_cut");
         assert_eq!(decisions.cap, 90.0);
-    }
-
-    #[test]
-    fn test_raft_io_batch_shadow_takes_over_a_non_relieving_wal_budget() {
-        let mut load = mixed_load();
-        load.safety_rate = 78.0;
-        load.safety_wal = true;
-        load.grant = 78.0;
-
-        // The WAL cap binds the effective budget, so the Store starts its own
-        // cap from it instead of being vetoed as an unrelated safety cap.
-        let mut decisions = Decisions::default();
-        let mut outcome = "high_evidence";
-        for second in 1..=12 {
-            outcome = decide(&mut decisions, second, &load, high(None));
-            if outcome == "would_cut" {
-                break;
-            }
-        }
-        assert_eq!(outcome, "would_cut");
-        assert!(decisions.cap < 78.0);
-        assert!(decisions.cap >= decisions.rate_floor(78.0));
-    }
-
-    #[test]
-    fn test_raft_io_batch_shadow_memory_protection_wins_over_a_wal_switch() {
-        let mut shadow = baseline_ready_shadow();
-        shadow.decisions.bad = BAD_WINDOWS;
-        let before = Safety {
-            memory: false,
-            wal: false,
-            defer_to_wal: false,
-            wal_epoch: Some(1),
-            wal_cuts: 0,
-            learning_blocked: false,
-        };
-        // Memory protection owns the decision while the WAL switch changes
-        // inside the window; no deferral state leaks either way.
-        let mut context = WindowContext::default();
-        for defer_to_wal in [true, false] {
-            context.observe(
-                Some(Safety {
-                    memory: true,
-                    defer_to_wal,
-                    ..before
-                }),
-                Some(before),
-                None,
-            );
-        }
-        assert_eq!(
-            shadow.evaluate(
-                BAD_WINDOWS,
-                RaftIoBatchWindow::default(),
-                context,
-                mixed_load()
-            ),
-            "memory_protection"
-        );
-        assert_eq!(shadow.decisions.bad, 0);
-        assert_eq!(shadow.cap(), 90.0);
-    }
-
-    #[test]
-    fn test_raft_io_batch_shadow_keeps_the_first_cut_veto_for_a_resource_bound() {
-        let mut load = mixed_load();
-        load.safety_rate = 78.0;
-        load.safety_wal = false;
-        load.grant = 78.0;
-
-        // Memory protection is a resource bound, not a controller: the Store
-        // must keep deferring its first cut while that cap limits traffic.
-        // `safety_wal` is also false when the WAL and memory caps tie, which
-        // the policy test pins separately.
-        let mut decisions = Decisions::default();
-        let mut outcome = "";
-        for second in 1..=12 {
-            outcome = decide(&mut decisions, second, &load, high(None));
-        }
-        // The first seconds build the required grant history before the veto
-        // decides, so only the settled outcome is asserted.
-        assert_eq!(outcome, "safety_binding");
-        assert!(decisions.cap.is_infinite());
     }
 
     #[test]
@@ -1535,9 +1434,9 @@ mod tests {
             Some(Safety {
                 memory: true,
                 wal: false,
-                defer_to_wal: false,
+
                 wal_epoch: Some(1),
-                wal_cuts: 0,
+
                 learning_blocked: false,
             }),
             None,
@@ -1555,6 +1454,113 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_wal_congestion_and_rotation_cannot_teach_a_cold_baseline() {
+        let before = Safety {
+            memory: false,
+            wal: false,
+            wal_epoch: Some(1),
+            learning_blocked: false,
+        };
+        for safety in [
+            Safety {
+                wal: true,
+                ..before
+            },
+            Safety {
+                wal_epoch: Some(2),
+                ..before
+            },
+        ] {
+            let mut shadow = Shadow::new(Arc::default());
+            let mut context = WindowContext::default();
+            context.observe(Some(safety), Some(before), None);
+            assert_eq!(
+                shadow.evaluate(10, RaftIoBatchWindow::default(), context, mixed_load()),
+                "wal_learning_blocked"
+            );
+            assert_eq!(shadow.learned_windows, 0);
+            assert!(shadow.cap().is_infinite());
+        }
+    }
+
+    #[test]
+    fn test_wal_congestion_does_not_veto_ready_baseline_pressure_evaluation() {
+        let mut shadow = baseline_ready_shadow();
+        let context = WindowContext {
+            wal: true,
+            ..WindowContext::default()
+        };
+        assert_eq!(
+            shadow.evaluate(10, RaftIoBatchWindow::default(), context, mixed_load()),
+            "collecting_samples"
+        );
+    }
+
+    #[test]
+    fn test_low_wal_margin_allows_first_cut_but_memory_keeps_its_veto() {
+        for memory_binding in [false, true] {
+            let mut decisions = Decisions::default();
+            let mut load = mixed_load();
+            load.recovery_allowed = false;
+            if memory_binding {
+                load.safety_rate = load.grant;
+            }
+            let mut reason = "";
+            for second in 1..=12 {
+                reason = decide(&mut decisions, second, &load, high(None));
+                if reason == "would_cut" {
+                    break;
+                }
+            }
+            assert_eq!(
+                reason,
+                if memory_binding {
+                    "safety_binding"
+                } else {
+                    "would_cut"
+                }
+            );
+            assert_eq!(decisions.cap.is_infinite(), memory_binding);
+        }
+    }
+
+    #[test]
+    fn test_low_wal_margin_blocks_probe_but_allows_idle_release() {
+        for idle in [false, true] {
+            let mut decisions = Decisions::default();
+            decisions.cap = 90.0;
+            decisions.anchor = Some(100.0);
+            let mut load = mixed_load();
+            load.recovery_allowed = false;
+            load.queued = !idle;
+            if idle {
+                load.demand = 20.0;
+            }
+            let mut reason = "";
+            for second in 1..=HEALTHY_SECONDS {
+                reason = decide(&mut decisions, second, &load, healthy());
+            }
+            assert_eq!(
+                reason,
+                if idle {
+                    "would_release"
+                } else {
+                    "wal_recovery_blocked"
+                }
+            );
+            if !idle {
+                assert_eq!(decisions.cap, 90.0);
+                load.recovery_allowed = true;
+                assert_eq!(
+                    decide(&mut decisions, HEALTHY_SECONDS + 1, &load, healthy()),
+                    "would_probe"
+                );
+                assert_eq!(decisions.cap, 94.5);
+            }
+        }
+    }
+
     fn baseline_ready_shadow() -> Shadow {
         let mut shadow = Shadow::new(Arc::default());
         let mut observations = [Duration::from_millis(2); BASELINE_WINDOWS];
@@ -1564,143 +1570,6 @@ mod tests {
         shadow.decisions.cap = 90.0;
         shadow.decisions.anchor = Some(100.0);
         shadow
-    }
-
-    fn wal_safety(before: Safety, wal: bool, defer_to_wal: bool) -> Safety {
-        Safety {
-            wal,
-            defer_to_wal,
-            ..before
-        }
-    }
-
-    #[test]
-    fn test_raft_io_batch_shadow_wal_controller_defers_pressure_windows() {
-        let mut load = mixed_load();
-        load.safety_rate = 80.0;
-        load.grant = 78.0;
-        let before = Safety {
-            memory: false,
-            wal: false,
-            defer_to_wal: false,
-            wal_epoch: Some(1),
-            wal_cuts: 0,
-            learning_blocked: false,
-        };
-        // Low headroom and a WAL cut both mark a window as congested.
-        for safety in [
-            wal_safety(before, true, true),
-            Safety {
-                wal_cuts: 1,
-                ..wal_safety(before, false, true)
-            },
-        ] {
-            let mut shadow = baseline_ready_shadow();
-            for second in 1..BAD_WINDOWS {
-                shadow.decisions.evaluate(second, &load, high(None));
-            }
-            let mut context = WindowContext::default();
-            context.observe(Some(safety), Some(before), None);
-            assert_eq!(
-                shadow.evaluate(
-                    BAD_WINDOWS,
-                    RaftIoBatchWindow::default(),
-                    context,
-                    mixed_load(),
-                ),
-                "wal_protection"
-            );
-            assert_eq!(shadow.decisions.bad, 0);
-            assert_eq!(shadow.cap(), 90.0);
-            for second in BAD_WINDOWS + 1..BAD_WINDOWS * 2 {
-                assert_eq!(
-                    shadow.decisions.evaluate(second, &load, high(None)),
-                    "high_evidence"
-                );
-            }
-            assert_eq!(
-                shadow
-                    .decisions
-                    .evaluate(BAD_WINDOWS * 2, &load, high(None)),
-                "would_cut"
-            );
-        }
-    }
-
-    #[test]
-    fn test_raft_io_batch_shadow_wal_learning_blocked_until_baseline_ready() {
-        let before = Safety {
-            memory: false,
-            wal: false,
-            defer_to_wal: false,
-            wal_epoch: Some(1),
-            wal_cuts: 0,
-            learning_blocked: false,
-        };
-        for safety in [
-            wal_safety(before, true, true),
-            wal_safety(before, true, false),
-            Safety {
-                wal_cuts: 1,
-                ..before
-            },
-        ] {
-            // A cold baseline cannot be learned through a congested window,
-            // whether or not a WAL controller owns it.
-            let mut shadow = Shadow::new(Arc::default());
-            let mut context = WindowContext::default();
-            context.observe(Some(safety), Some(before), None);
-            assert_eq!(
-                shadow.evaluate(1, RaftIoBatchWindow::default(), context, mixed_load()),
-                "wal_learning_blocked"
-            );
-        }
-    }
-
-    #[test]
-    fn test_raft_io_batch_shadow_judges_pressure_without_a_wal_controller() {
-        let before = Safety {
-            memory: false,
-            wal: false,
-            defer_to_wal: false,
-            wal_epoch: Some(1),
-            wal_cuts: 0,
-            learning_blocked: false,
-        };
-        // Congested, but no controller owns it: the learned baseline evaluates.
-        let mut shadow = baseline_ready_shadow();
-        let mut context = WindowContext::default();
-        context.observe(Some(wal_safety(before, true, false)), Some(before), None);
-        assert_eq!(
-            shadow.evaluate(1, RaftIoBatchWindow::default(), context, mixed_load()),
-            "collecting_samples"
-        );
-    }
-
-    #[test]
-    fn test_raft_io_batch_shadow_wal_switch_boundary_does_not_defer() {
-        let before = Safety {
-            memory: false,
-            wal: false,
-            defer_to_wal: false,
-            wal_epoch: Some(1),
-            wal_cuts: 0,
-            learning_blocked: false,
-        };
-        // The switch turned on only after the congestion ended: the two
-        // conditions never overlapped in one sample, so the window must not
-        // defer even though both findings exist.
-        let congested_without_owner = wal_safety(before, true, false);
-        let owned_without_congestion = wal_safety(before, false, true);
-        let mut context = WindowContext::default();
-        context.observe(Some(congested_without_owner), Some(before), None);
-        context.observe(
-            Some(owned_without_congestion),
-            Some(congested_without_owner),
-            None,
-        );
-        assert!(context.wal);
-        assert!(!context.defer_to_wal);
     }
 
     #[test]

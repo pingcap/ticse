@@ -182,12 +182,7 @@ impl TenantStoreLimiter {
         let mode = Mode::parse(mode).expect("validated tenant-aware mode");
         let policy = Policy::new(burst, max_pending_bytes, now);
         Self::publish_burst_window(&policy);
-        STATE
-            .with_label_values(&["wal_rate_control_enabled"])
-            .set(1.0);
-        STATE
-            .with_label_values(&["backend_recovery_wal_gate_blocked"])
-            .set(0.0);
+        STATE.with_label_values(&["wal_recovery_blocked"]).set(0.0);
         Arc::new(Self {
             store,
             state: Mutex::new(State {
@@ -287,7 +282,7 @@ impl TenantStoreLimiter {
     /// Publishes intent. New requests wait during ledger handoff; old receipts
     /// retain their original accounting owner through completion/cancellation.
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
-        self.update_config(Some(mode), None, None, None, None, None)
+        self.update_config(Some(mode), None, None, None, None)
     }
 
     /// Prevalidates and applies mode, burst, latency target and feedback
@@ -298,7 +293,6 @@ impl TenantStoreLimiter {
         mode: Option<&str>,
         burst: Option<Duration>,
         backend_target: Option<Duration>,
-        wal_rate_control: Option<bool>,
         backend_ready_rate_control: Option<bool>,
         raft_io: Option<RaftIoControlUpdate>,
     ) -> Result<(), String> {
@@ -319,7 +313,7 @@ impl TenantStoreLimiter {
                 "tenant-aware-backend-ready-latency-target must be between 1ms and 1s".to_owned(),
             );
         }
-        let (mode_changed, burst_changed, target_changed, wal_changed, latency_changed) = {
+        let (mode_changed, burst_changed, target_changed, latency_changed) = {
             let mut state = self.state.lock();
             let managed = state.managed;
             let now = Instant::now();
@@ -331,11 +325,6 @@ impl TenantStoreLimiter {
             if burst_changed {
                 Self::publish_burst_window(&state.policy);
             }
-            let wal_changed = wal_rate_control.is_some_and(|enabled| {
-                state
-                    .policy
-                    .update_wal_rate_control(enabled, now, self.pressure(), managed)
-            });
             let mode_changed = mode.is_some_and(|mode| state.desired != mode);
             let raft_io_changed = raft_io
                 .enabled
@@ -359,7 +348,7 @@ impl TenantStoreLimiter {
                     .with_label_values(&["backend_target_seconds"])
                     .set(target.as_secs_f64());
             }
-            if mode_changed || target_changed || wal_changed || backend_changed {
+            if mode_changed || target_changed || backend_changed {
                 let target = state.backend_target;
                 self.backend_observer.reset(target);
                 state.policy.reset_backend_evidence(target, now);
@@ -383,7 +372,7 @@ impl TenantStoreLimiter {
                     raft_io.min_anchor_rate_ratio,
                 );
             }
-            if wal_changed || latency_changed {
+            if latency_changed {
                 self.publish_policy(state.policy.snapshot());
             }
             if let Some(mode) = mode {
@@ -392,13 +381,7 @@ impl TenantStoreLimiter {
                     .with_label_values(&["transition"])
                     .set(f64::from(state.managed != (mode == Mode::Enforce)));
             }
-            (
-                mode_changed,
-                burst_changed,
-                target_changed,
-                wal_changed,
-                latency_changed,
-            )
+            (mode_changed, burst_changed, target_changed, latency_changed)
         };
         if mode.is_some() {
             EVENTS.with_label_values(&["mode_requested"]).inc();
@@ -409,17 +392,12 @@ impl TenantStoreLimiter {
         if target_changed {
             EVENTS.with_label_values(&["backend_target_updated"]).inc();
         }
-        if wal_changed {
-            EVENTS
-                .with_label_values(&["wal_rate_control_updated"])
-                .inc();
-        }
         if latency_changed {
             EVENTS
                 .with_label_values(&["latency_rate_control_updated"])
                 .inc();
         }
-        if mode_changed || burst_changed || target_changed || wal_changed || latency_changed {
+        if mode_changed || burst_changed || target_changed || latency_changed {
             self.work.notify_one();
         }
         if mode_changed {
@@ -439,12 +417,6 @@ impl TenantStoreLimiter {
     #[cfg(test)]
     pub fn backend_ready_target(&self) -> Duration {
         self.state.lock().backend_target
-    }
-
-    /// Effective WAL rate feedback intent, including idle Legacy updates.
-    #[cfg(test)]
-    pub fn wal_rate_control_enabled(&self) -> bool {
-        self.state.lock().policy.snapshot().wal_rate_control_enabled
     }
 
     /// Starts observation after flow-control waits. The returned guard retains
@@ -738,59 +710,8 @@ impl TenantStoreLimiter {
             ("wal_ring_len", snapshot.wal_ring_len as f64),
             ("wal_reuse_headroom", snapshot.wal_reuse_headroom as f64),
             (
-                "wal_rate_control_enabled",
-                f64::from(snapshot.wal_rate_control_enabled),
-            ),
-            ("wal_rate_limit_bytes", snapshot.wal_rate_limit),
-            ("wal_relief_pending", f64::from(snapshot.wal_relief_pending)),
-            ("wal_relief_age_seconds", snapshot.wal_relief_age_seconds),
-            ("wal_seed_short_rate_bytes", snapshot.wal_seed_short_rate),
-            ("wal_seed_long_rate_bytes", snapshot.wal_seed_long_rate),
-            ("wal_seed_rate_bytes", snapshot.wal_seed_rate),
-            (
-                "backend_recovery_wal_gate_blocked",
-                f64::from(snapshot.backend_recovery_wal_gate_blocked),
-            ),
-            ("wal_cuts", snapshot.wal_cuts as f64),
-            ("wal_recoveries", snapshot.wal_recoveries as f64),
-            ("wal_probe_recoveries", snapshot.wal_probe_recoveries as f64),
-            (
-                "wal_probe_validation_pending",
-                f64::from(snapshot.wal_probe_epoch.is_some()),
-            ),
-            (
-                "wal_probe_epoch",
-                snapshot.wal_probe_epoch.unwrap_or(0) as f64,
-            ),
-            (
-                "wal_nonbinding_releases",
-                snapshot.wal_nonbinding_releases as f64,
-            ),
-            ("wal_rate_binding", f64::from(snapshot.wal_rate_binding)),
-            (
-                "wal_recovery_demand_rate_bytes",
-                snapshot.wal_recovery_demand_rate,
-            ),
-            (
-                "wal_recovery_has_demand",
-                f64::from(snapshot.wal_recovery_has_demand),
-            ),
-            (
-                "wal_recovery_blocked_by_other_cap",
-                f64::from(snapshot.wal_recovery_blocked_by_other_cap),
-            ),
-            ("wal_steady_rotations", snapshot.wal_steady_rotations as f64),
-            (
-                "wal_headroom_two_cuts",
-                snapshot.wal_headroom_two_cuts as f64,
-            ),
-            (
-                "wal_low_headroom_cuts",
-                snapshot.wal_low_headroom_cuts as f64,
-            ),
-            (
-                "wal_low_headroom_time_cuts",
-                snapshot.wal_low_headroom_time_cuts as f64,
+                "wal_recovery_blocked",
+                f64::from(snapshot.wal_recovery_blocked),
             ),
             ("backend_rate_limit_bytes", snapshot.backend_rate_limit),
             (

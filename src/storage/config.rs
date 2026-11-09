@@ -694,11 +694,9 @@ pub struct FlowControlConfig {
     /// Applies the backend-ready rate cap when Raft IO feedback is disabled.
     /// Disabling it preserves backend-ready observations.
     pub tenant_aware_backend_ready_rate_control_enabled: bool,
-    /// Enables independent WAL rate feedback and its backend-recovery gate.
-    /// Off by default: measured slow-reclaim A/B runs showed the independent
-    /// cap can raise victim P99 without lowering offender throughput, while
-    /// a finite cap also gates Raft IO baseline learning. Disabling it
-    /// preserves WAL observation and the engine's writer guard.
+    /// Deprecated no-op, retained only to read older configuration files.
+    /// WAL epochs and reuse headroom are always observed; no WAL rate is set.
+    #[online_config(skip)]
     pub tenant_aware_wal_rate_control_enabled: bool,
     /// Applies the Raft IO rate cap in enforce mode and supersedes the
     /// backend-ready cap. Requires the startup Raft IO batch observer.
@@ -781,6 +779,12 @@ impl Default for FlowControlConfig {
 
 impl FlowControlConfig {
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.tenant_aware_wal_rate_control_enabled {
+            static DEPRECATED_WAL_WARNING: std::sync::Once = std::sync::Once::new();
+            DEPRECATED_WAL_WARNING.call_once(|| {
+                warn!("tenant-aware-wal-rate-control-enabled is deprecated and ignored; independent WAL rate feedback has been removed");
+            });
+        }
         if !matches!(
             self.tenant_aware_mode.as_str(),
             "legacy" | "observe" | "enforce"
@@ -1091,6 +1095,17 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_deprecated_wal_rate_setting_remains_readable() {
+        for value in [false, true] {
+            let mut config: FlowControlConfig =
+                toml::from_str(&format!("tenant-aware-wal-rate-control-enabled = {value}"))
+                    .unwrap();
+            assert_eq!(config.tenant_aware_wal_rate_control_enabled, value);
+            config.validate().unwrap();
+        }
+    }
 
     #[test]
     fn test_tenant_store_limiter_configuration_roundtrip() {

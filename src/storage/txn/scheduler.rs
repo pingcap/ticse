@@ -717,7 +717,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 .tenant_aware_backend_ready_latency_target
                                 .0,
                         ),
-                        Some(config.flow_control.tenant_aware_wal_rate_control_enabled),
                         Some(
                             config
                                 .flow_control
@@ -858,7 +857,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Changes the tenant-aware policy without replacing the request ledger.
     /// The controller drains existing accounting before switching enforcement.
     pub fn set_tenant_store_limiter_mode(&self, mode: &str) -> Result<(), String> {
-        self.update_tenant_store_limiter_config(Some(mode), None, None, None, None, None)
+        self.update_tenant_store_limiter_config(Some(mode), None, None, None, None)
     }
 
     /// Returns this scheduler's effective bucket window, if it has a
@@ -878,7 +877,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         mode: Option<&str>,
         burst: Option<Duration>,
         backend_target: Option<Duration>,
-        wal_rate_control: Option<bool>,
         backend_ready_rate_control: Option<bool>,
         raft_io: Option<RaftIoControlUpdate>,
     ) -> Result<(), String> {
@@ -913,7 +911,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             mode,
             burst,
             backend_target,
-            wal_rate_control,
             backend_ready_rate_control,
             raft_io,
         )
@@ -3240,37 +3237,16 @@ mod tests {
             );
             assert_eq!(other_scheduler.tenant_store_limiter_mode(), "legacy");
         }
-        for enabled in [false, true] {
-            config_controller
-                .update_config(
-                    "storage.flow-control.tenant-aware-wal-rate-control-enabled",
-                    if enabled { "true" } else { "false" },
-                )
-                .unwrap();
-            assert_eq!(
-                scheduler
-                    .inner
-                    .tenant_store_limiter
-                    .as_ref()
-                    .unwrap()
-                    .wal_rate_control_enabled(),
-                enabled
-            );
-            assert_eq!(
-                config_controller
-                    .get_current()
-                    .storage
-                    .flow_control
-                    .tenant_aware_wal_rate_control_enabled,
-                enabled
-            );
+        // The old startup key remains readable but cannot install or update
+        // a WAL actuator through the live configuration interface.
+        for value in ["true", "false"] {
             assert!(
-                !other_scheduler
-                    .inner
-                    .tenant_store_limiter
-                    .as_ref()
-                    .unwrap()
-                    .wal_rate_control_enabled()
+                config_controller
+                    .update_config(
+                        "storage.flow-control.tenant-aware-wal-rate-control-enabled",
+                        value
+                    )
+                    .is_err()
             );
         }
         for millis in [5, 20] {
@@ -3312,10 +3288,6 @@ mod tests {
                     "storage.flow-control.tenant-aware-backend-ready-latency-target".to_owned(),
                     "7ms".to_owned(),
                 ),
-                (
-                    "storage.flow-control.tenant-aware-wal-rate-control-enabled".to_owned(),
-                    "false".to_owned(),
-                ),
             ]))
             .unwrap();
         assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
@@ -3341,22 +3313,11 @@ mod tests {
                 .backend_ready_target(),
             Duration::from_millis(5)
         );
-        assert!(
-            !scheduler
-                .inner
-                .tenant_store_limiter
-                .as_ref()
-                .unwrap()
-                .wal_rate_control_enabled()
-        );
+
         for value in ["0ms", "999us", "1001ms", "invalid"] {
             assert!(
                 config_controller
                     .update(std::collections::HashMap::from([
-                        (
-                            "storage.flow-control.tenant-aware-wal-rate-control-enabled".to_owned(),
-                            "true".to_owned(),
-                        ),
                         (
                             "storage.flow-control.tenant-aware-mode".to_owned(),
                             "enforce".to_owned()
@@ -3373,14 +3334,7 @@ mod tests {
                     ]))
                     .is_err()
             );
-            assert!(
-                !scheduler
-                    .inner
-                    .tenant_store_limiter
-                    .as_ref()
-                    .unwrap()
-                    .wal_rate_control_enabled()
-            );
+
             assert!(
                 !config_controller
                     .get_current()
@@ -3421,10 +3375,6 @@ mod tests {
                 config_controller
                     .update(std::collections::HashMap::from([
                         (
-                            "storage.flow-control.tenant-aware-wal-rate-control-enabled".to_owned(),
-                            "true".to_owned(),
-                        ),
-                        (
                             "storage.flow-control.tenant-aware-mode".to_owned(),
                             "enforce".to_owned()
                         ),
@@ -3435,14 +3385,7 @@ mod tests {
                     ]))
                     .is_err()
             );
-            assert!(
-                !scheduler
-                    .inner
-                    .tenant_store_limiter
-                    .as_ref()
-                    .unwrap()
-                    .wal_rate_control_enabled()
-            );
+
             assert!(
                 !config_controller
                     .get_current()
@@ -3504,14 +3447,12 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             )
             .unwrap();
         scheduler
             .update_tenant_store_limiter_config(
                 Some("legacy"),
                 Some(Duration::from_millis(20)),
-                None,
                 None,
                 None,
                 None,
@@ -3526,14 +3467,12 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             )
             .unwrap_err();
         scheduler
             .update_tenant_store_limiter_config(
                 Some("legacy"),
                 Some(Duration::ZERO),
-                None,
                 None,
                 None,
                 None,

@@ -495,13 +495,6 @@
 ## and removes its cap. Enabling Raft IO rate feedback also removes this cap.
 # tenant-aware-backend-ready-rate-control-enabled = true
 
-## Online WAL entrance-rate feedback. It is off by default because slow-reclaim
-## A/B runs did not show a repeatable victim gain over the Raft IO feedback, and
-## a finite cap also gates Raft IO baseline learning. Enabling it adds an
-## independent WAL cap; leaving it off keeps epoch observations and the engine's
-## writer safety guards, and removes the cap and backend-recovery headroom gate.
-# tenant-aware-wal-rate-control-enabled = false
-
 ## Online Raft IO rate feedback in tenant-aware enforce mode. It uses the
 ## existing byte bucket and the Store's physical batch observations.
 ## Requires raftstore.io-worker-batch-shadow at startup. Disabling this
