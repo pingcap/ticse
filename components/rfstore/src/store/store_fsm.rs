@@ -2760,9 +2760,21 @@ impl<'a> StoreMsgHandler<'a> {
         custom_builder.set_change_set(&change_set);
         req.set_custom_request(custom_builder.build());
 
+        let was_cold = peer_fsm.peer.is_cold();
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, TraceContext::default(), callback, None);
+        // This Store path bypasses PeerInbox's cold-transition tracking.
+        if was_cold && !peer_fsm.peer.is_cold() {
+            raft_ctx
+                .peer_tick_schedule_updates
+                .push(PeerTickScheduleUpdate {
+                    region_id,
+                    cold: false,
+                    cold_read_timeout_after: None,
+                    cold_leader_probe_task: None,
+                });
+        }
     }
 
     /// If target peer doesn't exist, create it.
