@@ -223,6 +223,9 @@ Peer ownership and cold criteria.
   workers process inboxes for every state; auxiliary work is synchronized
   before Store messages. State transitions change tick scheduling without
   transferring inbox ownership to another long-lived worker.
+- Store handlers that wake peers outside `PeerInbox` must also update regular
+  tick registration. Cold sweeps reconcile stale registrations when a peer is
+  already `Regular` or `TempRegular`, so progress obligations retain ticks.
 - `cold_region.policy` controls role eligibility only: `disabled` permits no
   peer, `enable-follower` permits followers, and `enabled` permits both leaders
   and followers.

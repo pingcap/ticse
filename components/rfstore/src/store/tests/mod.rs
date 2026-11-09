@@ -48,7 +48,8 @@ fn cold_test_region() -> metapb::Region {
     region
 }
 
-fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
+/// Creates test engines bootstrapped with the supplied region.
+pub(crate) fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 

@@ -70,9 +70,10 @@ use crate::{
         ColdRegionPolicy, ColdStoreLiveness, Config, CustomBuilder, CustomRaftLogType, Engines,
         MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_FILE_GC_COMPACTION_CHECK,
         PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
-        PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
-        RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg,
+        PeerTickScheduleUpdate, PersistReady, RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand,
+        RaftContext, ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -807,6 +808,15 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.adjust_cfg_if_changed(self.ctx);
         self.fsm.refresh_cold_state(self.ctx);
         if !self.fsm.peer.is_cold() {
+            // Heal a stale cold registration after a wake outside PeerInbox.
+            self.ctx
+                .peer_tick_schedule_updates
+                .push(PeerTickScheduleUpdate {
+                    region_id: self.fsm.region_id(),
+                    cold: false,
+                    cold_read_timeout_after: None,
+                    cold_leader_probe_task: None,
+                });
             return;
         }
         self.gc_obsolete_state_versions();
