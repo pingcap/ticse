@@ -286,6 +286,29 @@ impl Fixture {
         }
     }
 
+    /// Gives the foreign witness peer a fresh healthy resource sample. The
+    /// production read worker delivers this; without it every foreign input is
+    /// classified as a local-recovery admission instead of ordinary progress.
+    fn sample_foreign_normal_resources(&mut self) {
+        let mut fsm = self.foreign.peer_fsm.lock().unwrap();
+        let pressure = fsm
+            .peer
+            .witness_pressure
+            .get_or_insert_with(Default::default);
+        let (sample_id, received_bytes) = pressure
+            .start_sample(Duration::ZERO)
+            .expect("foreign pressure sample must start");
+        pressure.complete_sample(
+            sample_id,
+            received_bytes,
+            crate::store::witness_pressure::WitnessResourceSample {
+                usage: Some(rfengine::RetainedLogUsage::default()),
+                available: Some(16 << 30),
+                used_percent: Some(1),
+            },
+        );
+    }
+
     fn persist_pending(&mut self) {
         persist_states(&mut self.worker.ctx, &self.worker.io_sender);
         let engine = self.worker.ctx.global.engines.raft.clone();
@@ -721,9 +744,19 @@ fn test_unknown_committed_owner_does_not_starve_foreign_persisted_callback() {
         None,
         "a quarantined owner must seal and clear its own window"
     );
-    fixture.dispatch_foreign(callback);
-    for _ in 0..3 {
-        fixture.worker.process_received_inboxes(vec![], &mut []);
+    let mut callback = Some(callback);
+    for _ in 0..8 {
+        if fixture.foreign_persisted_index() == CONTROL + 1 {
+            break;
+        }
+        fixture.sample_foreign_normal_resources();
+        if let Some(callback) = callback.take() {
+            fixture.dispatch_foreign(callback);
+        } else {
+            fixture.worker.process_received_inboxes(vec![], &mut []);
+        }
+        fixture.worker.poll_witness_pre_step_completion();
+        fixture.persist_pending();
     }
     assert_eq!(
         fixture
@@ -751,11 +784,21 @@ fn test_unknown_committed_owner_does_not_starve_foreign_new_persistence() {
         fixture.owner.record().is_none(),
         "a quarantined owner must seal and clear its own window"
     );
-    for _ in 0..3 {
-        // The dispatcher may drop retryable network input while the owner is
-        // busy. Retransmit, then drain the actual funded persistence path.
+    // The dispatcher may drop retryable network input while the owner is busy.
+    // Retransmit with the resource evidence a live witness would have, then
+    // drain the actual persistence path.
+    for _ in 0..8 {
+        if fixture
+            .raft()
+            .get_raft_entry(FOREIGN_PEER, CONTROL + 1)
+            .is_some()
+        {
+            break;
+        }
+        fixture.sample_foreign_normal_resources();
         let message = fixture.foreign_append(CONTROL + 1);
         fixture.dispatch_foreign(Box::new(PeerMsg::RaftMessage(message)));
+        fixture.worker.poll_witness_pre_step_completion();
         fixture.persist_pending();
     }
     assert_eq!(
