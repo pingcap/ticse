@@ -3453,8 +3453,8 @@ impl Peer {
         let owner_ready_admission =
             owner_ready
                 .as_ref()
-                .map_or(OwnerReadyAdmission::None, |(owner, record)| {
-                    let projection = witness_admission::project_witness_ready(
+                .map_or(Some(OwnerReadyAdmission::None), |(owner, record)| {
+                    let projection = match witness_admission::project_witness_ready(
                         self,
                         &ctx.global.engines.raft,
                         &ctx.cfg,
@@ -3462,31 +3462,56 @@ impl Peer {
                         owner_frontier.as_ref().unwrap(),
                         &ready,
                         Some(record.id()),
-                    )
-                    .expect("cannot project active witness owner Ready");
+                    ) {
+                        Ok(projection) => projection,
+                        // This peer cannot interpret the committed control
+                        // entries in front of it. Do not fund, publish or
+                        // retire its owner on the strength of a Ready whose
+                        // effects are unknown; leave the Ready unconsumed so
+                        // this Region makes no progress while other Regions
+                        // keep using the Store.
+                        Err(err @ Error::UninterpretableControl { .. }) => {
+                            error!(
+                                "blocks a witness owner Ready it cannot interpret";
+                                "tag" => self.tag(),
+                                "err" => %err,
+                            );
+                            if let Error::UninterpretableControl { index, term, .. } = err {
+                                self.blocked_index = Some((index, term));
+                            }
+                            return None;
+                        }
+                        Err(err) => panic!("cannot project active witness owner Ready: {:?}", err),
+                    };
                     // The first Ready must publish the selected owner marker even
                     // if it is state/message-only. Later no-write Readies retain
                     // their ordinary persistence callback without spending IO.
-                    if record.io_used().ready_batches != 0 && !projection.has_persistent_work() {
-                        OwnerReadyAdmission::Empty(projection)
-                    } else {
-                        OwnerReadyAdmission::Funded(
-                            owner
-                                .prepare_projected_ready(
-                                    record.id(),
-                                    DrainReady {
-                                        number: ready.number(),
-                                        term: self.term(),
-                                        epoch: self.region().get_region_epoch(),
-                                        entries: ready.entries(),
-                                        recovery_control: recovery_control_ready,
-                                    },
-                                    projection,
-                                )
-                                .expect("cannot fund active witness owner Ready"),
-                        )
-                    }
+                    Some(
+                        if record.io_used().ready_batches != 0 && !projection.has_persistent_work()
+                        {
+                            OwnerReadyAdmission::Empty(projection)
+                        } else {
+                            OwnerReadyAdmission::Funded(
+                                owner
+                                    .prepare_projected_ready(
+                                        record.id(),
+                                        DrainReady {
+                                            number: ready.number(),
+                                            term: self.term(),
+                                            epoch: self.region().get_region_epoch(),
+                                            entries: ready.entries(),
+                                            recovery_control: recovery_control_ready,
+                                        },
+                                        projection,
+                                    )
+                                    .expect("cannot fund active witness owner Ready"),
+                            )
+                        },
+                    )
                 });
+        let Some(owner_ready_admission) = owner_ready_admission else {
+            return;
+        };
         let ready_stats = ReadyStats::new(&ready);
         self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);

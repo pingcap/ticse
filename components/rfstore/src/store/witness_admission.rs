@@ -1165,9 +1165,23 @@ pub(crate) fn project_witness_ready(
             }
             // A rejected committed command still advances the real control
             // cursor. Reuse the actual rejection path and retain its writes.
-            let _ = shadow
+            // An uninterpretable control entry, however, must fail the whole
+            // projection: admitting its Ready would publish a funded window the
+            // peer cannot honour.
+            if let super::peer::PreprocessResult::Unprocessable {
+                index,
+                term,
+                detail,
+            } = shadow
                 .as_ref()
-                .preprocess_committed_entry(&mut context, entry);
+                .preprocess_committed_entry(&mut context, entry)
+            {
+                return Err(crate::Error::UninterpretableControl {
+                    index,
+                    term,
+                    detail,
+                });
+            }
         }
     }
     effects.add_dependents = add_dependents.into_inner();

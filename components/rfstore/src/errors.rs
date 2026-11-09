@@ -111,6 +111,15 @@ pub enum Error {
     #[error("unsupported custom raft log: {}", .0)]
     UnsupportedCustomLog(String),
 
+    /// A committed control entry whose effects this binary cannot interpret.
+    /// The peer must block at this index without publishing funded work.
+    #[error("cannot interpret committed control entry {} at term {}: {}", .index, .term, .detail)]
+    UninterpretableControl {
+        index: u64,
+        term: u64,
+        detail: String,
+    },
+
     // Following is for From other errors.
     #[error("Io {0}")]
     Io(#[from] io::Error),
@@ -387,9 +396,9 @@ impl ErrorCodeExt for Error {
             Error::DeadlineExceeded => error_code::raftstore::DEADLINE_EXCEEDED,
             Error::MismatchPeerId { .. } => error_code::raftstore::MISMATCH_PEER_ID,
 
-            Error::UnsupportedAdminCmd { .. } | Error::UnsupportedCustomLog(_) => {
-                error_code::raftstore::UNKNOWN
-            }
+            Error::UnsupportedAdminCmd { .. }
+            | Error::UnsupportedCustomLog(_)
+            | Error::UninterpretableControl { .. } => error_code::raftstore::UNKNOWN,
             Error::Other(_) => error_code::raftstore::UNKNOWN,
             Error::SendPeerMsgError(_) => error_code::raftstore::UNKNOWN,
             Error::SstImporter(e) => e.error_code(),
