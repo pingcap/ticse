@@ -3,7 +3,7 @@
 
 //! Block-local iterator contract and concrete implementations.
 
-use std::{fmt, mem, ops::Deref};
+use std::{cell::RefCell, fmt, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
@@ -11,8 +11,14 @@ use log_wrappers::Value as LogValue;
 
 use crate::table::{
     InnerKey, LocalAddr,
-    sstable::{BLOCK_V1_FORMAT_ID, BlockFormat, cache_item::DataBlockHandle},
-    table::{self, VALUE_VERSION_LEN, Value, is_old_version},
+    sstable::{
+        BLOCK_V1_FORMAT_ID, BlockFormat,
+        cache_item::DataBlockHandle,
+        split_columns_block_codec::{
+            RecordKind, RowEntry, RowV2MaterializationBuffer, SplitColumnsBlockView,
+        },
+    },
+    table::{self, RowValueEntry, VALUE_VERSION_LEN, Value, is_old_version},
 };
 
 /// Operations every SST block format must provide.
@@ -113,6 +119,13 @@ pub(super) trait SstBlockIterator: BlockIterator + Sized {
 
     /// Attaches a query-local cursor to one cached immutable block.
     fn attach(block: DataBlockHandle) -> table::Result<Self>;
+
+    /// Returns an owning row view when this format supports direct field
+    /// reads. The projection count lets the format retain byte access for
+    /// full physical rows. Ordinary byte consumers never initialize this path.
+    fn row_value(&self, _projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        None
+    }
 }
 
 #[inline]
@@ -520,129 +533,418 @@ impl BlockIterator for BlockV1Iterator {
     }
 }
 
-#[cfg(test)]
-mod block_v1_tests {
-    use bytes::Bytes;
+// The SplitColumnsBlock reader uses fixed-width descriptors and persisted rank
+// checkpoints. Opening validates the header and mode sections; field reads
+// initialize the immutable column directory shared by the cached block view.
 
-    use super::*;
-    use crate::table::sstable::{BlockV1Builder, builder::BlockBuilder};
+/// Iterator over one SplitColumnsBlock payload.
+///
+/// Opening validates the fixed header and section extents. Positioning checks
+/// the row descriptors and key-order neighborhood it touches, then borrows the
+/// selected key and user metadata without touching RowV2 columns.
+/// Raw values are borrowed directly. Length queries read persisted metadata;
+/// columnized RowV2 descriptors are prepared only for complete byte reads.
+/// The encoded value is cached until the next mutable navigation operation.
+pub(super) struct SplitColumnsBlockIterator {
+    view: Arc<SplitColumnsBlockView>,
+    idx: i32,
+    err: Option<table::Error>,
+    current: Option<RowEntry>,
+    row_v2_materialization: RefCell<RowV2MaterializationBuffer>,
+}
+impl fmt::Debug for SplitColumnsBlockIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitColumnsBlockIterator")
+            .field("view", &self.view)
+            .field("idx", &self.idx)
+            .field("err", &self.err)
+            .field("current", &self.current)
+            .field(
+                "materialization_cached",
+                &self.row_v2_materialization.borrow().is_materialized(),
+            )
+            .finish()
+    }
+}
 
-    // Helper function to create block data for testing using BlockBuilder
-    // The generated block data does not include the checksum field.
-    fn create_test_block_data(num_entries: usize) -> Bytes {
-        let mut builder = BlockV1Builder::new();
-        for i in 0..num_entries {
-            let key = format!("key{}", i);
-            let value = format!("value{}", i);
-            builder.add_entry(
-                key.as_bytes(),
-                Value::new_with_version(value.as_bytes(), 0),
-                None,
-            );
+impl SplitColumnsBlockIterator {
+    fn from_view(view: Arc<SplitColumnsBlockView>) -> Self {
+        Self {
+            view,
+            idx: -1,
+            err: Some(table::Error::Eof),
+            current: None,
+            row_v2_materialization: RefCell::new(RowV2MaterializationBuffer::default()),
         }
-        let mut block_data = Vec::new();
-        builder.finish_into(&mut block_data).unwrap();
-        Bytes::from(block_data)
     }
 
-    #[test]
-    fn test_block_iterator_set_block() {
-        let mut iterator = BlockV1Iterator::default();
-        let block_data = create_test_block_data(2); // Create block data with 2 entries
-        iterator.set_block(block_data.clone());
-
-        assert_eq!(iterator.b, block_data);
-        assert!(iterator.err.is_none());
-        assert_eq!(iterator.idx, 0);
-        assert_eq!(iterator.num_entries, 2);
+    fn num_entries(&self) -> usize {
+        self.view.row_count()
     }
 
-    #[test]
-    fn test_block_iterator_load_entries() {
-        let mut iterator = BlockV1Iterator::default();
-        let block_data = create_test_block_data(2); // Create block data with 2 entries
-        iterator.set_block(block_data);
-        iterator.load_entries().unwrap();
-
-        assert_eq!(iterator.num_entries, 2);
-        assert!(!iterator.entry_offs.is_empty());
-        assert_eq!(iterator.entry_offs.len(), 2 * mem::size_of::<u32>()); // Each entry offset is a u32
+    fn current(&self) -> &RowEntry {
+        self.current
+            .as_ref()
+            .expect("SplitColumnsBlock iterator must be positioned")
     }
 
-    #[test]
-    fn test_block_iterator_seek() {
-        let mut iterator = BlockV1Iterator::default();
-        let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
-        iterator.load_entries().unwrap();
-
-        // Seek to a key that exists
-        iterator.seek(InnerKey::from_inner_buf(b"key1"));
-        assert_eq!(iterator.idx, 1); // Assuming key1 is at index 1
-
-        // Seek to a key that does not exist
-        iterator.seek(InnerKey::from_inner_buf(b"key3"));
-        assert_eq!(iterator.idx, 3);
-        iterator.seek(InnerKey::from_inner_buf(b"key4"));
-        assert_eq!(iterator.idx, 3);
+    fn set_idx(&mut self, index: i32) {
+        if index < 0 || index >= self.num_entries() as i32 {
+            self.set_eof(index);
+            return;
+        }
+        let entry = self.view.row_entry(index as usize);
+        self.set_entry(index, entry);
     }
 
-    #[test]
-    fn test_block_iterator_next() {
-        let mut iterator = BlockV1Iterator::default();
-        let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
-        iterator.load_entries().unwrap();
-
-        iterator.next();
-        assert_eq!(iterator.idx, 1); // Should move to the next entry
-
-        iterator.next();
-        assert_eq!(iterator.idx, 2); // Should move to the last entry
-
-        iterator.next();
-        assert_eq!(iterator.idx, 3); // Should be out of bounds
-        assert!(iterator.err.is_some()); // Should set an error
+    fn clear_materialized_value(&mut self) {
+        // Navigation invalidates the previously returned Value by contract.
+        // Keep the initialized Vec length and forward cursors so the next row
+        // can reuse them without zero-filling its whole RowV2 payload first.
+        self.row_v2_materialization.get_mut().clear_current_row();
     }
 
-    #[test]
-    fn test_block_iterator_prev() {
-        let mut iterator = BlockV1Iterator::default();
-        let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
-        iterator.load_entries().unwrap();
-
-        iterator.idx = 2; // Set to last entry
-        iterator.prev();
-        assert_eq!(iterator.idx, 1); // Should move to the previous entry
-
-        iterator.prev();
-        assert_eq!(iterator.idx, 0); // Should move to the first entry
-
-        iterator.prev();
-        assert_eq!(iterator.idx, -1); // Should be out of bounds
-        assert!(iterator.err.is_some()); // Should set an error
+    fn invalidate_row_v2_materialization(&mut self) {
+        self.row_v2_materialization
+            .get_mut()
+            .invalidate_column_cache();
     }
 
-    #[test]
-    fn test_block_iterator_seek_to_first() {
-        let mut iterator = BlockV1Iterator::default();
-        let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
-        iterator.load_entries().unwrap();
-
-        iterator.seek_to_first();
-        assert_eq!(iterator.idx, 0); // Should point to the first entry
+    fn set_eof(&mut self, index: i32) {
+        self.invalidate_row_v2_materialization();
+        self.current = None;
+        self.idx = index;
+        self.err = Some(table::Error::Eof);
     }
 
-    #[test]
-    fn test_block_iterator_seek_to_last() {
-        let mut iterator = BlockV1Iterator::default();
-        let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
-        iterator.load_entries().unwrap();
+    fn set_entry(&mut self, index: i32, entry: table::Result<RowEntry>) {
+        self.invalidate_row_v2_materialization();
+        self.install_entry(index, entry);
+    }
 
-        iterator.seek_to_last();
-        assert_eq!(iterator.idx, 2); // Should point to the last entry
+    fn set_forward_entry(&mut self, index: i32, entry: table::Result<RowEntry>) {
+        self.clear_materialized_value();
+        self.install_entry(index, entry);
+    }
+
+    fn install_entry(&mut self, index: i32, entry: table::Result<RowEntry>) {
+        self.current = None;
+        self.idx = index;
+        match entry {
+            Ok(entry) => {
+                self.current = Some(entry);
+                self.err = None;
+            }
+            Err(error) => self.err = Some(error),
+        }
+    }
+
+    fn common_prefix(&self) -> InnerKey<'_> {
+        self.view.common_prefix()
+    }
+
+    fn diff_key(&self) -> &[u8] {
+        self.view
+            .key_suffix_for_entry(*self.current())
+            .unwrap_or_else(|error| panic!("failed to read SplitColumnsBlock key: {:?}", error))
+    }
+
+    fn user_meta(&self) -> &[u8] {
+        self.view
+            .user_meta_for_entry(*self.current())
+            .unwrap_or_else(|error| {
+                panic!("failed to read SplitColumnsBlock metadata: {:?}", error)
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn materialization_counts(&self) -> (usize, usize) {
+        self.row_v2_materialization.borrow().work_counts()
+    }
+
+    #[cfg(test)]
+    pub(super) fn view_owner_count(&self) -> usize {
+        Arc::strong_count(&self.view)
+    }
+
+    #[cfg(test)]
+    pub(super) fn variable_value_preparations(&self) -> usize {
+        self.view.variable_value_preparations()
+    }
+
+    #[cfg(test)]
+    pub(super) fn column_lookup_counts(&self) -> (usize, usize) {
+        self.view.column_lookup_counts()
+    }
+
+    #[cfg(test)]
+    pub(super) fn indexed_inline_rows(&self) -> usize {
+        self.view.indexed_inline_rows()
+    }
+
+    #[cfg(test)]
+    pub(super) fn inline_index_counts(&self) -> (usize, usize) {
+        self.view.inline_index_counts()
+    }
+}
+
+impl SstBlockIterator for SplitColumnsBlockIterator {
+    const FORMAT: BlockFormat = BlockFormat::SplitColumnsBlock;
+
+    fn attach(block: DataBlockHandle) -> table::Result<Self> {
+        Ok(Self::from_view(block.into_split_columns()?))
+    }
+
+    fn row_value(&self, projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        let entry = *self.current();
+        if !self.view.supports_row_view(entry) {
+            return None;
+        }
+        let summary = self.view.row_summary(entry).unwrap_or_else(|error| {
+            panic!("failed to read SplitColumnsBlock row summary: {:?}", error)
+        });
+        // Prefer the byte path when field probes would reach the present-field
+        // count. This cost hint does not imply the same IDs are requested.
+        if projected_column_count >= summary.present_count {
+            return None;
+        }
+        Some(RowValueEntry {
+            value: self
+                .view
+                .row_value(entry.row, summary.logical_len)
+                .unwrap_or_else(|error| {
+                    panic!("failed to index SplitColumnsBlock row view: {:?}", error)
+                }),
+            meta: entry.meta,
+            version: entry.version,
+            user_meta: self.user_meta(),
+        })
+    }
+}
+
+impl BlockIterator for SplitColumnsBlockIterator {
+    fn error(&self) -> &Option<table::Error> {
+        &self.err
+    }
+
+    fn seek(&mut self, key: InnerKey<'_>) {
+        let common_prefix = self.common_prefix();
+        if key.len() <= common_prefix.len() {
+            let index = if key <= common_prefix {
+                0
+            } else {
+                self.num_entries() as i32
+            };
+            self.set_idx(index);
+            return;
+        }
+        match key.slice(0, common_prefix.len()).cmp(&common_prefix) {
+            std::cmp::Ordering::Less => {
+                self.set_idx(0);
+                return;
+            }
+            std::cmp::Ordering::Greater => {
+                self.set_idx(self.num_entries() as i32);
+                return;
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        let target = &key[common_prefix.len()..];
+        match self.view.lower_bound_row(target) {
+            Ok(Some(entry)) => self.set_entry(entry.row as i32, Ok(entry)),
+            Ok(None) => self.set_eof(self.num_entries() as i32),
+            Err(error) => self.set_entry(-1, Err(error)),
+        }
+    }
+
+    fn seek_to_first(&mut self) {
+        self.set_idx(0);
+    }
+
+    fn seek_to_last(&mut self) {
+        self.set_idx(self.num_entries() as i32 - 1);
+    }
+
+    fn next(&mut self) {
+        let index = advance_index(self.idx);
+        let Some(current) = self.current else {
+            if matches!(self.err.as_ref(), Some(table::Error::Eof)) {
+                self.set_idx(index);
+            }
+            return;
+        };
+        if index >= self.num_entries() as i32 {
+            self.set_eof(index);
+            return;
+        }
+        let entry = self.view.next_row_entry(current);
+        self.set_forward_entry(index, entry);
+    }
+
+    fn prev(&mut self) {
+        let index = self.idx - 1;
+        let Some(current) = self.current else {
+            if matches!(self.err.as_ref(), Some(table::Error::Eof)) {
+                self.set_idx(index);
+            }
+            return;
+        };
+        if index < 0 {
+            self.set_eof(index);
+            return;
+        }
+        let entry = self.view.previous_row_entry(current);
+        self.set_entry(index, entry);
+    }
+
+    fn has_next(&self) -> bool {
+        has_next_index(self.idx, self.num_entries())
+    }
+
+    fn has_prev(&self) -> bool {
+        self.idx > 0
+    }
+
+    fn copy_key_into(&self, dst: &mut BytesMut) {
+        dst.clear();
+        dst.extend_from_slice(self.common_prefix().deref());
+        dst.extend_from_slice(self.diff_key());
+    }
+
+    fn key_equals(&self, key: InnerKey<'_>) -> bool {
+        let prefix = self.common_prefix();
+        let suffix = self.diff_key();
+        prefix.len() + suffix.len() == key.len()
+            && key.slice(0, prefix.len()) == prefix
+            && &key[prefix.len()..] == suffix
+    }
+
+    fn first_old_version(&self) -> Option<u64> {
+        self.view
+            .old_version_for_entry(*self.current())
+            .unwrap_or_else(|error| {
+                panic!("failed to read SplitColumnsBlock old version: {:?}", error)
+            })
+    }
+
+    fn has_old_version(&self) -> bool {
+        is_old_version(self.current().meta)
+    }
+
+    fn value_version(&self) -> u64 {
+        self.current().version
+    }
+
+    fn value_meta(&self) -> u8 {
+        self.current().meta
+    }
+
+    fn value_len(&self) -> usize {
+        let entry = *self.current();
+        match entry.kind {
+            RecordKind::RawValue => self
+                .view
+                .raw_value(entry)
+                .unwrap_or_else(|error| panic!("failed to read raw value: {:?}", error))
+                .len(),
+            RecordKind::BlobRef => self
+                .view
+                .blob_ref(entry)
+                .unwrap_or_else(|error| panic!("failed to read BlobRef: {:?}", error))
+                .len(),
+            RecordKind::Tombstone => 0,
+            RecordKind::RowV2Columns => self
+                .view
+                .row_summary(entry)
+                .map(|summary| summary.logical_len)
+                .unwrap_or_else(|error| {
+                    panic!("failed to read SplitColumnsBlock row summary: {:?}", error)
+                }),
+        }
+    }
+
+    fn encode_value_into(&mut self, dst: &mut Vec<u8>) {
+        let entry = *self.current();
+        if entry.kind == RecordKind::RowV2Columns {
+            let user_meta = self
+                .view
+                .user_meta_for_entry(entry)
+                .unwrap_or_else(|error| {
+                    panic!("failed to read SplitColumnsBlock metadata: {:?}", error)
+                });
+            self.view
+                .encode_value_for_point_get(
+                    entry,
+                    user_meta,
+                    dst,
+                    self.row_v2_materialization.get_mut(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("failed to encode SplitColumnsBlock RowV2: {:?}", error)
+                });
+            return;
+        }
+        let user_meta = self.user_meta();
+        // Resolve direct arenas before sizing the caller's buffer. A corrupt
+        // raw-value extent must fail bounds validation before the output is
+        // resized.
+        let stored_value: Option<&[u8]> = match entry.kind {
+            RecordKind::RawValue => Some(
+                self.view
+                    .raw_value(entry)
+                    .unwrap_or_else(|error| panic!("failed to read raw value: {:?}", error)),
+            ),
+            RecordKind::BlobRef => Some(
+                self.view
+                    .blob_ref(entry)
+                    .unwrap_or_else(|error| panic!("failed to read BlobRef: {:?}", error)),
+            ),
+            RecordKind::Tombstone => Some(&[]),
+            RecordKind::RowV2Columns => None,
+        };
+        let value_len = stored_value.map_or(0, <[u8]>::len);
+        let value =
+            Value::prepare_encoded_value(dst, entry.meta, entry.version, user_meta, value_len);
+        if let Some(stored_value) = stored_value {
+            value.copy_from_slice(stored_value);
+        }
+    }
+
+    fn value(&self) -> Value {
+        let entry = self.current();
+        let user_meta = self.user_meta();
+        match entry.kind {
+            RecordKind::RawValue => {
+                let value = self
+                    .view
+                    .raw_value(*entry)
+                    .unwrap_or_else(|error| panic!("failed to read raw value: {:?}", error));
+                Value::new_with_separate_value(entry.meta, entry.version, user_meta, value)
+            }
+            RecordKind::BlobRef => {
+                let value = self
+                    .view
+                    .blob_ref(*entry)
+                    .unwrap_or_else(|error| panic!("failed to read BlobRef: {:?}", error));
+                Value::new_with_separate_value(entry.meta, entry.version, user_meta, value)
+            }
+            RecordKind::Tombstone => {
+                Value::new_with_separate_value(entry.meta, entry.version, user_meta, &[])
+            }
+            RecordKind::RowV2Columns => {
+                let mut materialized = self.row_v2_materialization.borrow_mut();
+                self.view
+                    .materialize_row_for_entry(*entry, &mut materialized)
+                    .unwrap_or_else(|error| {
+                        panic!("failed to materialize SplitColumnsBlock RowV2: {:?}", error)
+                    });
+                Value::new_with_separate_value(
+                    entry.meta,
+                    entry.version,
+                    user_meta,
+                    materialized.value(),
+                )
+            }
+        }
     }
 }

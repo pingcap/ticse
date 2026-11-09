@@ -10,7 +10,7 @@ use farmhash;
 use txn_types::decode_lock_max_ts;
 use xorf::BinaryFuse8;
 
-use super::{BlockFormat, BlockV1Builder};
+use super::{BlockFormat, BlockV1Builder, split_columns_block_builder::SplitColumnsBlockBuilder};
 use crate::table::{
     ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, SnapVersion, Value,
     ZSTD_COMPRESSION,
@@ -144,7 +144,8 @@ impl EntrySlice {
 
 /// Builds a Block V1 SST.
 ///
-/// Keeps the public Block V1 construction path without exposing the
+/// Format-aware engine paths use the crate-private [`FormatBuilder`]. This
+/// wrapper keeps the public Block V1 construction path without exposing the
 /// format-specific builder contract.
 pub struct Builder(BuilderImpl<BlockV1Builder>);
 
@@ -790,6 +791,136 @@ impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
 
     pub(super) fn get_total_blob_size(&self) -> u64 {
         self.total_blob_size
+    }
+}
+
+#[cfg(test)]
+impl BuilderImpl<SplitColumnsBlockBuilder> {
+    pub(super) fn enable_referenced_layout_for_test(&mut self) {
+        self.current_writer
+            .block_builder
+            .enable_referenced_layout_for_test();
+        self.old_version_writer
+            .block_builder
+            .enable_referenced_layout_for_test();
+    }
+}
+
+enum FormatBuilderImpl {
+    BlockV1(BuilderImpl<BlockV1Builder>),
+    SplitColumns(BuilderImpl<SplitColumnsBlockBuilder>),
+}
+
+/// Closed composition boundary for an SST's selected data-block format.
+///
+/// Callers choose the persisted format once and use the common SST lifecycle;
+/// the concrete variants and format-specific admission remain private here.
+pub(crate) struct FormatBuilder(FormatBuilderImpl);
+
+impl FormatBuilder {
+    /// Creates an SST builder whose data blocks use `format`.
+    pub(crate) fn new(
+        format: BlockFormat,
+        sst_fid: u64,
+        block_size: usize,
+        compression_tp: u8,
+        compression_lvl: i32,
+        checksum_type: ChecksumType,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
+        let inner = match format {
+            BlockFormat::BlockV1 => {
+                FormatBuilderImpl::BlockV1(BuilderImpl::new_with_block_builder(
+                    sst_fid,
+                    block_size,
+                    compression_tp,
+                    compression_lvl,
+                    checksum_type,
+                    encryption_key,
+                ))
+            }
+            BlockFormat::SplitColumnsBlock => {
+                FormatBuilderImpl::SplitColumns(BuilderImpl::new_with_block_builder(
+                    sst_fid,
+                    block_size,
+                    compression_tp,
+                    compression_lvl,
+                    checksum_type,
+                    encryption_key,
+                ))
+            }
+        };
+        Self(inner)
+    }
+
+    /// Adds one entry through the admission policy of the selected format.
+    ///
+    /// Keys must be added in increasing order. Any returned error invalidates
+    /// the builder; callers must discard it instead of retrying or finishing.
+    pub(crate) fn add(
+        &mut self,
+        key: InnerKey<'_>,
+        value: &Value,
+        blob_ref: Option<BlobRef>,
+    ) -> Result<()> {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.add(key, value, blob_ref),
+            FormatBuilderImpl::SplitColumns(builder) => {
+                builder.add_split_columns(key, value, blob_ref)
+            }
+        }
+    }
+
+    /// Records the inline-value bytes eligible for blob separation.
+    pub(crate) fn set_min_blob_size(&mut self, min_blob_size: u32) {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.set_min_blob_size(min_blob_size),
+            FormatBuilderImpl::SplitColumns(builder) => builder.set_min_blob_size(min_blob_size),
+        }
+    }
+
+    /// Returns a capacity estimate for the finished SST.
+    pub(crate) fn estimated_size(&self) -> usize {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.estimated_size(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.estimated_size(),
+        }
+    }
+
+    /// Finishes the SST and appends it to `data_buf` at `base_off`.
+    pub(crate) fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> Result<BuildResult> {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.finish(base_off, data_buf),
+            FormatBuilderImpl::SplitColumns(builder) => builder.finish(base_off, data_buf),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.is_empty(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.is_empty(),
+        }
+    }
+
+    pub(crate) fn smallest(&self) -> &[u8] {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.get_smallest(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.get_smallest(),
+        }
+    }
+
+    pub(crate) fn biggest(&self) -> &[u8] {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.get_biggest(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.get_biggest(),
+        }
+    }
+
+    pub(crate) fn total_blob_size(&self) -> u64 {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.get_total_blob_size(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.get_total_blob_size(),
+        }
     }
 }
 

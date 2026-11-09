@@ -22,7 +22,7 @@ use xorf::{BinaryFuse8, Filter};
 
 use super::{
     BlockFormat,
-    block_iterator::{BlockV1Iterator, SstBlockIterator},
+    block_iterator::{BlockV1Iterator, SplitColumnsBlockIterator, SstBlockIterator},
     builder::*,
     cache_item::{CacheItem, DataBlockHandle},
     table_iterator::TableIterator,
@@ -155,6 +155,9 @@ impl SsTable {
                 reversed,
                 fill_cache,
             )),
+            BlockFormat::SplitColumnsBlock => Box::new(
+                TableIterator::<SplitColumnsBlockIterator>::new(self.clone(), reversed, fill_cache),
+            ),
         }
     }
 
@@ -177,6 +180,10 @@ impl SsTable {
         match self.data_block_format() {
             BlockFormat::BlockV1 => {
                 self.get_with::<BlockV1Iterator>(key, version, out_val_owner)
+                    .await
+            }
+            BlockFormat::SplitColumnsBlock => {
+                self.get_with::<SplitColumnsBlockIterator>(key, version, out_val_owner)
                     .await
             }
         }
@@ -303,6 +310,10 @@ impl SsTable {
         }
         match self.data_block_format() {
             BlockFormat::BlockV1 => self.has_newer_with::<BlockV1Iterator>(key, version).await,
+            BlockFormat::SplitColumnsBlock => {
+                self.has_newer_with::<SplitColumnsBlockIterator>(key, version)
+                    .await
+            }
         }
     }
 
@@ -1892,6 +1903,10 @@ impl NewSsTableCtx {
 #[path = "tests/sstable_block_format.rs"]
 mod block_format_tests;
 
+#[cfg(feature = "testexport")]
+#[path = "tests/testexport.rs"]
+mod testexport;
+
 #[cfg(test)]
 mod tests {
     use std::{convert::TryFrom, iter::Iterator as StdIterator};
@@ -1937,92 +1952,109 @@ mod tests {
     fn test_total_blob_size_counts_new_and_passed_through_versions() {
         use crate::table::blobtable::BlobRef;
 
-        let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
-        // Two versions of key `a` are separated into blob file 7 by this build.
-        for (version, offset) in [(20, 0), (10, 100)] {
-            let mut val = Value::new_with_meta_version(0, version, 0, &[]);
-            val.set_blob_ref();
+        for format in [BlockFormat::BlockV1, BlockFormat::SplitColumnsBlock] {
+            let mut builder = FormatBuilder::new(
+                format,
+                1,
+                4096,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::default(),
+                None,
+            );
+            // Two versions of key `a` are separated into blob file 7 by this build.
+            for (version, offset) in [(20, 0), (10, 100)] {
+                let mut val = Value::new_with_meta_version(0, version, 0, &[]);
+                val.set_blob_ref();
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(b"a"),
+                        &val,
+                        Some(BlobRef::new(7, offset, 100, 200)),
+                    )
+                    .unwrap();
+            }
+            // Two versions of key `b` are `BlobRef`s to blob file 3 passed through.
+            for (version, offset) in [(20, 0), (10, 50)] {
+                let mut val = Value::new_with_meta_version(0, version, 0, &[]);
+                val.set_blob_ref();
+                let mut buf = vec![0; val.encoded_size_with_blob_ref()];
+                val.encode_with_blob_ref(&mut buf, BlobRef::new(3, offset, 50, 50));
+                builder
+                    .add(InnerKey::from_inner_buf(b"b"), &Value::decode(&buf), None)
+                    .unwrap();
+            }
+            // An inline value references no blob file.
             builder
                 .add(
-                    InnerKey::from_inner_buf(b"a"),
-                    &val,
-                    Some(BlobRef::new(7, offset, 100, 200)),
+                    InnerKey::from_inner_buf(b"c"),
+                    &Value::new_with_meta_version(0, 20, 0, b"inline"),
+                    None,
                 )
                 .unwrap();
-        }
-        // Two versions of key `b` are `BlobRef`s to blob file 3 passed through.
-        for (version, offset) in [(20, 0), (10, 50)] {
-            let mut val = Value::new_with_meta_version(0, version, 0, &[]);
-            val.set_blob_ref();
-            let mut buf = vec![0; val.encoded_size_with_blob_ref()];
-            val.encode_with_blob_ref(&mut buf, BlobRef::new(3, offset, 50, 50));
-            builder
-                .add(InnerKey::from_inner_buf(b"b"), &Value::decode(&buf), None)
-                .unwrap();
-        }
-        // An inline value references no blob file.
-        builder
-            .add(
-                InnerKey::from_inner_buf(b"c"),
-                &Value::new_with_meta_version(0, 20, 0, b"inline"),
-                None,
+            let mut buf = vec![];
+            builder.finish(0, &mut buf).unwrap();
+
+            // SSTs written by the earlier branch may still contain per-file
+            // accounting. Ignore it while reading the aggregate property.
+            let mut legacy_refs = vec![];
+            for (fid, ref_bytes) in [(3u64, 100u32), (7, 200)] {
+                legacy_refs.extend_from_slice(&fid.to_le_bytes());
+                legacy_refs.extend_from_slice(&2u32.to_le_bytes());
+                legacy_refs.extend_from_slice(&ref_bytes.to_le_bytes());
+            }
+            let footer_off = buf.len() - FOOTER_SIZE;
+            let mut footer = Footer::default();
+            footer.unmarshal(&buf[footer_off..]);
+            let legacy_property = encode_test_property(b"blob_refs", &legacy_refs);
+            buf.splice(footer_off..footer_off, legacy_property);
+            let footer_off = buf.len() - FOOTER_SIZE;
+            rewrite_test_checksum(
+                &mut buf,
+                footer.properties_offset as usize,
+                footer_off,
+                footer.checksum_type,
+            );
+
+            let buf = Bytes::from(buf);
+            let meta_file =
+                crate::table::file::InMemFile::new(1, buf.slice(footer.meta_offset() as usize..));
+            let sizing =
+                read_sizing_properties(&meta_file, footer.meta_offset() as u64, &footer, buf.len())
+                    .unwrap();
+            assert_eq!(sizing.kv_size, 259);
+            assert_eq!(sizing.old_kv_size, Some(252));
+            assert_eq!(sizing.old_blob_size, 250);
+            assert_eq!(sizing.in_use_total_blob_size, 300);
+
+            let sst = SsTable::new(
+                Arc::new(crate::table::file::InMemFile::new(1, buf)),
+                BlockCache::None,
+                EncryptionState::Disabled,
             )
             .unwrap();
-        let mut buf = vec![];
-        builder.finish(0, &mut buf).unwrap();
 
-        // SSTs written by the earlier branch may still contain per-file
-        // accounting. Ignore it while reading the aggregate property.
-        let mut legacy_refs = vec![];
-        for (fid, ref_bytes) in [(3u64, 100u32), (7, 200)] {
-            legacy_refs.extend_from_slice(&fid.to_le_bytes());
-            legacy_refs.extend_from_slice(&2u32.to_le_bytes());
-            legacy_refs.extend_from_slice(&ref_bytes.to_le_bytes());
+            assert_eq!(sst.total_blob_size(), 300);
+            assert_eq!(sst.kv_size, 259);
+            assert_eq!(sst.entries, 3);
+            assert_eq!(sst.old_entries, 2);
         }
-        let footer_off = buf.len() - FOOTER_SIZE;
-        let mut footer = Footer::default();
-        footer.unmarshal(&buf[footer_off..]);
-        let legacy_property = encode_test_property(b"blob_refs", &legacy_refs);
-        buf.splice(footer_off..footer_off, legacy_property);
-        let footer_off = buf.len() - FOOTER_SIZE;
-        rewrite_test_checksum(
-            &mut buf,
-            footer.properties_offset as usize,
-            footer_off,
-            footer.checksum_type,
-        );
-
-        let buf = Bytes::from(buf);
-        let meta_file =
-            crate::table::file::InMemFile::new(1, buf.slice(footer.meta_offset() as usize..));
-        let sizing =
-            read_sizing_properties(&meta_file, footer.meta_offset() as u64, &footer, buf.len())
-                .unwrap();
-        assert_eq!(sizing.kv_size, 259);
-        assert_eq!(sizing.old_kv_size, Some(252));
-        assert_eq!(sizing.old_blob_size, 250);
-        assert_eq!(sizing.in_use_total_blob_size, 300);
-
-        let sst = SsTable::new(
-            Arc::new(crate::table::file::InMemFile::new(1, buf)),
-            BlockCache::None,
-            EncryptionState::Disabled,
-        )
-        .unwrap();
-
-        assert_eq!(sst.total_blob_size(), 300);
-        assert_eq!(sst.kv_size, 259);
-        assert_eq!(sst.entries, 3);
-        assert_eq!(sst.old_entries, 2);
     }
 
     #[test]
     fn test_blob_eligible_inline_size_counts_large_inline_values() {
         use crate::table::blobtable::BlobRef;
 
-        let build = |min_blob_size: Option<u32>| {
-            let mut builder =
-                Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
+        let build = |format: BlockFormat, min_blob_size: Option<u32>| {
+            let mut builder = FormatBuilder::new(
+                format,
+                1,
+                4096,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::default(),
+                None,
+            );
             if let Some(min_blob_size) = min_blob_size {
                 builder.set_min_blob_size(min_blob_size);
             }
@@ -2062,9 +2094,14 @@ mod tests {
             .unwrap()
         };
 
-        assert_eq!(build(Some(100)).blob_eligible_inline_size, Some(270));
-        // Without the threshold the size is unknown rather than zero.
-        assert_eq!(build(None).blob_eligible_inline_size, None);
+        for format in [BlockFormat::BlockV1, BlockFormat::SplitColumnsBlock] {
+            assert_eq!(
+                build(format, Some(100)).blob_eligible_inline_size,
+                Some(270)
+            );
+            // Without the threshold the size is unknown rather than zero.
+            assert_eq!(build(format, None).blob_eligible_inline_size, None);
+        }
     }
 
     #[test]
@@ -2326,6 +2363,29 @@ mod tests {
     fn test_block_cache_set_capacity_rejects_unsupported_modes() {
         let cache = BlockCache::new(BlockCacheType::None, 1024, 16);
         assert!(cache.set_capacity(2048).unwrap_err().contains("disabled"));
+    }
+
+    #[test]
+    fn test_block_cache_misses_are_recorded_for_ru_v2() {
+        use tracker::{
+            GLOBAL_TRACKERS, RequestInfo, Tracker, clear_tls_tracker_token, set_tls_tracker_token,
+        };
+
+        let token = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::default()));
+        set_tls_tracker_token(token);
+
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
+        cache.report_cache_miss();
+        cache.report_cache_miss();
+        BlockCache::None.report_cache_miss();
+
+        let cache_misses = GLOBAL_TRACKERS
+            .with_tracker(token, |tracker| tracker.metrics.kv_engine_cache_miss)
+            .unwrap();
+        assert_eq!(cache_misses, 2);
+
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(token);
     }
 
     #[test]
@@ -3240,35 +3300,43 @@ mod tests {
         assert_eq!(tracker::finish_kv_engine_block_read_collection(), 2);
 
         // Both format-aware paths must count reads even when no cache exists.
-        let format = BlockFormat::BlockV1;
-        let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
-        builder
-            .add(
-                InnerKey::from_inner_buf(b"key"),
-                &Value::new_with_meta_version(0, 1, 0, b"value"),
-                None,
-            )
-            .unwrap();
-        let mut buf = Vec::new();
-        builder.finish(0, &mut buf).unwrap();
-        let mut footer = Footer::default();
-        footer.unmarshal(&buf[buf.len() - FOOTER_SIZE..]);
-        let body = Bytes::from(buf).slice(4..footer.old_data_offset as usize);
-        for fill_cache in [false, true] {
-            tracker::begin_kv_engine_block_read_collection();
-            disabled_cache
-                .get_or_load_data_block(key, format, fill_cache, || Ok(body.clone()))
-                .unwrap();
-            futures::executor::block_on(disabled_cache.get_or_load_data_block_async(
-                key,
+        for format in [BlockFormat::BlockV1, BlockFormat::SplitColumnsBlock] {
+            let mut builder = FormatBuilder::new(
                 format,
-                fill_cache,
-                async { Ok(body.clone()) },
-            ))
-            .unwrap();
-            assert_eq!(tracker::finish_kv_engine_block_read_collection(), 2);
+                1,
+                4096,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::default(),
+                None,
+            );
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"key"),
+                    &Value::new_with_meta_version(0, 1, 0, b"value"),
+                    None,
+                )
+                .unwrap();
+            let mut buf = Vec::new();
+            builder.finish(0, &mut buf).unwrap();
+            let mut footer = Footer::default();
+            footer.unmarshal(&buf[buf.len() - FOOTER_SIZE..]);
+            let body = Bytes::from(buf).slice(4..footer.old_data_offset as usize);
+            for fill_cache in [false, true] {
+                tracker::begin_kv_engine_block_read_collection();
+                disabled_cache
+                    .get_or_load_data_block(key, format, fill_cache, || Ok(body.clone()))
+                    .unwrap();
+                futures::executor::block_on(disabled_cache.get_or_load_data_block_async(
+                    key,
+                    format,
+                    fill_cache,
+                    async { Ok(body.clone()) },
+                ))
+                .unwrap();
+                assert_eq!(tracker::finish_kv_engine_block_read_collection(), 2);
+            }
         }
-
         assert_eq!(
             tracker::GLOBAL_TRACKERS
                 .with_tracker(token, |tracker| tracker.metrics.kv_engine_cache_miss)

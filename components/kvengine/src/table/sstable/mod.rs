@@ -8,9 +8,14 @@ mod blockv1_builder;
 pub mod builder;
 mod cache_item;
 pub mod l0table;
+mod split_columns_block_builder;
+mod split_columns_block_codec;
 pub mod sstable;
 mod table_iterator;
 
+#[cfg(test)]
+#[path = "tests/test_split_columns.rs"]
+mod test_split_columns;
 #[cfg(test)]
 #[path = "tests/test_util.rs"]
 pub(crate) mod test_util;
@@ -28,21 +33,28 @@ pub enum BlockFormat {
     #[default]
     #[serde(rename = "block", alias = "block-v1")]
     BlockV1,
+    /// The SplitColumnsBlock format.
+    SplitColumnsBlock,
 }
 
 /// Stable on-disk identifier for the existing Block V1 encoding.
 const BLOCK_V1_FORMAT_ID: u32 = 1;
 
+/// On-disk identifier for SplitColumnsBlock.
+const SPLIT_COLUMNS_BLOCK_FORMAT_ID: u32 = 2;
+
 impl BlockFormat {
     pub(crate) const fn persisted_id(self) -> u32 {
         match self {
             Self::BlockV1 => BLOCK_V1_FORMAT_ID,
+            Self::SplitColumnsBlock => SPLIT_COLUMNS_BLOCK_FORMAT_ID,
         }
     }
 
     pub(crate) const fn from_persisted_id(id: u32) -> Option<Self> {
         match id {
             BLOCK_V1_FORMAT_ID => Some(Self::BlockV1),
+            SPLIT_COLUMNS_BLOCK_FORMAT_ID => Some(Self::SplitColumnsBlock),
             _ => None,
         }
     }

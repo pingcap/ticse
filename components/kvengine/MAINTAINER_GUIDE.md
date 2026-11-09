@@ -605,10 +605,10 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
-- Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
-  `value_len`; forwarding iterators must delegate all three to their child.
-  `value()` is reserved for callers that need the payload, since an encoded-row
-  implementation may reconstruct that payload on demand.
+- Filtering and accounting use `version()`, `meta()`, and `value_len()`;
+  wrappers delegate these methods so metadata reads never require RowV2 encoding.
+  `value_len()` is the logical payload size, excluding headers and user metadata.
+  `has_newer` uses the shared lookup order but requests only version existence.
 
 Why:
 
@@ -718,7 +718,78 @@ both ranges without reading it twice. A remembered Region SST start avoids
 index reads outside the hot span. Unloaded WRITE/L0 metadata outside the span
 disables only the Region-wide fallback, not the hot-span search.
 
-### 10.4 File Types
+### 10.4 SST Data-Block Formats
+
+- The versioned SST property `data_block_format = 2` selects
+  SplitColumnsBlock for current and old-version sections. A missing property
+  means Block V1. The SplitColumnsBlock body is replaced in place under ID 2
+  and `SPLT`; the reader rejects Hybrid bodies without required row metadata.
+- One SST uses one codec for both data sections, although the sections and
+  indexes remain physically separate and different SSTs may use different
+  formats. `SsTable` is the reader selection boundary: `new_iterator` selects
+  scans and `get` selects point reads.
+- `BlockWriter<B>` owns compression configuration, checksum, encryption,
+  addressing, and indexes for both codecs. Split uses this shared framing and
+  compression path after choosing a valid body layout.
+- SplitColumnsBlock stores keys, row metadata, user metadata, raw values,
+  BlobRefs, and old-version links in separate streams. One header mode applies
+  to the whole block: Raw (tag 0) keeps original values, while Hybrid (tag 4)
+  has optional row-record and column sections. The selected column set defines
+  one layout: selecting no columns leaves all present cells in row records;
+  selecting every observed column omits the row-record section; selecting a
+  subset uses both sections. In Hybrid, each selected column ID is omitted from
+  every row record. Its column state identifies Absent, explicit NULL, or Value
+  for each row, and its non-NULL values remain in row order. Other present
+  cells stay inline in sorted row records. The reader merges the two ID
+  streams to reconstruct one row. A separate test-only referenced layout keeps
+  present IDs in row records and marks its different interpretation with a wire
+  flag.
+  No table ID or table-run directory is persisted. The writer selects Hybrid
+  only when all keys have the same recognized table-record prefix;
+  other blocks use Raw. The column representation is schema-blind.
+- The block checksum covers directory and checkpoint payloads. Opening a block
+  validates its structure; field payloads may be validated lazily when read.
+  Decoder errors fail stop.
+- RawValue rows use a sparse cumulative-end stream to locate their payloads in
+  the shared raw arena. Hybrid stores the original RowV2 length and present-field
+  count in two byte-plane arrays indexed by physical row; other record kinds
+  have zero entries. NULLs count as present; missing fields do not. Exact length
+  accounting and read-path selection must use these arrays without preparing
+  fields. Hybrid requires the row-metadata wire flag; older Hybrid bytes are
+  rejected. Raw mode is unchanged. BlobRefs retain their fixed wire width,
+  and tombstones have no payload.
+- RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
+  Malformed, non-RowV2, and over-limit rows remain lossless `RawValue` rows.
+  Tombstones and BlobRefs are separate record kinds and never enter column
+  value ordinals.
+- Column selection compares row, column, and mixed layouts using serialized
+  size and the configured compressor. Blocks rotate only at key boundaries,
+  and blocks containing different table prefixes use Raw. The selected layout
+  is fixed when the block is finalized; Block V1 keeps its historical rotation
+  behavior.
+- The public `Iterator` interface remains format-agnostic. Split metadata and
+  row-view access never prepare complete-row field descriptors. Only complete
+  byte reads prepare and encode RowV2, caching the result until navigation.
+  Metadata access uses `version()`, `meta()`, and `value_len()` without row
+  reconstruction. The shared `RowBlock` contract hides Split offsets and keeps
+  request-owned lookup state separate from the block cache.
+- `Error::Eof` is the only normal block boundary. Decoder and corruption errors
+  fail stop rather than appearing as a miss. An error from `Builder::add`
+  invalidates the enclosing builder; callers must discard it.
+
+`SplitColumnsBlock` is unrelated to analytical `table::columnar::Block` and to
+`flush_split_l0`, which splits physical L0 files.
+
+Why:
+
+- Persisting the format distinguishes Block V1 and Split SSTs, so each can
+  select its reader. Previous and redesigned Split bodies share ID 2 and
+  `SPLT` and cannot be distinguished by those markers.
+- Selecting readers at the SST boundary and writers at builder construction
+  keeps concrete codecs out of higher-level L0 callers while sharing outer SST
+  machinery.
+
+### 10.5 File Types
 
 kvengine uses multiple file types with different lifecycles:
 

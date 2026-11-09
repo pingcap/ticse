@@ -6,7 +6,7 @@
 use super::{BlockBuilder, BuilderImpl};
 use crate::table::{
     ChecksumType, Error, InnerKey, LZ4_COMPRESSION, VALUE_VERSION_LEN, Value,
-    sstable::BlockV1Builder,
+    sstable::{BlockV1Builder, split_columns_block_builder::SplitColumnsBlockBuilder},
 };
 
 fn new_builder<B: BlockBuilder>() -> BuilderImpl<B> {
@@ -52,6 +52,7 @@ fn assert_old_block_uncompressed_size_limit_exceeded<B: BlockBuilder>() {
 #[test]
 fn test_old_block_uncompressed_size_limit_exceeded() {
     assert_old_block_uncompressed_size_limit_exceeded::<BlockV1Builder>();
+    assert_old_block_uncompressed_size_limit_exceeded::<SplitColumnsBlockBuilder>();
 }
 
 fn assert_current_block_uncompressed_size_limit_exceeded<B: BlockBuilder>() {
@@ -79,6 +80,7 @@ fn assert_current_block_uncompressed_size_limit_exceeded<B: BlockBuilder>() {
 #[test]
 fn test_current_block_uncompressed_size_limit_exceeded() {
     assert_current_block_uncompressed_size_limit_exceeded::<BlockV1Builder>();
+    assert_current_block_uncompressed_size_limit_exceeded::<SplitColumnsBlockBuilder>();
 }
 
 fn assert_current_block_limit_rechecked_after_old_version_link<B: BlockBuilder>() {
@@ -112,6 +114,7 @@ fn assert_current_block_limit_rechecked_after_old_version_link<B: BlockBuilder>(
 #[test]
 fn test_current_block_limit_rechecked_after_old_version_link() {
     assert_current_block_limit_rechecked_after_old_version_link::<BlockV1Builder>();
+    assert_current_block_limit_rechecked_after_old_version_link::<SplitColumnsBlockBuilder>();
 }
 
 #[test]
@@ -136,4 +139,29 @@ fn test_block_v1_soft_rotation_remains_retrospective() {
     assert_eq!(builder.current_writer.block_keys.length(), 1);
     assert_eq!(builder.current_writer.block_keys.get_entry(0), b"a");
     assert_eq!(builder.current_writer.last_key(), b"c");
+}
+
+#[test]
+fn test_split_old_version_block_rotates_only_after_key_changes() {
+    let first_key = InnerKey::from_inner_buf(b"a");
+    let second_key = InnerKey::from_inner_buf(b"b");
+    let latest = Value::new_with_version(b"value", 3);
+    let first_old = Value::new_with_version(b"value", 2);
+    let second_old = Value::new_with_version(b"value", 1);
+    let mut builder = new_builder::<SplitColumnsBlockBuilder>();
+
+    builder.add(first_key, &latest, None).unwrap();
+    builder.add(first_key, &first_old, None).unwrap();
+    builder.block_size = builder.old_version_writer.block_size();
+
+    // Versions of one key stay together even when they exceed the soft target.
+    builder.add(first_key, &second_old, None).unwrap();
+    assert!(builder.old_version_writer.block_size() > builder.block_size);
+    assert_eq!(builder.old_version_writer.block_keys.length(), 0);
+
+    // Adding the next current key provides the first legal old-block boundary.
+    builder.add(second_key, &latest, None).unwrap();
+    assert_eq!(builder.old_version_writer.block_keys.length(), 1);
+    assert_eq!(builder.old_version_writer.block_keys.get_entry(0), b"a");
+    assert!(builder.old_version_writer.is_empty());
 }

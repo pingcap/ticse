@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::table::{
-    InnerKey, IterStats, Iterator, Value, new_merge_iterator, new_merge_iterator_async,
+    InnerKey, IterStats, Iterator, RowValueEntry, Value, new_merge_iterator,
+    new_merge_iterator_async,
 };
 
 /// A source whose keys and metadata are readable, but whose payload must never
@@ -66,6 +67,15 @@ impl Iterator for MetadataOnlyIterator {
         panic!("metadata-only iteration requested a payload")
     }
 
+    fn row_value(&self, _projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        Some(RowValueEntry {
+            value: vec![self.version() as u8; 7].into(),
+            meta: self.meta(),
+            version: self.version(),
+            user_meta: b"meta",
+        })
+    }
+
     fn version(&self) -> u64 {
         self.versions[self.version_index]
     }
@@ -103,10 +113,19 @@ async fn test_merge_metadata_filter_and_stats_do_not_read_payload() {
         assert_eq!(iter.meta(), 0);
         assert_eq!(iter.value_len(), 7);
 
+        let retained = iter.row_value(0).unwrap();
+        assert_eq!(retained.version, 100);
+        assert_eq!(retained.user_meta, b"meta");
+        let retained_value = retained.value;
+
         let mut stats = IterStats::default();
         let found = iter.seek_to_version(55, &mut stats).await;
         assert!(found);
         assert_eq!(iter.version(), 50);
+        let older = iter.row_value(0).unwrap();
+        assert_eq!(older.version, 50);
+        assert_eq!(older.value.as_bytes(), &[50; 7]);
+        assert_eq!(retained_value.as_bytes(), &[100; 7]);
         assert_eq!(stats.keys, sources);
         assert_eq!(stats.total_size, sources * 8);
 

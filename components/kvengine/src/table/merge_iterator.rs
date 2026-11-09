@@ -121,6 +121,10 @@ impl Iterator for MergeIterator<'_> {
         self.smaller.iter.value()
     }
 
+    fn row_value(&self, projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        self.smaller.iter.row_value(projected_column_count)
+    }
+
     fn version(&self) -> u64 {
         self.smaller.iter.version()
     }
@@ -462,6 +466,10 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     fn value(&self) -> Value {
         self.heap[0].iter.value()
+    }
+
+    fn row_value(&self, projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        self.heap[0].iter.row_value(projected_column_count)
     }
 
     fn version(&self) -> u64 {
