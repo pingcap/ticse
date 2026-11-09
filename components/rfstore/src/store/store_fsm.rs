@@ -2760,9 +2760,21 @@ impl<'a> StoreMsgHandler<'a> {
         custom_builder.set_change_set(&change_set);
         req.set_custom_request(custom_builder.build());
 
+        let was_cold = peer_fsm.peer.is_cold();
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, TraceContext::default(), callback, None);
+        // This Store path bypasses PeerInbox's cold-transition tracking.
+        if was_cold && !peer_fsm.peer.is_cold() {
+            raft_ctx
+                .peer_tick_schedule_updates
+                .push(PeerTickScheduleUpdate {
+                    region_id,
+                    cold: false,
+                    cold_read_timeout_after: None,
+                    cold_leader_probe_task: None,
+                });
+        }
     }
 
     /// If target peer doesn't exist, create it.
@@ -3501,10 +3513,22 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+        let was_cold = peer_fsm.peer.is_cold();
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, TraceContext::default(), cb, Some(&mut *store_meta));
+        // This Store path bypasses PeerInbox's cold-transition tracking.
+        if was_cold && !peer_fsm.peer.is_cold() {
+            raft_ctx
+                .peer_tick_schedule_updates
+                .push(PeerTickScheduleUpdate {
+                    region_id,
+                    cold: false,
+                    cold_read_timeout_after: None,
+                    cold_leader_probe_task: None,
+                });
+        }
         // If the fence is satisfied, clear it after we attempt PrepareMerge.
         // Even if prechecks fail, don't leave the region stuck rejecting proposals.
         let applied_index = peer_fsm.peer.get_store().applied_index();
