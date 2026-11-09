@@ -1064,10 +1064,17 @@ async fn handle_remote_coprocessor_internal(
     accept_pb: bool,
     request_type: RemoteCopRequestType,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    if ctx.memory_pressure() || ctx.memory_limiter.acquire(0).is_err() {
+    let rss_high = ctx.memory_pressure();
+    if rss_high || ctx.memory_limiter.acquire(0).is_err() {
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
         record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
-        return Ok(memory_pressure_response());
+        if rss_high {
+            return Ok(memory_pressure_response());
+        }
+        return http_response!(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "worker memory budget exhausted before coprocessor execution"
+        );
     }
     REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
     defer! {
