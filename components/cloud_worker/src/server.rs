@@ -701,19 +701,19 @@ async fn read_coprocessor_body(
     ia_ctx: &IaCtx,
 ) -> Result<Bytes, Response<Body>> {
     let receive = async {
-        let (received, length) = match body.size_hint().exact() {
+        let (received, charge) = match body.size_hint().exact() {
             Some(length) => (None, length),
             None => {
                 // Older HTTPS clients lose the size hint in their body bridge.
                 // Bound reception, then charge before decoding or queuing.
-                let data = collect_coprocessor_body(&mut body, limiter.capacity()).await?;
-                let length = data.len() as u64;
-                (Some(data), length)
+                let (data, capacity) =
+                    collect_coprocessor_body(&mut body, limiter.capacity()).await?;
+                (Some(data), capacity)
             }
         };
         let admission = match ia_ctx {
-            IaCtx::Enabled(manager, _) => manager.acquire_memory(length, limiter).await,
-            _ => limiter.acquire(length),
+            IaCtx::Enabled(manager, _) => manager.acquire_memory(charge, limiter).await,
+            _ => limiter.acquire(charge),
         };
         let memory_guard = admission.map_err(|_| {
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
@@ -724,7 +724,7 @@ async fn read_coprocessor_body(
         })?;
         let data = match received {
             Some(data) => data,
-            None => collect_coprocessor_body(&mut body, length).await?,
+            None => collect_coprocessor_body(&mut body, charge).await?.0,
         };
         Ok(Bytes::from_owner(CoprocessorBuffer {
             data,
@@ -741,7 +741,10 @@ async fn read_coprocessor_body(
         })?
 }
 
-async fn collect_coprocessor_body(body: &mut Body, limit: u64) -> Result<Bytes, Response<Body>> {
+async fn collect_coprocessor_body(
+    body: &mut Body,
+    limit: u64,
+) -> Result<(Bytes, u64), Response<Body>> {
     let length = body.size_hint().exact();
     let mut first = Bytes::new();
     let mut buffer = Vec::new();
@@ -768,12 +771,18 @@ async fn collect_coprocessor_body(body: &mut Body, limit: u64) -> Result<Bytes, 
             first = chunk;
             continue;
         }
-        let reservation = if let Some(length) = length {
-            let capacity = usize::try_from(length).unwrap_or(usize::MAX);
-            buffer.try_reserve_exact(capacity - buffer.len())
-        } else {
-            buffer.try_reserve(first.len() + chunk.len())
+        let required = buffer.len() + first.len() + chunk.len();
+        let current = buffer.capacity();
+        let capacity = match length {
+            Some(length) => usize::try_from(length).unwrap_or(usize::MAX),
+            None if required > current => {
+                // Grow geometrically without allocating past the body limit.
+                let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+                current.saturating_mul(2).max(required).min(limit)
+            }
+            None => current,
         };
+        let reservation = buffer.try_reserve_exact(capacity - buffer.len());
         reservation.map_err(|_| {
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
                 .body_allocation_failure
@@ -787,6 +796,8 @@ async fn collect_coprocessor_body(body: &mut Body, limit: u64) -> Result<Bytes, 
         first = Bytes::new();
         buffer.extend_from_slice(&chunk);
     }
+    // The body retains either the first chunk or the entire Vec allocation.
+    let capacity = first.len().max(buffer.capacity()) as u64;
     let data = if buffer.is_empty() {
         first
     } else {
@@ -798,7 +809,7 @@ async fn collect_coprocessor_body(body: &mut Body, limit: u64) -> Result<Bytes, 
             "body length mismatch",
         ));
     }
-    Ok(data)
+    Ok((data, capacity))
 }
 
 async fn handle_coprocessor(
@@ -1565,6 +1576,21 @@ mod tests {
             drop(pinned);
             assert_eq!(limiter.used(), 0);
         });
+    }
+
+    #[tokio::test]
+    async fn test_chunked_coprocessor_body_charges_bounded_buffer_capacity() {
+        let ia_ctx = IaCtx::disabled(&Config::default().ia);
+        let limiter = MemoryLimiter::new(40, None);
+        let chunks = [16, 16, 1].map(|len| Ok::<_, std::io::Error>(Bytes::from(vec![0; len])));
+        let body = Body::wrap_stream(futures::stream::iter(chunks));
+        let data = read_coprocessor_body(body, &limiter, &ia_ctx)
+            .await
+            .unwrap();
+        assert_eq!(data.len(), 33);
+        assert_eq!(limiter.used(), 40);
+        drop(data);
+        assert_eq!(limiter.used(), 0);
     }
 
     #[tokio::test]
