@@ -34,6 +34,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
     client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
     oss::{ObjectStorageService, prepare_dfs},
+    tikv_worker_cop_url,
     util::{Mutation, request_major_compaction},
 };
 use test_coprocessor::{
@@ -375,6 +376,51 @@ fn test_analyze(#[case] enable_ia: bool) {
     assert_eq!(collector.get_samples().len(), 11);
     assert_eq!(collector.get_total_size()[0], 88);
     dag_test.check_ia();
+}
+
+// The tests above build the worker request themselves. This one sends Analyze
+// to the store, which builds the request for its worker. The snapshot in that
+// request lists only the shard's files, so the request must also carry the
+// memtable rows, or a table that is not flushed yet has no rows (#4854).
+#[test]
+fn test_remote_analyze_counts_unflushed_rows() {
+    let worker_ids = alloc_node_id_vec(1);
+    let worker_url = tikv_worker_cop_url(worker_ids[0]);
+    // With the default write buffer, the rows below stay in the memtable.
+    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
+        conf.kvengine.remote_worker_addr = worker_url.clone();
+    })
+    .pd_server_cnt(1)
+    .build_ext();
+    cluster.start_tikv_workers(worker_ids, TikvWorkerOptions::default());
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let table = ProductTable::new();
+    let mut row_cache = RowCache::new(&table);
+    row_cache.add_rows(&[(1, Some("a"), 1), (2, Some("b"), 2), (3, Some("c"), 3)]);
+    Insert::new(&mut client, false).execute(row_cache);
+
+    let mut col_req = tipb::AnalyzeColumnsReq::default();
+    col_req.set_columns_info(table.columns_info().into());
+    let mut analyze = tipb::AnalyzeReq::default();
+    analyze.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    analyze.set_col_req(col_req);
+    let mut range = table.get_record_range_all();
+    encode_key_range(&mut range);
+    let mut req = Request::default();
+    req.set_tp(REQ_TYPE_ANALYZE);
+    // TiDB analyzes at the maximum timestamp unless
+    // `tidb_enable_analyze_snapshot` is on.
+    req.set_start_ts(u64::MAX);
+    req.set_ranges(vec![range].into());
+    req.set_data(analyze.write_to_bytes().unwrap());
+    let resp = client.simple_cop_request(req);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+    analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+    assert_eq!(analyze_resp.get_row_collector().get_count(), 0);
 }
 
 #[rstest]
