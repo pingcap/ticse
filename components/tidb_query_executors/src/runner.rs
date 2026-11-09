@@ -183,7 +183,7 @@ pub struct BatchExecutorsRunner<SS> {
 
     /// Per-request tracked-memory threshold for automatic paging.
     cop_request_memory_page_drain_threshold: Option<u64>,
-    can_resume_by_scanned_range_only: bool,
+    can_resume_by_scanned_range: bool,
     memory_page_drain_triggered: bool,
 
     /// The maximum size of the response. If the response size exceeds this
@@ -383,6 +383,43 @@ fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool
             ExecType::TypeSelection | ExecType::TypeProjection
         )
     })
+}
+
+/// Returns whether the executor tree can resume from a scanned key range
+/// because its final TopN emits mergeable candidates when its child is
+/// paging-drained. TopN must be the final executor so every returned row is a
+/// candidate that the caller can merge with rows from later pages.
+fn can_resume_with_partial_top_n(exec_descriptors: &[tipb::Executor]) -> bool {
+    let Some((scan, rest)) = exec_descriptors.split_first() else {
+        return false;
+    };
+    if !matches!(
+        scan.get_tp(),
+        ExecType::TypeTableScan | ExecType::TypeIndexScan
+    ) {
+        return false;
+    }
+    if scan.get_tp() == ExecType::TypeTableScan
+        && table_scan_uses_cse_columnar_features(scan.get_tbl_scan())
+    {
+        return false;
+    }
+
+    let Some((top_n, below_top_n)) = rest.split_last() else {
+        return false;
+    };
+    top_n.get_tp() == ExecType::TypeTopN
+        && below_top_n.iter().all(|ed| {
+            matches!(
+                ed.get_tp(),
+                ExecType::TypeSelection | ExecType::TypeProjection
+            )
+        })
+}
+
+fn can_resume_by_scanned_range(exec_descriptors: &[tipb::Executor]) -> bool {
+    can_resume_by_scanned_range_only(exec_descriptors)
+        || can_resume_with_partial_top_n(exec_descriptors)
 }
 
 #[allow(clippy::explicit_counter_loop)]
@@ -815,10 +852,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
-        let can_resume_by_scanned_range_only =
-            can_resume_by_scanned_range_only(req.get_executors());
-        let paging_size_bytes = if paging_size_bytes.is_some() && !can_resume_by_scanned_range_only
-        {
+        let can_resume_by_scanned_range = can_resume_by_scanned_range(req.get_executors());
+        let paging_size_bytes = if paging_size_bytes.is_some() && !can_resume_by_scanned_range {
             // Byte-budget paging resumes only from the returned scanned range.
             // Executors with cross-batch state cannot be reconstructed from
             // that range alone without losing already buffered rows.
@@ -913,7 +948,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             paging_size,
             paging_size_bytes,
             cop_request_memory_page_drain_threshold: None,
-            can_resume_by_scanned_range_only,
+            can_resume_by_scanned_range,
             memory_page_drain_triggered: false,
             max_resp_size,
             quota_limiter,
@@ -927,7 +962,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     /// Enables automatic per-request memory paging for range-resumable plans.
     pub fn set_cop_request_memory_page_drain_threshold(&mut self, threshold: Option<u64>) {
         self.cop_request_memory_page_drain_threshold =
-            threshold.filter(|threshold| *threshold > 0 && self.can_resume_by_scanned_range_only);
+            threshold.filter(|threshold| *threshold > 0 && self.can_resume_by_scanned_range);
     }
 
     /// Returns whether this request returned a page after meeting its memory

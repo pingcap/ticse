@@ -182,7 +182,9 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
     }
 
     #[inline]
-    async fn handle_next_batch(&mut self) -> Result<Option<LazyBatchColumnVec>> {
+    async fn handle_next_batch(
+        &mut self,
+    ) -> Result<Option<(LazyBatchColumnVec, BatchExecIsDrain)>> {
         // Use max batch size from the beginning because top N
         // always needs to calculate over all data.
         let src_result = self.src.next_batch(BATCH_MAX_SIZE).await;
@@ -196,7 +198,7 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
         }
 
         if src_is_drained.stop() {
-            Ok(Some(self.heap.take_all()))
+            Ok(Some((self.heap.take_all(), src_is_drained)))
         } else {
             Ok(None)
         }
@@ -305,14 +307,14 @@ impl<Src: BatchExecutor> BatchExecutor for BatchTopNExecutor<Src> {
                     is_drained: Err(e),
                 }
             }
-            Ok(Some(logical_columns)) => {
+            Ok(Some((logical_columns, is_drained))) => {
                 self.is_ended = true;
                 let logical_rows = (0..logical_columns.rows_len()).collect();
                 BatchExecuteResult {
                     physical_columns: logical_columns,
                     logical_rows,
                     warnings: self.context.take_warnings(),
-                    is_drained: Ok(BatchExecIsDrain::Drain),
+                    is_drained: Ok(is_drained),
                 }
             }
             Ok(None) => BatchExecuteResult {
