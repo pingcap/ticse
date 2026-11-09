@@ -695,7 +695,10 @@ pub struct FlowControlConfig {
     /// Disabling it preserves backend-ready observations.
     pub tenant_aware_backend_ready_rate_control_enabled: bool,
     /// Enables independent WAL rate feedback and its backend-recovery gate.
-    /// Disabling it preserves WAL observation and the engine's writer guard.
+    /// Off by default: measured slow-reclaim A/B runs showed the independent
+    /// cap can raise victim P99 without lowering offender throughput, while
+    /// a finite cap also gates Raft IO baseline learning. Disabling it
+    /// preserves WAL observation and the engine's writer guard.
     pub tenant_aware_wal_rate_control_enabled: bool,
     /// Applies the Raft IO rate cap in enforce mode and supersedes the
     /// backend-ready cap. Requires the startup Raft IO batch observer.
@@ -753,7 +756,7 @@ impl Default for FlowControlConfig {
             tenant_aware_burst_window: ReadableDuration::millis(20),
             tenant_aware_backend_ready_latency_target: ReadableDuration::millis(5),
             tenant_aware_backend_ready_rate_control_enabled: true,
-            tenant_aware_wal_rate_control_enabled: true,
+            tenant_aware_wal_rate_control_enabled: false,
             tenant_aware_raft_io_rate_control_enabled: false,
             tenant_aware_raft_io_high_jitter_multiplier:
                 TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER,
@@ -1104,7 +1107,7 @@ mod tests {
         let defaults: FlowControlConfig = toml::from_str("").unwrap();
         assert_eq!(defaults, config);
         assert!(defaults.tenant_aware_backend_ready_rate_control_enabled);
-        assert!(defaults.tenant_aware_wal_rate_control_enabled);
+        assert!(!defaults.tenant_aware_wal_rate_control_enabled);
         assert!(!defaults.tenant_aware_raft_io_rate_control_enabled);
         config.tenant_aware_backend_ready_rate_control_enabled = false;
         config.tenant_aware_wal_rate_control_enabled = false;

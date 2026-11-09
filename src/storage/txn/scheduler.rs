@@ -3265,7 +3265,7 @@ mod tests {
                 enabled
             );
             assert!(
-                other_scheduler
+                !other_scheduler
                     .inner
                     .tenant_store_limiter
                     .as_ref()

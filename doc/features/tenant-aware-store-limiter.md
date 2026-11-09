@@ -21,7 +21,7 @@ tenant-aware-backend-ready-rate-control-enabled = true
 tenant-aware-raft-io-rate-control-enabled = false
 tenant-aware-raft-io-high-jitter-multiplier = 3.0
 tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
-tenant-aware-wal-rate-control-enabled = true
+tenant-aware-wal-rate-control-enabled = false
 tenant-aware-metrics-keyspaces = []
 ```
 
@@ -50,6 +50,15 @@ requests and runs no pressure feedback. Unmanaged Legacy/observe retain no
 positive credit; a mode handoff still uses its existing accounting owner.
 With no enabled StoreLimiter, the window may be configured without creating a
 controller; non-legacy mode still requires an enabled StoreLimiter.
+
+Independent WAL rate feedback is opt-in and off by default. The 2026-11-09 warm
+slow-reclaim run (2 MiB/s background reclamation, 30/30 baselines) measured
+206.42 ms victim P99 for WAL+IO against 49.68 / 54.03 ms for the two IO-only
+arms, unchanged offender completion throughput (3973 vs 3993 rows/s) and more
+writer guard waits (3,407 extra nominal 40 ms waits). A finite cap also keeps
+Raft IO baseline learning blocked while demand exists. WAL epochs, reuse
+headroom and binding observations plus the engine writer guard remain enabled,
+so the signal stays available for diagnosis and for future feedback work.
 
 `tenant-aware-wal-rate-control-enabled = false` makes WAL pressure observation
 only: epoch/ring observations continue, but WAL cuts and recovery actions stop,

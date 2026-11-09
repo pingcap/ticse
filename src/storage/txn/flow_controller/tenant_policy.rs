@@ -514,6 +514,10 @@ impl Policy {
             growth_cuts: 0,
             growth_healthy_since: None,
             growth_idle_since: None,
+            // Permissive construction default so the policy is usable before
+            // configuration arrives. Every Store applies the validated
+            // `storage.flow-control` value before serving requests, and that
+            // value is off by default.
             wal_rate_control_enabled: true,
             wal_pressure: None,
             wal_last_rotation: None,
