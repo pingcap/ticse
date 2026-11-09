@@ -15,7 +15,7 @@ use crate::table::{
         BLOCK_V1_FORMAT_ID, BlockFormat,
         cache_item::DataBlockHandle,
         split_columns_block_codec::{
-            RecordKind, RowEntry, RowV2MaterializationBuffer, SplitColumnsBlockView, SplitRowBlock,
+            RecordKind, RowEntry, RowV2MaterializationBuffer, SplitColumnsBlockView,
         },
     },
     table::{self, RowValueEntry, VALUE_VERSION_LEN, Value, is_old_version},
@@ -551,9 +551,6 @@ pub(super) struct SplitColumnsBlockIterator {
     err: Option<table::Error>,
     current: Option<RowEntry>,
     row_v2_materialization: RefCell<RowV2MaterializationBuffer>,
-    // Initialized only by direct coprocessor row reads. Lookup hints and value
-    // decoders belong to the scan; the directory is shared through the view.
-    row_block: RefCell<Option<Arc<SplitRowBlock>>>,
 }
 impl fmt::Debug for SplitColumnsBlockIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -578,7 +575,6 @@ impl SplitColumnsBlockIterator {
             err: Some(table::Error::Eof),
             current: None,
             row_v2_materialization: RefCell::new(RowV2MaterializationBuffer::default()),
-            row_block: RefCell::new(None),
         }
     }
 
@@ -667,40 +663,28 @@ impl SplitColumnsBlockIterator {
     }
 
     #[cfg(test)]
-    pub(super) fn row_view_owner_count(&self) -> Option<usize> {
-        self.row_block.borrow().as_ref().map(Arc::strong_count)
+    pub(super) fn view_owner_count(&self) -> usize {
+        Arc::strong_count(&self.view)
     }
 
     #[cfg(test)]
-    pub(super) fn indexed_variable_columns(&self) -> usize {
-        self.row_block
-            .borrow()
-            .as_ref()
-            .map_or(0, |block| block.indexed_variable_columns())
+    pub(super) fn variable_value_preparations(&self) -> usize {
+        self.view.variable_value_preparations()
     }
 
     #[cfg(test)]
     pub(super) fn column_lookup_counts(&self) -> (usize, usize) {
-        self.row_block
-            .borrow()
-            .as_ref()
-            .map_or((0, 0), |block| block.column_lookup_counts())
+        self.view.column_lookup_counts()
     }
 
     #[cfg(test)]
     pub(super) fn indexed_inline_rows(&self) -> usize {
-        self.row_block
-            .borrow()
-            .as_ref()
-            .map_or(0, |block| block.indexed_inline_rows())
+        self.view.indexed_inline_rows()
     }
 
     #[cfg(test)]
     pub(super) fn inline_index_counts(&self) -> (usize, usize) {
-        self.row_block
-            .borrow()
-            .as_ref()
-            .map_or((0, 0), |block| block.inline_index_counts())
+        self.view.inline_index_counts()
     }
 }
 
@@ -724,20 +708,9 @@ impl SstBlockIterator for SplitColumnsBlockIterator {
         if projected_column_count >= summary.present_count {
             return None;
         }
-        let block = {
-            let mut cached = self.row_block.borrow_mut();
-            if let Some(block) = cached.as_ref() {
-                block.clone()
-            } else {
-                let block = Arc::new(SplitRowBlock::new(self.view.clone()).unwrap_or_else(
-                    |error| panic!("failed to prepare SplitColumnsBlock row view: {:?}", error),
-                ));
-                *cached = Some(block.clone());
-                block
-            }
-        };
         Some(RowValueEntry {
-            value: block
+            value: self
+                .view
                 .row_value(entry.row, summary.logical_len)
                 .unwrap_or_else(|error| {
                     panic!("failed to index SplitColumnsBlock row view: {:?}", error)

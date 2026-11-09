@@ -111,14 +111,81 @@ fn test_encode_dictionary_values_enforces_representable_count() {
         .map(|value| value.as_slice())
         .collect::<Vec<_>>();
 
-    let max_encoded_len = 4 + MAX_DICTIONARY_COUNT * 8;
+    let max_encoded_len = DICTIONARY_HEADER_LEN + MAX_DICTIONARY_COUNT * 4;
     let encoded = encode_dictionary_values(&values[..MAX_DICTIONARY_COUNT], max_encoded_len)
         .expect("u16::MAX dictionary entries must remain encodable");
     assert_eq!(encoded.len(), max_encoded_len);
     assert_eq!(LittleEndian::read_u16(&encoded), u16::MAX);
 
-    let overflow_encoded_len = 4 + values.len() * 8;
+    let overflow_encoded_len = DICTIONARY_HEADER_LEN + values.len() * 4;
     assert!(encode_dictionary_values(&values, overflow_encoded_len).is_none());
+}
+
+#[test]
+fn test_dictionary_ids_pack_bit_boundaries_without_equal_width_offsets() {
+    for (count, bits) in [
+        (2usize, 1usize),
+        (3, 2),
+        (4, 2),
+        (7, 3),
+        (8, 3),
+        (16, 4),
+        (255, 8),
+        (256, 8),
+        (257, 9),
+        (32768, 15),
+        (32769, 16),
+        (65535, 16),
+    ] {
+        let owned = (0..count)
+            .map(|index| (index as u16).to_be_bytes())
+            .collect::<Vec<_>>();
+        let values = owned
+            .iter()
+            .rev()
+            .map(|value| value.as_slice())
+            .collect::<Vec<_>>();
+        let ids_len = (count * bits).div_ceil(8);
+        let expected_len = 3 + ids_len + count * 2;
+        let encoded = encode_dictionary_values(&values, expected_len).unwrap();
+        assert_eq!(encoded.len(), expected_len);
+        assert_eq!(&encoded[..3], &[count as u8, (count >> 8) as u8, 0x80]);
+        assert_eq!(&encoded[3 + ids_len..], owned.as_flattened());
+        for rank in 0..count {
+            // Read each bit independently to check packing across byte boundaries.
+            let mut id = 0usize;
+            for bit in 0..bits {
+                let position = rank * bits + bit;
+                id |= usize::from((encoded[3 + position / 8] >> (position % 8)) & 1) << bit;
+            }
+            assert_eq!(id, count - rank - 1, "dictionary {count}, rank {rank}");
+        }
+        if count * bits % 8 != 0 {
+            assert_eq!(encoded[3 + ids_len - 1] >> (count * bits % 8), 0);
+        }
+        assert!(encode_dictionary_values(&values, expected_len + 1).is_none());
+    }
+}
+
+#[test]
+fn test_dictionary_variable_offsets_follow_ids_and_preserve_empty_values() {
+    let values: &[&[u8]] = &[b"cde", b"", b"ab", b"cde", b"ab"];
+    let encoded = encode_dictionary_values(values, 16).unwrap();
+    assert_eq!(
+        encoded,
+        [
+            3, 0, 0x82, 0x92, 0x01, 0, 0, 2, 0, 5, 0, b'a', b'b', b'c', b'd', b'e'
+        ]
+    );
+
+    let long = vec![b'z'; u16::MAX as usize + 1];
+    let values = [long.as_slice(), b"", b"a", long.as_slice()];
+    let expected_len = 3 + 1 + 3 * 4 + long.len() + 1;
+    let encoded = encode_dictionary_values(&values, expected_len).unwrap();
+    assert_eq!(&encoded[..4], &[3, 0, 0x84, 0x92]);
+    assert_eq!(LittleEndian::read_u32(&encoded[4..]), 0);
+    assert_eq!(LittleEndian::read_u32(&encoded[8..]), 1);
+    assert_eq!(LittleEndian::read_u32(&encoded[12..]), 65537);
 }
 
 #[test]
@@ -209,7 +276,9 @@ fn hybrid_selector_rows(shape: &str, prefix_len: usize, row_count: usize) -> Vec
             for (index, id) in ORACLE_COLUMN_IDS.iter().copied().enumerate() {
                 let seed = mixed_bits(((row as u64 + 1) << 8) | u64::from(id));
                 let present = match shape {
-                    "prefix_sparse" => index == 0 || seed.is_multiple_of(8),
+                    "prefix_sparse" | "prefix_sparse_alternating" => {
+                        index == 0 || seed.is_multiple_of(8)
+                    }
                     "sparse_unique" => {
                         index == row % ORACLE_COLUMN_IDS.len() || seed.is_multiple_of(8)
                     }
@@ -220,7 +289,9 @@ fn hybrid_selector_rows(shape: &str, prefix_len: usize, row_count: usize) -> Vec
                 }
                 let value = if shape == "null_majority" && !seed.is_multiple_of(4) {
                     None
-                } else if shape == "prefix_sparse" && index == 0 {
+                } else if matches!(shape, "prefix_sparse" | "prefix_sparse_alternating")
+                    && index == 0
+                {
                     let prefix = b"account/clearing/broker/settlement/";
                     let mut value = prefix
                         .iter()
@@ -229,7 +300,12 @@ fn hybrid_selector_rows(shape: &str, prefix_len: usize, row_count: usize) -> Vec
                         .take(prefix_len)
                         .collect::<Vec<_>>();
                     value.extend_from_slice(format!("{row:06}/").as_bytes());
-                    value.extend(std::iter::repeat_n(b'x', row % 17));
+                    let suffix_len = if shape == "prefix_sparse_alternating" {
+                        2 * (row % 2)
+                    } else {
+                        row % 17
+                    };
+                    value.extend(std::iter::repeat_n(b'x', suffix_len));
                     Some(value)
                 } else {
                     // Deterministic low-repeat printable bytes. The varying
@@ -301,7 +377,9 @@ fn assert_prepared_hybrid_body_matches_layout(
 
 #[test]
 fn test_hybrid_selector_accepts_compression_gain_despite_larger_plain_body() {
-    let rows = hybrid_selector_rows("prefix_sparse", 8, 128);
+    // Alternating lengths keep the plain mixed layout larger while grouping
+    // still saves enough compressed bytes to cover cumulative offset metadata.
+    let rows = hybrid_selector_rows("prefix_sparse_alternating", 8, 128);
     for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
         let mut comparison = hybrid_selector_builder(&rows);
         let (row_size, row_encoded) = comparison
@@ -358,7 +436,9 @@ fn test_hybrid_selector_accepts_compression_gain_despite_larger_plain_body() {
 
 #[test]
 fn test_hybrid_selector_preserves_winner_when_grouping_exceeds_size_limit() {
-    let rows = hybrid_selector_rows("prefix_sparse", 8, 128);
+    // Alternating lengths keep the plain mixed layout larger while grouping
+    // still saves enough compressed bytes to cover cumulative offset metadata.
+    let rows = hybrid_selector_rows("prefix_sparse_alternating", 8, 128);
     for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
         let mut comparison = hybrid_selector_builder(&rows);
         let (row_size, row_encoded) = comparison

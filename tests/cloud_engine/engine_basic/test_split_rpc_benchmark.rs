@@ -543,6 +543,7 @@ fn make_tpce_wide_rows(
     root: &Path,
     schema: &'static TpceSchema,
     present_columns: usize,
+    row_count: usize,
 ) -> (Rows, usize) {
     let column_count = schema.columns.len() - 1;
     assert!((1..=column_count).contains(&present_columns));
@@ -559,18 +560,19 @@ fn make_tpce_wide_rows(
 
     let groups = column_count.div_ceil(TRADE_STORED_COLUMNS);
     let mut ctx = EvalContext::default();
-    let mut keys = Vec::with_capacity(TPCE_WIDE_ROWS);
-    let mut values = Vec::with_capacity(TPCE_WIDE_ROWS);
-    let mut expected = Vec::with_capacity(TPCE_WIDE_ROWS);
+    let mut keys = Vec::with_capacity(row_count);
+    let mut values = Vec::with_capacity(row_count);
+    let mut expected = Vec::with_capacity(row_count);
     let mut input_bytes = 0;
     let mut cell_payload_bytes = 0;
-    for row in 0..TPCE_WIDE_ROWS {
+    for row in 0..row_count {
         let mut selected_sources = Vec::with_capacity(groups);
         let present_ids = selected_ids(row, present_columns, column_count);
         let mut columns = Vec::with_capacity(present_columns);
         let mut expected_row = Vec::with_capacity(column_count + 1);
         expected_row.push(Datum::I64(row as i64 + 1));
         for group in 0..groups {
+            // Keep source values stable when only the requested row count changes.
             let source_index = (row + group * TPCE_WIDE_ROWS) % source_rows.len();
             assert!(!selected_sources.contains(&source_index));
             selected_sources.push(source_index);
@@ -610,7 +612,7 @@ fn make_tpce_wide_rows(
         values.push(value);
         expected.push(expected_row);
     }
-    assert_eq!(expected.len(), TPCE_WIDE_ROWS);
+    assert_eq!(expected.len(), row_count);
     (
         Rows {
             keys,
@@ -1389,9 +1391,10 @@ fn benchmark_split_rpc_tpce_reads() {
 }
 
 /// Compare a TPC-E-derived wide table through the same CSE RPC path. This is
-/// not a native TPC-E table: each of 1,024 rows has 50, 100, or 1,000 candidate
+/// not a native TPC-E table: each row has 50, 100, or 1,000 candidate
 /// fields drawn in 14-field groups from distinct sorted EGen Trade records.
 /// CSE_RPC_BENCH_COLUMNS selects that width (default 1,000).
+/// CSE_RPC_BENCH_ROWS selects the row count (default 1,024).
 /// CSE_RPC_BENCH_PRESENT_COLUMNS selects how many non-NULL fields are stored
 /// per row (default all), with deterministic varying column IDs.
 /// Remaining fields are omitted from RowV2 and have nullable SQL defaults.
@@ -1411,6 +1414,9 @@ fn benchmark_split_rpc_tpce_wide_reads() {
         .iter()
         .find(|schema| schema.columns.len() - 1 == column_count)
         .expect("CSE_RPC_BENCH_COLUMNS must be 50, 100, or 1000");
+    let row_count = env::var("CSE_RPC_BENCH_ROWS")
+        .map_or(schema.row_count, |value| value.parse::<usize>().unwrap());
+    assert!(row_count > 0);
     let projected_columns = env::var("CSE_RPC_BENCH_PROJECTED_COLUMNS")
         .map_or(column_count, |value| value.parse::<usize>().unwrap());
     assert!((1..=column_count).contains(&projected_columns));
@@ -1418,7 +1424,7 @@ fn benchmark_split_rpc_tpce_wide_reads() {
         .map_or(column_count, |value| value.parse::<usize>().unwrap());
     assert!((1..=column_count).contains(&present_columns));
     let (mut rows, cell_payload_bytes) =
-        make_tpce_wide_rows(Path::new(&root), schema, present_columns);
+        make_tpce_wide_rows(Path::new(&root), schema, present_columns, row_count);
     let RowsKind::Tpce { expected, .. } = &mut rows.kind else {
         unreachable!()
     };

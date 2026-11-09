@@ -13,17 +13,18 @@
 //! test-only referenced layout retains row IDs and points some values into
 //! column arrays.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     convert::TryFrom,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock},
 };
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
-use tidb_query_common::storage::{self, RequestedColumns, RowBlock, RowCell, RowValue};
+use tidb_query_common::storage::{
+    self, ColumnReader, RequestedColumns, RowBlock, RowCell, RowValue,
+};
 use tidb_query_datatype::codec::row::v2::CODEC_VERSION as ROW_V2_VERSION;
 
 use crate::table::{
@@ -192,10 +193,12 @@ impl RowV2ColumnStateEncoding {
 pub(super) enum RowV2ColumnValueEncoding {
     NoValues = 0,
     FixedWidth = 1,
-    Offset16 = 2,
-    Offset32 = 3,
     Constant = 4,
     Dictionary = 5,
+    // Cumulative value ends in byte planes. Tags 2 and 3 belonged to the
+    // removed length/checkpoint encoding and must not be reinterpreted.
+    Offset16 = 6,
+    Offset32 = 7,
 }
 
 impl RowV2ColumnValueEncoding {
@@ -203,10 +206,10 @@ impl RowV2ColumnValueEncoding {
         match value {
             0 => Some(Self::NoValues),
             1 => Some(Self::FixedWidth),
-            2 => Some(Self::Offset16),
-            3 => Some(Self::Offset32),
             4 => Some(Self::Constant),
             5 => Some(Self::Dictionary),
+            6 => Some(Self::Offset16),
+            7 => Some(Self::Offset32),
             _ => None,
         }
     }
@@ -245,6 +248,28 @@ fn invalid_file_size() -> Error {
 
 fn valid_width(width: usize, choices: &[usize]) -> bool {
     choices.contains(&width)
+}
+
+// The high bit distinguishes packed IDs from the removed byte-width dictionary
+// layout. The low bits hold 0 for equal-width entries, or 2/4 for offsets.
+pub(super) const DICTIONARY_LAYOUT_FLAG: u8 = 0x80;
+pub(super) const DICTIONARY_HEADER_LEN: usize = 3;
+
+/// Number of bits needed for a zero-based ID in a representable dictionary.
+pub(super) fn dictionary_id_bits(dictionary_count: usize) -> Option<usize> {
+    if dictionary_count == 0 || dictionary_count > u16::MAX as usize {
+        return None;
+    }
+    Some((usize::BITS - (dictionary_count - 1).leading_zeros()) as usize)
+}
+
+/// Packed IDs contain only non-NULL values, in their original row order.
+pub(super) fn dictionary_ids_len(value_count: usize, dictionary_count: usize) -> Option<usize> {
+    Some(
+        value_count
+            .checked_mul(dictionary_id_bits(dictionary_count)?)?
+            .div_ceil(8),
+    )
 }
 
 pub(super) fn packed_width(max_value: u64, choices: &[usize]) -> usize {
@@ -327,6 +352,23 @@ fn read_byte_plane_packed_at(
     })
 }
 
+/// Reads a cumulative column-value end and validates the selected value range.
+fn read_column_value_end(
+    offsets: &[u8],
+    rank: usize,
+    count: usize,
+    width: usize,
+    start: usize,
+    payload_len: usize,
+) -> Result<usize> {
+    let end = usize::try_from(read_byte_plane_packed_at(offsets, rank, count, width)?)
+        .map_err(|_| Error::InvalidFileSize)?;
+    if start > end || end > payload_len {
+        return Err(invalid("column offset range is invalid"));
+    }
+    Ok(end)
+}
+
 /// Reads one logical value range. The stream stores lengths except at every
 /// 64th word, which is the cumulative end of that stride. A lookup reads at
 /// most one prior checkpoint, 63 lengths, and the selected checkpoint (65
@@ -358,20 +400,14 @@ fn read_end_range(
     };
     let mut preceding_lengths = 0u64;
     for plane in 0..width {
-        let plane_start = plane
-            .checked_mul(count)
-            .and_then(|start| start.checked_add(stride_start))
-            .ok_or_else(invalid_file_size)?;
-        let plane_end = plane_start
-            .checked_add(index - stride_start)
-            .ok_or_else(invalid_file_size)?;
+        let plane_start = plane * count + stride_start;
+        let plane_end = plane * count + index;
         let plane_sum = bytes[plane_start..plane_end]
             .iter()
             .map(|byte| u64::from(*byte))
             .sum::<u64>();
-        preceding_lengths = preceding_lengths
-            .checked_add(plane_sum << (plane * 8))
-            .ok_or_else(invalid_file_size)?;
+        // At most 63 four-byte lengths fit comfortably in a u64.
+        preceding_lengths += plane_sum << (plane * 8);
     }
     end = end
         .checked_add(usize::try_from(preceding_lengths).map_err(|_| Error::InvalidFileSize)?)
@@ -475,25 +511,10 @@ impl ColumnDirectoryEntry {
 }
 
 /// Immutable lookup data shared by all readers retaining the cached block.
+#[derive(Default)]
 struct ColumnDirectory {
     ids: Box<[u32]>,
     entries: Box<[ColumnDirectoryEntry]>,
-}
-
-/// Directory failures retain no allocation outside the fixed cache budget.
-#[derive(Clone, Copy, Debug)]
-enum DirectoryError {
-    InvalidFileSize,
-    Invalid(&'static str),
-}
-
-impl DirectoryError {
-    fn into_error(self) -> Error {
-        match self {
-            Self::InvalidFileSize => Error::InvalidFileSize,
-            Self::Invalid(reason) => invalid(reason),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -660,17 +681,9 @@ impl RowV2LayoutBuilder {
         let is_big = self.max_column_id > u8::MAX as u32 || self.value_bytes > u16::MAX as usize;
         let id_width = if is_big { 4 } else { 1 };
         let offset_width = if is_big { 4 } else { 2 };
-        let id_count = self
-            .non_null_count
-            .checked_add(self.null_count)
-            .ok_or_else(invalid_file_size)?;
-        let id_bytes = id_count
-            .checked_mul(id_width)
-            .ok_or_else(invalid_file_size)?;
-        let offset_bytes = self
-            .non_null_count
-            .checked_mul(offset_width)
-            .ok_or_else(invalid_file_size)?;
+        let id_count = self.non_null_count + self.null_count;
+        let id_bytes = id_count * id_width;
+        let offset_bytes = self.non_null_count * offset_width;
         let encoded_len = ROW_V2_HEADER_LEN
             .checked_add(id_bytes)
             .and_then(|len| len.checked_add(offset_bytes))
@@ -748,16 +761,13 @@ impl<'a> SparseRowCursor<'a> {
             if end > self.record.len() {
                 return Err(invalid("row record cell value is truncated"));
             }
-            let start = self
-                .body_start
-                .checked_add(self.cursor)
-                .ok_or_else(invalid_file_size)?;
+            let start = self.body_start + self.cursor;
             self.cursor = end;
             (
                 RowV2CellState::Value,
                 MaterializedValue::Contiguous {
                     start,
-                    end: start.checked_add(len).ok_or_else(invalid_file_size)?,
+                    end: start + len,
                 },
             )
         };
@@ -793,30 +803,10 @@ impl<'a> RowV2OutputWriter<'a> {
         LittleEndian::write_u16(&mut output[2..4], layout.non_null_count as u16);
         LittleEndian::write_u16(&mut output[4..6], layout.null_count as u16);
         let value_id_cursor = ROW_V2_HEADER_LEN;
-        let null_id_cursor = value_id_cursor
-            .checked_add(
-                layout
-                    .non_null_count
-                    .checked_mul(id_width)
-                    .ok_or_else(invalid_file_size)?,
-            )
-            .ok_or_else(invalid_file_size)?;
-        let offset_cursor = null_id_cursor
-            .checked_add(
-                layout
-                    .null_count
-                    .checked_mul(id_width)
-                    .ok_or_else(invalid_file_size)?,
-            )
-            .ok_or_else(invalid_file_size)?;
-        let value_cursor = offset_cursor
-            .checked_add(
-                layout
-                    .non_null_count
-                    .checked_mul(offset_width)
-                    .ok_or_else(invalid_file_size)?,
-            )
-            .ok_or_else(invalid_file_size)?;
+        // The completed layout bounds all sections by the per-row size limit.
+        let null_id_cursor = value_id_cursor + layout.non_null_count * id_width;
+        let offset_cursor = null_id_cursor + layout.null_count * id_width;
+        let value_cursor = offset_cursor + layout.non_null_count * offset_width;
         Ok(Self {
             output,
             id_width,
@@ -838,22 +828,14 @@ impl<'a> RowV2OutputWriter<'a> {
         }
         if cell.state == RowV2CellState::Null {
             write_width(self.output, self.null_id_cursor, cell.id, self.id_width)?;
-            self.null_id_cursor = self
-                .null_id_cursor
-                .checked_add(self.id_width)
-                .ok_or_else(invalid_file_size)?;
+            self.null_id_cursor += self.id_width;
             return Ok(());
         }
         let value_len = cell.value.len()?;
         write_width(self.output, self.value_id_cursor, cell.id, self.id_width)?;
-        self.value_id_cursor = self
-            .value_id_cursor
-            .checked_add(self.id_width)
-            .ok_or_else(invalid_file_size)?;
-        self.value_cursor = self
-            .value_cursor
-            .checked_add(value_len)
-            .ok_or_else(invalid_file_size)?;
+        self.value_id_cursor += self.id_width;
+        let value_start = self.value_cursor;
+        self.value_cursor += value_len;
         write_width(
             self.output,
             self.offset_cursor,
@@ -861,14 +843,7 @@ impl<'a> RowV2OutputWriter<'a> {
                 .map_err(|_| Error::InvalidFileSize)?,
             self.offset_width,
         )?;
-        self.offset_cursor = self
-            .offset_cursor
-            .checked_add(self.offset_width)
-            .ok_or_else(invalid_file_size)?;
-        let value_start = self
-            .value_cursor
-            .checked_sub(value_len)
-            .ok_or_else(invalid_file_size)?;
+        self.offset_cursor += self.offset_width;
         let target = self
             .output
             .get_mut(value_start..self.value_cursor)
@@ -888,10 +863,8 @@ impl<'a> RowV2OutputWriter<'a> {
                 if rank >= count || target.len() != width {
                     return Err(Error::InvalidFileSize);
                 }
-                let len = count.checked_mul(width).ok_or_else(invalid_file_size)?;
-                let bytes = body
-                    .get(start..start.checked_add(len).ok_or_else(invalid_file_size)?)
-                    .ok_or_else(invalid_file_size)?;
+                let len = count * width;
+                let bytes = body.get(start..start + len).ok_or_else(invalid_file_size)?;
                 for (byte, plane) in target.iter_mut().zip(bytes.chunks_exact(count)) {
                     *byte = plane[rank];
                 }
@@ -937,14 +910,17 @@ impl MaterializedValue {
     }
 }
 
-/// A structurally checked, lazily decoded SplitColumnsBlock body.
+/// A structurally checked SplitColumnsBlock body with a decoded directory.
 ///
 /// This view is immutable and contains no iterator cursor or materialization
 /// state, so the block cache and multiple iterators can share it through
-/// `Arc`. Mutable navigation remains owned by `SplitColumnsBlockIterator`.
+/// `Arc`. Field payloads are checked when accessed. Mutable navigation remains
+/// owned by `SplitColumnsBlockIterator`.
 pub(super) struct SplitColumnsBlockView {
     body: Bytes,
-    column_directory: OnceLock<std::result::Result<ColumnDirectory, DirectoryError>>,
+    column_directory: ColumnDirectory,
+    #[cfg(test)]
+    read_counts: SplitReadCounts,
     row_count: usize,
     mode: BlockMode,
     mode_parameter: usize,
@@ -1292,9 +1268,11 @@ impl SplitColumnsBlockView {
                 .ok_or(Error::InvalidFileSize)?,
         );
         let rank_checkpoints = Section::new(raw_value_offsets.end, offsets[1]);
-        let view = Self {
+        let mut view = Self {
             body,
-            column_directory: OnceLock::new(),
+            column_directory: ColumnDirectory::default(),
+            #[cfg(test)]
+            read_counts: SplitReadCounts::default(),
             row_count,
             mode,
             mode_parameter,
@@ -1346,6 +1324,7 @@ impl SplitColumnsBlockView {
                 }
             }
         }
+        view.column_directory = view.decode_column_directory()?;
         Ok(view)
     }
 
@@ -1380,11 +1359,10 @@ impl SplitColumnsBlockView {
         self.body.len()
     }
 
-    /// Reserves the directory's eventual heap use before lazy initialization.
-    /// The cache weight is stable while readers initialize the shared metadata.
+    /// Returns the heap size of the immutable directory arrays.
     pub(super) fn column_directory_memory_usage(&self) -> usize {
-        self.hybrid_column_count()
-            * (std::mem::size_of::<ColumnDirectoryEntry>() + std::mem::size_of::<u32>())
+        std::mem::size_of_val(&*self.column_directory.entries)
+            + std::mem::size_of_val(&*self.column_directory.ids)
     }
 
     /// Returns whether this row uses the production Hybrid representation.
@@ -2043,39 +2021,35 @@ impl SplitColumnsBlockView {
         cursor: &mut usize,
         previous_id: u32,
         area_cursor: &mut usize,
-    ) -> std::result::Result<(u32, ColumnDirectoryEntry), DirectoryError> {
+    ) -> Result<(u32, ColumnDirectoryEntry)> {
         let directory = self.mode_section_1.get(self.body());
         let entries_end = layout.directory_end;
         if *cursor < layout.directory_start || *cursor >= entries_end {
-            return Err(DirectoryError::Invalid(
-                "column directory cursor is out of range",
-            ));
+            return Err(invalid("column directory cursor is out of range"));
         }
         let entry_start = *cursor;
-        let delta = decode_directory_var_u32(directory, cursor)?;
+        let delta = decode_var_u32(directory, cursor)?;
         let id = previous_id
             .checked_add(delta)
-            .ok_or(DirectoryError::Invalid("column id delta overflows"))?;
+            .ok_or_else(|| invalid("column id delta overflows"))?;
         if delta == 0 || id == 0 {
-            return Err(DirectoryError::Invalid("column id delta is zero"));
+            return Err(invalid("column id delta is zero"));
         }
         let tag = *directory
             .get(*cursor)
-            .ok_or(DirectoryError::Invalid("column tag is truncated"))?;
-        *cursor = cursor
-            .checked_add(1)
-            .ok_or(DirectoryError::InvalidFileSize)?;
+            .ok_or_else(|| invalid("column tag is truncated"))?;
+        *cursor += 1;
         if tag & !COLUMN_KNOWN_TAG_BITS != 0 {
-            return Err(DirectoryError::Invalid("column tag has unknown bits"));
+            return Err(invalid("column tag has unknown bits"));
         }
         let state_encoding = RowV2ColumnStateEncoding::from_wire(tag & COLUMN_STATE_MASK)
-            .ok_or(DirectoryError::Invalid("unknown column state encoding"))?;
+            .ok_or_else(|| invalid("unknown column state encoding"))?;
         let value_encoding =
             RowV2ColumnValueEncoding::from_wire((tag & COLUMN_VALUE_MASK) >> COLUMN_VALUE_SHIFT)
-                .ok_or(DirectoryError::Invalid("unknown column value encoding"))?;
-        let value_count = decode_directory_var_u32(directory, cursor)? as usize;
+                .ok_or_else(|| invalid("unknown column value encoding"))?;
+        let value_count = decode_var_u32(directory, cursor)? as usize;
         let aux = if tag & COLUMN_HAS_AUX != 0 {
-            decode_directory_var_u32(directory, cursor)?
+            decode_var_u32(directory, cursor)?
         } else {
             0
         };
@@ -2083,111 +2057,93 @@ impl SplitColumnsBlockView {
             RowV2ColumnStateEncoding::AllValue | RowV2ColumnStateEncoding::AllNull => 0,
             RowV2ColumnStateEncoding::Bitmaps => {
                 let start = *area_cursor;
-                let state_len = decode_directory_var_u32(directory, cursor)? as usize;
+                let state_len = decode_var_u32(directory, cursor)? as usize;
                 if state_len != layout.row_count.div_ceil(8) * 2 {
-                    return Err(DirectoryError::Invalid("column bitmap length is invalid"));
+                    return Err(invalid("column bitmap length is invalid"));
                 }
-                let rank_len = decode_directory_var_u32(directory, cursor)? as usize;
+                let rank_len = decode_var_u32(directory, cursor)? as usize;
                 if rank_len
                     != layout.row_count.div_ceil(RANK_CHECKPOINT_STRIDE) * COLUMN_RANK_ENTRY_LEN
                 {
-                    return Err(DirectoryError::Invalid("column rank length is invalid"));
+                    return Err(invalid("column rank length is invalid"));
                 }
                 *area_cursor = area_cursor
                     .checked_add(state_len)
                     .and_then(|end| end.checked_add(rank_len))
-                    .ok_or(DirectoryError::InvalidFileSize)?;
+                    .ok_or(Error::InvalidFileSize)?;
                 self.mode_section_2
                     .start
                     .checked_add(start)
-                    .ok_or(DirectoryError::InvalidFileSize)?
+                    .ok_or(Error::InvalidFileSize)?
             }
         };
         let inline = tag & COLUMN_INLINE_VALUE != 0;
         if inline && value_count == 0 {
-            return Err(DirectoryError::Invalid(
-                "empty column cannot carry inline data",
-            ));
+            return Err(invalid("empty column cannot carry inline data"));
         }
         let (value_start, value_len) = if value_count == 0 {
             (0, 0)
         } else if inline {
-            let len = decode_directory_var_u32(directory, cursor)? as usize;
+            let len = decode_var_u32(directory, cursor)? as usize;
             let start = *cursor;
-            let end = start
-                .checked_add(len)
-                .ok_or(DirectoryError::InvalidFileSize)?;
+            let end = start.checked_add(len).ok_or(Error::InvalidFileSize)?;
             if end > entries_end {
-                return Err(DirectoryError::Invalid("inline column value is truncated"));
+                return Err(invalid("inline column value is truncated"));
             }
             *cursor = end;
             (
                 self.mode_section_1
                     .start
                     .checked_add(start)
-                    .ok_or(DirectoryError::InvalidFileSize)?,
+                    .ok_or(Error::InvalidFileSize)?,
                 len,
             )
         } else {
             let start = *area_cursor;
-            let len = decode_directory_var_u32(directory, cursor)? as usize;
-            *area_cursor = area_cursor
-                .checked_add(len)
-                .ok_or(DirectoryError::InvalidFileSize)?;
+            let len = decode_var_u32(directory, cursor)? as usize;
+            *area_cursor = area_cursor.checked_add(len).ok_or(Error::InvalidFileSize)?;
             (
                 self.mode_section_2
                     .start
                     .checked_add(start)
-                    .ok_or(DirectoryError::InvalidFileSize)?,
+                    .ok_or(Error::InvalidFileSize)?,
                 len,
             )
         };
         if *cursor > entries_end || *cursor <= entry_start {
-            return Err(DirectoryError::Invalid("column directory entry is invalid"));
+            return Err(invalid("column directory entry is invalid"));
         }
         if *area_cursor > layout.area_end {
-            return Err(DirectoryError::Invalid(
-                "column area reference is out of range",
-            ));
+            return Err(invalid("column area reference is out of range"));
         }
         if self.is_referenced_layout() {
             if state_encoding != RowV2ColumnStateEncoding::AllValue || value_count == 0 {
-                return Err(DirectoryError::Invalid(
+                return Err(invalid(
                     "referenced column has an invalid state or value count",
                 ));
             }
         } else if state_encoding == RowV2ColumnStateEncoding::AllValue
             && value_count != layout.row_count
         {
-            return Err(DirectoryError::Invalid(
-                "all-value column has an invalid value count",
-            ));
+            return Err(invalid("all-value column has an invalid value count"));
         }
         if state_encoding == RowV2ColumnStateEncoding::AllNull && value_count != 0 {
-            return Err(DirectoryError::Invalid("all-null column has values"));
+            return Err(invalid("all-null column has values"));
         }
         if (value_count == 0) != (value_encoding == RowV2ColumnValueEncoding::NoValues) {
-            return Err(DirectoryError::Invalid(
-                "column value count and encoding disagree",
-            ));
+            return Err(invalid("column value count and encoding disagree"));
         }
         if value_count > layout.row_count {
-            return Err(DirectoryError::Invalid(
-                "column value count exceeds block rows",
-            ));
+            return Err(invalid("column value count exceeds block rows"));
         }
         if value_encoding == RowV2ColumnValueEncoding::FixedWidth && aux == 0 {
-            return Err(DirectoryError::Invalid("fixed-width column has zero width"));
+            return Err(invalid("fixed-width column has zero width"));
         }
         if value_encoding != RowV2ColumnValueEncoding::FixedWidth && aux != 0 {
-            return Err(DirectoryError::Invalid(
-                "column encoding has unexpected auxiliary data",
-            ));
+            return Err(invalid("column encoding has unexpected auxiliary data"));
         }
         if inline && value_encoding != RowV2ColumnValueEncoding::Constant {
-            return Err(DirectoryError::Invalid(
-                "only constant values may be inline",
-            ));
+            return Err(invalid("only constant values may be inline"));
         }
         let mut decoded_tag = tag & (COLUMN_STATE_MASK | COLUMN_VALUE_MASK);
         let value_len_or_width = if value_encoding == RowV2ColumnValueEncoding::FixedWidth {
@@ -2196,27 +2152,22 @@ impl SplitColumnsBlockView {
             }
             aux
         } else {
-            u32::try_from(value_len).map_err(|_| DirectoryError::InvalidFileSize)?
+            u32::try_from(value_len).map_err(|_| Error::InvalidFileSize)?
         };
         Ok((
             id,
             ColumnDirectoryEntry {
-                state_start: u32::try_from(state_start)
-                    .map_err(|_| DirectoryError::InvalidFileSize)?,
-                value_start: u32::try_from(value_start)
-                    .map_err(|_| DirectoryError::InvalidFileSize)?,
+                state_start: u32::try_from(state_start).map_err(|_| Error::InvalidFileSize)?,
+                value_start: u32::try_from(value_start).map_err(|_| Error::InvalidFileSize)?,
                 value_len_or_width,
-                value_count: u16::try_from(value_count)
-                    .map_err(|_| DirectoryError::InvalidFileSize)?,
+                value_count: u16::try_from(value_count).map_err(|_| Error::InvalidFileSize)?,
                 tag: decoded_tag,
             },
         ))
     }
 
-    fn decode_column_directory(&self) -> std::result::Result<ColumnDirectory, DirectoryError> {
-        let layout = self
-            .implicit_column_layout()
-            .map_err(|_| DirectoryError::InvalidFileSize)?;
+    fn decode_column_directory(&self) -> Result<ColumnDirectory> {
+        let layout = self.implicit_column_layout()?;
         let mut entries = Vec::with_capacity(layout.column_count);
         let mut ids = Vec::with_capacity(layout.column_count);
         let mut cursor = layout.directory_start;
@@ -2230,9 +2181,7 @@ impl SplitColumnsBlockView {
             entries.push(column);
         }
         if cursor != layout.directory_end || area_cursor != layout.area_end {
-            return Err(DirectoryError::Invalid(
-                "column entries do not consume their block ranges",
-            ));
+            return Err(invalid("column entries do not consume their block ranges"));
         }
         Ok(ColumnDirectory {
             ids: ids.into_boxed_slice(),
@@ -2240,11 +2189,8 @@ impl SplitColumnsBlockView {
         })
     }
 
-    fn column_directory(&self) -> Result<&ColumnDirectory> {
-        self.column_directory
-            .get_or_init(|| self.decode_column_directory())
-            .as_ref()
-            .map_err(|error| error.into_error())
+    fn column_directory(&self) -> &ColumnDirectory {
+        &self.column_directory
     }
 
     fn column_rank_checkpoint(
@@ -2298,9 +2244,7 @@ impl SplitColumnsBlockView {
                     return Err(invalid("column value and null bitmaps overlap"));
                 }
                 let checkpoint = local_row / RANK_CHECKPOINT_STRIDE;
-                let chunk_start = checkpoint
-                    .checked_mul(RANK_CHECKPOINT_STRIDE)
-                    .ok_or_else(invalid_file_size)?;
+                let chunk_start = checkpoint * RANK_CHECKPOINT_STRIDE;
                 // The outer block checksum owns checkpoint integrity. Decode
                 // the selected checkpoint and count only values preceding the
                 // selected row within this stride.
@@ -2313,9 +2257,7 @@ impl SplitColumnsBlockView {
                     .sum::<usize>();
                 if !local_row.is_multiple_of(8) {
                     let mask = (1u8 << (local_row % 8)) - 1;
-                    preceding = preceding
-                        .checked_add((value_bits[end_byte] & mask).count_ones() as usize)
-                        .ok_or_else(invalid_file_size)?;
+                    preceding += (value_bits[end_byte] & mask).count_ones() as usize;
                 }
                 let rank = base.checked_add(preceding).ok_or_else(invalid_file_size)?;
                 let state = if value {
@@ -2415,21 +2357,18 @@ impl SplitColumnsBlockView {
             return Ok(0);
         }
         let (bytes, _) = self.column_value_bytes(column)?;
-        let offsets_len = column
-            .value_count()
-            .checked_mul(width)
-            .ok_or_else(invalid_file_size)?;
+        // Decoded column counts fit u16; offset words are two or four bytes.
+        let offsets_len = column.value_count() * width;
         let offsets = bytes
             .get(..offsets_len)
             .ok_or_else(|| invalid("column offsets are truncated"))?;
-        Ok(read_end_range(
+        usize::try_from(read_byte_plane_packed_at(
             offsets,
             rank - 1,
             column.value_count(),
             width,
-            VALUE_END_CHECKPOINT_STRIDE,
-        )?
-        .1)
+        )?)
+        .map_err(|_| Error::InvalidFileSize)
     }
 
     fn column_value(
@@ -2445,11 +2384,9 @@ impl SplitColumnsBlockView {
             }
             RowV2ColumnValueEncoding::FixedWidth => {
                 let width = column.value_len_or_width as usize;
-                let expected_len = width
-                    .checked_mul(column.value_count())
-                    .ok_or_else(invalid_file_size)?;
-                if bytes.len() != expected_len || rank >= column.value_count() {
-                    return Err(invalid("fixed-width column payload is invalid"));
+                // column_value_bytes has already checked the cached extent error.
+                if rank >= column.value_count() {
+                    return Err(invalid("column value rank is out of range"));
                 }
                 if width > 1 {
                     return Ok((
@@ -2462,14 +2399,8 @@ impl SplitColumnsBlockView {
                         variable_start,
                     ));
                 }
-                let start = rank.checked_mul(width).ok_or_else(invalid_file_size)?;
-                (
-                    (
-                        start,
-                        start.checked_add(width).ok_or_else(invalid_file_size)?,
-                    ),
-                    variable_start,
-                )
+                let start = rank * width;
+                ((start, start + width), variable_start)
             }
             RowV2ColumnValueEncoding::Constant => {
                 if rank >= column.value_count() {
@@ -2483,40 +2414,20 @@ impl SplitColumnsBlockView {
                 } else {
                     4
                 };
-                let offsets_len = column
-                    .value_count()
-                    .checked_mul(width)
-                    .ok_or_else(invalid_file_size)?;
+                let offsets_len = column.value_count() * width;
                 let offsets = bytes
                     .get(..offsets_len)
                     .ok_or_else(|| invalid("column offsets are truncated"))?;
                 let values = &bytes[offsets_len..];
-                let encoded = usize::try_from(read_byte_plane_packed_at(
+                let end = read_column_value_end(
                     offsets,
                     rank,
                     column.value_count(),
                     width,
-                )?)
-                .map_err(|_| Error::InvalidFileSize)?;
-                let end = if (rank + 1).is_multiple_of(VALUE_END_CHECKPOINT_STRIDE) {
-                    encoded
-                } else {
-                    variable_start
-                        .checked_add(encoded)
-                        .ok_or_else(invalid_file_size)?
-                };
-                if variable_start > end || end > values.len() {
-                    return Err(invalid("column offset range is invalid"));
-                }
-                (
-                    (
-                        offsets_len
-                            .checked_add(variable_start)
-                            .ok_or_else(invalid_file_size)?,
-                        offsets_len.checked_add(end).ok_or_else(invalid_file_size)?,
-                    ),
-                    end,
-                )
+                    variable_start,
+                    values.len(),
+                )?;
+                ((offsets_len + variable_start, offsets_len + end), end)
             }
             RowV2ColumnValueEncoding::Dictionary => (
                 decode_dictionary_value_range(bytes, column.value_count(), rank)?,
@@ -2525,12 +2436,8 @@ impl SplitColumnsBlockView {
         };
         Ok((
             MaterializedValue::Contiguous {
-                start: body_start
-                    .checked_add(local.0)
-                    .ok_or_else(invalid_file_size)?,
-                end: body_start
-                    .checked_add(local.1)
-                    .ok_or_else(invalid_file_size)?,
+                start: body_start + local.0,
+                end: body_start + local.1,
             },
             variable_end,
         ))
@@ -2592,7 +2499,7 @@ impl SplitColumnsBlockView {
             if self.has_implicit_columns() {
                 buffer.commit_column_cache(self.implicit_column_layout()?)?;
             }
-            buffer.reusable_row = Some(entry.row.checked_add(1).ok_or(Error::InvalidFileSize)?);
+            buffer.reusable_row = Some(entry.row + 1);
             buffer.state = RowMaterializationState::Prepared {
                 row: entry.row,
                 layout,
@@ -2677,7 +2584,7 @@ impl SplitColumnsBlockView {
         } else {
             (SparseRowCursor::default(), None)
         };
-        let directory = self.column_directory()?;
+        let directory = self.column_directory();
         let (column_layout, use_forward_cursors) =
             if let Some(layout) = buffer.reusable_layout_for(entry.row) {
                 if buffer.column_cursors.len() != directory.entries.len() {
@@ -2740,10 +2647,7 @@ impl SplitColumnsBlockView {
             let value = if state == RowV2CellState::Value {
                 let (value, variable_end) =
                     self.column_value(column, rank, next_cursor.variable_end)?;
-                next_cursor.rank = next_cursor
-                    .rank
-                    .checked_add(1)
-                    .ok_or_else(invalid_file_size)?;
+                next_cursor.rank += 1;
                 next_cursor.variable_end = variable_end;
                 value
             } else {
@@ -2872,7 +2776,7 @@ impl SplitColumnsBlockView {
                     } else {
                         usize::from(token - HYBRID_EXTERNAL_BASE_TOKEN)
                     };
-                    let directory = self.column_directory()?;
+                    let directory = self.column_directory();
                     let index = directory
                         .ids
                         .binary_search(&id)
@@ -2911,31 +2815,17 @@ impl SplitColumnsBlockView {
     }
 }
 
-/// Query-owned value-decoding state shared by the retained rows of one block.
-/// The immutable directory belongs to the cached view; requested value layouts
-/// remain local to this reader and are released with its retained rows.
-pub(super) struct SplitRowBlock {
-    view: Arc<SplitColumnsBlockView>,
-    // The high half is the column ID; the low half is its directory index + 1,
-    // or zero when the column belongs to the inline row. ID zero is never in
-    // the directory, so the initial zero also represents a valid missing ID.
-    last_column: AtomicU64,
-    column_values: Box<[CachedColumnValue]>,
-    #[cfg(test)]
-    inline_index_builds: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    inline_index_entries: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    inline_fallback_scans: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    directory_searches: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    value_layout_preparations: std::sync::atomic::AtomicUsize,
+/// Test-only observations of real decoding work, shared with retained rows.
+#[cfg(test)]
+#[derive(Default)]
+struct SplitReadCounts {
+    inline_index_builds: AtomicUsize,
+    inline_index_entries: AtomicUsize,
+    inline_fallback_scans: AtomicUsize,
+    directory_searches: AtomicUsize,
+    value_layout_preparations: AtomicUsize,
+    variable_value_preparations: AtomicUsize,
 }
-
-// Boxing initialized layouts keeps the lazy slots compact; a wide directory
-// does not reserve the largest decoder variant for every unrequested column.
-type CachedColumnValue = OnceLock<Box<Result<PreparedColumnValue>>>;
 
 /// Immutable value layout, prepared only when a selected non-NULL cell is read.
 /// Row state and rank remain outside this cache; errors in individual
@@ -2949,8 +2839,9 @@ enum PreparedColumnValue {
         payload: Section,
     },
     Variable {
+        offsets: Section,
         payload: Section,
-        ends: Box<[u32]>,
+        width: usize,
     },
     Dictionary {
         payload: Section,
@@ -2961,21 +2852,12 @@ enum PreparedColumnValue {
 impl PreparedColumnValue {
     fn new(view: &SplitColumnsBlockView, column: &ColumnDirectoryEntry) -> Result<Self> {
         let (bytes, start) = view.column_value_bytes(column)?;
-        let end = start
-            .checked_add(bytes.len())
-            .ok_or_else(invalid_file_size)?;
+        let end = start + bytes.len();
         let payload = Section::new(start, end);
         match column.value_encoding() {
             RowV2ColumnValueEncoding::NoValues => Err(invalid("NoValues column has a value state")),
             RowV2ColumnValueEncoding::FixedWidth => {
                 let width = column.value_len_or_width as usize;
-                if bytes.len()
-                    != width
-                        .checked_mul(column.value_count())
-                        .ok_or_else(invalid_file_size)?
-                {
-                    return Err(invalid("fixed-width column payload is invalid"));
-                }
                 Ok(Self::FixedWidth { payload, width })
             }
             RowV2ColumnValueEncoding::Constant => Ok(Self::Constant { payload }),
@@ -2988,29 +2870,17 @@ impl PreparedColumnValue {
                 } else {
                     4
                 };
-                let offsets_len = column
-                    .value_count()
-                    .checked_mul(width)
-                    .ok_or_else(invalid_file_size)?;
-                // The canonical sequential decoder checks the complete stream
-                // extent before we reserve by its persisted count, then checks
-                // every checkpoint and value end before publishing the index.
-                let (_, mut end) = view.column_value(column, 0, 0)?;
-                let mut ends = Vec::with_capacity(column.value_count());
-                ends.push(u32::try_from(end).map_err(|_| invalid_file_size())?);
-                for rank in 1..column.value_count() {
-                    let (_, next_end) = view.column_value(column, rank, end)?;
-                    end = next_end;
-                    ends.push(u32::try_from(end).map_err(|_| invalid_file_size())?);
+                let offsets_len = column.value_count() * width;
+                if offsets_len > bytes.len() {
+                    return Err(invalid("column offsets are truncated"));
                 }
+                let offsets_end = start + offsets_len;
+                // Each cell reads its two cumulative ends directly. Retain
+                // only the checked extents; unrequested values stay lazy.
                 Ok(Self::Variable {
-                    payload: Section::new(
-                        start
-                            .checked_add(offsets_len)
-                            .ok_or_else(invalid_file_size)?,
-                        payload.end,
-                    ),
-                    ends: ends.into_boxed_slice(),
+                    offsets: Section::new(start, offsets_end),
+                    payload: Section::new(offsets_end, payload.end),
+                    width,
                 })
             }
             RowV2ColumnValueEncoding::Dictionary => Ok(Self::Dictionary {
@@ -3043,13 +2913,31 @@ impl PreparedColumnValue {
                 }
             }
             Self::Constant { payload } => payload.get(body),
-            Self::Variable { payload, ends } => {
-                let end = *ends.get(rank).ok_or_else(invalid_file_size)? as usize;
+            Self::Variable {
+                offsets,
+                payload,
+                width,
+            } => {
+                let offsets = offsets.get(body);
                 let start = if rank == 0 {
                     0
                 } else {
-                    ends[rank - 1] as usize
+                    usize::try_from(read_byte_plane_packed_at(
+                        offsets,
+                        rank - 1,
+                        value_count,
+                        *width,
+                    )?)
+                    .map_err(|_| Error::InvalidFileSize)?
                 };
+                let end = read_column_value_end(
+                    offsets,
+                    rank,
+                    value_count,
+                    *width,
+                    start,
+                    payload.len(),
+                )?;
                 payload
                     .get(body)
                     .get(start..end)
@@ -3065,140 +2953,173 @@ impl PreparedColumnValue {
     }
 }
 
-impl SplitRowBlock {
-    /// Reuses the block's directory without preparing any row's fields.
-    pub(super) fn new(view: Arc<SplitColumnsBlockView>) -> Result<Self> {
-        let column_count = if view.has_implicit_columns() {
-            view.column_directory()?.entries.len()
-        } else {
-            0
+/// One column binding borrowed by a synchronous scan loop. Its decoder stays
+/// on the stack and is initialized only for the first non-NULL selected cell.
+struct SplitColumnReader<'a> {
+    view: &'a SplitColumnsBlockView,
+    column: Option<&'a ColumnDirectoryEntry>,
+    prepared: Option<Result<PreparedColumnValue>>,
+}
+
+impl SplitColumnReader<'_> {
+    fn read_cell<'a>(
+        &'a mut self,
+        row: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<RowCell<'a>>> {
+        self.view.validate_cell_row(row)?;
+        let Some(column) = self.column else {
+            return Ok(None);
         };
-        Ok(Self {
-            column_values: (0..column_count).map(|_| OnceLock::new()).collect(),
-            last_column: AtomicU64::new(0),
-            view,
-            #[cfg(test)]
-            inline_index_builds: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            inline_index_entries: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            inline_fallback_scans: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            directory_searches: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            value_layout_preparations: std::sync::atomic::AtomicUsize::new(0),
-        })
+        let (state, rank) =
+            self.view
+                .state_and_rank(self.view.implicit_column_layout()?, column, row)?;
+        let cell = match state {
+            RowV2CellState::Absent => RowCell::Missing,
+            RowV2CellState::Null => RowCell::Null,
+            RowV2CellState::Value => {
+                let view = self.view;
+                let prepared = self
+                    .prepared
+                    .get_or_insert_with(|| view.prepare_column_value(column));
+                prepared.as_ref().map_err(Clone::clone)?.cell(
+                    self.view.body(),
+                    rank,
+                    column.value_count(),
+                    scratch,
+                )?
+            }
+        };
+        Ok(Some(cell))
     }
+}
 
-    fn column_index(&self, directory: &ColumnDirectory, column_id: u32) -> Option<usize> {
-        // One atomic keeps the ID and result coherent. Relaxed ordering is
-        // sufficient: the directory is immutable, so concurrent readers can
-        // only replace a correct result with another correct result. A race
-        // costs a binary search and never changes which column is returned.
-        let cached = self.last_column.load(Ordering::Relaxed);
-        if (cached >> 32) as u32 == column_id {
-            return (cached as u32).checked_sub(1).map(|index| index as usize);
+impl ColumnReader for SplitColumnReader<'_> {
+    fn cell<'a>(
+        &'a mut self,
+        row: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> storage::Result<Option<RowCell<'a>>> {
+        self.read_cell(row, scratch)
+            .map_err(|error| anyhow::Error::new(error).into())
+    }
+}
+
+impl SplitColumnsBlockView {
+    fn validate_cell_row(&self, row: usize) -> Result<()> {
+        let tag = self.row_tag_at(row)?;
+        if self.mode != BlockMode::Hybrid
+            || self.is_referenced_layout()
+            || tag & !ROW_TAG_KNOWN_BITS != 0
+            || tag & ROW_TAG_KIND_MASK != RecordKind::RowV2Columns as u8
+        {
+            return Err(invalid("row does not support direct cell reads"));
         }
-        #[cfg(test)]
-        self.directory_searches.fetch_add(1, Ordering::Relaxed);
-        let index = directory.ids.binary_search(&column_id).ok();
-        // The validated directory is limited to u16::MAX entries.
-        let encoded_index = index.map_or(0, |index| index as u64 + 1);
-        self.last_column.store(
-            (u64::from(column_id) << 32) | encoded_index,
-            Ordering::Relaxed,
-        );
-        index
+        Ok(())
     }
 
-    /// `None` means this ID belongs outside the column directory. A selected
-    /// column's missing state remains `Some(Missing)` and never falls back to
-    /// an inline row field.
+    fn find_column(&self, column_id: i64) -> Option<&ColumnDirectoryEntry> {
+        let column_id = u32::try_from(column_id).ok()?;
+        if !self.has_implicit_columns() {
+            return None;
+        }
+        let directory = self.column_directory();
+        #[cfg(test)]
+        self.read_counts
+            .directory_searches
+            .fetch_add(1, Ordering::Relaxed);
+        directory
+            .ids
+            .binary_search(&column_id)
+            .ok()
+            .map(|index| &directory.entries[index])
+    }
+
+    fn prepare_column_value(&self, column: &ColumnDirectoryEntry) -> Result<PreparedColumnValue> {
+        #[cfg(test)]
+        {
+            self.read_counts
+                .value_layout_preparations
+                .fetch_add(1, Ordering::Relaxed);
+            if matches!(
+                column.value_encoding(),
+                RowV2ColumnValueEncoding::Offset16 | RowV2ColumnValueEncoding::Offset32
+            ) {
+                self.read_counts
+                    .variable_value_preparations
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        PreparedColumnValue::new(self, column)
+    }
+
+    /// A missing directory ID belongs to the row area. A selected column's
+    /// Missing cell is authoritative and must never fall back to the row area.
     fn column_cell<'a>(
         &'a self,
         row: usize,
         column_id: i64,
         scratch: &'a mut Vec<u8>,
     ) -> Result<Option<RowCell<'a>>> {
-        let view = &self.view;
-        let tag = view.row_tag_at(row)?;
-        if view.mode != BlockMode::Hybrid
-            || view.is_referenced_layout()
-            || tag & !ROW_TAG_KNOWN_BITS != 0
-            || tag & ROW_TAG_KIND_MASK != RecordKind::RowV2Columns as u8
-        {
-            return Err(invalid("row does not support direct cell reads"));
-        }
-        let Ok(column_id) = u32::try_from(column_id) else {
+        self.validate_cell_row(row)?;
+        let Some(column) = self.find_column(column_id) else {
             return Ok(None);
         };
-        let directory = view.column_directory()?;
-        if let Some(index) = self.column_index(directory, column_id) {
-            let column = &directory.entries[index];
-            let (state, rank) = view.state_and_rank(view.implicit_column_layout()?, column, row)?;
-            let cell = match state {
-                RowV2CellState::Absent => RowCell::Missing,
-                RowV2CellState::Null => RowCell::Null,
-                RowV2CellState::Value => {
-                    let prepared = self.column_values[index].get_or_init(|| {
-                        #[cfg(test)]
-                        self.value_layout_preparations
-                            .fetch_add(1, Ordering::Relaxed);
-                        Box::new(PreparedColumnValue::new(view, column))
-                    });
-                    let prepared = prepared.as_ref().as_ref().map_err(Clone::clone)?;
-                    prepared.cell(view.body(), rank, column.value_count(), scratch)?
-                }
-            };
-            return Ok(Some(cell));
-        }
-        Ok(None)
+        let (state, rank) = self.state_and_rank(self.implicit_column_layout()?, column, row)?;
+        let cell = match state {
+            RowV2CellState::Absent => RowCell::Missing,
+            RowV2CellState::Null => RowCell::Null,
+            RowV2CellState::Value => self.prepare_column_value(column)?.cell(
+                self.body(),
+                rank,
+                column.value_count(),
+                scratch,
+            )?,
+        };
+        Ok(Some(cell))
     }
 
     #[cfg(test)]
-    pub(super) fn indexed_variable_columns(&self) -> usize {
-        self.column_values
-            .iter()
-            .zip(self.view.column_directory().unwrap().entries.iter())
-            .filter(|(value, column)| {
-                value.get().is_some()
-                    && matches!(
-                        column.value_encoding(),
-                        RowV2ColumnValueEncoding::Offset16 | RowV2ColumnValueEncoding::Offset32
-                    )
-            })
-            .count()
+    pub(super) fn variable_value_preparations(&self) -> usize {
+        self.read_counts
+            .variable_value_preparations
+            .load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     pub(super) fn column_lookup_counts(&self) -> (usize, usize) {
         (
-            self.directory_searches.load(Ordering::Relaxed),
-            self.value_layout_preparations.load(Ordering::Relaxed),
+            self.read_counts.directory_searches.load(Ordering::Relaxed),
+            self.read_counts
+                .value_layout_preparations
+                .load(Ordering::Relaxed),
         )
     }
 
     #[cfg(test)]
     pub(super) fn indexed_inline_rows(&self) -> usize {
-        self.inline_index_builds
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.read_counts.inline_index_builds.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     pub(super) fn inline_index_counts(&self) -> (usize, usize) {
         (
-            self.inline_index_entries.load(Ordering::Relaxed),
-            self.inline_fallback_scans.load(Ordering::Relaxed),
+            self.read_counts
+                .inline_index_entries
+                .load(Ordering::Relaxed),
+            self.read_counts
+                .inline_fallback_scans
+                .load(Ordering::Relaxed),
         )
     }
 
     /// Retains a row without parsing its cells. Inline records are indexed
     /// only when a requested field belongs outside the selected columns.
     pub(super) fn row_value(self: &Arc<Self>, row: usize, logical_len: usize) -> Result<RowValue> {
-        if row >= self.view.row_count {
+        if row >= self.row_count {
             return Err(invalid("row view index is out of range"));
         }
-        if !self.view.has_row_records() {
+        if !self.has_row_records() {
             return Ok(RowValue::from_columns(self.clone(), row, logical_len));
         }
         let indexed = SplitIndexedRow {
@@ -3211,7 +3132,7 @@ impl SplitRowBlock {
     }
 }
 
-impl RowBlock for SplitRowBlock {
+impl RowBlock for SplitColumnsBlockView {
     fn cell<'a>(
         &'a self,
         row: usize,
@@ -3223,21 +3144,41 @@ impl RowBlock for SplitRowBlock {
             .map_err(|error| anyhow::Error::new(error).into())
     }
 
+    fn column_source(&self) -> Option<&dyn RowBlock> {
+        Some(self)
+    }
+
+    fn with_column_reader(&self, column_id: i64, read: &mut dyn FnMut(&mut dyn ColumnReader)) {
+        let mut reader = SplitColumnReader {
+            view: self,
+            column: self.find_column(column_id),
+            prepared: None,
+        };
+        read(&mut reader);
+    }
+
+    fn cell_with_reader<'a>(
+        &'a self,
+        row: usize,
+        _column_id: i64,
+        reader: &'a mut dyn ColumnReader,
+        scratch: &'a mut Vec<u8>,
+    ) -> storage::Result<RowCell<'a>> {
+        reader
+            .cell(row, scratch)
+            .map(|cell| cell.unwrap_or(RowCell::Missing))
+    }
+
     fn encode_row(&self, row: usize, output: &mut Vec<u8>) -> storage::Result<()> {
         let result = (|| {
-            let entry = self.view.row_entry(row)?;
-            if !self.view.supports_row_view(entry) {
+            let entry = self.row_entry(row)?;
+            if !self.supports_row_view(entry) {
                 return Err(invalid("row does not support direct cell reads"));
             }
             let mut buffer = RowV2MaterializationBuffer::default();
-            let layout = self.view.prepare_row_for_entry(entry, &mut buffer)?;
+            let layout = self.prepare_row_for_entry(entry, &mut buffer)?;
             output.resize(layout.encoded_len, 0);
-            SplitColumnsBlockView::encode_collected_row(
-                &layout,
-                output,
-                &buffer.cells,
-                self.view.body(),
-            )
+            SplitColumnsBlockView::encode_collected_row(&layout, output, &buffer.cells, self.body())
         })();
         result.map_err(|error| anyhow::Error::new(error).into())
     }
@@ -3281,13 +3222,39 @@ impl InlineIndex {
 /// One retained row's lazy inline index. Selected-column reads leave it empty.
 /// Sorted IDs support arbitrary projection order after its first inline read.
 struct SplitIndexedRow {
-    block: Arc<SplitRowBlock>,
+    block: Arc<SplitColumnsBlockView>,
     row: usize,
     requested_columns: OnceLock<RequestedColumns>,
     inline_index: OnceLock<std::result::Result<InlineIndex, Box<Error>>>,
 }
 
 impl SplitIndexedRow {
+    fn inline_cell(&self, column_id: u32) -> storage::Result<RowCell<'_>> {
+        let index = self.inline_index().map_err(anyhow::Error::new)?;
+        let cells = index.cells();
+        let cell = match cells.binary_search_by_key(&column_id, |cell| cell.id) {
+            Ok(index) => Some(cells[index]),
+            Err(_) if index.covers(column_id) => None,
+            Err(_) => self
+                .find_inline_cell(column_id)
+                .map_err(anyhow::Error::new)?,
+        };
+        let Some(cell) = cell else {
+            return Ok(RowCell::Missing);
+        };
+        match cell.value {
+            None => Ok(RowCell::Null),
+            Some((start, end)) => self
+                .block
+                .body()
+                .get(start as usize..end as usize)
+                .map(RowCell::Value)
+                .ok_or_else(|| {
+                    anyhow::Error::new(invalid("inline cell bounds are invalid")).into()
+                }),
+        }
+    }
+
     /// All lookup paths validate the complete record, including unrequested
     /// fields and IDs that would duplicate a selected column.
     fn visit_inline_cells(
@@ -3295,7 +3262,7 @@ impl SplitIndexedRow {
         mut cursor: SparseRowCursor<'_>,
         mut visit: impl FnMut(InlineCell),
     ) -> Result<()> {
-        let directory = self.block.view.column_directory()?;
+        let directory = self.block.column_directory();
         while let Some(cell) = cursor.next_cell()? {
             if directory.ids.binary_search(&cell.id).is_ok() {
                 return Err(invalid("row record duplicates an implicit column"));
@@ -3314,7 +3281,7 @@ impl SplitIndexedRow {
     }
 
     fn decode_inline_index(&self) -> Result<InlineIndex> {
-        let (cursor, _) = self.block.view.sparse_row_cursor(self.row, None)?;
+        let (cursor, _) = self.block.sparse_row_cursor(self.row, None)?;
         let index = if let Some(columns) = self.requested_columns.get().cloned() {
             let ids = columns.ids();
             let mut next_requested = 0;
@@ -3341,9 +3308,11 @@ impl SplitIndexedRow {
         #[cfg(test)]
         {
             self.block
+                .read_counts
                 .inline_index_builds
                 .fetch_add(1, Ordering::Relaxed);
             self.block
+                .read_counts
                 .inline_index_entries
                 .fetch_add(index.cells().len(), Ordering::Relaxed);
         }
@@ -3360,9 +3329,10 @@ impl SplitIndexedRow {
     fn find_inline_cell(&self, column_id: u32) -> Result<Option<InlineCell>> {
         #[cfg(test)]
         self.block
+            .read_counts
             .inline_fallback_scans
             .fetch_add(1, Ordering::Relaxed);
-        let (cursor, _) = self.block.view.sparse_row_cursor(self.row, None)?;
+        let (cursor, _) = self.block.sparse_row_cursor(self.row, None)?;
         let mut found = None;
         self.visit_inline_cells(cursor, |cell| {
             if cell.id == column_id {
@@ -3395,7 +3365,7 @@ impl RowBlock for SplitIndexedRow {
         let Ok(column_id) = u32::try_from(column_id) else {
             return Ok(RowCell::Missing);
         };
-        if self.block.view.has_implicit_columns() {
+        if self.block.has_implicit_columns() {
             if let Some(cell) = self
                 .block
                 .column_cell(row, i64::from(column_id), scratch)
@@ -3404,30 +3374,30 @@ impl RowBlock for SplitIndexedRow {
                 return Ok(cell);
             }
         }
-        let index = self.inline_index().map_err(anyhow::Error::new)?;
-        let cells = index.cells();
-        let cell = match cells.binary_search_by_key(&column_id, |cell| cell.id) {
-            Ok(index) => Some(cells[index]),
-            Err(_) if index.covers(column_id) => None,
-            Err(_) => self
-                .find_inline_cell(column_id)
-                .map_err(anyhow::Error::new)?,
-        };
-        let Some(cell) = cell else {
+        self.inline_cell(column_id)
+    }
+
+    fn column_source(&self) -> Option<&dyn RowBlock> {
+        Some(self.block.as_ref())
+    }
+
+    fn cell_with_reader<'a>(
+        &'a self,
+        row: usize,
+        column_id: i64,
+        reader: &'a mut dyn ColumnReader,
+        scratch: &'a mut Vec<u8>,
+    ) -> storage::Result<RowCell<'a>> {
+        if row != self.row {
+            return Err(anyhow::Error::new(invalid("inline index belongs to another row")).into());
+        }
+        if let Some(cell) = reader.cell(row, scratch)? {
+            return Ok(cell);
+        }
+        let Ok(column_id) = u32::try_from(column_id) else {
             return Ok(RowCell::Missing);
         };
-        match cell.value {
-            None => Ok(RowCell::Null),
-            Some((start, end)) => self
-                .block
-                .view
-                .body()
-                .get(start as usize..end as usize)
-                .map(RowCell::Value)
-                .ok_or_else(|| {
-                    anyhow::Error::new(invalid("inline cell bounds are invalid")).into()
-                }),
-        }
+        self.inline_cell(column_id)
     }
 
     fn encode_row(&self, row: usize, output: &mut Vec<u8>) -> storage::Result<()> {
@@ -3439,33 +3409,24 @@ impl RowBlock for SplitIndexedRow {
 }
 
 fn decode_var_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32> {
-    decode_directory_var_u32(bytes, cursor).map_err(DirectoryError::into_error)
-}
-
-fn decode_directory_var_u32(
-    bytes: &[u8],
-    cursor: &mut usize,
-) -> std::result::Result<u32, DirectoryError> {
     let mut value = 0u32;
     for shift in (0..35).step_by(7) {
         let byte = *bytes
             .get(*cursor)
-            .ok_or(DirectoryError::Invalid("varint is truncated"))?;
-        *cursor = cursor
-            .checked_add(1)
-            .ok_or(DirectoryError::InvalidFileSize)?;
+            .ok_or_else(|| invalid("varint is truncated"))?;
+        *cursor += 1;
         if shift == 28 && byte & 0xf0 != 0 {
-            return Err(DirectoryError::Invalid("varint overflows u32"));
+            return Err(invalid("varint overflows u32"));
         }
         value |= u32::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             if shift != 0 && byte == 0 {
-                return Err(DirectoryError::Invalid("varint is not canonical"));
+                return Err(invalid("varint is not canonical"));
             }
             return Ok(value);
         }
     }
-    Err(DirectoryError::Invalid("varint is too long"))
+    Err(invalid("varint is too long"))
 }
 
 fn decode_var_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
@@ -3474,7 +3435,7 @@ fn decode_var_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
         let byte = *bytes
             .get(*cursor)
             .ok_or_else(|| invalid("varint is truncated"))?;
-        *cursor = cursor.checked_add(1).ok_or(Error::InvalidFileSize)?;
+        *cursor += 1;
         if shift == 63 && byte & 0x7e != 0 {
             return Err(invalid("varint overflows u64"));
         }
@@ -3525,10 +3486,14 @@ fn decode_dictionary_value_range(
 
 /// Validated immutable dictionary sections. Row indexes and selected value
 /// offsets remain checked on access by both full-row and direct-cell readers.
+#[derive(Debug)]
 struct DictionaryHeader {
     dictionary_count: usize,
+    value_count: usize,
+    id_bits: usize,
+    offsets_start: usize,
     offset_width: usize,
-    index_width: usize,
+    fixed_width: usize,
     values_start: usize,
     values_end: usize,
 }
@@ -3536,71 +3501,228 @@ struct DictionaryHeader {
 impl DictionaryHeader {
     #[inline(always)]
     fn parse(bytes: &[u8], value_count: usize) -> Result<Self> {
-        if bytes.len() < 4 {
-            return Err(invalid("dictionary header or rank is invalid"));
+        if bytes.len() < DICTIONARY_HEADER_LEN {
+            return Err(invalid("dictionary header is truncated"));
         }
         let dictionary_count = LittleEndian::read_u16(bytes) as usize;
-        let offset_width = bytes[2] as usize;
-        let index_width = bytes[3] as usize;
-        if dictionary_count == 0 || !matches!(offset_width, 2 | 4) || !matches!(index_width, 1 | 2)
-        {
-            return Err(invalid("dictionary header is invalid"));
+        let id_bits = dictionary_id_bits(dictionary_count)
+            .ok_or_else(|| invalid("dictionary count is invalid"))?;
+        if dictionary_count > value_count {
+            return Err(invalid("dictionary count exceeds value count"));
         }
-        let values_start = 4usize
+        let offset_width = match bytes[2] {
+            DICTIONARY_LAYOUT_FLAG => 0,
+            value if value == (DICTIONARY_LAYOUT_FLAG | 2) => 2,
+            value if value == (DICTIONARY_LAYOUT_FLAG | 4) => 4,
+            _ => return Err(invalid("dictionary layout is invalid")),
+        };
+        let ids_len =
+            dictionary_ids_len(value_count, dictionary_count).ok_or_else(invalid_file_size)?;
+        let offsets_start = DICTIONARY_HEADER_LEN
+            .checked_add(ids_len)
+            .ok_or_else(invalid_file_size)?;
+        let values_start = offsets_start
             .checked_add(
                 dictionary_count
                     .checked_mul(offset_width)
                     .ok_or_else(invalid_file_size)?,
             )
             .ok_or_else(invalid_file_size)?;
-        let values_end = values_start
-            .checked_add(read_packed_at(&bytes[4..], dictionary_count - 1, offset_width)? as usize)
+        let values_len = bytes
+            .len()
+            .checked_sub(values_start)
             .ok_or_else(invalid_file_size)?;
-        let indexes_len = value_count
-            .checked_mul(index_width)
-            .ok_or_else(invalid_file_size)?;
-        if values_end
-            .checked_add(indexes_len)
-            .ok_or_else(invalid_file_size)?
-            != bytes.len()
-        {
-            return Err(invalid("dictionary payload length is invalid"));
-        }
+        // Unused high bits of the final ID byte have no semantic meaning.
+        // Writers zero them; readers only inspect the selected ID's bits.
+        let fixed_width = if offset_width == 0 {
+            if values_len % dictionary_count != 0 {
+                return Err(invalid("fixed dictionary payload length is invalid"));
+            }
+            values_len / dictionary_count
+        } else {
+            let end = read_packed_at(
+                &bytes[offsets_start..values_start],
+                dictionary_count - 1,
+                offset_width,
+            )?;
+            if end != values_len as u64 {
+                return Err(invalid("dictionary payload length is invalid"));
+            }
+            0
+        };
         Ok(Self {
             dictionary_count,
+            value_count,
+            id_bits,
+            offsets_start,
             offset_width,
-            index_width,
+            fixed_width,
             values_start,
-            values_end,
+            values_end: bytes.len(),
         })
     }
 
     #[inline(always)]
     fn value_range(&self, bytes: &[u8], rank: usize) -> Result<(usize, usize)> {
-        let dictionary_index =
-            read_packed_at(&bytes[self.values_end..], rank, self.index_width)? as usize;
+        if rank >= self.value_count || bytes.len() != self.values_end {
+            return Err(invalid("dictionary rank or payload length is invalid"));
+        }
+        // Parsing checked the complete ID stream; rank is within that stream.
+        let bit_start = rank * self.id_bits;
+        let shift = bit_start % 8;
+        let byte_start = DICTIONARY_HEADER_LEN + bit_start / 8;
+        let byte_count = (shift + self.id_bits).div_ceil(8);
+        let byte_end = byte_start + byte_count;
+        if byte_end > self.offsets_start {
+            return Err(invalid("dictionary ID is truncated"));
+        }
+        // An ID occupies at most 16 bits and starts at any bit within a byte.
+        // Spell out the bounded loads so this cell path needs no general loop.
+        let packed = match bytes
+            .get(byte_start..byte_end)
+            .ok_or_else(invalid_file_size)?
+        {
+            [] => 0,
+            [first] => u32::from(*first),
+            [first, second] => u32::from(u16::from_le_bytes([*first, *second])),
+            [first, second, third] => {
+                u32::from(u16::from_le_bytes([*first, *second])) | (u32::from(*third) << 16)
+            }
+            _ => return Err(invalid("dictionary ID width is invalid")),
+        };
+        let dictionary_index = ((packed >> shift) & ((1u32 << self.id_bits) - 1)) as usize;
         if dictionary_index >= self.dictionary_count {
             return Err(invalid("dictionary index is out of range"));
         }
-        let start = if dictionary_index == 0 {
-            0
+        let (start, end) = if self.offset_width == 0 {
+            let start = dictionary_index * self.fixed_width;
+            (start, start + self.fixed_width)
         } else {
-            read_packed_at(&bytes[4..], dictionary_index - 1, self.offset_width)? as usize
+            let offsets = &bytes[self.offsets_start..self.values_start];
+            let start = if dictionary_index == 0 {
+                0
+            } else {
+                read_packed_at(offsets, dictionary_index - 1, self.offset_width)? as usize
+            };
+            let end = read_packed_at(offsets, dictionary_index, self.offset_width)? as usize;
+            (start, end)
         };
-        let end = read_packed_at(&bytes[4..], dictionary_index, self.offset_width)? as usize;
-        let value_end = self
-            .values_start
-            .checked_add(end)
-            .ok_or_else(invalid_file_size)?;
-        if start > end || value_end > self.values_end {
+        if start > end || end > self.values_end - self.values_start {
             return Err(invalid("dictionary value range is invalid"));
         }
-        Ok((
-            self.values_start
-                .checked_add(start)
-                .ok_or_else(invalid_file_size)?,
-            value_end,
-        ))
+        Ok((self.values_start + start, self.values_start + end))
+    }
+}
+
+#[cfg(test)]
+mod dictionary_tests {
+    use super::*;
+
+    #[test]
+    fn packed_dictionary_reads_all_id_widths_and_unaligned_final_ids() {
+        for (count, bits) in [
+            (2usize, 1usize),
+            (3, 2),
+            (4, 2),
+            (7, 3),
+            (8, 3),
+            (16, 4),
+            (255, 8),
+            (256, 8),
+            (257, 9),
+            (32768, 15),
+            (32769, 16),
+            (65535, 16),
+        ] {
+            let ids_len = (count * bits).div_ceil(8);
+            let mut bytes = vec![0; 3 + ids_len];
+            LittleEndian::write_u16(&mut bytes, count as u16);
+            bytes[2] = 0x80;
+            for rank in 0..count {
+                let id = count - rank - 1;
+                // Build an independent bit-by-bit fixture, not the writer's byte accumulator.
+                for bit in 0..bits {
+                    let position = rank * bits + bit;
+                    bytes[3 + position / 8] |= (((id >> bit) & 1) as u8) << (position % 8);
+                }
+            }
+            for id in 0..count {
+                bytes.extend_from_slice(&(id as u16).to_le_bytes());
+            }
+            let header = DictionaryHeader::parse(&bytes, count).unwrap();
+            for rank in 0..count {
+                let (start, end) = header.value_range(&bytes, rank).unwrap();
+                assert_eq!(
+                    LittleEndian::read_u16(&bytes[start..end]) as usize,
+                    count - rank - 1
+                );
+            }
+            header.value_range(&bytes, count).unwrap_err();
+            header.value_range(&bytes, usize::MAX).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn packed_dictionary_rejects_invalid_headers_and_preserves_per_id_errors() {
+        let valid = [3, 0, 0x80, 0x24, b'a', b'b', b'c'];
+        for truncated in 0..4 {
+            DictionaryHeader::parse(&valid[..truncated], 3).unwrap_err();
+        }
+        for layout in [0, 2, 4, 0x81, 0x83, 0x85, 0xff] {
+            let mut bytes = valid;
+            bytes[2] = layout;
+            DictionaryHeader::parse(&bytes, 3).unwrap_err();
+        }
+        DictionaryHeader::parse(&[0, 0, 0x80], 3).unwrap_err();
+        DictionaryHeader::parse(&valid, 2).unwrap_err();
+        DictionaryHeader::parse(&valid, usize::MAX).unwrap_err();
+        DictionaryHeader::parse(&valid[..6], 3).unwrap_err();
+        let mut bytes = valid;
+        bytes[3] |= 3;
+        let header = DictionaryHeader::parse(&bytes, 3).unwrap();
+        header.value_range(&bytes, 0).unwrap_err();
+        let (start, end) = header.value_range(&bytes, 1).unwrap();
+        assert_eq!(&bytes[start..end], b"b");
+        header.value_range(&bytes[..6], 1).unwrap_err();
+    }
+
+    #[test]
+    fn packed_dictionary_checks_only_selected_variable_value_offsets() {
+        // IDs [0, 1, 2], then cumulative ends [0, 1, 3], then values ["", "a", "bc"].
+        let valid = [3, 0, 0x82, 0x24, 0, 0, 1, 0, 3, 0, b'a', b'b', b'c'];
+        let header = DictionaryHeader::parse(&valid, 3).unwrap();
+        for (rank, expected) in [b"".as_slice(), b"a", b"bc"].iter().enumerate() {
+            let (start, end) = header.value_range(&valid, rank).unwrap();
+            assert_eq!(&valid[start..end], *expected);
+        }
+        for truncated in 4..valid.len() {
+            DictionaryHeader::parse(&valid[..truncated], 3).unwrap_err();
+        }
+        let mut bytes = valid;
+        LittleEndian::write_u16(&mut bytes[6..], 4);
+        let header = DictionaryHeader::parse(&bytes, 3).unwrap();
+        let (start, end) = header.value_range(&bytes, 0).unwrap();
+        assert_eq!(&bytes[start..end], b"");
+        header.value_range(&bytes, 1).unwrap_err();
+        header.value_range(&bytes, 2).unwrap_err();
+
+        let mut wide = vec![3, 0, 0x84, 0x24];
+        for end in [0u32, 1, 65537] {
+            wide.extend_from_slice(&end.to_le_bytes());
+        }
+        wide.push(b'a');
+        wide.resize(wide.len() + 65536, b'z');
+        let header = DictionaryHeader::parse(&wide, 3).unwrap();
+        let (start, end) = header.value_range(&wide, 2).unwrap();
+        assert_eq!(&wide[start..end], vec![b'z'; 65536]);
+
+        // Reject an unchecked wire offset before adding the payload base.
+        LittleEndian::write_u32(&mut wide[8..12], u32::MAX);
+        let header = DictionaryHeader::parse(&wide, 3).unwrap();
+        let (start, end) = header.value_range(&wide, 0).unwrap();
+        assert_eq!(&wide[start..end], b"");
+        header.value_range(&wide, 1).unwrap_err();
+        header.value_range(&wide, 2).unwrap_err();
     }
 }
 
@@ -3661,26 +3783,26 @@ mod directory_tests {
     }
 
     #[test]
-    fn shared_directory_stays_lazy_and_serves_full_and_projected_reads() {
+    fn shared_directory_is_prepared_on_open_and_serves_full_and_projected_reads() {
         let (body, rows) = mixed_block();
         let view = Arc::new(SplitColumnsBlockView::open(Bytes::from(body)).unwrap());
         let entry = view.row_entry(0).unwrap();
         assert_eq!(view.row_summary(entry).unwrap().logical_len, rows[0].len());
-        assert!(view.column_directory.get().is_none());
+        assert_eq!(&*view.column_directory.ids, &[1, 2, 3, 4, 6]);
 
-        // Independent readers race to initialize one immutable directory.
+        // Concurrent readers share the directory prepared when the block opened.
         let barrier = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             let readers: Vec<_> = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        let reader = SplitRowBlock::new(view.clone()).unwrap();
+                        let reader = view.clone();
                         assert_eq!(
                             reader.column_cell(0, 2, &mut Vec::new()).unwrap(),
                             Some(RowCell::Value(b"tiny"))
                         );
-                        reader.view.column_directory().unwrap().entries.as_ptr() as usize
+                        reader.column_directory().entries.as_ptr() as usize
                     })
                 })
                 .collect();
@@ -3688,8 +3810,8 @@ mod directory_tests {
             assert!(addresses.windows(2).all(|pair| pair[0] == pair[1]));
         });
 
-        let first = Arc::new(SplitRowBlock::new(view.clone()).unwrap());
-        let directory = view.column_directory().unwrap();
+        let first = view.clone();
+        let directory = view.column_directory();
         assert_eq!(&*directory.ids, &[1, 2, 3, 4, 6]);
         assert_eq!(
             directory.entries[0].value_encoding(),
@@ -3710,11 +3832,8 @@ mod directory_tests {
             directory.entries[4].state_encoding(),
             RowV2ColumnStateEncoding::AllNull
         );
-        let second = Arc::new(SplitRowBlock::new(view.clone()).unwrap());
-        assert!(std::ptr::eq(
-            directory,
-            second.view.column_directory().unwrap()
-        ));
+        let second = view.clone();
+        assert!(std::ptr::eq(directory, second.column_directory()));
 
         // Cross rank checkpoints, then seek backwards with a fresh row decoder.
         let mut buffer = RowV2MaterializationBuffer::default();
@@ -3743,7 +3862,7 @@ mod directory_tests {
             view.materialize_row_for_entry(view.row_entry(row).unwrap(), &mut buffer)
                 .unwrap();
             assert_eq!(buffer.value(), rows[row]);
-            assert!(std::ptr::eq(directory, view.column_directory().unwrap()));
+            assert!(std::ptr::eq(directory, view.column_directory()));
         }
     }
 
@@ -3765,7 +3884,7 @@ mod directory_tests {
         body[width_start..cursor].copy_from_slice(&invalid_width);
 
         let view = Arc::new(SplitColumnsBlockView::open(Bytes::from(body)).unwrap());
-        let block = Arc::new(SplitRowBlock::new(view.clone()).unwrap());
+        let block = view.clone();
         let RowValue::Columns(row) = block.row_value(0, rows[0].len()).unwrap() else {
             panic!("expected column-backed row");
         };
@@ -3778,7 +3897,7 @@ mod directory_tests {
                 .is_err()
         );
         // The cached error bit must not poison unrelated columns or requests.
-        let second = SplitRowBlock::new(view).unwrap();
+        let second = view;
         assert_eq!(
             second.column_cell(1, 2, &mut scratch).unwrap(),
             Some(RowCell::Value(b"tiny"))
@@ -3786,23 +3905,15 @@ mod directory_tests {
     }
 
     #[test]
-    fn shared_directory_retains_structural_errors_and_rejects_oversized_hybrid() {
+    fn open_rejects_invalid_column_directory_and_oversized_hybrid() {
         let (body, _) = mixed_block();
         let view = SplitColumnsBlockView::open(Bytes::copy_from_slice(&body)).unwrap();
         let mut corrupted = body.clone();
         let first_id =
             view.mode_section_1.start + view.implicit_column_layout().unwrap().directory_start;
         corrupted[first_id] = 0;
-        let view = SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap();
-        assert!(view.column_directory.get().is_none());
-        view.row_summary(view.row_entry(0).unwrap()).unwrap();
-        let first = view.column_directory().err().unwrap().to_string();
-        assert!(matches!(
-            view.column_directory.get(),
-            Some(Err(DirectoryError::Invalid("column id delta is zero")))
-        ));
-        let second = view.column_directory().err().unwrap().to_string();
-        assert_eq!(first, second);
+        let error = SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap_err();
+        assert!(error.to_string().contains("column id delta is zero"));
 
         let mut oversized = body;
         LittleEndian::write_u32(

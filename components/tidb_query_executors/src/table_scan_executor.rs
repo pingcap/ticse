@@ -416,23 +416,49 @@ impl TableScanExecutorImpl {
             Some(column_id) => {
                 let output = column.mut_raw();
                 let field_type = &self.schema[index];
-                for (row_index, row) in rows.iter().enumerate() {
-                    let RowValue::Columns(value) = row.row_val() else {
+                let mut row_index = 0;
+                while row_index < rows.len() {
+                    let RowValue::Columns(first) = rows[row_index].row_val() else {
                         unreachable!()
                     };
-                    match value
-                        .cell(column_id, scratch)
-                        .map_err(|err| (row_index, err.into()))?
-                    {
-                        RowCell::Value(value) => output
-                            .begin_concat_extend()
-                            .write_v2_as_datum(value, field_type)
-                            .map_err(|err| (row_index, err.into()))?,
-                        RowCell::Null => output.push(datum::DATUM_DATA_NULL),
-                        RowCell::Missing => self
-                            .process_missing_column_field(index, column_id, row.key(), output)
-                            .map_err(|err| (row_index, err))?,
-                    }
+                    let mut result = Ok(());
+                    // Rows from overlapping SSTs can alternate sources. Reuse
+                    // the binding only for a consecutive source segment so
+                    // failures retain their original row order and prefix.
+                    first.with_column_reader(column_id, |reader| {
+                        result = (|| {
+                            while row_index < rows.len() {
+                                let row = &rows[row_index];
+                                let RowValue::Columns(value) = row.row_val() else {
+                                    unreachable!()
+                                };
+                                if !first.shares_source(value) {
+                                    break;
+                                }
+                                match reader
+                                    .cell(value, scratch)
+                                    .map_err(|err| (row_index, err.into()))?
+                                {
+                                    RowCell::Value(value) => output
+                                        .begin_concat_extend()
+                                        .write_v2_as_datum(value, field_type)
+                                        .map_err(|err| (row_index, err.into()))?,
+                                    RowCell::Null => output.push(datum::DATUM_DATA_NULL),
+                                    RowCell::Missing => self
+                                        .process_missing_column_field(
+                                            index,
+                                            column_id,
+                                            row.key(),
+                                            output,
+                                        )
+                                        .map_err(|err| (row_index, err))?,
+                                }
+                                row_index += 1;
+                            }
+                            Ok(())
+                        })();
+                    });
+                    result?;
                 }
             }
             None => {

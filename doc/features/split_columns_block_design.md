@@ -114,9 +114,9 @@ Versions are stored relative to the block's minimum version. Key ends, version
 deltas, raw ends, row ends, and variable-length column ends use byte planes:
 the first byte of every element is stored together, followed by the second byte,
 and so on. Rank checkpoints and user metadata offsets use ordinary little-endian
-integers. Key ends, raw ends, row ends, and variable-length column ends mostly
-store lengths, with an absolute end every 64 entries. This preserves small repeated numbers while
-bounding the work needed to recover an offset.
+integers. Key ends, raw ends, and row ends mostly store lengths, with an absolute
+end every 64 entries. Column ends store cumulative offsets for every value, so
+readers locate adjacent value boundaries directly without summing lengths.
 
 User metadata is omitted when empty, stored at a fixed width when every record
 has the same nonzero length, or addressed through an offset array otherwise.
@@ -194,11 +194,16 @@ rows; no value-sorted row mapping is stored.
 | NoValues | No non-NULL payload. |
 | Constant | One copy of the value, inlined into the directory when short. |
 | FixedWidth | Equal-width values stored as byte planes. |
-| Offset16 / Offset32 | Bounded end offsets followed by the original variable-length bytes. |
-| Dictionary | Distinct values with offsets, followed by dictionary indexes in row order. |
+| Offset16 / Offset32 | Cumulative end offsets in byte planes followed by the original variable-length bytes. |
+| Dictionary | Packed dictionary IDs in row order, optional dictionary offsets, and distinct values. |
 
-Dictionary entries may be sorted by bytes; their indexes preserve the original
-row association. Encoding selection uses lengths, distinct-value counts, byte
+Dictionary payloads begin with a count and layout header. IDs use a fixed bit
+width of `ceil(log2(distinct values))` and are packed consecutively; readers
+extract the selected ID without unpacking the stream. Equal-width dictionary
+entries need no offset array. Variable-width entries use cumulative end offsets
+before the dictionary bytes. Dictionary entries may be sorted by bytes; their
+IDs preserve the original row association. NULLs and missing fields consume no
+ID. Encoding selection uses lengths, distinct-value counts, byte
 overlap, and repetition distance. A dictionary can remove repeated values,
 while a fixed-width or offset representation can preserve periodic patterns for
 the outer compressor. Cell bytes remain opaque to the codec.
@@ -353,11 +358,11 @@ row encoding; Split offsets and directory entries remain private to kvengine.
 Merge and version filtering retain the existing iterator flow. Only visible
 rows reach the storage scanner and then the executor's batch.
 
-The first retained row view creates a request-owned `SplitRowBlock` that reuses
-the cached block view's immutable column directory. Row references retain this
-owner and a physical row number. Before decoding a batch, the executor registers
-the shared requested IDs on its row views. Registration only records a hint;
-it does not parse row records or resolve column-directory entries.
+Column-only row references retain the cached `SplitColumnsBlockView` and a
+physical row number directly. Mixed rows also retain a per-row inline index.
+Before decoding a batch, the executor registers the shared requested IDs on its
+row views. Registration only records a hint; it does not parse row records or
+resolve column-directory entries.
 
 The first inline access validates that row's record and creates one index. With
 a hint, the index retains only requested inline cells and the captured set of
@@ -369,18 +374,21 @@ not initialize this index, and a selected field's missing state never falls
 back to the row area.
 
 Retained references outlive iterator movement, cache eviction, and scanner
-destruction. Inline indexes and selected-column decoding state belong to the
-request. The immutable column directory is shared with complete-row reads
-through the block view.
+destruction. Inline indexes belong to the retained rows. The immutable column
+directory is shared with complete-row reads through the block view.
 
 The executor gathers rows in batches bounded by the scan's scheduling cadence,
 then fills each output column across consecutive rows backed by views. Each
 decoded batch, including the final partial batch, checks the scan's CPU and
-wall-time policy. Consecutive reads of the same column reuse its directory lookup,
-then use the inline lookup only for IDs outside the directory. Requested columns
-lazily cache validated decoding metadata, including dictionary layout and cumulative
-variable-value ends. Later rows reuse that metadata while checking their own
-state, ordinal, and value bounds. Unrequested columns do not prepare value decoders.
+wall-time policy. For each output column, a consecutive run of rows sharing a
+block uses one temporary column reader. The reader resolves the directory entry
+once and prepares decoding metadata only when it encounters a stored value.
+Rows use the inline lookup only for IDs outside the directory. Variable columns
+read adjacent cumulative offsets directly from the block without preparing a
+separate offset array. Later rows reuse the current reader's metadata while
+checking their own state, ordinal, and value bounds. The reader lives on the
+stack for that run; there is no request-owned array of per-column decoders.
+Unrequested columns do not prepare value decoders.
 Column states distinguish missing, NULL, and a stored value; missing inline
 fields have no entry. Byte-plane values use reusable cell scratch. SQL defaults,
 handles, and virtual columns remain the executor's responsibility. Byte-backed
@@ -394,23 +402,22 @@ preserves the complete successful prefix of the output batch.
 ### Block cache and validation
 
 The cache retains an immutable `Arc<SplitColumnsBlockView>` and its backing
-body. The view prepares its column directory on the first field read, then
-shares it across point reads and scans. Each decoded entry occupies 16 bytes;
-a parallel sorted `u32` ID array supports lookup. Entries hold absolute body
+body. Opening the view parses its column directory once and shares it across
+point reads and scans. Each decoded entry occupies 16 bytes; a parallel sorted
+`u32` ID array supports lookup. Entries hold absolute body
 offsets and compact state/value tags. Bitmap and rank extents follow from the
 block's row count. This memory representation does not change the SST bytes.
 
-Cache accounting includes the body, view, shared allocation overhead, and a
-fixed reservation for the directory arrays from admission onward. Initializing
-the directory does not change the entry's cache weight. Prepared rows, forward
-cursors, lookup hints, and selected-column decoders remain request-owned.
-Metadata-only reads do not initialize the directory, and the cached view does
-not predecode every value. Disabling cache insertion can reuse existing hits;
+Cache accounting includes the body, view, shared allocation overhead, and the
+directory arrays. Reads do not change the entry's cache weight. Prepared rows,
+forward cursors, and lookup hints remain request-owned; column readers are temporary.
+Metadata-only cache misses also parse the directory, while field payloads remain
+undecoded until accessed. Disabling cache insertion can reuse existing hits;
 a miss creates a view without inserting it.
 
 Block loading checks the checksum and opens the view by validating its header,
-section extents, and fixed structural constraints. Field access validates the
-directory entries, row records, states, ordinals, offsets, and dictionary indexes
+section extents, directory entries, and fixed structural constraints. Field
+access validates the row records, states, ordinals, offsets, and dictionary indexes
 it uses. Opening a view does not prove every row payload valid. Rank checkpoint
 contents also rely on the outer checksum for integrity.
 
@@ -439,8 +446,9 @@ The current Split body replaces earlier layouts while retaining format ID 2
 and `SPLT`. Hybrid requires the row-metadata feature flag and rejects blocks
 without it; there is no legacy Hybrid reader. Earlier unsupported Split files
 must be removed or rewritten by a compatible reader before deploying this
-layout. Raw mode encoding is unchanged, and existing BlockV1 files remain
-readable.
+layout. Variable column encodings use tags 6 and 7 for cumulative 16-bit and 32-bit
+ends; the previous length/checkpoint tags 2 and 3 are rejected. Raw mode encoding
+is unchanged, and existing BlockV1 files remain readable.
 
 All readers must support Split before it is enabled. Remote compaction requires
 request protocol 4 to write Split; protocol 3 can only write BlockV1. The block
