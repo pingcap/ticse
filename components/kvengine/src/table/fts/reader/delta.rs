@@ -1,13 +1,25 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use cloud_encryption::EncryptionKey;
 
 use super::FtsIndexColumnarReader;
 use crate::table::{
-    blobtable::blobtable::BlobTable,
+    blobtable::BlobTables,
     columnar::{ColumnarReader, ColumnarRowTableReader, ColumnarTableReader},
     fts::{FtsDeltaBuildSpec, FtsDeltaCache, FtsDeltaKind, FtsDeltaSource, level::FtsLevels},
     memtable::CfTable,
@@ -31,7 +43,7 @@ pub fn build_fts_delta_readers(
     mem_tbls: &[CfTable],
     unconverted_l0s: &[L0Table],
     columnar_l0_files: &[crate::table::columnar::ColumnarFile],
-    blob_tables: Arc<HashMap<u64, BlobTable>>,
+    blob_tables: Arc<BlobTables>,
     encryption_key: Option<EncryptionKey>,
     start_handle: Option<Bytes>,
     end_handle: Option<Bytes>,

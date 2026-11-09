@@ -166,7 +166,7 @@ These are configured to isolate workloads and avoid starvation.
 
 Thread pools used by cloud_server.
 - gRPC worker threads (grpcio env, sized by cpu_cores quota and grpc_concurrency_factor).
-- Read pools (unified read pool, tokio or yatp based).
+- Read pools (unified yatp read pool).
 - Scheduler worker pool, which defaults to a dedicated pool and only reuses
   the unified read pool when `storage.use-separated-scheduler-pool` is false.
 - Debug thread pool (used by diagnostics).
@@ -188,8 +188,6 @@ Worker loops and schedulers.
 - Resource metering workers (recorder, reporter, single target).
 
 Read pool selection.
-- Unified read pool can run on tokio or yatp based on config.
-- The choice is made during init_servers and affects storage reads.
 - `storage.enable-get-in-read-pool` controls whether transactional point-get
   storage work executes as one task in the unified read pool. It can be changed
   online. Keyspace fairness takes precedence and always sends that task through
@@ -264,8 +262,6 @@ Key steps.
 - Create background workers (worker pool, resolver worker).
 - Initialize concurrency manager using PD TSO.
 - Initialize resource controller.
-- Build the startup-fixed legacy admission runtime. Quota and overload objects
-  are constructed only when read-pool keyspace fairness is disabled.
 - Lock in storage-size metric label schemas via `init_store_size_metric` and
   `init_keyspace_size_metric` before any emit.
 
@@ -307,7 +303,6 @@ Key shutdown steps.
 - Stop rfstore node and region info accessor.
 - Stop lock manager, background workers, and status server.
 - Close rfengine writer and stop its worker.
-- Stop the legacy overload protector worker when it exists.
 - Stop resource controller.
 - Release lock files (best effort).
 
@@ -320,8 +315,6 @@ It is created during init_config and passed to status server and modules.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
-- Quota and overload config managers are registered only when read-pool
-  keyspace fairness was disabled at startup.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
@@ -375,11 +368,10 @@ It builds storage, coprocessor, lock manager, and the gRPC server.
 
 Key wiring steps.
 - Create LockManager and register deadlock observer hooks.
-- Build unified read pool (tokio or yatp).
+- Build the unified yatp read pool.
 - Create debug thread pool shared by diagnostics service.
 - Initialize resource metering recorder, reporter, and sink workers.
-- Register ConfigController modules for resource metering and the
-  startup-allowed legacy admission mechanisms.
+- Register ConfigController modules for resource metering.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
@@ -441,7 +433,13 @@ Key initialization steps.
 - Configure remote compactor addresses and concurrency limits.
 - Choose txn file worker pool size based on memory.
 - Build the PD id allocator and meta change listener.
-- Pass recovery handler and blacklist to kvengine.
+- Pass recovery handler and blacklist to kvengine. With the default-on,
+  restart-only `kvengine.meta-pack` setting, install the reader and scheduler
+  before recovery and start the cache writer only after shard loading. The
+  cache lives at `<data-dir>/metas.pack`; cache open/start failures disable it
+  without preventing startup. Stop it before closing kvengine so queued
+  metadata is available on the next restart. See the
+  [MetaPack invariants](../kvengine/MAINTAINER_GUIDE.md#134-meta-pack-and-tiny-metadata).
 
 Important constraints.
 - `max_mem_table_size` is capped to kvengine maximum.
@@ -515,42 +513,6 @@ Key design points.
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.
 
-The legacy Starter read limiter and the newer RC mechanisms share the
-resource-controller umbrella but have separate runtime switches:
-
-| Deployment posture | Legacy scan limiter | CPU-token throttle | Read-pool fairness |
-| --- | --- | --- | --- |
-| Starter | `resource-control.read-enabled = true` | `resource-control.cpu-throttle.enabled = false` | `readpool.unified.keyspace-fairness.enabled = false` |
-| RC-enabled tier | `resource-control.read-enabled = false` | rollout-controlled | rollout-controlled |
-
-`enable-qps-bytes-limiter` controls adaptive QPS/bytes calculation only after
-the legacy `read-enabled` path is active. These are runtime configuration
-boundaries, not product-tier Cargo features. Keep the postures mutually
-exclusive in deployment configuration so the legacy per-scan waits cannot
-stack with RC CPU admission or fair scheduling. Config validation warns when
-`resource-control.read-enabled = true` and
-`resource-control.cpu-throttle.enabled = true` are both set, but preserves the
-pre-fairness behavior of accepting the configuration.
-
-`LegacyAdmissionRuntime` is the hard boundary for the older global quota and
-transaction overload protector. With keyspace fairness disabled, it restores
-the historical behavior: Storage receives the configured quota limiter,
-Coprocessor receives its separate default limiter, and an overload worker plus
-both online config managers are available. The quota defaults to unlimited and
-overload protection defaults to disabled.
-
-With keyspace fairness enabled, the runtime keeps all three request-path
-objects absent, starts no overload worker, and registers neither legacy config
-manager. Non-default quota or enabled overload settings are ignored with a
-warning. This construction-time `None` boundary is deliberate: an online
-config update cannot reactivate observation, delay, metrics, task-stat
-reporting, or rejection in the fair path. Remote cloud workers likewise enter
-the restored coprocessor code with no legacy quota object.
-
-The legacy quota is instance-wide rather than per-keyspace, and overload state
-is keyed by transaction start timestamp. Neither mechanism creates persistent
-per-keyspace state or metric labels on the million-keyspace default path.
-
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
@@ -558,15 +520,6 @@ Where it matters.
   (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
   legacy request admission, and runtime token allocation retry at the exact
   absolute deadline of the bucket that blocked them.
-- With keyspace fairness disabled, `resource-control.max-read-cpu-ratio`
-  remains online-adjustable for the legacy read limiter, including the
-  historical CPU-throttle posture; it does not resize an existing global
-  token bucket. With fairness enabled, it is the startup bucket anchor and
-  changes require restart. Use the fairness-specific ratio for online fair-path
-  adjustment.
-- `resource-control.max-read-wait-time` preserves the historical `50ms`
-  startup limit. An online update changes the legacy scan limiter afterward;
-  the setting has no effect while keyspace fairness is enabled.
 - The `100ms` burst-window default preserves the effective bucket capacity from
   before this separation. Raising it to `300ms` or `500ms` would allow three or
   five times as many cached tokens and therefore requires explicit burst/cap
@@ -591,8 +544,7 @@ Each Tick reads process CPU counters directly. Pool pressure includes elapsed
 time in ongoing polls, divided by active workers; suspended I/O and scaling
 pausers are excluded. Per-worker accounting is shared by YATP and Tokio, with
 no lock held across execution. Merged pools count once; resizing invalidates
-the interval. The sampler and ordinary
-ACK path also check existing Store-wide read admission, write-byte capacity,
+the interval. The sampler and ordinary ACK path also check existing Store-wide read admission, write-byte capacity,
 write flow control and process-memory high water. These guards retain their
 existing thresholds; per-keyspace limits are not Store-wide pressure.
 
@@ -602,19 +554,6 @@ small positive pacing without acceleration; after confirmed pressure they do
 not unlock recovery. No business-arrival signal is required for progress.
 This controls additional migration; it neither cancels approved transfers nor
 measures all storage I/O, Apply backlog or asynchronous waiting.
-
-### Coprocessor concurrency compatibility
-`server.end-point-max-concurrency` retains the pre-fairness concurrency bound
-for the regular YATP read pool. Unary coprocessor work may run for up to 5ms
-without a permit; work that remains active after that must hold one of the
-configured permits. Streaming work acquires a permit before execution. The
-default permit count is the larger of the available CPU count and four.
-
-When keyspace fairness is enabled, the endpoint does not install this
-process-global semaphore. The fair YATP path instead uses
-`readpool.unified.keyspace-fairness.max-tasks-per-keyspace`, so a global waiter
-cannot sit in front of keyspace selection. Tokio read pools keep their existing
-behavior and do not install the semaphore.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
@@ -800,12 +739,9 @@ This transport is implemented by `RaftClient` and `ServerTransport`.
 It forwards `send`, `need_flush`, and `flush` to `RaftClient`.
 rfstore owns a boxed Transport and calls these methods.
 
-Two transports are created.
-- `trans` for normal traffic.
-- `trans_idle` for idle or lower priority traffic.
-
-The separation helps rfstore differentiate workloads.
-It also provides independent RaftClient instances for scheduling.
+One transport is shared by the main, auxiliary, and IO workers through
+cloned `ServerTransport` handles. All peers use the same `RaftClient` batching
+and connection management, including Cold heartbeat traffic.
 
 ### Address resolver
 `PdStoreAddrResolver` resolves store ids to addresses using PD.
@@ -997,7 +933,22 @@ batch_commands is a duplex stream for heterogeneous requests.
 It accepts a stream of requests and returns a stream of responses.
 
 Key behaviors.
-- Request handlers are spawned on the tokio runtime.
+- Register through `KvService::register_services`: its raw BatchCommands handler
+  must follow the generated service registration to replace that method path.
+- The raw handler uses `MessageReader` and `GrpcSlice`; protobuf adapters run
+  when the request and response tasks are polled.
+  `server.rpc-worker.request-enabled` and
+  `server.rpc-worker.response-enabled` switch the request-decoding and
+  response-encoding tasks independently between the unified read pool and the
+  gRPC executor. The switch is read when a stream creates its tasks, so online
+  changes apply to new streams. A stream without the `tikv-keyspace-id`
+  metadata header keeps both tasks on the gRPC executor even when the switch
+  is enabled, because the read pool needs a keyspace for fair accounting.
+  Long-lived stream tasks do not consume the read pool's normal task admission
+  slots; they still participate in keyspace fairness and fair CPU accounting
+  when those features are enabled. Proxy forwarding keeps using the gRPC
+  executor and the generated client wire format, and forwards the
+  `tikv-keyspace-id` header to the receiving store.
 - Responses are multiplexed by request id.
 - A batcher may coalesce get requests into batch_get.
 
@@ -1079,17 +1030,26 @@ Additional notes.
 - Import threads use IO type tagging to isolate IO metrics.
 - A periodic tick shrinks importer state to control memory usage.
 
+Cleanup trust boundary.
+- `ClearFiles.prefix` is RPC input; only the import root is derived from Store
+  configuration. Filesystem confinement belongs in `SstImporter::remove_dir`,
+  so direct RPC callers and restore clients share the same boundary. Cleanup
+  must preserve the import root and every path outside it.
+
 ## Backup and diagnostics services
 cloud_server registers several additional gRPC services.
 These are started during register_services.
 
 ### Backup service
 Backup is handled by the backup crate.
-It uses a background worker and a dedicated endpoint.
+The legacy BR gRPC service and its endpoint worker are created only when
+`backup.enable` is set at startup (default false). This does not control CSE
+native backups through `native_br` and the status server.
 
 Key points.
 - The endpoint uses RaftKv and region info accessor.
-- Config is registered for online updates.
+- When enabled, endpoint tuning is registered for online updates; enabling or
+  disabling the service requires a restart.
 - The service is registered before server start.
 
 ### Diagnostics service
@@ -1118,18 +1078,32 @@ The status server accepts either plain or TLS connections.
 It uses the PD security manager to build the acceptor.
 
 Certificate gating.
-- Most endpoints require a valid peer cert by CN allowlist.
-- Some GET endpoints are allowed without cert.
+- With TLS, protected endpoints require a trusted client certificate. A nonempty
+  CN allowlist additionally requires an exactly matching subject CN; an empty
+  allowlist skips only the CN check. Missing certificates or disallowed CNs return
+  HTTP 403. Without TLS, this gate is skipped.
+- TLS handshakes stay optional for client certificates so public GET endpoints
+  remain accessible. Hyper captures a shared peer identity before the lazy
+  handshake; the TLS stream fills it before processing the first HTTP request.
+- Authorization runs per request, including on reused connections and before
+  failpoint dispatch. See [authorization.rs](src/status_server/authorization.rs).
+
+KMS destination trust is separate from HTTP authentication. Before gen-meta
+accesses key material, a request-supplied endpoint must exactly match a
+`security.trusted-kms-endpoints` entry (vendor names are case-insensitive).
+An empty endpoint uses the vendor's normal defaults and trusted deployment
+configuration, including environment variables and profiles. The trusted list
+requires a restart; online config updates cannot change it. This policy does
+not authorize callers or grant access to destination KMS keys.
 
 Allowlist behavior.
-- If cert_allowed_cn is empty, the check is skipped.
-- If present, common name must match allowed patterns.
+- With a nonempty allowlist, supported certificates and renewal templates use
+  UTF8String or PrintableString CNs; legacy DirectoryString encodings are rejected
+  on protected endpoints.
 
-Endpoints allowed without cert.
+Endpoints allowed without cert (GET only).
 - /metrics
 - /status
-- /config (GET)
-- /debug/pprof/profile
 
 Why gating exists.
 - Status endpoints can mutate config or expose key ranges.
@@ -1168,6 +1142,12 @@ Cluster and region operations.
 Storage engine operations.
 - `/rfengine/backup` captures a regular lightweight-backup WAL boundary; the
   DFS worker must already be enabled and healthy.
+- `/encryption/sync-latest` structurally validates and resolves the candidate
+  current data key on the handling Region leader before proposing the metadata
+  through Raft. Cloud/KMS request failures return HTTP 503 without proposing a
+  change and receive bounded rollout retries. They also remain in master-key
+  cache backoff so a keyspace can recover without a process restart. An
+  already-synced request remains an idempotent no-op.
 - `/rfengine/track_wal_progress` reports async WAL progress.
 - `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
   `healthy`. Runtime enable and disable use `POST /config` with the
@@ -1176,6 +1156,9 @@ Storage engine operations.
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
 - DFS file read and write helpers.
+- Schema notifications validate the 24-bit keyspace id (excluding the reserved
+  unknown id) and require it to match the file header before querying Regions
+  or sending updates.
 - Columnar build and cleanup.
 - Storage-class status counts local replicas whose immediate tier matches the
   target and which have no pending or transiting entry in the schema worker.
@@ -1195,6 +1178,15 @@ Design note.
 - Expensive operations run on blocking threads or via worker tasks.
 
 ### Concurrency control in status server
+For real-timestamp `/kvengine/snapshot` cache validation, check locks before
+reading the captured memtable generation's live started version. Return 304
+only when it is no newer than the snapshot's captured `SnapVersion` and both
+client sequences match. Using the shard's current memtable is unsafe: a switch
+can replace the changed generation with a new one whose watermark is zero.
+`SnapAccess` also resamples the write sequence after acquiring `ShardData` so
+snapshot construction cannot pair an old sequence with that new generation.
+Legacy maximum-timestamp requests retain their upgrade-compatible behavior.
+
 Some endpoints limit concurrency explicitly.
 The DFS file read path combines a configurable in-flight request limit with
 kvengine's non-blocking cache-read memory admission.
@@ -1257,7 +1249,7 @@ This is the typical control plane request flow.
 Sequence.
 1. Hyper accepts connection with or without TLS.
 2. The service_fn builds a handler with StatusContext.
-3. Certificate gating checks cert_allowed_cn when required.
+3. Certificate gating requires authentication and checks cert_allowed_cn when set.
 4. Path and method dispatch select a handler.
 5. Handler runs, often via spawn_blocking for heavy IO.
 6. Response is returned and latency is recorded in histogram.
@@ -1296,6 +1288,28 @@ Design note.
 ## Observability and metrics
 Observability is built into each layer.
 cloud_server emits metrics and logs for critical paths.
+
+### Cloud volume capacity observation
+
+The default-on, restart-only observer maps DATA/Raft paths to devices, queries the
+selected cloud provider, and publishes capacity and specification-change facts.
+It has no limiter dependency; instance budgets and cross-volume coordination
+remain outside its scope. See [the observer](src/io_capacity.rs) and
+[provider contracts](../cloud/src/io_capacity.rs).
+Cloud workers reuse this observer for their local `data_dir`, without Raft paths.
+
+- Match volumes through unique stable serials/IDs. Missing or ambiguous mappings
+  prevent snapshot replacement; kernel device names are not authoritative.
+- Normalize kernel-declared partitions to their parent disk before reading serials
+  and merging roles. Keep the original filesystem `st_dev`; do not traverse stacked devices.
+- Modification-query failure preserves newly fetched capacity, clears old
+  transition facts, and publishes modification state as `unknown`. The round
+  stays partial; the last-success timestamp advances only for a complete round.
+- Keep provider semantics: AWS reports original/target capacity; Aliyun reports
+  processing state only. Unknown dimensions stay absent and burst stays separate
+  from sustained capacity.
+- Query stages have bounded timeouts. The observer owns outcome metrics and
+  refresh/backoff scheduling; detailed errors stay in logs.
 
 Key metric groups.
 - Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients
@@ -1344,7 +1358,8 @@ Understanding them is key to safe changes.
 - Paused stores return DiscardReason::Paused and do not reconnect.
 
 ### Status server failure modes
-- Missing TLS or invalid cert returns 403 for sensitive endpoints.
+- With TLS, absent certificates or disallowed client CNs return 403 for protected
+  endpoints; untrusted certificates fail the handshake even on public endpoints.
 - DFS file reads can fail with too many concurrent requests.
 - PD stats failures return stale data until max TTL expires.
 

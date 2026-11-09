@@ -34,27 +34,38 @@ The read pool keeps its own configuration, workers and virtual-time ledger.
 - `max-time-slice-us` controls cooperative wall-time rescheduling independently
   of the accounting clock. The allowed range is 100 through 100000 microseconds.
   Zero disables installation of the cooperative context for queue-only tests.
+- `max-active-keyspaces` bounds the fair queue's groups for nodes with many
+  keyspaces: 0 (the default) gives every keyspace its own group, and a value K
+  from 2 through 32 keeps at most K heavy keyspaces in their own groups and
+  hashes all others into K / 2 shared lanes. See
+  [the design](large-scale-keyspace-fairness.md).
 
 ## Execution contract
 
-`SchedulerPool::spawn` carries the keyspace, priority and command ID into the
+`SchedulerPool::spawn` carries the keyspace and command ID into the
 YATP task metadata. Normal request execution uses the keyspace corrected by
 the scheduler's latch construction from API V2 keys. Internal callbacks without
 a tenant context retain the default keyspace; tenant continuations retain their
 command context. The metadata survives async waits and wakeups.
 
-The pool reuses `YatpKeyspaceFairQueue`, with a multilevel queue inside each
-keyspace, and `KeyspaceFairnessRecorder`, shared with the read pool. Every poll
-is charged, including internal work and work after a pipelined RPC response.
-Async snapshot, flow-control and raft waits between polls are excluded. No read
-CPU controller or per-keyspace task cap is installed. Existing scheduler
+The pool reuses `YatpKeyspaceFairQueue`, with a FIFO queue inside each keyspace,
+and `KeyspaceFairnessRecorder`, shared with the read pool. Yielded or woken task
+slices join the tail of their keyspace's queue. With `max-active-keyspaces`, the
+FIFO is per group: keyspaces in one shared lane share its FIFO, and when a
+keyspace is promoted out of a lane, its slices queued before the promotion move
+to its new group and may interleave with slices queued after it. Correctness
+still relies on scheduler latches, not on this order. Commands are not demoted by
+accumulated execution time, since they retain scheduler latches across yields.
+Every poll is charged, including internal work and work after a pipelined RPC
+response. Async snapshot, flow-control and raft waits between polls are excluded.
+No read CPU controller or per-keyspace task cap is installed. Existing scheduler
 write-byte backpressure and flow control continue to bound write resources.
 
-High priority affects ordering within the selected keyspace, not ordering
-between keyspaces. Internal `force_spawn` work remains accepted. Pool TLS engine
-initialization, IO tagging, task tracking, statistics flushing and scaling use
-the existing scheduler/FuturePool lifecycle. Submissions periodically maintain
-the queue to remove inactive keyspace groups.
+Command priority does not reorder ready task slices. Its existing flow-control
+exemptions remain in effect, and internal `force_spawn` work remains accepted.
+Pool TLS engine initialization, IO tagging, task tracking, statistics flushing
+and scaling use the existing scheduler/FuturePool lifecycle. Submissions
+periodically maintain the queue to remove inactive keyspace groups.
 
 Both read and write commands select asynchronous execution for local snapshots
 when cooperative safe points are active. Otherwise the synchronous fast path

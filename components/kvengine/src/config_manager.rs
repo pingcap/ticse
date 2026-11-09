@@ -15,10 +15,7 @@ use crate::{
     config::Config as KvEngineConfig,
     context::IaCtx,
     ia::{
-        manager::{
-            SMALL_QUEUE_MIN_SEGMENT_COUNT, small_queue_capacity_floor,
-            validate_cache_capacity_ratio, validate_cache_capacity_shrink_step,
-        },
+        manager::{SMALL_QUEUE_MIN_SEGMENT_COUNT, small_queue_capacity_floor},
         transition::TransitionLimiter,
     },
     options::Options,
@@ -74,23 +71,17 @@ impl KvEngineConfigManager {
         let cache_cap_to_total_data_size_ratio = ia_change
             .remove("cache_cap_to_total_data_size_ratio")
             .map(|_| new_config.ia.cache_cap_to_total_data_size_ratio);
-        if let Some(ratio) = cache_cap_to_total_data_size_ratio {
-            validate_cache_capacity_ratio(ratio)?;
-        }
         let cache_capacity_shrink_step = ia_change
             .remove("cache_capacity_shrink_step")
             .map(|_| new_config.ia.cache_capacity_shrink_step);
-        if let Some(step) = cache_capacity_shrink_step {
-            validate_cache_capacity_shrink_step(step)?;
-        }
         if mem_cap_changed {
             let mem_cap = new_config.ia.mem_cap.as_memory_size();
             let min_mem_cap = small_queue_capacity_floor(new_config.ia.segment_size);
-            if min_mem_cap <= 0 || mem_cap < min_mem_cap as u64 {
+            if mem_cap != 0 && (min_mem_cap <= 0 || mem_cap < min_mem_cap as u64) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
-                        "kvengine.ia.mem-cap must be at least {SMALL_QUEUE_MIN_SEGMENT_COUNT} * kvengine.ia.segment-size for online updates, mem-cap: {mem_cap}, minimum: {min_mem_cap}"
+                        "kvengine.ia.mem-cap must be zero or at least {SMALL_QUEUE_MIN_SEGMENT_COUNT} * kvengine.ia.segment-size for online updates, mem-cap: {mem_cap}, minimum: {min_mem_cap}"
                     ),
                 )
                 .into());
@@ -404,14 +395,20 @@ mod tests {
         assert_eq!(track.value().ia.disk_cap, 200_u64.into());
         assert_eq!(ia_mgr.cache_queue_capacities(), (32, 100));
 
-        ia_mgr.notify_total_data_size(10_000);
+        ia_mgr.notify_total_data_size(10_000, 0, 0).unwrap();
         assert_eq!(ia_mgr.cache_queue_capacities(), (64, 200));
         let ia_mgr_for_read = ia_mgr.clone();
         let err = ia_mgr
             .runtime_handle()
             .block_on(async move {
                 ia_mgr_for_read
-                    .get_segment_handle(FileSegmentIdent::new(1, 0, 65), FileType::Sst, None, true)
+                    .get_segment_handle(
+                        FileSegmentIdent::new(1, 0, 65),
+                        FileType::Sst,
+                        None,
+                        true,
+                        true,
+                    )
                     .await
             })
             .unwrap_err();
@@ -419,7 +416,33 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_rejects_percentage_without_sample_without_publishing_config() {
+    fn test_dispatch_rejects_small_queue_state_changes_without_side_effects() {
+        for (mem_cap, updated_mem_cap) in [(0_u64, 64_u64), (64, 0)] {
+            let mut cfg = KvEngineConfig::default();
+            cfg.ia.segment_size = 1;
+            cfg.ia.mem_cap = mem_cap.into();
+            cfg.ia.disk_cap = 100_u64.into();
+            let (track, mut manager, ia_mgr) =
+                new_enabled_manager(cfg.clone(), mem_cap as i64, 100);
+
+            let mut updated = cfg.clone();
+            updated.ia.mem_cap = updated_mem_cap.into();
+            updated.ia.disk_cap = 200_u64.into();
+            updated.ia.cache_cap_to_total_data_size_ratio = 0.5;
+            updated.ia.cache_capacity_shrink_step = ReadableSize(1);
+            let err = manager.dispatch(cfg.diff(&updated)).unwrap_err();
+            assert!(err.to_string().contains("requires a restart"));
+            assert_eq!(*track.value(), cfg);
+            assert_eq!(ia_mgr.cache_queue_capacities(), (mem_cap as i64, 100));
+
+            // A later report must not apply any part of the rejected update.
+            ia_mgr.notify_total_data_size(10_000, 0, 0).unwrap();
+            assert_eq!(ia_mgr.cache_queue_capacities(), (mem_cap as i64, 100));
+        }
+    }
+
+    #[test]
+    fn test_dispatch_validates_percentage_without_disk_sample() {
         let mut cfg = KvEngineConfig::default();
         cfg.ia.segment_size = 1;
         cfg.ia.mem_cap = 64_u64.into();
@@ -428,19 +451,20 @@ mod tests {
 
         let mut updated = cfg.clone();
         updated.ia.mem_cap = 128_u64.into();
-        updated.ia.disk_cap = AbsoluteOrPercentSize::Percent(50.0);
+        updated.ia.disk_cap = AbsoluteOrPercentSize::Percent(0.0);
         let err = manager.dispatch(cfg.diff(&updated)).unwrap_err();
-        assert!(err.to_string().contains("has not been refreshed yet"));
+        assert!(err.to_string().contains("invalid ia.disk-cap"));
         assert_eq!(*track.value(), cfg);
-        ia_mgr.notify_total_data_size(10_000);
+        ia_mgr.notify_total_data_size(10_000, 0, 0).unwrap();
         assert_eq!(ia_mgr.cache_queue_capacities(), (64, 100));
 
-        // A memory-only update still succeeds without a physical disk sample.
-        updated.ia.disk_cap = cfg.ia.disk_cap;
+        // A valid percentage update is published without a disk sample.
+        updated.ia.disk_cap = AbsoluteOrPercentSize::Percent(50.0);
         manager.dispatch(cfg.diff(&updated)).unwrap();
-        ia_mgr.notify_total_data_size(10_000);
         assert_eq!(*track.value(), updated);
-        assert_eq!(ia_mgr.cache_queue_capacities(), (128, 100));
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 100));
+        ia_mgr.notify_total_data_size(10_000, 400, 400).unwrap();
+        assert_eq!(ia_mgr.cache_queue_capacities(), (128, 200));
     }
 
     #[test]
@@ -455,7 +479,7 @@ mod tests {
         let (track, mut manager, ia_mgr) =
             new_enabled_manager(cfg.clone(), 100 * MIB as i64, 10 * GIB as i64);
 
-        ia_mgr.notify_total_data_size(4 * GIB);
+        ia_mgr.notify_total_data_size(4 * GIB, 0, 0).unwrap();
         let mut updated = cfg.clone();
         updated.ia.mem_cap = (80 * MIB).into();
         updated.ia.disk_cap = (3 * GIB).into();
@@ -470,7 +494,7 @@ mod tests {
             (64 * MIB as i64, 4 * GIB as i64)
         );
 
-        ia_mgr.notify_total_data_size(4 * GIB);
+        ia_mgr.notify_total_data_size(4 * GIB, 0, 0).unwrap();
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
             (80 * MIB as i64, 3 * GIB as i64)
@@ -493,7 +517,7 @@ mod tests {
         manager.dispatch(cfg.diff(&updated)).unwrap();
         assert_eq!(track.value().ia.cache_cap_to_total_data_size_ratio, 0.0);
 
-        ia_mgr.notify_total_data_size(0);
+        ia_mgr.notify_total_data_size(0, 0, 0).unwrap();
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
             (100 * MIB as i64, 10 * GIB as i64)
@@ -511,7 +535,7 @@ mod tests {
         cfg.ia.cache_capacity_shrink_step = ReadableSize::gb(10);
         let (track, mut manager, ia_mgr) =
             new_enabled_manager(cfg.clone(), 100 * MIB as i64, 10 * GIB as i64);
-        ia_mgr.notify_total_data_size(4 * GIB);
+        ia_mgr.notify_total_data_size(4 * GIB, 0, 0).unwrap();
 
         let mut invalid = cfg.clone();
         invalid.ia.mem_cap = (80 * MIB).into();
@@ -530,7 +554,7 @@ mod tests {
 
         // The runtime ratio and max caps remain unchanged after validation
         // fails.
-        ia_mgr.notify_total_data_size(10 * GIB);
+        ia_mgr.notify_total_data_size(10 * GIB, 0, 0).unwrap();
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
             (100 * MIB as i64, 10 * GIB as i64)
@@ -548,7 +572,7 @@ mod tests {
         let (track, mut manager, ia_mgr) =
             new_enabled_manager(cfg.clone(), 5 * GIB as i64, 20 * GIB as i64);
 
-        ia_mgr.notify_total_data_size(100 * GIB);
+        ia_mgr.notify_total_data_size(100 * GIB, 0, 0).unwrap();
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
             (5 * GIB as i64, 20 * GIB as i64)
@@ -567,7 +591,7 @@ mod tests {
             (5 * GIB as i64, 20 * GIB as i64)
         );
 
-        ia_mgr.notify_total_data_size(100 * GIB);
+        ia_mgr.notify_total_data_size(100 * GIB, 0, 0).unwrap();
         assert_eq!(
             ia_mgr.cache_queue_capacities(),
             (9 * GIB as i64 / 2, 18 * GIB as i64)

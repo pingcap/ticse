@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{
@@ -30,7 +42,7 @@ use crate::{
         DEADLOCK_ERR_MSG, get_engine_hint, is_db_error_retryable,
         wait_tiflash_or_columnar_replicas_available,
     },
-    test_tidb::Switches,
+    test_tidb::{Switches, tidb_pool_options},
 };
 
 const COLUMNAR_DB_NAME: &str = "columnar_db";
@@ -218,7 +230,7 @@ pub(crate) async fn prepare_columnar(
     let params = tc.tidb.conn_params(tidb_idx);
 
     let conn_string = params.conn_string("test");
-    let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+    let pool = tidb_pool_options().connect(&conn_string).await.unwrap();
 
     info!("{} prepare columnar table", tag);
     let fulltext_index_spec = FulltextIndexSpec::new(enable_multi_column_fulltext_workload);
@@ -413,7 +425,7 @@ pub(crate) async fn run_columnar_workload(
     let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
     let params = tc.tidb.conn_params(tidb_idx);
     let conn_string = params.conn_string(COLUMNAR_DB_NAME);
-    let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+    let pool = tidb_pool_options().connect(&conn_string).await.unwrap();
 
     let mut handles = Vec::new();
 

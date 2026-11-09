@@ -123,6 +123,8 @@ Safety invariants.
 - A peer cannot be destroyed while dependents exist.
 - A split or merge proposal is rejected if metadata is known to be stale.
 - Local reads require the leader lease to be valid.
+- A peer re-syncs max ts from PD when it becomes leader and after commit merge.
+  Async-commit and 1PC prewrites are rejected until the sync finishes.
 
 Progress invariants.
 - Persisted ready numbers must be applied before apply resumes.
@@ -174,7 +176,6 @@ Each worker is single purpose and communicates through channels.
 Raft worker threads.
 - One main Raft worker (`RaftWorker`) runs the main loop.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
-- One idle Raft worker (`RaftIdleWorker`) handles idle peers with slow ticks.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
 - Aux workers only take work when the main worker is saturated and `raft_wb` is empty.
 - The main worker syncs with aux workers each loop to avoid races.
@@ -223,13 +224,16 @@ Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
 - Apply is CPU heavy and is parallelized across multiple threads.
 - IO batching improves throughput and reduces sync overhead.
-- Idle peers should not wake busy threads for heartbeats.
+- Cold peers avoid regular Raft ticks and use segmented low-frequency scheduling.
 
-Idle and cold peer criteria.
-- The idle worker remains available under every cold-region policy for
-  `Regular` and `TempRegular` peers. `Cold` peers stay in the main raft worker;
-  an idle peer that becomes `Cold` returns through the normal single-peer
-  wake-up path.
+Peer ownership and cold criteria.
+- All peers remain in the main worker's Store peer map. Main and auxiliary
+  workers process inboxes for every state; auxiliary work is synchronized
+  before Store messages. State transitions change tick scheduling without
+  transferring inbox ownership to another long-lived worker.
+- Store handlers that wake peers outside `PeerInbox` must also update regular
+  tick registration. Cold sweeps reconcile stale registrations when a peer is
+  already `Regular` or `TempRegular`, so progress obligations retain ticks.
 - `cold_region.policy` controls role eligibility only: `disabled` permits no
   peer, `enable-follower` permits followers, and `enabled` permits both leaders
   and followers.
@@ -276,7 +280,6 @@ Tick segmentation.
   region-id-hashed offset across their own intervals; interval changes
   recompute the offset without postponing an existing earlier deadline, while
   subsequent runs retain the regular cadence.
-- Idle peers use a slower tick interval to reduce overhead.
 - Large stores can enable deterministic startup batching based on a stable hash
   of `region_id`, then `mod startup_batch_count` (derived as
   `ceil(local_peer_count / startup_peer_per_batch)`).
@@ -312,7 +315,7 @@ Backpressure points.
 
 Fairness tradeoffs.
 - Larger batches increase throughput but can increase tail latency.
-- Idle peers are moved to the idle worker to avoid starving active peers.
+- Cold peers are excluded from regular tick batches.
 
 ## Message channels and queues
 rfstore uses typed channels to keep responsibilities clear.
@@ -338,7 +341,6 @@ Peer messages (`PeerMsg`).
 - Peer ticks and lifecycle events.
 - Apply results and post apply signals.
 - Change set preparation results and snapshot events.
-- Idle and wake up control for the idle worker.
 
 Apply messages (`ApplyMsg`).
 - Apply committed raft entries (`Apply`).
@@ -449,6 +451,18 @@ Bucket statistics.
 - Bucket metadata and stats are tracked per peer.
 - They are updated on apply and reported to PD by the leader.
 
+Per-peer memory.
+- A store can host tens of thousands of small keyspaces, one peer each, so
+  per-peer fixed cost and retained capacity dominate process memory.
+- Per-peer buffers and queues must not keep their high-water capacity: reused
+  encryption/decryption buffers are dropped after large entries, rarely used
+  change-set maps are freed once empty, and raft-rs inflight buffers are freed
+  on the maintenance tick.
+- Rarely set large fields are boxed to keep `PeerFsm` within its allocation
+  size class.
+- `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and
+  retained capacity after a write burst.
+
 ## Raft ready pipeline
 `Peer::handle_raft_ready` is the core raft loop entry point.
 It is called from the raft worker after processing peer inbox messages.
@@ -470,11 +484,6 @@ Why snapshots are gated.
 - Applying a snapshot clears metadata and truncates logs.
 - If dependents exist, they might still need the parent log for recovery.
 - The guard avoids destroying data needed by child peers.
-
-Idle worker behavior.
-- Idle peers bypass persist ready batching to avoid wakeups.
-- In idle mode, persist messages are sent directly by the raft worker.
-- This keeps idle peers idle while still making progress on heartbeats.
 
 ## Persistence pipeline (rfengine and IO worker)
 Persistence is split between the raft loop and the IO worker.
@@ -599,6 +608,11 @@ Preprocess for change sets.
 - Duplicated change sets are detected and skipped.
 - Ingest change sets check overlap (unless legacy ingest).
 - `kvengine::Engine::meta_committed` is invoked for bookkeeping.
+
+Legacy SST conversion consumes caller-supplied metadata and records. Validation
+failures must return through the proposal callback before a change set is
+proposed: the process panic hook terminates the node even for a worker-thread
+panic. See [`ingest.rs`](src/store/ingest.rs) for the conversion boundary.
 
 Meta persistence strategy.
 - Full metadata is stored under `KV_ENGINE_META_KEY` in rfengine.
@@ -950,6 +964,7 @@ Maintenance is handled via ticks to avoid polling overhead.
 Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
+- Frees idle raft-rs inflight buffers.
 - Triggers memtable switching when size thresholds are met.
 - Calls `check_gc_compaction` to request compaction if safe.
 - `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
@@ -1143,6 +1158,32 @@ PD tasks issued by rfstore.
 - Role change notifications.
 - Safe ts updates and sync region queries.
 
+GC state synchronization.
+- `raftstore.enable-watch-gc-states` is startup-only and defaults off; Starter
+  opts in. When enabled, one store-owned task publishes Watch updates in order.
+  All failures retry Watch, including unsupported-API errors, to avoid an
+  unexpected increase in PD load from full polling. With the flag off, the
+  original GetAll -> Legacy v1/v2 path remains intact.
+- Disconnection retains the readable cache. The first valid response, even an
+  empty one, clears historical entries before rebuilding the cache. Missing
+  scopes use zero until their states arrive; see kvengine's
+  [safe point rules](../kvengine/MAINTAINER_GUIDE.md#154-safe-point-integration).
+- Retries use exponential backoff with jitter. Failure history resets only after
+  an accepted stream has remained stable, including silent time, so short-lived
+  streams cannot repeatedly trigger full initial loads at the shortest delay.
+- Store shutdown synchronously releases the subscription and retry timer even
+  if the executor has stopped. An in-progress synchronous cache update can delay
+  shutdown. See the [Watch task](src/store/worker/gc_states.rs) for ownership and
+  retry details.
+
+Watch compatibility and limitations.
+- PD must support Watch before enabling the option. Before downgrading PD to a
+  version without Watch, disable the flag and restart CSE or roll CSE back first.
+  Switching Starter to full polling requires PD-load evaluation.
+- PD does not yet publish all keyspace lifecycle changes. Deleted/disabled
+  entries may stay cached, and new ordinary unified-GC keyspaces may remain at
+  zero until reconnection. Runtime GC-mode changes are unsupported.
+
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
@@ -1277,15 +1318,15 @@ Why drops are explicit.
 - Without a secondary WAL, all fail-fast targets share one probe thread. With
   a secondary WAL, both sync WAL dirs are probed serially on one WAL thread,
   while raft-data and kv targets share a second thread. Successful sync-WAL
-  persistence from either the main or idle Raft worker vetoes either WAL probe
-  because either writer can preserve availability.
+  persistence by the IO worker vetoes either WAL probe because successful
+  Raft writes preserve availability.
 - When kvengine local dirs live on mounts independent from rfengine, rfstore
   also probes those kv dirs separately with a write+sync pattern, and only
   accepts recent same-dir local publish progress as a veto.
 - Fail-fast target wiring is intentionally symmetric at the monitor boundary:
   each target carries a probe kind, probe dir, and an optional recent-progress
   veto timestamp. The timestamp source itself is still target-specific:
-  raft WAL uses successful main/idle Raft persistence, kv uses same-dir local
+  raft WAL uses successful IO-worker Raft persistence, kv uses same-dir local
   temp-file publish progress, and raft data uses successful async WAL sync.
 - A target cannot trigger fail-fast until its synthetic probe has succeeded at
   least once. Disabling and re-enabling the monitor clears that eligibility, so
@@ -1312,6 +1353,9 @@ Why this matters.
 ## Configuration knobs with rationale
 rfstore exposes many configuration fields via `Config`.
 This section focuses on fields with non obvious impact.
+Unknown configuration fields are ignored at normal startup. Strict
+`--config-check` and `cse-ctl materialize-config` reject unknown fields, so
+removed settings must be deleted from their input files.
 
 Raft timing and elections.
 - `raft_base_tick_interval` sets the base tick for all timers.
@@ -1336,15 +1380,15 @@ Worker pools and batching.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `raft_entry_max_size` defaults to 16 MiB and accepts values up to 128 MiB.
   Values above 16 MiB require the Crossbeam kvengine memtable. Raft workers
-  account for normal and custom proposals, including idle-peer inboxes, and do
-  not receive another message after the current batch exceeds its target.
-  `RaftCommand` caches its protobuf size when constructed because the same
-  message can be accounted by idle and main worker batching before proposal.
+  account for normal and custom proposals and do not receive another message
+  after the current batch exceeds its target. `RaftCommand` caches its protobuf
+  size when constructed for batch accounting.
 - Startup and online validation require `max(raft_entry_max_size,
   raft_max_size_per_msg) + 3 * raft_worker_max_batch_size <= 240 MiB`. The
-  three target-sized allowances cover idle-worker wake-up aggregation, main
-  Raft-worker aggregation, and IO-worker aggregation, leaving framing headroom
-  below rfengine's `WAL_BATCH_SIZE_LIMIT`.
+  main/aux and IO aggregation each have one batch-sized allowance. The former
+  idle-worker allowance remains extra headroom to preserve the accepted
+  configuration range. The bound also leaves framing headroom below rfengine's
+  `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 
 Metadata persistence.
@@ -1370,15 +1414,16 @@ Split and merge behavior.
   online configurable because the monitor re-reads the live config on each
   probe/check loop.
 
-Peer idling and cold regions.
+Cold regions.
 - `cold_region.policy` is `disabled`, `enable-follower`, or `enabled`.
   Online activation must proceed on every Store as
   `disabled -> enable-follower -> enabled`; direct enable is rejected.
   `enabled -> enable-follower` is allowed as preparation for a binary rollback,
   but `enable-follower -> disabled` is rejected. Wait more than ten minutes
-  after the downgrade propagates before replacing binaries. The tick structures
-  and idle worker remain available under all policies; policy changes do not
+  after the downgrade propagates before replacing binaries. Regular and cold
+  tick structures remain available under all policies; policy changes do not
   scan or wake peers in bulk.
+- With Cold disabled, peers keep normal base-interval ticks.
 - Other `cold_region` fields require restart. The defaults are a 24-hour
   `max_ts_threshold`, 10-minute `store_down_grace_period`, and five-minute
   nominal `region_heartbeat_interval`, and 30-minute nominal
@@ -1411,7 +1456,6 @@ Key rfstore specific metrics.
 - `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through
   the shared `tikv_util` response-construction metric.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
-- `rfstore_idle_peers_count` tracks idle peers.
 - `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.
 - `rfstore_cold_region_state_transitions_total` counts cold-region state
   transitions by destination `state` (`regular`, `temp_regular`, or `cold`).
@@ -1429,10 +1473,10 @@ Key rfstore specific metrics.
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
 - The storage-stats task runs once before the first store heartbeat and then
-  periodically. It samples IA paths and passes their physical disk total to
-  the manager before reporting IA size, rather than the global capacity limited
-  by store configuration. A failed refresh retains the last valid capacity and
-  still reports IA size. This report is the sole runtime path that reconciles
+  periodically. It samples IA paths and passes their physical total, available
+  bytes, and IA data size into one manager call, rather than using the global
+  capacity limited by store configuration. A failed sample skips IA capacity
+  reconciliation, preserving the live caps. This report is the sole runtime path that reconciles
   desired IA cache settings into live queue caps. Dynamic-capacity mode uses
   the reported IA size and configured ratio; fixed-capacity mode targets the
   configured memory and disk capacities.
@@ -1457,7 +1501,6 @@ Slow log signals.
   kvengine local dirs.
 
 How to use these metrics.
-- A high idle peer count with low throughput can be normal.
 - Repeated slow raft ready logs often indicate expensive preprocessing or IO backpressure.
 - Spikes in lock cache metrics can hint at transaction or lock cleanup issues.
 - Repeated fail-fast veto logs mean the direct disk probe looks bad but recent

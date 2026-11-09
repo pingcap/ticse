@@ -25,7 +25,6 @@ use grpcio::{
 use grpcio_health::create_health;
 use health_controller::HealthController;
 use hyper::Error as HttpError;
-use kvproto::tikvpb::*;
 use openssl::error::ErrorStack as OpenSslError;
 use pd_client::Error as PdError;
 use protobuf::ProtobufError;
@@ -35,9 +34,13 @@ use thiserror::Error;
 use tikv::{
     coprocessor::Endpoint,
     read_pool::ReadPool,
+    rpc_worker_pool::RpcWorkerPoolHandle,
     server::{
-        Config, Proxy, config::GrpcCompressionType, load_statistics::*,
-        metrics::SERVER_INFO_GAUGE_VEC, resolve::StoreAddrResolver,
+        Config, Proxy,
+        config::{GrpcCompressionType, RpcWorkerSwitches, TxnProtocolAdmissionConfig},
+        load_statistics::*,
+        metrics::SERVER_INFO_GAUGE_VEC,
+        resolve::StoreAddrResolver,
     },
     storage::{
         Error as StorageError, Storage, kv::Error as EngineError, lock_manager::LockManager,
@@ -152,7 +155,6 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     local_addr: SocketAddr,
     // Transport.
     trans: ServerTransport<T, S>,
-    trans_idle: ServerTransport<T, S>,
     _raft_router: T,
 
     // Currently load statistics is done in the thread.
@@ -162,6 +164,8 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     debug_thread_pool: Arc<Runtime>,
     scheduler_runtime: Option<ScalableTokioRuntime>,
     health_controller: HealthController,
+    txn_protocol_admission: TxnProtocolAdmissionConfig,
+    rpc_worker_switches: RpcWorkerSwitches,
     timer: Handle,
 }
 
@@ -205,6 +209,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             Some(cfg.value().health_feedback_interval.0)
         };
         let proxy = Proxy::new(security_mgr.clone(), &env, Arc::new(cfg.value().clone()));
+        let txn_protocol_admission =
+            TxnProtocolAdmissionConfig::new(cfg.value().enable_txn_protocol_admission);
+        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.value().rpc_worker);
+        let rpc_worker_pool = RpcWorkerPoolHandle::new(read_pool.handle());
         let kv_service = KvService::new(
             store_id,
             storage,
@@ -216,6 +224,9 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             check_leader_scheduler,
             health_controller.clone(),
             health_feedback_interval,
+            txn_protocol_admission.clone(),
+            rpc_worker_pool,
+            rpc_worker_switches.clone(),
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
@@ -254,9 +265,9 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         }
         let channel_args = channel_builder.build_args();
         let builder = {
-            let mut sb = ServerBuilder::new(Arc::clone(&env))
-                .channel_args(channel_args)
-                .register_service(create_tikv(kv_service))
+            let mut sb = ServerBuilder::new(Arc::clone(&env)).channel_args(channel_args);
+            sb = kv_service
+                .register_services(sb)
                 .register_service(create_health(health_controller.get_grpc_health_service()));
             sb = security_mgr.bind(sb, &ip, addr.port());
             Either::Left(sb)
@@ -270,11 +281,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             raft_router.clone(),
             grpc_thread_load.clone(),
         );
-        let raft_client = RaftClient::new(conn_builder.clone());
+        let raft_client = RaftClient::new(conn_builder);
         let trans = ServerTransport::new(raft_client);
-
-        let raft_idle_client = RaftClient::new(conn_builder);
-        let trans_idle = ServerTransport::new(raft_idle_client);
 
         let svr = Server {
             env: Arc::clone(&env),
@@ -282,7 +290,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             grpc_mem_quota: mem_quota,
             local_addr: addr,
             trans,
-            trans_idle,
             _raft_router: raft_router,
             stats_pool,
             grpc_thread_load,
@@ -290,6 +297,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             debug_thread_pool,
             scheduler_runtime,
             health_controller,
+            txn_protocol_admission,
+            rpc_worker_switches,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
 
@@ -304,16 +313,20 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         self.trans.clone()
     }
 
-    pub fn transport_idle(&self) -> ServerTransport<T, S> {
-        self.trans_idle.clone()
-    }
-
     pub fn env(&self) -> Arc<Environment> {
         self.env.clone()
     }
 
     pub fn get_grpc_mem_quota(&self) -> &ResourceQuota {
         &self.grpc_mem_quota
+    }
+
+    pub fn txn_protocol_admission_config(&self) -> TxnProtocolAdmissionConfig {
+        self.txn_protocol_admission.clone()
+    }
+
+    pub fn rpc_worker_switches(&self) -> RpcWorkerSwitches {
+        self.rpc_worker_switches.clone()
     }
 
     /// Register a gRPC service.
@@ -397,9 +410,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         if let Some(pool) = self.stats_pool.take() {
             pool.shutdown_background();
         }
-        if let Some(read_pool) = self.read_pool.take() {
-            read_pool.shutdown();
-        }
+        drop(self.read_pool.take());
         if let Some(mut runtime) = self.scheduler_runtime.take() {
             runtime.shutdown();
         }

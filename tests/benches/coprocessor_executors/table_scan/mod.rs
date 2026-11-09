@@ -21,6 +21,7 @@ use tikv::{
     coprocessor::dag::TikvStorage,
     storage::{
         PrewriteResult, Statistics, Storage, TestStorageBuilder, TxnStatus,
+        config::StorageRuntimeConfig,
         lock_manager::MockLockManager,
         txn::{CloudStore, commands},
     },
@@ -245,7 +246,7 @@ fn build_kvengine_executor(
         TsSet::default(),
         false,
         false,
-        Default::default(),
+        StorageRuntimeConfig::default(),
     );
     let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
         black_box(TikvStorage::new(store, false)),
@@ -253,7 +254,6 @@ fn build_kvengine_executor(
         black_box(table_scan),
         black_box(ranges.to_vec()),
         Some(kvengine_snap),
-        None,
         true,
         ScanRescheduleOptions::default(),
     )

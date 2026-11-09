@@ -12,6 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use dyn_clone::DynClone;
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableSize};
 
 use self::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
@@ -84,7 +85,13 @@ pub struct Options {
 
     pub allow_fallback_local: bool,
 
-    pub blob_table_gc_ratio: f64,
+    /// Blob garbage is reclaimed only by a major compaction, which rewrites
+    /// every SST and blob table of the shard. It is triggered when the garbage
+    /// reaches `blob_gc_min_garbage_size` bytes and `blob_gc_garbage_ratio` of
+    /// the shard's SST plus blob bytes, so that a small blob table cannot pull
+    /// a rewrite of a shard whose data is mostly inline.
+    pub blob_gc_garbage_ratio: f64,
+    pub blob_gc_min_garbage_size: u64,
 
     pub blob_prefetch_size: usize,
 
@@ -95,6 +102,10 @@ pub struct Options {
 
     /// Start try to get gc safe point from gc v2 cache.
     pub enable_safe_point_v2: bool,
+
+    /// Selects the Watch GC cache at startup instead of complete polling
+    /// snapshots.
+    pub enable_watch_gc_states: bool,
 
     /// Block keyspace gc safe point back to gc v1.
     pub disable_safe_point_fallback_v1: bool,
@@ -129,7 +140,8 @@ pub struct Options {
 
     pub txn_file_worker_pool_size: usize,
 
-    /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    /// Enable IA by setting `ia.disk_cap > 0`. Set `ia.mem_cap` to 0 to disable
+    /// the small queue while keeping the disk cache enabled.
     pub ia: IaConfig,
 
     /// Ignore columnar table load and ingest when start kvengine. This is used
@@ -144,9 +156,11 @@ pub struct Options {
     /// Enable gc lock & extra cf.
     pub gc_lock_extra_cf: bool,
 
-    /// Threshold of low available space. Reject some requests when available
-    /// space is lower than this.
-    pub low_space_threshold: u64,
+    /// Low-space threshold, evaluated against the latest disk capacity and
+    /// capped by `low_space_threshold_max` for ingest and restore admission.
+    pub low_space_threshold: AbsoluteOrPercentSize,
+    /// Absolute upper bound on the ingest and restore low-space threshold.
+    pub low_space_threshold_max: ReadableSize,
 
     /// File TTL in seconds for idle file expiration.
     pub file_ttl: u64,
@@ -172,11 +186,15 @@ impl Default for Options {
             max_mem_table_size: 96 << 20,
             enable_crossbeam_memtable: true,
             allow_fallback_local: true,
-            blob_table_gc_ratio: 0.5,
+            // Reclaiming 30% of the shard costs about 2.3 bytes written per
+            // byte freed, in line with the old-data major compaction trigger.
+            blob_gc_garbage_ratio: 0.3,
+            blob_gc_min_garbage_size: 64 << 20,
             blob_prefetch_size: 256 * 1024,
             max_del_range_delay: Duration::from_secs(3600),
             for_restore: false,
             enable_safe_point_v2: false,
+            enable_watch_gc_states: false,
             disable_safe_point_fallback_v1: false,
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
@@ -196,13 +214,14 @@ impl Default for Options {
             file_gc_compaction_allow_l3: AtomicBool::new(false),
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
-            ia: Default::default(),
+            ia: IaConfig::disabled(),
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             build_fts_index: AtomicBool::new(false),
             read_columnar: false,
             gc_lock_extra_cf: true,
-            low_space_threshold: 0,
+            low_space_threshold: AbsoluteOrPercentSize::default(),
+            low_space_threshold_max: ReadableSize::gb(200),
             file_ttl: 1800, // 30 minutes
         }
     }

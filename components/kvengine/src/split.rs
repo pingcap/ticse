@@ -23,7 +23,10 @@ use slog_global::info;
 
 use crate::{
     table::{
-        BoundedDataSet, DataBound, InnerKey, SnapVersion, columnar::ColumnarLevels, fts::FtsLevels,
+        BoundedDataSet, DataBound, InnerKey, SnapVersion,
+        blobtable::{BlobTables, check_blob_id_map_merge, merge_blob_id_maps},
+        columnar::ColumnarLevels,
+        fts::FtsLevels,
         vector_index::VectorIndexes,
     },
     table_id::{
@@ -172,10 +175,15 @@ impl Engine {
                     }
                 }
             }
-            let mut new_blob_tbl_map = HashMap::new();
-            for blob_tbl in old_data.blob_tbl_map.values() {
+            let mut new_blob_tbl_map = BlobTables {
+                files: HashMap::new(),
+                id_map: old_data.blob_tbl_map.id_map.clone(),
+            };
+            for blob_tbl in old_data.blob_tbl_map.files.values() {
                 if new_shard.overlap_bound(blob_tbl.data_bound()) {
-                    new_blob_tbl_map.insert(blob_tbl.id(), blob_tbl.clone());
+                    new_blob_tbl_map
+                        .files
+                        .insert(blob_tbl.id(), blob_tbl.clone());
                 }
             }
             let mut new_cfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
@@ -241,6 +249,7 @@ impl Engine {
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
+            new_blob_tbl_map.retain_id_map();
             builder.set_blob_tbls(new_blob_tbl_map);
             builder.set_cfs(new_cfs);
             builder.set_unloaded_tbls(old_data.unloaded_tbls.clone());
@@ -323,15 +332,31 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        if !has_consistent_tracked_fts_indexes(
-            source_shard.get_data().fts_levels.tracked_indexes_ref(),
-            target_shard.get_data().fts_levels.tracked_indexes_ref(),
-            source_shard.data_bound(),
-            target_shard.data_bound(),
-        ) {
+        let (clear_source, clear_target) =
+            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
+        if !clear_source
+            && !clear_target
+            && !has_consistent_tracked_fts_indexes(
+                source_shard.get_data().fts_levels.tracked_indexes_ref(),
+                target_shard.get_data().fts_levels.tracked_indexes_ref(),
+                source_shard.data_bound(),
+                target_shard.data_bound(),
+            )
+        {
             return Err(Error::CheckMerge(
                 "source and target have inconsistent FTS indexes".to_string(),
             ));
+        }
+        if !clear_source && !clear_target {
+            let source_data = source_shard.get_data();
+            let target_data = target_shard.get_data();
+            check_blob_id_map_merge(
+                &target_data.blob_tbl_map.id_map,
+                target_data.blob_tbl_map.files.keys().copied(),
+                &source_data.blob_tbl_map.id_map,
+                source_data.blob_tbl_map.files.keys().copied(),
+            )
+            .map_err(|err| Error::CheckMerge(err.to_string()))?;
         }
         let target_sc_spec =
             StorageClassSpec::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
@@ -381,8 +406,6 @@ impl Engine {
             source_sc_spec.is_specified() || target_sc_spec.is_specified()
         };
 
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
         let shard_is_empty = |shard: &Shard| -> bool {
             shard.is_empty()
                 || shard.get_del_prefixes().cover_full_keyspace(
@@ -502,13 +525,17 @@ impl Engine {
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
         // TODO: Do we need to merge pending operations here?
-        new_shard.range.outer_start = min(
-            old_shard.outer_start.clone(),
-            source_snap.outer_start.clone().into(),
-        );
-        new_shard.range.outer_end = max(
-            old_shard.outer_end.clone(),
-            source_snap.outer_end.clone().into(),
+        // Rebuild the range instead of updating bounds in place, so the cached
+        // `keyspace_id` follows the merged `outer_start`.
+        new_shard.range = ShardRange::from_bytes(
+            min(
+                old_shard.outer_start.clone(),
+                source_snap.outer_start.clone().into(),
+            ),
+            max(
+                old_shard.outer_end.clone(),
+                source_snap.outer_end.clone().into(),
+            ),
         );
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
@@ -556,8 +583,9 @@ impl Engine {
             let new_snap_version = max(old_data.persisted_version, source_snap_version);
             let mem_tbls = old_data.mem_tbls.clone();
             let mut blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
+            merge_blob_id_maps(&mut blob_tbl_map.id_map, &source_snap.blob_id_map)?;
             for v in source.blob_tables.values() {
-                blob_tbl_map.insert(v.id(), v.clone());
+                blob_tbl_map.files.insert(v.id(), v.clone());
             }
             let mut l0_tbls = old_data.l0_tbls.clone();
             for l0 in source.l0_tables.values() {

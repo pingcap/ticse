@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashMap,
@@ -322,6 +334,7 @@ const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(60);
 const IA_DFS_CONCURRENCY_DEF: usize = 512;
 const IA_DFS_KEYSPACE_CONCURRENCY_DEF: usize = 192;
 const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
+const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10;
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
 const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
 const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
@@ -343,11 +356,11 @@ pub enum IaCapacity {
         main_queue: QueueOptions,
     },
     MemoryCap(AbsoluteOrPercentSize),
-    /// Small queue in memory & main queue in disk.
+    /// Small queue in memory and a configured main-queue target.
     MemoryAndDiskCap(
         AbsoluteOrPercentSize, // mem_cap
         Vec<PathBuf>,          // local_dirs
-        AbsoluteOrPercentSize, // disk_cap
+        AbsoluteOrPercentSize, // main_queue_cap
     ),
 }
 
@@ -541,8 +554,36 @@ impl IaManagerOptionsBuilder {
             ));
         }
 
+        let (mem_cap, disk_cap, main_store_paths) = match self.capacity.take().unwrap_or_default() {
+            IaCapacity::Manual {
+                small_queue,
+                main_queue,
+            } => {
+                assert!(
+                    small_queue.paths.is_empty(),
+                    "small queue must be in memory"
+                );
+                (
+                    small_queue.cap,
+                    (main_queue.cap as u64).into(),
+                    main_queue.paths,
+                )
+            }
+            IaCapacity::MemoryCap(cap) => {
+                let total = cap.as_memory_size() as i64;
+                let small = total / MAIN_QUEUE_CAPACITY_FACTOR;
+                (small, ((total - small) as u64).into(), vec![])
+            }
+            IaCapacity::MemoryAndDiskCap(mem_cap, paths, disk_cap) => {
+                (mem_cap.as_memory_size() as i64, disk_cap, paths)
+            }
+        };
         let options = IaManagerOptions {
-            capacity: self.capacity.take().unwrap_or_default(),
+            bounded_memory_store: false,
+            memory_limiter: None,
+            mem_cap: mem_cap.into(),
+            disk_cap: disk_cap.into(),
+            main_store_paths,
             segment_size,
             freq_update_interval,
             dfs_concurrency,
@@ -550,8 +591,8 @@ impl IaManagerOptionsBuilder {
             fd_cache_capacity,
             table_meta_mtime_interval,
             dynamic_capacity: self.dynamic_capacity,
-            cache_cap_to_total_data_size_ratio,
-            cache_capacity_shrink_step,
+            cache_cap_to_total_data_size_ratio: cache_cap_to_total_data_size_ratio.into(),
+            cache_capacity_shrink_step: cache_capacity_shrink_step.into(),
             disable_sync_read: self.disable_sync_read,
             sync_read_concurrency: self
                 .sync_read_concurrency
@@ -574,14 +615,28 @@ impl IaManagerOptionsBuilder {
     }
 }
 
-/// The config of IA (Infrequent Access) which use memory for small queue and
-/// disk for main queue.
+/// The config of IA (Infrequent Access). The worker selects the disk or memory
+/// main-queue target according to its configured segment-store backend.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
+    /// Small-queue capacity. Zero bypasses the small queue; remote reads still
+    /// reserve temporary memory before entering the main queue.
+    /// Switching between zero and nonzero requires a restart.
     pub mem_cap: AbsoluteOrPercentSize,
+    /// Main-queue capacity for disk-backed IA. Percentages use the filesystem
+    /// total; ready dynamic managers subtract estimated non-IA usage from
+    /// that budget. Ignored by memory-backed IA.
     pub disk_cap: AbsoluteOrPercentSize,
+    /// Main-queue capacity target for memory-backed IA. Percentages use the
+    /// process/container memory limit, so the same setting follows worker
+    /// resizing. The effective capacity can be smaller because the shared
+    /// memory budget also covers the small queue, block and metadata caches,
+    /// in-flight reads, and retained backing; in particular, it is capped by
+    /// `retention_limit - mem-cap`. Ignored by disk-backed IA.
+    #[online_config(skip)]
+    pub memory_main_queue_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub segment_size: i64,
     #[online_config(skip)]
@@ -595,8 +650,8 @@ pub struct IaConfig {
     #[online_config(skip)]
     pub table_meta_mtime_interval: ReadableDuration,
     /// Whether periodic IA data-size reports dynamically adjust queue
-    /// capacities. When disabled, the configured memory and disk capacities
-    /// are the queue-capacity targets.
+    /// capacities. When disabled, the configured small and main capacities are
+    /// the queue-capacity targets.
     #[online_config(skip)]
     pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
@@ -624,8 +679,9 @@ pub struct IaConfig {
 impl Default for IaConfig {
     fn default() -> Self {
         Self {
-            mem_cap: Default::default(),
-            disk_cap: Default::default(),
+            mem_cap: AbsoluteOrPercentSize::Percent(15.0),
+            disk_cap: AbsoluteOrPercentSize::Percent(90.0),
+            memory_main_queue_cap: AbsoluteOrPercentSize::Percent(100.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
@@ -651,7 +707,15 @@ impl Default for IaConfig {
 
 impl IaConfig {
     pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
-        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
+        self.to_manager_options_with_main_queue_cap(data_paths, self.disk_cap)
+    }
+
+    pub fn to_manager_options_with_main_queue_cap(
+        &self,
+        data_paths: Vec<PathBuf>,
+        main_queue_cap: AbsoluteOrPercentSize,
+    ) -> Result<IaManagerOptions> {
+        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, main_queue_cap);
         let sync_read_concurrency = if self.disable_sync_read {
             0
         } else {
@@ -687,6 +751,7 @@ impl IaConfig {
         Self {
             mem_cap: 0.into(),
             disk_cap: 0.into(),
+            memory_main_queue_cap: 0.into(),
             ..Default::default()
         }
     }
@@ -816,15 +881,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_capacity_builder_preserves_raw_limits_without_creating_paths() {
+    fn test_capacity_builder_resolves_memory_and_preserves_disk_percentage_without_io() {
         let options = IaManagerOptionsBuilder::default()
             .capacity(IaCapacity::MemoryCap(AbsoluteOrPercentSize::Percent(20.0)))
             .build()
             .unwrap();
-        let IaCapacity::MemoryCap(mem_cap) = options.capacity else {
-            panic!("memory-only capacity changed during build");
-        };
-        assert_eq!(mem_cap, AbsoluteOrPercentSize::Percent(20.0));
+        let total = AbsoluteOrPercentSize::Percent(20.0).as_memory_size() as i64;
+        assert_eq!(options.mem_cap.load(), total / MAIN_QUEUE_CAPACITY_FACTOR);
+        assert_eq!(
+            options.disk_cap.load(),
+            ((total - options.mem_cap.load()) as u64).into()
+        );
+        assert!(options.main_store_paths.is_empty());
 
         let temp_dir = TempDir::new().unwrap();
         let segment_path = temp_dir.path().join("missing/segments");
@@ -836,12 +904,15 @@ mod tests {
             ))
             .build()
             .unwrap();
-        let IaCapacity::MemoryAndDiskCap(mem_cap, paths, disk_cap) = options.capacity else {
-            panic!("disk capacity changed during build");
-        };
-        assert_eq!(mem_cap, AbsoluteOrPercentSize::Percent(10.0));
-        assert_eq!(disk_cap, AbsoluteOrPercentSize::Percent(50.0));
-        assert_eq!(paths, vec![segment_path.clone()]);
+        assert_eq!(
+            options.mem_cap.load(),
+            AbsoluteOrPercentSize::Percent(10.0).as_memory_size() as i64
+        );
+        assert_eq!(
+            options.disk_cap.load(),
+            AbsoluteOrPercentSize::Percent(50.0)
+        );
+        assert_eq!(options.main_store_paths, vec![segment_path.clone()]);
         assert!(!segment_path.exists());
     }
 
@@ -859,7 +930,7 @@ mod tests {
             IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF
         );
         assert_eq!(
-            options.cache_capacity_shrink_step,
+            options.cache_capacity_shrink_step.load(),
             IA_CACHE_CAPACITY_SHRINK_STEP_DEF
         );
         assert_eq!(

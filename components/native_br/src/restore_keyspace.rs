@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     borrow::Cow,
@@ -23,7 +35,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
-    ToEncryptionState, master_key_encryption_context,
+    ToEncryptionState, master_key_encryption_context, validate_data_key_ciphertexts,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -538,19 +550,17 @@ pub fn restore_keyspace_with_cfg(
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
-    let load_keyspace_id = |name: &str| {
-        pd_client
-            .load_keyspace(name.to_owned())
-            .map(|keyspace| keyspace.get_id())
-    };
-
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
-    let keyspace_id = load_keyspace_id(keyspace_name)?;
+    let keyspace_id = runtime
+        .block_on(pd_control.get_keyspace_by_name(keyspace_name))?
+        .id;
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
     let target_keyspace_id = if keyspace_name != target_keyspace_name {
-        let target_id = load_keyspace_id(target_keyspace_name)?;
+        let target_id = runtime
+            .block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?
+            .id;
         step!("Target keyspace name {target_keyspace_name}'s id is {target_id}");
         target_id
     } else {
@@ -725,7 +735,7 @@ async fn patch_target_keyspace_encryption_config(
 }
 
 /// Republishes source encryption metadata under a newer file ID without
-/// changing its key lineage or key material.
+/// changing its key material.
 fn regenerate_encryption_meta(
     source_meta: &pb::EncryptionMeta,
     new_file_id: u64,
@@ -739,10 +749,11 @@ fn regenerate_encryption_meta(
             current.get_file_id()
         )));
     }
+    let previous_current = current.clone();
 
-    // This republishes the same encryption epoch; it is not a key rotation.
-    // Keep the source keyspace ID and all key material unchanged so retries can
-    // safely publish another, newer copy without introducing a new data key.
+    // Keep the source keyspace ID and all key material unchanged while
+    // recording the previous publication in history.
+    meta.mut_history().push(previous_current);
     meta.mut_current().set_file_id(new_file_id);
     Ok(meta)
 }
@@ -759,7 +770,7 @@ fn sync_target_keyspace_encryption_config(
     let is_in_place = cluster.source_cluster_id == pd_client.get_cluster_id()?
         && cluster.keyspace_id == cluster.target_keyspace_id;
     let sync_policy = TargetEncryptionConfigSync::for_restore(is_in_place);
-    if !sync_policy.should_patch(exported_encryption_meta.as_deref()) {
+    if !sync_policy.should_patch(exported_encryption_meta) {
         info!(
             "skip patching target keyspace encryption config because in-place restore has no exported ENCRYPTION_META_KEY";
             "source_keyspace_id" => cluster.keyspace_id,
@@ -772,7 +783,7 @@ fn sync_target_keyspace_encryption_config(
         pd_client,
         cluster.keyspace_id,
         cluster.target_keyspace_id,
-        exported_encryption_meta.as_deref(),
+        exported_encryption_meta,
         has_exported_encryption_key,
     ))?;
     step!(
@@ -2311,8 +2322,7 @@ pub struct BackupCluster {
     // Derived metadata retention decided from source file IDs before truncate_ts
     // rewrites create new files.
     derived_metadata_retention: Option<HashMap<u64, DerivedMetadataRetention>>,
-    // Source encryption meta republished with a target-PD file ID when the
-    // restore is not same-cluster in-place.
+    // Final encryption meta to install on target shards.
     restore_encryption_meta: Option<Vec<u8>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
@@ -5042,7 +5052,7 @@ impl BackupCluster {
             let encryption_meta = self.get_restore_encryption_meta();
             let encryption_key = self.get_keyspace_exported_encryption_key();
             if let Some(encryption_meta) = encryption_meta {
-                meta.set_property(ENCRYPTION_META_KEY, encryption_meta.as_slice());
+                meta.set_property(ENCRYPTION_META_KEY, encryption_meta);
             } else if let Some(encryption_key) = encryption_key {
                 meta.set_property(ENCRYPTION_KEY, encryption_key.as_slice());
             }
@@ -5050,6 +5060,39 @@ impl BackupCluster {
                 kvengine::util::PropertiesHelper::new_from_shard_meta(&meta);
             properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
             for shard in &shards {
+                if !meta.blob_id_map.is_empty() || !shard.meta.blob_id_map.is_empty() {
+                    let retained_blob_files: HashSet<_> = shard
+                        .meta
+                        .all_files()
+                        .iter()
+                        .filter(|(_, fm)| {
+                            fm.file_type == FileType::Blob && meta.overlap_bound(fm.data_bound())
+                        })
+                        .map(|(&id, _)| id)
+                        .collect();
+                    let retained_map = shard
+                        .meta
+                        .blob_id_map
+                        .iter()
+                        .filter(|(_, id)| retained_blob_files.contains(id))
+                        .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
+                        .collect();
+                    kvengine::table::blobtable::check_blob_id_map_merge(
+                        &meta.blob_id_map,
+                        meta.all_files()
+                            .iter()
+                            .filter(|(_, fm)| fm.file_type == FileType::Blob)
+                            .map(|(&id, _)| id),
+                        &retained_map,
+                        retained_blob_files.iter().copied(),
+                    )
+                    .map_err(|err| Error::Incompatible(err.to_string()))?;
+                    kvengine::table::blobtable::merge_blob_id_maps(
+                        &mut meta.blob_id_map,
+                        &retained_map,
+                    )
+                    .map_err(|err| Error::Incompatible(err.to_string()))?;
+                }
                 let mut all_l0_ssts: HashSet<u64> = HashSet::default();
                 for (&file_id, file_meta) in shard.meta.all_files() {
                     if file_meta.is_vector_index_file()
@@ -5126,6 +5169,14 @@ impl BackupCluster {
                 self.truncate_ts,
             );
 
+            kvengine::table::blobtable::validate_blob_id_map(
+                &meta.blob_id_map,
+                meta.all_files()
+                    .iter()
+                    .filter(|(_, fm)| fm.file_type == FileType::Blob)
+                    .map(|(&id, _)| id),
+            )
+            .map_err(|err| Error::Incompatible(err.to_string()))?;
             properties_helper.build_to_shard_meta(&mut meta);
             target_shards.push(meta);
         }
@@ -5247,13 +5298,54 @@ impl BackupCluster {
             .map(|bytes| bytes.to_vec())
     }
 
-    fn get_restore_encryption_meta(&self) -> Option<Vec<u8>> {
-        self.restore_encryption_meta.clone().or_else(|| {
-            self.get_sorted_shard(0)
-                .meta
-                .get_property(ENCRYPTION_META_KEY)
-                .map(|bytes| bytes.to_vec())
-        })
+    fn get_restore_encryption_meta(&self) -> Option<&[u8]> {
+        self.restore_encryption_meta.as_deref()
+    }
+
+    fn select_source_encryption_meta(&self) -> Result<Option<pb::EncryptionMeta>> {
+        let mut candidate: Option<pb::EncryptionMeta> = None;
+        for bytes in self
+            .shards
+            .values()
+            .filter_map(|shard| shard.meta.get_property(ENCRYPTION_META_KEY))
+        {
+            let meta = Self::parse_source_encryption_meta(&bytes)?;
+            let is_newer = match candidate.as_ref() {
+                Some(candidate) => {
+                    meta.get_current().get_file_id() > candidate.get_current().get_file_id()
+                }
+                None => true,
+            };
+            if is_newer {
+                candidate = Some(meta);
+            }
+        }
+
+        if let Some(candidate) = candidate.as_ref() {
+            for bytes in self
+                .shards
+                .values()
+                .filter_map(|shard| shard.meta.get_property(ENCRYPTION_META_KEY))
+            {
+                let meta = Self::parse_source_encryption_meta(&bytes)?;
+                validate_data_key_ciphertexts(&meta, candidate).map_err(|err| {
+                    Error::Incompatible(format!(
+                        "keyspace {} has incompatible source encryption metas: {}",
+                        self.keyspace_id, err
+                    ))
+                })?;
+            }
+        }
+
+        Ok(candidate)
+    }
+
+    fn parse_source_encryption_meta(bytes: &[u8]) -> Result<pb::EncryptionMeta> {
+        let mut meta = pb::EncryptionMeta::default();
+        meta.merge_from_bytes(bytes).map_err(|err| {
+            Error::Incompatible(format!("failed to parse source encryption meta: {err}"))
+        })?;
+        Ok(meta)
     }
 
     fn prepare_restore_encryption_meta(&mut self, runtime: &Runtime) -> Result<()> {
@@ -5261,29 +5353,23 @@ impl BackupCluster {
             return Ok(());
         }
 
-        let target_cluster_id = self.pd_client.get_cluster_id()?;
-        if self.source_cluster_id == target_cluster_id && self.is_inplace_restore() {
-            return Ok(());
-        }
-
-        let source_meta = self
-            .get_restore_encryption_meta()
-            .map(|bytes| protobuf::parse_from_bytes(bytes.as_slice()))
-            .transpose()
-            .map_err(|err| {
-                Error::Other(box_err!(
-                    "failed to parse exported ENCRYPTION_META_KEY: {}",
-                    err
-                ))
-            })?;
-        let Some(source_meta) = source_meta else {
+        let Some(source_meta) = self.select_source_encryption_meta()? else {
             return Ok(());
         };
-        self.restore_encryption_meta = Some(self.generate_restore_encryption_meta(
-            runtime,
-            &source_meta,
-            target_cluster_id,
-        )?);
+
+        let target_cluster_id = self.pd_client.get_cluster_id()?;
+        let restore_meta =
+            if self.source_cluster_id == target_cluster_id && self.is_inplace_restore() {
+                source_meta.write_to_bytes().map_err(|err| {
+                    Error::Incompatible(format!(
+                        "failed to encode keyspace {} source encryption meta: {}",
+                        self.keyspace_id, err
+                    ))
+                })?
+            } else {
+                self.generate_restore_encryption_meta(runtime, &source_meta, target_cluster_id)?
+            };
+        self.restore_encryption_meta = Some(restore_meta);
         Ok(())
     }
 
@@ -7043,6 +7129,80 @@ mod tests {
     }
 
     #[test]
+    fn test_restore_selects_latest_compatible_encryption_meta() {
+        let (_dir, mut cluster) = new_full_range_test_cluster("restore-encryption-meta");
+        let old_meta = new_test_encryption_meta(1, 100, 7);
+        let mut latest_meta = new_test_encryption_meta(2, 200, 8);
+        latest_meta
+            .mut_history()
+            .push(old_meta.get_current().clone());
+        latest_meta
+            .mut_data_keys()
+            .insert(7, old_meta.get_data_keys()[&7].clone());
+        latest_meta
+            .mut_master_key()
+            .set_cmek_id("replacement-cmek".to_owned());
+
+        for (region_id, encryption_meta) in
+            [(1, None), (2, Some(&old_meta)), (3, Some(&latest_meta))]
+        {
+            let mut shard = BackupShard {
+                region_id,
+                ..Default::default()
+            };
+            if let Some(encryption_meta) = encryption_meta {
+                shard.meta.set_property(
+                    ENCRYPTION_META_KEY,
+                    &encryption_meta.write_to_bytes().unwrap(),
+                );
+            }
+            cluster.shards.insert(region_id, shard);
+        }
+
+        let selected = cluster.select_source_encryption_meta().unwrap().unwrap();
+        assert_eq!(selected, latest_meta);
+        assert_eq!(selected.get_data_keys().len(), 2);
+    }
+
+    #[test]
+    fn test_restore_rejects_incompatible_encryption_metas() {
+        let (_dir, mut cluster) = new_full_range_test_cluster("incompatible-encryption-meta");
+        let old_meta = new_test_encryption_meta(1, 100, 7);
+        let mut latest_meta = new_test_encryption_meta(2, 200, 8);
+        latest_meta
+            .mut_data_keys()
+            .insert(7, old_meta.get_data_keys()[&7].clone());
+        latest_meta
+            .mut_data_keys()
+            .get_mut(&7)
+            .unwrap()
+            .set_ciphertext(vec![cloud_encryption::KEY_TYPE_AES_256_CTR, 9, 9, 9]);
+
+        for (region_id, encryption_meta) in [(1, old_meta), (2, latest_meta)] {
+            let mut shard = BackupShard {
+                region_id,
+                ..Default::default()
+            };
+            shard.meta.set_property(
+                ENCRYPTION_META_KEY,
+                &encryption_meta.write_to_bytes().unwrap(),
+            );
+            cluster.shards.insert(region_id, shard);
+        }
+
+        let runtime = Runtime::new().unwrap();
+        let err = cluster
+            .prepare_restore_encryption_meta(&runtime)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("data key 7 has different ciphertext"),
+            "{err:?}"
+        );
+        assert!(cluster.restore_encryption_meta.is_none());
+    }
+
+    #[test]
     fn test_online_restore_loads_lock_files_but_packed_restore_skips_them() {
         let shards_need_truncate = HashSet::from_iter([1]);
         let packed_filter = build_packed_restore_table_filter(shards_need_truncate.clone());
@@ -7069,14 +7229,25 @@ mod tests {
     }
 
     #[test]
-    fn test_regenerate_encryption_meta_only_advances_file_id() {
+    fn test_regenerate_encryption_meta_advances_file_id_and_history() {
         let source = new_test_encryption_meta(1, 100, 7);
         let encryption_meta = regenerate_encryption_meta(&source, 200).unwrap();
 
         assert_eq!(encryption_meta.get_keyspace_id(), source.get_keyspace_id());
         assert_eq!(encryption_meta.get_master_key(), source.get_master_key());
         assert_eq!(encryption_meta.get_data_keys(), source.get_data_keys());
-        assert_eq!(encryption_meta.get_history(), source.get_history());
+        assert_eq!(
+            &encryption_meta.get_history()[..source.get_history().len()],
+            source.get_history()
+        );
+        assert_eq!(
+            encryption_meta.get_history().len(),
+            source.get_history().len() + 1
+        );
+        assert_eq!(
+            encryption_meta.get_history().last().unwrap(),
+            source.get_current()
+        );
         assert_eq!(encryption_meta.get_current().get_file_id(), 200);
         assert_eq!(
             encryption_meta.get_current().get_data_key_id(),

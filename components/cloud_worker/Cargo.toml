@@ -19,6 +19,7 @@ crc32c = { workspace = true }
 crc32fast = { workspace = true }
 dashmap = { workspace = true }
 encryption_conf_change = { workspace = true }
+fail = { workspace = true }
 file_system = { workspace = true }
 flate2 = { workspace = true }
 fs2 = { workspace = true }
@@ -77,3 +78,5 @@ kvengine = { workspace = true, features = ["testexport"] }
 rand = "0.8.3"
 tempfile = { workspace = true }
 test_util = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+yatp = { workspace = true }

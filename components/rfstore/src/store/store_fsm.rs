@@ -153,7 +153,6 @@ impl RaftBatchSystem {
         meta: metapb::Store,
         engines: Engines,
         trans: Box<dyn Transport>,
-        trans_idle: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
@@ -293,7 +292,6 @@ impl RaftBatchSystem {
             router: self.router.clone(),
             cold_store_liveness,
             trans,
-            trans_idle,
             pd_scheduler,
             gc_scheduler,
             schema_scheduler,
@@ -337,7 +335,7 @@ impl RaftBatchSystem {
         }
         drop(readers);
         let mut store_ctx = StoreContext::new(
-            RaftContext::new(ctx.clone(), WorkerType::Main),
+            RaftContext::new(ctx.clone()),
             store_meta,
             startup_batch_state,
         );
@@ -756,14 +754,17 @@ impl RaftBatchSystem {
             // IA subdirectories can be mounted separately from KV data paths.
             // Sample their physical total, without the store capacity limit.
             match disk::get_disks_stats(mgr.main_store_paths()) {
-                Ok((total, _)) => {
-                    if let Err(err) = mgr.refresh_disk_cache_capacity(total) {
+                Ok((total, available)) => {
+                    if let Err(err) = mgr.notify_total_data_size(
+                        kv_store_usage_stats.ia.data_size,
+                        total,
+                        available,
+                    ) {
                         warn!("refresh IA disk cache capacity failed"; "err" => ?err);
                     }
                 }
                 Err(err) => warn!("sample IA disk capacity failed"; "err" => ?err),
             }
-            mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
         for &id_ver in &kv_store_usage_stats.ready_destroy_range_shards {
             if let Ok(shard) = engines.kv.get_shard_with_ver(id_ver.id, id_ver.ver) {
@@ -1215,7 +1216,6 @@ pub(crate) struct GlobalContext {
     pub(crate) router: RaftRouter,
     pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
     pub(crate) trans: Box<dyn Transport>,
-    pub(crate) trans_idle: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
@@ -1559,8 +1559,6 @@ pub(crate) struct RaftContext {
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
-    pub(crate) worker_type: WorkerType,
-    pub(crate) pending_idles: Vec<u64>,
     pub(crate) peer_tick_schedule_updates: Vec<PeerTickScheduleUpdate>,
     pub(crate) cfg_tracker: Tracker<Config>,
 }
@@ -1572,13 +1570,6 @@ pub(crate) struct PeerTickScheduleUpdate {
     pub(crate) cold_leader_probe_task: Option<ColdLeaderProbeTask>,
 }
 
-#[derive(PartialEq)]
-pub(crate) enum WorkerType {
-    Main,
-    Idle,
-    Aux,
-}
-
 // There is only one StoreContext owned by the main raft worker.
 pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
@@ -1586,8 +1577,6 @@ pub(crate) struct StoreContext {
     active_tick_regions: Vec<HashSet<u64>>,
     pub(crate) store_meta: Arc<Mutex<StoreMeta>>,
     pub(crate) startup_batch_state: StartupBatchState,
-    pub(crate) idle_regions: HashSet<u64>,
-    pub(crate) idle_sender: Option<Sender<(u64, Box<PeerMsg>)>>,
 }
 
 pub(crate) const PEER_SEGMENTS: usize = 128;
@@ -1604,8 +1593,6 @@ impl StoreContext {
             peers: vec![HashMap::new(); PEER_SEGMENTS],
             store_meta,
             startup_batch_state,
-            idle_regions: HashSet::new(),
-            idle_sender: None,
         }
     }
 
@@ -1632,7 +1619,6 @@ impl StoreContext {
         let idx = Self::region_idx(region_id);
         self.peers[idx].remove(&region_id);
         self.active_tick_regions[idx].remove(&region_id);
-        self.idle_regions.remove(&region_id);
     }
 
     pub(crate) fn active_tick_regions(&self, segment: usize) -> &HashSet<u64> {
@@ -1675,7 +1661,7 @@ impl DerefMut for StoreContext {
 }
 
 impl RaftContext {
-    pub(crate) fn new(global: GlobalContext, worker_type: WorkerType) -> Self {
+    pub(crate) fn new(global: GlobalContext) -> Self {
         let cfg = global.cfg.value().clone();
         let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
         Self {
@@ -1688,9 +1674,7 @@ impl RaftContext {
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,
-            pending_idles: vec![],
             peer_tick_schedule_updates: vec![],
-            worker_type,
             cfg_tracker,
         }
     }
@@ -1806,18 +1790,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     pub(crate) fn handle_msg(&mut self, msg: StoreMsg) -> Option<u64> {
-        if let Some(region_id) = self.need_wake_up_idle(&msg) {
-            // For idle regions, we can not handle the message directly.
-            // By sending PeerMsg::StoreMsgForWakeup to the idle worker, the region
-            // will be woke up. Then in the main worker the store message will be sent
-            // again.
-            let wake_up_msg = PeerMsg::StoreMsgForWakeUp(msg);
-            let idle_sender = self.ctx.idle_sender.as_ref().unwrap();
-            idle_sender
-                .send((region_id, Box::new(wake_up_msg)))
-                .unwrap();
-            return None;
-        }
+        let event_started_at = Instant::now_coarse();
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
@@ -1956,36 +1929,47 @@ impl<'a> StoreMsgHandler<'a> {
                 self.on_pd_heartbeat_tick();
             }
         }
+        self.ctx
+            .raft_metrics
+            .event_time
+            .store_msg
+            .observe(duration_to_sec(event_started_at.saturating_elapsed()));
         apply_region
-    }
-
-    fn need_wake_up_idle(&mut self, msg: &StoreMsg) -> Option<u64> {
-        match msg {
-            StoreMsg::SnapshotReady(region_id) => Some(*region_id),
-            StoreMsg::ApplyResult { region_id, .. } => Some(*region_id),
-            StoreMsg::DependentsEmpty(region_id) => Some(*region_id),
-            StoreMsg::PrepareMerge { region_id, .. } => Some(*region_id),
-            StoreMsg::CheckMerge(region_id) => Some(*region_id),
-            _ => None,
-        }
-        .filter(|id| self.ctx.idle_regions.contains(id))
     }
 
     fn on_tick(&mut self) {
         self.store.ticker.update_store_ticker(&self.ctx.cfg);
         self.store.ticker.tick_clock();
         if self.store.ticker.is_on_store_tick(STORE_TICK_PD_HEARTBEAT) {
+            let started_at = Instant::now_coarse();
             self.on_pd_heartbeat_tick();
+            self.ctx
+                .raft_metrics
+                .event_time
+                .pd_store_heartbeat
+                .observe(duration_to_sec(started_at.saturating_elapsed()));
         }
         if self
             .store
             .ticker
             .is_on_store_tick(STORE_TICK_UPDATE_GC_SAFE_POINT)
         {
+            let started_at = Instant::now_coarse();
             self.on_update_gc_safe_point();
+            self.ctx
+                .raft_metrics
+                .event_time
+                .update_gc_safe_point
+                .observe(duration_to_sec(started_at.saturating_elapsed()));
         }
         if self.store.ticker.is_on_store_tick(STORE_TICK_LOCAL_FILE_GC) {
+            let started_at = Instant::now_coarse();
             self.on_local_file_gc();
+            self.ctx
+                .raft_metrics
+                .event_time
+                .local_file_gc
+                .observe(duration_to_sec(started_at.saturating_elapsed()));
         }
         if self.ctx.cfg.aux_worker_count > 0 {
             let _ = self
@@ -2491,11 +2475,7 @@ impl<'a> StoreMsgHandler<'a> {
                 .collect::<Vec<_>>();
         drop(store_meta);
         for id in affected_regions {
-            // Idle and cold peers are removed from the active tick set. Keep the
-            // idle check as a defensive guard for transitions in progress.
-            if self.ctx.idle_regions.contains(&id) {
-                continue;
-            }
+            // Cold peers are already excluded by the active tick set.
             self.ctx.global.router.report_unreachable(id, store_id);
         }
     }
@@ -2789,9 +2769,21 @@ impl<'a> StoreMsgHandler<'a> {
         custom_builder.set_change_set(&change_set);
         req.set_custom_request(custom_builder.build());
 
+        let was_cold = peer_fsm.peer.is_cold();
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, TraceContext::default(), callback, None);
+        // This Store path bypasses PeerInbox's cold-transition tracking.
+        if was_cold && !peer_fsm.peer.is_cold() {
+            raft_ctx
+                .peer_tick_schedule_updates
+                .push(PeerTickScheduleUpdate {
+                    region_id,
+                    cold: false,
+                    cold_read_timeout_after: None,
+                    cold_leader_probe_task: None,
+                });
+        }
     }
 
     /// If target peer doesn't exist, create it.
@@ -3530,10 +3522,22 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+        let was_cold = peer_fsm.peer.is_cold();
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, TraceContext::default(), cb, Some(&mut *store_meta));
+        // This Store path bypasses PeerInbox's cold-transition tracking.
+        if was_cold && !peer_fsm.peer.is_cold() {
+            raft_ctx
+                .peer_tick_schedule_updates
+                .push(PeerTickScheduleUpdate {
+                    region_id,
+                    cold: false,
+                    cold_read_timeout_after: None,
+                    cold_leader_probe_task: None,
+                });
+        }
         // If the fence is satisfied, clear it after we attempt PrepareMerge.
         // Even if prechecks fail, don't leave the region stuck rejecting proposals.
         let applied_index = peer_fsm.peer.get_store().applied_index();
@@ -3601,6 +3605,13 @@ impl<'a> StoreMsgHandler<'a> {
             &mut peer_fsm.peer,
             RegionChangeReason::CommitMerge,
         );
+        // The source leader on another store may have served reads at a ts newer than
+        // this store's max ts, so re-sync max ts before async-commit or 1PC on the
+        // merged range. Do it after `set_region` so the sync status carries the
+        // merged epoch version.
+        peer_fsm
+            .peer
+            .require_updating_max_ts(&self.ctx.global.pd_scheduler);
 
         // After the region commit merged, the region's key range is extended and the
         // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`

@@ -11,6 +11,7 @@ env-logger = ["dep:slog-envlogger"]
 testexport = []
 
 [dependencies]
+arc-swap = { workspace = true }
 async-speed-limit = { workspace = true }
 backtrace = { workspace = true }
 byteorder = { workspace = true }

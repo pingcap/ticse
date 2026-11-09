@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -21,7 +21,7 @@ use bytes::BufMut;
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use fail::fail_point;
 use file_system::IoRateLimiter;
 use fslock;
@@ -29,6 +29,7 @@ use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
     HandyRwLock, box_err,
+    config::{AbsoluteOrPercentSize, ReadableSize},
     memory::MemoryLimiterGuard,
     mpsc,
     rolling_retriever::RollingRetriever,
@@ -37,7 +38,7 @@ use tikv_util::{
     time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
-use txn_types::ClusterGcStates;
+use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     apply::ChangeSet,
@@ -224,14 +225,8 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
-            fallback_to_legacy_gc_api: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
-            cluster_gc_states: RollingRetriever::new_with(|| {
-                Arc::new(ClusterGcStates::new(
-                    HashMap::default(),
-                    tikv_util::time::Instant::now(),
-                ))
-            }),
+            cluster_gc_states: GcStatesCache::new(opts.enable_watch_gc_states),
             master_key,
             encryption_key_manager,
             txn_chunk_mgr,
@@ -499,11 +494,17 @@ impl Engine {
     }
 }
 
+/// The shard IDs of a keyspace.
+///
+/// Each keyspace has its own lock, so operations on different keyspaces never
+/// contend. Readers take a snapshot and don't hold the lock while processing
+/// the shards, which can be thousands for a large keyspace.
+type KeyspaceShardIds = RwLock<HashSet<u64 /* shard_id */>>;
+
 pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
-    pub(crate) keyspace_shards:
-        DashMap<u32 /* keyspace id */, Arc<DashSet<u64 /* shard_id */>>>,
+    pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
@@ -522,10 +523,9 @@ pub struct EngineCore {
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
-    pub(crate) fallback_to_legacy_gc_api: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
-    pub(crate) cluster_gc_states: RollingRetriever<Arc<ClusterGcStates>>,
+    pub(crate) cluster_gc_states: GcStatesCache,
     pub(crate) master_key: MasterKey,
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
@@ -863,13 +863,8 @@ impl EngineCore {
         let x = shards.remove(&shard_id).cloned();
         drop(shards);
         if let Some(shard) = x {
-            let keyspace_id = shard.keyspace_id;
-            let shards_entry = self
-                .keyspace_shards
-                .get(&keyspace_id)
-                .map(|r| r.value().clone());
-            if let Some(shards) = shards_entry {
-                shards.remove(&shard_id);
+            if let Some(shards) = self.keyspace_shard_ids(shard.keyspace_id) {
+                shards.wl().remove(&shard_id);
             }
 
             self.encryption_key_manager
@@ -881,7 +876,7 @@ impl EngineCore {
 
     pub fn remove_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
         let (_, shards) = self.keyspace_shards.remove(&keyspace_id)?;
-        let shard_ids: Vec<u64> = shards.iter().map(|r| *r).collect();
+        let shard_ids: Vec<u64> = shards.rl().iter().copied().collect();
 
         let shards = self.shards.pin();
         for shard_id in &shard_ids {
@@ -895,7 +890,16 @@ impl EngineCore {
         let keyspace_id = shard.keyspace_id;
         self.insert_keyspace_shard(keyspace_id, shard_id);
         let shards = self.shards.pin();
-        shards.insert(shard_id, shard).cloned()
+        let old_shard = shards.insert(shard_id, shard).cloned();
+        drop(shards);
+        if let Some(old_shard) = &old_shard {
+            if old_shard.keyspace_id != keyspace_id {
+                if let Some(shards) = self.keyspace_shard_ids(old_shard.keyspace_id) {
+                    shards.wl().remove(&shard_id);
+                }
+            }
+        }
+        old_shard
     }
 
     pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
@@ -912,19 +916,23 @@ impl EngineCore {
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
     // shard in `split` and `ingest`.
     pub fn insert_keyspace_shard(&self, keyspace_id: u32, shard_id: u64) {
-        if let Some(shards) = self.get_keyspace_shards(keyspace_id) {
-            shards.insert(shard_id);
-            return;
-        }
-        let shards_entry = self
-            .keyspace_shards
-            .entry(keyspace_id)
-            .or_insert_with(|| Arc::new(DashSet::default()))
-            .clone();
-        shards_entry.insert(shard_id);
+        let shards = match self.keyspace_shard_ids(keyspace_id) {
+            Some(shards) => shards,
+            None => self.keyspace_shards.entry(keyspace_id).or_default().clone(),
+        };
+        shards.wl().insert(shard_id);
     }
 
-    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Arc<DashSet<u64>>> {
+    /// Returns a snapshot of the shard IDs of the keyspace.
+    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
+        let shards = self.keyspace_shard_ids(keyspace_id)?;
+        let shard_ids = shards.rl().iter().copied().collect();
+        Some(shard_ids)
+    }
+
+    /// Clones the keyspace entry so the map lock is released before the
+    /// keyspace lock is taken.
+    fn keyspace_shard_ids(&self, keyspace_id: u32) -> Option<Arc<KeyspaceShardIds>> {
         self.keyspace_shards
             .get(&keyspace_id)
             .map(|r| r.value().clone())
@@ -1442,6 +1450,7 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.schedule_blob_inline_compaction(shard);
         self.try_trigger_compact(shard);
     }
 
@@ -1557,16 +1566,22 @@ impl EngineCore {
         self.available_space_bytes.load(Ordering::Relaxed)
     }
 
+    /// Checks ingest and restore admission against the latest disk statistics.
     pub fn is_low_space(&self) -> bool {
         fail::fail_point!("engine_is_low_space", |_| true);
 
-        self.available_space() < self.opts.low_space_threshold
+        is_low_space(
+            disk::get_disk_capacity(),
+            self.available_space(),
+            self.opts.low_space_threshold,
+            self.opts.low_space_threshold_max,
+        )
     }
 
     /// Returns whether kvengine local disk space is critically low.
     ///
-    /// This is a stronger guard than `is_low_space()`: it only turns true when
-    /// the latest recorded available space is below 5% of capacity.
+    /// This independent guard turns true when the latest recorded available
+    /// space is below 5% of capacity, without an absolute-size cap.
     pub fn is_critical_low_space(&self) -> bool {
         fail::fail_point!("engine_is_critical_low_space", |_| true);
 
@@ -1870,7 +1885,7 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 }
 
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCache) -> IaCtx {
-    if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
+    if !opts.ia.disk_cap.is_zero() {
         let segment_paths = opts
             .local_dirs
             .iter()
@@ -1923,6 +1938,19 @@ fn check_safe_collect_all_shards_retry(
     Ok(())
 }
 
+/// Checks ingest and restore admission using the current disk capacity.
+///
+/// Space is low only when it is strictly below both configured thresholds.
+/// Percentage thresholds are recalculated after online expansion.
+pub fn is_low_space(
+    capacity: u64,
+    available: u64,
+    threshold: AbsoluteOrPercentSize,
+    max_threshold: ReadableSize,
+) -> bool {
+    available < threshold.absolute(capacity).min(max_threshold.0)
+}
+
 fn is_critical_low_space(capacity: u64, available: u64) -> bool {
     if capacity == 0 {
         return false;
@@ -1931,9 +1959,59 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
     available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
 }
 
+/// The fields needed to resolve a watched scope's GC boundary.
+pub(crate) struct WatchedGcState {
+    pub is_keyspace_level_gc: bool,
+    pub gc_safe_point: TimeStamp,
+}
+
+/// Startup fixes both the publisher and missing-scope read policy.
+pub(crate) enum GcStatesCache {
+    Watch(DashMap<u32, WatchedGcState>),
+    Polling {
+        states: RollingRetriever<Arc<ClusterGcStates>>,
+        fallback_to_legacy: AtomicBool,
+    },
+}
+
+impl GcStatesCache {
+    /// Constructs the cache and read policy for the engine's lifetime.
+    pub fn new(watch: bool) -> Self {
+        if watch {
+            Self::Watch(DashMap::new())
+        } else {
+            Self::Polling {
+                states: RollingRetriever::new_with(|| {
+                    Arc::new(ClusterGcStates::new(Default::default(), Instant::now()))
+                }),
+                fallback_to_legacy: AtomicBool::new(false),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ia_enabled_with_zero_mem_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![dir.path().to_path_buf()];
+        opts.ia.mem_cap = 0_u64.into();
+        opts.ia.disk_cap = (1_u64 << 20).into();
+        opts.ia.dynamic_capacity = false;
+        let mut opts = Arc::new(opts);
+        let fs = Arc::new(dfs::InMemFs::new());
+
+        let ctx = create_ia_ctx(opts.clone(), fs.clone(), FdCache::new(16));
+        assert!(ctx.is_enabled());
+        drop(ctx);
+
+        Arc::get_mut(&mut opts).unwrap().ia.disk_cap = 0_u64.into();
+        assert!(!create_ia_ctx(opts, fs, FdCache::new(16)).is_enabled());
+    }
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {
@@ -1941,6 +2019,115 @@ mod tests {
             parse_file_id_from_path(std::path::Path::new("deadbeefdeadbeef.blob")),
             Some(0xdeadbeefdeadbeef)
         );
+    }
+
+    #[test]
+    fn test_keyspace_shards_returns_detached_snapshot() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        assert!(engine.get_keyspace_shards(7).is_none());
+        engine.insert_keyspace_shard(7, 100);
+        engine.insert_keyspace_shard(7, 101);
+        engine.insert_keyspace_shard(8, 200);
+
+        let mut shard_ids = engine.get_keyspace_shards(7).unwrap();
+        shard_ids.sort_unstable();
+        assert_eq!(shard_ids, vec![100, 101]);
+        // Later updates don't change a taken snapshot.
+        engine.insert_keyspace_shard(7, 102);
+        assert_eq!(shard_ids.len(), 2);
+
+        let mut removed = engine.remove_keyspace_shards(7).unwrap();
+        removed.sort_unstable();
+        assert_eq!(removed, vec![100, 101, 102]);
+        assert!(engine.get_keyspace_shards(7).is_none());
+        assert_eq!(engine.get_keyspace_shards(8).unwrap(), vec![200]);
+    }
+
+    #[test]
+    fn test_low_space_requires_both_thresholds() {
+        let threshold = AbsoluteOrPercentSize::Percent(10.);
+        let max_threshold = ReadableSize::gb(200);
+        let gb = |value| ReadableSize::gb(value).0;
+
+        assert!(is_low_space(gb(1000), gb(99), threshold, max_threshold));
+        assert!(!is_low_space(gb(1000), gb(100), threshold, max_threshold));
+        assert!(!is_low_space(gb(1000), gb(150), threshold, max_threshold));
+        assert!(is_low_space(gb(4000), gb(199), threshold, max_threshold));
+        assert!(!is_low_space(gb(4000), gb(200), threshold, max_threshold));
+        assert!(!is_low_space(gb(4000), gb(250), threshold, max_threshold));
+        assert!(!is_low_space(0, 0, threshold, max_threshold));
+    }
+
+    #[test]
+    fn test_low_space_thresholds_are_independently_configurable() {
+        let capacity = ReadableSize::gb(4000).0;
+        let available = ReadableSize::gb(250).0;
+        let threshold = AbsoluteOrPercentSize::Percent(10.);
+
+        assert!(!is_low_space(
+            capacity,
+            available,
+            threshold,
+            ReadableSize::gb(200)
+        ));
+        assert!(is_low_space(
+            capacity,
+            available,
+            threshold,
+            ReadableSize::gb(300)
+        ));
+        assert!(!is_low_space(
+            capacity,
+            available,
+            AbsoluteOrPercentSize::Percent(5.),
+            ReadableSize::gb(300),
+        ));
+        assert!(!is_low_space(capacity, 0, threshold, ReadableSize(0)));
+    }
+
+    #[test]
+    fn test_low_space_percentage_tracks_disk_expansion() {
+        let threshold = AbsoluteOrPercentSize::Percent(10.);
+        let max_threshold = ReadableSize::gb(200);
+        let available = ReadableSize::gb(150).0;
+
+        assert!(!is_low_space(
+            ReadableSize::gb(1024).0,
+            available,
+            threshold,
+            max_threshold
+        ));
+        assert!(is_low_space(
+            ReadableSize::gb(2048).0,
+            available,
+            threshold,
+            max_threshold
+        ));
+    }
+
+    #[test]
+    fn test_low_space_absolute_threshold_respects_configured_cap() {
+        let threshold = AbsoluteOrPercentSize::Abs(ReadableSize::gb(300));
+        let available = ReadableSize::gb(250).0;
+        assert!(!is_low_space(
+            0,
+            available,
+            threshold,
+            ReadableSize::gb(200)
+        ));
+        assert!(is_low_space(0, available, threshold, ReadableSize::gb(400)));
+        assert!(!is_low_space(
+            0,
+            ReadableSize::gb(300).0,
+            threshold,
+            ReadableSize::gb(400)
+        ));
+        assert!(!is_low_space(
+            1000,
+            0,
+            AbsoluteOrPercentSize::default(),
+            ReadableSize::gb(200)
+        ));
     }
 
     #[test]

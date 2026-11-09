@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 // TODO(iosmanthus): introduce TLS support for the whole integration test.
 
 use std::{
@@ -10,7 +22,7 @@ use std::{
     pin::Pin,
     result::Result as StdResult,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -23,7 +35,11 @@ use futures_util::{StreamExt, ready};
 use http::{Method, Request, StatusCode, Version};
 use http_body::Frame;
 use http_body_util::{BodyStream, StreamBody};
-use hyper::{Body, Uri, client::HttpConnector, server::conn::AddrIncoming};
+use hyper::{
+    Body, Uri,
+    client::HttpConnector,
+    server::conn::{AddrIncoming, AddrStream},
+};
 use hyper_rustls::HttpsConnector;
 use hyper_util::{client::legacy::Client as Hyper1Client, rt::TokioExecutor};
 use rustls::{
@@ -36,8 +52,11 @@ use rustls::{
 };
 use tikv_util::{Either, box_err, debug, error, time::Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use x509_parser::{certificate::X509Certificate, parse_x509_certificate};
 
-use crate::{SecurityConfig, SecurityManager, metrics::HYPER_RELOAD_CERT_COUNTER};
+use crate::{
+    SecurityConfig, SecurityManager, match_peer_names, metrics::HYPER_RELOAD_CERT_COUNTER,
+};
 
 type Hyper1HttpsConnector = HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>;
 type Hyper1Body = StreamBody<futures_util::stream::BoxStream<'static, Result<Frame<Bytes>>>>;
@@ -102,6 +121,8 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl SecurityManager {
+    /// Builds an HTTP acceptor with optional, verified client certificates.
+    /// HTTP handlers must authorize protected requests using the peer identity.
     pub fn acceptor(&self, incoming: AddrIncoming) -> Result<Either<AddrIncoming, TlsAcceptor>> {
         if self.cfg.ca_path.is_empty() {
             Ok(Either::Left(incoming))
@@ -208,8 +229,92 @@ impl hyper::server::accept::Accept for TlsAcceptor {
     }
 }
 
+/// Peer identity shared with HTTP services created before the TLS handshake.
+#[derive(Clone, Default)]
+pub struct TlsPeerIdentity {
+    certificate: Arc<OnceLock<Option<PeerCertificate>>>,
+}
+
+struct PeerCertificate {
+    common_name: Option<String>,
+}
+
+impl TlsPeerIdentity {
+    /// Returns whether the peer presented a certificate verified by the TLS
+    /// handshake. A pending handshake or absent certificate yields `false`.
+    pub fn is_authenticated(&self) -> bool {
+        self.certificate.get().is_some_and(Option::is_some)
+    }
+
+    /// Returns the verified peer's subject CN after the handshake completes.
+    /// A pending handshake, absent certificate, or unsupported CN yields
+    /// `None`.
+    pub fn common_name(&self) -> Option<&str> {
+        self.certificate.get()?.as_ref()?.common_name.as_deref()
+    }
+
+    fn set_from_connection(&self, connection: &ServerConnection) {
+        self.certificate.get_or_init(|| {
+            let cert = connection.peer_certificates()?.first()?;
+            let common_name = parse_x509_certificate(cert.as_ref())
+                .ok()
+                .and_then(|(_, cert)| certificate_common_name(&cert).map(str::to_owned));
+            Some(PeerCertificate { common_name })
+        });
+    }
+}
+
+/// Captures peer identity before Hyper drives the lazy TLS handshake.
+pub trait HttpServerConnection {
+    /// Returns a shared TLS identity for per-request authentication and CN
+    /// checks.
+    fn peer_identity(&self) -> Option<TlsPeerIdentity>;
+}
+
+impl HttpServerConnection for TlsStream<AddrStream> {
+    fn peer_identity(&self) -> Option<TlsPeerIdentity> {
+        Some(TlsStream::peer_identity(self))
+    }
+}
+
+impl HttpServerConnection for AddrStream {
+    fn peer_identity(&self) -> Option<TlsPeerIdentity> {
+        None
+    }
+}
+
+/// Requires a trusted client certificate and enforces the optional CN allowlist
+/// when TLS is enabled. HTTP handlers may exempt their public routes.
+pub fn is_http_client_authorized(
+    config: &SecurityConfig,
+    peer_identity: Option<&TlsPeerIdentity>,
+) -> bool {
+    if config.ca_path.is_empty() {
+        return true;
+    }
+    let Some(identity) = peer_identity.filter(|identity| identity.is_authenticated()) else {
+        return false;
+    };
+    config.cert_allowed_cn.is_empty()
+        || identity
+            .common_name()
+            .is_some_and(|cn| match_peer_names(&config.cert_allowed_cn, cn))
+}
+
+fn certificate_common_name<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a str> {
+    // Supported client certificates, including renewals, must encode CNs as
+    // UTF8String or PrintableString. `as_str()` does not decode legacy
+    // DirectoryString encodings (BMPString, TeletexString, UniversalString),
+    // so they are rejected even when the CN text would match the allowlist.
+    cert.subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+}
+
 pub struct TlsStream<S> {
     state: TlsStreamState<S>,
+    peer_identity: TlsPeerIdentity,
 }
 
 enum TlsStreamState<S> {
@@ -225,7 +330,16 @@ where
         let accept = tokio_rustls::TlsAcceptor::from(config).accept(stream);
         Self {
             state: TlsStreamState::Handshaking(accept),
+            peer_identity: TlsPeerIdentity::default(),
         }
+    }
+
+    /// Returns the TLS connection's shared identity for per-request client
+    /// authentication and CN checks.
+    /// The handle is available before the first read or write and is populated
+    /// only after the lazy handshake completes.
+    pub fn peer_identity(&self) -> TlsPeerIdentity {
+        self.peer_identity.clone()
     }
 
     /// Returns the underlying TCP stream when it is still available.
@@ -261,6 +375,7 @@ where
         };
 
         let mut stream = ready!(Pin::new(accept).poll(cx))?;
+        this.peer_identity.set_from_connection(stream.get_ref().1);
         let result = Pin::new(&mut stream).poll_read(cx, buf);
         this.state = TlsStreamState::Streaming(stream);
         result
@@ -283,6 +398,7 @@ where
         };
 
         let mut stream = ready!(Pin::new(accept).poll(cx))?;
+        this.peer_identity.set_from_connection(stream.get_ref().1);
         let result = Pin::new(&mut stream).poll_write(cx, buf);
         this.state = TlsStreamState::Streaming(stream);
         result
@@ -491,6 +607,14 @@ fn convert_request(req: hyper::Request<Body>) -> Result<http1::Request<Hyper1Bod
         builder = builder.header(name, value);
     }
 
+    // StreamBody loses the byte size hint, so preserve known framing first.
+    if !parts.headers.contains_key(http::header::CONTENT_LENGTH)
+        && !parts.headers.contains_key(http::header::TRANSFER_ENCODING)
+    {
+        if let Some(length) = hyper::body::HttpBody::size_hint(&body).exact() {
+            builder = builder.header(http1::header::CONTENT_LENGTH, length);
+        }
+    }
     let body = StreamBody::new(
         body.map(|chunk| chunk.map(Frame::data).map_err(Error::Hyper))
             .boxed(),
@@ -923,13 +1047,163 @@ impl RestfulClient {
 #[cfg(test)]
 mod tests {
     use std::{
+        convert::TryInto,
         io::{Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
         sync::atomic::AtomicBool,
         thread,
     };
 
+    use rcgen::{
+        BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair, KeyUsagePurpose,
+    };
+
     use super::*;
+
+    #[test]
+    fn test_convert_request_preserves_body_framing() {
+        let unknown = Body::wrap_stream(Body::from("test"));
+        for (body, header, expected_length) in [
+            (Body::from("test"), None, Some("4")),
+            (Body::from("test"), Some(("content-length", "9")), Some("9")),
+            (
+                Body::from("test"),
+                Some(("transfer-encoding", "chunked")),
+                None,
+            ),
+            (unknown, None, None),
+        ] {
+            let mut request = Request::post("https://localhost/coprocessor");
+            if let Some((name, value)) = header {
+                request = request.header(name, value);
+            }
+            let converted = convert_request(request.body(body).unwrap()).unwrap();
+            assert_eq!(
+                converted
+                    .headers()
+                    .get(http1::header::CONTENT_LENGTH)
+                    .map(|value| value.to_str().unwrap()),
+                expected_length,
+            );
+            if let Some((name, value)) = header {
+                assert_eq!(converted.headers()[name], value);
+            }
+        }
+    }
+
+    // Generate certificates at test time so validity never depends on checked-in
+    // fixture dates. Every leaf has a localhost SAN independent of its subject CN.
+    fn test_certificate(
+        issuer: Option<&(Certificate, KeyPair)>,
+        cn: Option<&str>,
+    ) -> (Certificate, KeyPair) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, "TiKV test");
+        if let Some(cn) = cn {
+            params.distinguished_name.push(DnType::CommonName, cn);
+        }
+        let cert = match issuer {
+            Some((ca, ca_key)) => {
+                params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+                params.extended_key_usages = vec![
+                    ExtendedKeyUsagePurpose::ClientAuth,
+                    ExtendedKeyUsagePurpose::ServerAuth,
+                ];
+                params.signed_by(&key, ca, ca_key).unwrap()
+            }
+            None => {
+                params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+                params.self_signed(&key).unwrap()
+            }
+        };
+        (cert, key)
+    }
+
+    #[tokio::test]
+    async fn test_peer_identity_is_populated_on_first_read_and_write() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ca = test_certificate(None, Some("test CA"));
+        let cert = test_certificate(Some(&ca), Some("allowed"));
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&ca_path, ca.0.pem()).unwrap();
+        fs::write(&cert_path, cert.0.pem()).unwrap();
+        fs::write(&key_path, cert.1.serialize_pem()).unwrap();
+        let cfg = SecurityConfig {
+            ca_path: ca_path.to_str().unwrap().to_owned(),
+            cert_path: cert_path.to_str().unwrap().to_owned(),
+            key_path: key_path.to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        let mgr = SecurityManager::new(&cfg).unwrap();
+
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            for (write_first, capture_before) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let incoming = AddrIncoming::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+                let Either::Right(acceptor) = mgr.acceptor(incoming).unwrap() else {
+                    panic!("TLS acceptor expected");
+                };
+                let config = rustls::ClientConfig::builder_with_provider(rustls_crypto_provider())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_root_certificates(load_root_store(&cfg.ca_path).unwrap())
+                    .with_client_auth_cert(
+                        vec![cert.0.der().clone()],
+                        PrivateKeyDer::try_from(cert.1.serialize_der()).unwrap(),
+                    )
+                    .unwrap();
+                let (server_io, client_io) = tokio::io::duplex(4096);
+                let mut server = TlsStream::new(server_io, acceptor.config);
+                let identity = capture_before.then(|| server.peer_identity());
+                if let Some(identity) = &identity {
+                    assert!(!identity.is_authenticated());
+                    assert!(identity.common_name().is_none());
+                }
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+
+                // Identity handles work both before and after the handshake.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        async {
+                            if write_first {
+                                server.write_all(b"x").await.unwrap();
+                            } else {
+                                server.read_exact(&mut [0]).await.unwrap();
+                            }
+                            let identity = identity.unwrap_or_else(|| server.peer_identity());
+                            assert!(identity.is_authenticated());
+                            assert_eq!(identity.common_name(), Some("allowed"));
+                        },
+                        async {
+                            let mut client = connector
+                                .connect("localhost".try_into().unwrap(), client_io)
+                                .await
+                                .unwrap();
+                            if write_first {
+                                client.read_exact(&mut [0]).await.unwrap();
+                            } else {
+                                client.write_all(b"x").await.unwrap();
+                            }
+                            client
+                        }
+                    );
+                })
+                .await
+                .unwrap();
+            }
+        }
+    }
 
     // A hyper 1.x body that never yields a frame and flips a flag when dropped.
     struct StallBody(Arc<AtomicBool>);

@@ -3,6 +3,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt,
     fmt::{Debug, Display, Formatter},
     iter::Iterator as StdIterator,
@@ -97,6 +98,27 @@ macro_rules! next_version_async {
     }};
 }
 
+// Inline async `next_all_version`: the boxed trait method allocates on every
+// step.
+#[macro_export]
+macro_rules! next_all_version_async {
+    ($expr:expr) => {{
+        if !$crate::next_version_async!($expr) {
+            $crate::next_async!($expr);
+        }
+    }};
+}
+
+/// A leaf iterator's positioned key and version, without moving its cursor.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceCursor {
+    /// Table-layer inner key held by this source.
+    pub key: Vec<u8>,
+    /// MVCC version currently held by this source, before outer filtering.
+    pub version: u64,
+}
+
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
@@ -165,6 +187,15 @@ pub trait Iterator: Send {
     fn value(&self) -> Value;
 
     fn valid(&self) -> bool;
+
+    /// Collects leaf cursor states, including EOF, for scanner assertions.
+    #[cfg(any(test, feature = "testexport"))]
+    fn collect_source_cursors(&self, cursors: &mut Vec<Option<SourceCursor>>) {
+        cursors.push(self.valid().then(|| SourceCursor {
+            key: self.key().to_vec(),
+            version: self.value().version,
+        }));
+    }
 
     #[maybe_async]
     async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> bool {
@@ -286,17 +317,15 @@ impl ChecksumType {
     }
 }
 
-impl From<u8> for ChecksumType {
-    fn from(v: u8) -> Self {
-        match v {
-            0 => ChecksumType::None,
-            1 => ChecksumType::Crc32c,
-            2 => ChecksumType::Crc32,
-            _ => {
-                error!("unknown checksum type {}", v);
-                debug_assert!(false, "unknown checksum type {}", v);
-                ChecksumType::None
-            }
+impl TryFrom<u8> for ChecksumType {
+    type Error = Error;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(ChecksumType::None),
+            1 => Ok(ChecksumType::Crc32c),
+            2 => Ok(ChecksumType::Crc32),
+            _ => Err(Error::Other(format!("unknown checksum type {value}"))),
         }
     }
 }
@@ -650,8 +679,12 @@ pub enum Error {
     NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
     #[error("Encryption key unavailable: {0}")]
     EncryptionKeyUnavailable(String),
+    #[error("memory limit exceeded for {0} bytes")]
+    MemoryLimitExceeded(u64),
     #[error("IA manager error: {0}")]
     IaMgr(String),
+    #[error("compaction input streaming error: {0}")]
+    CompactionStreaming(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
     #[error("Corrupted meta pack: {0}")]
@@ -891,8 +924,10 @@ impl OwnedInnerKey {
         }
     }
 
+    /// Borrows the normalized inner key without stripping another keyspace
+    /// prefix.
     pub fn as_ref(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.inner)
+        InnerKey { key: &self.inner }
     }
 
     pub fn into_inner(self) -> bytes::Bytes {

@@ -29,7 +29,7 @@ use test_cloud_server::{
 };
 use tikv::storage::{
     Scanner,
-    config::{DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES, ExtraCfScanMode},
+    config::{ExtraCfScanMode, StorageRuntimeConfig},
     mvcc::CloudReader,
     txn::CloudStoreScanner,
 };
@@ -724,7 +724,7 @@ fn test_cloud_store_reverse_scan() {
             false,
             false,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
         let mut indices = vec![2, 3, 4];
@@ -770,7 +770,7 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
             false,
             false,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
         let mut keys = Vec::new();
@@ -803,7 +803,7 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
             false,
             false,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
 
@@ -935,6 +935,7 @@ fn test_cloud_store_reset_range() {
     client.put_kv(30..40, i_to_key, i_to_val);
 
     let region_id = client.get_region_id("x123".as_bytes());
+    // Existing writable data does not require a seek when no new write starts.
     let engine = cluster.get_kvengine(node_id);
     let snap = engine.get_snap_access(region_id).unwrap();
     let read_ts = block_on(cluster.get_pd_client().get_tso())
@@ -987,6 +988,7 @@ fn test_cloud_store_reset_range() {
         .kv_prewrite(txn_muts.primary(), None, txn_muts, start_ts)
         .expect("kv_prewrite");
 
+    // Stable lock data can also reuse the cursor across monotonic ranges.
     let snap = engine.get_snap_access(region_id).unwrap();
     let (locked, seeked) = (true, true);
     let read_ts = block_on(cluster.get_pd_client().get_tso())
@@ -1048,7 +1050,7 @@ fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner
         false,
         false,
         false,
-        DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        StorageRuntimeConfig::default(),
     )
     .unwrap()
 }

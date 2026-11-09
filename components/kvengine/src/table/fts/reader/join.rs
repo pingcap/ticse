@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -31,7 +43,7 @@ use crate::{
     next_version_async,
     table::{
         self, Error, InnerKey, Iterator as TableIterator, Result,
-        blobtable::blobtable::BlobTable,
+        blobtable::BlobTables,
         columnar::{
             Block, ColumnBuffer, ColumnarFilterReader, decode_decimal_as_int, parse_default_val,
         },
@@ -57,7 +69,7 @@ pub struct FtsJoinReader<R: ColumnarFilterReader> {
     output_schema: Schema,
     inner_block: Block,
 
-    blob_tbls: Arc<HashMap<u64, BlobTable>>,
+    blob_tbls: Arc<BlobTables>,
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
 
@@ -94,7 +106,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         inner: R,
         iters: Vec<Box<dyn TableIterator>>,
         output_schema: Schema,
-        blob_tbls: Arc<HashMap<u64, BlobTable>>,
+        blob_tbls: Arc<BlobTables>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let inner_schema = inner.get_schema();
@@ -267,7 +279,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             }
             if val.is_blob_ref() {
                 let blob_ref = val.get_blob_ref();
-                let blob_tbl = self.blob_tbls.get(&blob_ref.fid).ok_or_else(|| {
+                let blob_tbl = self.blob_tbls.get_by_ref(&blob_ref).ok_or_else(|| {
                     Error::Other(format!(
                         "FtsJoinReader blob table not found (fid={})",
                         blob_ref.fid
@@ -577,7 +589,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
         ia_mgr: &crate::ia::manager::IaManager,
         keyspace_id: u32,
         timeout: std::time::Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> crate::table::columnar::ColumnarPrefetchResult {
         self.inner
             .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
             .await
@@ -793,7 +805,7 @@ mod tests {
         expr::EvalContext,
     };
 
-    use super::FtsJoinReader;
+    use super::{BlobTables, FtsJoinReader};
     use crate::table::{
         InnerKey, Iterator as TableIterator, NO_COMPRESSION,
         blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
@@ -914,7 +926,7 @@ mod tests {
                 .column(23, FieldTypeTp::LongLong)
                 .fts_score_column(false)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -979,7 +991,7 @@ mod tests {
                 .column(17, FieldTypeTp::VarString)
                 .column(23, FieldTypeTp::LongLong)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1020,7 +1032,7 @@ mod tests {
             inner,
             vec![],
             output_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         ) {
             Ok(_) => panic!("inner physical column unexpectedly accepted"),
@@ -1046,7 +1058,7 @@ mod tests {
             inner,
             vec![],
             SchemaBuilder::<IntPk>::new(TABLE_ID).schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         ) {
             Ok(_) => panic!("unprojected inner score unexpectedly accepted"),
@@ -1074,7 +1086,7 @@ mod tests {
             SchemaBuilder::<IntPk>::new(TABLE_ID)
                 .fts_score_column(true)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         ) {
             Ok(_) => panic!("nullable inner score unexpectedly accepted"),
@@ -1110,7 +1122,7 @@ mod tests {
             SchemaBuilder::<IntPk>::new(TABLE_ID)
                 .fts_score_column(false)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1175,7 +1187,7 @@ mod tests {
                 .column(17, FieldTypeTp::VarString)
                 .fts_score_column(false)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1227,7 +1239,7 @@ mod tests {
                 .pk_column(PK2_COL_ID, FieldTypeTp::LongLong)
                 .column(VAL_COL_ID, FieldTypeTp::LongLong)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1307,7 +1319,7 @@ mod tests {
             inner,
             vec![iter],
             out_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1364,7 +1376,7 @@ mod tests {
             inner,
             vec![], // row missing: restored PK must not be filled from handle bytes
             out_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1416,7 +1428,7 @@ mod tests {
             inner,
             vec![iter],
             out_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1463,7 +1475,7 @@ mod tests {
             inner,
             vec![iter],
             out_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1530,7 +1542,7 @@ mod tests {
         let blob_bytes: Bytes = blob_builder.finish();
         let blob_file = InMemFile::new(blob_fid, blob_bytes);
         let blob_tbl = BlobTable::new(Arc::new(blob_file)).unwrap();
-        let blob_tbls = Arc::new(HashMap::from([(blob_fid, blob_tbl)]));
+        let blob_tbls = Arc::new(HashMap::from([(blob_fid, blob_tbl)]).into());
 
         let inner = MockColumnarFilterReader::new(inner_schema.clone(), inner_block);
         let iter = new_write_batch()

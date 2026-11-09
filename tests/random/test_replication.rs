@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{io::Write, sync::Arc, thread, time::Duration};
 
@@ -166,6 +178,7 @@ fn test_random_replication() {
         .rfengine
         .target_file_size;
     let mut worker_conf = cloud_worker::Config::default();
+    worker_conf.io_capacity.enabled = false;
     worker_conf.data_dir = rep_dir.to_str().unwrap().to_string();
     worker_conf.addr = "127.0.0.1:5998".to_string();
     worker_conf.pd.endpoints = tc.pd.endpoints();
@@ -245,8 +258,7 @@ fn test_random_replication() {
         .port(9001)
         .username("root")
         .database("test");
-    let pool_downstream =
-        block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts_downstream)).unwrap();
+    let pool_downstream = block_on(tidb_pool_options().connect_with(opts_downstream)).unwrap();
     // Insert `tikv_gc_safe_point`. Otherwise, "SET tidb_snapshot" will meet the
     // error: "can not get 'tikv_gc_safe_point'".
     // See https://github.com/pingcap/tidb/issues/8887.
@@ -567,6 +579,16 @@ fn test_random_replication() {
         for handle in sync_handles {
             handle.join().unwrap();
         }
+    }
+
+    if switches.tpc_switch_on {
+        let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+        runtime.block_on(test_tpc::final_check_tpcc(
+            &tc,
+            &keyspace_manager,
+            &tpc_bin,
+            TPCC_WORKLOAD_CONCURRENCY,
+        ));
     }
 
     // Verify.

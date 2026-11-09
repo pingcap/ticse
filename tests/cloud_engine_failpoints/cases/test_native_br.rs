@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{
@@ -405,11 +417,10 @@ fn test_native_br_service() {
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
 
+    let mock_get_keyspace = "pd_ctl::mock_get_keyspace_by_name";
     let mock_get_keyspace_offline_pd = "offline_pd::mock_get_keyspace_by_name";
     let mock_no_tiflash = "pd_ctl::mock_no_tiflash_placement_rule_group";
-    let fail_load_keyspace = "test_pd::load_keyspace";
     fail::cfg(mock_get_keyspace_offline_pd, "return").unwrap();
-    fail::cfg(fail_load_keyspace, "return").unwrap();
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -544,8 +555,8 @@ fn test_native_br_service() {
             || "restore not error".to_string(),
         );
 
-    // Restore PD keyspace lookup and retry.
-    fail::remove(fail_load_keyspace);
+    // Mock PD control & retry.
+    fail::cfg(mock_get_keyspace, "return").unwrap();
     fail::cfg(mock_no_tiflash, "return").unwrap();
 
     // Restore tikv worker.
@@ -630,6 +641,7 @@ fn test_native_br_service() {
         assert_eq!(deleted, 0);
     }
 
+    fail::remove(mock_get_keyspace);
     fail::remove(mock_no_tiflash);
     fail::remove(mock_get_keyspace_offline_pd);
 

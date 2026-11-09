@@ -27,7 +27,9 @@ use test::Bencher;
 use tikv::read_pool::{ReadPool, ReadPoolHandle};
 use tikv_util::{
     task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
-    yatp_pool::{DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, YatpPoolBuilder},
+    yatp_pool::{
+        DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType, YatpPoolBuilder,
+    },
 };
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, get_tls_tracker_token,
@@ -103,6 +105,7 @@ impl BenchPool {
             (builder.build_multi_level_pool(), None)
         };
         let read_pool = ReadPool::Yatp {
+            pool_name: "bench-yatp-fair-pool".into(),
             pool,
             execution_stats: builder.execution_stats(),
             keyspace_fair_queue,
@@ -489,6 +492,7 @@ struct MetricCounters {
     task_slice_cpu_duration: HistogramVec,
     task_wall_time: CounterVec,
     task_active_wall_duration: HistogramVec,
+    rpc_poll_cpu_duration: HistogramVec,
     group_count: IntGauge,
     keyspaces: usize,
 }
@@ -552,6 +556,14 @@ impl MetricCounters {
                 &["name", "keyspace_id"],
             )
             .unwrap(),
+            rpc_poll_cpu_duration: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_rpc_poll_cpu_duration_seconds",
+                    "bench yatp fair pool keyspace rpc poll cpu duration",
+                ),
+                &["name", "keyspace_id", "type"],
+            )
+            .unwrap(),
             group_count: IntGauge::new(
                 "bench_yatp_fair_pool_keyspace_group_count",
                 "bench yatp fair pool keyspace group count",
@@ -569,11 +581,11 @@ impl MetricCounters {
         let task_slice_cpu_duration = self.task_slice_cpu_duration.clone();
         let task_wall_time = self.task_wall_time.clone();
         let task_active_wall_duration = self.task_active_wall_duration.clone();
+        let rpc_poll_cpu_duration = self.rpc_poll_cpu_duration.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
-            move |keyspace_id| {
-                let keyspace_id = keyspace_id.to_string();
-                let labels = ["bench-yatp-fair-pool", keyspace_id.as_str()];
+            move |keyspace_id: &str| {
+                let labels = ["bench-yatp-fair-pool", keyspace_id];
                 KeyspaceInnerMetrics::new(
                     queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
@@ -582,6 +594,13 @@ impl MetricCounters {
                     task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
                     task_active_wall_duration.with_label_values(&labels),
+                    RpcTaskMetricType::ALL.map(|task_type| {
+                        rpc_poll_cpu_duration.with_label_values(&[
+                            "bench-yatp-fair-pool",
+                            keyspace_id,
+                            task_type.label(),
+                        ])
+                    }),
                 )
             },
             |_| {},

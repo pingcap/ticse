@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,8 +28,9 @@ use crate::{
         util::IaConfig,
     },
     table::{
-        ChecksumType, blobtable::builder::BlobTableBuildOptions,
-        columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
+        ChecksumType, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
+        blobtable::builder::BlobTableBuildOptions, columnar::ColumnarTableBuildOptions,
+        fts::FtsBuildOptions, sstable::BlockCacheType, tiny_meta::MetaPackConfig,
         vector_index::VectorIndexBuildOptions,
     },
 };
@@ -56,6 +69,10 @@ pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
 pub const DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS: u64 = 50_000;
 
 pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
+
+/// The largest `blob-table-build-options.max-blob-table-size`, a quarter of
+/// the addressable blob table size.
+const MAX_BLOB_TABLE_SIZE: usize = 1 << 30;
 
 // If the number of panic regions of a table exceeds this threshold, the table
 // will be auto blacklisted.
@@ -272,7 +289,12 @@ pub struct Config {
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
-    /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    /// Local SST metadata cache for TiKV startup. Changes require a restart.
+    #[online_config(skip)]
+    pub meta_pack: MetaPackConfig,
+
+    /// Enable IA by setting `ia.disk_cap > 0`. Set `ia.mem_cap` to 0 to disable
+    /// the small queue while keeping the disk cache enabled.
     #[online_config(submodule)]
     pub ia: IaConfig,
 
@@ -337,12 +359,8 @@ impl Default for Config {
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
-            ia: IaConfig {
-                mem_cap: AbsoluteOrPercentSize::Percent(15.0),
-                disk_cap: AbsoluteOrPercentSize::Percent(70.0),
-                dynamic_capacity: true,
-                ..Default::default()
-            },
+            meta_pack: MetaPackConfig::default(),
+            ia: IaConfig::default(),
             extra_dirs: vec![],
             columnar_table_build_options: Default::default(),
             vector_index_build_options: Default::default(),
@@ -358,6 +376,33 @@ impl Default for Config {
 }
 
 impl Config {
+    fn validate_blob_table_build_options(&self) -> Result<(), Box<dyn Error>> {
+        let opts = &self.blob_table_build_options;
+        if ![NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION].contains(&opts.compression_type) {
+            return Err(format!(
+                "invalid blob-table-build-options.compression-type {}",
+                opts.compression_type
+            )
+            .into());
+        }
+        // A zero threshold would also move empty values and tombstones into
+        // blob tables.
+        if opts.min_blob_size == 0 {
+            return Err("blob-table-build-options.min-blob-size must be positive".into());
+        }
+        // Blob offsets are `BlobOffset`s, and a table grows beyond this size by
+        // its record headers, the last key's versions and its meta, so keep
+        // plenty of headroom.
+        if opts.max_blob_table_size == 0 || opts.max_blob_table_size > MAX_BLOB_TABLE_SIZE {
+            return Err(format!(
+                "blob-table-build-options.max-blob-table-size {} must be in (0, {}]",
+                opts.max_blob_table_size, MAX_BLOB_TABLE_SIZE
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
@@ -400,6 +445,7 @@ impl Config {
                     .into(),
             );
         }
+        self.validate_blob_table_build_options()?;
         let mut keyspace_set = HashSet::new();
         for cfg in &self.per_keyspace_configs {
             if cfg.split_size_factor > 10.0 || cfg.split_size_factor < 0.1 {
@@ -597,6 +643,35 @@ mod tests {
 
         cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_blob_table_build_options() {
+        // An unknown compression type panics the compactor on the first blob.
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.compression_type = 9;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("blob-table-build-options.compression-type"));
+
+        // A zero threshold would move empty values and tombstones into blobs.
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.min_blob_size = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("blob-table-build-options.min-blob-size"));
+
+        // A zero size divides by zero when estimating compaction output files,
+        // and blob offsets are u32 while a table overshoots its target size.
+        for max_blob_table_size in [0, (1 << 30) + 1] {
+            let mut cfg = Config::default();
+            cfg.blob_table_build_options.max_blob_table_size = max_blob_table_size;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("blob-table-build-options.max-blob-table-size"));
+        }
+
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.max_blob_table_size = 1 << 30;
+        cfg.validate().unwrap();
+        Config::default().validate().unwrap();
     }
 
     #[test]

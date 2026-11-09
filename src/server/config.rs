@@ -1,7 +1,15 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp, ops::Mul, sync::Arc, time::Duration};
+use std::{
+    cmp,
+    ops::Mul,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
@@ -15,8 +23,11 @@ use tikv_util::{
 };
 
 use super::Result;
-use crate::server::metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT};
 pub use crate::storage::config::Config as StorageConfig;
+use crate::{
+    rpc_worker_pool::RpcTaskType,
+    server::metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT},
+};
 
 pub const DEFAULT_CLUSTER_ID: u64 = 0;
 pub const DEFAULT_LISTENING_ADDR: &str = "127.0.0.1:20160";
@@ -51,10 +62,6 @@ lazy_static! {
 
     static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
 }
-
-// At least 4 long coprocessor requests are allowed to run concurrently.
-const MIN_ENDPOINT_MAX_CONCURRENCY: usize = 4;
-
 const DEFAULT_GRPC_CONCURRENT_STREAM: i32 = 10 * 1024;
 const DEFAULT_GRPC_MEMORY_POOL_QUOTA: u64 = isize::MAX as u64;
 const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
@@ -109,6 +116,96 @@ pub enum GrpcCompressionType {
     None,
     Deflate,
     Gzip,
+}
+
+/// Shared runtime state for transaction-protocol admission.
+///
+/// The state remains separate from the persisted server configuration so KV
+/// request handling can read it without taking the config tracker's lock.
+#[derive(Clone, Debug)]
+pub struct TxnProtocolAdmissionConfig {
+    enabled: Arc<AtomicBool>,
+}
+
+impl TxnProtocolAdmissionConfig {
+    /// Creates runtime state initialized from the persisted configuration.
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+        }
+    }
+
+    /// Returns whether incompatible transaction-protocol declarations are
+    /// rejected.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Updates the admission policy after an online configuration change.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+}
+
+/// RPC processing settings.
+///
+/// A dedicated group so future RPC-processing knobs can be added here.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct RpcWorkerConfig {
+    /// Enables offloading request decoding from the gRPC completion queue to
+    /// the unified read pool.
+    pub request_enabled: bool,
+    /// Enables offloading response encoding from the gRPC completion queue to
+    /// the unified read pool.
+    pub response_enabled: bool,
+}
+
+/// Runtime switches for offloading RPC stream processing.
+///
+/// Each stream direction is switched independently and is read when the task
+/// is spawned, so an online update applies to streams created afterwards.
+#[derive(Clone, Debug, Default)]
+pub struct RpcWorkerSwitches {
+    request_enabled: Arc<AtomicBool>,
+    response_enabled: Arc<AtomicBool>,
+}
+
+impl RpcWorkerSwitches {
+    /// Creates switches initialized from the static configuration.
+    pub fn new(config: &RpcWorkerConfig) -> Self {
+        Self {
+            request_enabled: Arc::new(AtomicBool::new(config.request_enabled)),
+            response_enabled: Arc::new(AtomicBool::new(config.response_enabled)),
+        }
+    }
+
+    pub fn request_enabled(&self) -> bool {
+        self.request_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn response_enabled(&self) -> bool {
+        self.response_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_request_enabled(&self, enabled: bool) {
+        self.request_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_response_enabled(&self, enabled: bool) {
+        self.response_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether the given stream direction should run on the unified
+    /// read pool.
+    pub fn enabled_for(&self, task_type: RpcTaskType) -> bool {
+        match task_type {
+            RpcTaskType::StreamRecv => self.request_enabled(),
+            RpcTaskType::StreamSend => self.response_enabled(),
+        }
+    }
 }
 
 /// OnlineConfig for the `server` module.
@@ -212,8 +309,6 @@ pub struct Config {
     pub end_point_enable_batch_if_possible: bool,
     #[online_config(skip)]
     pub end_point_request_max_handle_duration: ReadableDuration,
-    #[online_config(skip)]
-    pub end_point_max_concurrency: usize,
     // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
     pub end_point_memory_quota: ReadableSize,
@@ -227,6 +322,11 @@ pub struct Config {
     pub heavy_load_wait_duration: Option<ReadableDuration>,
     #[online_config(skip)]
     pub enable_request_batch: bool,
+    /// Rejects transaction RPCs whose protocol declaration is incompatible.
+    ///
+    /// Disable only as an emergency escape hatch after confirming that the
+    /// callers are safe to execute with this server's protocol semantics.
+    pub enable_txn_protocol_admission: bool,
     #[online_config(skip)]
     pub enable_index_lookup_pushdown: bool,
     #[online_config(skip)]
@@ -289,6 +389,11 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub end_point_max_tasks: Option<usize>,
+
+    /// Kept last: submodule tables must follow all scalar fields so TOML
+    /// serialization does not hit `ValueAfterTable`.
+    #[online_config(submodule)]
+    pub rpc_worker: RpcWorkerConfig,
 }
 
 impl Default for Config {
@@ -338,7 +443,6 @@ impl Default for Config {
             end_point_request_max_handle_duration: ReadableDuration::secs(
                 DEFAULT_ENDPOINT_REQUEST_MAX_HANDLE_SECS,
             ),
-            end_point_max_concurrency: cmp::max(cpu_num as usize, MIN_ENDPOINT_MAX_CONCURRENCY),
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             snap_max_total_size: ReadableSize(0),
@@ -348,6 +452,8 @@ impl Default for Config {
             heavy_load_threshold: 75,
             heavy_load_wait_duration: None,
             enable_request_batch: true,
+            enable_txn_protocol_admission: true,
+            rpc_worker: RpcWorkerConfig::default(),
             enable_index_lookup_pushdown: false,
             reject_messages_on_memory_ratio: 0.2,
             background_thread_count,
@@ -517,6 +623,8 @@ impl Config {
 pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
+    txn_protocol_admission: TxnProtocolAdmissionConfig,
+    rpc_worker_switches: RpcWorkerSwitches,
     // for handling `cop_max_resp_size` and `end_point_memory_quota`
     copr_config_manager: Box<dyn ConfigManager>,
 }
@@ -528,11 +636,15 @@ impl ServerConfigManager {
     pub fn new(
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
+        txn_protocol_admission: TxnProtocolAdmissionConfig,
+        rpc_worker_switches: RpcWorkerSwitches,
         copr_config_manager: Box<dyn ConfigManager>,
     ) -> ServerConfigManager {
         ServerConfigManager {
             config,
             grpc_mem_quota,
+            txn_protocol_admission,
+            rpc_worker_switches,
             copr_config_manager,
         }
     }
@@ -549,6 +661,19 @@ impl ConfigManager for ServerConfigManager {
             self.grpc_mem_quota
                 .clone()
                 .resize_memory(mem_quota.0 as usize);
+        }
+        if let Some(online_config::ConfigValue::Bool(enabled)) =
+            c.get("enable_txn_protocol_admission")
+        {
+            self.txn_protocol_admission.set_enabled(*enabled);
+        }
+        if let Some(online_config::ConfigValue::Module(rpc)) = c.get("rpc_worker") {
+            if let Some(online_config::ConfigValue::Bool(enabled)) = rpc.get("request_enabled") {
+                self.rpc_worker_switches.set_request_enabled(*enabled);
+            }
+            if let Some(online_config::ConfigValue::Bool(enabled)) = rpc.get("response_enabled") {
+                self.rpc_worker_switches.set_response_enabled(*enabled);
+            }
         }
 
         // Dispatch coprocessor config. Propagate errors so a failed online
@@ -737,5 +862,32 @@ mod tests {
             assert_eq!(validate_label_key(text).is_ok(), can_be_key);
             assert_eq!(validate_label_value(text).is_ok(), can_be_value);
         }
+    }
+
+    #[test]
+    fn test_rpc_worker_switches_control_directions_independently() {
+        let switches = RpcWorkerSwitches::new(&RpcWorkerConfig::default());
+        assert!(!switches.enabled_for(RpcTaskType::StreamRecv));
+        assert!(!switches.enabled_for(RpcTaskType::StreamSend));
+
+        switches.set_request_enabled(true);
+        assert!(switches.enabled_for(RpcTaskType::StreamRecv));
+        assert!(!switches.enabled_for(RpcTaskType::StreamSend));
+
+        switches.set_response_enabled(true);
+        assert!(switches.enabled_for(RpcTaskType::StreamRecv));
+        assert!(switches.enabled_for(RpcTaskType::StreamSend));
+
+        switches.set_request_enabled(false);
+        assert!(!switches.enabled_for(RpcTaskType::StreamRecv));
+        assert!(switches.enabled_for(RpcTaskType::StreamSend));
+
+        let config = RpcWorkerConfig {
+            request_enabled: true,
+            response_enabled: false,
+        };
+        let switches = RpcWorkerSwitches::new(&config);
+        assert!(switches.enabled_for(RpcTaskType::StreamRecv));
+        assert!(!switches.enabled_for(RpcTaskType::StreamSend));
     }
 }

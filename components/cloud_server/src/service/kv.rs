@@ -12,17 +12,19 @@ use std::{
 use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use futures::{
     compat::Future01CompatExt,
-    future::{self, Future, FutureExt, TryFutureExt},
-    sink::SinkExt,
-    stream::{StreamExt, TryStreamExt},
+    future::{self, BoxFuture, Future, FutureExt, TryFutureExt},
+    sink::{Sink, SinkExt},
+    stream::{Stream, StreamExt, TryStreamExt},
 };
 use grpcio::{
-    ClientStreamingSink, DuplexSink, Error as GrpcError, RequestStream, Result as GrpcResult,
-    RpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
+    ClientStreamingSink, DuplexSink, Error as GrpcError, GrpcSlice, Marshaller, MessageReader,
+    Method, MethodType, RequestStream, Result as GrpcResult, RpcContext, RpcStatus, RpcStatusCode,
+    ServerBuilder, ServerStreamingSink, ServiceBuilder, UnarySink, WriteFlags,
 };
 use health_controller::HealthController;
 use kvproto::{
     coprocessor::*,
+    errorpb,
     kvrpcpb::*,
     mpp::{
         CancelTaskRequest, CancelTaskResponse, DispatchTaskRequest, DispatchTaskResponse,
@@ -33,6 +35,7 @@ use kvproto::{
     tikvpb::*,
 };
 use log_wrappers::hex_encode;
+use prometheus::IntGauge;
 use protobuf::Message;
 use rfstore::{
     Error as RaftStoreError,
@@ -42,7 +45,13 @@ use rfstore::{
 use tikv::{
     coprocessor::Endpoint,
     forward_duplex, forward_unary,
-    server::{Proxy, load_statistics::ThreadLoadPool, metrics::*},
+    rpc_worker_pool::{RpcTaskType, RpcWorkerPoolHandle},
+    server::{
+        KEYSPACE_ID_METADATA_KEY, Proxy,
+        config::{RpcWorkerSwitches, TxnProtocolAdmissionConfig},
+        load_statistics::ThreadLoadPool,
+        metrics::*,
+    },
     storage::{
         SecondaryLocksStatus, Storage, TxnStatus,
         errors::{
@@ -72,7 +81,283 @@ use crate::server::{Error, Result as ServerResult};
 
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
+// Check the time slice after processing this many protobuf bytes per direction.
+const BATCH_COMMANDS_CODEC_CHECKPOINT_BYTES: usize = 256 * 1024;
 const UNIMPLEMENTED_MSG: &str = "not implemented";
+
+/// Accounts protobuf bytes processed by one codec direction.
+///
+/// Returns `true` once the accumulated window reaches the checkpoint size; the
+/// window then restarts so the next checkpoint is charged from zero.
+fn account_codec_bytes(processed_bytes: &mut usize, new_processed_bytes: usize) -> bool {
+    *processed_bytes = processed_bytes.saturating_add(new_processed_bytes);
+    if *processed_bytes < BATCH_COMMANDS_CODEC_CHECKPOINT_BYTES {
+        return false;
+    }
+    *processed_bytes = 0;
+    true
+}
+
+/// Keeps one active-stream gauge incremented for the lifetime of an RPC task.
+///
+/// The guard is dropped when the task completes, fails, or is cancelled, which
+/// decrements the gauge exactly once.
+struct RpcGauge {
+    gauge: IntGauge,
+}
+
+impl RpcGauge {
+    fn new_with_recv_stream(pool: RpcStreamPool) -> Self {
+        Self::new("recv", pool)
+    }
+
+    fn new_with_send_stream(pool: RpcStreamPool) -> Self {
+        Self::new("send", pool)
+    }
+
+    fn new(direction: &'static str, pool: RpcStreamPool) -> Self {
+        let gauge = GRPC_BATCH_COMMANDS_STREAM_TASKS_GAUGE_VEC
+            .with_label_values(&[direction, pool.label()]);
+        gauge.inc();
+        Self { gauge }
+    }
+}
+
+impl Drop for RpcGauge {
+    fn drop(&mut self) {
+        self.gauge.dec();
+    }
+}
+
+const TXN_PROTOCOL_WARNING_INTERVAL_SECS: u64 = 60;
+const TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS: u64 = u64::MAX;
+static LAST_UNKNOWN_TXN_PROTOCOL_ORIGIN_WARNING_SECS: AtomicU64 =
+    AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+static LAST_TXN_PROTOCOL_INCOMPATIBLE_WARNING_SECS: AtomicU64 =
+    AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+static LAST_TXN_PROTOCOL_ADMISSION_BYPASS_WARNING_SECS: AtomicU64 =
+    AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+static LAST_INVALID_TXN_REQUEST_WARNING_SECS: AtomicU64 =
+    AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+
+/// Identifies the caller of a transaction RPC for rate-limited diagnostics.
+///
+/// `RpcContext::peer()` copies a C-allocated address, so the unary form keeps
+/// the call context borrowed and reads the address only when a diagnostic is
+/// actually emitted.
+#[derive(Clone, Copy)]
+enum CallerInfo<'a> {
+    /// Unary RPCs: fetch the caller address from the gRPC call context on
+    /// demand.
+    Rpc(&'a RpcContext<'a>),
+    /// `BatchCommands`: the batch resolved one address that all sub-requests
+    /// reuse, so borrow it instead of copying it per sub-request.
+    Resolved(&'a str),
+}
+
+impl std::fmt::Display for CallerInfo<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Rendered as `{peer:"1.2.3.4:20160"}` so that more fields can be added
+        // to the caller description without changing the log consumers.
+        f.write_str("{peer:")?;
+        match self {
+            CallerInfo::Rpc(ctx) => write!(f, "{:?}", ctx.peer())?,
+            CallerInfo::Resolved(peer) => write!(f, "{:?}", peer)?,
+        }
+        f.write_str("}")
+    }
+}
+
+impl<'a> From<&'a RpcContext<'a>> for CallerInfo<'a> {
+    fn from(ctx: &'a RpcContext<'a>) -> Self {
+        CallerInfo::Rpc(ctx)
+    }
+}
+
+impl<'a> From<&'a str> for CallerInfo<'a> {
+    fn from(peer: &'a str) -> Self {
+        CallerInfo::Resolved(peer)
+    }
+}
+
+#[inline]
+fn should_log_txn_protocol_warning(last_warning_secs: &AtomicU64) -> bool {
+    let now_secs = Instant::now_coarse().second().max(0) as u64;
+    let mut last = last_warning_secs.load(Ordering::Relaxed);
+    loop {
+        if last != TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS
+            && now_secs.saturating_sub(last) < TXN_PROTOCOL_WARNING_INTERVAL_SECS
+        {
+            return false;
+        }
+        match last_warning_secs.compare_exchange_weak(
+            last,
+            now_secs,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => last = current,
+        }
+    }
+}
+
+fn check_txn_protocol_admission(
+    ctx: &Context,
+    caller: CallerInfo<'_>,
+    command: TxnRpcCommand,
+    admission_config: &TxnProtocolAdmissionConfig,
+) -> Option<errorpb::Error> {
+    let declaration = ctx.get_txn_protocol_version();
+    if ctx.get_request_origin() == RequestOrigin::RequestOriginUnknown
+        && should_log_txn_protocol_warning(&LAST_UNKNOWN_TXN_PROTOCOL_ORIGIN_WARNING_SECS)
+    {
+        warn!(
+            "transaction RPC has an unknown request origin";
+            "command" => command.get_str(),
+            "region_id" => ctx.get_region_id(),
+            "caller" => %caller,
+            "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+            "raw_request_origin" => ctx.get_request_origin() as i32,
+            "txn_protocol_version" => declaration,
+            "request_source" => ctx.get_request_source(),
+            "reason" => "unknown_request_origin",
+        );
+    }
+    match tikv::storage::txn_protocol::check_admission(ctx) {
+        Some(rejection) => {
+            record_txn_protocol_caller_audit(ctx, command, TxnRpcDeclarationState::out_of_range);
+            if !admission_config.is_enabled() {
+                record_txn_protocol_admission_bypass(
+                    ctx,
+                    command,
+                    "txn_protocol_version_out_of_range",
+                );
+                if should_log_txn_protocol_warning(&LAST_TXN_PROTOCOL_ADMISSION_BYPASS_WARNING_SECS)
+                {
+                    warn!(
+                        "transaction RPC protocol admission is bypassed";
+                        "command" => command.get_str(),
+                        "region_id" => ctx.get_region_id(),
+                        "caller" => %caller,
+                        "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+                        "raw_request_origin" => ctx.get_request_origin() as i32,
+                        "txn_protocol_version" => declaration,
+                        "request_source" => ctx.get_request_source(),
+                        "reason" => rejection.message,
+                        "min_txn_protocol_version" => rejection.min_compatible,
+                        "max_txn_protocol_version" => rejection.max_compatible,
+                    );
+                }
+                return None;
+            }
+            record_txn_protocol_incompatible_rejection(
+                ctx,
+                command,
+                "global_version",
+                "txn_protocol_version_out_of_range",
+            );
+            if should_log_txn_protocol_warning(&LAST_TXN_PROTOCOL_INCOMPATIBLE_WARNING_SECS) {
+                warn!(
+                    "transaction RPC protocol declaration is incompatible";
+                    "command" => command.get_str(),
+                    "region_id" => ctx.get_region_id(),
+                    "caller" => %caller,
+                    "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+                    "raw_request_origin" => ctx.get_request_origin() as i32,
+                    "txn_protocol_version" => declaration,
+                    "request_source" => ctx.get_request_source(),
+                    "reason" => rejection.message,
+                    "min_txn_protocol_version" => rejection.min_compatible,
+                    "max_txn_protocol_version" => rejection.max_compatible,
+                );
+            }
+            Some(rejection.into_region_error())
+        }
+        None => {
+            let declaration_state =
+                if declaration == tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_LEGACY {
+                    TxnRpcDeclarationState::legacy_or_missing
+                } else {
+                    TxnRpcDeclarationState::valid
+                };
+            record_txn_protocol_caller_audit(ctx, command, declaration_state);
+            None
+        }
+    }
+}
+
+fn reject_invalid_txn_request(
+    ctx: &Context,
+    caller: CallerInfo<'_>,
+    command: TxnRpcCommand,
+    reason: &'static str,
+) -> KeyError {
+    record_invalid_txn_request(ctx, command, reason);
+    if should_log_txn_protocol_warning(&LAST_INVALID_TXN_REQUEST_WARNING_SECS) {
+        warn!(
+            "transaction RPC request is invalid";
+            "command" => command.get_str(),
+            "region_id" => ctx.get_region_id(),
+            "caller" => %caller,
+            "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+            "raw_request_origin" => ctx.get_request_origin() as i32,
+            "txn_protocol_version" => ctx.get_txn_protocol_version(),
+            "request_source" => ctx.get_request_source(),
+            "reason" => reason,
+        );
+    }
+    let mut error = KeyError::default();
+    error.set_abort(format!("invalid_txn_request:{reason}"));
+    error
+}
+
+fn validate_resolve_lock_req(req: &ResolveLockRequest) -> Option<&'static str> {
+    let start_version = req.get_start_version();
+    if req
+        .get_txn_infos()
+        .iter()
+        .any(|info| info.get_txn() == 0 && (start_version == 0 || info.get_is_txn_file()))
+    {
+        return Some("zero_txn_info");
+    }
+    if start_version != 0 {
+        return None;
+    }
+
+    if !req.get_keys().is_empty() || req.get_is_txn_file() {
+        return Some("zero_start_version");
+    }
+    // GC's BatchResolveLocks resolves pessimistic locks individually, then can
+    // issue this empty region-level request as a successful no-op.
+    None
+}
+
+/// Reads the decimal keyspace ID from RPC metadata, returning `None` if absent
+/// or invalid. Keyspace ID zero is valid.
+fn extract_keyspace_id_from_metadata(metadata: &grpcio::Metadata) -> Option<u32> {
+    let (_, value) = metadata
+        .iter()
+        .find(|(key, _)| *key == KEYSPACE_ID_METADATA_KEY)?;
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+fn extract_keyspace_id_from_rpc(ctx: &RpcContext<'_>) -> Option<u32> {
+    extract_keyspace_id_from_metadata(ctx.request_headers())
+}
+
+/// Selects the executor for one RPC stream task.
+///
+/// The read pool needs a keyspace ID for fair accounting, so a stream without
+/// the metadata header keeps using the gRPC executor even when the direction
+/// switch is enabled.
+fn rpc_stream_pool(keyspace_id: Option<u32>, switch_enabled: bool) -> RpcStreamPool {
+    if keyspace_id.is_some() && switch_enabled {
+        RpcStreamPool::RpcWorker
+    } else {
+        RpcStreamPool::Cq
+    }
+}
 
 macro_rules! has_data_in_prefix {
     ($snap:expr, $prefix:expr) => {{
@@ -98,6 +383,10 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
 
     grpc_thread_load: Arc<ThreadLoadPool>,
 
+    // Read-pool-backed handle for RPC processing.
+    rpc_worker_pool: RpcWorkerPoolHandle,
+    rpc_worker_switches: RpcWorkerSwitches,
+
     proxy: Proxy,
 
     // For handling `CheckLeader` request.
@@ -107,6 +396,7 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
     health_controller: HealthController,
     health_feedback_interval: Option<Duration>,
     health_feedback_seq: Arc<AtomicU64>,
+    txn_protocol_admission: TxnProtocolAdmissionConfig,
 }
 
 impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat + Clone> Clone
@@ -120,11 +410,14 @@ impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat +
             ch: self.ch.clone(),
             enable_req_batch: self.enable_req_batch,
             grpc_thread_load: self.grpc_thread_load.clone(),
+            rpc_worker_pool: self.rpc_worker_pool.clone(),
+            rpc_worker_switches: self.rpc_worker_switches.clone(),
             proxy: self.proxy.clone(),
             check_leader_scheduler: self.check_leader_scheduler.clone(),
             health_controller: self.health_controller.clone(),
             health_feedback_seq: self.health_feedback_seq.clone(),
             health_feedback_interval: self.health_feedback_interval,
+            txn_protocol_admission: self.txn_protocol_admission.clone(),
         }
     }
 }
@@ -142,6 +435,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
         health_controller: HealthController,
         health_feedback_interval: Option<Duration>,
+        txn_protocol_admission: TxnProtocolAdmissionConfig,
+        rpc_worker_pool: RpcWorkerPoolHandle,
+        rpc_worker_switches: RpcWorkerSwitches,
     ) -> Self {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -154,12 +450,290 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             ch,
             enable_req_batch,
             grpc_thread_load,
+            rpc_worker_pool,
+            rpc_worker_switches,
             proxy,
             check_leader_scheduler,
             health_controller,
             health_feedback_interval,
             health_feedback_seq: Arc::new(AtomicU64::new(now_unix)),
+            txn_protocol_admission,
         }
+    }
+
+    /// Registers TiKV RPCs with explicit protobuf encoding and decoding for
+    /// BatchCommands. The RPC path and wire format remain unchanged.
+    pub fn register_services(self, builder: ServerBuilder) -> ServerBuilder
+    where
+        Self: Clone,
+    {
+        let service = self.clone();
+        builder
+            .register_service(create_tikv(service))
+            // Must be registered after the generated service: grpcio replaces
+            // handlers with the same RPC path, so the manual-codec
+            // BatchCommands handler takes precedence.
+            .register_service(Self::create_tikv_with_manual_codec(self))
+    }
+
+    /// Creates RPC handlers that perform protobuf encoding and decoding in
+    /// TiKV tasks instead of the generated gRPC marshallers.
+    fn create_tikv_with_manual_codec(mut service: Self) -> grpcio::Service {
+        ServiceBuilder::new()
+            .add_duplex_streaming_handler(
+                &Method::<MessageReader, GrpcSlice> {
+                    ty: MethodType::Duplex,
+                    name: "/tikvpb.Tikv/BatchCommands",
+                    req_mar: Marshaller {
+                        ser: |_, _| unreachable!("server-only request marshaller"),
+                        de: Ok,
+                    },
+                    resp_mar: Marshaller {
+                        ser: |bytes, output| {
+                            // Non-inline GrpcSlice clones share the underlying
+                            // grpc_slice storage and only adjust its refcount;
+                            // they do not copy the response body. Inline slices
+                            // copy only their small inline storage. The resulting
+                            // cost is negligible compared with protobuf encoding.
+                            *output = bytes.clone();
+                            Ok(())
+                        },
+                        de: |_| unreachable!("server-only response marshaller"),
+                    },
+                },
+                move |ctx, stream, sink| {
+                    service.handle_batch_commands(
+                        ctx,
+                        stream,
+                        Self::decode_batch_commands_stream,
+                        sink,
+                        Self::encode_batch_commands_sink,
+                    );
+                },
+            )
+            .build()
+    }
+
+    /// Decodes raw requests when the request task polls the stream.
+    fn decode_batch_commands_stream(
+        stream: RequestStream<MessageReader>,
+    ) -> impl Stream<Item = GrpcResult<BatchCommandsRequest>> + Send + 'static {
+        let mut decoded_bytes: usize = 0;
+        stream.and_then(move |message| {
+            let may_reschedule = Self::check_reschedule(&mut decoded_bytes, message.len());
+            async move {
+                // TODO(#6653): acquire the shared large-body codec permit
+                // before decoding once the follow-up limiter lands.
+                let request = grpcio::pb_de(message)?;
+                may_reschedule.await;
+                Ok(request)
+            }
+        })
+    }
+
+    /// Encodes responses when the sending task polls the sink.
+    fn encode_batch_commands_sink(
+        sink: DuplexSink<GrpcSlice>,
+    ) -> impl Sink<(BatchCommandsResponse, WriteFlags), Error = GrpcError> + Send + 'static {
+        let mut encoded_bytes: usize = 0;
+        sink.with(
+            move |(response, flags): (BatchCommandsResponse, WriteFlags)| {
+                let mut bytes = GrpcSlice::default();
+                // TODO(#6653): acquire the shared large-body codec permit
+                // before encoding once the follow-up limiter lands.
+                let result = grpcio::pb_ser(&response, &mut bytes);
+                let may_reschedule = Self::check_reschedule(&mut encoded_bytes, bytes.len());
+                async move {
+                    result?;
+                    may_reschedule.await;
+                    Ok((bytes, flags))
+                }
+            },
+        )
+    }
+
+    #[inline]
+    fn check_reschedule(
+        processed_bytes: &mut usize,
+        new_processed_bytes: usize,
+    ) -> impl Future<Output = ()> + Send {
+        let should_check_reschedule = account_codec_bytes(processed_bytes, new_processed_bytes);
+        async move {
+            if should_check_reschedule {
+                tikv_util::cooperative_checkpoint().await;
+            }
+        }
+    }
+
+    /// Handles requests and responses through caller-provided codec adapters.
+    /// Each adapter is polled by its corresponding RPC task.
+    /// The sink adapter is constructed after configuring gRPC forwarding.
+    fn handle_batch_commands<Q, R: 'static, S, K, AS, AK>(
+        &mut self,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<Q>,
+        adapt_stream: AS,
+        mut sink: DuplexSink<R>,
+        adapt_sink: AK,
+    ) where
+        S: Stream<Item = GrpcResult<BatchCommandsRequest>> + Send + 'static,
+        K: Sink<(BatchCommandsResponse, WriteFlags), Error = GrpcError> + Send + 'static,
+        AS: FnOnce(RequestStream<Q>) -> S,
+        AK: FnOnce(DuplexSink<R>) -> K + Send + 'static,
+    {
+        let stream = adapt_stream(stream);
+        forward_duplex!(self.proxy, batch_commands, ctx, stream, sink, adapt_sink);
+        let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
+
+        let ctx = Arc::new(ctx);
+        let peer = ctx.peer();
+        let txn_protocol_admission = self.txn_protocol_admission.clone();
+        let storage = self.storage.clone();
+        let copr = self.copr.clone();
+        let pool_size = storage.get_normal_pool_size();
+        let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
+        let mut health_feedback_attacher = HealthFeedbackAttacher::new(
+            self.store_id,
+            self.health_controller.clone(),
+            self.health_feedback_seq.clone(),
+            self.health_feedback_interval,
+        );
+        let keyspace_id = extract_keyspace_id_from_rpc(&ctx);
+        let request_handler = stream
+            .try_for_each(move |mut req| {
+                let request_ids = req.take_request_ids();
+                let requests: Vec<_> = req.take_requests().into();
+                let queue = storage.get_readpool_queue_per_worker();
+                let mut batcher = batch_builder.build(queue, request_ids.len());
+                GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
+                for (id, req) in request_ids.into_iter().zip(requests) {
+                    handle_batch_commands_request(
+                        &mut batcher,
+                        &storage,
+                        &copr,
+                        peer.as_str(),
+                        &txn_protocol_admission,
+                        id,
+                        req,
+                        &tx,
+                    );
+                    if let Some(batch) = batcher.as_mut() {
+                        batch.maybe_commit(&storage, &tx);
+                    }
+                }
+                if let Some(batch) = batcher {
+                    batch.commit(&storage, &tx);
+                }
+                future::ok(())
+            })
+            .unwrap_or_else(|e| error!("batch_commands error"; "err" => %e));
+
+        let (start_recv_tx, start_recv_rx) = futures::channel::oneshot::channel::<()>();
+        let recv_task = async move {
+            if start_recv_rx.await.is_err() {
+                return;
+            }
+            request_handler.await;
+        };
+
+        // Submit the receive task first, but withhold the request handler so a
+        // failed send admission cannot leave requests dispatched without a
+        // response task.
+        if let Err(err) = self.spawn_rpc_task(
+            &ctx,
+            keyspace_id,
+            RpcTaskType::StreamRecv,
+            CommandPri::Normal,
+            recv_task,
+        ) {
+            error!("spawn batch_commands recv task failed"; "err" => ?err, "keyspace_id" => ?keyspace_id);
+            return;
+        }
+
+        let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
+        let response_retriever = BatchReceiver::new(
+            rx,
+            GRPC_MSG_MAX_BATCH_SIZE,
+            MeasuredBatchResponse::default,
+            collect_batch_resp,
+        );
+
+        let mut response_retriever = response_retriever.map(move |mut item| {
+            handle_measures_for_batch_commands(&mut item);
+            let mut r = item.batch_resp;
+            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
+            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
+            health_feedback_attacher.attach_if_needed(&mut r);
+            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
+                r,
+                WriteFlags::default().buffer_hint(false),
+            ))
+        });
+
+        let send_task = async move {
+            let sink = adapt_sink(sink);
+            futures::pin_mut!(sink);
+            if let Err(e) = sink.send_all(&mut response_retriever).await {
+                debug!("kv rpc failed";
+                    "request" => "batch_commands",
+                    "err" => ?e
+                );
+                return;
+            }
+            if let Err(e) = sink.close().await {
+                debug!("kv rpc failed";
+                    "request" => "batch_commands",
+                    "err" => ?e
+                );
+            }
+        };
+
+        if let Err(err) = self.spawn_rpc_task(
+            &ctx,
+            keyspace_id,
+            RpcTaskType::StreamSend,
+            CommandPri::Normal,
+            send_task,
+        ) {
+            error!("spawn batch_commands send task failed"; "err" => ?err, "keyspace_id" => ?keyspace_id);
+            return;
+        }
+
+        // Both tasks are admitted. Let the receive task start dispatching
+        // requests now that the send task owns the sink.
+        let _ = start_recv_tx.send(());
+    }
+
+    /// Spawns an RPC task on the read pool when the stream carries a keyspace
+    /// ID and the direction switch is enabled. Streams without a keyspace ID
+    /// stay on the gRPC executor because fair accounting needs an owner.
+    fn spawn_rpc_task<Fut>(
+        &self,
+        ctx: &RpcContext<'_>,
+        keyspace_id: Option<u32>,
+        task_type: RpcTaskType,
+        priority: CommandPri,
+        task: Fut,
+    ) -> Result<(), ReadPoolError>
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let pool = rpc_stream_pool(keyspace_id, self.rpc_worker_switches.enabled_for(task_type));
+        let guard = match task_type {
+            RpcTaskType::StreamRecv => RpcGauge::new_with_recv_stream(pool),
+            RpcTaskType::StreamSend => RpcGauge::new_with_send_stream(pool),
+        };
+        let task = async move {
+            let _guard = guard;
+            task.await;
+        };
+        if let (RpcStreamPool::RpcWorker, Some(keyspace_id)) = (pool, keyspace_id) {
+            self.rpc_worker_pool
+                .spawn(keyspace_id, task_type, priority, task)?;
+        } else {
+            ctx.spawn(task);
+        }
+        Ok(())
     }
 }
 
@@ -173,7 +747,8 @@ macro_rules! handle_request {
             let begin_instant = Instant::now_coarse();
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
-            let resp = $future_name(&self.storage, req);
+            let caller = CallerInfo::from(&ctx);
+            let resp = $future_name(&self.storage, req, caller, &self.txn_protocol_admission);
             let task = async move {
                 let resp = resp.await?;
                 let elapsed = begin_instant.saturating_elapsed();
@@ -339,7 +914,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let future = future_copr(&self.copr, Some(ctx.peer()), req);
+        let future = future_copr(&self.copr, ctx.peer(), req, &self.txn_protocol_admission);
         let task = async move {
             let resp = future.await?.consume();
             sink.success(resp).await?;
@@ -595,6 +1170,39 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut sink: ServerStreamingSink<Response>,
     ) {
         let begin_instant = Instant::now_coarse();
+
+        let caller = CallerInfo::from(&ctx);
+        if let Some(error) = check_txn_protocol_admission(
+            req.get_context(),
+            caller,
+            TxnRpcCommand::coprocessor,
+            &self.txn_protocol_admission,
+        ) {
+            let mut response = Response::default();
+            response.set_region_error(error);
+            let future = async move {
+                match sink
+                    .send((response, WriteFlags::default().buffer_hint(true)))
+                    .await
+                {
+                    Ok(()) => {
+                        GRPC_MSG_HISTOGRAM_STATIC
+                            .coprocessor_stream
+                            .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                        let _ = sink.close().await;
+                    }
+                    Err(e) => {
+                        debug!("kv rpc failed";
+                            "request" => "coprocessor_stream",
+                            "err" => ?e
+                        );
+                        GRPC_MSG_FAIL_COUNTER.coprocessor_stream.inc();
+                    }
+                }
+            };
+            ctx.spawn(future);
+            return;
+        }
 
         let mut stream = self
             .copr
@@ -878,76 +1486,15 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<BatchCommandsRequest>,
-        mut sink: DuplexSink<BatchCommandsResponse>,
+        sink: DuplexSink<BatchCommandsResponse>,
     ) {
-        forward_duplex!(self.proxy, batch_commands, ctx, stream, sink);
-        let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
-
-        let ctx = Arc::new(ctx);
-        let peer = ctx.peer();
-        let storage = self.storage.clone();
-        let copr = self.copr.clone();
-        let pool_size = storage.get_normal_pool_size();
-        let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
-        let mut health_feedback_attacher = HealthFeedbackAttacher::new(
-            self.store_id,
-            self.health_controller.clone(),
-            self.health_feedback_seq.clone(),
-            self.health_feedback_interval,
+        self.handle_batch_commands(
+            ctx,
+            stream,
+            std::convert::identity,
+            sink,
+            std::convert::identity,
         );
-        let request_handler = stream.try_for_each(move |mut req| {
-            let request_ids = req.take_request_ids();
-            let requests: Vec<_> = req.take_requests().into();
-            let queue = storage.get_readpool_queue_per_worker();
-            let mut batcher = batch_builder.build(queue, request_ids.len());
-            GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
-            for (id, req) in request_ids.into_iter().zip(requests) {
-                handle_batch_commands_request(&mut batcher, &storage, &copr, &peer, id, req, &tx);
-                if let Some(batch) = batcher.as_mut() {
-                    batch.maybe_commit(&storage, &tx);
-                }
-            }
-            if let Some(batch) = batcher {
-                batch.commit(&storage, &tx);
-            }
-            future::ok(())
-        });
-        ctx.spawn(request_handler.unwrap_or_else(|e| error!("batch_commands error"; "err" => %e)));
-
-        let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
-        let response_retriever = BatchReceiver::new(
-            rx,
-            GRPC_MSG_MAX_BATCH_SIZE,
-            MeasuredBatchResponse::default,
-            collect_batch_resp,
-        );
-
-        let mut response_retriever = response_retriever.map(move |mut item| {
-            handle_measures_for_batch_commands(&mut item);
-            let mut r = item.batch_resp;
-            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
-            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
-            health_feedback_attacher.attach_if_needed(&mut r);
-            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
-                r,
-                WriteFlags::default().buffer_hint(false),
-            ))
-        });
-
-        let send_task = async move {
-            sink.send_all(&mut response_retriever).await?;
-            sink.close().await?;
-            Ok(())
-        }
-        .map_err(|e: grpcio::Error| {
-            debug!("kv rpc failed";
-                "request" => "batch_commands",
-                "err" => ?e
-            );
-        })
-        .map(|_| ());
-
-        ctx.spawn(send_task);
     }
 
     fn batch_coprocessor(
@@ -1318,10 +1865,12 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     copr: &Endpoint<RaftKv>,
     peer: &str,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
     id: u64,
     req: batch_commands_request::Request,
     tx: &Sender<MeasuredSingleResponse>,
 ) {
+    let caller = CallerInfo::from(peer);
     match req.cmd {
         None => {
             let begin_instant = Instant::now();
@@ -1339,10 +1888,32 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 .as_mut()
                 .is_some_and(|req_batch| req_batch.can_batch_get(&req))
             {
-                batcher.as_mut().unwrap().add_get_request(req, id);
+                if let Some(err) = check_txn_protocol_admission(
+                    req.get_context(),
+                    caller,
+                    TxnRpcCommand::get,
+                    txn_protocol_admission,
+                ) {
+                    let begin_instant = Instant::now();
+                    let mut get_resp = GetResponse::default();
+                    get_resp.set_region_error(err);
+                    let resp = future::ok(batch_commands_response::Response {
+                        cmd: Some(batch_commands_response::response::Cmd::Get(get_resp)),
+                        ..Default::default()
+                    });
+                    response_batch_commands_request(
+                        id,
+                        resp,
+                        tx.clone(),
+                        begin_instant,
+                        GrpcTypeKind::kv_get,
+                    );
+                } else {
+                    batcher.as_mut().unwrap().add_get_request(req, id);
+                }
             } else {
                 let begin_instant = Instant::now();
-                let resp = future_get(storage, req)
+                let resp = future_get(storage, req, caller, txn_protocol_admission)
                     .map_ok(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Get(resp)),
                         ..Default::default()
@@ -1359,7 +1930,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Coprocessor(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_copr(copr, Some(peer.to_string()), req)
+            let resp = future_copr(copr, peer.to_owned(), req, txn_protocol_admission)
                 .map_ok(|resp| {
                     resp.map(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Coprocessor(resp)),
@@ -1377,7 +1948,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Scan(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_scan(storage, req)
+            let resp = future_scan(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Scan(resp)),
                     ..Default::default()
@@ -1393,7 +1964,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Prewrite(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_prewrite(storage, req)
+            let resp = future_prewrite(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Prewrite(resp)),
                     ..Default::default()
@@ -1409,7 +1980,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Commit(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_commit(storage, req)
+            let resp = future_commit(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Commit(resp)),
                     ..Default::default()
@@ -1425,7 +1996,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Cleanup(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_cleanup(storage, req)
+            let resp = future_cleanup(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Cleanup(resp)),
                     ..Default::default()
@@ -1441,7 +2012,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::BatchGet(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_batch_get(storage, req)
+            let resp = future_batch_get(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchGet(resp)),
                     ..Default::default()
@@ -1457,7 +2028,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::BatchRollback(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_batch_rollback(storage, req)
+            let resp = future_batch_rollback(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchRollback(resp)),
                     ..Default::default()
@@ -1473,7 +2044,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::TxnHeartBeat(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_txn_heart_beat(storage, req)
+            let resp = future_txn_heart_beat(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::TxnHeartBeat(resp)),
                     ..Default::default()
@@ -1489,7 +2060,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::CheckTxnStatus(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_check_txn_status(storage, req)
+            let resp = future_check_txn_status(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckTxnStatus(resp)),
                     ..Default::default()
@@ -1505,7 +2076,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::CheckSecondaryLocks(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_check_secondary_locks(storage, req)
+            let resp = future_check_secondary_locks(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckSecondaryLocks(
                         resp,
@@ -1523,7 +2094,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::ScanLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_scan_lock(storage, req)
+            let resp = future_scan_lock(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ScanLock(resp)),
                     ..Default::default()
@@ -1539,7 +2110,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::ResolveLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_resolve_lock(storage, req)
+            let resp = future_resolve_lock(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ResolveLock(resp)),
                     ..Default::default()
@@ -1571,7 +2142,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::DeleteRange(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_delete_range(storage, req)
+            let resp = future_delete_range(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::DeleteRange(resp)),
                     ..Default::default()
@@ -1717,14 +2288,15 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::PessimisticLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_acquire_pessimistic_lock(storage, req)
-                .map_ok(|resp| batch_commands_response::Response {
-                    cmd: Some(batch_commands_response::response::Cmd::PessimisticLock(
-                        resp,
-                    )),
-                    ..Default::default()
-                })
-                .map_err(|_| GRPC_MSG_FAIL_COUNTER.kv_pessimistic_lock.inc());
+            let resp =
+                future_acquire_pessimistic_lock(storage, req, caller, txn_protocol_admission)
+                    .map_ok(|resp| batch_commands_response::Response {
+                        cmd: Some(batch_commands_response::response::Cmd::PessimisticLock(
+                            resp,
+                        )),
+                        ..Default::default()
+                    })
+                    .map_err(|_| GRPC_MSG_FAIL_COUNTER.kv_pessimistic_lock.inc());
             response_batch_commands_request(
                 id,
                 resp,
@@ -1735,7 +2307,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::PessimisticRollback(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_pessimistic_rollback(storage, req)
+            let resp = future_pessimistic_rollback(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::PessimisticRollback(
                         resp,
@@ -1872,7 +2444,19 @@ async fn future_handle_empty(
 fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
-) -> impl Future<Output = ServerResult<GetResponse>> {
+    caller: CallerInfo<'_>,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
+) -> BoxFuture<'static, ServerResult<GetResponse>> {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::get,
+        txn_protocol_admission,
+    ) {
+        let mut resp = GetResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -1958,7 +2542,19 @@ fn set_time_detail(
 fn future_scan<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanRequest,
-) -> impl Future<Output = ServerResult<ScanResponse>> {
+    caller: CallerInfo<'_>,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
+) -> BoxFuture<'static, ServerResult<ScanResponse>> {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::scan,
+        txn_protocol_admission,
+    ) {
+        let mut resp = ScanResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2035,7 +2631,19 @@ fn future_scan<L: LockManager, F: KvFormat>(
 fn future_batch_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: BatchGetRequest,
-) -> impl Future<Output = ServerResult<BatchGetResponse>> {
+    caller: CallerInfo<'_>,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
+) -> BoxFuture<'static, ServerResult<BatchGetResponse>> {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::batch_get,
+        txn_protocol_admission,
+    ) {
+        let mut resp = BatchGetResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2105,7 +2713,19 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
 fn future_scan_lock<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanLockRequest,
-) -> impl Future<Output = ServerResult<ScanLockResponse>> {
+    caller: CallerInfo<'_>,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
+) -> BoxFuture<'static, ServerResult<ScanLockResponse>> {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::scan_lock,
+        txn_protocol_admission,
+    ) {
+        let mut resp = ScanLockResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2165,7 +2785,19 @@ async fn future_gc(_: GcRequest) -> ServerResult<GcResponse> {
 fn future_delete_range<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: DeleteRangeRequest,
-) -> impl Future<Output = ServerResult<DeleteRangeResponse>> {
+    caller: CallerInfo<'_>,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
+) -> BoxFuture<'static, ServerResult<DeleteRangeResponse>> {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::delete_range,
+        txn_protocol_admission,
+    ) {
+        let mut resp = DeleteRangeResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2201,9 +2833,20 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
 
 fn future_copr<E: Engine>(
     copr: &Endpoint<E>,
-    peer: Option<String>,
+    peer: String,
     req: Request,
-) -> impl Future<Output = ServerResult<MemoryTraceGuard<Response>>> {
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
+) -> BoxFuture<'static, ServerResult<MemoryTraceGuard<Response>>> {
+    if let Some(error) = check_txn_protocol_admission(
+        req.get_context(),
+        CallerInfo::from(peer.as_str()),
+        TxnRpcCommand::coprocessor,
+        txn_protocol_admission,
+    ) {
+        let mut response = Response::default();
+        response.set_region_error(error);
+        return future::ready(Ok(response.into())).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2212,13 +2855,58 @@ fn future_copr<E: Engine>(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
     ));
-    let ret = copr.parse_and_handle_unary_request(req, peer);
+    let ret = copr.parse_and_handle_unary_request(req, Some(peer));
     async move { Ok(ret.await) }.boxed()
 }
 
+macro_rules! set_invalid_txn_request_error {
+    ($resp:ident, $error:expr,PrewriteResponse) => {
+        $resp.set_errors(vec![$error].into());
+    };
+    ($resp:ident, $error:expr,PessimisticLockResponse) => {
+        $resp.set_errors(vec![$error].into());
+    };
+    ($resp:ident, $error:expr,PessimisticRollbackResponse) => {
+        $resp.set_errors(vec![$error].into());
+    };
+    ($resp:ident, $error:expr,BatchRollbackResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,ResolveLockResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,CommitResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,CleanupResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,TxnHeartBeatResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,CheckTxnStatusResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,CheckSecondaryLocksResponse) => {
+        $resp.set_error($error);
+    };
+}
+
 macro_rules! txn_command_future {
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, ($req) {$($prelude)*}; ($v, $resp, $tracker) {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, validate_txn_req: |$validation_req:ident| $invalid_reason:expr; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {
+            if let Some(reason) = (|$validation_req: &$req_ty| $invalid_reason)(&req) {
+                let mut resp = $resp_ty::default();
+                let error = reject_invalid_txn_request(
+                    req.get_context(),
+                    caller,
+                    TxnRpcCommand::$command,
+                    reason,
+                );
+                set_invalid_txn_request_error!(resp, error, $resp_ty);
+                return future::ready(Ok(resp)).boxed();
+            }
+        }; ($v, $resp, $tracker) {
             $else_branch
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
@@ -2228,8 +2916,24 @@ macro_rules! txn_command_future {
         });
     };
 
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident, $tracker: ident) $else_branch: block ) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp, $tracker) {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, validate_txn_req: |$validation_req:ident| $invalid_reason:expr; ($v: ident, $resp: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {
+            if let Some(reason) = (|$validation_req: &$req_ty| $invalid_reason)(&req) {
+                let mut resp = $resp_ty::default();
+                let error = reject_invalid_txn_request(
+                    req.get_context(),
+                    caller,
+                    TxnRpcCommand::$command,
+                    reason,
+                );
+                set_invalid_txn_request_error!(resp, error, $resp_ty);
+                return future::ready(Ok(resp)).boxed();
+            }
+        }; ($v, $resp, tracker) $else_branch);
+    };
+
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, ($req, caller) {$($prelude)*}; ($v, $resp, $tracker) {
             $else_branch
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
@@ -2239,17 +2943,44 @@ macro_rules! txn_command_future {
         });
     };
 
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident) $else_branch: block ) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp, tracker) { $else_branch });
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, ($req, caller) {$($prelude)*}; ($v, $resp, tracker) { $else_branch });
     };
 
-    (inner $fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($v: ident, $resp: ident, $tracker: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {}; ($v, $resp, $tracker) {
+            $else_branch
+            GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
+                tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
+                tracker.write_write_detail($resp.mut_exec_details_v2().mut_write_detail());
+                tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
+            });
+        });
+    };
+
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($v: ident, $resp: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {}; ($v, $resp, tracker) { $else_branch });
+    };
+
+    (inner $fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($req: ident, $caller: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
         fn $fn_name<E: Engine, L: LockManager, F: KvFormat>(
             storage: &Storage<E, L, F>,
             $req: $req_ty,
-        ) -> impl Future<Output = ServerResult<$resp_ty>> {
-            $($prelude)*
+            $caller: CallerInfo<'_>,
+            txn_protocol_admission: &TxnProtocolAdmissionConfig,
+        ) -> BoxFuture<'static, ServerResult<$resp_ty>> {
             let ctx = $req.get_context();
+            if let Some(err) = check_txn_protocol_admission(
+                ctx,
+                $caller,
+                TxnRpcCommand::$command,
+                txn_protocol_admission,
+            ) {
+                let mut resp = $resp_ty::default();
+                resp.set_region_error(err);
+                return future::ready(Ok(resp)).boxed();
+            }
+            $($prelude)*
             set_tls_trace_ctx(TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags()));
             let $tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
                 $req.get_context(),
@@ -2283,14 +3014,18 @@ macro_rules! txn_command_future {
     };
 }
 
-txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp, tracker) {{
+txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, prewrite,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {{
     if let Ok(v) = &v {
         resp.set_min_commit_ts(v.min_commit_ts.into_inner());
         resp.set_one_pc_commit_ts(v.one_pc_commit_ts.into_inner());
     }
     resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
 }});
-txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp, tracker) {
+txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, pessimistic_lock,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     match v {
         Ok(Ok(res)) => match res.try_into_legacy_values_and_not_founds() {
             Ok(legacy) => {
@@ -2302,20 +3037,28 @@ txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, Pes
         Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
     }
 });
-txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, (v, resp, tracker) {
+txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, pessimistic_rollback,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     resp.set_errors(extract_key_errors(v).into())
 });
-txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, (v, resp, tracker) {
+txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, batch_rollback,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, (v, resp, tracker) {
+txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, resolve_lock,
+    validate_txn_req: |req| validate_resolve_lock_req(req);
+    (v, resp, tracker) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, tracker) {
+txn_command_future!(future_commit, CommitRequest, CommitResponse, commit,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     match v {
         Ok(TxnStatus::Committed { commit_ts }) => {
             resp.set_commit_version(commit_ts.into_inner())
@@ -2324,7 +3067,9 @@ txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, trac
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
+txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, cleanup,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp) {
     if let Err(e) = v {
         if let Some(ts) = extract_committed(&e) {
             resp.set_commit_version(ts.into_inner());
@@ -2333,7 +3078,9 @@ txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
         }
     }
 });
-txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, (v, resp, tracker) {
+txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, txn_heart_beat,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     match v {
         Ok(txn_status) => {
             if let TxnStatus::Uncommitted { lock, .. } = txn_status {
@@ -2345,7 +3092,8 @@ txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResp
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStatusResponse,
+txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStatusResponse, check_txn_status,
+    validate_txn_req: |req| (req.get_lock_ts() == 0).then_some("zero_lock_ts");
     (v, resp, tracker) {
         match v {
             Ok(txn_status) => match txn_status {
@@ -2369,7 +3117,9 @@ txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStat
             Err(e) => resp.set_error(extract_key_error(&e)),
         }
 });
-txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, (status, resp, tracker) {
+txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, check_secondary_locks,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (status, resp, tracker) {
     match status {
         Ok(SecondaryLocksStatus::Locked(locks)) => {
             resp.set_locks(locks.into());
@@ -2381,13 +3131,13 @@ txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, Ch
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, (v, resp) {
+txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, mvcc_get_by_key, (v, resp) {
     match v {
         Ok(mvcc) => resp.set_info(mvcc.into_proto()),
         Err(e) => resp.set_error(format!("{}", e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, (v, resp) {
+txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, mvcc_get_by_start_ts, (v, resp) {
     match v {
         Ok(Some((k, vv))) => {
             resp.set_key(k.into_raw().unwrap());
@@ -2418,7 +3168,10 @@ pub mod batch_commands_request {
 
 use protobuf::RepeatedField;
 use rfstore::store::StoreMsg;
-use tikv::server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse};
+use tikv::{
+    read_pool::ReadPoolError,
+    server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse},
+};
 use tikv_alloc::MemoryTraceGuard;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 
@@ -2515,9 +3268,17 @@ impl HealthFeedbackAttacher {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{
+        sync::{Arc, mpsc},
+        thread,
+        time::Duration,
+    };
 
     use futures::{channel::oneshot, executor::block_on};
+    use grpcio::MetadataBuilder;
+    use security::SecurityManager;
+    use slog::slog_warn;
+    use tikv::{server::config::RpcWorkerConfig, storage::txn_protocol::TXN_PROTOCOL_VERSION_MAX};
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
@@ -2544,6 +3305,133 @@ mod tests {
         poll_future_notify(task);
         signal_tx.send(()).unwrap();
         assert_eq!(block_on(rx1).unwrap(), 200);
+    }
+
+    #[test]
+    fn test_check_txn_protocol_admission() {
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_MAX + 1);
+        let caller = CallerInfo::from("127.0.0.1:20160");
+        let admission_config = TxnProtocolAdmissionConfig::new(true);
+
+        let error = check_txn_protocol_admission(
+            &ctx,
+            caller,
+            TxnRpcCommand::coprocessor,
+            &admission_config,
+        )
+        .unwrap();
+        assert!(error.has_incompatible_request());
+        assert_eq!(
+            error
+                .get_incompatible_request()
+                .get_provided_txn_protocol_version(),
+            TXN_PROTOCOL_VERSION_MAX + 1
+        );
+
+        admission_config.set_enabled(false);
+        assert!(
+            check_txn_protocol_admission(
+                &ctx,
+                caller,
+                TxnRpcCommand::coprocessor,
+                &admission_config,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_txn_protocol_warning_is_rate_limited() {
+        let last_warning_secs = AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+        assert!(should_log_txn_protocol_warning(&last_warning_secs));
+        assert!(!should_log_txn_protocol_warning(&last_warning_secs));
+    }
+
+    #[test]
+    fn test_resolve_lock_request_validation() {
+        let req = ResolveLockRequest::default();
+        assert_eq!(validate_resolve_lock_req(&req), None);
+
+        let mut req = ResolveLockRequest::default();
+        req.mut_keys().push(b"key".to_vec());
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_start_version"));
+
+        let mut req = ResolveLockRequest::default();
+        req.mut_txn_infos().push(Default::default());
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_txn_info"));
+
+        let mut req = ResolveLockRequest::default();
+        req.set_start_version(1);
+        req.mut_txn_infos().push(Default::default());
+        assert_eq!(validate_resolve_lock_req(&req), None);
+
+        let mut req = ResolveLockRequest::default();
+        req.set_start_version(1);
+        let mut info = TxnInfo::default();
+        info.set_is_txn_file(true);
+        req.mut_txn_infos().push(info);
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_txn_info"));
+
+        let mut req = ResolveLockRequest::default();
+        let mut info = TxnInfo::default();
+        info.set_is_txn_file(true);
+        req.mut_txn_infos().push(info);
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_txn_info"));
+
+        let mut req = ResolveLockRequest::default();
+        let mut info = TxnInfo::default();
+        info.set_txn(1);
+        info.set_is_txn_file(true);
+        req.mut_txn_infos().push(info);
+        assert_eq!(validate_resolve_lock_req(&req), None);
+
+        let mut req = ResolveLockRequest::default();
+        req.set_start_version(1);
+        assert_eq!(validate_resolve_lock_req(&req), None);
+
+        let mut req = ResolveLockRequest::default();
+        req.set_start_version(1);
+        let mut info = TxnInfo::default();
+        info.set_txn(1);
+        info.set_is_txn_file(true);
+        req.mut_txn_infos().push(info);
+        assert_eq!(validate_resolve_lock_req(&req), None);
+    }
+
+    #[test]
+    fn test_caller_info_renders_the_caller_description() {
+        let caller = CallerInfo::from("127.0.0.1:20160");
+        assert_eq!(caller.to_string(), r#"{peer:"127.0.0.1:20160"}"#);
+
+        // The rendered value is only produced when the log record is
+        // constructed, so a resolved caller costs nothing on the fast path.
+        let buffer = log_wrappers::test_util::SyncLoggerBuffer::new();
+        let logger = buffer.build_logger();
+        slog_warn!(logger, "transaction RPC protocol declaration is incompatible";
+            "caller" => %caller,
+        );
+        assert_eq!(
+            buffer.as_string(),
+            format!(
+                "TIME WARN transaction RPC protocol declaration is incompatible, caller: {caller}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_reject_invalid_txn_request() {
+        let caller = CallerInfo::from("127.0.0.1:20160");
+        assert_eq!(
+            reject_invalid_txn_request(
+                &Context::default(),
+                caller,
+                TxnRpcCommand::prewrite,
+                "zero_start_version",
+            )
+            .get_abort(),
+            "invalid_txn_request:zero_start_version"
+        );
     }
 
     #[test]
@@ -2675,5 +3563,275 @@ mod tests {
                 i
             );
         }
+    }
+
+    #[test]
+    fn test_extract_keyspace_id_from_metadata() {
+        let metadata = |entries: &[(&str, &str)]| {
+            let mut builder = MetadataBuilder::with_capacity(entries.len());
+            for (key, value) in entries {
+                builder.add_str(key, value).unwrap();
+            }
+            builder.build()
+        };
+
+        assert_eq!(extract_keyspace_id_from_metadata(&metadata(&[])), None);
+        assert_eq!(
+            extract_keyspace_id_from_metadata(&metadata(&[(KEYSPACE_ID_METADATA_KEY, "0")])),
+            Some(0)
+        );
+        assert_eq!(
+            extract_keyspace_id_from_metadata(&metadata(&[(KEYSPACE_ID_METADATA_KEY, "42")])),
+            Some(42)
+        );
+        assert_eq!(
+            extract_keyspace_id_from_metadata(&metadata(&[(KEYSPACE_ID_METADATA_KEY, "abc")])),
+            None
+        );
+        assert_eq!(
+            extract_keyspace_id_from_metadata(&metadata(&[(KEYSPACE_ID_METADATA_KEY, "")])),
+            None
+        );
+        let overflowing_keyspace_id = u64::from(u32::MAX).saturating_add(1).to_string();
+        assert_eq!(
+            extract_keyspace_id_from_metadata(&metadata(&[(
+                KEYSPACE_ID_METADATA_KEY,
+                &overflowing_keyspace_id,
+            )])),
+            None
+        );
+        assert_eq!(
+            extract_keyspace_id_from_metadata(&metadata(&[
+                ("unrelated", "42"),
+                (KEYSPACE_ID_METADATA_KEY, "7"),
+            ])),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn test_account_codec_bytes_checkpoints_and_resets_window() {
+        let threshold = BATCH_COMMANDS_CODEC_CHECKPOINT_BYTES;
+        let mut processed = 0;
+        assert!(!account_codec_bytes(&mut processed, threshold - 1));
+        assert_eq!(processed, threshold - 1);
+        assert!(account_codec_bytes(&mut processed, 1));
+        assert_eq!(processed, 0);
+
+        assert!(!account_codec_bytes(&mut processed, threshold / 2));
+        assert!(account_codec_bytes(
+            &mut processed,
+            threshold - threshold / 2
+        ));
+        assert_eq!(processed, 0);
+
+        // A single message larger than the checkpoint size triggers once.
+        assert!(account_codec_bytes(&mut processed, threshold * 2));
+        assert_eq!(processed, 0);
+
+        // Saturating addition still triggers and resets the window.
+        processed = usize::MAX;
+        assert!(account_codec_bytes(&mut processed, usize::MAX));
+        assert_eq!(processed, 0);
+    }
+
+    #[test]
+    fn test_rpc_stream_pool_requires_keyspace_id_and_enabled_switch() {
+        assert_eq!(rpc_stream_pool(None, true), RpcStreamPool::Cq);
+        assert_eq!(rpc_stream_pool(Some(0), false), RpcStreamPool::Cq);
+        assert_eq!(rpc_stream_pool(Some(0), true), RpcStreamPool::RpcWorker);
+        assert_eq!(rpc_stream_pool(Some(42), true), RpcStreamPool::RpcWorker);
+    }
+
+    #[test]
+    fn test_rpc_stream_pool_switch_matrix() {
+        for (request_enabled, response_enabled) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let switches = RpcWorkerSwitches::new(&RpcWorkerConfig {
+                request_enabled,
+                response_enabled,
+            });
+            let expected = |enabled: bool| {
+                if enabled {
+                    RpcStreamPool::RpcWorker
+                } else {
+                    RpcStreamPool::Cq
+                }
+            };
+            assert_eq!(
+                rpc_stream_pool(Some(11), switches.enabled_for(RpcTaskType::StreamRecv)),
+                expected(request_enabled),
+                "request_enabled={request_enabled}, response_enabled={response_enabled}"
+            );
+            assert_eq!(
+                rpc_stream_pool(Some(12), switches.enabled_for(RpcTaskType::StreamSend)),
+                expected(response_enabled),
+                "request_enabled={request_enabled}, response_enabled={response_enabled}"
+            );
+        }
+
+        let switches = RpcWorkerSwitches::new(&RpcWorkerConfig {
+            request_enabled: true,
+            response_enabled: true,
+        });
+        for task_type in [RpcTaskType::StreamRecv, RpcTaskType::StreamSend] {
+            assert_eq!(
+                rpc_stream_pool(None, switches.enabled_for(task_type)),
+                RpcStreamPool::Cq,
+                "keyspace-less {task_type:?} must stay on the gRPC executor"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rpc_gauge_tracks_task_lifetime() {
+        assert_eq!(RpcStreamPool::Cq.label(), "grpc_cq");
+        assert_eq!(RpcStreamPool::RpcWorker.label(), "rpc_worker");
+
+        let value = |direction: &str, pool: RpcStreamPool| {
+            GRPC_BATCH_COMMANDS_STREAM_TASKS_GAUGE_VEC
+                .with_label_values(&[direction, pool.label()])
+                .get()
+        };
+
+        for (task_type, direction) in [
+            (RpcTaskType::StreamRecv, "recv"),
+            (RpcTaskType::StreamSend, "send"),
+        ] {
+            for pool in [RpcStreamPool::Cq, RpcStreamPool::RpcWorker] {
+                let baseline = value(direction, pool);
+                let guard = match task_type {
+                    RpcTaskType::StreamRecv => RpcGauge::new_with_recv_stream(pool),
+                    RpcTaskType::StreamSend => RpcGauge::new_with_send_stream(pool),
+                };
+                assert_eq!(value(direction, pool), baseline + 1);
+                drop(guard);
+                assert_eq!(value(direction, pool), baseline);
+            }
+        }
+
+        // A task dropped before it runs releases the gauge as well.
+        let baseline = value("recv", RpcStreamPool::Cq);
+        let guard = RpcGauge::new_with_recv_stream(RpcStreamPool::Cq);
+        let task = async move {
+            let _guard = guard;
+            futures::future::pending::<()>().await;
+        };
+        assert_eq!(value("recv", RpcStreamPool::Cq), baseline + 1);
+        drop(task);
+        assert_eq!(value("recv", RpcStreamPool::Cq), baseline);
+    }
+
+    #[derive(Clone)]
+    struct BatchCommandsTarget {
+        keyspace_tx: mpsc::Sender<Option<String>>,
+    }
+
+    impl Tikv for BatchCommandsTarget {
+        fn batch_commands(
+            &mut self,
+            ctx: RpcContext<'_>,
+            stream: RequestStream<BatchCommandsRequest>,
+            sink: DuplexSink<BatchCommandsResponse>,
+        ) {
+            let keyspace_id = ctx
+                .request_headers()
+                .iter()
+                .find(|(key, _)| *key == KEYSPACE_ID_METADATA_KEY)
+                .and_then(|(_, value)| std::str::from_utf8(value).ok().map(str::to_owned));
+            self.keyspace_tx.send(keyspace_id).unwrap();
+            ctx.spawn(async move {
+                futures::pin_mut!(stream);
+                futures::pin_mut!(sink);
+                let _ = stream.next().await;
+                let _ = sink.close().await;
+            });
+        }
+    }
+
+    #[derive(Clone)]
+    struct BatchCommandsForwarder {
+        proxy: Proxy,
+    }
+
+    impl Tikv for BatchCommandsForwarder {
+        fn batch_commands(
+            &mut self,
+            ctx: RpcContext<'_>,
+            stream: RequestStream<BatchCommandsRequest>,
+            mut sink: DuplexSink<BatchCommandsResponse>,
+        ) {
+            tikv::forward_duplex!(
+                self.proxy,
+                batch_commands,
+                ctx,
+                stream,
+                sink,
+                std::convert::identity
+            );
+            ctx.spawn(async move {
+                let status = RpcStatus::with_message(
+                    RpcStatusCode::UNIMPLEMENTED,
+                    "forward target is missing".to_owned(),
+                );
+                let _ = sink.fail(status).await;
+            });
+        }
+    }
+
+    fn start_batch_commands_server<S>(
+        env: &Arc<grpcio::Environment>,
+        service: S,
+    ) -> (grpcio::Server, String)
+    where
+        S: Tikv + Send + Clone + 'static,
+    {
+        let mut server = ServerBuilder::new(env.clone())
+            .register_service(create_tikv(service))
+            .bind("127.0.0.1", 0)
+            .build()
+            .unwrap();
+        server.start();
+        let port = server.bind_addrs().next().unwrap().1;
+        (server, format!("127.0.0.1:{port}"))
+    }
+
+    #[test]
+    fn test_forward_duplex_propagates_keyspace_id() {
+        let env = Arc::new(grpcio::EnvBuilder::new().build());
+        let (keyspace_tx, keyspace_rx) = mpsc::channel();
+        let (mut target_server, target_addr) =
+            start_batch_commands_server(&env, BatchCommandsTarget { keyspace_tx });
+        let proxy = Proxy::new(
+            Arc::new(SecurityManager::default()),
+            &env,
+            Arc::new(tikv::server::Config::default()),
+        );
+        let (mut proxy_server, proxy_addr) =
+            start_batch_commands_server(&env, BatchCommandsForwarder { proxy });
+
+        let channel = grpcio::ChannelBuilder::new(env.clone()).connect(&proxy_addr);
+        let client = TikvClient::new(channel);
+        let mut metadata = MetadataBuilder::with_capacity(2);
+        metadata
+            .add_str("tikv-forwarded-host", &target_addr)
+            .unwrap();
+        metadata.add_str(KEYSPACE_ID_METADATA_KEY, "42").unwrap();
+        let (mut sender, _receiver) = client
+            .batch_commands_opt(grpcio::CallOption::default().headers(metadata.build()))
+            .unwrap();
+        block_on(sender.send((BatchCommandsRequest::default(), WriteFlags::default()))).unwrap();
+
+        assert_eq!(
+            keyspace_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("forwarded BatchCommands stream did not reach the target"),
+            Some("42".to_owned())
+        );
+
+        drop(sender);
+        proxy_server.shutdown();
+        target_server.shutdown();
     }
 }

@@ -324,6 +324,11 @@ Shutdown principles:
 cloud_worker intentionally uses a split runtime model.
 It builds separate Tokio runtimes for heavy work and HTTP serving.
 This prevents request parsing from being blocked by long-running tasks.
+The optional startup-only `coprocessor-fairness` executor moves HTTP cop snapshot
+preparation, prefetch, execution and encoding to a worker-owned keyspace-fair YATP
+pool with the same effective thread count. Tokio drives IO. There is no CPU cap.
+The pool owns cancellation and drains tasks before Tokio/resource-metering
+shutdown. See `components/cloud_worker/MAINTAINER_GUIDE.md` for lifetime rules.
 
 High-level sequence (simplified):
 1) Build worker-server runtime for heavy tasks.
@@ -431,9 +436,11 @@ Why this design exists:
 - `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
   and requires the separated YATP scheduler. It reuses the read pool's generic
   fair queue and poll recorder with an independent ledger and no read CPU gate.
-- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
-  independently of request diagnostics and RPC lifetime. High-priority
-  internal work must remain accepted; its priority applies within a keyspace.
+- Preserve keyspace and task metadata at every spawn. Charge every poll
+  independently of request diagnostics and RPC lifetime. Within each keyspace,
+  ready task slices use FIFO without priority sorting or execution-time demotion,
+  since yielded commands retain scheduler latches. Internal work must remain
+  accepted, and command priority still controls flow-control exemptions.
 - Batch-command and MVCC-scan checkpoints require asynchronous execution of
   both read and write commands, including local snapshots. They run between
   completed keys or iterator operations, outside short-lived lock guards.
@@ -460,7 +467,7 @@ Why two paths exist:
 ### 8.2 Read pools and isolation
 
 cloud_server isolates read execution through a dedicated read pool.
-The read pool can be backed by a Tokio or Yatp runtime.
+The read pool is backed by a Yatp thread pool.
 This avoids blocking gRPC threads with storage IO.
 
 Why this matters:
@@ -487,14 +494,12 @@ the explicit name mapping. See `src/storage/lock_hints.rs` for rule precedence.
 Declared origins are client metadata, not an authentication boundary.
 
 Keyspace fairness and admission:
-- Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
-  read pool unless that runtime grows an equivalent custom queue and accounting
-  path.
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
-  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
-  selected keyspace.
+  `KeyspaceInnerQueue` orders tasks inside the selected keyspace. The default
+  policy preserves Yatp-style multilevel priority. The HTTP coprocessor worker
+  selects FIFO for ready task slices, without query-history demotion.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.
@@ -508,6 +513,25 @@ Keyspace fairness and admission:
   number of mostly stable groups, such as active keyspaces. Group creation and
   cleanup take the registry write lock and should remain rare; per-task or
   high-churn group keys are a poor fit.
+- `keyspace-fairness.max-active-keyspaces = K > 0` bounds the groups for nodes
+  with many keyspaces (`yatp_pool/active_keyspace.rs`). At most K heavy
+  keyspaces keep their own group; all others hash into K / 2 shared lanes and
+  keep no per-keyspace state. A keyspace whose share of recent poll usage
+  reaches 1/K is promoted once per second. Tail usage uses a 1024-entry reservoir
+  of weighted records; scale retained usage by the inverse retention probability
+  before classification. Atomic slots pack keyspace ids and usage weights,
+  accepting out-of-order stores for approximate classification. Switch buffers
+  through ArcSwap and finish old writers before aggregation. A full set replaces
+  only members below half that share, and there is no other demotion. Keep lanes
+  fewer than K: a keyspace inside a lane cannot exceed the lane's share, so it
+  could never reach the threshold otherwise. A promoted group starts without catch-up
+  credit, its lane drops to the lag floor, and `pop` moves slices queued in the
+  lane before the promotion into the new group. Each poll is charged to the
+  group its dispatch popped the task from (`YatpDispatchContext`), not to the
+  keyspace's current group, so membership changes never misattribute queued
+  work. Lane keyspaces share the
+  `keyspace_id="tail"` metrics. See
+  [the design](doc/features/large-scale-keyspace-fairness.md).
 - Per-keyspace read-pool metrics are disabled by default. When
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace
@@ -531,8 +555,9 @@ Keyspace fairness and admission:
   exists. The context starts at the beginning of each `Future::poll`, is
   discarded whenever that poll returns, and is rebuilt after `Pending`.
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
-  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
-  and standalone remote-coprocessor execution do not.
+  without a fair-CPU permit, while fairness-disabled tasks do not. The optional
+  HTTP worker fair pool installs the same reschedule context without attaching
+  a global CPU gate.
 - `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
   contains `poll_started_at` and the slice snapshotted when the context was
   installed, and its helper performs a work-conserving Yatp reschedule when that
@@ -558,14 +583,15 @@ Keyspace fairness and admission:
   rescheduling makes the current poll return `Pending`.
 - The wall-time and fair-CPU helpers are independently inert when their own
   contexts are absent. `RangesScanner` explicitly falls back to its own
-  wall-time / 32-key checker when neither new context is active, preserving
-  Tokio, remote-coprocessor, Analyze/Checksum, and other legacy coprocessor
-  behavior. That fallback slice is a separate mechanism from the read pool's:
-  it restarts after each yield and covers only the scanner loop, whereas the
-  poll slice starts at the poll and covers all work in that poll. The two are
-  therefore configured separately, by `storage.range-scan-max-time-slice-us`
-  and `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of
-  them is ever active for a given scan. `ScanRescheduleOptions` carries both
+  wall-time / 32-key checker when neither context is active, preserving
+  fairness-disabled read-pool, remote-coprocessor, Analyze/Checksum, and other
+  legacy coprocessor behavior. Both paths check empty point/interval ranges
+  and returned rows. The fallback slice restarts after each yield and covers
+  only the scanner loop, whereas the poll slice starts at the poll and covers
+  all work in that poll. The two are therefore configured separately, by
+  `storage.range-scan-max-time-slice-us` and
+  `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of them
+  is ever active for a given scan. `ScanRescheduleOptions` carries both
   the key cadence and the fallback slice, so a request snapshots one policy
   instead of threading independent scalars.
 - Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
@@ -610,6 +636,20 @@ Why remote cop exists:
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
+Full-sampling Analyze batching uses the worker's sibling `/coprocessor/batch`
+route, and only the worker merges. For a full-sampling request that asks for
+merged results while a remote worker is active, each batch task keeps one store
+read-pool task from snapshot to statistics: it prepares its remote request,
+waits for its result while the route sends one V2 envelope, and records the same
+metrics as V1, with the batch's duration. The wait does not block a read-pool
+thread, but it keeps the task's admission and memory. One deadline from the
+request bounds preparation, the batch call, the wait, and any fallback. A 404 or
+422, or a request quota that cannot hold the first envelope, sends each prepared
+request alone over V1 without preparing it again; a task that cannot be prepared
+returns its own error. The store keeps no per-worker V2 state, so each batch
+tries V2 again. A network or worker-service failure returns an error and never
+runs locally.
+
 ## 9. Background IO, ChangeSets, and determinism
 
 Most performance-critical work happens in background IO.
@@ -640,6 +680,8 @@ Why remote compaction exists:
 
 kvengine supports storage classes and an IA tier.
 cloud_worker runs local GC for IA segments when enabled.
+Spawned IA segment reads retain admission until they stop and abort on waiter
+cancellation. See the [IA manager invariants](components/kvengine/MAINTAINER_GUIDE.md#234-ia-manager).
 
 Why IA exists:
 - It reduces cost by migrating cold data to cheaper storage.
@@ -747,6 +789,9 @@ Row store and columnar store:
   reads and writes; point reads have no legacy-encoding fallback.
 - Columnar data relies on schema files stored in DFS.
 - Columnar and row paths share ChangeSet semantics for determinism.
+- Packed-backup migration preserves SST blob references with a durable
+  `Snapshot.blob_id_map`; file management uses physical IDs, while reads and
+  decryption retain reference IDs.
 
 Vector index and FTS:
 - Vector and FTS features are built as pipeline stages in kvengine.

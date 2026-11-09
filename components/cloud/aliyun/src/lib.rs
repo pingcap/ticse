@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
 
@@ -12,6 +24,7 @@ use hyper_tls::HttpsConnector;
 use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
 use serde_derive::{Deserialize, Serialize};
 use sha1::Sha1;
+use uuid::Uuid;
 
 pub const OIDC_PROVIDER_ARN: &str = "ALIBABA_CLOUD_OIDC_PROVIDER_ARN";
 pub const ROLE_ARN: &str = "ALIBABA_CLOUD_ROLE_ARN";
@@ -26,6 +39,9 @@ const IMDS_BASE_URL: &str = "http://100.100.100.200";
 const DEFAULT_METADATA_TOKEN_TTL_SECS: u64 = 21600;
 
 pub const TIMEOUT: Duration = Duration::from_secs(60);
+
+mod io_capacity;
+pub use io_capacity::AliyunIoCapacityProvider;
 
 #[derive(Default)]
 pub struct ChainProvider {
@@ -304,6 +320,39 @@ impl EcsRamRoleCredentialsProvider {
         let name = String::from_utf8(body.to_vec())
             .map_err(|e| CredentialsError::new(format!("role name utf8 error: {e}")))?;
         Ok(name.trim().to_string())
+    }
+
+    async fn get_metadata_value(&self, path: &str) -> Result<String, CredentialsError> {
+        let url = format!("{IMDS_BASE_URL}/latest/meta-data/{path}");
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(url)
+            .body(Body::empty())
+            .map_err(|e| CredentialsError::new(format!("build metadata request: {e}")))?;
+        if let Some(token) = self.get_metadata_token().await? {
+            req.headers_mut().insert(
+                "X-aliyun-ecs-metadata-token",
+                HeaderValue::from_str(&token)
+                    .map_err(|e| CredentialsError::new(format!("set token header: {e}")))?,
+            );
+        }
+        let resp = tokio::time::timeout(TIMEOUT, self.client.request(req))
+            .await
+            .map_err(|_| CredentialsError::new("get metadata timeout"))?
+            .map_err(|e| CredentialsError::new(format!("get metadata: {e}")))?;
+        let status = resp.status();
+        let body = tokio::time::timeout(TIMEOUT, hyper::body::to_bytes(resp.into_body()))
+            .await
+            .map_err(|_| CredentialsError::new("read metadata body timeout"))?
+            .map_err(|e| CredentialsError::new(format!("read metadata body: {e}")))?;
+        if !status.is_success() {
+            return Err(CredentialsError::new(format!(
+                "get metadata failed: http {status}"
+            )));
+        }
+        String::from_utf8(body.to_vec())
+            .map(|value| value.trim().to_owned())
+            .map_err(|e| CredentialsError::new(format!("metadata utf8: {e}")))
     }
 
     async fn get_session_credentials(
@@ -607,20 +656,29 @@ fn build_signed_query_owned(
     cred: &AwsCredentials,
 ) -> String {
     let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    build_signed_query_with_timestamp_owned(method, input_params, cred, &timestamp)
+    let signature_nonce = Uuid::new_v4().to_string();
+    build_signed_query_with_timestamp_and_nonce_owned(
+        method,
+        input_params,
+        cred,
+        &timestamp,
+        &signature_nonce,
+    )
 }
 
-fn build_signed_query_with_timestamp_owned(
+fn build_signed_query_with_timestamp_and_nonce_owned(
     method: &str,
     mut all_params: Vec<(String, String)>,
     cred: &AwsCredentials,
     timestamp: &str,
+    signature_nonce: &str,
 ) -> String {
     all_params.push((
         "AccessKeyId".to_owned(),
         cred.aws_access_key_id().to_owned(),
     ));
     all_params.push(("Timestamp".to_owned(), timestamp.to_owned()));
+    all_params.push(("SignatureNonce".to_owned(), signature_nonce.to_owned()));
     all_params.push(("Format".to_owned(), "JSON".to_owned()));
     all_params.push(("SignatureMethod".to_owned(), "HMAC-SHA1".to_owned()));
     all_params.push(("SignatureVersion".to_owned(), "1.0".to_owned()));
@@ -713,11 +771,16 @@ mod tests {
             ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
         ];
 
-        let query =
-            build_signed_query_with_timestamp_owned("GET", params, &cred, "2017-02-10T10:10:10Z");
+        let query = build_signed_query_with_timestamp_and_nonce_owned(
+            "GET",
+            params,
+            &cred,
+            "2017-02-10T10:10:10Z",
+            "NONCEEXAMPLE",
+        );
         assert_eq!(
             query,
-            "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SecurityToken=TOKENEXAMPLE&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=ROdlqmvSpSULNPsvOEBPy7EBhDQ%3D"
+            "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SecurityToken=TOKENEXAMPLE&SignatureMethod=HMAC-SHA1&SignatureNonce=NONCEEXAMPLE&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=3LKWiELkhBSEHwO2SKGnM5Pdm4A%3D"
         );
     }
 
@@ -736,11 +799,16 @@ mod tests {
             ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
         ];
 
-        let query =
-            build_signed_query_with_timestamp_owned("GET", params, &cred, "2017-02-10T10:10:10Z");
+        let query = build_signed_query_with_timestamp_and_nonce_owned(
+            "GET",
+            params,
+            &cred,
+            "2017-02-10T10:10:10Z",
+            "NONCEEXAMPLE",
+        );
         assert_eq!(
             query,
-            "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=0baQIMlZQK0aHAeO%2Be3UisRXQOc%3D"
+            "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SignatureMethod=HMAC-SHA1&SignatureNonce=NONCEEXAMPLE&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=Bhtkbm%2FX0JNiN9EwR61Oq82WTV0%3D"
         );
     }
 
@@ -766,15 +834,38 @@ mod tests {
             ),
         ];
 
-        let query = build_signed_query_with_timestamp_owned(
+        let query = build_signed_query_with_timestamp_and_nonce_owned(
             "GET",
             std::mem::take(&mut params),
             &cred,
             "2017-02-10T10:10:10Z",
+            "NONCEEXAMPLE",
         );
         assert!(query.contains(
             "EncryptionContext=%7B%22ExternalId%22%3A%22customer-42%22%2C%22tenant%22%3A%22acme%22%7D"
         ));
+        assert!(query.contains("SignatureNonce=NONCEEXAMPLE"));
+    }
+
+    #[test]
+    fn test_signed_query_uses_a_fresh_nonce() {
+        let cred = AwsCredentials::new(
+            "AKIDEXAMPLE".to_owned(),
+            "SECRETEXAMPLE".to_owned(),
+            None,
+            None,
+        );
+        let params = vec![
+            ("Action".to_owned(), "DescribeDisks".to_owned()),
+            ("Version".to_owned(), "2014-05-26".to_owned()),
+        ];
+
+        let first = build_signed_query_owned("GET", params.clone(), &cred);
+        let second = build_signed_query_owned("GET", params, &cred);
+
+        assert!(first.contains("SignatureNonce="));
+        assert!(second.contains("SignatureNonce="));
+        assert_ne!(first, second);
     }
 
     #[test]
