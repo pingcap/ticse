@@ -81,6 +81,10 @@ use tikv_util::{
 };
 use tokio::sync::oneshot;
 pub use txn_chunk::CreateTxnChunkResp;
+#[cfg(not(feature = "testexport"))]
+use worker_limiter::WorkerType;
+#[cfg(feature = "testexport")]
+pub use worker_limiter::WorkerType;
 
 use crate::{
     common::{Running, RunningController},
@@ -90,7 +94,7 @@ use crate::{
     remote_cop::{BlackListConfigWithReqTypes, RemoteCopServer},
     txn_chunk::TxnChunkHandler,
     worker_limiter::{
-        CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
+        CompactionLimiterConfig, CoprocessorLimiterConfig, TxnChunkLimiterConfig, WorkerLimiter,
         WriteSstLimiterConfig,
     },
     worker_scaler::{
@@ -330,6 +334,14 @@ fn start_server_impl(
     spawn_br_background_worker(br_manager.clone(), config_file_path, running_ctl.handle());
 
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_size));
+    let txn_chunk_limiter = WorkerLimiter::new(
+        config.txn_chunk_limiter.global_concurrency_factor,
+        config.txn_chunk_limiter.keyspace_concurrency_factor,
+        1.0, // Transaction uploads do not use vector-index permits.
+        config.txn_chunk_limiter.wait_timeout.0,
+        config.txn_chunk_limiter.max_queue_size as u64,
+        WorkerType::TxnChunk,
+    );
 
     // Create task limiters for remote coprocessor and remote compaction
     let coprocessor_limiter = WorkerLimiter::new(
@@ -491,6 +503,7 @@ fn start_server_impl(
         schema_files: Some(Arc::new(DashMap::new())),
         coprocessor_limiter,
         compaction_limiter,
+        txn_chunk_limiter,
         txn_chunk_manager,
         ia_ctx,
         segment_fetcher,
@@ -854,6 +867,23 @@ impl CloudWorker {
     }
 
     #[cfg(feature = "testexport")]
+    /// Acquire admission from this worker's live pool for isolation tests.
+    pub async fn acquire_worker_permit(
+        &self,
+        worker_type: WorkerType,
+        keyspace_id: u32,
+    ) -> Option<worker_limiter::Permit> {
+        let ctx = self.ctx.as_ref().expect("worker has not started");
+        let limiter = match worker_type {
+            WorkerType::Coprocessor => &ctx.coprocessor_limiter,
+            WorkerType::Compaction => &ctx.compaction_limiter,
+            WorkerType::WriteSst => &ctx.write_sst_manager.limiter,
+            WorkerType::TxnChunk => &ctx.txn_chunk_limiter,
+        };
+        limiter.acquire_permit(keyspace_id).await
+    }
+
+    #[cfg(feature = "testexport")]
     pub fn random_force_shutdown(self, ratio: f64) {
         use rand::{Rng, thread_rng};
         let force = thread_rng().gen_bool(ratio);
@@ -1203,6 +1233,8 @@ pub struct Config {
     pub black_list: BlackListConfigWithReqTypes,
     /// Observes the disk backing `data_dir`; requires a restart to change.
     pub io_capacity: tikv::storage::config::IoCapacityConfig,
+    /// Restart-only transaction upload admission;
+    pub txn_chunk_limiter: TxnChunkLimiterConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -1241,6 +1273,7 @@ impl Default for Config {
             compaction_limiter: CompactionLimiterConfig::default(),
             compaction_streaming: CompactionStreamingConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
+            txn_chunk_limiter: TxnChunkLimiterConfig::default(),
             load_data: LoadDataWorkerConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
@@ -1328,6 +1361,7 @@ impl Config {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
+        self.txn_chunk_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
         // Zero permits means `acquire().await` never returns, so every streaming

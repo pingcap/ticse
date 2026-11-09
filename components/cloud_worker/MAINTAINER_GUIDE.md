@@ -863,7 +863,8 @@ and store them in DFS for later commit.
 ### Key flow
 
 1. Client sends `/txn_chunk` POST with keyspace id.
-2. Worker acquires per-keyspace permit.
+2. Worker validates the request and acquires dedicated global and per-keyspace
+   txn admission before reading the body.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
@@ -871,6 +872,10 @@ and store them in DFS for later commit.
 6. Worker builds a `TxnChunk` file with target block size.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
+
+Admission remains held through metadata lookup and upload, including after a
+client disconnect. Legacy GET follows the same admission and metadata flow
+without reading its body.
 
 ### Why per-keyspace permits
 
