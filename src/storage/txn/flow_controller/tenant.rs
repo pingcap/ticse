@@ -563,8 +563,8 @@ impl TenantStoreLimiter {
         }
         if let Some(shadow) = &mut state.raft_io_batch_shadow {
             let observing = state.managed && target;
-            // drive also runs for every request. WAL nonbinding evidence
-            // scans tenant demand, so build it only at the sampling cadence.
+            // drive also runs for every request. Load attribution scans tenant
+            // demand, so build it only at the sampling cadence.
             if !observing || shadow.sample_due(now) {
                 let policy = &state.policy;
                 let safety = observing.then(|| policy.raft_io_shadow_safety(now, pressure));

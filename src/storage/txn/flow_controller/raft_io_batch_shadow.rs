@@ -689,9 +689,8 @@ impl Shadow {
             return self.skip("memory_protection");
         }
         // A congested WAL window never teaches the baseline: guard and rotation
-        // stalls do not price the healthy path. Repeated WAL cuts keep the
-        // latency signal unavailable until the baseline exists, so this gate
-        // alone can keep the feedback inactive.
+        // stalls do not represent the healthy path. Once ready, the baseline
+        // remains usable for pressure evaluation during WAL congestion.
         if context.wal && self.baseline.is_none() {
             return self.skip("wal_learning_blocked");
         }

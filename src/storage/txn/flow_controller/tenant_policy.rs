@@ -654,8 +654,8 @@ impl Policy {
         true
     }
 
-    /// Low WAL reuse headroom may stop a performance-cap probe or
-    /// release. It never estimates capacity or changes request accounting.
+    /// WAL reuse margin qualifies only probes that raise the effective budget.
+    /// Idle IO release and memory recovery do not use this qualification.
     fn wal_recovery_allowed(&self) -> bool {
         self.wal_pressure.is_none()
             || self.wal_recovery_healthy_since.is_some_and(|since| {
