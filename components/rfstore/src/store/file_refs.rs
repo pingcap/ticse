@@ -282,7 +282,7 @@ impl FileReferences {
 }
 
 fn collect_entry_files(entry: &raft_proto::eraftpb::Entry, ids: &mut FileReferences) -> Result<()> {
-    if let Some(cmd) = super::get_preprocess_cmd(entry) {
+    if let Some(cmd) = super::get_preprocess_cmd(entry)? {
         if let Some(log) = rlog::get_custom_log(&cmd) {
             if rlog::is_engine_meta_log(log.get_raw()) {
                 collect_change_set_files(&log.get_change_set()?, ids)?;

@@ -198,8 +198,15 @@ impl AdminCmdEpochState {
 ///
 /// If you really want to change an admin cmd behavior, please add a new admin
 /// cmd and **DO NOT** delete the old one.
-pub fn admin_cmd_epoch_lookup(admin_cmp_type: AdminCmdType) -> AdminCmdEpochState {
-    match admin_cmp_type {
+///
+/// This is the single source of truth for both support and epoch semantics.
+/// `None` means this binary must reject the command before proposing, checking
+/// epochs, or applying it: it cannot reason about the command's effects on
+/// region metadata. The match is exhaustive on purpose so a new `AdminCmdType`
+/// forces an explicit supported/rejected decision instead of silently joining a
+/// wildcard arm.
+pub fn admin_cmd_epoch_state(admin_cmp_type: AdminCmdType) -> Option<AdminCmdEpochState> {
+    let state = match admin_cmp_type {
         AdminCmdType::InvalidAdmin => AdminCmdEpochState::new(false, false, false, false),
         AdminCmdType::CompactLog => AdminCmdEpochState::new(false, false, false, false),
         AdminCmdType::ComputeHash => AdminCmdEpochState::new(false, false, false, false),
@@ -223,13 +230,24 @@ pub fn admin_cmd_epoch_lookup(admin_cmp_type: AdminCmdType) -> AdminCmdEpochStat
         AdminCmdType::PrepareFlashback | AdminCmdType::FinishFlashback => {
             AdminCmdEpochState::new(true, true, false, false)
         }
-        AdminCmdType::BatchSwitchWitness => unimplemented!(),
-        _ => unimplemented!(),
-    }
+        // Typed peer-capability switching is implemented by a separate protocol
+        // on this branch and this binary cannot interpret it as an ordinary
+        // admin command.
+        AdminCmdType::BatchSwitchWitness => return None,
+        // Present in kvproto, but this binary has no epoch semantics or apply
+        // path for it.
+        AdminCmdType::UpdateGcPeer => return None,
+    };
+    Some(state)
+}
+
+/// Returns whether this binary can reason about the command's effects.
+pub fn is_supported_admin_cmd(admin_cmp_type: AdminCmdType) -> bool {
+    admin_cmd_epoch_state(admin_cmp_type).is_some()
 }
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
-/// be changed. The reason is the same as `admin_cmd_epoch_lookup`.
+/// be changed. The reason is the same as `admin_cmd_epoch_state`.
 pub static NORMAL_REQ_CHECK_VER: bool = true;
 pub static NORMAL_REQ_CHECK_CONF_VER: bool = false;
 
@@ -242,7 +260,10 @@ pub fn check_region_epoch(
         // for get/set/delete, we don't care conf_version.
         (NORMAL_REQ_CHECK_VER, NORMAL_REQ_CHECK_CONF_VER)
     } else {
-        let epoch_state = admin_cmd_epoch_lookup(req.get_admin_request().get_cmd_type());
+        let cmd_type = req.get_admin_request().get_cmd_type();
+        let Some(epoch_state) = admin_cmd_epoch_state(cmd_type) else {
+            return Err(Error::UnsupportedAdminCmd { cmd_type });
+        };
         (epoch_state.check_ver, epoch_state.check_conf_ver)
     };
 

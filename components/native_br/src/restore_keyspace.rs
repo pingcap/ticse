@@ -3862,6 +3862,27 @@ impl BackupCluster {
             let res = preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
             match res {
                 PreprocessResult::Ok => {}
+                PreprocessResult::Unprocessable {
+                    index,
+                    term,
+                    detail,
+                } => {
+                    // Restore replay cannot skip a control entry it cannot read:
+                    // doing so would publish metadata past a boundary whose
+                    // effects are unknown.
+                    error!(
+                        "Keyspace {} cannot interpret committed control entry", self.tag();
+                        "region" => %old_shard.tag(),
+                        "index" => index,
+                        "term" => term,
+                        "detail" => %detail,
+                    );
+                    return Err(Error::UninterpretableControl {
+                        index,
+                        term,
+                        detail,
+                    });
+                }
                 PreprocessResult::Rejected { reason, report_err } => {
                     info!("Keyspace {} preprocess committed entry rejected", self.tag();
                         "region" => %old_shard.tag(),

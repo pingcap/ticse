@@ -2021,6 +2021,23 @@ impl MergedEngine {
                     }
                     true
                 }
+                PreprocessResult::Unprocessable {
+                    index,
+                    term,
+                    detail,
+                } => {
+                    // Merged-engine replay cannot rewrite an entry whose
+                    // control semantics are unknown; keep it as-is and stop
+                    // treating it as successfully preprocessed.
+                    error!(
+                        "cannot interpret committed control entry";
+                        "tag" => tag,
+                        "index" => index,
+                        "term" => term,
+                        "detail" => detail,
+                    );
+                    false
+                }
                 PreprocessResult::Rejected { reason, report_err } => {
                     warn!("{} preprocess committed entry rejected", tag; "reason" => ?reason, "err" => ?report_err);
                     if is_preprocess_cmd {
@@ -2758,7 +2775,9 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
     if entry.get_data().is_empty() {
         return None;
     }
-    let mut cmd = get_preprocess_cmd(entry)?;
+    // A committed entry this binary cannot parse stays unmodified here; the
+    // merged-engine path must not rewrite bytes whose semantics are unknown.
+    let mut cmd = get_preprocess_cmd(entry).ok()??;
     if !cmd.has_admin_request() {
         return Some(cmd);
     }

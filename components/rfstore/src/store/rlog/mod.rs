@@ -9,7 +9,7 @@ use kvengine::{IdVer, table::SnapVersion};
 use kvenginepb::get_any_snap_from_changeset;
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
-use tikv_util::{codec::number::U64_SIZE, warn};
+use tikv_util::{box_err, codec::number::U64_SIZE, warn};
 
 use crate::store::{PeerTag, is_change_set_affect_mem_table};
 
@@ -44,26 +44,36 @@ pub enum CustomRaftLogType {
     // Note: Please make sure tiflash proxy is updated if you add a new type.
 }
 
-impl From<u8> for CustomRaftLogType {
-    fn from(v: u8) -> Self {
-        match v {
-            1 => CustomRaftLogType::Prewrite,
-            2 => CustomRaftLogType::Commit,
-            3 => CustomRaftLogType::Rollback,
-            4 => CustomRaftLogType::PessimisticLock,
-            5 => CustomRaftLogType::PessimisticRollback,
-            6 => CustomRaftLogType::OnePc,
-            7 => CustomRaftLogType::EngineMeta,
-            8 => CustomRaftLogType::ResolveLock,
-            9 => CustomRaftLogType::SwitchMemTable,
-            10 => CustomRaftLogType::TriggerTrimOverBound,
-            12 => CustomRaftLogType::TxnFileRef,
-            13 => CustomRaftLogType::SharedLockWritePut,
-            14 => CustomRaftLogType::SharedLockLockPut,
-            15 => CustomRaftLogType::SharedLockLockDelete,
-            16 => CustomRaftLogType::SharedLockModifies,
-            _ => panic!("unexpected custom raft log type: {:?}", v),
+impl CustomRaftLogType {
+    /// Decode a wire tag without panicking. `None` means the byte is not
+    /// assigned by this build and the payload must be rejected as a whole.
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(CustomRaftLogType::Prewrite),
+            2 => Some(CustomRaftLogType::Commit),
+            3 => Some(CustomRaftLogType::Rollback),
+            4 => Some(CustomRaftLogType::PessimisticLock),
+            5 => Some(CustomRaftLogType::PessimisticRollback),
+            6 => Some(CustomRaftLogType::OnePc),
+            7 => Some(CustomRaftLogType::EngineMeta),
+            8 => Some(CustomRaftLogType::ResolveLock),
+            9 => Some(CustomRaftLogType::SwitchMemTable),
+            10 => Some(CustomRaftLogType::TriggerTrimOverBound),
+            12 => Some(CustomRaftLogType::TxnFileRef),
+            13 => Some(CustomRaftLogType::SharedLockWritePut),
+            14 => Some(CustomRaftLogType::SharedLockLockPut),
+            15 => Some(CustomRaftLogType::SharedLockLockDelete),
+            16 => Some(CustomRaftLogType::SharedLockModifies),
+            _ => None,
         }
+    }
+}
+
+impl From<u8> for CustomRaftLogType {
+    /// Panics on an unassigned tag. Callers that handle untrusted bytes must
+    /// validate with `validate_custom_log` first and use `from_tag`.
+    fn from(v: u8) -> Self {
+        Self::from_tag(v).unwrap_or_else(|| panic!("unexpected custom raft log type: {:?}", v))
     }
 }
 
@@ -709,6 +719,11 @@ impl<'a> CustomRaftLog<'a> {
 
 impl std::fmt::Display for CustomRaftLog<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        // Diagnostics run on untrusted committed bytes (including debug logs),
+        // so formatting must never panic on an empty or unknown payload.
+        if validate_custom_log(self.data).is_err() {
+            return write!(f, "CustomRaftLog {{ invalid, bytes: {} }}", self.data.len());
+        }
         self.fmt_inner(f)
     }
 }
@@ -876,15 +891,105 @@ impl CustomBuilder {
 }
 
 pub fn is_engine_meta_log(data: &[u8]) -> bool {
-    data[0] == CustomRaftLogType::EngineMeta as u8
+    data.first() == Some(&(CustomRaftLogType::EngineMeta as u8))
 }
 
 pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
-    data[0] == CustomRaftLogType::TriggerTrimOverBound as u8
+    data.first() == Some(&(CustomRaftLogType::TriggerTrimOverBound as u8))
 }
 
 pub fn is_txn_file_ref(data: &[u8]) -> bool {
-    data[0] == CustomRaftLogType::TxnFileRef as u8
+    data.first() == Some(&(CustomRaftLogType::TxnFileRef as u8))
+}
+
+/// Validates a custom-raft-log payload borrowed from a committed entry without
+/// copying it or publishing any callback.
+///
+/// This is the rejection boundary for untrusted bytes: it checks the header,
+/// the outer type, and every nested sub-entry of the types that carry one. A
+/// payload with a legal prefix and an illegal tail must fail here, before any
+/// state change, so a partially decoded prefix cannot be applied.
+pub fn validate_custom_log(data: &[u8]) -> crate::Result<CustomRaftLogType> {
+    let (tag, body) = data
+        .split_first()
+        .ok_or_else(|| crate::Error::Other(box_err!("empty custom raft log")))?;
+    let log_type = CustomRaftLogType::from_tag(*tag)
+        .ok_or_else(|| crate::Error::Other(box_err!("unknown custom raft log type: {:?}", *tag)))?;
+    // The second header byte is reserved today. It is not rejected here so that
+    // a future version field can be introduced without breaking this reader.
+    let _body = body.get(1..).unwrap_or_default();
+    if log_type == CustomRaftLogType::ResolveLock {
+        validate_resolve_lock_entries(_body)?;
+    }
+    Ok(log_type)
+}
+
+fn take(data: &[u8], len: usize) -> crate::Result<(&[u8], &[u8])> {
+    if data.len() < len {
+        return Err(crate::Error::Other(box_err!(
+            "truncated custom raft log: need {} bytes, have {}",
+            len,
+            data.len()
+        )));
+    }
+    Ok(data.split_at(len))
+}
+
+fn take_key(data: &[u8]) -> crate::Result<(&[u8], &[u8])> {
+    let (len, rest) = take(data, 2)?;
+    let key_len = u16::from_le_bytes([len[0], len[1]]) as usize;
+    let (key, rest) = take(rest, key_len)?;
+    Ok((key, rest))
+}
+
+fn take_u64(data: &[u8]) -> crate::Result<(&[u8], u64)> {
+    let (bytes, rest) = take(data, 8)?;
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(bytes);
+    Ok((rest, u64::from_le_bytes(raw)))
+}
+
+/// Walks every `ResolveLock` sub-entry, rejecting unknown or contextually
+/// illegal inner types and truncated bodies. Only borrowed slices are used.
+fn validate_resolve_lock_entries(mut data: &[u8]) -> crate::Result<()> {
+    while let Some((tag, rest)) = data.split_first() {
+        let entry_type = CustomRaftLogType::from_tag(*tag).ok_or_else(|| {
+            crate::Error::Other(box_err!("unknown resolve-lock sub-entry type: {:?}", *tag))
+        })?;
+        data = match entry_type {
+            CustomRaftLogType::Commit => {
+                let (key, rest) = take_key(rest)?;
+                debug_assert!(!key.is_empty());
+                take_u64(rest)?.0
+            }
+            CustomRaftLogType::Rollback => {
+                let (_, rest) = take_key(rest)?;
+                let (rest, _) = take_u64(rest)?;
+                take(rest, 1)?.1
+            }
+            CustomRaftLogType::SharedLockWritePut => {
+                let (_, rest) = take_key(rest)?;
+                let (rest, _) = take_u64(rest)?;
+                let (len, rest) = take(rest, 4)?;
+                let value_len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+                take(rest, value_len)?.1
+            }
+            CustomRaftLogType::SharedLockLockPut => {
+                let (_, rest) = take_key(rest)?;
+                let (len, rest) = take(rest, 4)?;
+                let value_len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+                take(rest, value_len)?.1
+            }
+            CustomRaftLogType::SharedLockLockDelete => take_key(rest)?.1,
+            other => {
+                return Err(crate::Error::Other(box_err!(
+                    "custom raft log type {:?} is not a resolve-lock sub-entry",
+                    other
+                )));
+            }
+        };
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]

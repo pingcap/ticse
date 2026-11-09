@@ -660,7 +660,10 @@ impl PeerStorage {
         let keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
         let raft_state = init_raft_state(&engines.raft, peer_id, &region)?;
-        let apply_state = init_apply_state(&engines, &region, peer_id, is_witness)?;
+        let apply_state = init_apply_state(&engines, &region, peer_id, is_witness, &raft_state)?;
+        if is_witness {
+            validate_witness_replay_interval(&engines.raft, peer_id, &raft_state, &apply_state)?;
+        }
         let truncated_state = init_truncated_state(&engines.raft, peer_id, &region);
         let mut shard_meta: Option<ShardMeta> = None;
         if apply_state.applied_index > 0 {
@@ -1352,13 +1355,27 @@ fn init_apply_state(
     region: &metapb::Region,
     peer_id: u64,
     is_witness: bool,
+    raft_state: &RaftState,
 ) -> Result<RaftApplyState> {
     if region.get_peers().is_empty() {
         return Ok(RaftApplyState::new(0, 0));
     }
     if is_witness {
-        if let Some(state) = load_witness_apply_state(&engines.raft, peer_id)? {
-            return Ok(state);
+        match load_witness_apply_state(&engines.raft, peer_id)? {
+            Some(state) => return Ok(state),
+            // A witness that already committed entries must never fall back to
+            // the KV shard or the bootstrap index: either would silently replay
+            // from the wrong control boundary after logs may be compacted.
+            None if raft_state.commit > RAFT_INIT_LOG_INDEX
+                || raft_state.last_index > RAFT_INIT_LOG_INDEX =>
+            {
+                return Err(box_err!(
+                    "witness peer {} at commit {} has no dedicated control cursor",
+                    peer_id,
+                    raft_state.commit
+                ));
+            }
+            None => {}
         }
     }
     if let Some(shard) = engines.kv.get_shard(region.get_id()) {
@@ -1367,6 +1384,50 @@ fn init_apply_state(
         return Ok(RaftApplyState::new(applied_index, term_bin.get_u64_le()));
     }
     Ok(RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM))
+}
+
+/// Upper bound on how many committed entries a restart scans for gaps.
+///
+/// The scan catches a missing replay prefix before any state machine work. A
+/// backlog above the bound is not silently accepted: it is reported, and the
+/// regular replay still fails closed on the missing entry.
+const MAX_STARTUP_REPLAY_SCAN: u64 = 8192;
+
+/// Requires every committed entry above the durable control cursor to still be
+/// present in the raft log.
+fn validate_witness_replay_interval(
+    raft: &rfengine::RfEngine,
+    peer_id: u64,
+    raft_state: &RaftState,
+    apply_state: &RaftApplyState,
+) -> Result<()> {
+    let first = apply_state.applied_index + 1;
+    let last = raft_state.commit;
+    if first > last {
+        return Ok(());
+    }
+    let count = last - first + 1;
+    if count > MAX_STARTUP_REPLAY_SCAN {
+        warn!(
+            "witness replay backlog exceeds the startup scan bound";
+            "peer_id" => peer_id,
+            "first" => first,
+            "last" => last,
+            "bound" => MAX_STARTUP_REPLAY_SCAN,
+        );
+        return Ok(());
+    }
+    for index in first..=last {
+        if raft.get_raft_entry(peer_id, index).is_none() {
+            return Err(box_err!(
+                "witness peer {} is missing committed entry {} above control cursor {}",
+                peer_id,
+                index,
+                apply_state.applied_index
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn init_truncated_state(

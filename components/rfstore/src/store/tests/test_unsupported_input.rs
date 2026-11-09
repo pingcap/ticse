@@ -15,11 +15,11 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft_proto::eraftpb::{Entry, EntryType};
-use raftstore::store::util::admin_cmd_epoch_lookup;
+use raftstore::store::util::is_supported_admin_cmd;
 use tikv_util::thread_group::{GroupProperties, set_properties};
 
 use super::*;
-use crate::store::rlog::CustomRaftLog;
+use crate::store::rlog::{CustomRaftLog, validate_custom_log};
 
 /// `CustomRaftLog` header: one type byte plus one reserved byte.
 const HEADER_SIZE: usize = 2;
@@ -51,10 +51,13 @@ fn test_batch_switch_witness_admin_cmd_is_rejected_without_panicking() {
     // A Full peer can reach this helper through request epoch validation and
     // proposal checks, so an old/manual PD operator that sends
     // SwitchWitnesses must not be able to panic the Store.
-    let result = catch_unwind(|| admin_cmd_epoch_lookup(AdminCmdType::BatchSwitchWitness));
-    expect_no_panic(
-        result,
-        "admin_cmd_epoch_lookup must classify BatchSwitchWitness as unsupported instead of panicking",
+    let supported = catch_unwind(|| is_supported_admin_cmd(AdminCmdType::BatchSwitchWitness));
+    assert!(
+        !expect_no_panic(
+            supported,
+            "admin classification must reject BatchSwitchWitness instead of panicking",
+        ),
+        "BatchSwitchWitness must be classified as unsupported"
     );
 }
 
@@ -63,27 +66,25 @@ fn test_unknown_custom_log_tag_is_rejected_without_panicking() {
     // 0x7f is not assigned by CustomRaftLogType. A peer that receives such an
     // entry from a newer writer must reject it deterministically.
     let data = custom_log_payload(0x7f, &[]);
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        CustomRaftLog::new_from_data(&data).get_type()
-    }));
-    expect_no_panic(
+    let result = catch_unwind(AssertUnwindSafe(|| validate_custom_log(&data)));
+    let rejected = expect_no_panic(
         result,
         "an unknown custom raft log tag must be rejected instead of panicking",
     );
+    rejected.expect_err("unknown tag must be rejected");
 }
 
 #[test]
 fn test_empty_custom_log_header_is_rejected_without_panicking() {
-    // `get_type` reads data[0] unconditionally, so an empty payload slices out
-    // of bounds.
+    // Untrusted payloads go through the validator, which must not index the
+    // header unconditionally.
     let data: Vec<u8> = Vec::new();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        CustomRaftLog::new_from_data(&data).get_type()
-    }));
-    expect_no_panic(
+    let result = catch_unwind(AssertUnwindSafe(|| validate_custom_log(&data)));
+    let rejected = expect_no_panic(
         result,
         "an empty custom raft log payload must be rejected instead of panicking",
     );
+    rejected.expect_err("an empty payload must be rejected");
 }
 
 #[test]
@@ -95,38 +96,44 @@ fn test_truncated_custom_log_payload_is_rejected_without_panicking() {
     body.extend_from_slice(&16u16.to_le_bytes()); // key_len = 16, but only 3 bytes follow
     body.extend_from_slice(b"abc");
     let data = custom_log_payload(CustomRaftLogType::ResolveLock as u8, &body);
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let log = CustomRaftLog::new_from_data(&data);
-        log.iterate_resolve_lock(|_, _, _, _| {});
-    }));
-    expect_no_panic(
+    let result = catch_unwind(AssertUnwindSafe(|| validate_custom_log(&data)));
+    let rejected = expect_no_panic(
         result,
         "a truncated custom raft log payload must be rejected instead of panicking",
     );
+    rejected.expect_err("a truncated payload must be rejected");
 }
 
 #[test]
 fn test_resolve_lock_rejects_known_but_illegal_inner_type_before_any_callback() {
     // A legal `Commit` prefix followed by an inner `EngineMeta` (tag 7). The
-    // inner tag is a known enum value, so a `TryFrom`-style outer-tag check
-    // cannot catch it; full payload validation must happen before the caller
-    // observes any entry, otherwise metadata/topology effects from the prefix
-    // are already published when the illegal tail is reported.
+    // inner tag is a known enum value, so an outer-tag check cannot catch it;
+    // the whole payload must be validated before any entry is published.
     let mut body = resolve_lock_commit_sub_entry(b"k1", 42);
     body.push(CustomRaftLogType::EngineMeta as u8); // Known, but illegal here.
     let data = custom_log_payload(CustomRaftLogType::ResolveLock as u8, &body);
 
-    let mut observed = 0usize;
+    let mut published = 0usize;
     let result = catch_unwind(AssertUnwindSafe(|| {
         let log = CustomRaftLog::new_from_data(&data);
-        log.iterate_resolve_lock_entries(|_| observed += 1);
+        match validate_custom_log(log.get_raw()) {
+            Ok(_) => {
+                log.iterate_resolve_lock_entries(|_| published += 1);
+                None
+            }
+            Err(err) => Some(err.to_string()),
+        }
     }));
-
+    let rejection = expect_no_panic(
+        result,
+        "a known-but-illegal inner resolve-lock type must be rejected instead \
+         of panicking",
+    );
     assert!(
-        result.is_ok() && observed == 0,
-        "invalid resolve-lock tail: panicked={}, published_callbacks={observed}; \
-         validation must reject before any callback",
-        result.is_err(),
+        rejection.is_some() && published == 0,
+        "invalid resolve-lock tail: published_callbacks={}, rejection={:?}",
+        published,
+        rejection,
     );
 }
 

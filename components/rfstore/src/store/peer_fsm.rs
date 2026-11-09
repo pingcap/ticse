@@ -2640,6 +2640,17 @@ impl<'a> PeerMsgHandler<'a> {
             notify_req_region_removed(self.region_id(), cb);
             return None;
         }
+        // Classifying a custom request requires reading its log type. Do it only
+        // after the payload is known to be fully decodable, so an unknown or
+        // truncated shape is rejected instead of panicking in the classifier.
+        if msg.has_custom_request() {
+            if let Err(err) =
+                crate::store::rlog::validate_custom_log(msg.get_custom_request().get_data())
+            {
+                cb.invoke_with_response(new_error(Error::UnsupportedCustomLog(err.to_string())));
+                return None;
+            }
+        }
         if self.fsm.peer.cold_state() != ColdPeerState::Regular && !is_read_only_raft_command(&msg)
         {
             self.fsm

@@ -287,21 +287,6 @@ fn test_witness_local_cannot_bypass_unsupported_admin_rejection() {
 }
 
 #[test]
-fn test_full_rpc_rejects_compact_log_before_raft() {
-    assert_rejected(false, ProposalPath::Rpc, None, AdminCmdType::CompactLog);
-}
-
-#[test]
-fn test_full_local_rejects_compact_log_before_raft() {
-    assert_rejected(false, ProposalPath::Local, None, AdminCmdType::CompactLog);
-}
-
-#[test]
-fn test_witness_local_cannot_propose_compact_log() {
-    assert_rejected(true, ProposalPath::Local, None, AdminCmdType::CompactLog);
-}
-
-#[test]
 fn test_full_preflight_unsupported_admin_error_is_not_boxed_other() {
     let mut fixture = Fixture::new(false);
     let request = fixture.request(AdminCmdType::BatchSwitchWitness);

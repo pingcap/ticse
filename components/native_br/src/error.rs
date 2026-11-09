@@ -136,6 +136,12 @@ pub enum Error {
     Dropped,
     #[error("Incompatible dataset: {0}")]
     Incompatible(String),
+    #[error("Cannot interpret committed control entry at index {index} (term {term}): {detail}")]
+    UninterpretableControl {
+        index: u64,
+        term: u64,
+        detail: String,
+    },
     #[error("Reject replay restore")]
     RejectReplayRestore,
 }

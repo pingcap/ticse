@@ -63,6 +63,8 @@ fn preprocess_split(
     let result =
         PreprocessRef::from_peer(&mut fsm.peer).preprocess_committed_entry(&mut context, entry);
     let expected_restore_replay = get_preprocess_cmd(entry)
+        .ok()
+        .flatten()
         .and_then(|request| {
             if !request.has_custom_request() {
                 return None;

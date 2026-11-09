@@ -88,6 +88,13 @@ pub enum Error {
     #[error("{0:?}")]
     Other(#[from] Box<dyn StdError + Sync + Send>),
 
+    /// This binary cannot interpret the admin command's effect on region
+    /// metadata, so it must not be applied or used to update epoch state.
+    #[error("unsupported admin command {:?}", .cmd_type)]
+    UnsupportedAdminCmd {
+        cmd_type: kvproto::raft_cmdpb::AdminCmdType,
+    },
+
     // Following is for From other errors.
     #[error("Io {0}")]
     Io(#[from] io::Error),
@@ -321,6 +328,7 @@ impl ErrorCodeExt for Error {
             Error::DataIsNotReady { .. } => error_code::raftstore::DATA_IS_NOT_READY,
             Error::DeadlineExceeded => error_code::raftstore::DEADLINE_EXCEEDED,
             Error::PendingPrepareMerge => error_code::raftstore::PENDING_PREPARE_MERGE,
+            Error::UnsupportedAdminCmd { .. } => error_code::raftstore::UNKNOWN,
 
             Error::Other(_) | Error::RegionNotRegistered { .. } => error_code::raftstore::UNKNOWN,
         }

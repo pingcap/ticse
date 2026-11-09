@@ -43,7 +43,7 @@ use crate::{
 };
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
-/// be changed. The reason is the same as `admin_cmd_epoch_lookup`.
+/// be changed. The reason is the same as `admin_cmd_epoch_state`.
 pub static NORMAL_REQ_CHECK_VER: bool = true;
 pub static NORMAL_REQ_CHECK_CONF_VER: bool = false;
 
@@ -56,8 +56,10 @@ pub fn check_region_epoch(
         // for get/set/delete, we don't care conf_version.
         (NORMAL_REQ_CHECK_VER, NORMAL_REQ_CHECK_CONF_VER)
     } else {
-        let epoch_state =
-            raftstore::store::util::admin_cmd_epoch_lookup(req.get_admin_request().get_cmd_type());
+        let cmd_type = req.get_admin_request().get_cmd_type();
+        let Some(epoch_state) = raftstore::store::util::admin_cmd_epoch_state(cmd_type) else {
+            return Err(Error::UnsupportedAdminCmd { cmd_type });
+        };
         (epoch_state.check_ver, epoch_state.check_conf_ver)
     };
 

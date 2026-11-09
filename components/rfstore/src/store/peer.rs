@@ -59,7 +59,7 @@ use raftstore::{
         metrics::*,
         util::{
             AdminCmdEpochState, ChangePeerI, ConfChangeKind, Lease, LeaseState,
-            admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg,
+            admin_cmd_epoch_state, is_epoch_stale, is_initial_msg,
         },
     },
 };
@@ -444,21 +444,33 @@ impl CmdEpochChecker {
     ///
     /// Returns None if passing the epoch check, otherwise returns a index which
     /// is the last admin cmd index conflicted with this proposal.
-    pub fn propose_check_epoch(&mut self, req: &RaftCmdRequest, term: u64) -> Option<u64> {
+    pub fn propose_check_epoch(&mut self, req: &RaftCmdRequest, term: u64) -> Result<Option<u64>> {
         self.maybe_update_term(term);
         let (check_ver, check_conf_ver) = if !req.has_admin_request() {
             (NORMAL_REQ_CHECK_VER, NORMAL_REQ_CHECK_CONF_VER)
         } else {
             let cmd_type = req.get_admin_request().get_cmd_type();
-            let epoch_state = admin_cmd_epoch_lookup(cmd_type);
+            let Some(epoch_state) = admin_cmd_epoch_state(cmd_type) else {
+                return Err(Error::UnsupportedAdminCmd { cmd_type });
+            };
             (epoch_state.check_ver, epoch_state.check_conf_ver)
         };
-        self.last_conflict_index(check_ver, check_conf_ver)
+        Ok(self.last_conflict_index(check_ver, check_conf_ver))
     }
 
     pub fn post_propose(&mut self, cmd_type: AdminCmdType, index: u64, term: u64) {
         self.maybe_update_term(term);
-        let epoch_state = admin_cmd_epoch_lookup(cmd_type);
+        // Unsupported commands are rejected before they can be proposed, so a
+        // successful proposal can never reach this point with one. Skip the
+        // bookkeeping rather than inventing epoch semantics for it.
+        let Some(epoch_state) = admin_cmd_epoch_state(cmd_type) else {
+            error!(
+                "unsupported admin command passed the pre-propose checks";
+                "cmd_type" => ?cmd_type,
+                "index" => index,
+            );
+            return;
+        };
         assert!(
             self.last_conflict_index(epoch_state.check_ver, epoch_state.check_conf_ver)
                 .is_none()
@@ -636,6 +648,10 @@ pub(crate) struct Peer {
 
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
+    /// First committed entry whose control semantics this binary cannot read.
+    /// The entry and its suffix stay in the raft log; nothing at or after this
+    /// index may be applied or used to advance the durable control cursor.
+    pub(crate) blocked_index: Option<(u64 /* index */, u64 /* term */)>,
     /// Runtime-only token identifying the current in-memory applier lifetime.
     pub(crate) apply_generation: u64,
 
@@ -863,6 +879,7 @@ impl Peer {
             pending_snapshot_acks: HashMap::default(),
             wait_snapshot_ack_timeout,
             preprocessed_index: 0,
+            blocked_index: None,
             apply_generation: 0,
             pending_encryption_meta_change: None,
             learner_skip_idx: 0,
@@ -3778,15 +3795,44 @@ impl Peer {
         let mut preprocess_ctx = PreprocessContext::from_raft_context(ctx);
         let mut preprocess_ref = PreprocessRef::from_peer(self);
         let mut preprocess_errors = PreprocessErrors::default();
+        let mut blocked = None;
         for entry in &committed_entries {
-            if let PreprocessResult::Rejected {
-                report_err: Some(err),
-                ..
-            } = preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry)
-            {
-                preprocess_errors.insert_error(entry.term, entry.index, err);
+            match preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry) {
+                PreprocessResult::Rejected {
+                    report_err: Some(err),
+                    ..
+                } => preprocess_errors.insert_error(entry.term, entry.index, err),
+                PreprocessResult::Unprocessable {
+                    index,
+                    term,
+                    detail,
+                } => {
+                    blocked = Some((index, term, detail));
+                    break;
+                }
+                _ => {}
             }
         }
+        let committed_entries = match blocked {
+            Some((index, term, detail)) => {
+                // The failing entry and its suffix keep their Raft log, but no
+                // callback, apply task, or control-cursor advance may cover
+                // them.
+                error!(
+                    "blocks at a committed entry this binary cannot interpret";
+                    "tag" => tag,
+                    "index" => index,
+                    "term" => term,
+                    "detail" => detail,
+                );
+                self.blocked_index = Some((index, term));
+                committed_entries
+                    .into_iter()
+                    .take_while(|entry| entry.index < index)
+                    .collect()
+            }
+            None => committed_entries,
+        };
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
         let duration = start.saturating_elapsed();
         if duration > SLOW_LOG_DURATION {
@@ -3888,6 +3934,15 @@ pub enum PreprocessResult {
         /// handled in preprocessing (e.g. some engine-meta validations).
         report_err: Option<Error>,
     },
+    /// The entry's control semantics cannot be interpreted by this binary. The
+    /// entry and its suffix must not be preprocessed, applied, or used to
+    /// advance the durable control cursor. This is not a `Rejected` result:
+    /// `Rejected` means the command was understood and answered.
+    Unprocessable {
+        index: u64,
+        term: u64,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3945,6 +4000,63 @@ impl PreprocessRef<'_> {
         entry: &Entry,
     ) -> PreprocessResult {
         debug_assert!(entry.index > 0, "{} invalid entry: {:?}", self.tag(), entry);
+        // Validate the control semantics before the duplicate shortcut and
+        // before any side effect. The shortcut is only a performance hint; it
+        // must never authorize advancing over bytes this binary cannot read.
+        let cmd = match get_committed_control_cmd(entry) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                error!(
+                    "cannot parse committed entry";
+                    "tag" => self.tag(),
+                    "index" => entry.index,
+                    "term" => entry.term,
+                    "err" => %err,
+                );
+                return PreprocessResult::Unprocessable {
+                    index: entry.index,
+                    term: entry.term,
+                    detail: err.to_string(),
+                };
+            }
+        };
+        if let Some(cmd) = cmd.as_ref() {
+            if cmd.has_admin_request() {
+                let cmd_type = cmd.get_admin_request().get_cmd_type();
+                if !raftstore::store::util::is_supported_admin_cmd(cmd_type) {
+                    error!(
+                        "refuses an unsupported committed admin command";
+                        "tag" => self.tag(),
+                        "index" => entry.index,
+                        "term" => entry.term,
+                        "cmd_type" => ?cmd_type,
+                    );
+                    return PreprocessResult::Unprocessable {
+                        index: entry.index,
+                        term: entry.term,
+                        detail: format!("unsupported admin command {:?}", cmd_type),
+                    };
+                }
+            }
+            if cmd.has_custom_request() {
+                if let Err(err) =
+                    crate::store::rlog::validate_custom_log(cmd.get_custom_request().get_data())
+                {
+                    error!(
+                        "refuses unknown custom control semantics";
+                        "tag" => self.tag(),
+                        "index" => entry.index,
+                        "term" => entry.term,
+                        "err" => %err,
+                    );
+                    return PreprocessResult::Unprocessable {
+                        index: entry.index,
+                        term: entry.term,
+                        detail: err.to_string(),
+                    };
+                }
+            }
+        }
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
             return PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
@@ -3952,7 +4064,7 @@ impl PreprocessRef<'_> {
             };
         }
         *self.preprocessed_index = entry.index;
-        if let Some(cmd) = get_preprocess_cmd(entry) {
+        if let Some(cmd) = cmd {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
@@ -4871,9 +4983,24 @@ impl Peer {
             );
             return;
         }
-        let apply_state = apply_result.apply_state;
+        let mut apply_state = apply_result.apply_state;
         let applied_index = apply_state.applied_index;
         let applied_index_term = apply_state.applied_index_term;
+        if let Some((blocked_index, _)) = self.blocked_index {
+            // A result at or after the blocked entry was produced before this
+            // peer knew about it. Keep the successful prefix and refuse the
+            // rest; never reinterpret it as progress.
+            if applied_index >= blocked_index {
+                error!(
+                    "refuses an apply result crossing the blocked committed entry";
+                    "tag" => self.tag(),
+                    "applied_index" => applied_index,
+                    "blocked_index" => blocked_index,
+                );
+                apply_state = RaftApplyState::new(blocked_index - 1, applied_index_term);
+            }
+        }
+        let applied_index = apply_state.applied_index;
         // A witness owner may already have a durable Ready when this apply
         // result arrives. Its new control cursor must invalidate that proof
         // before the in-memory applied index can be used for reclamation.
@@ -5343,6 +5470,13 @@ impl Peer {
     ) -> Option<u64> {
         if self.pending_remove {
             return None;
+        }
+        if req.has_custom_request() {
+            if let Err(err) = rlog::validate_custom_log(req.get_custom_request().get_data()) {
+                cmd_resp::bind_error(&mut err_resp, Error::UnsupportedCustomLog(err.to_string()));
+                cb.invoke_with_response(err_resp);
+                return None;
+            }
         }
 
         self.adjust_witness_inflight(&ctx.cfg);
@@ -6130,6 +6264,10 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
+            // Reject payloads this binary cannot fully decode before they can
+            // be proposed, so an unknown control shape never reaches Raft.
+            rlog::validate_custom_log(data)
+                .map_err(|err| Error::UnsupportedCustomLog(detail_of(&err)))?;
             if rlog::is_engine_meta_log(data)
                 && rlog::CustomRaftLog::new_from_data(data)
                     .get_change_set()
@@ -6295,7 +6433,7 @@ impl Peer {
             // check epoch.
             if let Some(index) = self
                 .cmd_epoch_checker
-                .propose_check_epoch(&req, self.term())
+                .propose_check_epoch(&req, self.term())?
             {
                 return Ok(Either::Right(index));
             }
@@ -6700,7 +6838,10 @@ impl Peer {
         if !store.initial_flushed() {
             return Err(box_err!("{} peer has not initial flushed", self.tag()));
         }
-        if let Some(index) = self.cmd_epoch_checker.propose_check_epoch(req, self.term()) {
+        if let Some(index) = self
+            .cmd_epoch_checker
+            .propose_check_epoch(req, self.term())?
+        {
             return Ok(Either::Right(index));
         }
 
@@ -7288,17 +7429,45 @@ fn make_transfer_leader_response() -> RaftCmdResponse {
     resp
 }
 
-pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
+/// Flattens a decode error into the text stored with an unprocessable entry.
+fn detail_of(err: &Error) -> String {
+    err.to_string()
+}
+
+pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Result<Option<RaftCmdRequest>> {
+    parse_entry_command(entry, ProposalContext::PRE_PROCESS)
+}
+
+/// Parses a committed command that this binary must be able to classify, even
+/// when preprocessing itself is skipped.
+///
+/// Admin commands can be committed without `PRE_PROCESS` (for example a
+/// capability switch or a future control command), and control-classified
+/// custom logs carry `CONTROL`. User writes never carry `CONTROL`, so ordinary
+/// business entries are still not parsed here.
+fn get_committed_control_cmd(entry: &eraftpb::Entry) -> Result<Option<RaftCmdRequest>> {
+    parse_entry_command(
+        entry,
+        ProposalContext::PRE_PROCESS | ProposalContext::CONTROL,
+    )
+}
+
+fn parse_entry_command(
+    entry: &eraftpb::Entry,
+    required: ProposalContext,
+) -> Result<Option<RaftCmdRequest>> {
     if entry.entry_type != eraftpb::EntryType::EntryNormal {
-        return None;
+        return Ok(None);
     }
     let pc = ProposalContext::from_bytes(&entry.context);
-    if !pc.contains(ProposalContext::PRE_PROCESS) {
-        return None;
+    if !pc.intersects(required) {
+        return Ok(None);
     }
     let mut cmd = RaftCmdRequest::default();
-    cmd.merge_from_bytes(&entry.data).unwrap();
-    Some(cmd)
+    // A newer writer may commit a request this binary cannot parse. Report it
+    // as unsupported input instead of panicking on the raft thread.
+    cmd.merge_from_bytes(&entry.data)?;
+    Ok(Some(cmd))
 }
 
 #[derive(Clone, Copy, Debug)]

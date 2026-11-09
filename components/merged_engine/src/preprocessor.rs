@@ -275,7 +275,7 @@ fn get_affect_memtable_for_recover_entry(
     {
         return (AffectMemtable::None, None);
     }
-    let Some(cmd) = get_preprocess_cmd(entry) else {
+    let Some(cmd) = get_preprocess_cmd(entry).ok().flatten() else {
         // Normal writes (no preprocess).
         return (AffectMemtable::Write, None);
     };

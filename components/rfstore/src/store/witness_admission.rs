@@ -860,6 +860,12 @@ fn project_witness_metadata_observed(
                     report_err.unwrap_or_else(|| box_err!("witness metadata preprocessing failed"))
                 );
             }
+            super::peer::PreprocessResult::Unprocessable { detail, .. } => {
+                return Err(crate::Error::Other(box_err!(
+                    "witness metadata projection cannot interpret committed control entry: {}",
+                    detail
+                )));
+            }
         }
         observe(Some(entry), &shadow, context.raft_wb)?;
         expected = expected

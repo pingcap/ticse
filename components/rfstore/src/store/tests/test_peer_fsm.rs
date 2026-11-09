@@ -4410,7 +4410,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             entry_index,
             entry_term,
         );
-        let req = get_preprocess_cmd(&entry).unwrap();
+        let req = get_preprocess_cmd(&entry).unwrap().unwrap();
         let child_region =
             split_gen_new_region_metas(store_id, &region, req.get_admin_request().get_splits())
                 .unwrap()
