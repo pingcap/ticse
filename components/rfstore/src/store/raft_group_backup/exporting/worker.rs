@@ -854,7 +854,7 @@ mod tests {
             BTreeSet::new()
         );
 
-        // Exporting a legacy inline baseline's tail does not archive that snapshot
+        // Exporting an existing inline baseline's tail does not archive that snapshot
         // again.
         let metadata = dfs.get_runtime().block_on(read_object(
             dfs.as_ref(),

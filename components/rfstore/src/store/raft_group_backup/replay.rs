@@ -1,9 +1,19 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::RefCell, collections::VecDeque, future::Future, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    sync::Arc,
+};
 
 use bytes::Buf;
-use kvengine::{Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta};
+use futures::{StreamExt, TryStreamExt, stream};
+use kvengine::{
+    Engine, FilePrepareType, LoadTableFilterFn, PrepareOpts, Shard, ShardMeta,
+    dfs::{FileType, Options as DfsOptions},
+    table::sstable::L0Table,
+};
 use kvproto::metapb;
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -24,7 +34,7 @@ use crate::store::{
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_WRITTEN_BYTES,
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_WRITTEN_KEYS,
     },
-    peer::get_preprocess_cmd,
+    peer::{get_preprocess_cmd, needs_preprocess},
     peer_storage::encode_snap_data,
     recovery_log::prepare_txn_file_ref,
     rlog,
@@ -40,7 +50,7 @@ struct ReplayContext {
     cfg: Config,
 }
 
-/// Buffers consecutive committed Raft entries.
+/// Buffers ordered committed Raft entries.
 #[derive(Default)]
 struct RaftLogBuffer {
     entries: VecDeque<eraftpb::Entry>,
@@ -51,7 +61,7 @@ impl RaftLogBuffer {
         debug_assert!(
             self.entries
                 .back()
-                .is_none_or(|last| last.index + 1 == entry.index)
+                .is_none_or(|last| last.index < entry.index)
         );
         self.entries.push_back(entry);
     }
@@ -148,49 +158,166 @@ impl Replayer {
         self.region.shard.id
     }
 
-    /// Applies one finite batch on a raft-group backup replay pool worker.
-    /// Accumulates durable metadata and the unpersisted tail across batches.
-    /// At the target index, loads the resulting SSTs and replays the tail into
-    /// the caller's engine for the normal restore flush.
-    pub fn replay_entries(&mut self, entries: Vec<eraftpb::Entry>) -> kvengine::Result<()> {
+    /// Preprocesses a classified block. Its directory certifies the complete
+    /// publication range, while only metadata-bearing entries are materialized.
+    pub fn preprocess_block(
+        &mut self,
+        entries: Vec<eraftpb::Entry>,
+        first_index: u64,
+        last_index: u64,
+    ) -> kvengine::Result<()> {
+        if self.region.sequence.is_complete() || last_index <= self.consumed_index() {
+            return Ok(());
+        }
+        let next = self.consumed_index() + 1;
+        if first_index > next || first_index > last_index {
+            return Err(kvengine::Error::ErrOpen(format!(
+                "raft-group backup Region {} has an index hole: expected {}, block {}..={}",
+                self.region_id(),
+                next,
+                first_index,
+                last_index,
+            )));
+        }
         tikv_util::set_current_region(self.region_id());
+        with_replay_context(|ctx| {
+            let mut previous = None;
+            for mut entry in entries {
+                // Corrupt classified blocks must not silently advance coverage.
+                if entry.index < first_index
+                    || entry.index > last_index
+                    || previous.is_some_and(|index| entry.index <= index)
+                    || !needs_preprocess(&entry)
+                {
+                    return Err(kvengine::Error::ErrOpen(
+                        "invalid preprocessing block".into(),
+                    ));
+                }
+                previous = Some(entry.index);
+                if entry.index <= self.consumed_index()
+                    || entry.index > self.region.sequence.exported_index
+                {
+                    continue;
+                }
+                self.region.stats.as_mut().unwrap().record_entry(&entry);
+                self.region.preprocess_entry(ctx, &mut entry)?;
+                self.tail.push(entry);
+            }
+            let end = last_index.min(self.region.sequence.exported_index);
+            self.region.sequence.consumed_index = end;
+            self.tail.discard_through(self.region.meta.data_sequence);
+            Ok(())
+        })
+    }
+
+    /// Loads the preprocessed SST layout and exposes the first required tail
+    /// index. Call only after all preprocessing publications have completed.
+    pub fn begin_tail(&mut self) -> kvengine::Result<()> {
+        if !self.region.sequence.is_complete() {
+            return Err(kvengine::Error::ErrOpen(format!(
+                "incomplete preprocessing for Region {} at {}",
+                self.region_id(),
+                self.consumed_index(),
+            )));
+        }
+        if self.region.stats.is_none() {
+            return Ok(());
+        }
+        with_replay_context(|ctx| {
+            // Flush records can follow a source memtable switch and later writes.
+            // Replay starts above the final persisted layout, not at the flush record.
+            self.region.sequence.consumed_index = self.region.meta.data_sequence;
+            self.region.load_snapshot(&ctx.apply)?;
+            if self.region.sequence.is_complete() {
+                self.region.final_term = self
+                    .region
+                    .shard
+                    .get_property(TERM_KEY)
+                    .unwrap()
+                    .get_u64_le();
+                self.region.finalize(&mut ctx.apply)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Merges ordinary entries with the retained, sanitized preprocessing tail.
+    /// Each resulting Raft index is checked before normal apply.
+    pub fn replay_tail_block(&mut self, entries: Vec<eraftpb::Entry>) -> kvengine::Result<()> {
         if self.region.sequence.is_complete() {
             return Ok(());
         }
-        with_replay_context(|ctx| self.replay_with_context(ctx, entries))
+        tikv_util::set_current_region(self.region_id());
+        with_replay_context(|ctx| {
+            let mut merged = VecDeque::with_capacity(entries.len());
+            for entry in entries {
+                if entry.index > self.consumed_index()
+                    && entry.index <= self.region.sequence.exported_index
+                {
+                    self.region.stats.as_mut().unwrap().record_entry(&entry);
+                }
+                while self
+                    .tail
+                    .entries
+                    .front()
+                    .is_some_and(|pending| pending.index <= entry.index)
+                {
+                    merged.push_back(self.tail.entries.pop_front().unwrap());
+                }
+                merged.push_back(entry);
+            }
+            self.apply_tail_batch(ctx, merged)
+        })
     }
 
-    fn replay_with_context(
+    /// Applies any remaining preprocessing entries and verifies final coverage.
+    pub fn finish_tail(&mut self) -> kvengine::Result<()> {
+        if self.region.sequence.is_complete() {
+            return Ok(());
+        }
+        with_replay_context(|ctx| {
+            let tail = self.tail.take();
+            self.apply_tail_batch(ctx, tail)?;
+            if !self.region.sequence.is_complete() {
+                return Err(kvengine::Error::ErrOpen(format!(
+                    "incomplete tail for Region {} at {}",
+                    self.region_id(),
+                    self.consumed_index(),
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn apply_tail_batch(
         &mut self,
         ctx: &mut ReplayContext,
-        entries: Vec<eraftpb::Entry>,
+        mut entries: VecDeque<eraftpb::Entry>,
     ) -> kvengine::Result<()> {
-        for mut entry in entries {
+        // Replicas may publish overlapping committed ranges. Drop only their
+        // duplicate prefix and the suffix beyond the selected backup target.
+        let start = entries.partition_point(|entry| entry.index <= self.consumed_index());
+        entries.drain(..start);
+        let end =
+            entries.partition_point(|entry| entry.index <= self.region.sequence.exported_index);
+        entries.truncate(end);
+        for entry in &entries {
+            // Corrupt class payloads can repeat an index across the two classes.
             if !self
                 .region
                 .sequence
                 .should_apply(self.region_id(), entry.index)?
             {
-                continue;
+                return Err(kvengine::Error::ErrOpen("duplicate tail entry".into()));
             }
-            self.region.stats.as_mut().unwrap().record_entry(&entry);
-            self.region.preprocess_entry(ctx, &mut entry)?;
+            self.region.sequence.consumed_index = entry.index;
             self.region.final_term = entry.term;
-            self.tail.push(entry);
         }
-        // REVIEW CAREFULLY: source hard-limit switches have no Raft entry of
-        // their own, and their flush records can arrive in later batches after
-        // additional writes. As in recovery, load persisted metadata first and
-        // replay only entries above data_sequence. Switching at the flush record
-        // would discard writes between the source switch and that record.
-        self.tail.discard_through(self.region.meta.data_sequence);
-        if !self.region.sequence.is_complete() {
-            return Ok(());
+        self.region.replay_tail(&mut ctx.apply, entries)?;
+        if self.region.sequence.is_complete() {
+            self.region.finalize(&mut ctx.apply)?;
         }
-        let tail = self.tail.take();
-        self.region.load_snapshot(&ctx.apply)?;
-        self.region.replay_tail(&mut ctx.apply, tail)?;
-        self.region.finalize(&mut ctx.apply)
+        Ok(())
     }
 
     /// Returns the consumed Raft position, including entries without KV writes.
@@ -208,6 +335,66 @@ impl Replayer {
         );
         snapshot
     }
+}
+
+// Replay owns the CF selection policy. The engine only receives the resulting
+// synchronous predicate, after every required footer read has succeeded.
+fn lock_table_filter(engine: &Engine, meta: &ShardMeta) -> kvengine::Result<LoadTableFilterFn> {
+    let known: HashMap<_, _> = engine
+        .get_shard(meta.id)
+        .into_iter()
+        .flat_map(|shard| shard.loaded_l0_tables())
+        .map(|table| (table.id(), table.get_cf(kvengine::LOCK_CF).is_some()))
+        .collect();
+    let files = meta
+        .all_files()
+        .iter()
+        .filter(|(_, file)| file.file_type == FileType::Sst && file.level == 0);
+    let lock_files: HashSet<_> = engine.fs.get_runtime().block_on(
+        stream::iter(files)
+            .map(|(&id, file)| {
+                let known = &known;
+                async move {
+                    if let Some(&has_locks) = known.get(&id) {
+                        return Ok::<_, kvengine::Error>(has_locks.then_some(id));
+                    }
+                    let size = file.l0_size as u64;
+                    // A malformed archive size must fail before subtracting the footer.
+                    let start = size
+                        .checked_sub(L0Table::cf_footer_size() as u64)
+                        .ok_or(kvengine::table::Error::InvalidFileSize)?;
+                    let suffix =
+                        match engine.read_local_file(id, FileType::Sst, start, Some(size), false) {
+                            Ok(suffix) => suffix,
+                            Err(_) => {
+                                engine
+                                    .fs
+                                    .read_file(
+                                        id,
+                                        DfsOptions::default()
+                                            .with_type(FileType::Sst)
+                                            .with_shard(meta.id, meta.ver)
+                                            .with_start_off(start)
+                                            .with_end_off(size),
+                                    )
+                                    .await?
+                            }
+                        };
+                    Ok(L0Table::has_lock_cf_from_footer(size, &suffix)?.then_some(id))
+                }
+            })
+            // Bound probes per Region; the replay pool bounds active Regions.
+            .buffer_unordered(engine.opts.dfs_load_concurrency_per_request.max(1))
+            .try_filter_map(|id| futures::future::ready(Ok(id)))
+            .try_collect(),
+    )?;
+    Ok(Arc::new(move |_, file_id, table| {
+        if table.file_type == FileType::Sst && table.level == 0 {
+            lock_files.contains(&file_id)
+        } else {
+            table.has_locks()
+        }
+    }))
 }
 
 fn with_replay_context<T>(f: impl FnOnce(&mut ReplayContext) -> T) -> T {
@@ -348,11 +535,17 @@ impl Applier {
     }
 
     fn load_snapshot(&mut self, ctx: &ApplyContext) -> kvengine::Result<()> {
+        let change_set = self.meta.to_change_set();
+        let table_filter: LoadTableFilterFn = if ctx.engine.opts.for_restore {
+            lock_table_filter(&ctx.engine, &self.meta)?
+        } else {
+            Arc::new(|_, _, table| table.has_locks())
+        };
         let snapshot = ctx.engine.prepare_change_set(
-            self.meta.to_change_set(),
+            change_set,
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(&self.meta),
-                table_filter: Some(Arc::new(|_, table| table.has_locks())),
+                table_filter: Some(table_filter),
                 ..Default::default()
             },
         )?;
@@ -569,6 +762,153 @@ mod tests {
         },
     };
 
+    fn lock_filter_snapshot(cfs: &[usize], split: bool) -> (kvenginepb::ChangeSet, bytes::Bytes) {
+        use kvengine::table::{
+            ChecksumType, InnerKey, NO_COMPRESSION, Value,
+            sstable::{Builder, L0Builder},
+        };
+        let key = InnerKey::from_inner_buf(b"key");
+        let encoded_value = Value::encode_buf(0, &[], 1, b"value");
+        let value = Value::decode(&encoded_value);
+        let (file, bytes) = if split {
+            let mut builder = Builder::new(41, 64, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
+            builder.set_snap_version(7.into());
+            builder.add(key, &value, None).unwrap();
+            let mut bytes = Vec::new();
+            let table = builder.finish(0, &mut bytes).unwrap();
+            (
+                kvengine::util::new_l0_create_pb(
+                    table.id,
+                    table.smallest,
+                    table.biggest,
+                    bytes.len() as u32,
+                ),
+                bytes.into(),
+            )
+        } else {
+            let mut builder = L0Builder::new(41, 64, 7.into(), ChecksumType::Crc32c, None);
+            for &cf in cfs {
+                builder.add(cf, key, &value, None).unwrap();
+            }
+            builder.finish().unwrap()
+        };
+        let mut snapshot = test_engine::new_initial_cs(false);
+        snapshot.mut_snapshot().data_sequence = 7;
+        snapshot.mut_snapshot().l0_creates.push(file);
+        (snapshot, bytes)
+    }
+
+    #[rstest::rstest]
+    #[case::unsplit_write(&[kvengine::WRITE_CF], false)]
+    #[case::lock(&[kvengine::LOCK_CF], false)]
+    #[case::mixed(&[kvengine::WRITE_CF, kvengine::LOCK_CF], false)]
+    #[case::extra(&[kvengine::EXTRA_CF], false)]
+    #[case::split_write(&[kvengine::WRITE_CF], true)]
+    fn test_lock_filter_reads_remote_footer_without_materializing(
+        #[case] cfs: &[usize],
+        #[case] split: bool,
+    ) {
+        let (engine, _) = test_engine::new_test_engine();
+        let (snapshot, bytes) = lock_filter_snapshot(cfs, split);
+        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
+        engine
+            .fs
+            .get_runtime()
+            .block_on(engine.fs.create(41, bytes, DfsOptions::default()))
+            .unwrap();
+        let filter = lock_table_filter(&engine, &meta).unwrap();
+        assert_eq!(
+            filter(meta.id, 41, &meta.all_files()[&41]),
+            cfs.contains(&kvengine::LOCK_CF)
+        );
+        assert!(
+            !engine.opts.local_dirs[0]
+                .join(kvengine::new_sst_filename(41))
+                .exists()
+        );
+
+        let lock_file = kvengine::FileMeta::from_table(&kvenginepb::TableCreate {
+            cf: kvengine::LOCK_CF as i32,
+            level: 1,
+            ..Default::default()
+        });
+        let write_file = kvengine::FileMeta::from_table(&kvenginepb::TableCreate {
+            cf: kvengine::WRITE_CF as i32,
+            level: 1,
+            ..Default::default()
+        });
+        assert!(filter(meta.id, 42, &lock_file));
+        assert!(!filter(meta.id, 43, &write_file));
+    }
+
+    #[rstest::rstest]
+    #[case::write(&[kvengine::WRITE_CF])]
+    #[case::lock(&[kvengine::LOCK_CF])]
+    fn test_lock_filter_uses_loaded_metadata_without_io(#[case] cfs: &[usize]) {
+        let (engine, _) = test_engine::new_test_engine();
+        let (snapshot, bytes) = lock_filter_snapshot(cfs, false);
+        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
+        engine
+            .fs
+            .get_runtime()
+            .block_on(engine.fs.create(41, bytes, DfsOptions::default()))
+            .unwrap();
+        let prepared = engine
+            .prepare_change_set(snapshot, PrepareOpts::default())
+            .unwrap();
+        engine.ingest(prepared, false).unwrap();
+
+        // Both backing copies are absent; only the loaded table handles remain.
+        engine
+            .fs
+            .get_runtime()
+            .block_on(engine.fs.permanently_remove(41, DfsOptions::default()))
+            .unwrap();
+        std::fs::remove_file(engine.opts.local_dirs[0].join(kvengine::new_sst_filename(41)))
+            .unwrap();
+        let filter = lock_table_filter(&engine, &meta).unwrap();
+        assert_eq!(
+            filter(meta.id, 41, &meta.all_files()[&41]),
+            cfs.contains(&kvengine::LOCK_CF)
+        );
+    }
+
+    #[test]
+    fn test_lock_filter_reads_local_footer_before_remote() {
+        let (engine, _) = test_engine::new_test_engine();
+        let (snapshot, bytes) = lock_filter_snapshot(&[kvengine::LOCK_CF], false);
+        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
+        // No remote object exists for this file.
+        std::fs::write(
+            engine.opts.local_dirs[0].join(kvengine::new_sst_filename(41)),
+            bytes,
+        )
+        .unwrap();
+        let filter = lock_table_filter(&engine, &meta).unwrap();
+        assert!(filter(meta.id, 41, &meta.all_files()[&41]));
+    }
+
+    #[test]
+    fn test_lock_filter_propagates_missing_or_corrupt_footer() {
+        let (engine, _) = test_engine::new_test_engine();
+        let (snapshot, bytes) = lock_filter_snapshot(&[kvengine::LOCK_CF], false);
+        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
+        lock_table_filter(&engine, &meta)
+            .err()
+            .expect("missing file must fail");
+        let mut corrupt = bytes.to_vec();
+        let len = corrupt.len();
+        corrupt[len - 4..].fill(0);
+        engine
+            .fs
+            .get_runtime()
+            .block_on(engine.fs.create(41, corrupt.into(), DfsOptions::default()))
+            .unwrap();
+        lock_table_filter(&engine, &meta)
+            .err()
+            .expect("corrupt footer must fail");
+    }
+
     #[test]
     fn test_replay_applies_tail_and_records_final_term() {
         use kvengine::test_engine::{SnapshotTestData, new_test_lock};
@@ -606,13 +946,33 @@ mod tests {
         let raft_dir = tempfile::tempdir().unwrap();
         init_replay_context(engine.engine.clone(), open_raft(raft_dir.path()));
         tikv_util::defer!(destroy_replay_context());
-        replayer.replay_entries(history).unwrap();
+        let (preprocess, ordinary) = history.into_iter().partition(needs_preprocess);
+        replayer.preprocess_block(preprocess, 1, 6).unwrap();
+        replayer.begin_tail().unwrap();
+        replayer.replay_tail_block(ordinary).unwrap();
+        replayer.finish_tail().unwrap();
         assert_eq!(replayer.consumed_index(), 6);
         let snapshot = replayer.snapshot();
         let (_, metadata) = decode_snap_data(snapshot.get_snapshot_data()).unwrap();
         let meta = ShardMeta::new(engine.get_engine_id(), &metadata);
         assert_eq!(meta.get_property(TERM_KEY).unwrap().get_u64_le(), 4);
         expected.verify(&engine, &[shard.id]);
+    }
+
+    #[test]
+    fn test_tail_rejects_index_repeated_across_classes() {
+        let (engine, mut replayer, _) = replay_fixture(1);
+        let raft_dir = tempfile::tempdir().unwrap();
+        init_replay_context(engine.engine.clone(), open_raft(raft_dir.path()));
+        tikv_util::defer!(destroy_replay_context());
+        let mut metadata = entry(1, 3, b"");
+        metadata.entry_type = eraftpb::EntryType::EntryConfChange;
+        replayer.preprocess_block(vec![metadata], 1, 1).unwrap();
+        replayer.begin_tail().unwrap();
+        let error = replayer
+            .replay_tail_block(vec![entry(1, 3, b"")])
+            .unwrap_err();
+        assert!(error.to_string().contains("duplicate tail entry"));
     }
 
     fn replay_fixture(exported_index: u64) -> (test_engine::TestEngine, Replayer, Arc<Shard>) {

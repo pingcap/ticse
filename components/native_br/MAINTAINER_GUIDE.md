@@ -530,8 +530,9 @@ pipeline. Architectural requirements for the replay/restore boundary:
 - Replay exchanges `RegionExport` checkpoint states, preserving source identities
   and captured targets. Keep this representation for future serialization.
   `ReplaySession` starts empty; callers submit snapshot loads
-  for new Regions and replay batches through the same completion protocol,
-  then decide when their goal is met. Consumed progress is independent of the
+  for new Regions, then preprocessing and tail batches through the same
+  completion protocol. Phase barriers load the persisted layout and verify the
+  final tail. Consumed progress is independent of the
   persisted data sequence: metadata snapshots describe files and properties,
   while tail memtables remain in the caller's engine. Final restore requires
   consumed indexes at or beyond their same-epoch targets. Locks remain
@@ -577,9 +578,11 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   capacity limit. Discovering a descriptor must not initiate a data read. This
   count limit does not bound metadata or total process memory. Selected blocks
   retain their downloaded bytes until worker-side decoding; batches retain source traces
-  until their inputs are consumed. Decoded entries above the latest data
-  sequence remain owned by their Replayer until the Region reaches its target.
-  Apply resolves table and transaction-file references.
+  until their inputs are consumed. Preprocessing retains only sanitized metadata
+  entries above the latest data sequence; ordinary block descriptors wait until
+  that sequence is final. The second pass reads overlapping ordinary blocks and
+  merges them with the retained metadata tail. Apply resolves table and
+  transaction-file references.
 - Snapshot references and replay ranges share one segment metadata discovery
   stream. Before all snapshots are ready, retain only selected block descriptors;
   materialize snapshots to inline data for validation and loading, then resume
@@ -616,8 +619,11 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   classes or a specific condition that a caller explicitly needs to identify.
   Preserve diagnostic context and decode causes within those classes. Validation
   and internal encoding establish invariants; restore still requires complete,
-  contiguous logs through each Region's target, allowing duplicate prefixes and
-  past-target data.
+  contiguous publications through each Region's target. Classified directories
+  retain publication coverage independently of payload bounds: sparse metadata
+  must still prove coverage, while a trailing flush record must not force reading
+  already-persisted ordinary writes. Tail apply independently checks
+  contiguous entries, allowing duplicate prefixes and past-target data.
 - `BackupCluster::of_snapshots` consumes complete `ChangeSet` snapshots and
   derives synthetic Region metadata for lock resolution. Exported-log state
   stays in the replay adapter. Online snapshots retain their captured Region

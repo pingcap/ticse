@@ -542,6 +542,9 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   distinction between an explicit reset marker and absent state. Preprocessing
   reset calls can coalesce or occur while export is stopped, so they do not
   represent snapshot constructions.
+- The archive has one format: independently compressed blocks ordered by
+  preprocessing class and Region. No published archive format predates this
+  layout, so readers and writers need no mixed-block compatibility path.
 - Data files precede segment metadata, including snapshot-only publications.
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
@@ -1148,8 +1151,20 @@ Recover handler overview.
   This boundary requires careful review: hard-limit switches happen during writes,
   and a flush record can follow later writes in another batch. Replay loads the
   retained SST snapshot first, then passes entries above its data sequence to
-  the normal applier after scanning through the Region's target. Its scene
-  suppresses asynchronous prepare messages; offline errors fail closed. Final
+  the normal applier after scanning metadata through the Region's target.
+  Offline snapshots eagerly load L0s containing LOCK_CF; other L0s remain
+  available for lazy reads, including duplicate-commit recovery. This preserves
+  pre-tail locks without materializing split WRITE-only flush outputs. Replay
+  owns this filter: loaded L0 metadata avoids I/O; otherwise local/remote footer
+  reads establish CF membership before preparation. Remote probes use the
+  existing per-request DFS concurrency limit. Flush timestamps exclude LOCK_CF,
+  so timestamp bounds alone cannot replace CF classification.
+  Archive classification shares the peer request-decoding gate and includes
+  ConfChanges for sanitizing. Keep these decisions coupled when adding commands;
+  ordinary payloads, including encrypted writes, remain opaque.
+  Block publication ranges preserve continuity checks despite sparse entry
+  indexes, while sanitized preprocessing tail entries must survive into apply.
+  Its scene suppresses asynchronous prepare messages; offline errors fail closed. Final
   persistence uses the shared restore flush. Source Region identity stays in the
   checkpoint while apply uses synthetic peers. The native BR session owns each
   replayer exclusively, transferring it to a finite worker job and back.

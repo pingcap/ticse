@@ -42,9 +42,16 @@ enum RegionExecution {
     Running,
 }
 
+enum ReplayWork {
+    Preprocess(ReplayInput),
+    Tail(ReplayInput),
+    BeginTail,
+    FinishTail,
+}
+
 struct ReplayRegion {
     execution: RegionExecution,
-    pending: VecDeque<(BatchId, ReplayInput)>,
+    pending: VecDeque<(BatchId, ReplayWork)>,
     progress: RegionProgress,
 }
 
@@ -149,7 +156,7 @@ impl ReplaySession {
             engine.load_shards(
                 metas,
                 SnapshotNoopRecovery,
-                Some(Arc::new(|_, table| table.has_locks())),
+                Some(Arc::new(|_, _, table| table.has_locks())),
             )?;
             let regions = prepared
                 .into_iter()
@@ -196,10 +203,22 @@ impl ReplaySession {
         Ok(batch_id)
     }
 
-    /// Submits one complete archive batch. Submission order defines each
-    /// Region's input order; independent Regions and batches can finish in any
-    /// order. Decoding and apply execute on workers, including synchronous I/O.
-    pub fn submit(&mut self, mut batch: ReplayBatch) -> Result<BatchId> {
+    /// Submits metadata-bearing blocks in each Region's publication order.
+    pub fn submit_preprocess(&mut self, batch: ReplayBatch) -> Result<BatchId> {
+        self.submit_work(batch, ReplayWork::Preprocess)
+    }
+
+    /// Submits ordinary blocks above the persisted index selected by
+    /// preprocessing.
+    pub fn submit_tail(&mut self, batch: ReplayBatch) -> Result<BatchId> {
+        self.submit_work(batch, ReplayWork::Tail)
+    }
+
+    fn submit_work(
+        &mut self,
+        mut batch: ReplayBatch,
+        work: fn(ReplayInput) -> ReplayWork,
+    ) -> Result<BatchId> {
         self.ensure_healthy()?;
         for region_id in batch.regions() {
             if self.region(region_id).is_none() {
@@ -230,10 +249,51 @@ impl ReplaySession {
                 .as_mut()
                 .unwrap()
                 .pending
-                .push_back((batch_id, input));
+                .push_back((batch_id, work(input)));
             self.dispatch_region(region_id)?;
         }
         Ok(batch_id)
+    }
+
+    /// Loads each Region's retained SST snapshot after preprocessing completes.
+    pub async fn begin_tail(&mut self) -> Result<()> {
+        self.tail_barrier(|| ReplayWork::BeginTail).await
+    }
+
+    /// Applies retained metadata entries and checks every Region's final
+    /// coverage.
+    pub async fn finish_tail(&mut self) -> Result<()> {
+        self.tail_barrier(|| ReplayWork::FinishTail).await
+    }
+
+    async fn tail_barrier(&mut self, work: fn() -> ReplayWork) -> Result<()> {
+        self.ensure_healthy()?;
+        assert_eq!(self.pending_batches(), 0);
+        let batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        let region_ids: Vec<_> = self.regions.keys().copied().collect();
+        if region_ids.is_empty() {
+            return Ok(());
+        }
+        self.batches.insert(
+            batch_id,
+            PendingBatch {
+                remaining: region_ids.len(),
+                _batch: None,
+            },
+        );
+        for region_id in region_ids {
+            self.regions
+                .get_mut(&region_id)
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .pending
+                .push_back((batch_id, work()));
+            self.dispatch_region(region_id)?;
+        }
+        self.next_completed().await?;
+        Ok(())
     }
 
     /// Advances submitted work until one batch completes. Errors are returned
@@ -342,11 +402,24 @@ impl ReplaySession {
         else {
             unreachable!();
         };
-        let (batch_id, input) = region.pending.pop_front().unwrap();
+        let (batch_id, work) = region.pending.pop_front().unwrap();
         self.spawn(async move {
-            let result = input
-                .decode()
-                .and_then(|entries| replayer.replay_entries(entries).map_err(Error::from));
+            let result = match work {
+                ReplayWork::Preprocess(input) => {
+                    let first = input.block.first_index;
+                    let last = input.block.last_index;
+                    input.decode().and_then(|entries| {
+                        replayer
+                            .preprocess_block(entries, first, last)
+                            .map_err(Error::from)
+                    })
+                }
+                ReplayWork::Tail(input) => input
+                    .decode()
+                    .and_then(|entries| replayer.replay_tail_block(entries).map_err(Error::from)),
+                ReplayWork::BeginTail => replayer.begin_tail().map_err(Error::from),
+                ReplayWork::FinishTail => replayer.finish_tail().map_err(Error::from),
+            };
             Ok(ReplayCompletion::Applied {
                 region_id,
                 batch_id,

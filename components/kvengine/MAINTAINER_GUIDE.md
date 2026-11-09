@@ -750,7 +750,9 @@ Why:
 - `prepare_change_set` resolves file ids and loads local handles.
 - When prepared, the ChangeSet contains actual table objects.
 - PrepareType can limit loading to row or columnar files.
-- Table filters can skip files during restore or partial recovery.
+- Table filters can skip files during restore or partial recovery. Callers may
+  classify files before preparation; the synchronous predicate consumes those
+  results while deferred descriptors remain available for lazy loading.
 - `PrepareOpts::io_type` defaults to `Other` and is passed explicitly through
   asynchronous table, schema, and transaction-chunk loading. It labels
   remote-read metrics and synchronous local OS I/O; rate-limiter scheduling

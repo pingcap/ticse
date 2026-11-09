@@ -109,6 +109,46 @@ impl L0Table {
         }))
     }
 
+    /// Bytes needed to classify the CFs of either a legacy or split L0.
+    pub const fn cf_footer_size() -> usize {
+        L0_FOOTER_SIZE + L0_CF_OFFSETS_SIZE
+    }
+
+    /// Tests for a LOCK_CF segment without reading data blocks. `suffix` is
+    /// exactly the final `cf_footer_size()` bytes of an L0 of `file_size`
+    /// bytes.
+    pub fn has_lock_cf_from_footer(file_size: u64, suffix: &[u8]) -> Result<bool> {
+        // A truncated or corrupt footer must fail rather than hide lock data.
+        if suffix.len() != Self::cf_footer_size() || file_size < suffix.len() as u64 {
+            return Err(Error::InvalidFileSize);
+        }
+        let mut footer = L0Footer::default();
+        footer.unmarshal(&suffix[L0_CF_OFFSETS_SIZE..]);
+        if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
+            let mut split_footer = Footer::default();
+            split_footer.unmarshal(suffix);
+            split_footer.validate_offsets(file_size as usize)?;
+            return Ok(false);
+        }
+        if footer.magic != MAGIC_NUMBER {
+            return Err(Error::InvalidMagicNumber);
+        }
+        if footer.num_cfs != NUM_CFS as u32 {
+            return Err(Error::InvalidFileSize);
+        }
+        let data_end = file_size - suffix.len() as u64;
+        let mut offsets = [0u32; NUM_CFS];
+        LittleEndian::read_u32_into(&suffix[..L0_CF_OFFSETS_SIZE], &mut offsets);
+        if data_end == 0
+            || offsets[0] != 0
+            || offsets.windows(2).any(|pair| pair[0] > pair[1])
+            || offsets[NUM_CFS - 1] as u64 > data_end
+        {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(offsets[crate::LOCK_CF] < offsets[crate::EXTRA_CF])
+    }
+
     pub const fn footer_size() -> usize {
         L0_FOOTER_SIZE
     }
@@ -522,6 +562,89 @@ mod tests {
             L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled),
             Err(Error::InvalidFileSize)
         ));
+    }
+
+    #[test]
+    fn test_l0_lock_cf_footer_classifies_legacy_and_split_tables() {
+        for cfs in [
+            vec![WRITE_CF],
+            vec![crate::LOCK_CF],
+            vec![crate::EXTRA_CF],
+            vec![WRITE_CF, crate::LOCK_CF],
+            vec![crate::LOCK_CF, crate::EXTRA_CF],
+        ] {
+            let mut builder = L0Builder::new(1, 64, 7.into(), ChecksumType::Crc32c, None);
+            for &cf in &cfs {
+                builder
+                    .add(
+                        cf,
+                        InnerKey::from_inner_buf(b"key"),
+                        &Value::new_with_version(b"value", 1),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let (_, bytes) = builder.finish().unwrap();
+            let suffix = &bytes[bytes.len() - L0Table::cf_footer_size()..];
+            assert_eq!(
+                L0Table::has_lock_cf_from_footer(bytes.len() as u64, suffix).unwrap(),
+                cfs.contains(&crate::LOCK_CF)
+            );
+        }
+        // A tombstone-only LOCK_CF segment must still mask older locks.
+        let mut builder = L0Builder::new(3, 64, 8.into(), ChecksumType::Crc32c, None);
+        builder
+            .add(
+                crate::LOCK_CF,
+                InnerKey::from_inner_buf(b"key"),
+                &Value::new_tombstone(8),
+                None,
+            )
+            .unwrap();
+        let (_, bytes) = builder.finish().unwrap();
+        let suffix = &bytes[bytes.len() - L0Table::cf_footer_size()..];
+        assert!(L0Table::has_lock_cf_from_footer(bytes.len() as u64, suffix).unwrap());
+
+        let mut builder = Builder::new(2, 64, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
+        builder.set_snap_version(7.into());
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key"),
+                &Value::new_with_version(b"value", 1),
+                None,
+            )
+            .unwrap();
+        let mut bytes = Vec::new();
+        builder.finish(0, &mut bytes).unwrap();
+        let suffix = &bytes[bytes.len() - L0Table::cf_footer_size()..];
+        assert!(!L0Table::has_lock_cf_from_footer(bytes.len() as u64, suffix).unwrap());
+    }
+
+    #[test]
+    fn test_l0_lock_cf_footer_rejects_corrupt_bounds() {
+        let bytes = build_multi_cf_l0();
+        let valid = &bytes[bytes.len() - L0Table::cf_footer_size()..];
+        L0Table::has_lock_cf_from_footer(bytes.len() as u64, &valid[..16]).unwrap_err();
+        L0Table::has_lock_cf_from_footer(16, valid).unwrap_err();
+        for (offset, value) in [
+            (0, 1),
+            (4, u32::MAX),
+            (8, u32::MAX),
+            (20, 2),
+            (24, 0),
+            // Changing the outer magic must not turn a malformed legacy L0
+            // into an apparently safe WRITE-only table.
+            (24, MAGIC_NUMBER_SPLIT_L0),
+        ] {
+            let mut bad = valid.to_vec();
+            LittleEndian::write_u32(&mut bad[offset..offset + 4], value);
+            assert!(
+                L0Table::has_lock_cf_from_footer(bytes.len() as u64, &bad).is_err(),
+                "offset {}, value {}",
+                offset,
+                value
+            );
+        }
     }
 
     #[test]

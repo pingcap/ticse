@@ -111,14 +111,20 @@ pub fn read_archive(dfs: &dyn Dfs, segment_id: u64) -> BTreeMap<(u32, u64), Vec<
                 for block in &file.region_blocks {
                     let start = block.compressed_offset as usize;
                     let end = start + block.compressed_length as usize;
-                    let history =
-                        decode_region_block(&data[start..end], file.compression_type).unwrap();
+                    let history = if start == end {
+                        Vec::new()
+                    } else {
+                        decode_region_block(&data[start..end], file.compression_type).unwrap()
+                    };
                     entries
                         .entry((keyspace.keyspace_id, block.region_id))
                         .or_insert_with(Vec::new)
                         .extend(history);
                 }
             }
+        }
+        for history in entries.values_mut() {
+            history.sort_by_key(|entry| entry.index);
         }
         entries
     })

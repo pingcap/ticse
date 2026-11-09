@@ -555,6 +555,7 @@ pub(super) mod tests {
                 id: *file_id,
                 region_blocks: vec![RaftEntrySegmentRegionBlock {
                     region_id: *region_id,
+                    entry_type: rfstore::store::raft_group_backup::format::ENTRY_TYPE_PREPROCESS,
                     first_index: *range.start(),
                     last_index: *range.end(),
                     ..Default::default()

@@ -16,6 +16,8 @@ use rfenginepb::{
 };
 use tikv_util::{box_err, errors::BoxError};
 
+use crate::store::peer::needs_preprocess;
+
 type Result<T> = std::result::Result<T, BoxError>;
 
 const RAFT_ENTRY_SEGMENT_VERSION: u32 = 1;
@@ -23,6 +25,11 @@ const RAFT_ENTRY_SEGMENT_VERSION: u32 = 1;
 pub const RAFT_ENTRY_SEGMENT_OBJECT_PREFIX: &str = "raft_log/segments/";
 /// Object prefix for committed Raft log segment data files.
 pub const RAFT_ENTRY_SEGMENT_DATA_OBJECT_PREFIX: &str = "raft_log/segment_data/";
+
+/// Blocks containing entries that require preprocessing.
+pub const ENTRY_TYPE_PREPROCESS: u32 = 1;
+/// Blocks containing entries that require only tail apply.
+pub const ENTRY_TYPE_ORDINARY: u32 = 2;
 
 // Metadata and Region blocks share the same on-disk protobuf envelope.
 /// Serializes a segment envelope with its format version and checksum.
@@ -105,6 +112,7 @@ pub struct SegmentDataFileWriter {
     compression_type: rfengine::CompressionType,
     data: Vec<u8>,
     blocks: Vec<RaftEntrySegmentRegionBlock>,
+    preprocess_data: Vec<u8>,
 }
 
 impl SegmentDataFileWriter {
@@ -115,48 +123,116 @@ impl SegmentDataFileWriter {
             compression_type,
             data: Vec::new(),
             blocks: Vec::new(),
+            preprocess_data: Vec::new(),
         }
     }
 
-    /// Appends one Region's entries. Empty input leaves the file unchanged.
-    pub fn append(&mut self, region_id: u64, entries: Vec<Entry>) -> Result<()> {
-        let Some(first_index) = entries.first().map(|entry| entry.index) else {
-            return Ok(());
+    fn encode_block(
+        &mut self,
+        region_id: u64,
+        entries: Vec<Entry>,
+        entry_type: u32,
+    ) -> Result<RaftEntrySegmentRegionBlock> {
+        let first_index = entries.first().map_or(0, |entry| entry.index);
+        let last_index = entries.last().map_or(0, |entry| entry.index);
+        let data = if entry_type == ENTRY_TYPE_PREPROCESS {
+            &mut self.preprocess_data
+        } else {
+            &mut self.data
         };
-        let last_index = entries.last().unwrap().index;
-        let mut segment = RaftEntrySegment::new();
-        segment.cluster_id = self.cluster_id;
-        segment.entries = entries
-            .into_iter()
-            .map(|entry| record_entry(region_id, entry))
-            .collect::<Vec<_>>()
-            .into();
-        let encoded = encode_segment(segment)?;
-        let start = self.data.len();
-        match self.compression_type {
-            rfengine::CompressionType::NoCompression => self.data.extend_from_slice(&encoded),
-            rfengine::CompressionType::Lz4Compression => {
-                if let Err(error) = rfengine::compress_lz4(&encoded, &mut self.data) {
-                    // Compression can grow the buffer before returning an error.
-                    self.data.truncate(start);
-                    return Err(error.into());
+        let start = data.len();
+        if !entries.is_empty() {
+            let mut segment = RaftEntrySegment::new();
+            segment.cluster_id = self.cluster_id;
+            segment.entries = entries
+                .into_iter()
+                .map(|entry| record_entry(region_id, entry))
+                .collect();
+            let encoded = encode_segment(segment)?;
+            match self.compression_type {
+                rfengine::CompressionType::NoCompression => data.extend_from_slice(&encoded),
+                rfengine::CompressionType::Lz4Compression => {
+                    if let Err(error) = rfengine::compress_lz4(&encoded, data) {
+                        // Compression can grow the buffer before returning an error.
+                        data.truncate(start);
+                        return Err(error.into());
+                    }
                 }
             }
         }
-        self.blocks.push(RaftEntrySegmentRegionBlock {
+        Ok(RaftEntrySegmentRegionBlock {
             region_id,
             first_index,
             last_index,
+            entry_type,
+            first_payload_index: first_index,
+            last_payload_index: last_index,
             compressed_offset: start as u64,
-            compressed_length: (self.data.len() - start) as u64,
+            compressed_length: (data.len() - start) as u64,
             ..Default::default()
-        });
+        })
+    }
+
+    /// Splits a contiguous publication into independently addressable classes.
+    /// Both descriptors retain the full range so missing publications can still
+    /// be detected without reading ordinary entries during preprocessing.
+    pub fn append(&mut self, region_id: u64, entries: Vec<Entry>) -> Result<()> {
+        let Some(first) = entries.first() else {
+            return Ok(());
+        };
+        let first_index = first.index;
+        let last_index = entries.last().unwrap().index;
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].index.checked_add(1) != Some(pair[1].index))
+        {
+            return Err(box_err!("noncontiguous publication for region {region_id}"));
+        }
+        let (preprocess, ordinary): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(needs_preprocess);
+        let data_start = self.data.len();
+        let preprocess_start = self.preprocess_data.len();
+        let blocks_start = self.blocks.len();
+        for (entry_type, entries) in [
+            (ENTRY_TYPE_PREPROCESS, preprocess),
+            (ENTRY_TYPE_ORDINARY, ordinary),
+        ] {
+            let mut block = match self.encode_block(region_id, entries, entry_type) {
+                Ok(block) => block,
+                Err(error) => {
+                    // A compression failure in either class must roll back the
+                    // whole Region publication; callers can still publish others.
+                    self.data.truncate(data_start);
+                    self.preprocess_data.truncate(preprocess_start);
+                    self.blocks.truncate(blocks_start);
+                    return Err(error);
+                }
+            };
+            block.first_index = first_index;
+            block.last_index = last_index;
+            self.blocks.push(block);
+        }
         Ok(())
     }
 
     /// Finishes the bytes and matching directory; the caller assigns the file
     /// ID.
-    pub fn finish(self) -> (Bytes, RaftEntrySegmentDataFile) {
+    pub fn finish(mut self) -> (Bytes, RaftEntrySegmentDataFile) {
+        let prefix_len = self.preprocess_data.len() as u64;
+        for block in &mut self.blocks {
+            if block.entry_type != ENTRY_TYPE_PREPROCESS {
+                block.compressed_offset += prefix_len;
+            }
+        }
+        self.blocks
+            .sort_by_key(|block| (block.entry_type, block.region_id));
+        if !self.preprocess_data.is_empty() {
+            let data_len = self.data.len();
+            let prefix_len = self.preprocess_data.len();
+            self.data.resize(data_len + prefix_len, 0);
+            self.data.copy_within(..data_len, prefix_len);
+            self.data[..prefix_len].copy_from_slice(&self.preprocess_data);
+        }
         let mut file = RaftEntrySegmentDataFile::new();
         file.compression_type = self.compression_type.to();
         file.region_blocks = self.blocks.into();
@@ -218,63 +294,107 @@ pub(crate) mod tests {
 
     use super::*;
 
-    #[rstest::rstest]
-    #[case::uncompressed(rfengine::CompressionType::NoCompression)]
-    #[case::lz4(rfengine::CompressionType::Lz4Compression)]
-    fn test_data_file_preserves_wire_format_and_entry_histories(
-        #[case] compression: rfengine::CompressionType,
-    ) {
-        let mut writer = SegmentDataFileWriter::new(907, compression);
-        let mut histories = [
-            (211, vec![entry(11, 5, b"alpha"), entry(12, 7, b"member")]),
-            (409, vec![entry(23, 13, b"")]),
-        ];
-        histories[0].1[0].set_entry_type(EntryConfChange);
-        histories[0].1[0].context = vec![9].into();
-        histories[0].1[1].set_entry_type(EntryConfChangeV2);
-        writer.append(101, Vec::new()).unwrap();
-        for (region, entries) in &histories {
-            writer.append(*region, entries.clone()).unwrap();
-        }
-        let (data, file) = writer.finish();
-        assert_eq!(file.compression_type, compression.to());
-        assert_eq!(file.region_blocks.len(), histories.len());
-        for (block, (region, entries)) in file.region_blocks.iter().zip(&histories) {
-            let bytes = &data[block.compressed_offset as usize
-                ..(block.compressed_offset + block.compressed_length) as usize];
+    #[test]
+    fn test_blocks_preserve_entries_and_addressing() {
+        for compression in [
+            rfengine::CompressionType::NoCompression,
+            rfengine::CompressionType::Lz4Compression,
+        ] {
+            let mut writer = SegmentDataFileWriter::new(907, compression);
+            let mut ordinary = entry(11, 5, b"opaque ordinary payload");
+            ordinary.context = crate::store::peer::ProposalContext::ENCRYPTED
+                .to_vec()
+                .into();
+            let mut metadata = entry(12, 5, b"opaque preprocessing payload");
+            metadata.context = crate::store::peer::ProposalContext::PRE_PROCESS
+                .to_vec()
+                .into();
+            let mut conf_change = entry(13, 6, b"conf change");
+            conf_change.entry_type = EntryConfChange;
+            let mut conf_change_v2 = entry(14, 7, b"conf change v2");
+            conf_change_v2.entry_type = EntryConfChangeV2;
+            conf_change_v2.context = vec![9].into();
+            let metadata_only = metadata.clone();
+            let histories = [
+                (101, vec![ordinary, metadata, conf_change, conf_change_v2]),
+                (202, vec![entry(20, 8, b"ordinary only")]),
+                (303, vec![metadata_only]),
+            ];
+            writer.append(99, Vec::new()).unwrap();
+            for (id, entries) in &histories {
+                writer.append(*id, entries.clone()).unwrap();
+            }
+            let (data, file) = writer.finish();
             assert_eq!(
-                decode_region_block(bytes, file.compression_type).unwrap(),
-                *entries
+                file.region_blocks
+                    .iter()
+                    .map(|b| (b.entry_type, b.region_id))
+                    .collect::<Vec<_>>(),
+                [(1, 101), (1, 202), (1, 303), (2, 101), (2, 202), (2, 303)]
             );
-            let mut legacy = RaftEntrySegment::new();
-            legacy.version = 1;
-            legacy.cluster_id = 907;
-            for entry in entries {
-                legacy.entries.push(RaftEntryRecord {
-                    region_id: *region,
-                    index: entry.index,
-                    term: entry.term,
-                    entry_type: entry.get_entry_type() as u32,
-                    proposal_context: entry.context.first().copied().unwrap_or_default() as u32,
-                    data: entry.data.to_vec(),
-                    ..Default::default()
-                });
-            }
-            let mut expected = Vec::new();
-            match compression {
-                rfengine::CompressionType::NoCompression => {
-                    expected.extend_from_slice(&checked_bytes(legacy))
+            let mut offset = 0;
+            for block in &file.region_blocks {
+                assert_eq!(block.compressed_offset, offset);
+                offset += block.compressed_length;
+                let history = &histories
+                    .iter()
+                    .find(|(id, _)| *id == block.region_id)
+                    .unwrap()
+                    .1;
+                assert_eq!(block.first_index, history.first().unwrap().index);
+                assert_eq!(block.last_index, history.last().unwrap().index);
+                let expected: Vec<_> = history
+                    .iter()
+                    .filter(|e| {
+                        matches!(e.index, 12..=14) == (block.entry_type == ENTRY_TYPE_PREPROCESS)
+                    })
+                    .cloned()
+                    .collect();
+                if expected.is_empty() {
+                    assert_eq!(block.compressed_length, 0);
+                    assert_eq!(block.first_payload_index, 0);
+                    assert_eq!(block.last_payload_index, 0);
+                    continue;
                 }
-                rfengine::CompressionType::Lz4Compression => {
-                    rfengine::compress_lz4(&checked_bytes(legacy), &mut expected).unwrap();
-                }
+                assert_eq!(block.first_payload_index, expected.first().unwrap().index);
+                assert_eq!(block.last_payload_index, expected.last().unwrap().index);
+                let decoded = decode_region_block(
+                    &data[block.compressed_offset as usize..offset as usize],
+                    file.compression_type,
+                )
+                .unwrap();
+                assert_eq!(decoded, expected);
             }
-            assert_eq!(bytes, expected);
+            assert_eq!(offset as usize, data.len());
         }
     }
 
+    #[test]
+    fn test_segment_codec_validates_checksum_and_version() {
+        let mut segment = RaftEntrySegment::new();
+        segment.segment_id = 17;
+        let bytes = encode_segment(segment.clone()).unwrap();
+        segment.version = RAFT_ENTRY_SEGMENT_VERSION;
+        assert_eq!(bytes, checked_bytes(segment));
+        let mut decoded = decode_segment(&bytes).unwrap();
+        decoded.checksum ^= 1;
+        assert!(
+            decode_segment(&decoded.write_to_bytes().unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch")
+        );
+        decoded.version = RAFT_ENTRY_SEGMENT_VERSION + 1;
+        assert!(
+            decode_segment(&checked_bytes(decoded))
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported raft entry segment version")
+        );
+    }
+
     /// Constructs wire bytes independently of the production checksum writer.
-    pub fn checked_bytes(mut segment: RaftEntrySegment) -> Bytes {
+    fn checked_bytes(mut segment: RaftEntrySegment) -> Bytes {
         segment.checksum = 0;
         segment.checksum = crc32c::crc32c(&segment.write_to_bytes().unwrap());
         segment.write_to_bytes().unwrap().into()

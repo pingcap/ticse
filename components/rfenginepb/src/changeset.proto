@@ -163,7 +163,7 @@ message RaftEntrySegmentDataFile {
     uint64 id = 1;
     // Uses rfengine CompressionType values.
     uint32 compression_type = 2;
-    // Blocks are ordered by Region ID and stored contiguously in the object.
+    // Blocks are ordered by (entry_type, region_id) and stored contiguously.
     repeated RaftEntrySegmentRegionBlock region_blocks = 3;
 }
 
@@ -175,6 +175,14 @@ message RaftEntrySegmentRegionBlock {
     // Inclusive Raft index range of this Region block.
     uint64 first_index = 4;
     uint64 last_index = 5;
+    // 1: preprocessing, 2: ordinary entries. Zero is invalid.
+    // Classified blocks cover the original contiguous range, including indexes
+    // stored in the other class. Empty classes have compressed_length = 0.
+    uint32 entry_type = 6;
+    // Actual payload bounds; zero for empty classes.
+    // These can be narrower than the publication range above.
+    uint64 first_payload_index = 7;
+    uint64 last_payload_index = 8;
 }
 
 message RaftEntrySegmentData {

@@ -14,6 +14,7 @@ use futures::{
 use kvengine::{Engine, ShardMeta, dfs::Dfs};
 use pd_client::{PdClient, pd_control::PdControl};
 use rfenginepb::RaftGroupBackupMeta;
+use rfstore::store::raft_group_backup::format::ENTRY_TYPE_ORDINARY;
 use tempfile::Builder as TempDirBuilder;
 use tokio::runtime::Runtime;
 
@@ -160,7 +161,51 @@ pub(super) async fn replay_backup(
     )?;
     session.load(backup_meta.take_regions().into_vec())?;
     session.next_completed().await?;
-    drive_replay(blocks, dfs, &mut session, file_concurrency).await?;
+    let preprocess_start = tikv_util::time::Instant::now();
+    let mut ordinary = Vec::new();
+    let preprocess = blocks.try_filter_map(|block| {
+        let selected = if block.entry_type() == ENTRY_TYPE_ORDINARY {
+            ordinary.push(block);
+            None
+        } else {
+            Some(block)
+        };
+        futures::future::ready(Ok(selected))
+    });
+    drive_replay(
+        preprocess,
+        dfs,
+        &mut session,
+        file_concurrency,
+        ReplaySession::submit_preprocess,
+    )
+    .await?;
+    tikv_util::info!("raft-group backup preprocessing finished";
+        "duration_seconds" => preprocess_start.saturating_elapsed_secs(),
+        "deferred_blocks" => ordinary.len());
+    let snapshot_start = tikv_util::time::Instant::now();
+    session.begin_tail().await?;
+    tikv_util::info!("raft-group backup tail snapshots loaded";
+        "duration_seconds" => snapshot_start.saturating_elapsed_secs());
+    let tail_start = tikv_util::time::Instant::now();
+    let tail = super::source::order_tail_blocks(
+        ordinary,
+        session
+            .regions()
+            .map(|progress| (progress.export.region_id, progress.consumed_index))
+            .collect(),
+    );
+    drive_replay(
+        tail,
+        dfs,
+        &mut session,
+        file_concurrency,
+        ReplaySession::submit_tail,
+    )
+    .await?;
+    session.finish_tail().await?;
+    tikv_util::info!("raft-group backup tail replay finished";
+        "duration_seconds" => tail_start.saturating_elapsed_secs());
     session
         .regions()
         .map(|progress| {
@@ -184,6 +229,7 @@ async fn drive_replay(
     dfs: &dyn Dfs,
     session: &mut ReplaySession,
     file_concurrency: usize,
+    submit: fn(&mut ReplaySession, super::source::ReplayBatch) -> Result<super::replay::BatchId>,
 ) -> Result<()> {
     let capacity = file_concurrency.max(1);
     let blocks = blocks.fuse();
@@ -198,7 +244,7 @@ async fn drive_replay(
             biased;
             completed = session.next_completed(), if pending > 0 => { completed?; }
             Some(downloaded) = downloads.next(), if !downloads.is_empty() => {
-                session.submit(downloaded?)?;
+                submit(session, downloaded?)?;
             }
             block = blocks.try_next(),
                 if !blocks.is_terminated() && downloads.len() + pending < capacity => {
@@ -390,6 +436,10 @@ mod tests {
         );
         archive.replay_to(&[(701, 13)]);
         let output = archive.replay(2);
+        // The first publications contain only writes covered by the flush.
+        // Metadata still certifies coverage without their ordinary payloads.
+        archive.assert_data_unread(1000);
+        archive.assert_data_unread(1001);
         let replayed = output
             .before_flush
             .iter()
@@ -408,6 +458,144 @@ mod tests {
         expected.put(&committed.primary, 35, b"committed before flush record");
         expected.lock(&pending.primary, &pending.to_bytes());
         archive.verify(&output.snapshots, &expected);
+    }
+
+    #[test]
+    fn test_replay_reads_latest_ingest_after_major_compaction() {
+        use kvengine::{
+            UserMeta, WRITE_CF,
+            dfs::Options,
+            table::{ChecksumType, InnerKey, NO_COMPRESSION, Value, sstable::Builder},
+            util::new_table_create_pb,
+        };
+
+        fn assert_latest(
+            env: &SnapshotEnvironment,
+            snapshots: &[ChangeSet],
+            outer_key: &[u8],
+            name: &str,
+        ) {
+            let cluster = env.cluster(42, snapshots, name);
+            let engine = cluster.get_kvengine();
+            // Restore setup loads only Lock CF. Load every CF from the durable
+            // snapshot before checking the online point-get path.
+            engine
+                .load_unloaded_tables(701, 1, false, file_system::IoType::Import)
+                .unwrap();
+            let shard = engine.get_shard(701).unwrap();
+            let snap = shard.try_new_snap_access().unwrap();
+            env.dfs.get_runtime().block_on(async {
+                let item = snap.get_async(WRITE_CF, outer_key, u64::MAX).await;
+                assert_eq!(item.get_value(), b"new", "{name}: latest point get");
+                assert_eq!(item.version, 40);
+            });
+        }
+
+        let fixture = replay_archive(&SnapshotTestData::default());
+        let mut env = fixture.archive.env;
+        env.snapshots.retain(|cs| cs.shard_id == 701);
+        let outer_key = key(42, b"a");
+        let write_sst = |id, level, versions: &[(u64, &[u8])]| {
+            let mut builder = Builder::new(id, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
+            for &(ts, value) in versions {
+                let encoded = Value::encode_buf(0, &UserMeta::new(ts, ts).to_array(), ts, value);
+                builder
+                    .add(
+                        InnerKey::from_outer_key(&outer_key),
+                        &Value::decode(&encoded),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut bytes = Vec::new();
+            let table = builder.finish(0, &mut bytes).unwrap();
+            env.dfs
+                .get_runtime()
+                .block_on(env.dfs.create(id, bytes.into(), Options::default()))
+                .unwrap();
+            new_table_create_pb(
+                id,
+                level,
+                WRITE_CF as i32,
+                table.smallest,
+                table.biggest,
+                table.meta_offset,
+            )
+        };
+
+        // Real load-data ingest can produce this history: three successive SSTs
+        // covering the same keys land in L3, L2 and L1, at increasing commit_ts.
+        // Freeze the initial snapshot here, with all three values equal to old.
+        let initial_files = [(900_001, 3, 10), (900_002, 2, 20), (900_003, 1, 30)]
+            .map(|(id, level, ts)| write_sst(id, level, &[(ts, b"old")]));
+        let compacted = write_sst(900_004, 3, &[(30, b"old"), (20, b"old"), (10, b"old")]);
+        let newest = write_sst(900_005, 2, &[(40, b"new")]);
+        env.snapshots[0].set_sequence(5);
+        let initial = env.snapshots[0].mut_snapshot();
+        initial.outer_end = ApiV2::get_keyspace_range_by_id(42).1;
+        initial.data_sequence = 5;
+        initial.table_creates = initial_files.to_vec().into();
+        initial.max_ts = 30;
+
+        // A fourth overlapping ingest would need L0. Its regular SST format
+        // cannot be ingested there, so the leader requests major compaction and
+        // returns ServerIsBusy. Compaction replaces the old L1/L2/L3 inputs with
+        // one L3 output; retry then accepts the newer value at L2.
+        let mut compact_request = kvengine::new_change_set(701, 1);
+        compact_request.set_sequence(6);
+        compact_request.set_property_key(kvengine::MANUAL_MAJOR_COMPACTION.to_owned());
+        compact_request.set_property_value(kvengine::MANUAL_MAJOR_COMPACTION_ENABLE.to_vec());
+        let mut compaction = kvengine::new_change_set(701, 1);
+        compaction.set_sequence(7);
+        let changes = compaction.mut_major_compaction().mut_sstable_change();
+        changes.table_deletes = initial_files
+            .iter()
+            .map(|file| kvenginepb::TableDelete {
+                id: file.id,
+                level: file.level,
+                cf: file.cf,
+                ..Default::default()
+            })
+            .collect();
+        changes.mut_table_creates().push(compacted);
+        let mut ingest = kvengine::new_change_set(701, 1);
+        ingest.set_sequence(8);
+        ingest.mut_ingest_files().max_ts = 40;
+        ingest.mut_ingest_files().mut_table_creates().push(newest);
+
+        let mut source = ShardMeta::new(0, &env.snapshots[0]);
+        source.apply_change_set(&compact_request);
+        source.apply_change_set(&compaction);
+        source.apply_change_set(&ingest);
+        assert_latest(
+            &env,
+            &[source.to_change_set()],
+            &outer_key,
+            "source-after-ingest",
+        );
+
+        let mut archive =
+            ReplayArchive::new(env, 100_000.., rfengine::CompressionType::Lz4Compression);
+        archive.publish(
+            1000,
+            [history(701, 6)
+                .change_set(&compact_request)
+                .change_set(&compaction)
+                .change_set(&ingest)],
+        );
+        archive.replay_to(&[(701, 8)]);
+        let output = archive.replay(1);
+
+        // Replay currently retains the original compaction inputs but accepts
+        // the source's L2 ingest. The retained old L1 then shadows the newer L2
+        // in point get, which returns at the first visible level. Check the
+        // public read result without constraining the fix to a particular layout.
+        assert_latest(
+            &archive.env,
+            &output.snapshots,
+            &outer_key,
+            "restored-after-ingest",
+        );
     }
 
     struct ReplayFixture {
