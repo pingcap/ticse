@@ -117,6 +117,7 @@ pub(crate) struct Context {
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub coprocessor_limiter: WorkerLimiter,
     pub compaction_limiter: WorkerLimiter,
+    pub txn_chunk_limiter: WorkerLimiter,
     pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
@@ -872,11 +873,12 @@ async fn handle_txn_chunk(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let (parts, body) = req.into_parts();
-    let body = hyper::body::to_bytes(body).await?;
+    defer! {{
+        fail::fail_point!("worker_txn_chunk_http_waiter_dropped");
+    }}
     spawn_and_await(
         ctx.thread_pool.clone(),
-        txn_chunk::handle_txn_chunk(ctx, parts, body),
+        txn_chunk::handle_txn_chunk(ctx, req),
     )
     .await
 }
