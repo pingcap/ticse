@@ -33,7 +33,7 @@ use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
 
 use super::*;
 use crate::store::{
-    tests::{MockTransport, new_test_engines_with_io_budget, new_test_raft_ctx},
+    tests::{MockTransport, expect_no_panic, new_test_engines_with_io_budget, new_test_raft_ctx},
     witness_drain::{DrainLimits, DrainOwnerRecord, DrainReclaimProgress, DrainStart},
 };
 
@@ -486,9 +486,9 @@ fn test_unknown_committed_control_ready_does_not_panic_with_durable_owner() {
     let record = fixture.hold_owner(OwnerKind::Recovery);
     let outcome = fixture.attempt_unknown_ready();
     fixture.assert_owner_evidence(&record);
-    assert!(
-        outcome.is_ok(),
-        "unknown committed control must produce a Region-local failure, not panic with its Store owner held"
+    expect_no_panic(
+        outcome,
+        "unknown committed control must produce a Region-local failure, not panic with its Store owner held",
     );
 }
 
@@ -547,7 +547,10 @@ fn test_unknown_committed_control_keeps_owner_fences_and_credit() {
                 .unwrap()
         );
         assert!(!fixture.owner.finish_reclamation(record.id()).unwrap());
-        assert!(fixture.owner.cancel_unpublished(record.id()).is_err());
+        assert!(matches!(
+            fixture.owner.cancel_unpublished(record.id()),
+            Err(_)
+        ));
         let foreign = fixture.foreign.peer_fsm.lock().unwrap();
         let next = DrainOwnerRecord::recovery_candidate(
             foreign.peer.region(),

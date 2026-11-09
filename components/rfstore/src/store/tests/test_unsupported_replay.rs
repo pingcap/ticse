@@ -326,10 +326,7 @@ fn assert_unsupported_replay_stays_blocked(replay_entry: Entry, cached_preproces
             replay.handle_ready();
             replay.deliver_results();
         }));
-        assert!(
-            result.is_ok(),
-            "unsupported replay must block this peer, not panic"
-        );
+        expect_no_panic(result, "unsupported replay must block this peer, not panic");
         replay.assert_control_index(CONTROL_INDEX);
         assert!(
             replay.fsm.peer.last_applying_idx < REPLAY_INDEX,
@@ -392,9 +389,9 @@ fn test_witness_reopen_missing_failing_log_errors_without_resetting_c() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         opened.recover_metadata().is_err() || opened.create_peer().is_err()
     }));
-    assert!(
-        result.is_ok(),
-        "missing replay logs need an explicit error, not a panic"
+    let result = expect_no_panic(
+        result,
+        "missing replay logs need an explicit error, not a panic",
     );
     assert_eq!(
         opened.control_state(),
@@ -402,7 +399,7 @@ fn test_witness_reopen_missing_failing_log_errors_without_resetting_c() {
         "startup must not reinitialize C"
     );
     assert!(
-        result.unwrap(),
+        result,
         "startup accepted a gap after durable W control cursor C"
     );
 }
@@ -420,16 +417,16 @@ fn test_witness_reopen_initialized_peer_requires_dedicated_c() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         opened.recover_metadata().is_err() || opened.create_peer().is_err()
     }));
-    assert!(
-        result.is_ok(),
-        "missing dedicated C needs an explicit startup error"
+    let result = expect_no_panic(
+        result,
+        "missing dedicated C needs an explicit startup error",
     );
     assert!(
         opened.control_state().is_none(),
         "startup must not bootstrap a new C"
     );
     assert!(
-        result.unwrap(),
+        result,
         "initialized W silently fell back to the bootstrap cursor"
     );
 }

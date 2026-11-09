@@ -52,10 +52,9 @@ fn test_batch_switch_witness_admin_cmd_is_rejected_without_panicking() {
     // proposal checks, so an old/manual PD operator that sends
     // SwitchWitnesses must not be able to panic the Store.
     let result = catch_unwind(|| admin_cmd_epoch_lookup(AdminCmdType::BatchSwitchWitness));
-    assert!(
-        result.is_ok(),
-        "admin_cmd_epoch_lookup must classify BatchSwitchWitness as unsupported \
-         instead of panicking"
+    expect_no_panic(
+        result,
+        "admin_cmd_epoch_lookup must classify BatchSwitchWitness as unsupported instead of panicking",
     );
 }
 
@@ -67,9 +66,9 @@ fn test_unknown_custom_log_tag_is_rejected_without_panicking() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         CustomRaftLog::new_from_data(&data).get_type()
     }));
-    assert!(
-        result.is_ok(),
-        "an unknown custom raft log tag must be rejected instead of panicking"
+    expect_no_panic(
+        result,
+        "an unknown custom raft log tag must be rejected instead of panicking",
     );
 }
 
@@ -81,9 +80,9 @@ fn test_empty_custom_log_header_is_rejected_without_panicking() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         CustomRaftLog::new_from_data(&data).get_type()
     }));
-    assert!(
-        result.is_ok(),
-        "an empty custom raft log payload must be rejected instead of panicking"
+    expect_no_panic(
+        result,
+        "an empty custom raft log payload must be rejected instead of panicking",
     );
 }
 
@@ -100,9 +99,9 @@ fn test_truncated_custom_log_payload_is_rejected_without_panicking() {
         let log = CustomRaftLog::new_from_data(&data);
         log.iterate_resolve_lock(|_, _, _, _| {});
     }));
-    assert!(
-        result.is_ok(),
-        "a truncated custom raft log payload must be rejected instead of panicking"
+    expect_no_panic(
+        result,
+        "a truncated custom raft log payload must be rejected instead of panicking",
     );
 }
 
@@ -247,9 +246,9 @@ fn test_committed_batch_stops_before_unprocessable_entry() {
         fsm.peer
             .handle_raft_committed_entries(&mut context, entries, None);
     }));
-    assert!(
-        result.is_ok(),
-        "an unprocessable committed entry must be rejected instead of panicking"
+    expect_no_panic(
+        result,
+        "an unprocessable committed entry must be rejected instead of panicking",
     );
     assert_eq!(
         (
@@ -272,9 +271,9 @@ fn test_witness_committed_batch_stops_before_unprocessable_entry() {
         fsm.peer
             .handle_raft_committed_entries(&mut context, entries, None);
     }));
-    assert!(
-        result.is_ok(),
-        "an unprocessable committed entry must be rejected instead of panicking"
+    expect_no_panic(
+        result,
+        "an unprocessable committed entry must be rejected instead of panicking",
     );
     assert_eq!(
         (
@@ -302,10 +301,9 @@ fn test_empty_custom_payload_in_committed_entry_does_not_panic() {
         fsm.peer
             .handle_raft_committed_entries(&mut context, vec![entry], None);
     }));
-    assert!(
-        result.is_ok(),
-        "an empty custom payload in a committed entry must be rejected instead \
-         of panicking"
+    expect_no_panic(
+        result,
+        "an empty custom payload in a committed entry must be rejected instead of panicking",
     );
     assert!(
         fsm.peer.preprocessed_index < 5,
@@ -325,7 +323,7 @@ fn test_duplicated_entry_keeps_existing_rejected_semantics() {
         fsm.peer
             .handle_raft_committed_entries(&mut context, entries, None);
     }));
-    assert!(result.is_ok(), "a duplicated entry must not panic");
+    expect_no_panic(result, "a duplicated entry must not panic");
     assert_eq!(
         fsm.peer.preprocessed_index, 6,
         "a duplicated entry must not block the following entry"
@@ -354,9 +352,9 @@ fn assert_metadata_prefix(local_is_witness: bool) {
         fsm.peer
             .handle_raft_committed_entries(&mut context, entries, None);
     }));
-    assert!(
-        result.is_ok(),
-        "unknown committed control must block without a panic"
+    expect_no_panic(
+        result,
+        "unknown committed control must block without a panic",
     );
     let prepared: Vec<_> = context
         .apply_msgs

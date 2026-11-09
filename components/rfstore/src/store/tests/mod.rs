@@ -36,6 +36,15 @@ use crate::{
     store::{Config, initial_region, prepare_bootstrap_cluster, *},
 };
 
+/// Unwraps a `catch_unwind` result, reporting the panic payload instead of
+/// letting the probe fail without saying why the rejected path panicked.
+pub(crate) fn expect_no_panic<T>(result: std::thread::Result<T>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(payload) => panic!("{context}: {payload:?}"),
+    }
+}
+
 // Creates new engines (`kvengine` and `rf_engine`) for use in tests.
 pub(crate) fn new_test_engines() -> (Engines, TempDir) {
     let region = initial_region(1, 1, 1);

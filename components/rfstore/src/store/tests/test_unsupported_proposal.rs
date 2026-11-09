@@ -14,7 +14,7 @@ use kvproto::raft_cmdpb::AdminRequest;
 use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
 
 use super::*;
-use crate::store::{PeerFsm, PeerMsgHandler};
+use crate::store::{PeerFsm, PeerMsgHandler, tests::expect_no_panic};
 
 struct Fixture {
     fsm: PeerFsm,
@@ -172,11 +172,11 @@ fn assert_rejected(
             RaftCmdResponse::default(),
         ),
     }));
-    assert!(
-        outcome.is_ok(),
-        "{path:?} {command:?} must reject, not panic (witness={witness})"
+    let outcome = expect_no_panic(
+        outcome,
+        &format!("{path:?} {command:?} must reject, not panic (witness={witness})"),
     );
-    assert_eq!(outcome.unwrap(), None, "unsupported request entered Raft");
+    assert_eq!(outcome, None, "unsupported request entered Raft");
     assert_eq!(
         (
             completed.load(Ordering::SeqCst),
@@ -189,7 +189,7 @@ fn assert_rejected(
         .try_recv()
         .expect("rejection callback must complete synchronously");
     assert!(
-        receiver.try_recv().is_err(),
+        matches!(receiver.try_recv(), Err(_)),
         "callback completed more than once"
     );
     assert!(response.get_header().has_error());
@@ -308,10 +308,8 @@ fn test_full_preflight_unsupported_admin_error_is_not_boxed_other() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         PeerMsgHandler::new(fsm, context).pre_propose_raft_command(&request)
     }));
-    assert!(result.is_ok(), "RPC preflight panicked");
-    let error = result
-        .unwrap()
-        .expect_err("unsupported admin must be rejected");
+    let result = expect_no_panic(result, "RPC preflight panicked");
+    let error = result.expect_err("unsupported admin must be rejected");
     assert!(
         !matches!(error, Error::Other(_)),
         "unsupported admin requires a domain error, not a boxed message: {error:?}"
@@ -330,10 +328,8 @@ fn test_full_internal_proposer_unsupported_admin_error_is_not_boxed_other() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         fsm.peer.propose_normal(context, request)
     }));
-    assert!(result.is_ok(), "local proposer panicked");
-    let error = result
-        .unwrap()
-        .expect_err("unsupported admin must be rejected");
+    let result = expect_no_panic(result, "local proposer panicked");
+    let error = result.expect_err("unsupported admin must be rejected");
     assert!(
         !matches!(error, Error::Other(_)),
         "unsupported admin requires a domain error, not a boxed message: {error:?}"
