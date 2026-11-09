@@ -1422,11 +1422,13 @@ mod tests {
                     .unwrap();
             }
             let mut bytes = Vec::new();
-            let result = builder.finish(0, &mut bytes).unwrap();
+            builder.finish(0, &mut bytes).unwrap();
+            let mut footer = sstable::Footer::default();
+            footer.unmarshal(&bytes[bytes.len() - sstable::FOOTER_SIZE..]);
             let bytes = Bytes::from(bytes);
             let meta = TinyMeta {
                 file_id: id,
-                footer_and_properties: bytes.slice(result.tiny_meta_offset as usize..),
+                footer_and_properties: bytes.slice(footer.tiny_meta_offset() as usize..),
                 segment_offsets: None,
             };
             tables.push((bytes, meta));
@@ -2469,12 +2471,11 @@ mod tests {
 
         let mut buf = Vec::with_capacity(builder.estimated_size());
         let res = builder.finish(0, &mut buf).unwrap();
+        let mut footer = sstable::Footer::default();
+        footer.unmarshal(&buf[buf.len() - sstable::FOOTER_SIZE..]);
+        let tiny_meta_offset = footer.tiny_meta_offset() as u64;
         let file_data = Bytes::from(buf);
-        (
-            file_data,
-            res.tiny_meta_offset as u64,
-            res.meta_offset as u64,
-        )
+        (file_data, tiny_meta_offset, res.meta_offset as u64)
     }
 
     // Helper function to create a valid TinyMeta

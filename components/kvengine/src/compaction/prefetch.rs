@@ -994,7 +994,7 @@ mod tests {
         dfs::InMemFs,
         next_all_version_async,
         table::{
-            InnerKey, Iterator, Value,
+            InnerKey, Value,
             sstable::{BlockCache, test_util::new_table_builder_for_test},
         },
     };

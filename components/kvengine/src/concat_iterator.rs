@@ -5,19 +5,16 @@ use std::{fmt, iter::Iterator as _};
 
 use crate::{
     LevelHandler, next, next_async, next_version, next_version_async,
-    table::{
-        InnerKey, Iterator, Value, search,
-        sstable::{SsTable, TableIterator},
-    },
+    table::{InnerKey, Iterator, Value, search, sstable::SsTable},
 };
 
-// ConcatIterator concatenates the sequences defined by several iterators.  (It
-// only works with TableIterators, probably just because it's faster to not be
-// so generic.)
+/// Concatenates the ordered, non-overlapping SSTs in one level or table list.
+///
+/// Constructs a child iterator when entering each SST.
 pub(crate) struct ConcatIterator {
     // Should always use `set_idx` to set `idx` & `iter`.
     idx: i32,
-    iter: Option<Box<TableIterator>>,
+    iter: Option<Box<dyn Iterator>>,
 
     level: LevelHandler,
     reversed: bool,
@@ -29,7 +26,7 @@ impl fmt::Debug for ConcatIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConcatIterator")
             .field("idx", &self.idx)
-            .field("iter", &self.iter)
+            .field("iter_loaded", &self.iter.is_some())
             .field("reversed", &self.reversed)
             .finish()
     }
@@ -69,8 +66,7 @@ impl ConcatIterator {
         self.level.tables.len()
     }
 
-    #[maybe_async::both]
-    async fn set_idx(&mut self, idx: i32) {
+    fn set_idx(&mut self, idx: i32) {
         if self.idx == idx {
             return;
         }
@@ -78,11 +74,10 @@ impl ConcatIterator {
         if idx < 0 || idx as usize >= self.num_tables() {
             self.iter = None;
         } else {
-            let mut iter = self
-                .get_table(idx as usize)
-                .new_iterator(self.reversed, self.fill_cache);
-            iter.rewind().await;
-            self.iter = Some(iter);
+            self.iter = Some(
+                self.get_table(idx as usize)
+                    .new_iterator(self.reversed, self.fill_cache),
+            );
         }
     }
 }
@@ -102,9 +97,9 @@ impl Iterator for ConcatIterator {
         }
         loop {
             if !self.reversed {
-                self.set_idx(self.idx + 1).await;
+                self.set_idx(self.idx + 1);
             } else {
-                self.set_idx(self.idx - 1).await;
+                self.set_idx(self.idx - 1);
             }
             match &mut self.iter {
                 None => return,
@@ -146,9 +141,9 @@ impl Iterator for ConcatIterator {
             return;
         }
         if !self.reversed {
-            self.set_idx(0).await;
+            self.set_idx(0);
         } else {
-            self.set_idx(self.num_tables() as i32 - 1).await;
+            self.set_idx(self.num_tables() as i32 - 1);
         }
         self.iter.as_mut().unwrap().rewind().await;
     }
@@ -167,7 +162,7 @@ impl Iterator for ConcatIterator {
             }) as i32;
             n as i32 - 1 - ridx
         };
-        self.set_idx(idx).await;
+        self.set_idx(idx);
         if let Some(iter) = self.iter.as_mut() {
             iter.seek(key).await;
         }

@@ -1,0 +1,288 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
+
+use futures::executor::block_on;
+
+use super::*;
+use crate::{
+    next_version, next_version_async,
+    table::sstable::{BlockV1Builder, builder::BlockBuilder, test_util::TEST_ID_ALLOC},
+};
+
+fn new_test_block_v1_body() -> Bytes {
+    let mut builder = BlockV1Builder::new();
+    let encoded = Value::encode_buf(0, &[], 1, b"block-v1-value");
+    builder.add_entry(b"block-v1-key", Value::decode(&encoded), None);
+    let mut body = Vec::new();
+    builder.finish_into(&mut body).unwrap();
+    Bytes::from(body)
+}
+
+struct TrackedBytesOwner {
+    data: Vec<u8>,
+    _lifetime: Arc<()>,
+}
+
+impl AsRef<[u8]> for TrackedBytesOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+fn new_tracked_block_file(body: &Bytes) -> (Bytes, std::ops::Range<usize>, std::sync::Weak<()>) {
+    const FILE_PADDING: usize = 4096;
+
+    let lifetime = Arc::new(());
+    let weak_lifetime = Arc::downgrade(&lifetime);
+    let mut data = vec![0; FILE_PADDING];
+    let block_start = data.len();
+    data.extend_from_slice(body);
+    let block_end = data.len();
+    data.resize(block_end + FILE_PADDING, 0);
+    let file = Bytes::from_owner(TrackedBytesOwner {
+        data,
+        _lifetime: lifetime,
+    });
+    (file, block_start..block_end, weak_lifetime)
+}
+
+#[maybe_async::both]
+async fn build_multi_version_table() -> SsTable {
+    let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let mut builder = Builder::new(file_id, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
+    for (key, version, value) in [
+        (&b"a"[..], 3, &b"a3"[..]),
+        (&b"a"[..], 2, &b"a2"[..]),
+        (&b"a"[..], 1, &b"a1"[..]),
+        (&b"b"[..], 3, &b"b3"[..]),
+        (&b"b"[..], 2, &b"b2"[..]),
+    ] {
+        builder
+            .add(
+                InnerKey::from_inner_buf(key),
+                &Value::new_with_version(value, version),
+                None,
+            )
+            .unwrap();
+    }
+    let mut bytes = Vec::with_capacity(builder.estimated_size());
+    builder.finish(0, &mut bytes).unwrap();
+    SsTable::new(
+        Arc::new(file::InMemFile::new(file_id, bytes.into()).await),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap()
+}
+
+fn build_single_entry_sst(source_file_id: u64, value: &'static [u8]) -> Bytes {
+    let mut builder = Builder::new(
+        source_file_id,
+        4096,
+        NO_COMPRESSION,
+        0,
+        ChecksumType::Crc32c,
+        None,
+    );
+    builder
+        .add(
+            InnerKey::from_inner_buf(b"key"),
+            &Value::new_with_version(value, 1),
+            None,
+        )
+        .unwrap();
+    let mut bytes = Vec::with_capacity(builder.estimated_size());
+    builder.finish(0, &mut bytes).unwrap();
+    Bytes::from(bytes)
+}
+
+#[maybe_async::test]
+async fn test_data_cache_isolated_by_physical_file_identity() {
+    // Model an SST copied by Native BR: both bodies retain the same source
+    // identity, while the restored files receive distinct physical IDs.
+    let source_file_id = 10;
+    let first_file_id = 100;
+    let second_file_id = first_file_id + 1;
+    let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 4096);
+    let first = SsTable::new(
+        Arc::new(
+            file::InMemFile::new(
+                first_file_id,
+                build_single_entry_sst(source_file_id, b"value-1"),
+            )
+            .await,
+        ),
+        cache.clone(),
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+    let second = SsTable::new(
+        Arc::new(
+            file::InMemFile::new(
+                second_file_id,
+                build_single_entry_sst(source_file_id, b"value-2"),
+            )
+            .await,
+        ),
+        cache,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+
+    let key = InnerKey::from_inner_buf(b"key");
+    let key_hash = farmhash::fingerprint64(key.deref());
+    let mut first_owner = Vec::new();
+    let first_value = first
+        .get(key, u64::MAX, key_hash, &mut first_owner, 1)
+        .await;
+    assert_eq!(first_value.get_value(), b"value-1");
+
+    let mut second_owner = Vec::new();
+    let second_value = second
+        .get(key, u64::MAX, key_hash, &mut second_owner, 1)
+        .await;
+    assert_eq!(second_value.get_value(), b"value-2");
+}
+
+#[test]
+fn test_quick_cache_detaches_data_blocks_from_shared_backing_file() {
+    let format = BlockFormat::BlockV1;
+    let body = new_test_block_v1_body();
+    let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+    let (file, block_range, backing_file_lifetime) = new_tracked_block_file(&body);
+    let block = cache
+        .get_or_load_data_block(BlockCacheKey::new(1, 0), format, true, || {
+            let block = file.slice(block_range);
+            assert!(!block.is_unique());
+            Ok(block)
+        })
+        .unwrap();
+    assert!(cache.weighted_size() > 0);
+
+    drop(file);
+    assert!(
+        backing_file_lifetime.upgrade().is_none(),
+        "cached {:?} block pinned its shared backing file",
+        format,
+    );
+    assert_eq!(block.into_body_bytes(format).unwrap(), body);
+}
+
+#[test]
+fn test_quick_cache_detaches_data_blocks_from_shared_backing_file_async() {
+    let format = BlockFormat::BlockV1;
+    let body = new_test_block_v1_body();
+    let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+    let (file, block_range, backing_file_lifetime) = new_tracked_block_file(&body);
+    let block = block_on(cache.get_or_load_data_block_async(
+        BlockCacheKey::new(1, 0),
+        format,
+        true,
+        async {
+            let block = file.slice(block_range);
+            assert!(!block.is_unique());
+            Ok(block)
+        },
+    ))
+    .unwrap();
+    assert!(cache.weighted_size() > 0);
+
+    drop(file);
+    assert!(
+        backing_file_lifetime.upgrade().is_none(),
+        "cached {:?} block pinned its shared backing file",
+        format,
+    );
+    assert_eq!(block.into_body_bytes(format).unwrap(), body);
+}
+
+#[maybe_async::test]
+async fn test_next_version_false_preserves_current_entry() {
+    let table = build_multi_version_table().await;
+    let cases: [(&[u8], &[(u64, &[u8])]); 2] = [
+        (
+            &b"a"[..],
+            &[(3, &b"a3"[..]), (2, &b"a2"[..]), (1, &b"a1"[..])],
+        ),
+        (&b"b"[..], &[(3, &b"b3"[..]), (2, &b"b2"[..])]),
+    ];
+    for (key, versions) in cases {
+        let mut iter = table.new_iterator(false, false);
+        iter.seek(InnerKey::from_inner_buf(key)).await;
+        assert!(iter.valid());
+        for (index, (version, value)) in versions.iter().enumerate() {
+            assert_eq!(iter.key().deref(), key);
+            assert_eq!(iter.value().version, *version);
+            assert_eq!(iter.value().get_value(), *value);
+            if index + 1 < versions.len() {
+                let advanced = next_version!(iter).await;
+                assert!(advanced);
+            }
+        }
+
+        let advanced = next_version!(iter).await;
+        assert!(!advanced);
+        assert!(iter.valid());
+        assert_eq!(iter.key().deref(), key);
+        assert_eq!(iter.value().version, versions.last().unwrap().0);
+        assert_eq!(iter.value().get_value(), versions.last().unwrap().1);
+        let advanced = next_version!(iter).await;
+        assert!(!advanced);
+        assert!(iter.valid());
+        assert_eq!(iter.key().deref(), key);
+        assert_eq!(iter.value().version, versions.last().unwrap().0);
+        assert_eq!(iter.value().get_value(), versions.last().unwrap().1);
+    }
+}
+
+#[maybe_async::test]
+async fn test_seek_resets_old_cursor() {
+    let table = build_multi_version_table().await;
+    let mut iter = table.new_iterator(false, true);
+
+    for key in [&b"a"[..], &b"b"[..]] {
+        iter.seek(InnerKey::from_inner_buf(key)).await;
+        assert!(iter.valid());
+        let advanced = next_version!(iter).await;
+        assert!(advanced);
+        assert_eq!(iter.value().version, 2);
+
+        if key == b"a" {
+            let advanced = next_version!(iter).await;
+            assert!(advanced);
+            assert_eq!(iter.value().version, 1);
+        }
+
+        // Seeking the same key must reset the reusable old-block cursor
+        // to its first linked old version.
+        iter.seek(InnerKey::from_inner_buf(key)).await;
+        assert!(iter.valid());
+        let advanced = next_version!(iter).await;
+        assert!(advanced);
+        assert_eq!(iter.value().version, 2);
+    }
+}
+
+#[tokio::test]
+async fn test_old_version_is_sync_after_old_block_load() {
+    let table = build_multi_version_table_async().await;
+    assert!(!table.is_sync());
+    let mut iter = table.new_iterator(false, true);
+    iter.seek_async(InnerKey::from_inner_buf(b"a")).await;
+    assert!(iter.valid());
+    assert_eq!(iter.value().version, 3);
+
+    // The first old version may need to load the old-version block.
+    assert!(!iter.is_next_version_sync());
+    assert!(next_version_async!(iter));
+    assert_eq!(iter.value().version, 2);
+
+    // Once positioned in the old-version block, navigation within the
+    // same key is synchronous and keeps the last version on exhaustion.
+    assert!(iter.is_next_version_sync());
+    assert!(next_version_async!(iter));
+    assert_eq!(iter.value().version, 1);
+    assert!(iter.is_next_version_sync());
+    assert!(!next_version_async!(iter));
+    assert_eq!(iter.value().version, 1);
+}

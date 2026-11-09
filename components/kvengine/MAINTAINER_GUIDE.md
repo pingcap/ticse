@@ -676,6 +676,11 @@ Why:
 
 ### 10.3 L1+ SSTable Format
 
+`BuilderImpl` owns SST framing and composes current/old-version `BlockWriter`s;
+`BlockV1Builder` owns the existing data-block encoding. `TableIterator` handles
+SST navigation while its block iterator owns the positioned block. Cache handles
+retain immutable block backing independently of query-local cursors.
+
 Each SSTable contains:
 
 - Data blocks (sorted key/value entries).
