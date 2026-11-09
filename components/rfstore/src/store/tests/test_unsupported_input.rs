@@ -195,7 +195,7 @@ fn noop_entry(index: u64) -> Entry {
 /// A `PRE_PROCESS` custom log carrying `payload` as its raw custom-log bytes.
 fn custom_entry(region: &metapb::Region, index: u64, payload: Vec<u8>) -> Entry {
     let mut custom = CustomRequest::default();
-    custom.set_data(payload.into());
+    custom.set_data(payload);
     let mut req = RaftCmdRequest::default();
     req.mut_header().set_region_id(region.get_id());
     req.mut_header()

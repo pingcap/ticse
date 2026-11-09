@@ -188,10 +188,9 @@ fn assert_rejected(
     let response = receiver
         .try_recv()
         .expect("rejection callback must complete synchronously");
-    assert!(
-        matches!(receiver.try_recv(), Err(_)),
-        "callback completed more than once"
-    );
+    receiver
+        .try_recv()
+        .expect_err("callback completed more than once");
     assert!(response.get_header().has_error());
     let error = response.get_header().get_error();
     if witness && error.has_not_leader() {
@@ -201,11 +200,13 @@ fn assert_rejected(
         let message = error.get_message().to_ascii_lowercase();
         assert!(
             message.contains("unsupported") || message.contains("invalid"),
-            "wrong rejection: {error:?}"
+            "wrong rejection: {:?}",
+            error
         );
         assert!(
             !error.has_not_leader() && !error.has_epoch_not_match() && !error.has_server_is_busy(),
-            "unrelated guard masked unsupported input: {error:?}"
+            "unrelated guard masked unsupported input: {:?}",
+            error
         );
     }
     assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
@@ -312,11 +313,13 @@ fn test_full_preflight_unsupported_admin_error_is_not_boxed_other() {
     let error = result.expect_err("unsupported admin must be rejected");
     assert!(
         !matches!(error, Error::Other(_)),
-        "unsupported admin requires a domain error, not a boxed message: {error:?}"
+        "unsupported admin requires a domain error, not a boxed message: {:?}",
+        error
     );
     assert!(
         error.to_string().contains("BatchSwitchWitness"),
-        "wrong rejection: {error:?}"
+        "wrong rejection: {:?}",
+        error
     );
 }
 
@@ -332,11 +335,13 @@ fn test_full_internal_proposer_unsupported_admin_error_is_not_boxed_other() {
     let error = result.expect_err("unsupported admin must be rejected");
     assert!(
         !matches!(error, Error::Other(_)),
-        "unsupported admin requires a domain error, not a boxed message: {error:?}"
+        "unsupported admin requires a domain error, not a boxed message: {:?}",
+        error
     );
     assert!(
         error.to_string().contains("BatchSwitchWitness"),
-        "wrong rejection: {error:?}"
+        "wrong rejection: {:?}",
+        error
     );
 }
 
@@ -350,7 +355,8 @@ fn test_unknown_admin_numeric_value_is_rejected_by_the_decoder() {
     let error = admin.merge_from_bytes(&[0x08, 0x7f]).unwrap_err();
     assert!(
         format!("{error:?}").contains("InvalidEnumValue"),
-        "unexpected decoder outcome: {error:?}"
+        "unexpected decoder outcome: {:?}",
+        error
     );
 }
 
@@ -373,7 +379,7 @@ fn test_witness_local_cannot_propose_unclassified_known_admin() {
 
 fn custom_request(data: Vec<u8>) -> RaftCmdRequest {
     let mut request = RaftCmdRequest::default();
-    request.mut_custom_request().set_data(data.into());
+    request.mut_custom_request().set_data(data);
     request
 }
 

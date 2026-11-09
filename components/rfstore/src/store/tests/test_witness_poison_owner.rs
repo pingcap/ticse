@@ -547,10 +547,10 @@ fn test_unknown_committed_control_keeps_owner_fences_and_credit() {
                 .unwrap()
         );
         assert!(!fixture.owner.finish_reclamation(record.id()).unwrap());
-        assert!(matches!(
-            fixture.owner.cancel_unpublished(record.id()),
-            Err(_)
-        ));
+        fixture
+            .owner
+            .cancel_unpublished(record.id())
+            .expect_err("a funded owner record must not be cancellable");
         let foreign = fixture.foreign.peer_fsm.lock().unwrap();
         let next = DrainOwnerRecord::recovery_candidate(
             foreign.peer.region(),

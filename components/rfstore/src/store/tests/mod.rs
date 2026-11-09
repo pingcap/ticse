@@ -41,7 +41,7 @@ use crate::{
 pub(crate) fn expect_no_panic<T>(result: std::thread::Result<T>, context: &str) -> T {
     match result {
         Ok(value) => value,
-        Err(payload) => panic!("{context}: {payload:?}"),
+        Err(payload) => panic!("{}: {:?}", context, payload),
     }
 }
 
