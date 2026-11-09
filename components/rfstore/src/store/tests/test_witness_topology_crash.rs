@@ -790,6 +790,7 @@ fn test_witness_merge_restore_recovers_control_and_source_lifecycle_after_crash(
                     .put(local.get_region().clone());
                 let applied = crate::store::MsgApplyResult {
                     peer_id: fsm.peer.peer_id(),
+                    apply_generation: 0,
                     results: Default::default(),
                     apply_state: applier.get_apply_state(),
                     metrics: Default::default(),

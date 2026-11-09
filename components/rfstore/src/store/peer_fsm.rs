@@ -1620,6 +1620,16 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        if res.apply_generation != self.fsm.peer.apply_generation {
+            warn!(
+                "drop apply result from a stale applier generation";
+                "tag" => self.peer.tag(),
+                "result_generation" => res.apply_generation,
+                "current_generation" => self.fsm.peer.apply_generation,
+                "applied_index" => res.apply_state.applied_index,
+            );
+            return;
+        }
         if self.peer.is_applying_snapshot() {
             debug!(
                 "{} applying snapshot, skip handle apply results {:?}",
@@ -3949,6 +3959,7 @@ impl<'a> PeerMsgHandler<'a> {
             let apply_state = RaftApplyState::from_snapshot(change.get_snapshot());
             let apply_result = MsgApplyResult {
                 peer_id: self.peer.peer_id(),
+                apply_generation: self.peer.apply_generation,
                 results: VecDeque::new(),
                 apply_state,
                 metrics: ApplyMetrics::default(),

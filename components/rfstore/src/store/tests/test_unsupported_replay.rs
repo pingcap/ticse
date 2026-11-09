@@ -522,32 +522,37 @@ fn test_witness_reopen_opaque_business_needs_no_decryption_or_shard() {
 }
 
 #[test]
-fn test_witness_old_apply_result_cannot_advance_reregistered_control_cursor() {
+fn test_witness_old_apply_result_cannot_advance_control_cursor() {
     let disk = WitnessReplayDisk::new(known_control_entry(REPLAY_INDEX), |_| {});
     let opened = disk.open();
     let mut replay = WitnessReplay::new(&opened);
+    assert_eq!(
+        replay.applier.apply_generation, replay.fsm.peer.apply_generation,
+        "fixture generations must start aligned"
+    );
     replay.handle_ready();
     assert_eq!(replay.applier.get_apply_state().applied_index, SUFFIX_INDEX);
     let (region_id, old_result) = replay.results.try_recv().unwrap();
     assert_eq!(region_id, 1);
-    assert!(matches!(old_result.as_ref(), PeerMsg::ApplyResult(_)));
-    assert!(replay.results.is_empty());
+    let PeerMsg::ApplyResult(old_result) = *old_result else {
+        panic!("expected an apply result");
+    };
+    assert_eq!(old_result.apply_generation, 0);
     assert_eq!(opened.control_state().unwrap().applied_index, CONTROL_INDEX);
 
-    // Exercise the existing registration boundary at unchanged durable C while
-    // an old worker result is in flight. This is not a fabricated stale result
-    // or an invalid snapshot below commit; actual snapshot installation is not
-    // part of this focused apply-generation guard.
+    // The applier advanced to the suffix while the durable control cursor still
+    // stops at the previous entry. A result from that older applier lifetime
+    // must be dropped rather than persisted as progress.
     replay.fsm.peer.apply_generation += 1;
-    replay.applier.handle_msg(
-        &mut replay.apply_context,
-        ApplyMsg::Registration(MsgRegistration::new(&replay.fsm.peer)),
-    );
+    PeerMsgHandler::new(&mut replay.fsm, &mut replay.context)
+        .handle_msgs(&mut vec![Box::new(PeerMsg::ApplyResult(old_result))]);
+    replay.persist_metadata();
+    // The applier already produced the suffix; only the peer-side cursors and
+    // the durable control cursor are the authority that must not move.
+    assert_eq!(replay.fsm.peer.get_store().applied_index(), CONTROL_INDEX);
     assert_eq!(
-        replay.applier.get_apply_state().applied_index,
+        replay.fsm.peer.raft_group.raft.raft_log.applied,
         CONTROL_INDEX
     );
-    PeerMsgHandler::new(&mut replay.fsm, &mut replay.context).handle_msgs(&mut vec![old_result]);
-    replay.persist_metadata();
-    replay.assert_control_index(CONTROL_INDEX);
+    assert_eq!(opened.control_state().unwrap().applied_index, CONTROL_INDEX);
 }

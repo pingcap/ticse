@@ -452,8 +452,13 @@ fn persist_committed_entries(engines: &Engines, fsm: &mut PeerFsm, entries: &[En
 }
 
 fn apply_result(peer_id: u64, index: u64) -> MsgApplyResult {
+    apply_result_at_generation(peer_id, index, 0)
+}
+
+fn apply_result_at_generation(peer_id: u64, index: u64, apply_generation: u64) -> MsgApplyResult {
     MsgApplyResult {
         peer_id,
+        apply_generation,
         results: Default::default(),
         apply_state: RaftApplyState::new(index, RAFT_INIT_LOG_TERM + 1),
         metrics: Default::default(),
@@ -545,13 +550,25 @@ fn test_witness_ignores_old_peer_apply_result_before_advancing_prefix() {
     fsm.peer
         .handle_raft_committed_entries(&mut context, entries, None);
     let peer_id = fsm.peer_id();
-    deliver_apply_result(&mut fsm, &mut context, apply_result(peer_id + 100, 6));
+    // A result from a previous peer incarnation must never move the cursors,
+    // even when its own apply state is ahead of the durable control cursor.
+    fsm.peer.apply_generation = 2;
+    deliver_apply_result(
+        &mut fsm,
+        &mut context,
+        apply_result_at_generation(peer_id, 7, 1),
+    );
     assert_eq!(fsm.peer.get_store().applied_index(), RAFT_INIT_LOG_INDEX);
     assert_eq!(
         load_witness_apply_state(&engines.raft, peer_id).unwrap(),
         Some(RaftApplyState::default())
     );
-    deliver_apply_result(&mut fsm, &mut context, apply_result(peer_id, 6));
+    // The current generation is still allowed to persist the successful prefix.
+    deliver_apply_result(
+        &mut fsm,
+        &mut context,
+        apply_result_at_generation(peer_id, 6, 2),
+    );
     engines
         .raft
         .write(std::mem::take(&mut context.raft_wb))

@@ -519,6 +519,9 @@ impl MsgApply {
 #[derive(Debug)]
 pub struct MsgApplyResult {
     pub(crate) peer_id: u64,
+    /// Applier lifetime that produced this result. A result from an older
+    /// lifetime must never advance the peer's cursors.
+    pub(crate) apply_generation: u64,
     pub(crate) results: VecDeque<ExecResult>,
     pub(crate) apply_state: RaftApplyState,
     pub(crate) metrics: ApplyMetrics,

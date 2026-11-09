@@ -5928,6 +5928,7 @@ mod tests {
         ) {
             let control_result = || MsgApplyResult {
                 peer_id: 1,
+                apply_generation: 0,
                 results: VecDeque::new(),
                 apply_state: RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM),
                 metrics: Default::default(),

@@ -3857,6 +3857,7 @@ impl ApplyContext {
         if let Some(router) = &self.router {
             let apply_res = MsgApplyResult {
                 peer_id: applier.id(),
+                apply_generation: applier.apply_generation,
                 results,
                 apply_state: applier.apply_state,
                 metrics: applier.metrics.clone(),

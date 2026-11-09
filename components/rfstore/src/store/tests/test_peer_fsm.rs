@@ -1655,6 +1655,7 @@ fn test_witness_owner_post_apply_prepays_and_isolates_control_cursor() {
     let apply_state = RaftApplyState::new(last_index + 1, fsm.peer.term());
     let apply_result = MsgApplyResult {
         peer_id: fsm.peer.peer_id(),
+        apply_generation: 0,
         results: VecDeque::default(),
         apply_state,
         metrics: ApplyMetrics::default(),
@@ -2332,6 +2333,7 @@ fn test_encryption_pause_drops_append_without_appending() {
     let paused_index = fsm.peer.get_store().applied_index() + 1;
     let apply_result = MsgApplyResult {
         peer_id: fsm.peer.peer_id(),
+        apply_generation: 0,
         results: VecDeque::default(),
         apply_state: fsm.peer.get_store().apply_state(),
         metrics: ApplyMetrics::default(),
@@ -3360,6 +3362,7 @@ fn test_serialize_encryption_meta_proposals() {
     let apply_state = RaftApplyState::new(pending_idx, fsm.peer.term());
     let apply_result = MsgApplyResult {
         peer_id: fsm.peer.peer_id(),
+        apply_generation: 0,
         results: Default::default(),
         apply_state,
         metrics: Default::default(),
@@ -4758,6 +4761,7 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
     // Apply result that satisfies the fence condition.
     let apply_result = MsgApplyResult {
         peer_id: fsm.peer.peer_id(),
+        apply_generation: 0,
         results: VecDeque::new(),
         apply_state: RaftApplyState::new(applied_index, fsm.peer.get_store().applied_index_term()),
         metrics: ApplyMetrics::default(),
