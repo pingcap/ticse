@@ -14,7 +14,7 @@
 
 use std::{iter::FromIterator, time::Duration};
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use cloud_server::status_server::SstMeta;
 use http::{Method, Request, StatusCode};
 use hyper::{Body, Client};
@@ -114,7 +114,11 @@ fn test_write_sst() {
         .method(Method::PUT)
         .uri(&write_url)
         .header("Content-Type", "application/octet-stream")
-        .body(Body::from(body_bytes.clone()))
+        // No Content-Length; split every field and payload across HTTP chunks.
+        .body(Body::wrap_stream(futures::stream::iter(
+            body_bytes.iter().map(|&byte| Ok::<_, std::io::Error>(Bytes::from(vec![byte])))
+                .collect::<Vec<_>>(),
+        )))
         .unwrap();
 
     let resp = runtime.block_on(http_client.request(req)).unwrap();
@@ -129,6 +133,67 @@ fn test_write_sst() {
     let resp_body: JsonValue = serde_json::from_slice(&bytes).unwrap();
     let sst_meta_json = resp_body.get("sst_meta").unwrap();
     let sst_meta: SstMeta = serde_json::from_value(sst_meta_json.clone()).unwrap();
+
+    // Invalid requests, including a valid entry followed by malformed input,
+    // must not publish partial files. No data has been ingested yet, so there
+    // are no background flushes changing the SST inventory.
+    let list_ssts = || {
+        let (objects, more, _) = runtime.block_on(dfs.list("", None, None)).unwrap();
+        assert!(!more);
+        let mut names: Vec<_> = objects
+            .into_iter()
+            .map(|object| object.key)
+            .filter(|name| name.ends_with(".sst"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = list_ssts();
+    let encode_entry = |key: &[u8], value: &[u8]| {
+        let mut data = BytesMut::new();
+        data.put_u16_le(key.len() as u16);
+        data.extend_from_slice(key);
+        data.put_u32_le(value.len() as u32);
+        data.extend_from_slice(value);
+        data.to_vec()
+    };
+    let first = encode_entry(&kvs[0].0, &kvs[0].1);
+    let mut truncated = first.clone();
+    truncated.extend_from_slice(&[3, 0, b'k']);
+    let mut reversed = encode_entry(&kvs[1].0, &kvs[1].1);
+    reversed.extend_from_slice(&first);
+    let mut mixed = first.clone();
+    mixed.extend_from_slice(&encode_entry(
+        &i_to_key_with_keyspace(keyspace_id + 1)(1),
+        b"v",
+    ));
+    let mut oversized_header = BytesMut::new();
+    oversized_header.put_u16_le(kvs[0].0.len() as u16);
+    oversized_header.extend_from_slice(&kvs[0].0);
+    oversized_header.put_u32_le(u32::MAX);
+    let mut invalid_requests = vec![
+        vec![],
+        vec![1],
+        truncated,
+        reversed,
+        mixed,
+        encode_entry(b"no-keyspace", b"v"),
+        oversized_header.to_vec(),
+    ];
+    invalid_requests.extend((1..first.len()).map(|cut| first[..cut].to_vec()));
+    for invalid in invalid_requests {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&write_url)
+            .body(Body::from(invalid))
+            .unwrap();
+        let response = runtime.block_on(http_client.request(req)).unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        runtime
+            .block_on(hyper::body::to_bytes(response.into_body()))
+            .unwrap();
+        assert_eq!(list_ssts(), before);
+    }
 
     // Get region info for ingestion
     let target_key = kvs[0].0.clone();
@@ -186,7 +251,7 @@ fn test_write_sst() {
     // Send PUT /write_sst request for the overlapping SST
     let overlap_commit_ts = runtime.block_on(pd_client.get_tso()).unwrap().into_inner();
     let overlap_write_url = format!(
-        "http://{}/write_sst?cluster_id={}&commit_ts={}",
+        "http://{}/write_sst?cluster_id={}&commit_ts={}&compression=lz4",
         cluster.tikv_worker_endpoints()[0],
         cluster_id,
         overlap_commit_ts

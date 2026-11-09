@@ -26,7 +26,7 @@ use crate::{
         BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
         Value, encode_val_to_outer_val_owner,
         file::{File, TtlCache},
-        search,
+        format, search,
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
     },
 };
@@ -1553,6 +1553,74 @@ pub struct TxnChunkBuilder {
 }
 
 impl TxnChunkBuilder {
+    /// Validates an entry before any mutation or narrowing address conversion.
+    /// Full-key bounds intentionally do not rely on prefix compression.
+    pub fn check_add_entry(&self, key_len: usize, val_len: usize) -> Result<()> {
+        check_key_addr(self.block_offsets.len(), self.block.length())?;
+        u16::try_from(key_len).map_err(|_| Error::FormatLimitExceeded)?;
+        self.block.tmp_keys.check_append(key_len)?;
+        self.block.tmp_vals.check_append(val_len)?;
+        let entries = format::sum(&[self.block.length(), 1])?;
+        let kv_size = format::sum(&[
+            self.block.kv_size,
+            key_len,
+            val_len,
+            if self.store_pessimistic_action() {
+                2
+            } else {
+                1
+            },
+        ])?;
+        let data = format::sum(&[
+            self.data_buf.len(),
+            checked_txn_block_size(entries, kv_size)?,
+        ])?;
+        let first_key_len = if self.block.length() > 0 {
+            self.block.tmp_keys.get_entry(0).len()
+        } else {
+            key_len
+        };
+        checked_txn_file_size(
+            data,
+            format::sum(&[self.block_offsets.len(), 1])?,
+            format::sum(&[self.block_keys.data_len(), first_key_len])?,
+            key_len,
+            format::sum(&[self.hash_idx_builder.key_hashes.len(), 1])?,
+        )?;
+        Ok(())
+    }
+
+    /// Validates pending blocks, indexes and cumulative footer offsets before
+    /// finishing. This is independent of the worker's available memory budget.
+    pub fn check_finish(&self) -> Result<()> {
+        let pending = self.block.length() > 0;
+        let data = format::sum(&[
+            self.data_buf.len(),
+            checked_txn_block_size(self.block.length(), self.block.kv_size)?,
+        ])?;
+        let key_bytes = format::sum(&[
+            self.block_keys.data_len(),
+            if pending {
+                self.block.tmp_keys.get_entry(0).len()
+            } else {
+                0
+            },
+        ])?;
+        let biggest = if pending {
+            self.block.tmp_keys.get_last().len()
+        } else {
+            self.biggest_key.len()
+        };
+        checked_txn_file_size(
+            data,
+            format::sum(&[self.block_offsets.len(), usize::from(pending)])?,
+            key_bytes,
+            biggest,
+            self.hash_idx_builder.key_hashes.len(),
+        )?;
+        Ok(())
+    }
+
     pub fn new(
         chunk_id: u64,
         target_block_size: usize,
@@ -1822,6 +1890,69 @@ impl TxnChunkBuilder {
     }
 }
 
+fn check_key_addr(block_idx: usize, key_idx: usize) -> Result<()> {
+    u16::try_from(block_idx).map_err(|_| Error::FormatLimitExceeded)?;
+    u16::try_from(key_idx).map_err(|_| Error::FormatLimitExceeded)?;
+    Ok(())
+}
+
+fn checked_txn_block_size(entries: usize, kv_size: usize) -> Result<usize> {
+    if entries == 0 {
+        return Ok(0);
+    }
+    // entry count, prefix length, end offset, checksum; then each offset and
+    // key-length field. kv_size already includes operation/action bytes.
+    format::sum(&[14, format::product(entries, 6)?, kv_size])
+}
+
+fn checked_txn_file_size(
+    data: usize,
+    blocks: usize,
+    key_bytes: usize,
+    biggest: usize,
+    entries: usize,
+) -> Result<usize> {
+    // Block/key addresses are zero based, so 65536 blocks are representable.
+    if blocks > u16::MAX as usize + 1 {
+        return Err(Error::FormatLimitExceeded);
+    }
+    let index = format::sum(&[16, format::product(blocks, 8)?, key_bytes, biggest])?;
+    let buckets = (entries
+        .checked_next_power_of_two()
+        .ok_or(Error::FormatLimitExceeded)?
+        / 4)
+    .max(2);
+    let hash_index = format::sum(&[
+        12,
+        format::product(buckets, 4)?,
+        format::product(entries, 12)?,
+    ])?;
+    let scalar_properties = [
+        TXN_FILE_PROP_INSERT_COUNT,
+        TXN_FILE_PROP_CHECK_NON_EXIST_COUNT,
+        TXN_FILE_PROP_PESSIMISTIC_LOCK_COUNT,
+        TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT,
+        TXN_FILE_PROP_ENCRYPTION_VER,
+    ]
+    .iter()
+    .map(|key| 6 + key.len() + 4)
+    .sum::<usize>();
+    let properties = format::sum(&[
+        scalar_properties,
+        6,
+        TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS.len(),
+        blocks,
+        4,
+    ])?;
+    format::sum(&[
+        data,
+        index,
+        hash_index,
+        properties,
+        TXN_FILE_CHUNK_FOOTER_SIZE,
+    ])
+}
+
 #[derive(Default)]
 struct TxnChunkBlockBuffer {
     tmp_keys: EntrySlice,
@@ -2061,6 +2192,44 @@ impl BlockBitmap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_txn_format_bounds_accept_boundaries_and_reject_overflow() {
+        use super::*;
+
+        let max = u32::MAX as usize;
+        check_key_addr(u16::MAX as usize, u16::MAX as usize).unwrap();
+        check_key_addr(u16::MAX as usize + 1, 0).unwrap_err();
+        check_key_addr(0, u16::MAX as usize + 1).unwrap_err();
+        assert_eq!(checked_txn_block_size(1, max - 20).unwrap(), max);
+        checked_txn_block_size(1, max - 19).unwrap_err();
+        checked_txn_block_size(usize::MAX, 0).unwrap_err();
+        let overhead = checked_txn_file_size(0, 1, 3, 3, 1).unwrap();
+        assert_eq!(
+            checked_txn_file_size(max - overhead, 1, 3, 3, 1).unwrap(),
+            max
+        );
+        checked_txn_file_size(max - overhead + 1, 1, 3, 3, 1).unwrap_err();
+        checked_txn_file_size(0, 65536, 0, 0, 1).unwrap();
+        checked_txn_file_size(0, 65537, 0, 0, 1).unwrap_err();
+        checked_txn_file_size(0, 1, 0, 0, max / 12 + 1).unwrap_err();
+        checked_txn_file_size(0, 1, 0, 0, usize::MAX).unwrap_err();
+    }
+
+    #[test]
+    fn test_txn_format_rejection_precedes_mutation() {
+        use super::*;
+
+        let mut builder = TxnChunkBuilder::new(1, usize::MAX, None, TXN_FILE_FORMAT_V2);
+        builder.check_add_entry(65535, 0).unwrap();
+        builder.check_add_entry(65536, 0).unwrap_err();
+        builder.check_add_entry(1, u32::MAX as usize).unwrap_err();
+        builder.block_offsets.resize(65536, 0);
+        builder.check_add_entry(1, 0).unwrap_err();
+        assert_eq!(builder.block.tmp_keys.length(), 0);
+        assert!(builder.data_buf.is_empty());
+        assert!(builder.hash_idx_builder.key_hashes.is_empty());
+    }
+
     use std::{collections::HashSet, iter::Iterator as StdIterator, sync::Arc};
 
     use bstr::ByteSlice;

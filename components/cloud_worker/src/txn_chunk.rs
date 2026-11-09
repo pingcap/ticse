@@ -21,13 +21,13 @@ use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs},
     table::{
-        ChecksumType, InnerKey, PessimisticAction, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2,
-        txn_file::TxnChunkBuilder,
+        ChecksumType, InnerKey, OP_CHECK_NOT_EXIST, OP_DELETE, OP_INSERT, OP_LOCK, OP_PUT,
+        PessimisticAction, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2, txn_file::TxnChunkBuilder,
     },
 };
 
 use crate::{
-    common::{get_param, make_response},
+    common::{get_param, make_response, reject_upload},
     encryption,
     error::Result,
     server::Context,
@@ -165,13 +165,21 @@ pub(crate) async fn create_txn_chunk(
         return Ok(make_response(StatusCode::BAD_REQUEST, "invalid method"));
     }
     if body.len() < 4 {
-        return Ok(make_response(StatusCode::BAD_REQUEST, "body is invalid"));
+        return Ok(reject_upload(
+            "txn_chunk",
+            "malformed_input",
+            "body is invalid",
+        ));
     }
     let data_len = body.len() - 4;
     let checksum = (&body[data_len..]).get_u32_le();
     let mut body_buf = &body[..data_len];
     if ChecksumType::Crc32.checksum(body_buf) != checksum {
-        return Ok(make_response(StatusCode::BAD_REQUEST, "checksum mismatch"));
+        return Ok(reject_upload(
+            "txn_chunk",
+            "malformed_input",
+            "checksum mismatch",
+        ));
     }
     let file_format = api_version_to_txn_file_format_version(api_version);
     let mut txn_chunk_builder = TxnChunkBuilder::new(
@@ -180,29 +188,33 @@ pub(crate) async fn create_txn_chunk(
         keyspace_info.encryption_key.clone(),
         file_format,
     );
+    let mut previous_key = None;
     while !body_buf.is_empty() {
-        let key_len = body_buf.get_u16_le() as usize;
-        let key = &body_buf[..key_len];
-        body_buf.advance(key_len);
-        let op: u8 = body_buf.get_u8();
-        let pessimistic_action = if api_version >= TXN_CHUNK_API_V2 {
-            let action = body_buf.get_u8();
-            match PessimisticAction::try_from(action) {
-                Ok(a) => a,
-                Err(e) => {
-                    return Ok(make_response(StatusCode::BAD_REQUEST, e));
-                }
-            }
-        } else {
-            // for legacy client that does not contains pessimistic action.
-            PessimisticAction::SkipCheck
+        let entry = match decode_entry(&mut body_buf, api_version) {
+            Ok(entry) => entry,
+            Err(e) => return Ok(reject_upload("txn_chunk", "malformed_input", e)),
         };
-        let val_len = body_buf.get_u32_le() as usize;
-        let val = &body_buf[..val_len];
-        body_buf.advance(val_len);
-        txn_chunk_builder.add_entry(InnerKey::from_outer_key(key), op, pessimistic_action, val);
+        let inner_key = InnerKey::from_outer_key(entry.key);
+        // Prefix encoding and block indexes require sorted inner keys. Checking
+        // before mutation also prevents a later prefix from exceeding an earlier
+        // entry's key length on malformed, unordered input.
+        if previous_key.is_some_and(|key| key > inner_key) {
+            return Ok(reject_upload(
+                "txn_chunk",
+                "malformed_input",
+                "out-of-order transaction keys",
+            ));
+        }
+        if let Err(e) = txn_chunk_builder.check_add_entry(inner_key.len(), entry.value.len()) {
+            return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
+        }
+        txn_chunk_builder.add_entry(inner_key, entry.op, entry.action, entry.value);
+        previous_key = Some(inner_key);
     }
     drop(body);
+    if let Err(e) = txn_chunk_builder.check_finish() {
+        return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
+    }
     let mut txn_chunk_buf = vec![];
     txn_chunk_builder.finish(&mut txn_chunk_buf);
     let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
@@ -218,6 +230,49 @@ pub(crate) async fn create_txn_chunk(
         .header(header::CONTENT_TYPE, "application/json")
         .body(json.into())
         .unwrap())
+}
+
+struct Entry<'a> {
+    key: &'a [u8],
+    op: u8,
+    action: PessimisticAction,
+    value: &'a [u8],
+}
+
+fn take_field<'a>(buf: &mut &'a [u8], len: usize) -> std::result::Result<&'a [u8], String> {
+    let (field, rest) = buf
+        .split_at_checked(len)
+        .ok_or_else(|| "truncated txn entry".to_owned())?;
+    *buf = rest;
+    Ok(field)
+}
+
+fn decode_entry<'a>(
+    buf: &mut &'a [u8],
+    api_version: u32,
+) -> std::result::Result<Entry<'a>, String> {
+    let key_len = take_field(buf, 2)?.get_u16_le() as usize;
+    let key = take_field(buf, key_len)?;
+    let op = take_field(buf, 1)?[0];
+    if !matches!(
+        op,
+        OP_PUT | OP_DELETE | OP_LOCK | OP_INSERT | OP_CHECK_NOT_EXIST
+    ) {
+        return Err(format!("invalid transaction operation '{}'", op));
+    }
+    let action = if api_version >= TXN_CHUNK_API_V2 {
+        PessimisticAction::try_from(take_field(buf, 1)?[0])?
+    } else {
+        PessimisticAction::SkipCheck
+    };
+    let val_len = take_field(buf, 4)?.get_u32_le() as usize;
+    let value = take_field(buf, val_len)?;
+    Ok(Entry {
+        key,
+        op,
+        action,
+        value,
+    })
 }
 
 #[derive(Clone)]
@@ -284,6 +339,133 @@ mod tests {
                 .try_into()
                 .unwrap(),
         )
+    }
+
+    fn assert_rejected_without_file(mut data: Vec<u8>, api_version: u32) {
+        data.put_u32_le(crc32fast::hash(&data));
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let (parts, _) = http::Request::builder()
+            .method(Method::POST)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let response = dfs
+            .get_runtime()
+            .block_on(create_txn_chunk(
+                155,
+                dfs.clone(),
+                parts,
+                data.into(),
+                &KeyspaceInfo {
+                    encryption_key: None,
+                },
+                TARGET_BLOCK_SIZE_DEF,
+                api_version,
+            ))
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        assert!(
+            !dfs.get_runtime()
+                .block_on(dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk)))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_crc_valid_truncated_txn_entries_are_rejected() {
+        for version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
+            let mut entry = vec![];
+            entry.put_u16_le(3);
+            entry.extend_from_slice(b"key");
+            entry.put_u8(kvengine::table::OP_PUT);
+            if version == super::TXN_CHUNK_API_V2 {
+                entry.put_u8(0);
+            }
+            entry.put_u32_le(3);
+            entry.extend_from_slice(b"val");
+            // A valid first entry ensures rejection never publishes partial output.
+            for cut in 1..entry.len() {
+                let mut data = entry.clone();
+                data.extend_from_slice(&entry[..cut]);
+                assert_rejected_without_file(data, version);
+            }
+            for op in [3, 5, 7, 255] {
+                let mut invalid_op = entry.clone();
+                invalid_op[5] = op;
+                assert_rejected_without_file(invalid_op, version);
+            }
+            if version == super::TXN_CHUNK_API_V2 {
+                entry[6] = 3;
+                assert_rejected_without_file(entry, version);
+            }
+            let mut oversized_value = vec![0, 0, kvengine::table::OP_PUT];
+            if version == super::TXN_CHUNK_API_V2 {
+                oversized_value.push(0);
+            }
+            oversized_value.put_u32_le(u32::MAX);
+            assert_rejected_without_file(oversized_value, version);
+        }
+    }
+
+    #[test]
+    fn test_unordered_txn_keys_cannot_break_prefix_encoding() {
+        for version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
+            let mut data = vec![];
+            // Comparing only the first and last keys would produce a two-byte
+            // prefix, which cannot be sliced from the middle one-byte key.
+            for key in [b"aa".as_slice(), b"b", b"aaa"] {
+                data.put_u16_le(key.len() as u16);
+                data.extend_from_slice(key);
+                data.push(kvengine::table::OP_PUT);
+                if version == super::TXN_CHUNK_API_V2 {
+                    data.push(0);
+                }
+                data.put_u32_le(0);
+            }
+            assert_rejected_without_file(data, version);
+        }
+    }
+
+    #[test]
+    fn test_txn_address_overflow_does_not_publish() {
+        let mut data = vec![];
+        for _ in 0..=u16::MAX as usize + 1 {
+            data.put_u16_le(1);
+            data.push(b'k');
+            data.push(kvengine::table::OP_PUT);
+            data.put_u32_le(0);
+        }
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        data.put_u32_le(crc32fast::hash(&data));
+        // One entry per block exhausts block addresses; one huge block exhausts
+        // key addresses. Neither case depends on a large allocation or budget.
+        for block_size in [1, usize::MAX] {
+            let (parts, _) = http::Request::builder()
+                .method(Method::POST)
+                .body(())
+                .unwrap()
+                .into_parts();
+            let response = dfs
+                .get_runtime()
+                .block_on(create_txn_chunk(
+                    155,
+                    dfs.clone(),
+                    parts,
+                    data.clone().into(),
+                    &KeyspaceInfo {
+                        encryption_key: None,
+                    },
+                    block_size,
+                    super::TXN_CHUNK_API_V1,
+                ))
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+            assert!(
+                !dfs.get_runtime()
+                    .block_on(dfs.exists(155, dfs::Options::default()))
+                    .unwrap()
+            );
+        }
     }
 
     #[test]
