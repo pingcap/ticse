@@ -420,7 +420,7 @@ fn test_remote_analyze_counts_unflushed_rows() {
     assert!(resp.get_other_error().is_empty(), "{:?}", resp);
     let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
     analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
-    assert_eq!(analyze_resp.get_row_collector().get_count(), 0);
+    assert_eq!(analyze_resp.get_row_collector().get_count(), 3);
 }
 
 #[rstest]
