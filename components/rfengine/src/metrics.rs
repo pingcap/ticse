@@ -59,6 +59,22 @@ lazy_static! {
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
+    pub static ref ENGINE_WAL_WRITE_BYTES: IntCounterVec = register_int_counter_vec!(
+        "raft_engine_wal_write_bytes_total",
+        "Completed WAL batch bytes by writer and encoding stage",
+        &["writer", "stage"],
+    )
+    .unwrap();
+    pub static ref ENGINE_RLOG_WRITE_BYTES: IntCounter = register_int_counter!(
+        "raft_engine_rlog_write_bytes_total",
+        "Bytes in successfully written and synced rlog files, including retry work",
+    )
+    .unwrap();
+    pub static ref ENGINE_RLOG_WRITE_FILES: IntCounter = register_int_counter!(
+        "raft_engine_rlog_write_files_total",
+        "Successfully written and synced rlog files, including retry work",
+    )
+    .unwrap();
     pub static ref ENGINE_APPLY_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "raft_engine_apply_duration_seconds",
         "Bucketed histogram of Raft Engine apply duration",

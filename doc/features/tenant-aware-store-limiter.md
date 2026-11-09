@@ -349,6 +349,14 @@ performance-probe eligibility; it does not mean that grants or idle release
 are blocked. WAL action/rate gauges and `wal_protection` decisions are removed.
 `wal_learning_blocked` identifies an excluded cold-baseline window;
 `wal_recovery_blocked` in IO decisions identifies a denied upward probe.
+Raw engine diagnostics distinguish `raft_engine_wal_write_bytes_total` stages
+(`uncompressed`, `aligned`, and `file_write`) by writer (`sync`, `async`, `cli`).
+The latter two differ because each write includes a reusable EOF page. These
+counters aggregate copies within a writer kind and are not device bandwidth.
+`raft_engine_rlog_write_bytes_total` and `raft_engine_rlog_write_files_total`
+measure completed durable rlog-file work, including successful files from a
+retried epoch. None of these counters estimates or installs a WAL rate; use them
+with compaction duration to explain why epoch progress changes.
 `raft_io_rate_control_enabled` and `backend_ready_rate_control_enabled` report
 the configured switches. `raft_io_rate_limit_bytes` and `raft_io_rate_binding`
 show the applied Raft IO cap and whether it limits `B`. `backend_control_active`

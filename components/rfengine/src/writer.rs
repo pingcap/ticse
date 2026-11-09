@@ -19,6 +19,7 @@ use std::{
 
 use bytes::{Buf, BufMut};
 use file_system::open_direct_file;
+use prometheus::IntCounter;
 use tikv_util::{
     error, info,
     mpsc::{Receiver, Sender},
@@ -284,6 +285,28 @@ pub(crate) fn check_wal_header(
     Err(Error::Eof)
 }
 
+// Bind labels once when creating a writer; flushing only increments counters.
+struct WalWriteByteCounters {
+    uncompressed: IntCounter,
+    aligned: IntCounter,
+    file_write: IntCounter,
+}
+
+impl WalWriteByteCounters {
+    fn new(writer_type: WriterType) -> Self {
+        let writer = match writer_type {
+            WriterType::Sync => "sync",
+            WriterType::Async => "async",
+            WriterType::CliMode => "cli",
+        };
+        Self {
+            uncompressed: ENGINE_WAL_WRITE_BYTES.with_label_values(&[writer, "uncompressed"]),
+            aligned: ENGINE_WAL_WRITE_BYTES.with_label_values(&[writer, "aligned"]),
+            file_write: ENGINE_WAL_WRITE_BYTES.with_label_values(&[writer, "file_write"]),
+        }
+    }
+}
+
 pub(crate) struct WalWriter {
     pub(crate) dir: PathBuf,
     pub(crate) version: Version,
@@ -294,6 +317,7 @@ pub(crate) struct WalWriter {
     // batch_buf is unformatted data.
     batch_buf: DmaBuffer,
     compression_threshold: usize,
+    byte_counters: WalWriteByteCounters,
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
@@ -331,6 +355,7 @@ impl WalWriter {
             buf,
             batch_buf: DmaBuffer::new(INITIAL_BUF_SIZE),
             compression_threshold,
+            byte_counters: WalWriteByteCounters::new(writer_type),
             file_off: 0,
             compacted_epoch,
             writer_type,
@@ -407,6 +432,7 @@ impl WalWriter {
     }
 
     pub(crate) fn flush(&mut self, request_rotate: bool) -> Result<(u32, u64, bool)> {
+        let uncompressed_len = self.batch_buf.len();
         self.compress_batch();
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
@@ -453,6 +479,13 @@ impl WalWriter {
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);
         ENGINE_WAL_WRITE_DURATION_HISTOGRAM.observe(write_duration.as_secs_f64());
+        self.byte_counters
+            .uncompressed
+            .inc_by(uncompressed_len as u64);
+        self.byte_counters.aligned.inc_by(aligned_len as u64);
+        // The EOF page is rewritten by the next batch. Count the write-call
+        // bytes separately from the compressed, aligned file-offset advance.
+        self.byte_counters.file_write.inc_by(self.buf.len() as u64);
         self.file_off += aligned_len as u64;
         self.buf.truncate(BATCH_HEADER_SIZE);
 
@@ -912,6 +945,60 @@ mod tests {
         },
         writer::Version::V2,
     };
+
+    #[test]
+    fn test_wal_bytes_distinguish_compression_alignment_and_reused_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new(512 * 1024);
+        let mut writer = super::WalWriter::new(
+            dir.path(),
+            &cfg,
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            super::WriterType::CliMode,
+        );
+        // Unregistered counters isolate this assertion from concurrent writers
+        // in other engine tests without changing the production constructor.
+        let uncompressed = prometheus::IntCounter::new("test_uncompressed", "bytes").unwrap();
+        let aligned = prometheus::IntCounter::new("test_aligned", "bytes").unwrap();
+        let file_write = prometheus::IntCounter::new("test_file_write", "bytes").unwrap();
+        writer.byte_counters = super::WalWriteByteCounters {
+            uncompressed: uncompressed.clone(),
+            aligned: aligned.clone(),
+            file_write: file_write.clone(),
+        };
+        writer.open_file(1, 0).unwrap();
+        let initial_offset = writer.file_off;
+        let payloads = vec![vec![b'a'; 32], vec![b'b'; 32 * 1024]];
+        let mut logical_bytes = 0;
+        for payload in &payloads {
+            let mut wb = WriteBatch::new();
+            wb.set_state(1, 1, 1, b"k", payload);
+            logical_bytes += wb.estimated_size() as u64;
+            let (_, offset, rotated) = writer.write_batch(&wb.into_vector(), false).unwrap();
+            assert!(!rotated);
+            assert_eq!(uncompressed.get(), logical_bytes);
+            assert_eq!(aligned.get(), offset - initial_offset);
+        }
+        assert!(uncompressed.get() > aligned.get());
+        assert_eq!(aligned.get(), 2 * 4096);
+        assert_eq!(file_write.get(), aligned.get() + 2 * 4096);
+
+        let mut decoded = Vec::new();
+        let mut reader = WalIterator::new(dir.path(), 1, cfg.epoch_rotate_len).unwrap();
+        reader
+            .iterate_write_batch(|wb| {
+                decoded.push(
+                    wb.get_peer(1)
+                        .unwrap()
+                        .states
+                        .get(&b"k"[..])
+                        .unwrap()
+                        .to_vec(),
+                );
+            })
+            .unwrap();
+        assert_eq!(decoded, payloads);
+    }
 
     #[test]
     fn test_dma_buffer() {

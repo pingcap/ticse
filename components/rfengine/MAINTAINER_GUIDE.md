@@ -1045,6 +1045,23 @@ or installs an independent WAL byte rate. Writer safety and epoch reuse rules
 remain unchanged. See the [StoreLimiter contract](../../doc/features/tenant-aware-store-limiter.md)
 for the single-budget composition and cold-start protection boundary.
 
+- `raft_engine_wal_write_bytes_total{writer,stage}`:
+  - Successful batch writes, split into `sync`, `async`, and `cli` writers.
+    Secondary synchronous writers share the `sync` series.
+  - `uncompressed` counts encoded peer-batch bytes before outer WAL compression.
+    `aligned` counts compressed/padded file-offset advance. `file_write` counts
+    bytes passed to the file write, including the EOF page that later batches
+    overwrite. WAL headers are excluded.
+  - These are software write bytes, not block-device bytes or a capacity estimate.
+    Compare like writer/stage scopes; do not mistake duplicated WAL copies for
+    additional application writes.
+- `raft_engine_rlog_write_bytes_total` and `raft_engine_rlog_write_files_total`:
+  - Count successfully written and synced rlog files, before MANIFEST publication.
+    Retried file writes count as work even if their epoch later fails.
+  - Combine their deltas with per-epoch compaction duration and published epochs
+    to distinguish changing compaction work from slow reclaim progress. An epoch
+    is not a fixed amount of logical or rlog data.
+  - These counters are observations only and do not feed admission control.
 - `raft_engine_pending_compaction_wals`:
   - Number of WAL epochs waiting for compaction.
   - Growth indicates compaction lag and potential throttling.

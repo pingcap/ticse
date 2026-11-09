@@ -16,7 +16,12 @@ use tikv_util::{
     worker::{Builder, Worker},
 };
 
-use crate::{RaftLogOp, Result, RlogCache, RlogHeader, raft_log_file_name, write_batch::PeerBatch};
+use crate::{
+    RaftLogOp, Result, RlogCache, RlogHeader,
+    metrics::{ENGINE_RLOG_WRITE_BYTES, ENGINE_RLOG_WRITE_FILES},
+    raft_log_file_name,
+    write_batch::PeerBatch,
+};
 
 const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
 
@@ -261,6 +266,10 @@ fn write_raft_log_file(
         file.sync_data()?;
     }
 
+    // Count completed durable file writes, not reclaimed WAL bytes. A failed
+    // epoch may retry already-written files and that work remains observable.
+    ENGINE_RLOG_WRITE_BYTES.inc_by(buf.len() as u64);
+    ENGINE_RLOG_WRITE_FILES.inc();
     let meta = RaftLogFile {
         first_index: first,
         last_index: last,
