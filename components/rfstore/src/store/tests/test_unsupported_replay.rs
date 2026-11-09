@@ -59,17 +59,15 @@ fn unknown_custom_control_entry() -> Entry {
     )
 }
 
-fn unsupported_admin_entry() -> Entry {
+fn unsupported_admin_entry(command: AdminCmdType) -> Entry {
     let mut request = RaftCmdRequest::default();
     request.mut_header().set_region_id(1);
     request
         .mut_header()
         .set_region_epoch(initial_region(1, 1, 1).get_region_epoch().clone());
-    request
-        .mut_admin_request()
-        .set_cmd_type(AdminCmdType::BatchSwitchWitness);
-    // This admin command is unsupported even without PRE_PROCESS. It must not
-    // be mistaken for the protocol-approved opaque business bypass.
+    request.mut_admin_request().set_cmd_type(command);
+    // These admin commands are unsupported even without PRE_PROCESS. They must
+    // not be mistaken for the protocol-approved opaque business bypass.
     request_entry(REPLAY_INDEX, request, ProposalContext::CONTROL)
 }
 
@@ -348,7 +346,19 @@ fn test_witness_reopen_unknown_custom_control_revalidates_from_c() {
 
 #[test]
 fn test_witness_reopen_unsupported_admin_revalidates_from_c() {
-    assert_unsupported_replay_stays_blocked(unsupported_admin_entry(), false);
+    assert_unsupported_replay_stays_blocked(
+        unsupported_admin_entry(AdminCmdType::BatchSwitchWitness),
+        false,
+    );
+}
+
+#[test]
+fn test_witness_reopen_uninterpreted_known_admin_revalidates_from_c() {
+    // `UpdateGcPeer` decodes in this build but has no epoch or apply semantics.
+    assert_unsupported_replay_stays_blocked(
+        unsupported_admin_entry(AdminCmdType::UpdateGcPeer),
+        false,
+    );
 }
 
 #[test]

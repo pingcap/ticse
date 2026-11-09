@@ -4,7 +4,8 @@
 //! owner window and unrelated Regions forever.
 //!
 //! The fixture seeds a retained log image, not a message authorized by today's
-//! selector: a future AdminRequest.cmd_type (255) is committed behind C. The
+//! selector: an admin command this binary decodes but cannot interpret
+//! (`UpdateGcPeer`) is committed behind C. The
 //! real owner controller reserves its physical bundle and persists its marker
 //! through the ordinary owner-state/IO path. No poison flag, cursor repair,
 //! owner cancellation, quota refund, or synthetic seal completion is used.
@@ -72,11 +73,12 @@ fn noop(index: u64) -> Entry {
 }
 
 fn unknown_control(region: &Region) -> Entry {
-    // AdminRequest field 1 is the enum discriminator. Rust-protobuf preserves
-    // an unrecognized enum value in UnknownFields, not as a known InvalidAdmin.
-    let admin: AdminRequest = protobuf::parse_from_bytes(&[0x08, 0xff, 0x01]).unwrap();
-    assert_eq!(admin.get_cmd_type(), AdminCmdType::InvalidAdmin);
-    assert!(admin.get_unknown_fields().iter().next().is_some());
+    // `UpdateGcPeer` is decoded by this build but has neither epoch semantics nor
+    // an apply arm, so it is a genuine control command whose behaviour this
+    // binary does not know. Wire values outside the enum are rejected by the
+    // decoder before they can reach a handler, so they cannot model this case.
+    let mut admin = AdminRequest::default();
+    admin.set_cmd_type(AdminCmdType::UpdateGcPeer);
     let mut request = RaftCmdRequest::default();
     request.mut_header().set_region_id(region.get_id());
     request

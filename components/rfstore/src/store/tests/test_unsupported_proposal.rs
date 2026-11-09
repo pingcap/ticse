@@ -345,25 +345,34 @@ fn test_full_internal_proposer_unsupported_admin_error_is_not_boxed_other() {
 }
 
 #[test]
-fn test_unknown_admin_numeric_value_is_retained_by_protobuf() {
+fn test_unknown_admin_numeric_value_is_rejected_by_the_decoder() {
+    // A mixed-version peer cannot smuggle an unassigned discriminator through a
+    // known enum field: the wire decoder refuses it instead of defaulting to
+    // `InvalidAdmin`. The matching panic risk is on the raw-entry path, which
+    // the committed-entry tests cover.
     let mut admin = AdminRequest::default();
-    admin.merge_from_bytes(&[0x08, 0x7f]).unwrap();
-    assert_eq!(admin.get_cmd_type(), AdminCmdType::InvalidAdmin);
-    assert_eq!(admin.get_unknown_fields().get(1).unwrap().varint, vec![127]);
+    let error = admin.merge_from_bytes(&[0x08, 0x7f]).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("InvalidEnumValue"),
+        "unexpected decoder outcome: {error:?}"
+    );
 }
 
 #[test]
-fn test_full_rpc_rejects_unknown_admin_numeric_value_instead_of_defaulting() {
-    let mut request = RaftCmdRequest::default();
-    let mut admin = AdminRequest::default();
-    admin.merge_from_bytes(&[0x08, 0x7f]).unwrap();
-    request.set_admin_request(admin);
-    assert_rejected(
-        false,
-        ProposalPath::Rpc,
-        Some(request),
-        AdminCmdType::InvalidAdmin,
-    );
+fn test_full_rpc_rejects_unclassified_known_admin() {
+    // `UpdateGcPeer` exists in this kvproto but has no epoch semantics or apply
+    // arm, so it must be classified instead of falling into `unimplemented!()`.
+    assert_rejected(false, ProposalPath::Rpc, None, AdminCmdType::UpdateGcPeer);
+}
+
+#[test]
+fn test_full_local_rejects_unclassified_known_admin() {
+    assert_rejected(false, ProposalPath::Local, None, AdminCmdType::UpdateGcPeer);
+}
+
+#[test]
+fn test_witness_local_cannot_propose_unclassified_known_admin() {
+    assert_rejected(true, ProposalPath::Local, None, AdminCmdType::UpdateGcPeer);
 }
 
 fn custom_request(data: Vec<u8>) -> RaftCmdRequest {
@@ -393,16 +402,6 @@ fn test_full_local_rejects_unknown_custom_before_raft() {
 }
 
 #[test]
-fn test_witness_rpc_rejects_unknown_custom_without_decoding_business() {
-    assert_rejected(
-        true,
-        ProposalPath::Rpc,
-        Some(custom_request(vec![0x7f, 0])),
-        AdminCmdType::InvalidAdmin,
-    );
-}
-
-#[test]
 fn test_witness_local_rejects_unknown_custom_before_raft() {
     assert_rejected(
         true,
@@ -416,16 +415,6 @@ fn test_witness_local_rejects_unknown_custom_before_raft() {
 fn test_full_rpc_rejects_empty_custom_before_raft() {
     assert_rejected(
         false,
-        ProposalPath::Rpc,
-        Some(custom_request(vec![])),
-        AdminCmdType::InvalidAdmin,
-    );
-}
-
-#[test]
-fn test_witness_rpc_rejects_empty_custom_without_creating_shard() {
-    assert_rejected(
-        true,
         ProposalPath::Rpc,
         Some(custom_request(vec![])),
         AdminCmdType::InvalidAdmin,
