@@ -1416,8 +1416,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_store_prepare_merge_wake_restores_regular_ticks() {
+    #[rstest::rstest]
+    #[case::prepare_merge(true)]
+    #[case::engine_change(false)]
+    fn test_store_proposal_wake_restores_regular_ticks(#[case] prepare_merge: bool) {
         use api_version::ApiV2;
         use kvproto::raft_cmdpb::{AdminCmdType, RaftCmdRequest};
         use tikv_util::codec::bytes::encode_bytes;
@@ -1440,25 +1442,38 @@ mod tests {
         let regular_segment = crc32c::crc32c(&1_u64.to_le_bytes()) as usize % PEER_SEGMENTS;
         let mut inboxes = Inboxes::new();
 
-        // PrepareMerge is delivered through the Store handler, outside PeerInbox.
-        // Even a rejected proposal wakes the peer before proposal validation.
-        let mut request = RaftCmdRequest::default();
-        request
-            .mut_admin_request()
-            .set_cmd_type(AdminCmdType::PrepareMerge);
-        StoreMsgHandler::new(&mut worker.store_fsm, &mut worker.ctx).handle_msg(
+        // Both Store proposal paths bypass PeerInbox. Even a rejected proposal
+        // wakes the peer before validation and must retire cold-only deadlines.
+        let deadline = StdInstant::now() + Duration::from_secs(60);
+        worker.cold_read_timeout_deadlines.insert(1, deadline);
+        worker.cold_leader_probe_deadlines.insert(1, deadline);
+        let msg = if prepare_merge {
+            let mut request = RaftCmdRequest::default();
+            request
+                .mut_admin_request()
+                .set_cmd_type(AdminCmdType::PrepareMerge);
             StoreMsg::PrepareMerge {
                 region_id: 1,
                 req: request,
                 callback: Callback::None,
-            },
-        );
+            }
+        } else {
+            StoreMsg::ProposeEngineChangeSet {
+                region_id: 1,
+                cs: kvenginepb::ChangeSet::default(),
+                expected_region_epoch: None,
+                callback: Callback::None,
+            }
+        };
+        StoreMsgHandler::new(&mut worker.store_fsm, &mut worker.ctx).handle_msg(msg);
         assert_eq!(
             peer.peer_fsm.lock().unwrap().peer.cold_state(),
             ColdPeerState::Regular
         );
         worker.apply_peer_tick_schedule_updates();
         assert!(worker.cold_region_ticker.is_empty());
+        assert!(worker.cold_read_timeout_deadlines.is_empty());
+        assert!(worker.cold_leader_probe_deadlines.is_empty());
         assert_eq!(
             worker.append_peer_ticks_for_segment(&mut inboxes, regular_segment),
             1
