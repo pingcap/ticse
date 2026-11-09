@@ -48,7 +48,7 @@ pub(crate) fn reject_upload(
     reason: &'static str,
     message: impl Into<String>,
 ) -> Response<Body> {
-    crate::metrics::UPLOAD_REJECTIONS
+    crate::metrics::UPLOAD_REJECTIONS_COUNTER_VEC
         .with_label_values(&[endpoint, reason])
         .inc();
     make_response(StatusCode::BAD_REQUEST, message.into())

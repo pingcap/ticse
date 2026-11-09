@@ -34,9 +34,9 @@ use tikv_util::{
     yatp_pool::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
         FairQueueAdmissionResult, FuturePool, KeyspaceFairnessLedger, KeyspaceFairnessRecorder,
-        KeyspaceInnerMetricsHandle, KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceQueuePolicy,
+        KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceMetricsKeyResolver, KeyspaceQueuePolicy,
         KeyspaceTaskObserver, PoolTicker, YatpDispatchContext, YatpKeyspaceFairQueue,
-        YatpPoolBuilder,
+        YatpPoolBuilder, keyspace_metrics_key_resolver,
     },
 };
 use tracker::{PoolTaskMetrics, TrackedFuture, with_tls_tracker};
@@ -283,7 +283,7 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
     fn finish(&self) {}
 }
 
-/// Read request types that can participate in fair global CPU admission.
+/// Task types that can participate in fair global CPU admission.
 ///
 /// The numeric values are stored in YATP task metadata and must remain stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,14 +296,30 @@ pub enum FairCpuTaskType {
     KvBatchGetCommand = 5,
     KvScan = 6,
     KvScanLock = 7,
+    RpcBatchCommandsStream = 8,
 }
 
 /// Optional scheduling behavior attached to one read-pool task.
-#[derive(Default)]
 pub struct ReadPoolTaskOptions {
     poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     fair_cpu_admission: Option<yatp_pool::FairCpuAdmissionMetadata>,
     poll_tracker_observer: Option<Box<dyn YatpPollEventTracker + Send>>,
+    tracked: bool,
+    fixed_level: bool,
+    track_task_count: bool,
+}
+
+impl Default for ReadPoolTaskOptions {
+    fn default() -> Self {
+        Self {
+            poll_cpu_recorder: None,
+            fair_cpu_admission: None,
+            poll_tracker_observer: None,
+            tracked: true,
+            fixed_level: false,
+            track_task_count: true,
+        }
+    }
 }
 
 impl ReadPoolTaskOptions {
@@ -335,6 +351,34 @@ impl ReadPoolTaskOptions {
         poll_tracker_observer: Box<dyn YatpPollEventTracker + Send>,
     ) -> Self {
         self.poll_tracker_observer = Some(poll_tracker_observer);
+        self
+    }
+
+    /// Disables request-tracker wrapping and per-poll tracker metrics for
+    /// tasks that are not tied to a single request, such as long-lived RPC
+    /// stream tasks.
+    pub fn without_tracker(mut self) -> Self {
+        self.tracked = false;
+        self
+    }
+
+    /// Pins the task at the queue level implied by its priority instead of
+    /// letting the multilevel queue demote it as its running time accumulates.
+    /// Only affects `Normal` priority; `High` and `Low` are always fixed.
+    /// Used by the unified YATP pool.
+    pub fn with_fixed_level(mut self) -> Self {
+        self.fixed_level = true;
+        self
+    }
+
+    /// Excludes a long-lived task from read-pool task admission and running
+    /// task accounting.
+    ///
+    /// The task still participates in keyspace fairness and fair CPU admission
+    /// when those features are enabled. Use this only for tasks that are not
+    /// part of the read workload.
+    pub fn without_task_limit(mut self) -> Self {
+        self.track_task_count = false;
         self
     }
 }
@@ -905,8 +949,14 @@ impl<F> ObserveReadPoolTaskFuture<F> {
     }
 
     #[inline]
-    fn set_keyspace_inner_metrics(&mut self, metrics: Option<Arc<KeyspaceInnerMetricsHandle>>) {
-        self.keyspace_inner_metrics = metrics.map(KeyspaceTaskObserver::new);
+    fn set_keyspace_inner_metrics(
+        &mut self,
+        metrics: Option<(Arc<KeyspaceMetrics>, u32, KeyspaceMetricsKeyResolver)>,
+    ) {
+        self.keyspace_inner_metrics =
+            metrics.map(|(keyspace_metrics, keyspace_id, resolve_key)| {
+                KeyspaceTaskObserver::new(keyspace_metrics, keyspace_id, resolve_key)
+            });
     }
 
     #[inline]
@@ -1087,7 +1137,12 @@ impl ReadPool {
                 fairness_use_wall_time: fairness_use_wall_time.clone(),
                 fairness_slice_precharge_us: fairness_slice_precharge_us.clone(),
                 fairness_max_time_slice_us: fairness_max_time_slice_us.clone(),
-                keyspace_metrics: keyspace_metrics.clone(),
+                keyspace_metrics: keyspace_metrics.as_ref().map(|metrics| {
+                    (
+                        metrics.clone(),
+                        keyspace_metrics_key_resolver(keyspace_fair_queue.clone()),
+                    )
+                }),
                 running_tasks: running_tasks.clone(),
                 running_threads: running_threads.clone(),
                 max_tasks: max_tasks.clone(),
@@ -1114,7 +1169,7 @@ pub enum ReadPoolHandle {
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
         fairness_max_time_slice_us: Arc<AtomicU64>,
-        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        keyspace_metrics: Option<(Arc<KeyspaceMetrics>, KeyspaceMetricsKeyResolver)>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
@@ -1159,6 +1214,9 @@ impl ReadPoolHandle {
             poll_cpu_recorder,
             fair_cpu_admission,
             poll_tracker_observer,
+            tracked,
+            fixed_level,
+            track_task_count,
         } = options;
         let mut f = ObserveReadPoolTaskFuture::new(f, keyspace_id);
         #[cfg(feature = "testexport")]
@@ -1178,7 +1236,11 @@ impl ReadPoolHandle {
                     CommandPri::Low => read_pool_low,
                 };
 
-                pool.spawn(f)?;
+                if tracked {
+                    pool.spawn(f)?;
+                } else {
+                    pool.spawn_gated_untracked(f)?;
+                }
             }
             ReadPoolHandle::Yatp {
                 pool_name,
@@ -1195,75 +1257,83 @@ impl ReadPoolHandle {
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
-                let keyspace_task_permit = match keyspace_task_limiter {
-                    Some(limiter) => Some(
-                        // Keyspace fairness replaces the old pool-global max
-                        // tasks admission check with this per-keyspace cap.
-                        // High-priority tasks bypass the per-keyspace cap check,
-                        // but still hold a permit so their occupancy backpressures
-                        // later normal-priority tasks from the same keyspace.
-                        limiter
-                            .try_acquire(keyspace_id, priority == CommandPri::High)
-                            .map_err(|KeyspaceTaskLimitError::Full| {
-                                // Rejection counters are never unregistered.
-                                // An active set changes members over time, so
-                                // its rejections are not labeled by keyspace.
-                                let reject_keyspace_id = keyspace_fair_queue
-                                    .as_ref()
-                                    .filter(|queue| !queue.has_active_set())
-                                    .map(|_| keyspace_id);
+                let keyspace_task_permit = if !track_task_count {
+                    None
+                } else {
+                    match keyspace_task_limiter {
+                        Some(limiter) => Some(
+                            // Keyspace fairness replaces the old pool-global max
+                            // tasks admission check with this per-keyspace cap.
+                            // High-priority tasks bypass the per-keyspace cap check,
+                            // but still hold a permit so their occupancy backpressures
+                            // later normal-priority tasks from the same keyspace.
+                            limiter
+                                .try_acquire(keyspace_id, priority == CommandPri::High)
+                                .map_err(|KeyspaceTaskLimitError::Full| {
+                                    // Rejection counters are never unregistered.
+                                    // An active set changes members over time, so
+                                    // its rejections are not labeled by keyspace.
+                                    let reject_keyspace_id = keyspace_fair_queue
+                                        .as_ref()
+                                        .filter(|queue| !queue.has_active_set())
+                                        .map(|_| keyspace_id);
+                                    record_read_pool_reject(
+                                        pool_name,
+                                        reject_keyspace_id,
+                                        READ_POOL_REJECT_REASON_KEYSPACE_FULL,
+                                    );
+                                    ReadPoolError::UnifiedReadPoolFull
+                                })?,
+                        ),
+                        None => {
+                            // Note that the running task number limit is not strict.
+                            // If several tasks are spawned at the same time while the running task
+                            // number is close to the limit, they may all pass this check and the
+                            // number of running tasks may exceed the limit.
+                            if priority != CommandPri::High
+                                && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
+                            {
                                 record_read_pool_reject(
                                     pool_name,
-                                    reject_keyspace_id,
-                                    READ_POOL_REJECT_REASON_KEYSPACE_FULL,
+                                    None,
+                                    READ_POOL_REJECT_REASON_GLOBAL_FULL,
                                 );
-                                ReadPoolError::UnifiedReadPoolFull
-                            })?,
-                    ),
-                    None => {
-                        // Note that the running task number limit is not strict.
-                        // If several tasks are spawned at the same time while the running task
-                        // number is close to the limit, they may all pass this check and the
-                        // number of running tasks may exceed the limit.
-                        if priority != CommandPri::High
-                            && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
-                        {
-                            record_read_pool_reject(
-                                pool_name,
-                                None,
-                                READ_POOL_REJECT_REASON_GLOBAL_FULL,
-                            );
-                            return Err(ReadPoolError::UnifiedReadPoolFull);
+                                return Err(ReadPoolError::UnifiedReadPoolFull);
+                            }
+                            None
                         }
-                        None
                     }
                 };
 
-                if let Some(keyspace_metrics) = keyspace_metrics.as_ref() {
+                if let Some((keyspace_metrics, resolve_key)) = keyspace_metrics.as_ref() {
                     // In active-set mode, long-tail keyspaces share one
                     // metrics target so label cardinality stays bounded.
-                    let metrics_key = match keyspace_fair_queue {
-                        Some(queue) => queue.metrics_key(keyspace_id),
-                        None => KeyspaceMetricsKey::Keyspace(keyspace_id),
-                    };
-                    f.set_keyspace_inner_metrics(Some(
-                        keyspace_metrics.get_keyspace_metrics(metrics_key),
-                    ));
+                    // The observer resolves the handle weakly on every poll so
+                    // an inactive stream does not pin its metrics series.
+                    f.set_keyspace_inner_metrics(Some((
+                        keyspace_metrics.clone(),
+                        keyspace_id,
+                        resolve_key.clone(),
+                    )));
                 }
-                running_tasks.inc();
+                if track_task_count {
+                    running_tasks.inc();
+                }
                 // With keyspace fairness enabled, this fixed level only affects
                 // multilevel ordering inside the selected keyspace. FIFO ignores it.
                 // `High` does not bypass virtual-time ordering across keyspaces.
                 let fixed_level = match priority {
                     CommandPri::High => Some(0),
-                    CommandPri::Normal => None,
+                    CommandPri::Normal => fixed_level.then_some(1),
                     CommandPri::Low => Some(2),
                 };
                 let mut extras = Extras::new_multilevel(task_id, fixed_level);
                 let fair_cpu_admission = if let Some(queue) = keyspace_fair_queue {
                     // only to enable request tracker metrics only if the yatp fairness enabled to
                     // reduce the regression for old path
-                    f.set_enable_req_tracker_metrics(true);
+                    if tracked {
+                        f.set_enable_req_tracker_metrics(true);
+                    }
                     f.set_fairness_recorder(
                         Some(queue.get_fairness_ledger()),
                         fairness_use_wall_time.load(Ordering::Relaxed),
@@ -1284,14 +1354,18 @@ impl ReadPoolHandle {
                     keyspace_id,
                     fair_cpu_admission,
                 );
-                let task_cell = TaskCell::new(
-                    TrackedFuture::new(async move {
-                        let _keyspace_task_permit = keyspace_task_permit;
-                        tikv_util::init_task_local(f).await;
+                let task_body = async move {
+                    let _keyspace_task_permit = keyspace_task_permit;
+                    tikv_util::init_task_local(f).await;
+                    if track_task_count {
                         running_tasks.dec();
-                    }),
-                    extras,
-                );
+                    }
+                };
+                let task_cell = if tracked {
+                    TaskCell::new(TrackedFuture::new(task_body), extras)
+                } else {
+                    TaskCell::new(TrackedFuture::new_untracked(task_body), extras)
+                };
                 remote.spawn(task_cell);
             }
         }
@@ -1396,6 +1470,29 @@ impl ReadPoolHandle {
         )
     }
 
+    /// Returns the per-keyspace metrics registry installed on the unified
+    /// YATP pool, if any.
+    pub fn keyspace_metrics(&self) -> Option<&Arc<KeyspaceMetrics>> {
+        match self {
+            ReadPoolHandle::Yatp {
+                keyspace_metrics, ..
+            } => keyspace_metrics.as_ref().map(|(metrics, _)| metrics),
+            _ => None,
+        }
+    }
+
+    /// Returns the metrics target of `keyspace_id`: the keyspace itself unless
+    /// the active set routes it into a shared lane.
+    pub fn keyspace_metrics_key(&self, keyspace_id: u32) -> KeyspaceMetricsKey {
+        match self {
+            ReadPoolHandle::Yatp {
+                keyspace_fair_queue: Some(queue),
+                ..
+            } => queue.metrics_key(keyspace_id),
+            _ => KeyspaceMetricsKey::Keyspace(keyspace_id),
+        }
+    }
+
     pub fn scale_pool_size(&mut self, max_thread_count: usize) {
         match self {
             ReadPoolHandle::FuturePools { .. } => {
@@ -1472,7 +1569,7 @@ impl ReadPoolHandle {
             ..
         } = self
         {
-            if let Some(metrics) = keyspace_metrics {
+            if let Some((metrics, _)) = keyspace_metrics {
                 metrics.clear_inactive_keyspace_metrics_if_needed();
             }
             if let Some(keyspace_fair_queue) = keyspace_fair_queue {
@@ -3173,7 +3270,7 @@ mod tests {
         thread::spawn(|| {
             use tikv_util::{
                 task_reschedule::{
-                    is_reschedule_context_active, reschedule_if_time_slice_exhausted,
+                    is_reschedule_context_active, reschedule_if_time_slice_exhausted_with_now,
                 },
                 time::LazyInstant,
             };
@@ -3183,19 +3280,19 @@ mod tests {
             let delegate = async {
                 assert!(is_reschedule_context_active());
                 let mut now = LazyInstant::default();
-                reschedule_if_time_slice_exhausted(&mut now).await;
+                reschedule_if_time_slice_exhausted_with_now(&mut now).await;
 
                 // The reschedule above returned Pending. Reaching this point
                 // requires a new outer poll with a fresh context.
                 assert!(is_reschedule_context_active());
                 let mut now = LazyInstant::default();
-                reschedule_if_time_slice_exhausted(&mut now).await;
+                reschedule_if_time_slice_exhausted_with_now(&mut now).await;
                 WakeOnce::default().await;
 
                 // An unrelated Pending boundary also gets a fresh context.
                 assert!(is_reschedule_context_active());
                 let mut now = LazyInstant::default();
-                reschedule_if_time_slice_exhausted(&mut now).await;
+                reschedule_if_time_slice_exhausted_with_now(&mut now).await;
             };
             let mut delegate = Box::pin(delegate);
             let wrapper_poll_count = poll_count.clone();
@@ -3273,7 +3370,9 @@ mod tests {
 
     #[test]
     fn test_configured_max_time_slice_reaches_the_polled_task() {
-        use tikv_util::{task_reschedule::reschedule_if_time_slice_exhausted, time::LazyInstant};
+        use tikv_util::{
+            task_reschedule::reschedule_if_time_slice_exhausted_with_now, time::LazyInstant,
+        };
 
         // A zero slice is exhausted as soon as the poll starts, and a slice
         // longer than this test's runtime never is. Asserting both directions
@@ -3284,7 +3383,7 @@ mod tests {
                 async move {
                     let mut now = LazyInstant::default();
                     assert_eq!(
-                        reschedule_if_time_slice_exhausted(&mut now).await,
+                        reschedule_if_time_slice_exhausted_with_now(&mut now).await,
                         expect_exhausted,
                     );
                 },
@@ -3851,9 +3950,11 @@ mod tests {
             }),
             1,
         );
-        future.set_keyspace_inner_metrics(Some(
-            metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1)),
-        ));
+        future.set_keyspace_inner_metrics(Some((
+            metrics.clone(),
+            1,
+            keyspace_metrics_key_resolver(None),
+        )));
         let mut future = Box::pin(future);
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -4237,6 +4338,24 @@ mod tests {
     }
 
     #[test]
+    fn test_fixed_level_option_is_opt_in() {
+        let options = ReadPoolTaskOptions::default();
+        assert!(!options.fixed_level);
+
+        let options = options.with_fixed_level();
+        assert!(options.fixed_level);
+    }
+
+    #[test]
+    fn test_task_limit_bypass_is_opt_in() {
+        let options = ReadPoolTaskOptions::default();
+        assert!(options.track_task_count);
+
+        let options = options.without_task_limit();
+        assert!(!options.track_task_count);
+    }
+
+    #[test]
     fn test_fair_cpu_task_type_ids_are_stable() {
         assert_eq!(FairCpuTaskType::DagSelect as u8, 1);
         assert_eq!(FairCpuTaskType::DagIndex as u8, 2);
@@ -4245,6 +4364,7 @@ mod tests {
         assert_eq!(FairCpuTaskType::KvBatchGetCommand as u8, 5);
         assert_eq!(FairCpuTaskType::KvScan as u8, 6);
         assert_eq!(FairCpuTaskType::KvScanLock as u8, 7);
+        assert_eq!(FairCpuTaskType::RpcBatchCommandsStream as u8, 8);
     }
 
     #[test]
