@@ -187,6 +187,7 @@ fn test_coprocessor() {
         };
         key_range.set_start([prefix.as_slice(), &start].concat());
         key_range.set_end([prefix.as_slice(), &end].concat());
+
         for ids in [vec![-1024], vec![-1024, 3], vec![4, -1024, 3]] {
             let columns = ids
                 .iter()
@@ -266,6 +267,23 @@ fn test_coprocessor() {
         key_range.set_start(start_key);
         key_range.set_end(end_key);
         req.set_ranges(vec![key_range.clone()].into());
+
+        // Malformed DAG requests must return an error through gRPC, and the
+        // normal request immediately afterwards must still succeed.
+        let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        for end_len in 0..prefix.len() {
+            let mut malformed_req = req.clone();
+            malformed_req.mut_ranges()[0].set_end(prefix[..end_len].to_vec());
+            let response = client.simple_cop_request(malformed_req);
+            assert!(
+                response
+                    .get_other_error()
+                    .contains("columnar scan range end is shorter than the keyspace prefix"),
+                "unexpected response: {:?}",
+                response
+            );
+        }
+
         let cop_resp = client.simple_cop_request(req.clone());
         let mut resp = tipb::SelectResponse::default();
         resp.merge_from_bytes(cop_resp.get_data()).unwrap();

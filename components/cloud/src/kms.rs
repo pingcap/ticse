@@ -9,6 +9,17 @@ use kvproto::encryptionpb::MasterKeyKms;
 
 use crate::error::{Error, KmsError, Result};
 
+/// Whether a KMS region can safely be used as a DNS label in an endpoint.
+pub fn is_valid_region(region: &str) -> bool {
+    region.len() <= 63
+        && region.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct Location {
     pub region: String,

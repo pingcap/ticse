@@ -299,6 +299,13 @@ Why:
 ### 6.3 Write Sequence And MemTable Switching
 
 - Write sequence updates after each WriteBatch.
+- Each memtable generation shares started/completed `SnapVersion` watermarks,
+  including wrappers derived by split or txn-file attachment. Publish start
+  before modifying any CF and completion after all changes. New generations
+  and private reconstructed memtables start at zero; immutable copies retain
+  their progress. Readers use the generation captured by their snapshot, and
+  validate started progress through write state, which acquires preceding
+  skiplist observations before comparing versions.
 - Memtable switch triggers when:
   - The current memtable exceeds `max_mem_table_size`.
   - A property requires a switch (for example, delete range overlap).
@@ -435,6 +442,9 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
+- Sample the published write sequence around `ShardData` acquisition and retry
+  if it changes. Otherwise a concurrent switch can pair an old sequence with a
+  new empty writable generation, whose zero watermark cannot reveal that write.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
 - `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
   scheduler while entering the DFS runtime for each poll. Otherwise preparation
@@ -620,22 +630,18 @@ Why:
 
 ### 9.4 Range Reuse
 
-- `Iterator::set_range` keeps the current cursor for a monotonic range only
-  when the writable memtable has no key of the iterator's CF in the new range.
-  Otherwise it seeks every source. The check borrows the skiplist for a fresh
-  lower-bound lookup of physical keys, including tombstones, without creating
-  an iterator or consulting the length counter.
-
-Why:
-
-- A snapshot shares its writable memtable with the apply thread. A key inserted
-  behind a source cursor, or after the cursor reached EOF, is invisible to a
-  reused cursor.
-- Scanners validate a new range's locks before positioning WRITE_CF. A lock
-  resolved after the previous range positioned the cursor passes validation,
-  while its committed record can be behind the reused cursor. The record is
-  inserted before the lock is removed (§6.1), so the check sees it.
-- Immutable sources never change, so reusing their cursors stays exact.
+- A monotonic `set_range` reuses cursors only when the captured memtable's
+  started version is no newer than the iterator's completed-write checkpoint.
+  Otherwise every source is sought again, including sources at EOF. No
+  separate writable-memtable probe is needed.
+- Sample completion **before** each full seek/rewind, and only advance the
+  checkpoint when all sources are repositioned. Sampling start, or sampling
+  completion after seeking, can certify an in-flight batch whose later writes
+  land behind a child cursor. `next` and bounds-only reuse cannot refresh it.
+- Range lock validation precedes the version check. WRITE_CF is inserted before
+  removing its lock (§6.1), so a resolve missed by validation has published its
+  start and forces a fresh seek. Private remote snapshots have no later writes
+  and retain cursor reuse even when their memtables contain data.
 
 ## 10. LSM Layout And File Types
 
@@ -1114,6 +1120,10 @@ Why:
 - `CompactionRequest::streamed_input_metas()` is the one list of streamed inputs. The
   worker gate, `open_inputs` and `estimated_peak_memory` all use it, so what
   the MemoryLimiter reserves and what compaction reads cannot disagree.
+- Metadata download batches run on the DFS runtime, like segment reads and
+  uploads, so shared HTTP connection drivers do not depend on busy compaction
+  threads. Metadata parsing stays on the compaction task, which retains admission
+  and memory guards while awaiting the batch.
 - Each read stream (one level's data blocks, its old-version data blocks, or
   one blob table) has one `PrefetchBuffer` whose cursor only moves forward.
   Its read-ahead follows how fast it is read: the deepest level of the
