@@ -669,6 +669,74 @@ fn test_uncommitted_unknown_tail_allows_only_sealed_recovery_handoff() {
 }
 
 #[test]
+fn test_quarantined_owner_is_rederived_after_restart() {
+    let mut fixture = Fixture::new(ACCEPTED);
+    let record = fixture.hold_owner(OwnerKind::Recovery);
+    let _outcome = fixture.attempt_unknown_ready();
+    fixture.assert_owner_evidence(&record);
+    assert_eq!(fixture.owner.phase(record.id()), Some(DrainPhase::Sealing));
+
+    // A restart loses the in-memory phase but must not lose the debt. The
+    // peer re-detects the same committed index from its retained log, so the
+    // quarantine has to be re-derivable from the durable marker alone.
+    let reloaded = StoreDrainOwner::load(fixture.raft()).unwrap();
+    let durable = reloaded.record().expect("durable owner survives restart");
+    assert_eq!(durable.id(), record.id());
+    assert_eq!(durable.accepted_through(), record.accepted_through());
+    assert_eq!(durable.io_used(), record.io_used());
+    assert_eq!(reloaded.phase(durable.id()), Some(DrainPhase::Active));
+    assert!(
+        !reloaded.logical_reclaim_ready(durable.id(), fixture.progress().0),
+        "a blocked Region still cannot satisfy the progress fence"
+    );
+    assert!(
+        reloaded
+            .freeze_for_quarantine(durable.id(), CONTROL, POISON)
+            .unwrap(),
+        "restart must re-enter quarantine for the same blocked index"
+    );
+    assert_eq!(reloaded.phase(durable.id()), Some(DrainPhase::Sealing));
+    assert!(
+        reloaded.record().is_some(),
+        "quarantine must not clear the owner"
+    );
+}
+
+#[test]
+fn test_failed_quarantine_seal_keeps_the_owner_held() {
+    let mut fixture = Fixture::new(ACCEPTED);
+    let record = fixture.hold_owner(OwnerKind::Recovery);
+    let _outcome = fixture.attempt_unknown_ready();
+    assert_eq!(fixture.owner.phase(record.id()), Some(DrainPhase::Sealing));
+
+    // Injecting a seal failure must leave the window held: no clear, no refund,
+    // and another Region still cannot select it.
+    let seal = fixture
+        .owner
+        .begin_frozen_seal(record.id(), fixture.raft())
+        .unwrap()
+        .expect("quarantined owner must start a physical seal");
+    fixture
+        .owner
+        .on_sealed(
+            seal.token,
+            Err(rfengine::Error::Other("injected seal failure".into())),
+        )
+        .expect_err("a failed seal must be reported");
+    assert_eq!(fixture.owner.phase(record.id()), Some(DrainPhase::Failed));
+    assert!(
+        fixture.owner.record().is_some(),
+        "failed seal must keep the owner"
+    );
+    assert_eq!(
+        fixture
+            .owner
+            .logical_reclaim_ready(record.id(), fixture.progress().0),
+        false
+    );
+}
+
+#[test]
 fn test_blocked_region_releases_the_worker_admission_slot() {
     let mut fixture = Fixture::new(ACCEPTED);
     let record = fixture.hold_owner(OwnerKind::Recovery);
