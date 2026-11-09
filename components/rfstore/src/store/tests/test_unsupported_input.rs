@@ -1,46 +1,11 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! Entry regression tests for unsupported admin commands and custom-log
-//! payloads.
+//! Helper panic probes and committed-entry boundary regressions.
 //!
-//! These pin the contract required for LogOnly peers: unsupported input must be
-//! rejected with a typed result at every entry point, and must never panic.
-//! A panic on the raft/apply thread takes down the whole Store, so the contract
-//! applies to Full peers as well as to W.
-//!
-//! Every test here is written against an existing entry point and asserts the
-//! *desired* behaviour, so it fails on the current implementation:
-//!
-//! - `admin_cmd_epoch_lookup` has `unimplemented!()` arms for
-//!   `AdminCmdType::BatchSwitchWitness` and for any future variant.
-//! - `CustomRaftLog::get_type` indexes `data[0]` and `From<u8>` panics on an
-//!   unknown tag.
-//! - `iterate_resolve_lock_entries` decodes inner tags through the same enum
-//!   and hits `unreachable!()` for a known type that is illegal in that
-//!   context, and it invokes the caller's callback per entry while decoding, so
-//!   an illegal tail is only discovered after a legal prefix already produced
-//!   effects.
-//!
-//! The helper/decoder slice is covered below together with the peer-level
-//! entry points: proposal checks, committed-entry preprocessing, the durable
-//! boundary, and the "existing `Rejected` results are not poison" guard.
-//!
-//! Covered here:
-//!
-//! - `admin_cmd_epoch_lookup` has `unimplemented!()` arms for
-//!   `AdminCmdType::BatchSwitchWitness` and for any future variant, reachable
-//!   from `Peer::propose_check_epoch` / `post_propose` on Full peers too.
-//! - `CustomRaftLog::get_type` indexes `data[0]` and `From<u8>` panics on an
-//!   unknown tag.
-//! - `iterate_resolve_lock_entries` decodes inner tags through the same enum
-//!   and hits `unreachable!()` for a known type that is illegal in that
-//!   context, and it invokes the caller's callback per entry while decoding, so
-//!   an illegal tail is only discovered after a legal prefix already produced
-//!   effects.
-//! - `PreprocessRef::preprocess_committed_entry` bumps `preprocessed_index`
-//!   before doing the work and `handle_raft_committed_entries` keeps going
-//!   after a failure, so an unprocessable entry neither blocks itself nor its
-//!   suffix.
+//! A committed entry with unknown control semantics must stop preprocessing
+//! before side effects and must not reach apply. Defined `Rejected` results
+//! retain their existing semantics. Helper probes alone do not establish typed
+//! proposal rejection or restart safety; those use separate peer-level tests.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -74,7 +39,7 @@ fn custom_log_payload(outer_type: u8, body: &[u8]) -> Vec<u8> {
 /// key bytes, then the commit ts (u64 LE).
 fn resolve_lock_commit_sub_entry(key: &[u8], commit_ts: u64) -> Vec<u8> {
     let mut buf = Vec::with_capacity(1 + 2 + key.len() + 8);
-    buf.push(2); // CustomRaftLogType::Commit
+    buf.push(CustomRaftLogType::Commit as u8);
     buf.extend_from_slice(&(key.len() as u16).to_le_bytes());
     buf.extend_from_slice(key);
     buf.extend_from_slice(&commit_ts.to_le_bytes());
@@ -127,10 +92,10 @@ fn test_truncated_custom_log_payload_is_rejected_without_panicking() {
     // A `ResolveLock` log whose single `Commit` sub-entry declares a key length
     // that runs past the payload.
     let mut body = Vec::new();
-    body.push(2); // CustomRaftLogType::Commit
+    body.push(CustomRaftLogType::Commit as u8);
     body.extend_from_slice(&16u16.to_le_bytes()); // key_len = 16, but only 3 bytes follow
     body.extend_from_slice(b"abc");
-    let data = custom_log_payload(8, &body); // CustomRaftLogType::ResolveLock
+    let data = custom_log_payload(CustomRaftLogType::ResolveLock as u8, &body);
     let result = catch_unwind(AssertUnwindSafe(|| {
         let log = CustomRaftLog::new_from_data(&data);
         log.iterate_resolve_lock(|_, _, _, _| {});
@@ -149,8 +114,8 @@ fn test_resolve_lock_rejects_known_but_illegal_inner_type_before_any_callback() 
     // observes any entry, otherwise metadata/topology effects from the prefix
     // are already published when the illegal tail is reported.
     let mut body = resolve_lock_commit_sub_entry(b"k1", 42);
-    body.push(7); // CustomRaftLogType::EngineMeta: known, illegal as a sub-entry
-    let data = custom_log_payload(8, &body); // CustomRaftLogType::ResolveLock
+    body.push(CustomRaftLogType::EngineMeta as u8); // Known, but illegal here.
+    let data = custom_log_payload(CustomRaftLogType::ResolveLock as u8, &body);
 
     let mut observed = 0usize;
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -159,14 +124,10 @@ fn test_resolve_lock_rejects_known_but_illegal_inner_type_before_any_callback() 
     }));
 
     assert!(
-        result.is_ok(),
-        "a known-but-illegal inner resolve-lock type must be rejected instead \
-         of panicking"
-    );
-    assert_eq!(
-        observed, 0,
-        "no resolve-lock entry may be published before the whole payload is \
-         validated"
+        result.is_ok() && observed == 0,
+        "invalid resolve-lock tail: panicked={}, published_callbacks={observed}; \
+         validation must reject before any callback",
+        result.is_err(),
     );
 }
 
@@ -188,6 +149,19 @@ fn peer_fixture(local_is_witness: bool) -> (Engines, PeerFsm, RaftContext, TempD
 
     let mut batch = rfengine::WriteBatch::new();
     write_peer_state(&mut batch, 1, &region, PeerState::Normal, None);
+    if local_is_witness {
+        // The generic bootstrap helper creates a Full Shard. W fixtures must
+        // start without it and with an explicit durable control cursor.
+        engines.kv.remove_shard(region.get_id());
+        batch.set_state(
+            1,
+            region.get_id(),
+            0,
+            rfengine::WITNESS_APPLY_STATE_KEY,
+            &RaftApplyState::default().marshal(),
+        );
+        assert!(engines.kv.get_shard(region.get_id()).is_none());
+    }
     engines.raft.write(batch).unwrap();
 
     let mut fsm = PeerFsm::create(
@@ -201,7 +175,13 @@ fn peer_fixture(local_is_witness: bool) -> (Engines, PeerFsm, RaftContext, TempD
     fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
     fsm.peer.raft_group.raft.leader_id = 1;
     fsm.peer.raft_group.raft.term = RAFT_INIT_LOG_TERM + 1;
-    let context = new_test_raft_ctx(engines.clone(), None);
+    let mut context = new_test_raft_ctx(engines.clone(), None);
+    context.global.store.set_id(1);
+    context
+        .global
+        .readers
+        .pin()
+        .insert(region.get_id(), ReadDelegate::from_peer(&fsm.peer));
     (engines, fsm, context, directory)
 }
 
@@ -237,6 +217,19 @@ fn unknown_tag_custom_entry(region: &metapb::Region, index: u64) -> Entry {
     custom_entry(region, index, vec![0x7f, 0])
 }
 
+fn queued_apply_indices(context: &RaftContext) -> Vec<u64> {
+    context
+        .apply_msgs
+        .msgs
+        .iter()
+        .filter_map(|msg| match msg {
+            ApplyMsg::Apply { apply, .. } => Some(apply.entries.iter().map(|entry| entry.index)),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
 #[test]
 fn test_committed_batch_stops_before_unprocessable_entry() {
     // [noop(6), unknown-tag(7), noop(8)]: the already-successful prefix may
@@ -259,12 +252,13 @@ fn test_committed_batch_stops_before_unprocessable_entry() {
         "an unprocessable committed entry must be rejected instead of panicking"
     );
     assert_eq!(
-        fsm.peer.preprocessed_index, 6,
-        "preprocessing must stop before the unprocessable entry"
-    );
-    assert_eq!(
-        fsm.peer.last_applying_idx, 6,
-        "no entry at or after the unprocessable index may be handed to apply"
+        (
+            fsm.peer.preprocessed_index,
+            fsm.peer.last_applying_idx,
+            queued_apply_indices(&context)
+        ),
+        (6, 6, vec![6]),
+        "preprocessing and the actual apply queue must stop before index 7"
     );
 }
 
@@ -283,12 +277,13 @@ fn test_witness_committed_batch_stops_before_unprocessable_entry() {
         "an unprocessable committed entry must be rejected instead of panicking"
     );
     assert_eq!(
-        fsm.peer.preprocessed_index, 6,
-        "W preprocessing must stop before the unprocessable entry"
-    );
-    assert_eq!(
-        fsm.peer.last_applying_idx, 6,
-        "W must not hand the unprocessable entry or its suffix to apply"
+        (
+            fsm.peer.preprocessed_index,
+            fsm.peer.last_applying_idx,
+            queued_apply_indices(&context)
+        ),
+        (6, 6, vec![6]),
+        "W preprocessing and the actual apply queue must stop before index 7"
     );
     assert!(
         engines.kv.get_shard(1).is_none(),
@@ -334,5 +329,230 @@ fn test_duplicated_entry_keeps_existing_rejected_semantics() {
     assert_eq!(
         fsm.peer.preprocessed_index, 6,
         "a duplicated entry must not block the following entry"
+    );
+}
+
+fn property_entry(region: &metapb::Region, index: u64, version: u64) -> Entry {
+    let mut change = kvengine::new_change_set(region.get_id(), version);
+    change.set_property_key("unsupported-input-probe".to_owned());
+    change.set_property_value(index.to_le_bytes().to_vec());
+    let mut builder = CustomBuilder::new();
+    builder.set_change_set(&change);
+    custom_entry(region, index, builder.build().get_data().to_vec())
+}
+
+fn assert_metadata_prefix(local_is_witness: bool) {
+    let (engines, mut fsm, mut context, _directory) = peer_fixture(local_is_witness);
+    let region = fsm.peer.region().clone();
+    let version = region.get_region_epoch().get_version();
+    let entries = vec![
+        property_entry(&region, 6, version),
+        unknown_tag_custom_entry(&region, 7),
+        property_entry(&region, 8, version),
+    ];
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        fsm.peer
+            .handle_raft_committed_entries(&mut context, entries, None);
+    }));
+    assert!(
+        result.is_ok(),
+        "unknown committed control must block without a panic"
+    );
+    let prepared: Vec<_> = context
+        .apply_msgs
+        .msgs
+        .iter()
+        .filter_map(|msg| match msg {
+            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.get_sequence()),
+            _ => None,
+        })
+        .collect();
+    let expected_prepared = if local_is_witness { vec![] } else { vec![6] };
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    assert_eq!(
+        (meta.seq, queued_apply_indices(&context), prepared),
+        (6, vec![6], expected_prepared),
+        "entry 8 must not mutate metadata or schedule preparation before apply sees the error"
+    );
+    let snapshot = meta.to_change_set();
+    assert_eq!(
+        kvengine::get_shard_property(
+            "unsupported-input-probe",
+            snapshot.get_snapshot().get_properties()
+        ),
+        Some(6u64.to_le_bytes().to_vec()),
+    );
+    if local_is_witness {
+        assert!(engines.kv.get_shard(region.get_id()).is_none());
+    }
+}
+
+#[test]
+fn test_full_unknown_control_blocks_suffix_metadata_and_preparation() {
+    assert_metadata_prefix(false);
+}
+
+#[test]
+fn test_witness_unknown_control_blocks_suffix_metadata_without_data_preparation() {
+    assert_metadata_prefix(true);
+}
+
+#[test]
+fn test_epoch_rejected_change_set_does_not_block_following_entry() {
+    for local_is_witness in [false, true] {
+        let (_engines, mut fsm, mut context, _directory) = peer_fixture(local_is_witness);
+        let before = fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal();
+        let region = fsm.peer.region();
+        let rejected = property_entry(region, 6, region.get_region_epoch().get_version() + 1);
+        fsm.peer
+            .handle_raft_committed_entries(&mut context, vec![rejected, noop_entry(7)], None);
+        assert_eq!(
+            (
+                fsm.peer.preprocessed_index,
+                fsm.peer.last_applying_idx,
+                queued_apply_indices(&context)
+            ),
+            (7, 7, vec![6, 7]),
+            "a defined EpochNotMatch result is not unprocessable control semantics"
+        );
+        assert_eq!(
+            fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal(),
+            before
+        );
+    }
+}
+
+fn persist_committed_entries(engines: &Engines, fsm: &mut PeerFsm, entries: &[Entry]) {
+    let mut batch = rfengine::WriteBatch::new();
+    for entry in entries {
+        batch.append_raft_log(fsm.peer_id(), fsm.region_id(), 0, entry);
+    }
+    let last = entries.last().unwrap();
+    let mut state = fsm.peer.get_store().raft_state;
+    state.term = last.term;
+    state.commit = last.index;
+    state.last_index = last.index;
+    batch.set_state(
+        fsm.peer_id(),
+        fsm.region_id(),
+        0,
+        &rfengine::raft_state_key(fsm.peer.region().get_region_epoch().get_version()),
+        &state.marshal(),
+    );
+    engines.raft.write(batch).unwrap();
+    fsm.peer.raft_group.raft.raft_log.append(entries);
+    fsm.peer.raft_group.raft.raft_log.committed = last.index;
+    fsm.peer.raft_group.raft.raft_log.persisted = last.index;
+    fsm.peer.mut_store().raft_state = state;
+}
+
+fn apply_result(peer_id: u64, index: u64) -> MsgApplyResult {
+    MsgApplyResult {
+        peer_id,
+        results: Default::default(),
+        apply_state: RaftApplyState::new(index, RAFT_INIT_LOG_TERM + 1),
+        metrics: Default::default(),
+        bucket_stat: None,
+        encryption_paused_index: None,
+    }
+}
+
+fn deliver_apply_result(fsm: &mut PeerFsm, context: &mut RaftContext, result: MsgApplyResult) {
+    PeerMsgHandler::new(fsm, context)
+        .handle_msgs(&mut vec![Box::new(PeerMsg::ApplyResult(result))]);
+}
+
+#[test]
+fn test_witness_inflight_successful_prefix_can_persist_after_unknown_control() {
+    let (engines, mut fsm, mut context, _directory) = peer_fixture(true);
+    let entries = vec![
+        noop_entry(6),
+        unknown_tag_custom_entry(fsm.peer.region(), 7),
+        noop_entry(8),
+    ];
+    persist_committed_entries(&engines, &mut fsm, &entries);
+
+    // Entry 6 is already in flight when the next batch discovers P=7.
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, entries[..1].to_vec(), None);
+    assert_eq!(queued_apply_indices(&context), vec![6]);
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, entries[1..].to_vec(), None);
+    let peer_id = fsm.peer_id();
+    deliver_apply_result(&mut fsm, &mut context, apply_result(peer_id, 6));
+    engines
+        .raft
+        .write(std::mem::take(&mut context.raft_wb))
+        .unwrap();
+    assert_eq!(
+        load_witness_apply_state(&engines.raft, peer_id).unwrap(),
+        Some(RaftApplyState::new(6, RAFT_INIT_LOG_TERM + 1))
+    );
+    assert_eq!(fsm.peer.get_store().applied_index(), 6);
+    assert_eq!(
+        queued_apply_indices(&context),
+        vec![6],
+        "P and its suffix must never enter apply"
+    );
+    assert!(engines.kv.get_shard(fsm.region_id()).is_none());
+}
+
+#[test]
+fn test_witness_post_apply_rejects_results_crossing_unknown_control() {
+    let (engines, mut fsm, mut context, _directory) = peer_fixture(true);
+    let entries = vec![
+        noop_entry(6),
+        unknown_tag_custom_entry(fsm.peer.region(), 7),
+        noop_entry(8),
+    ];
+    persist_committed_entries(&engines, &mut fsm, &entries);
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, entries, None);
+    let peer_id = fsm.peer_id();
+    deliver_apply_result(&mut fsm, &mut context, apply_result(peer_id, 6));
+    engines
+        .raft
+        .write(std::mem::take(&mut context.raft_wb))
+        .unwrap();
+
+    // A defensive result-side fence is required as well as the dispatch fence.
+    // Do not clamp index 8 while retaining its term or other execution effects.
+    deliver_apply_result(&mut fsm, &mut context, apply_result(peer_id, 8));
+    engines
+        .raft
+        .write(std::mem::take(&mut context.raft_wb))
+        .unwrap();
+    assert_eq!(
+        load_witness_apply_state(&engines.raft, peer_id).unwrap(),
+        Some(RaftApplyState::new(6, RAFT_INIT_LOG_TERM + 1))
+    );
+    assert_eq!(fsm.peer.raft_group.raft.raft_log.applied, 6);
+}
+
+#[test]
+fn test_witness_ignores_old_peer_apply_result_before_advancing_prefix() {
+    let (engines, mut fsm, mut context, _directory) = peer_fixture(true);
+    let entries = vec![
+        noop_entry(6),
+        unknown_tag_custom_entry(fsm.peer.region(), 7),
+    ];
+    persist_committed_entries(&engines, &mut fsm, &entries);
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, entries, None);
+    let peer_id = fsm.peer_id();
+    deliver_apply_result(&mut fsm, &mut context, apply_result(peer_id + 100, 6));
+    assert_eq!(fsm.peer.get_store().applied_index(), RAFT_INIT_LOG_INDEX);
+    assert_eq!(
+        load_witness_apply_state(&engines.raft, peer_id).unwrap(),
+        Some(RaftApplyState::default())
+    );
+    deliver_apply_result(&mut fsm, &mut context, apply_result(peer_id, 6));
+    engines
+        .raft
+        .write(std::mem::take(&mut context.raft_wb))
+        .unwrap();
+    assert_eq!(
+        load_witness_apply_state(&engines.raft, peer_id).unwrap(),
+        Some(RaftApplyState::new(6, RAFT_INIT_LOG_TERM + 1))
     );
 }

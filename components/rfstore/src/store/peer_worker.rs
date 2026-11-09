@@ -3644,6 +3644,10 @@ fn rebuild_cold_deadline_heap_if_needed(
 }
 
 #[cfg(test)]
+#[path = "tests/test_witness_poison_owner.rs"]
+mod test_witness_poison_owner;
+
+#[cfg(test)]
 mod tests {
     use std::sync::{atomic::AtomicBool, mpsc::sync_channel};
 

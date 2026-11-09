@@ -7797,3 +7797,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/test_witness_control.rs"]
 mod witness_control_tests;
+
+#[cfg(test)]
+#[path = "tests/test_unsupported_proposal.rs"]
+mod unsupported_proposal_tests;
