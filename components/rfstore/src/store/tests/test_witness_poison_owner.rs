@@ -288,11 +288,25 @@ impl Fixture {
 
     fn persist_pending(&mut self) {
         persist_states(&mut self.worker.ctx, &self.worker.io_sender);
+        let engine = self.worker.ctx.global.engines.raft.clone();
         while let Ok(task) = self.io_worker.receiver.try_recv() {
-            let Some(IoWorkerTask::IoTask(task)) = task else {
-                panic!("fixture expected an ordinary, fully prepared IO task");
-            };
-            self.io_worker.handle_tasks(vec![task]);
+            match task {
+                Some(IoWorkerTask::IoTask(task)) => self.io_worker.handle_tasks(vec![task]),
+                // The production loop starts the seal and acknowledges ordered
+                // barriers; a synchronous fixture must do the same instead of
+                // dropping control messages.
+                Some(IoWorkerTask::SealWitnessOwner { owner_id }) => {
+                    let owner = self.owner.clone();
+                    self.io_worker
+                        .witness_reclaimer
+                        .start_active_seal(owner_id, &owner, &engine)
+                        .unwrap();
+                }
+                Some(IoWorkerTask::Barrier { completion }) => {
+                    let _ = completion.try_send(());
+                }
+                _ => {}
+            }
         }
     }
 
