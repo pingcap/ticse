@@ -1310,13 +1310,13 @@ mod tests {
 
     fn new_test_worker_with_region(region: &metapb::Region) -> (RaftWorker, PeerStates, TempDir) {
         use crate::store::tests::{
-            new_test_engines_with_options, new_test_peer_fsm, new_test_raft_ctx,
+            new_test_engines_with_region, new_test_peer_fsm, new_test_raft_ctx,
         };
 
         tikv_util::thread_group::set_properties(Some(
             tikv_util::thread_group::GroupProperties::default(),
         ));
-        let (engines, tmp_dir) = new_test_engines_with_options(region, |_| {});
+        let (engines, tmp_dir) = new_test_engines_with_region(region);
         let fsm = new_test_peer_fsm(engines.clone(), region).unwrap();
         let peer = PeerStates::new(Applier::new_from_peer(&fsm), fsm);
         let mut ctx = new_test_raft_ctx(engines, None);
