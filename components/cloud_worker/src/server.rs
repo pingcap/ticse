@@ -1203,8 +1203,11 @@ async fn handle_remote_coprocessor_internal(
             // IA exhaustion aborts execution with MemoryQuotaExceeded; legacy
             // strict-file-quota errors arrive as Other(String). Both return
             // HTTP 503 for remote_dispatcher to retry with backoff.
-            if matches!(err, tikv::coprocessor::Error::MemoryQuotaExceeded)
-                || is_strict_file_memory_quota_err(&err)
+            if matches!(
+                err,
+                tikv::coprocessor::Error::MemoryQuotaExceeded
+                    | tikv::coprocessor::Error::CopMemoryLimitExceeded(_)
+            ) || is_strict_file_memory_quota_err(&err)
             {
                 warn!("remote coprocessor hit memory quota limit";
                     "tag" => &tag,

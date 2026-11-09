@@ -14,6 +14,25 @@ use crate::{
     },
 };
 
+/// The coprocessor memory limit that caused a request to be rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopMemoryLimit {
+    GlobalThreshold,
+    KeyspaceFairShare,
+    RequestQuota,
+}
+
+impl CopMemoryLimit {
+    /// Returns the stable Prometheus label for this limit.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GlobalThreshold => "global_threshold",
+            Self::KeyspaceFairShare => "keyspace_fair_share",
+            Self::RequestQuota => "request_quota",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Error)]
 pub enum Error {
     #[error("Region error (will back off and retry) {0:?}")]
@@ -45,6 +64,9 @@ pub enum Error {
 
     #[error("Coprocessor task canceled due to exceeding memory quota")]
     MemoryQuotaExceeded,
+
+    #[error("Coprocessor task canceled due to exceeding memory quota")]
+    CopMemoryLimitExceeded(CopMemoryLimit),
 
     #[error("{0}")]
     Other(String),
@@ -146,6 +168,17 @@ impl From<MemoryQuotaExceeded> for Error {
     }
 }
 
+impl Error {
+    /// Returns the stable limit label used for request-error metrics.
+    pub fn cop_memory_limit_label(&self) -> &'static str {
+        match self {
+            Self::CopMemoryLimitExceeded(limit) => limit.as_str(),
+            Self::MemoryQuotaExceeded => "execution_memory_limit",
+            _ => "none",
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl ErrorCodeExt for Error {
@@ -163,6 +196,7 @@ impl ErrorCodeExt for Error {
             Error::InvalidMaxTsUpdate(_) => error_code::coprocessor::INVALID_MAX_TS_UPDATE,
             Error::CpuThrottled(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
             Error::MemoryQuotaExceeded => error_code::coprocessor::MEMORY_QUOTA_EXCEEDED,
+            Error::CopMemoryLimitExceeded(_) => error_code::coprocessor::MEMORY_QUOTA_EXCEEDED,
             Error::Other(_) => error_code::UNKNOWN,
         }
     }

@@ -67,7 +67,7 @@ use txn_types::TsSet;
 
 pub use self::{
     endpoint::Endpoint,
-    error::{Error, Result},
+    error::{CopMemoryLimit, Error, Result},
 };
 use crate::storage::{Statistics, mvcc::TimeStamp};
 

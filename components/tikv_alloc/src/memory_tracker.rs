@@ -87,6 +87,7 @@ pub struct CopRequestMemoryTracker {
     current_bytes: AtomicU64,
     peak_bytes: AtomicU64,
     memory_limit_bytes: AtomicU64,
+    keyspace_id: Option<u32>,
     current_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
     peak_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
     keyspace_tracker: Option<Arc<CopKeyspaceMemoryTracker>>,
@@ -94,7 +95,7 @@ pub struct CopRequestMemoryTracker {
 
 impl CopRequestMemoryTracker {
     /// Creates a request tracker whose charges also update its keyspace total.
-    pub fn for_keyspace(keyspace_tracker: Arc<CopKeyspaceMemoryTracker>) -> Self {
+    pub fn for_keyspace(keyspace_tracker: Arc<CopKeyspaceMemoryTracker>, keyspace_id: u32) -> Self {
         keyspace_tracker
             .active_requests
             .fetch_add(1, Ordering::Relaxed);
@@ -102,6 +103,7 @@ impl CopRequestMemoryTracker {
             current_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
             memory_limit_bytes: AtomicU64::new(0),
+            keyspace_id: Some(keyspace_id),
             current_bytes_by_category: std::array::from_fn(|_| AtomicU64::new(0)),
             peak_bytes_by_category: std::array::from_fn(|_| AtomicU64::new(0)),
             keyspace_tracker: Some(keyspace_tracker),
@@ -127,6 +129,11 @@ impl CopRequestMemoryTracker {
     /// metrics.
     pub fn memory_limit_bytes(&self) -> u64 {
         self.memory_limit_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the owning keyspace ID, if this tracker was created for one.
+    pub fn keyspace_id(&self) -> Option<u32> {
+        self.keyspace_id
     }
 
     /// Returns the current estimated bytes held by this request category.
@@ -302,9 +309,10 @@ mod tests {
     #[test]
     fn remote_dispatch_charge_updates_request_and_keyspace_until_drop() {
         let keyspace_tracker = Arc::new(CopKeyspaceMemoryTracker::default());
-        let request_tracker = Arc::new(CopRequestMemoryTracker::for_keyspace(Arc::clone(
-            &keyspace_tracker,
-        )));
+        let request_tracker = Arc::new(CopRequestMemoryTracker::for_keyspace(
+            Arc::clone(&keyspace_tracker),
+            7,
+        ));
         let global_tracker = Arc::new(MemoryTracker::for_cop_request_category(
             CopRequestMemoryCategory::RemoteDispatch,
         ));

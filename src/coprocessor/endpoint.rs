@@ -142,12 +142,19 @@ fn check_coprocessor_memory_reject_threshold(
     keyspace_id: u32,
     memory_admission: &CopMemoryAdmission,
 ) -> Result<()> {
-    if coprocessor_memory_threshold_exceeded(enabled, tracked_bytes, quota_capacity, threshold)
-        && (!memory_admission.keyspace_fairness_enabled()
-            || memory_admission
-                .rejects_keyspace(keyspace_id, (quota_capacity as f64 * threshold) as u64))
-    {
-        return Err(Error::MemoryQuotaExceeded);
+    if coprocessor_memory_threshold_exceeded(enabled, tracked_bytes, quota_capacity, threshold) {
+        if !memory_admission.keyspace_fairness_enabled() {
+            return Err(Error::CopMemoryLimitExceeded(
+                super::error::CopMemoryLimit::GlobalThreshold,
+            ));
+        }
+        if memory_admission
+            .rejects_keyspace(keyspace_id, (quota_capacity as f64 * threshold) as u64)
+        {
+            return Err(Error::CopMemoryLimitExceeded(
+                super::error::CopMemoryLimit::KeyspaceFairShare,
+            ));
+        }
     }
     Ok(())
 }
@@ -2647,7 +2654,10 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard
             .lock()
             .unwrap()
-            .alloc(request_memory_quota_bytes)?;
+            .alloc(request_memory_quota_bytes)
+            .map_err(|_| {
+                Error::CopMemoryLimitExceeded(super::error::CopMemoryLimit::RequestQuota)
+            })?;
         let fut = future.map(move |_| {
             // Release the remaining quota after handle completed. Local requests
             // may already have refunded the remote-dispatch extra portion.
@@ -3316,6 +3326,7 @@ pub async fn prefetch_ia_remote_segments(
 
 macro_rules! make_error_response_common {
     ($resp:expr, $tag:expr, $e:expr, $keyspace_id:expr) => {{
+        let cop_memory_limit = $e.cop_memory_limit_label();
         match $e {
             Error::Region(e) => {
                 $tag = storage::get_tag_from_header(&e);
@@ -3372,7 +3383,7 @@ macro_rules! make_error_response_common {
                 ));
                 $resp.set_region_error(errorpb);
             }
-            Error::MemoryQuotaExceeded => {
+            Error::MemoryQuotaExceeded | Error::CopMemoryLimitExceeded(_) => {
                 $tag = "memory_quota_exceeded";
                 let reason = $e.to_string();
                 let mut errorpb = errorpb::Error::default();
@@ -3391,7 +3402,7 @@ macro_rules! make_error_response_common {
                 $resp.set_other_error($e.to_string());
             }
         };
-        inc_cop_request_error($tag, $keyspace_id);
+        inc_cop_request_error($tag, $keyspace_id, cop_memory_limit);
     }};
 }
 
@@ -3430,6 +3441,7 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
     );
     let mut resp = coppb::DelegateResponse::default();
     let tag;
+    let cop_memory_limit = e.cop_memory_limit_label();
     match e {
         Error::Region(e) => {
             tag = storage::get_tag_from_header(&e);
@@ -3485,7 +3497,7 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             tag = "invalid_max_ts_update";
             resp.set_other_error(e.to_string());
         }
-        Error::MemoryQuotaExceeded => {
+        Error::MemoryQuotaExceeded | Error::CopMemoryLimitExceeded(_) => {
             tag = "memory_quota_exceeded";
             let reason = e.to_string();
             let mut errorpb = errorpb::Error::default();
@@ -3497,7 +3509,7 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             resp.set_region_error(errorpb);
         }
     };
-    inc_cop_request_error(tag, None);
+    inc_cop_request_error(tag, None, cop_memory_limit);
     resp
 }
 
@@ -9563,7 +9575,9 @@ mod tests {
                 1,
                 &CopMemoryAdmission::new(false, Arc::new(MemoryQuota::new(1_000)), 0.95),
             ),
-            Err(Error::MemoryQuotaExceeded)
+            Err(Error::CopMemoryLimitExceeded(
+                super::error::CopMemoryLimit::GlobalThreshold
+            ))
         ));
     }
 
@@ -9753,8 +9767,13 @@ mod tests {
         }));
         assert!(res.is_err(), "{:?}", res);
         assert!(
-            matches!(res, Err(Error::MemoryQuotaExceeded)),
-            "expected MemoryQuotaExceeded, got {:?}",
+            matches!(
+                res,
+                Err(Error::CopMemoryLimitExceeded(
+                    super::error::CopMemoryLimit::RequestQuota
+                ))
+            ),
+            "expected request quota rejection, got {:?}",
             res
         );
         assert!(
@@ -9792,8 +9811,13 @@ mod tests {
         let r = ParseCopRequestResult::default_for_test(handler_builder);
         let res = copr.handle_stream_request(r);
         assert!(
-            matches!(res, Err(Error::MemoryQuotaExceeded)),
-            "stream admission should reject with MemoryQuotaExceeded, got {:?}",
+            matches!(
+                res,
+                Err(Error::CopMemoryLimitExceeded(
+                    super::error::CopMemoryLimit::RequestQuota
+                ))
+            ),
+            "stream admission should reject request quota, got {:?}",
             res.err()
         );
         assert_eq!(copr.memory_quota.in_use(), 0);

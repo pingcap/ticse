@@ -1,7 +1,12 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cell::RefCell, mem, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::HashMap as StdHashMap,
+    mem,
+    sync::{Arc, Mutex, Weak},
+};
 
 use collections::HashMap;
 use kvproto::pdpb::QueryKind;
@@ -10,6 +15,7 @@ use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
 use raftstore::store::{ReadStats, is_load_based_split_enabled, util::build_key_range};
+use tikv_alloc::CopKeyspaceMemoryTracker;
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -107,6 +113,8 @@ pub(crate) fn is_user_read_req(req_tag: ReqTag) -> bool {
 }
 
 lazy_static! {
+    static ref COPR_KEYSPACE_MEMORY_TRACKERS: Mutex<StdHashMap<u32, Vec<Weak<CopKeyspaceMemoryTracker>>>> =
+        Mutex::new(StdHashMap::new());
     /// Current estimated dispatcher-owned memory held by TiKV remote Cop requests.
     pub static ref COPR_REMOTE_DISPATCH_MEMORY: Arc<tikv_alloc::MemoryTracker> = Arc::new(
         tikv_alloc::MemoryTracker::for_cop_request_category(
@@ -151,8 +159,8 @@ lazy_static! {
         auto_flush_from!(COPR_REQ_HANDLER_BUILD_TIME, CoprReqHistogram);
     pub static ref COPR_REQ_ERROR: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_request_error",
-        "Total number of push down request errors by reason and keyspace.",
-        &["reason", "keyspace"]
+        "Total number of push down request errors by reason, keyspace, and memory limit source.",
+        &["reason", "keyspace", "limit"]
     )
     .unwrap();
     pub static ref COPR_SCAN_KEYS: HistogramVec = register_histogram_vec!(
@@ -255,7 +263,7 @@ lazy_static! {
     pub static ref COPR_REQUEST_MEMORY_BYTES: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_request_memory_bytes",
         "Peak estimated tracked memory per coprocessor request by category; limit is the configured coprocessor memory quota multiplied by the reject threshold",
-        &["category"],
+        &["type", "keyspace"],
         exponential_buckets(1024.0, 2.0, 25).unwrap(),
     )
     .unwrap();
@@ -275,6 +283,10 @@ lazy_static! {
 pub fn observe_cop_request_memory(tracker: &tikv_alloc::CopRequestMemoryTracker) {
     use tikv_alloc::CopRequestMemoryCategory;
 
+    let keyspace_id = tracker
+        .keyspace_id()
+        .map(|keyspace_id| keyspace_id.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
     for category in [
         CopRequestMemoryCategory::ScanBatch,
         CopRequestMemoryCategory::SimpleAggrState,
@@ -282,24 +294,55 @@ pub fn observe_cop_request_memory(tracker: &tikv_alloc::CopRequestMemoryTracker)
         CopRequestMemoryCategory::RemoteDispatch,
     ] {
         COPR_REQUEST_MEMORY_BYTES
-            .with_label_values(&[category.as_str()])
+            .with_label_values(&[category.as_str(), &keyspace_id])
             .observe(tracker.peak_bytes_by_category(category) as f64);
     }
     COPR_REQUEST_MEMORY_BYTES
-        .with_label_values(&["total"])
+        .with_label_values(&["total", &keyspace_id])
         .observe(tracker.peak_bytes() as f64);
     COPR_REQUEST_MEMORY_BYTES
-        .with_label_values(&["limit"])
+        .with_label_values(&["limit", &keyspace_id])
         .observe(tracker.memory_limit_bytes() as f64);
 }
 
-pub(crate) fn inc_cop_request_error(reason: &str, keyspace_id: Option<u32>) {
+pub(crate) fn inc_cop_request_error(reason: &str, keyspace_id: Option<u32>, limit: &str) {
     let keyspace_id = keyspace_id
         .map(|keyspace_id| keyspace_id.to_string())
         .unwrap_or_else(|| "unknown".to_owned());
     COPR_REQ_ERROR
-        .with_label_values(&[reason, &keyspace_id])
+        .with_label_values(&[reason, &keyspace_id, limit])
         .inc();
+}
+
+pub(crate) fn register_cop_keyspace_memory_tracker(
+    keyspace_id: u32,
+    tracker: &Arc<CopKeyspaceMemoryTracker>,
+) {
+    let mut trackers = COPR_KEYSPACE_MEMORY_TRACKERS.lock().unwrap();
+    let keyspace_trackers = trackers.entry(keyspace_id).or_default();
+    keyspace_trackers.retain(|tracker| tracker.strong_count() > 0);
+    if !keyspace_trackers
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|registered| Arc::ptr_eq(&registered, tracker))
+    {
+        keyspace_trackers.push(Arc::downgrade(tracker));
+    }
+}
+
+fn cop_keyspace_memory_snapshot() -> Vec<(u32, u64)> {
+    let mut trackers = COPR_KEYSPACE_MEMORY_TRACKERS.lock().unwrap();
+    let mut snapshot = Vec::new();
+    for (keyspace_id, keyspace_trackers) in trackers.iter_mut() {
+        keyspace_trackers.retain(|tracker| tracker.strong_count() > 0);
+        let bytes = keyspace_trackers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|tracker| tracker.current_bytes())
+            .fold(0, u64::saturating_add);
+        snapshot.push((*keyspace_id, bytes));
+    }
+    snapshot
 }
 
 make_static_metric! {
@@ -503,12 +546,17 @@ pub fn register_coprocessor_tracked_memory_metrics() {
             ] {
                 let current_bytes = tracker.current_bytes();
                 self.gauges
-                    .with_label_values(&[category])
+                    .with_label_values(&[category, "all"])
                     .set(current_bytes as i64);
             }
             self.gauges
-                .with_label_values(&["total"])
+                .with_label_values(&["total", "all"])
                 .set(coprocessor_tracked_memory_bytes() as i64);
+            for (keyspace_id, bytes) in cop_keyspace_memory_snapshot() {
+                self.gauges
+                    .with_label_values(&["total", &keyspace_id.to_string()])
+                    .set(bytes as i64);
+            }
             self.unsupported.set(
                 tidb_query_datatype::codec::batch::COPR_MEMORY_UNSUPPORTED_COLUMNS
                     .load(std::sync::atomic::Ordering::Relaxed) as i64,
@@ -522,9 +570,9 @@ pub fn register_coprocessor_tracked_memory_metrics() {
     let gauges = IntGaugeVec::new(
         Opts::new(
             "tikv_coprocessor_tracked_memory_bytes",
-            "Estimated heap capacity currently held by covered coprocessor objects; category=total sums all tracked categories",
+            "Estimated heap capacity currently held by covered coprocessor objects; keyspace=all reports global category totals, while keyspace IDs report per-keyspace totals",
         ),
-        &["category"],
+        &["category", "keyspace"],
     )
     .unwrap();
     let unsupported = IntGauge::new(

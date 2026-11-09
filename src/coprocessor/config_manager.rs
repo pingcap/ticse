@@ -43,7 +43,11 @@ impl CopMemoryAdmission {
         keyspace_trackers
             .retain(|_, tracker| tracker.active_requests() > 0 || tracker.current_bytes() > 0);
         let keyspace_tracker = keyspace_trackers.entry(keyspace_id).or_default().clone();
-        let tracker = Arc::new(CopRequestMemoryTracker::for_keyspace(keyspace_tracker));
+        super::metrics::register_cop_keyspace_memory_tracker(keyspace_id, &keyspace_tracker);
+        let tracker = Arc::new(CopRequestMemoryTracker::for_keyspace(
+            keyspace_tracker,
+            keyspace_id,
+        ));
         tracker.set_memory_limit_bytes(
             (self.memory_quota.capacity() as f64 * self.reject_threshold) as u64,
         );
