@@ -1299,18 +1299,25 @@ fn rebuild_cold_deadline_heap_if_needed(
 
 #[cfg(test)]
 mod tests {
+    use kvproto::metapb;
     use tempfile::TempDir;
 
     use super::*;
 
     fn new_test_worker() -> (RaftWorker, PeerStates, TempDir) {
-        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+        new_test_worker_with_region(&initial_region(1, 1, 1))
+    }
+
+    fn new_test_worker_with_region(region: &metapb::Region) -> (RaftWorker, PeerStates, TempDir) {
+        use crate::store::tests::{
+            new_test_engines_with_options, new_test_peer_fsm, new_test_raft_ctx,
+        };
 
         tikv_util::thread_group::set_properties(Some(
             tikv_util::thread_group::GroupProperties::default(),
         ));
-        let (engines, tmp_dir) = new_test_engines();
-        let fsm = new_test_peer_fsm(engines.clone(), &initial_region(1, 1, 1)).unwrap();
+        let (engines, tmp_dir) = new_test_engines_with_options(region, |_| {});
+        let fsm = new_test_peer_fsm(engines.clone(), region).unwrap();
         let peer = PeerStates::new(Applier::new_from_peer(&fsm), fsm);
         let mut ctx = new_test_raft_ctx(engines, None);
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
@@ -1383,6 +1390,93 @@ mod tests {
             &worker.ctx.get_peer(1).peer_fsm,
             &peer.peer_fsm
         ));
+    }
+
+    #[rstest::rstest]
+    #[case::prepare_merge(true)]
+    #[case::engine_change(false)]
+    fn test_store_proposal_wake_restores_regular_ticks(#[case] prepare_merge: bool) {
+        use api_version::ApiV2;
+        use kvproto::raft_cmdpb::{AdminCmdType, RaftCmdRequest};
+        use tikv_util::codec::bytes::encode_bytes;
+
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        region.mut_peers().push(tikv_util::store::new_peer(3, 3));
+        let (start, end) = ApiV2::get_txn_keyspace_range(1);
+        region.set_start_key(encode_bytes(&start));
+        region.set_end_key(encode_bytes(&end));
+        let (mut worker, peer, _tmp_dir) = new_test_worker_with_region(&region);
+        worker.ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.saturate_election_elapsed();
+            fsm.refresh_cold_state(&worker.ctx);
+            assert!(fsm.peer.is_cold());
+        }
+        worker.set_peer_tick_schedule(1, true);
+        let regular_segment = crc32c::crc32c(&1_u64.to_le_bytes()) as usize % PEER_SEGMENTS;
+        let mut inboxes = Inboxes::new();
+
+        // Both Store proposal paths bypass PeerInbox. Even a rejected proposal
+        // wakes the peer before validation and must retire cold-only deadlines.
+        let deadline = StdInstant::now() + Duration::from_secs(60);
+        worker.cold_read_timeout_deadlines.insert(1, deadline);
+        worker.cold_leader_probe_deadlines.insert(1, deadline);
+        let msg = if prepare_merge {
+            let mut request = RaftCmdRequest::default();
+            request
+                .mut_admin_request()
+                .set_cmd_type(AdminCmdType::PrepareMerge);
+            StoreMsg::PrepareMerge {
+                region_id: 1,
+                req: request,
+                callback: Callback::None,
+            }
+        } else {
+            StoreMsg::ProposeEngineChangeSet {
+                region_id: 1,
+                cs: kvenginepb::ChangeSet::default(),
+                expected_region_epoch: None,
+                callback: Callback::None,
+            }
+        };
+        StoreMsgHandler::new(&mut worker.store_fsm, &mut worker.ctx).handle_msg(msg);
+        assert_eq!(
+            peer.peer_fsm.lock().unwrap().peer.cold_state(),
+            ColdPeerState::Regular
+        );
+        worker.apply_peer_tick_schedule_updates();
+        assert!(worker.cold_region_ticker.is_empty());
+        assert!(worker.cold_read_timeout_deadlines.is_empty());
+        assert!(worker.cold_leader_probe_deadlines.is_empty());
+        assert_eq!(
+            worker.append_peer_ticks_for_segment(&mut inboxes, regular_segment),
+            1
+        );
+        inboxes.inboxes.clear();
+
+        // Model an already-lost registration with an outstanding merge. A cold
+        // sweep must repair it even though the peer was non-Cold before the inbox.
+        peer.peer_fsm.lock().unwrap().peer.pending_merge_state = Some(Default::default());
+        worker.set_peer_tick_schedule(1, true);
+        worker.cold_region_ticker.tick_segment_idx =
+            worker.cold_region_ticker.region_segment_idx(1);
+        worker.cold_region_ticker.last_tick = Instant::now() - Duration::from_secs(600);
+        assert_eq!(worker.append_cold_region_ticks(&mut inboxes), Some(1));
+        for (_, mut inbox) in inboxes.inboxes.drain() {
+            inbox.process(&mut worker.ctx, &worker.apply_pool, &mut []);
+        }
+        worker.apply_peer_tick_schedule_updates();
+        assert_eq!(
+            peer.peer_fsm.lock().unwrap().peer.cold_state(),
+            ColdPeerState::TempRegular
+        );
+        assert!(worker.cold_region_ticker.is_empty());
+        assert_eq!(
+            worker.append_peer_ticks_for_segment(&mut inboxes, regular_segment),
+            1
+        );
     }
 
     #[test]
