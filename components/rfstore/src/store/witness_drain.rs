@@ -554,6 +554,10 @@ struct CurrentOwner {
     // A blocked, validated ancestor election may need this recovery-only
     // slot. The request is volatile; retransmission reconstructs it on restart.
     parent_recovery: Option<u64>,
+    // Committed control index this peer cannot interpret. A quarantined owner
+    // seals the window it already holds without claiming that the Region made
+    // progress, then retires through the ordinary physical clear.
+    quarantined: Option<u64>,
     session: Option<OwnerIoSession>,
     phase: DrainPhase,
     clearing: Option<PendingReclamation>,
@@ -635,6 +639,7 @@ impl StoreDrainOwner {
                     checkpoint_sealed_write: None,
                     checkpoint_handoff: false,
                     parent_recovery: None,
+                    quarantined: None,
                     session: None,
                     clearing: None,
                     operation: None,
@@ -697,6 +702,7 @@ impl StoreDrainOwner {
             checkpoint_sealed_write: None,
             checkpoint_handoff: false,
             parent_recovery: None,
+            quarantined: None,
             session: None,
             phase: DrainPhase::Selecting,
             clearing: None,
@@ -1360,6 +1366,38 @@ impl StoreDrainOwner {
         }
         assert!(current.operation.is_none());
         current.checkpoint_handoff = false;
+        current.phase = DrainPhase::Sealing;
+        Ok(true)
+    }
+
+    /// Seal a window whose owner is blocked at a committed control index this
+    /// binary cannot interpret.
+    ///
+    /// Ordinary retirement requires the durable control cursor to cover
+    /// `accepted_through`; a witness blocked inside that prefix can never
+    /// satisfy it, so this entry point seals the same prepaid window without
+    /// claiming progress. It never refunds credit, never lowers a fence and
+    /// never skips the physical seal/clear: the IO worker still performs the
+    /// ordinary `Sealing -> Sealed -> Clearing` transition before another
+    /// Region may select the window.
+    pub fn freeze_for_quarantine(
+        &self,
+        id: Uuid,
+        control_applied_index: u64,
+        blocked_index: u64,
+    ) -> Result<bool> {
+        let mut guard = self.owner.lock().unwrap();
+        let current = matching_owner(&mut guard, id)?;
+        if current.phase != DrainPhase::Active
+            || current.operation.is_some()
+            || blocked_index == 0
+            || blocked_index <= control_applied_index
+            || blocked_index > current.record.accepted_through()
+        {
+            return Ok(false);
+        }
+        current.checkpoint_handoff = false;
+        current.quarantined = Some(blocked_index);
         current.phase = DrainPhase::Sealing;
         Ok(true)
     }

@@ -3478,6 +3478,26 @@ impl Peer {
                             );
                             if let Error::UninterpretableControl { index, term, .. } = err {
                                 self.blocked_index = Some((index, term));
+                                // Retire the same prepaid window without
+                                // claiming this Region progressed. The IO worker
+                                // still seals and clears it physically.
+                                match owner.freeze_for_quarantine(
+                                    record.id(),
+                                    self.get_store().applied_index(),
+                                    index,
+                                ) {
+                                    Ok(true) => {}
+                                    Ok(false) => warn!(
+                                        "witness owner quarantine did not start";
+                                        "tag" => self.tag(),
+                                        "index" => index,
+                                    ),
+                                    Err(err) => warn!(
+                                        "witness owner quarantine failed";
+                                        "tag" => self.tag(),
+                                        "err" => %err,
+                                    ),
+                                }
                             }
                             return None;
                         }

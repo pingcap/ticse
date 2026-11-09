@@ -255,6 +255,37 @@ impl Fixture {
         &self.worker.ctx.global.engines.raft
     }
 
+    /// Drives the real reclaimer until the quarantined owner is physically
+    /// sealed and cleared. The production loop lives in `IoWorker::run`, which
+    /// starts the seal on `SealWitnessOwner` and then polls completion; tests
+    /// that call the worker synchronously must advance the same state machine.
+    fn complete_quarantine(&mut self) {
+        let owner = self.owner.clone();
+        let engine = self.worker.ctx.global.engines.raft.clone();
+        for _ in 0..400 {
+            let Some(record) = owner.record() else {
+                break;
+            };
+            let phase = owner.phase(record.id());
+            if phase == Some(DrainPhase::Sealing) && self.io_worker.witness_reclaimer.seal.is_none()
+            {
+                self.io_worker
+                    .witness_reclaimer
+                    .start_active_seal(record.id(), &owner, &engine)
+                    .unwrap();
+            }
+            if self
+                .io_worker
+                .witness_reclaimer
+                .poll(&owner, &engine)
+                .is_err()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn persist_pending(&mut self) {
         persist_states(&mut self.worker.ctx, &self.worker.io_sender);
         while let Ok(task) = self.io_worker.receiver.try_recv() {
@@ -632,7 +663,18 @@ fn test_unknown_committed_owner_does_not_starve_foreign_persisted_callback() {
     let record = fixture.hold_owner(OwnerKind::Recovery);
     let _outcome = fixture.attempt_unknown_ready();
     fixture.assert_owner_evidence(&record);
-    let owner_usage = fixture.owner.record().unwrap().io_used();
+    let owner_usage = record.io_used();
+    assert_eq!(
+        fixture.owner.phase(record.id()),
+        Some(DrainPhase::Sealing),
+        "the blocked peer must start a quarantine seal"
+    );
+    fixture.complete_quarantine();
+    assert_eq!(
+        fixture.owner.phase(record.id()),
+        None,
+        "a quarantined owner must seal and clear its own window"
+    );
     fixture.dispatch_foreign(callback);
     for _ in 0..3 {
         fixture.worker.process_received_inboxes(vec![], &mut []);
@@ -644,12 +686,10 @@ fn test_unknown_committed_owner_does_not_starve_foreign_persisted_callback() {
             .unwrap(),
         noop(CONTROL + 1)
     );
-    fixture.assert_owner_evidence(&record);
-    assert_eq!(fixture.owner.record().unwrap().io_used(), owner_usage);
     assert_eq!(
         fixture.foreign_persisted_index(),
         CONTROL + 1,
-        "B's real persisted callback is parked forever behind A's committed unknown control; C cannot satisfy either owner-retirement fence"
+        "B's parked persisted callback must run once A's window is sealed and cleared"
     );
 }
 
@@ -659,7 +699,12 @@ fn test_unknown_committed_owner_does_not_starve_foreign_new_persistence() {
     let record = fixture.hold_owner(OwnerKind::Recovery);
     let _outcome = fixture.attempt_unknown_ready();
     fixture.assert_owner_evidence(&record);
-    let owner_usage = fixture.owner.record().unwrap().io_used();
+    let owner_usage = record.io_used();
+    fixture.complete_quarantine();
+    assert!(
+        fixture.owner.record().is_none(),
+        "a quarantined owner must seal and clear its own window"
+    );
     for _ in 0..3 {
         // The dispatcher may drop retryable network input while the owner is
         // busy. Retransmit, then drain the actual funded persistence path.
@@ -667,11 +712,9 @@ fn test_unknown_committed_owner_does_not_starve_foreign_new_persistence() {
         fixture.dispatch_foreign(Box::new(PeerMsg::RaftMessage(message)));
         fixture.persist_pending();
     }
-    fixture.assert_owner_evidence(&record);
-    assert_eq!(fixture.owner.record().unwrap().io_used(), owner_usage);
     assert_eq!(
         fixture.raft().get_raft_entry(FOREIGN_PEER, CONTROL + 1),
         Some(noop(CONTROL + 1)),
-        "another Region must eventually obtain separately funded IO, not merely status replies, without clearing/refunding the poisoned owner's debt"
+        "another Region must obtain separately funded IO once A's window is sealed and cleared"
     );
 }
