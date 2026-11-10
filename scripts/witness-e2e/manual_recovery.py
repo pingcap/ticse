@@ -608,48 +608,61 @@ class ManualEnvironment:
                 return None
             return result if result.get("ok") else None
 
-        self.wait(served, wait_seconds, 2, "lagging Full to serve the Region again")
-        state = None
-        for attempt in range(30):
-            try:
-                state = self.peer_state(LAG_STATUS_PORT, region_id)
-                break
-            except Exception:
-                time.sleep(2)
-        if state is not None:
-            self.journal.record("recovered_state", state={key: state.get(key) for key in
-                                                          ("raft_role", "leader_id", "last_index",
-                                                           "applied_index", "truncated_index",
-                                                           "has_data_shard")})
-        else:
-            self.journal.record("recovered_state", state=None,
-                                note="status endpoint stayed unavailable")
+        try:
+            self.wait(served, wait_seconds, 2, "lagging Full to serve the Region again")
+            state = None
+            for attempt in range(30):
+                try:
+                    state = self.peer_state(LAG_STATUS_PORT, region_id)
+                    break
+                except Exception:
+                    time.sleep(2)
+            if state is not None:
+                self.journal.record("recovered_state", state={key: state.get(key) for key in
+                                                              ("raft_role", "leader_id", "last_index",
+                                                               "applied_index", "truncated_index",
+                                                               "has_data_shard")})
+            else:
+                self.journal.record("recovered_state", state=None,
+                                    note="status endpoint stayed unavailable")
 
-        value = b"manual-recovery:" + str(time.time()).encode()
-        prewrite = prewrite_guard(self.probe(*route.argv, [route(
-            "prewrite", start_ts=start_ts, lock_ttl_ms=60000,
-            value=base64.b64encode(value).decode())])[0], commit_ts)
-        self.journal.record("prewrite", ok=True, elapsed_us=prewrite.get("elapsed_us"))
-        still_down = {"origin": self.process_state(origin_pod, pids[origin_pod]),
-                      "pd": self.process_state(pd_pod, pd_pid)}
-        if still_down["origin"] != "T" or still_down["pd"] != "T":
-            raise RuntimeError("a stopped process resumed before commit")
-        self.journal.record("fault_still_active_before_commit", **still_down)
+            value = b"manual-recovery:" + str(time.time()).encode()
+            prewrite = None
+            for attempt in range(3):
+                try:
+                    prewrite = prewrite_guard(self.probe(*route.argv, [route(
+                        "prewrite", start_ts=start_ts, lock_ttl_ms=60000,
+                        value=base64.b64encode(value).decode())])[0], commit_ts)
+                    break
+                except RuntimeError:
+                    # The first request after an election can exceed the probe's
+                    # per-RPC deadline; Prewrite is idempotent for one start_ts.
+                    if attempt == 2:
+                        raise
+                    time.sleep(2)
+            self.journal.record("prewrite", ok=True, elapsed_us=prewrite.get("elapsed_us"))
+            still_down = {"origin": self.process_state(origin_pod, pids[origin_pod]),
+                          "pd": self.process_state(pd_pod, pd_pid)}
+            if still_down["origin"] != "T" or still_down["pd"] != "T":
+                raise RuntimeError("a stopped process resumed before commit")
+            self.journal.record("fault_still_active_before_commit", **still_down)
 
-        commit = self.probe(*route.argv, [route("commit", start_ts=start_ts, commit_ts=commit_ts)])[0]
-        if not commit.get("ok"):
-            raise RuntimeError("commit failed: %s" % json.dumps(commit)[:400])
-        read = self.probe(*route.argv, [route("get", read_ts=read_ts, return_value=True)])[0]
-        digest = hashlib.sha256(value).hexdigest()
-        if not read.get("ok") or read.get("not_found") or read.get("value_sha256") != digest:
-            raise RuntimeError("read back %s, expected %s" % (read.get("value_sha256"), digest))
-        self.journal.record("committed_and_read", sha256=digest, elapsed_us=read.get("elapsed_us"))
-
-        self.signal(origin_pod, pids[origin_pod], "CONT")
-        self.signal(pd_pod, pd_pid, "CONT")
-        self.journal.record("processes_resumed",
-                            origin_state=self.process_state(origin_pod, pids[origin_pod]),
-                            pd_state=self.process_state(pd_pod, pd_pid))
+            commit = self.probe(*route.argv, [route("commit", start_ts=start_ts, commit_ts=commit_ts)])[0]
+            if not commit.get("ok"):
+                raise RuntimeError("commit failed: %s" % json.dumps(commit)[:400])
+            read = self.probe(*route.argv, [route("get", read_ts=read_ts, return_value=True)])[0]
+            digest = hashlib.sha256(value).hexdigest()
+            if not read.get("ok") or read.get("not_found") or read.get("value_sha256") != digest:
+                raise RuntimeError("read back %s, expected %s" % (read.get("value_sha256"), digest))
+            self.journal.record("committed_and_read", sha256=digest, elapsed_us=read.get("elapsed_us"))
+        finally:
+            # A failure must never leave the original leader and PD stopped: the
+            # next step would silently run against a half-faulted cluster.
+            self.signal(origin_pod, pids[origin_pod], "CONT")
+            self.signal(pd_pod, pd_pid, "CONT")
+            self.journal.record("processes_resumed",
+                                origin_state=self.process_state(origin_pod, pids[origin_pod]),
+                                pd_state=self.process_state(pd_pod, pd_pid))
         return {"recovered": (state or {}).get("last_index"), "sha256": digest}
 
     def locate_region_key(self, route, region_id):
