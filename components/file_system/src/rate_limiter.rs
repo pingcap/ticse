@@ -564,17 +564,27 @@ impl IoRateLimiter {
     }
 }
 
-/// Write data to a file with rate limiting and periodic sync, returns the
-/// synced size.
+/// Writes all of `data` while requesting rate-limited write tokens in
+/// `batch_size` chunks.
+///
+/// The file is not synced: the caller owns durability and syncs once per file,
+/// exactly like the unlimited write path. Syncing every chunk here multiplied
+/// the number of fsyncs per rlog file (a 2.8 MiB file paid about eleven syncs
+/// instead of one), which dominated compaction time once the limiter was
+/// enabled and starved the WAL ring just as the limiter was meant to protect
+/// it.
 pub fn write_all_with_rate_limiter(
     file: &mut File,
     data: &[u8],
     rate_limiter: &IoRateLimiter,
     io_type: IoType,
     batch_size: usize,
-) -> io::Result<usize> {
+) -> io::Result<()> {
+    assert!(
+        batch_size > 0,
+        "rate-limited write batch size must be non-zero"
+    );
     let mut start_off = 0;
-    let mut bytes_since_last_sync = 0;
     while start_off < data.len() {
         let allowed = rate_limiter.request(
             io_type,
@@ -583,13 +593,8 @@ pub fn write_all_with_rate_limiter(
         );
         file.write_all(&data[start_off..start_off + allowed])?;
         start_off += allowed;
-        bytes_since_last_sync += allowed;
-        if bytes_since_last_sync >= batch_size {
-            file.sync_data()?;
-            bytes_since_last_sync = 0;
-        }
     }
-    Ok(data.len() - bytes_since_last_sync)
+    Ok(())
 }
 
 lazy_static! {
@@ -643,12 +648,9 @@ mod tests {
         let limiter = IoRateLimiter::new_for_test();
         let data = vec![0; 1024];
 
-        let synced_size =
-            write_all_with_rate_limiter(&mut file, &data, &limiter, IoType::Replication, 128)
-                .unwrap();
+        write_all_with_rate_limiter(&mut file, &data, &limiter, IoType::Replication, 128).unwrap();
 
         let stats = limiter.statistics().unwrap();
-        assert_eq!(synced_size, data.len());
         assert_eq!(stats.fetch(IoType::Replication, IoOp::Write), data.len());
         assert_eq!(stats.fetch(IoType::Compaction, IoOp::Write), 0);
     }
