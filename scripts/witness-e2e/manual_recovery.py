@@ -631,6 +631,17 @@ class ManualEnvironment:
                             pd_state=self.process_state(pd_pod, pd_pid))
         return {"recovered": final.get("last_index"), "sha256": digest}
 
+    def probe_with_retry(self, argv, requests, attempts=3):
+        """A kubectl exec stream can reset mid-batch; the RPCs are idempotent."""
+        for attempt in range(attempts):
+            try:
+                return self.probe(*argv, requests)
+            except RuntimeError as error:
+                transient = "connection reset" in str(error) or "Unhandled Error" in str(error)
+                if attempt == attempts - 1 or not transient:
+                    raise
+                time.sleep(2)
+
     def advance_until_gap(self, region_id, lagging_last_index, route, gap_mb=160, seconds=600):
         """Write into the Region's own key range until the witness can truncate past the Full.
 
@@ -641,13 +652,14 @@ class ManualEnvironment:
         start_key = bytes.fromhex(self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])
         prefix = start_key + b"\x00"
         state = self.peer_state(W_STATUS_PORT, region_id)
-        value = base64.b64encode(b"gap-fill:" + b"g" * 6000).decode()
+        # Large values keep the number of RPCs (and exec streams) small.
+        value = base64.b64encode(b"gap-fill:" + b"g" * 59000).decode()
         written = 0
         counter = 0
         started = time.time()
         while written < gap_mb * 1_000_000 and time.time() - started < seconds:
             keys = []
-            for _ in range(200):
+            for _ in range(50):
                 counter += 1
                 keys.append(prefix + counter.to_bytes(6, "big"))
             start_ts = self.reserve_ts()
@@ -655,7 +667,7 @@ class ManualEnvironment:
             prewrites = [route("prewrite", key=base64.b64encode(key).decode(), start_ts=start_ts,
                                lock_ttl_ms=60000, value=value, id="gw-%d-%d" % (counter, index))
                          for index, key in enumerate(keys)]
-            results = self.probe(*route.argv, prewrites)
+            results = self.probe_with_retry(route.argv, prewrites)
             accepted = [item for item in results if item.get("ok")]
             if not accepted:
                 raise RuntimeError("gap bulk write failed: %s" % json.dumps(results[0])[:300])
@@ -663,8 +675,8 @@ class ManualEnvironment:
             commits = [route("commit", key=base64.b64encode(key).decode(), start_ts=start_ts,
                              commit_ts=commit_ts, id="gc-%d-%d" % (counter, index))
                        for index, key in enumerate(keys[:len(accepted)])]
-            self.probe(*route.argv, commits)
-            written += len(accepted) * 6000
+            self.probe_with_retry(route.argv, commits)
+            written += len(accepted) * 59000
             state = self.peer_state(W_STATUS_PORT, region_id)
             if gap_proven(lagging_last_index, state["truncated_index"]):
                 break
