@@ -20,6 +20,7 @@ use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, Ob
 use fail::fail_point;
 use futures::StreamExt;
 use http::StatusCode;
+use hyper_rustls::ConfigBuilderExt;
 use rusoto_core::{
     HttpClient, HttpDispatchError, Region, RusotoError,
     param::{Params, ServiceParams},
@@ -40,7 +41,7 @@ use tikv_util::{
 };
 use tokio::runtime::Runtime;
 
-use super::{gcs_oauth::GcsOAuthDispatcher, s3_tls::S3HttpsConnector};
+use super::gcs_oauth::GcsOAuthDispatcher;
 use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_S3_ERROR_COUNTER_VEC,
@@ -439,12 +440,24 @@ impl S3FsCore {
         let default_provider = aws::new_credentials_provider_rusoto_wrapper();
         let static_provider =
             rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
-        let mut http_connector = hyper::client::connect::HttpConnector::new();
+        let mut http_connector = hyper_util::client::legacy::connect::HttpConnector::new();
         http_connector.set_connect_timeout(Some(options.conn_timeout.0));
         http_connector.set_keepalive(Some(options.keep_alive_duration.0));
         let s3c = if use_tls {
             http_connector.enforce_http(false);
-            let https_connector = S3HttpsConnector::new(http_connector);
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("invalid S3 TLS protocol configuration")
+            .with_native_roots()
+            .expect("failed to load trusted CA certificates for S3")
+            .with_no_client_auth();
+            let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(tls)
+                .https_only()
+                .enable_http1()
+                .wrap_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
                 if endpoint.contains(aliyun::DOMAIN_STRING) {

@@ -64,6 +64,7 @@ hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true, features = ["native-tokio"] }
+hyper-util = { workspace = true }
 itertools = { workspace = true }
 keys = { workspace = true }
 kvenginepb = { workspace = true }

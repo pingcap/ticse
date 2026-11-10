@@ -12,150 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    convert::TryFrom,
-    io,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
-
-use futures::{FutureExt, future::BoxFuture};
-use hyper::{
-    Uri,
-    client::connect::{Connected, Connection, HttpConnector},
-    service::Service,
-};
-use hyper_rustls::ConfigBuilderExt;
-use rustls::pki_types::ServerName;
-use tikv_util::errors::BoxError;
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
-};
-use tokio_rustls::TlsConnector;
-
-/// Connects Rusoto's Hyper 0.14 client through the workspace's rustls backend.
-#[derive(Clone)]
-pub struct S3HttpsConnector {
-    http: HttpConnector,
-    tls: TlsConnector,
-}
-
-impl S3HttpsConnector {
-    /// Loads system roots, including `SSL_CERT_FILE` and `SSL_CERT_DIR`
-    /// overrides.
-    pub fn new(http: HttpConnector) -> Self {
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("invalid S3 TLS protocol configuration")
-        .with_native_roots()
-        .expect("failed to load trusted CA certificates for S3")
-        .with_no_client_auth();
-        Self {
-            http,
-            tls: TlsConnector::from(Arc::new(config)),
-        }
-    }
-}
-
-impl Service<Uri> for S3HttpsConnector {
-    type Response = S3TlsStream;
-    type Error = BoxError;
-    type Future = BoxFuture<'static, Result<S3TlsStream, BoxError>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.http.poll_ready(cx).map_err(Into::into)
-    }
-
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let mut http = self.http.clone();
-        let tls = self.tls.clone();
-        async move {
-            if uri.scheme_str() != Some("https") {
-                return Err(io::Error::other("S3 TLS connector requires HTTPS").into());
-            }
-            let host = uri
-                .host()
-                .ok_or_else(|| io::Error::other("S3 endpoint has no hostname"))?;
-            // URI hosts retain brackets around IPv6 literals; ServerName does not.
-            let host = host
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(host);
-            let name = ServerName::try_from(host.to_owned())?;
-            futures::future::poll_fn(|cx| http.poll_ready(cx)).await?;
-            let tcp = http.call(uri).await?;
-            Ok(S3TlsStream(tls.connect(name, tcp).await?))
-        }
-        .boxed()
-    }
-}
-
-/// Supplies Hyper 0.14's connection metadata for a tokio-rustls client stream.
-pub struct S3TlsStream(tokio_rustls::client::TlsStream<TcpStream>);
-
-impl Connection for S3TlsStream {
-    fn connected(&self) -> Connected {
-        self.0.get_ref().0.connected()
-    }
-}
-
-impl AsyncRead for S3TlsStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for S3TlsStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, bufs)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{io, sync::Arc, time::Duration};
 
+    use hyper::service::Service;
     use rcgen::{CertifiedKey, generate_simple_self_signed};
     use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
+    use tikv_util::errors::BoxError;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
     use tokio_rustls::TlsAcceptor;
-
-    use super::*;
 
     async fn check_server_certificate(
         trusted: bool,
@@ -207,15 +76,16 @@ mod tests {
                 }
             }
         });
-        let mut http = HttpConnector::new();
+        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
         http.enforce_http(false);
-        let mut connector = S3HttpsConnector {
-            http,
-            tls: TlsConnector::from(Arc::new(client)),
-        };
+        let mut connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(client)
+            .https_only()
+            .enable_http1()
+            .wrap_connector(http);
         let result = async {
             let uri = format!("https://{}:{}/", hostname, port).parse().unwrap();
-            let mut stream = connector.call(uri).await?;
+            let mut stream = hyper_util::rt::TokioIo::new(connector.call(uri).await?);
             stream.write_all(b"read").await?;
             let mut prefix = [0; 128];
             let read =
@@ -234,7 +104,12 @@ mod tests {
     }
 
     fn certificate_error(error: BoxError) -> rustls::CertificateError {
+        // hyper-rustls adds an IO-error wrapper around the TLS handshake error.
         let error = error
+            .downcast::<io::Error>()
+            .unwrap()
+            .into_inner()
+            .unwrap()
             .downcast::<io::Error>()
             .unwrap()
             .into_inner()

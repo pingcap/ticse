@@ -1124,7 +1124,7 @@ fn test_obsolete_state_gc_waits_for_initial_flush() {
     start_peer(&mut fsm, &mut raft_ctx);
     tick_peer(&mut fsm, &mut raft_ctx);
     for key in &old_state_keys {
-        assert!(raft_ctx.raft_wb.get_state(peer_id, key).is_none());
+        assert!(raft_ctx.persist.get_state(peer_id, key).is_none());
     }
 
     // Once initial flush removes the parent, the next long-check can delete the
@@ -1132,7 +1132,7 @@ fn test_obsolete_state_gc_waits_for_initial_flush() {
     fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;
     tick_peer(&mut fsm, &mut raft_ctx);
     for key in &old_state_keys {
-        assert_eq!(raft_ctx.raft_wb.get_state(peer_id, key), Some(&[][..]));
+        assert_eq!(raft_ctx.persist.get_state(peer_id, key), Some(&[][..]));
     }
     mark_shutdown();
 }
@@ -1562,6 +1562,268 @@ fn test_encryption_pause_drops_append_without_appending() {
     );
 
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+fn pessimistic_lock_request(fsm: &PeerFsm) -> RaftCmdRequest {
+    let mut builder = CustomBuilder::new();
+    builder.set_type(rlog::CustomRaftLogType::PessimisticLock);
+    builder.append_lock(b"key", b"value");
+    let mut req = RaftCmdRequest::default();
+    req.set_custom_request(builder.build());
+    let header = req.mut_header();
+    header.set_region_id(fsm.peer.region().id);
+    header.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    header.set_peer(fsm.peer.peer.clone());
+    req
+}
+
+#[test]
+fn test_raft_io_reorder_marks_inline_mvcc_origin_not_log_type() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+    let req = pessimistic_lock_request(&fsm);
+    let inline = RaftCommand::new_inline_mvcc(req.clone(), TraceContext::default(), Callback::None);
+    let internal = RaftCommand::new(req, TraceContext::default(), Callback::None);
+    let mut inbox = vec![
+        Box::new(PeerMsg::RaftCommand(inline)),
+        Box::new(PeerMsg::RaftCommand(internal)),
+    ];
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).handle_msgs(&mut inbox);
+    let ready = fsm.peer.raft_group.ready();
+    let [inline, internal] = ready.entries().as_slice() else {
+        panic!("expected two proposals, got {:?}", ready.entries());
+    };
+    assert_eq!(inline.get_data(), internal.get_data());
+    assert!(ProposalContext::allows_independent_peer_persist(
+        &inline.context
+    ));
+    assert!(internal.context.is_empty());
+    mark_shutdown();
+}
+
+fn follower_append_ready(fsm: &mut PeerFsm, entries: Vec<Entry>) -> raft::Ready {
+    let store = fsm.peer.get_store();
+    let mut append = raft_proto::eraftpb::Message::default();
+    append.set_msg_type(MessageType::MsgAppend);
+    append.set_from(2);
+    append.set_to(fsm.peer.peer_id());
+    append.set_term(fsm.peer.term() + 1);
+    append.set_index(store.last_index());
+    append.set_log_term(store.last_term());
+    append.set_commit(store.commit_index());
+    append.set_entries(entries.into());
+    fsm.peer.raft_group.step(append).unwrap();
+    let ready = fsm.peer.raft_group.ready();
+    assert!(!ready.entries().is_empty());
+    assert!(ready.committed_entries().is_empty());
+    ready
+}
+
+#[test]
+fn test_raft_io_reorder_uncommitted_follower_entries_require_permission() {
+    ::test_util::init_log_for_test();
+    let allow = ProposalContext::INDEPENDENT_PEER_PERSIST.bits();
+    for (contexts, initial_barrier, expected_barrier) in [
+        (vec![vec![allow]], false, false),
+        (
+            vec![vec![allow | ProposalContext::ENCRYPTED.bits()]],
+            false,
+            false,
+        ),
+        (vec![vec![]], false, true),
+        (vec![vec![0x40]], false, true),
+        (vec![vec![allow | 0x40]], false, true),
+        (vec![vec![0, allow]], false, true),
+        (vec![vec![], vec![allow]], false, true),
+        (vec![vec![allow], vec![]], false, true),
+        (vec![vec![allow]], true, true),
+    ] {
+        set_properties(Some(GroupProperties::default()));
+        let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        raft_ctx.cfg.io_worker_keyspace_fairness = true;
+        if initial_barrier {
+            raft_ctx
+                .persist
+                .require_barrier(BarrierReason::UnclassifiedWrite);
+        }
+        let lock_payload = pessimistic_lock_request(&fsm).write_to_bytes().unwrap();
+        let first_index = fsm.peer.get_store().last_index() + 1;
+        let entries: Vec<_> = contexts
+            .iter()
+            .enumerate()
+            .map(|(offset, context)| {
+                let mut entry = Entry::default();
+                entry.set_index(first_index + offset as u64);
+                entry.set_term(fsm.peer.term() + 1);
+                entry.set_context(context.clone().into());
+                // Mix the same lock payload with and without permission. The
+                // encrypted case still exercises an opaque payload.
+                let data = if context == &[allow | ProposalContext::ENCRYPTED.bits()] {
+                    b"opaque-uncommitted-payload".to_vec()
+                } else {
+                    lock_payload.clone()
+                };
+                entry.set_data(data.into());
+                entry
+            })
+            .collect();
+        let mut ready = follower_append_ready(&mut fsm, entries);
+        assert_eq!(ready.entries().len(), contexts.len());
+        let preprocessed = fsm.peer.last_applying_idx;
+        fsm.peer
+            .mut_store()
+            .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
+        assert_eq!(
+            raft_ctx.persist.is_barrier(),
+            expected_barrier,
+            "contexts={contexts:?}, initial_barrier={initial_barrier}"
+        );
+        assert_eq!(fsm.peer.get_store().commit_index(), first_index - 1);
+        assert_eq!(
+            fsm.peer.get_store().last_index(),
+            first_index + contexts.len() as u64 - 1
+        );
+        mark_shutdown();
+    }
+}
+
+#[test]
+fn test_raft_io_reorder_off_keeps_unmarked_follower_append_behavior() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    assert!(!raft_ctx.cfg.io_worker_keyspace_fairness);
+    let mut entry = Entry::default();
+    entry.set_index(fsm.peer.get_store().last_index() + 1);
+    entry.set_term(fsm.peer.term() + 1);
+    let mut ready = follower_append_ready(&mut fsm, vec![entry]);
+    let preprocessed = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
+    assert!(raft_ctx.persist.is_barrier());
+    assert!(!raft_ctx.persist.is_empty());
+    mark_shutdown();
+}
+
+#[test]
+fn test_raft_io_reorder_committed_only_ready_and_duplicate_keep_barrier() {
+    ::test_util::init_log_for_test();
+    for fairness in [false, true] {
+        set_properties(Some(GroupProperties::default()));
+        let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        raft_ctx.cfg.io_worker_keyspace_fairness = fairness;
+        let mut entry = Entry::default();
+        entry.set_index(fsm.peer.get_store().last_index() + 1);
+        entry.set_term(fsm.peer.term() + 1);
+        entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+        entry.set_data(
+            build_engine_meta_change_request(&fsm, "raft-io-reorder-test")
+                .write_to_bytes()
+                .unwrap()
+                .into(),
+        );
+
+        // Persist the uncommitted entry before any metadata preprocessing occurs.
+        let mut ready = follower_append_ready(&mut fsm, vec![entry.clone()]);
+        let ready_number = ready.number();
+        let preprocessed = fsm.peer.last_applying_idx;
+        fsm.peer
+            .mut_store()
+            .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
+        let raft = raft_ctx.global.engines.raft.clone();
+        let mut appended = std::mem::take(&mut raft_ctx.persist);
+        raft.write(std::mem::take(appended.unclassified_writes()))
+            .unwrap();
+        fsm.peer.raft_group.advance_append_async(ready);
+        fsm.peer.raft_group.on_persist_ready(ready_number);
+        raft_ctx.persist = PersistBatch::new();
+
+        // A heartbeat commits the old entry without appending it again.
+        let mut heartbeat = raft_proto::eraftpb::Message::default();
+        heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+        heartbeat.set_from(2);
+        heartbeat.set_to(fsm.peer.peer_id());
+        heartbeat.set_term(entry.term);
+        heartbeat.set_commit(entry.index);
+        fsm.peer.raft_group.step(heartbeat).unwrap();
+        let mut ready = fsm.peer.raft_group.ready();
+        assert!(ready.entries().is_empty());
+        assert_eq!(ready.committed_entries(), &[entry.clone()]);
+        fsm.peer
+            .handle_raft_committed_entries(&mut raft_ctx, ready.take_committed_entries(), None);
+        assert!(raft_ctx.persist.is_barrier());
+        assert!(!raft_ctx.persist.is_empty());
+
+        // Even a duplicate keeps a prior ordering veto; it must not opt in by
+        // returning early before the committed-entry permission check.
+        raft_ctx.persist = PersistBatch::new();
+        let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        assert!(matches!(
+            preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, &entry),
+            PreprocessResult::Rejected {
+                reason: RejectedReason::Duplicated,
+                ..
+            }
+        ));
+        assert_eq!(raft_ctx.persist.is_barrier(), fairness);
+        mark_shutdown();
+    }
+}
+
+#[test]
+fn test_raft_io_reorder_snapshot_without_parent_is_barrier() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.io_worker_keyspace_fairness = true;
+    assert_eq!(
+        fsm.peer.get_store().recovery_parent_id(&raft_ctx.persist),
+        None
+    );
+    let region = fsm.peer.region().clone();
+    let mut change_set = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .unwrap()
+        .to_change_set();
+    change_set.clear_parent();
+    let index = fsm.peer.get_store().last_index() + 10;
+    let term = fsm.peer.term() + 1;
+    change_set.set_sequence(index);
+    change_set.mut_snapshot().set_data_sequence(index);
+    kvengine::set_shard_property(
+        kvengine::TERM_KEY,
+        change_set.mut_snapshot().mut_properties(),
+        term.to_le_bytes().to_vec(),
+    );
+    let mut snapshot = raft_proto::eraftpb::Snapshot::default();
+    snapshot.set_data(encode_snap_data(&region, &change_set));
+    snapshot.mut_metadata().set_index(index);
+    snapshot.mut_metadata().set_term(term);
+    snapshot
+        .mut_metadata()
+        .mut_conf_state()
+        .set_voters(vec![1, 2, 3]);
+    let mut message = raft_proto::eraftpb::Message::default();
+    message.set_msg_type(MessageType::MsgSnapshot);
+    message.set_from(2);
+    message.set_to(fsm.peer.peer_id());
+    message.set_term(term);
+    message.set_snapshot(snapshot);
+    fsm.peer.raft_group.step(message).unwrap();
+    let mut ready = fsm.peer.raft_group.ready();
+    assert!(!ready.snapshot().is_empty());
+    let preprocessed = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
+    assert!(raft_ctx.persist.is_barrier());
+    // No recovery-parent cleanup is needed; the snapshot itself is a barrier.
     mark_shutdown();
 }
 
@@ -3183,8 +3445,7 @@ fn test_preprocess_restore_shard_respects_scene() {
         let mut ctx = PreprocessContext {
             store_id: fsm.peer.peer.get_store_id(),
             raft: &raft,
-            raft_wb: &mut raft_wb,
-            remove_dependents: &mut remove_dependents,
+            writes: PreprocessWrites::offline(&mut raft_wb, &mut remove_dependents),
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,
@@ -3227,7 +3488,7 @@ fn test_preprocess_restore_shard_respects_scene() {
                     case_name
                 );
                 assert!(preprocess_ref.pending_truncate.is_none(), "{}", case_name);
-                assert!(ctx.raft_wb.is_empty(), "{}", case_name);
+                assert!(ctx.writes.is_empty(), "{}", case_name);
                 assert!(ctx.apply_msgs.is_empty(), "{}", case_name);
                 assert_eq!(
                     preprocess_ref.shard_meta.as_ref().unwrap().data_sequence,
@@ -3252,7 +3513,7 @@ fn test_preprocess_restore_shard_respects_scene() {
                     Some(&(entry_term, entry_index)),
                     "{case_name}"
                 );
-                assert!(!ctx.raft_wb.is_empty(), "{}", case_name);
+                assert!(!ctx.writes.is_empty(), "{}", case_name);
                 assert_eq!(ctx.apply_msgs.len(), 1, "{case_name}");
                 assert_eq!(
                     preprocess_ref.shard_meta.as_ref().unwrap().data_sequence,
@@ -3340,8 +3601,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         let mut ctx = PreprocessContext {
             store_id,
             raft: &raft,
-            raft_wb: &mut raft_wb,
-            remove_dependents: &mut remove_dependents,
+            writes: PreprocessWrites::offline(&mut raft_wb, &mut remove_dependents),
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,
@@ -3358,12 +3618,12 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         );
         assert_eq!(ctx.apply_msgs.len(), 1, "{case_name}");
         assert!(
-            ctx.raft_wb.get_latest_peer_state(child_peer_id).is_none(),
+            ctx.writes.get_latest_peer_state(child_peer_id).is_none(),
             "{}",
             case_name
         );
         assert!(
-            ctx.raft_wb
+            ctx.writes
                 .get_state(child_peer_id, rfengine::KV_ENGINE_META_KEY)
                 .is_none(),
             "{}",

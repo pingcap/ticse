@@ -1120,6 +1120,10 @@ Why:
 - `CompactionRequest::streamed_input_metas()` is the one list of streamed inputs. The
   worker gate, `open_inputs` and `estimated_peak_memory` all use it, so what
   the MemoryLimiter reserves and what compaction reads cannot disagree.
+- Metadata download batches run on the DFS runtime, like segment reads and
+  uploads, so shared HTTP connection drivers do not depend on busy compaction
+  threads. Metadata parsing stays on the compaction task, which retains admission
+  and memory guards while awaiting the batch.
 - Each read stream (one level's data blocks, its old-version data blocks, or
   one blob table) has one `PrefetchBuffer` whose cursor only moves forward.
   Its read-ahead follows how fast it is read: the deepest level of the
@@ -1774,7 +1778,9 @@ Why:
   wildcard certificate cannot cover their virtual-hosted names.
   HTTPS uses rustls with system roots, independently of gRPC's
   `security.ca-path`. `SSL_CERT_FILE` and `SSL_CERT_DIR` override its trust store.
-  The adapter in [s3_tls.rs](src/dfs/s3_tls.rs) keeps Rusoto on Hyper 0.14.
+  Rusoto uses Hyper 1 with the standard `hyper-rustls` connector in HTTP/1.1
+  mode; the client retains its explicit connect timeout, keepalive, pool idle
+  timeout, and 256 KiB read buffer.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.

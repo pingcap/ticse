@@ -1634,21 +1634,21 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
                 )
             })
             .collect::<Vec<_>>();
-        let (key, data) = snapshot
+        let snap_access = snapshot
             .get_kvengine_snap()
-            .ok_or_else(|| Error::Other("remote Analyze requires a cloud snapshot".to_owned()))?
-            .marshal(&ranges, false, true);
+            .ok_or_else(|| Error::Other("remote Analyze requires a cloud snapshot".to_owned()))?;
+        let start_ts = req_ctx.txn_start_ts.into_inner();
+        let (mem_data, _) = snap_access.build_mem_data(&ranges, start_ts);
+        let (key, data) = snap_access.marshal(&ranges, false, true);
         let mut quota = OwnedAllocated::new(Arc::clone(&memory_quota));
-        quota.alloc(data.len())?;
-        let data = Bytes::from_owner(QuotaBytesOwner {
-            data: Bytes::from(data),
-            _quota: quota,
-        });
+        quota.alloc(mem_data.len() + data.len())?;
         Ok(Self {
             request: Arc::new(RemoteAnalyzeRequest {
                 request,
-                key: format!("analyze:{}:{}", key, req_ctx.txn_start_ts.into_inner()),
+                key: format!("analyze:{}:{}", key, start_ts),
+                mem_data,
                 snapshot: data,
+                _quota: quota,
                 _snapshot_lease: snapshot,
                 remote_ctx,
                 memory_quota,
@@ -1690,7 +1690,13 @@ pub(super) struct RemoteAnalyzeRequest<Snap> {
     request: Request,
     /// Names the request in log lines (`analyze:<snapshot>:<start_ts>`).
     key: String,
-    snapshot: Bytes,
+    /// The memtable rows in the request ranges. `snapshot` lists only the
+    /// shard's files, so without these rows the worker misses every write
+    /// that is not flushed yet.
+    mem_data: Vec<u8>,
+    snapshot: Vec<u8>,
+    /// Charges `mem_data` and `snapshot` to `memory_quota`.
+    _quota: OwnedAllocated,
     _snapshot_lease: Snap,
     remote_ctx: RemoteContext,
     memory_quota: Arc<MemoryQuota>,
@@ -1768,10 +1774,10 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
         let cop_req = request
             .write_to_bytes()
             .map_err(|error| Error::Other(error.to_string()))?;
-        let snapshot = &self.snapshot;
+        let (mem_data, snapshot) = (&self.mem_data, &self.snapshot);
         let mut quota = OwnedAllocated::new(Arc::clone(&self.memory_quota));
-        quota.alloc(REMOTE_COP_HEADER_LEN + cop_req.len() + snapshot.len())?;
-        let body = encode_remote_cop_request(&cop_req, &[], snapshot);
+        quota.alloc(REMOTE_COP_HEADER_LEN + cop_req.len() + mem_data.len() + snapshot.len())?;
+        let body = encode_remote_cop_request(&cop_req, mem_data, snapshot);
         Ok(Bytes::from_owner(QuotaBytesOwner {
             data: Bytes::from(body),
             _quota: quota,

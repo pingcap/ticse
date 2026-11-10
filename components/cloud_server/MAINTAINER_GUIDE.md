@@ -555,6 +555,8 @@ Key stages.
 2. Convert `WriteData` into a custom raft log request.
 3. Build request header and set flags (one_pc, stale read, etc).
 4. Send to rfstore with a callback that completes the WriteRes stream.
+   Only ordinary inline MVCC encoding grants Raft IO reorder permission.
+   The generic command path, file-backed transactions, and flashback stay ordered.
 5. Update metrics based on result and duration.
 
 Why a stream.
@@ -905,7 +907,22 @@ batch_commands is a duplex stream for heterogeneous requests.
 It accepts a stream of requests and returns a stream of responses.
 
 Key behaviors.
-- Request handlers are spawned on the tokio runtime.
+- Register through `KvService::register_services`: its raw BatchCommands handler
+  must follow the generated service registration to replace that method path.
+- The raw handler uses `MessageReader` and `GrpcSlice`; protobuf adapters run
+  when the request and response tasks are polled.
+  `server.rpc-worker.request-enabled` and
+  `server.rpc-worker.response-enabled` switch the request-decoding and
+  response-encoding tasks independently between the unified read pool and the
+  gRPC executor. The switch is read when a stream creates its tasks, so online
+  changes apply to new streams. A stream without the `tikv-keyspace-id`
+  metadata header keeps both tasks on the gRPC executor even when the switch
+  is enabled, because the read pool needs a keyspace for fair accounting.
+  Long-lived stream tasks do not consume the read pool's normal task admission
+  slots; they still participate in keyspace fairness and fair CPU accounting
+  when those features are enabled. Proxy forwarding keeps using the gRPC
+  executor and the generated client wire format, and forwards the
+  `tikv-keyspace-id` header to the receiving store.
 - Responses are multiplexed by request id.
 - A batcher may coalesce get requests into batch_get.
 
