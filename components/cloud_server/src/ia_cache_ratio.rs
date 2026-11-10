@@ -22,17 +22,22 @@ use pd_client::keyspace_config::KeyspaceConfigWatcher;
 /// Keyspace meta config key written by the control plane.
 pub const KEYSPACE_CONFIG_IA_CACHE_RATIO: &str = "ia_cache_ratio";
 
-/// IA cache ratios read from the `ia_cache_ratio` keyspace config.
-pub struct KeyspaceConfigCacheRatios(pub Arc<KeyspaceConfigWatcher>);
+/// IA cache ratios read from the `ia_cache_ratio` keyspace config. Without a
+/// keyspace config watcher (`pd.watch-keyspace-config` is off), no keyspace
+/// sets a ratio, so every keyspace uses the global ratio.
+pub struct KeyspaceConfigCacheRatios(pub Option<Arc<KeyspaceConfigWatcher>>);
 
 impl KeyspaceCacheRatios for KeyspaceConfigCacheRatios {
     fn is_synced(&self) -> bool {
-        self.0.is_synced()
+        self.0.as_ref().is_none_or(|watcher| watcher.is_synced())
     }
 
     /// An invalid value is logged and treated as unset.
     fn cache_ratio(&self, keyspace_id: u32) -> Option<f64> {
-        let value = self.0.get(keyspace_id, KEYSPACE_CONFIG_IA_CACHE_RATIO)?;
+        let value = self
+            .0
+            .as_ref()?
+            .get(keyspace_id, KEYSPACE_CONFIG_IA_CACHE_RATIO)?;
         match parse_ratio(&value) {
             Ok(ratio) => Some(ratio),
             Err(err) => {
@@ -61,5 +66,16 @@ mod tests {
         for value in ["-1", "abc", "NaN", "inf", ""] {
             assert!(parse_ratio(value).is_err(), "{}", value);
         }
+    }
+
+    #[test]
+    fn test_cache_ratios_use_global_ratio_without_watcher() {
+        let ratios = KeyspaceConfigCacheRatios(None);
+        assert!(ratios.is_synced());
+        assert_eq!(ratios.cache_ratio(1), None);
+
+        // A watcher that has not received the keyspace list is not synced.
+        let watcher = Arc::new(KeyspaceConfigWatcher::default());
+        assert!(!KeyspaceConfigCacheRatios(Some(watcher)).is_synced());
     }
 }
