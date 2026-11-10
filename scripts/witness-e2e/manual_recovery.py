@@ -90,11 +90,16 @@ def classify_region(region, debug_state):
 
 
 def probe_key(start_key_hex):
-    """A key strictly inside the Region that still carries the API-v2 prefix."""
+    """A key strictly inside the Region that still carries the API-v2 prefix.
+
+    Keep this the same shape as the gap phase's bulk keys (`start + 0x00 +
+    counter`); a shorter suffix can fall outside the range TiKV actually
+    serves even though it sorts after the reported start key.
+    """
     start = bytes.fromhex(start_key_hex)
     if len(start) < 5 or start[0:1] != b"x":
         raise ValueError("region start key is not an API-v2 key")
-    return start + b"\x00\x00"
+    return start + b"\x00" + (0).to_bytes(6, "big")
 
 
 def check_timestamps(start_ts, commit_ts, read_ts):
@@ -546,6 +551,14 @@ class ManualEnvironment:
         keyspace_id = int.from_bytes(start_key[1:4], "big")
         route.argv = (probe_pod, probe_path, self.namespace,
                       self.pd_get("/pd/api/v1/cluster")["id"], keyspace_id, "witness_e2e")
+
+        # Fail before any fault when the transaction key is outside the Region
+        # the leader actually serves.
+        check = self.probe(*route.argv, [route("get", read_ts=self.reserve_ts(),
+                                               target="origin")])[0]
+        error = check.get("region_error") or {}
+        if error.get("key_not_in_region"):
+            raise RuntimeError("transaction key is outside Region %d" % region_id)
 
         baseline_lag = self.peer_state(LAG_STATUS_PORT, region_id)
         self.signal(lagging_pod, pids[lagging_pod], "STOP")
