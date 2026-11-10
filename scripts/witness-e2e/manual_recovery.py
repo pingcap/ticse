@@ -482,17 +482,25 @@ class ManualEnvironment:
         return value
 
     def write_rows(self, tidb_port=TIDB_PORT, rows=8, table="witness_probe.probe"):
-        """Advance the Region log with committed SQL writes."""
+        """Advance the Region log with committed SQL writes.
+
+        A hand-built testbed starts without the fixture schema, so create it.
+        """
         import pymysql
+        database, _, name = table.partition(".")
         connection = pymysql.connect(host="127.0.0.1", port=tidb_port, user="root", password="",
                                      autocommit=True, connect_timeout=10)
         try:
             cursor = connection.cursor()
-            cursor.execute("SELECT COALESCE(MAX(k), 0) FROM " + table)
+            cursor.execute("CREATE DATABASE IF NOT EXISTS " + database)
+            cursor.execute("USE " + database)
+            cursor.execute("CREATE TABLE IF NOT EXISTS " + name +
+                           " (k INT PRIMARY KEY, v VARCHAR(64))")
+            cursor.execute("SELECT COALESCE(MAX(k), 0) FROM " + name)
             next_key = cursor.fetchone()[0] + 1
             payload = [(next_key + index, "manual-recovery-%05d" % (next_key + index))
                        for index in range(rows)]
-            cursor.executemany("INSERT IGNORE INTO " + table + " (k, v) VALUES (%s, %s)", payload)
+            cursor.executemany("INSERT IGNORE INTO " + name + " (k, v) VALUES (%s, %s)", payload)
         finally:
             connection.close()
         return rows
