@@ -14,7 +14,7 @@ use prometheus::{
 };
 use serde::Serialize;
 use tikv::read_pool::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
-use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics};
+use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType};
 
 use crate::config::SimulatorConfig;
 
@@ -114,6 +114,14 @@ impl KeyspaceMetricStore {
             ),
             &["keyspace_id"],
         )?;
+        let rpc_poll_cpu_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_rpc_poll_cpu_duration_seconds",
+                "CPU time consumed by each RPC worker task poll",
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
+            &["keyspace_id", "type"],
+        )?;
         let fair_queue_keyspace_count = IntGauge::new(
             "yatp_sim_keyspace_fair_queue_group_count",
             "Current number of groups in the keyspace fair queue",
@@ -124,6 +132,9 @@ impl KeyspaceMetricStore {
             fair_queue_keyspace_count,
             move |keyspace_id: &str| {
                 let labels = [keyspace_id];
+                let rpc_poll_cpu_durations = RpcTaskMetricType::ALL.map(|task_type| {
+                    rpc_poll_cpu_duration.with_label_values(&[keyspace_id, task_type.label()])
+                });
                 KeyspaceInnerMetrics::new(
                     create_queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
@@ -132,6 +143,7 @@ impl KeyspaceMetricStore {
                     task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
                     task_active_wall_duration.with_label_values(&labels),
+                    rpc_poll_cpu_durations,
                 )
             },
             |_| {},
