@@ -402,12 +402,24 @@ class ManualEnvironment:
 
     # -- recovery scenario --------------------------------------------------
     def start_pd_forward(self):
+        """Bring up PD and TiDB; the recovery needs both."""
         if getattr(self, "pd_forwarded", False):
             return
         self.forward("svc/tc-pd", PD_PORT, 2379)
+        self.forward("pod/tc-tidb-0", TIDB_PORT, 4000)
         self.wait(lambda: self.http_ok("http://127.0.0.1:%d/pd/api/v1/cluster" % PD_PORT),
                   120, 2, "PD forward")
+        self.wait(lambda: self.tcp_ok("127.0.0.1", TIDB_PORT), 180, 2, "TiDB forward")
         self.pd_forwarded = True
+
+    @staticmethod
+    def tcp_ok(host, port):
+        import socket
+        try:
+            with socket.create_connection((host, port), timeout=2):
+                return True
+        except OSError:
+            return False
 
     def start_witness_forward(self, witness_pod):
         self.start_pd_forward()
