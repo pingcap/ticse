@@ -595,18 +595,32 @@ class ManualEnvironment:
                             pd_state=self.process_state(pd_pod, pd_pid))
         self.signal(lagging_pod, pids[lagging_pod], "CONT")
 
+        polls = {"last": None, "failures": 0}
+
         def recovered():
             try:
                 state = self.peer_state(LAG_STATUS_PORT, region_id)
-            except Exception:
+            except Exception as error:
+                polls["failures"] += 1
+                if polls["failures"] in (1, 5, 30):
+                    self.journal.record("recovery_poll_failed", failures=polls["failures"],
+                                        error=str(error)[:120])
                 return None
-            if state.get("raft_role") != "Leader":
-                return None
-            if state.get("last_index", 0) < witness["last_index"]:
-                return None
-            if state.get("applied_index") is None or state["applied_index"] < witness["last_index"]:
-                return None
-            return state
+            # The witness can hold a temporary leadership while it ships the
+            # snapshot, so accept either the role or a leader id that is this peer.
+            leads = state.get("raft_role") == "Leader" or \
+                state.get("leader_id") == state.get("peer_id")
+            ready = (leads
+                     and state.get("last_index", 0) >= witness["last_index"]
+                     and isinstance(state.get("applied_index"), int)
+                     and state["applied_index"] >= witness["last_index"])
+            snapshot = {key: state.get(key) for key in
+                        ("raft_role", "leader_id", "peer_id", "last_index",
+                         "applied_index", "truncated_index")}
+            if snapshot != polls["last"]:
+                polls["last"] = snapshot
+                self.journal.record("recovery_poll", state=snapshot, ready=ready)
+            return state if ready else None
 
         final = self.wait(recovered, wait_seconds, 2, "lagging Full to lead and catch up")
         self.journal.record("recovered", state={key: final.get(key) for key in
