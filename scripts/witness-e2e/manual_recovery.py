@@ -538,8 +538,13 @@ class ManualEnvironment:
             request.update(extra)
             return request
 
+        # The keyspace id is encoded in the Region's own start key, so derive it
+        # instead of assuming the workload keyspace.
+        start_key = bytes.fromhex(
+            self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])
+        keyspace_id = int.from_bytes(start_key[1:4], "big")
         route.argv = (probe_pod, probe_path, self.namespace,
-                      self.pd_get("/pd/api/v1/cluster")["id"], 1, "witness_e2e")
+                      self.pd_get("/pd/api/v1/cluster")["id"], keyspace_id, "witness_e2e")
 
         baseline_lag = self.peer_state(LAG_STATUS_PORT, region_id)
         self.signal(lagging_pod, pids[lagging_pod], "STOP")
