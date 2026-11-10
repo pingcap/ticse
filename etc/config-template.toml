@@ -582,6 +582,17 @@
 ## `kvengine.enable-crossbeam-memtable = true`.
 # raft-entry-max-size = "16MB"
 
+## Target batch size for Raft worker aggregation and physical Raft IO batches.
+## A single indivisible persistence unit can exceed this target. The default
+## keeps the historical 1MiB value; the validated keyspace-fairness
+## configuration sets it explicitly to "512KB".
+# raft-worker-max-batch-size = "1MB"
+
+## Schedule independently persistable Raft IO work fairly across keyspaces.
+## This is a startup-only experimental switch. Unknown or cross-peer lifecycle
+## work remains an ordering barrier.
+# io-worker-keyspace-fairness = false
+
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"
 
