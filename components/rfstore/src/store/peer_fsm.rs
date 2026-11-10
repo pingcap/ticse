@@ -1607,6 +1607,9 @@ impl<'a> PeerMsgHandler<'a> {
             "required_data_index" => required,
             "control_applied_index" => progress.control_applied_index,
             "truncated_index" => progress.truncated_index,
+            "recovery_only" => recovery_only,
+            "recovery_started" => record.recovery_started(),
+            "recovery_entries_left" => record.remaining_recovery_log_entries(),
         );
         true
     }
