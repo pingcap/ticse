@@ -770,6 +770,20 @@ impl StatusServer {
         })
     }
 
+    /// Reloads the config file and applies the online-changeable differences.
+    ///
+    /// This is for platforms that own the config file: the file is not
+    /// rewritten, and items that cannot change online are ignored.
+    async fn reload_config(cfg_controller: ConfigController) -> hyper::Result<Response<Body>> {
+        Ok(match cfg_controller.update_from_toml_file() {
+            Ok(_) => Response::default(),
+            Err(e) => make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to reload, error: {:?}", e),
+            ),
+        })
+    }
+
     /// Collects a CPU profile, rejecting durations that overflow the deadline.
     pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
@@ -4547,6 +4561,9 @@ impl StatusServer {
                             }
                             (Method::POST, "/config") => {
                                 Self::update_config(ctx.cfg_controller.clone(), req).await
+                            }
+                            (Method::PUT, "/config/reload") => {
+                                Self::reload_config(ctx.cfg_controller.clone()).await
                             }
                             (Method::GET, "/debug/pprof/profile") => {
                                 Self::dump_cpu_prof_to_resp(req).await
