@@ -537,6 +537,113 @@ impl SsTableCore {
         )))
     }
 
+    /// Pins a concrete local backing so a concurrent Auto-IA transition cannot
+    /// redirect an experimental warmup read to remote storage.
+    pub(crate) fn warmup_local_file(&self) -> Option<Arc<dyn File>> {
+        use crate::table::file::{InMemFile, LocalFile};
+        let mut file = self.file.clone();
+        if let Ok(auto) = file.clone().as_any().downcast::<IaAutoFile>() {
+            file = auto.local_file.lock().clone()?;
+        }
+        let any = file.clone().as_any();
+        if self.start_off == 0 && (any.is::<LocalFile>() || any.is::<InMemFile>()) {
+            Some(file)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn warmup_cached_index(&self) -> Option<Arc<Index>> {
+        match self.cache.peek_warmup(&self.index_cache_key())? {
+            CacheItem::Index(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Validates current-version block addresses before using an index offset.
+    pub(crate) fn warmup_block_location(
+        &self,
+        index: &Index,
+        position: u32,
+    ) -> Result<(BlockCacheKey, u32, usize)> {
+        let position = position as usize;
+        if position >= index.num_blocks() || self.start_off != 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let addr = index.get_block_addr(position);
+        let data_end = self.footer.data_len() as u32;
+        let end = if position + 1 < index.num_blocks() {
+            index.get_block_addr(position + 1).curr_off
+        } else {
+            data_end
+        };
+        let length = end
+            .checked_sub(addr.curr_off)
+            .filter(|n| *n >= 4)
+            .ok_or(table::Error::InvalidFileSize)?;
+        if end > data_end || end as u64 > self.file.size() {
+            return Err(table::Error::InvalidFileSize);
+        }
+        Ok((
+            BlockCacheKey::new(addr.origin_fid, addr.origin_off),
+            addr.curr_off,
+            length as usize,
+        ))
+    }
+
+    pub(crate) fn warmup_decode_index(&self, raw: Bytes) -> Result<Arc<Index>> {
+        validate_checksum_impl(self.id(), &raw, &self.footer, false)?;
+        let index = Index::new(raw)?;
+        for position in 0..index.num_blocks() {
+            self.warmup_block_location(&index, position as u32)?;
+        }
+        Ok(Arc::new(index))
+    }
+
+    pub(crate) fn warmup_index_item(&self, index: Arc<Index>) -> (BlockCacheKey, CacheItem) {
+        (self.index_cache_key(), CacheItem::Index(index))
+    }
+
+    /// Pure, bounded decoding: a failed warmup never repairs or deletes files.
+    pub(crate) fn warmup_decode_block(
+        &self,
+        mut raw: Bytes,
+        key: BlockCacheKey,
+        offset: u32,
+        decoded_len: usize,
+    ) -> Result<Bytes> {
+        // Warmup must not initiate key resolution or KMS retries.
+        let encryption_key = match &self.encryption_state {
+            EncryptionState::Disabled => None,
+            EncryptionState::Ready(key) if key.encryption_header() == self.encryption_ver => {
+                Some(key)
+            }
+            _ => {
+                return Err(table::Error::EncryptionKeyUnavailable(
+                    "warmup requires a ready key".to_owned(),
+                ));
+            }
+        };
+        if let Some(encryption_key) = encryption_key {
+            let mut plaintext =
+                Vec::with_capacity(raw.len() + encryption_key.encryption_block_size());
+            encryption_key
+                .try_decrypt(&raw, key.origin_id, offset, &mut plaintext)
+                .map_err(|err| table::Error::Other(err.to_string()))?;
+            raw = Bytes::from(plaintext);
+        }
+        validate_checksum_impl(self.id(), &raw, &self.footer, false)?;
+        let block = if self.footer.compression_type == NO_COMPRESSION {
+            raw.slice(4..)
+        } else {
+            decode_block_content(&raw[4..], self.footer.compression_type, decoded_len)?
+        };
+        if block.len() != decoded_len {
+            return Err(table::Error::InvalidFileSize);
+        }
+        Ok(block)
+    }
+
     pub fn footer(&self) -> Footer {
         self.footer
     }
@@ -731,34 +838,7 @@ impl SsTableCore {
         }
         self.validate_checksum_with_fix(buf)?;
         let content = &buf[4..];
-        match compression_type {
-            LZ4_COMPRESSION => {
-                let block = lz4::block::decompress(content, None)
-                    .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
-                Ok(Bytes::from(block))
-            }
-            ZSTD_COMPRESSION => {
-                let capacity = unsafe {
-                    zstd_sys::ZSTD_getFrameContentSize(
-                        content.as_ptr() as *const libc::c_void,
-                        content.len(),
-                    ) as usize
-                };
-                let mut block = Vec::<u8>::with_capacity(capacity);
-                unsafe {
-                    let result = zstd_sys::ZSTD_decompress(
-                        block.as_mut_ptr() as *mut libc::c_void,
-                        capacity,
-                        content.as_ptr() as *const libc::c_void,
-                        content.len(),
-                    );
-                    assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
-                    block.set_len(capacity);
-                }
-                Ok(Bytes::from(block))
-            }
-            _ => panic!("unknown compression type {}", compression_type),
-        }
+        decode_block_content(content, compression_type, usize::MAX)
     }
 
     fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {
@@ -1152,7 +1232,7 @@ impl Index {
     }
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct BlockCacheKey {
     origin_id: u64,
     origin_off: u32,
@@ -1189,14 +1269,14 @@ pub enum BlockCacheType {
 }
 
 #[derive(Clone)]
-enum CacheItem {
+pub(crate) enum CacheItem {
     Block(Bytes),
     Filter(Arc<BinaryFuse8>),
     Index(Arc<Index>),
 }
 
 impl CacheItem {
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         match self {
             CacheItem::Block(bytes) => bytes.len(),
             CacheItem::Filter(filter) => {
@@ -1249,6 +1329,48 @@ impl BlockCache {
                 Self::Quick(QuickBlockCache(Arc::new(cache)))
             }
             BlockCacheType::None => Self::None,
+        }
+    }
+
+    /// Skips contended shards without changing access frequency or lookup
+    /// metrics.
+    pub(crate) fn peek_warmup(&self, key: &BlockCacheKey) -> Option<CacheItem> {
+        match self {
+            Self::Quick(cache) => cache.0.try_peek(key).ok().flatten(),
+            Self::None => None,
+        }
+    }
+
+    pub(crate) fn warmup_payload_weight(payload: usize) -> u64 {
+        (BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE).saturating_add(payload) as u64
+    }
+
+    pub(crate) fn warmup_weight(key: &BlockCacheKey, item: &CacheItem) -> u64 {
+        block_weight(key, item) as u64
+    }
+
+    /// QuickCache assigns equal capacity to all shards and resizes shard zero
+    /// first. Sampling it avoids an all-shard sweep and observes shrink early.
+    pub(crate) fn warmup_capacity(&self) -> u64 {
+        match self {
+            Self::Quick(cache) => cache.0.shard_capacity() * cache.0.num_shards() as u64,
+            Self::None => 0,
+        }
+    }
+
+    /// Publishes an already decoded value only if foreground reads have not
+    /// populated the key or claimed its initialization placeholder.
+    pub(crate) fn publish_warmup(&self, key: BlockCacheKey, item: CacheItem) -> bool {
+        let Self::Quick(cache) = self else {
+            return false;
+        };
+        match cache
+            .0
+            .entry(&key, Some(std::time::Duration::ZERO), |_, _| {
+                quick_cache::sync::EntryAction::Retain(())
+            }) {
+            quick_cache::sync::EntryResult::Vacant(entry) => entry.insert(item).is_ok(),
+            _ => false,
         }
     }
 
@@ -1455,7 +1577,68 @@ impl quick_cache::Weighter<BlockCacheKey, CacheItem> for BlockWeighter {
     }
 }
 
+/// Decodes a checksummed block payload, checking its output size before
+/// allocation.
+fn decode_block_content(content: &[u8], compression: u8, max_output: usize) -> Result<Bytes> {
+    let invalid = || table::Error::InvalidFileSize;
+    match compression {
+        LZ4_COMPRESSION => {
+            if content.len() < 4 {
+                return Err(invalid());
+            }
+            let length = LittleEndian::read_i32(content);
+            if length < 0 || length as usize > max_output {
+                return Err(invalid());
+            }
+            let block = lz4::block::decompress(content, None)
+                .map_err(|e| table::Error::Other(e.to_string()))?;
+            if block.len() != length as usize {
+                return Err(invalid());
+            }
+            Ok(Bytes::from(block))
+        }
+        ZSTD_COMPRESSION => {
+            // ZSTD uses the largest two u64 values for unknown/error sizes.
+            let length = unsafe {
+                zstd_sys::ZSTD_getFrameContentSize(content.as_ptr().cast(), content.len())
+            };
+            if length >= u64::MAX - 1 || length > max_output as u64 {
+                return Err(invalid());
+            }
+            let mut block = Vec::<u8>::with_capacity(length as usize);
+            let result = unsafe {
+                zstd_sys::ZSTD_decompress(
+                    block.as_mut_ptr().cast(),
+                    length as usize,
+                    content.as_ptr().cast(),
+                    content.len(),
+                )
+            };
+            if unsafe { zstd_sys::ZSTD_isError(result) } != 0 || result != length as usize {
+                return Err(invalid());
+            }
+            // ZSTD reported that every byte in this initialized prefix was written.
+            unsafe {
+                block.set_len(result);
+            }
+            Ok(Bytes::from(block))
+        }
+        _ => Err(table::Error::Other(format!(
+            "unknown compression type {compression}"
+        ))),
+    }
+}
+
 pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> Result<()> {
+    validate_checksum_impl(file_id, data, footer, true)
+}
+
+fn validate_checksum_impl(
+    file_id: u64,
+    data: &[u8],
+    footer: &Footer,
+    log_error: bool,
+) -> Result<()> {
     if data.len() < 4 {
         return Err(table::Error::InvalidChecksum(String::from(
             "data is too short",
@@ -1466,12 +1649,14 @@ pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> R
     let content = &data[4..];
     let got_checksum = checksum_type.checksum(content);
     if checksum != got_checksum {
-        error!("checksum mismatch";
-            "file" => file_id,
-            "expect" => checksum,
-            "got" => got_checksum,
-            "footer" => ?footer,
-        );
+        if log_error {
+            error!("checksum mismatch";
+                "file" => file_id,
+                "expect" => checksum,
+                "got" => got_checksum,
+                "footer" => ?footer,
+            );
+        }
         return Err(table::Error::InvalidChecksum(format!(
             "{:?} checksum mismatch expect {} got {}",
             checksum_type, checksum, got_checksum
@@ -2198,12 +2383,15 @@ mod tests {
     fn test_quick_block_cache_set_capacity() {
         let cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
         assert_eq!(cache.capacity(), Some(1024));
+        assert_eq!(cache.warmup_capacity(), 1024);
 
         cache.set_capacity(2048).unwrap();
         assert_eq!(cache.capacity(), Some(2048));
+        assert_eq!(cache.warmup_capacity(), 2048);
 
         cache.set_capacity(512).unwrap();
         assert_eq!(cache.capacity(), Some(512));
+        assert_eq!(cache.warmup_capacity(), 512);
     }
 
     #[test]
@@ -3090,6 +3278,62 @@ mod tests {
 
         SsTable::get_meta_data(&[]).unwrap_err();
         SsTable::get_meta_data(&[0xff; SsTable::footer_size()]).unwrap_err();
+    }
+
+    #[test]
+    fn test_warmup_decode_rejects_bad_or_oversized_frames() {
+        const CHILD: &str = "CSE_WARMUP_PANIC_HOOK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "table::sstable::sstable::tests::test_warmup_decode_rejects_bad_or_oversized_frames", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        tikv_util::set_panic_hook(false, dir.path().to_str().unwrap());
+        for compression in [LZ4_COMPRESSION, ZSTD_COMPRESSION, 255] {
+            for data in [&[][..], &[0xff; 4], &[0; 16]] {
+                decode_block_content(data, compression, 1024).unwrap_err();
+            }
+        }
+        let input = vec![42; 1024];
+        let compressed = lz4::block::compress(&input, None, true).unwrap();
+        decode_block_content(&compressed, LZ4_COMPRESSION, 1023).unwrap_err();
+        assert_eq!(
+            &decode_block_content(&compressed, LZ4_COMPRESSION, 1024).unwrap()[..],
+            &input
+        );
+    }
+
+    #[test]
+    fn test_warmup_publication_yields_to_foreground_initialization() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1 << 20, 4096);
+        let BlockCache::Quick(inner) = &cache else {
+            unreachable!()
+        };
+        let key = BlockCacheKey::new(42, 123);
+        let guard =
+            match inner.0.entry(
+                &key,
+                None,
+                |_, _| quick_cache::sync::EntryAction::Retain(()),
+            ) {
+                quick_cache::sync::EntryResult::Vacant(guard) => guard,
+                _ => unreachable!(),
+            };
+        assert!(!cache.publish_warmup(key, CacheItem::Block(Bytes::from_static(b"background"))));
+        assert!(
+            guard
+                .insert(CacheItem::Block(Bytes::from_static(b"foreground")))
+                .is_ok()
+        );
+        assert!(!cache.publish_warmup(key, CacheItem::Block(Bytes::from_static(b"background"))));
+        assert_eq!(cache.get(&key).unwrap(), Bytes::from_static(b"foreground"));
     }
 
     #[test]

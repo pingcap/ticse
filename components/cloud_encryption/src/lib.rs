@@ -663,26 +663,44 @@ impl EncryptionKeyCore {
     }
 
     pub fn decrypt(&self, ciphertext: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
+        self.try_decrypt(ciphertext, iv_high, iv_low, buf)
+            .expect("decrypt data");
+    }
+
+    /// Appends decrypted bytes to `buf`. Discard the buffer on failure.
+    /// Uses the same CTR data format for legacy and wrapped data keys.
+    pub fn try_decrypt(
+        &self,
+        ciphertext: &[u8],
+        iv_high: u64,
+        iv_low: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
         if self.key_type == KEY_TYPE_UNENCRYPTED {
             buf.extend_from_slice(ciphertext);
-            return;
+            return Ok(());
         }
-        assert!(
-            !self.plain_text.is_empty(),
-            "encryption key is missing plaintext while decrypting"
-        );
+        let invalid = |message: String| EncryptionKeyError::InvalidEncryptionState(message);
+        if self.plain_text.is_empty() {
+            return Err(invalid("decryption key is missing plaintext".to_owned()));
+        }
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
         let cipher = Cipher::aes_256_ctr();
-        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv)).unwrap();
+        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv))
+            .map_err(|e| invalid(e.to_string()))?;
         let origin_len = buf.len();
-        let additional_len = ciphertext.len() + cipher.block_size();
-        buf.resize(origin_len + additional_len, 0);
+        buf.resize(origin_len + ciphertext.len() + cipher.block_size(), 0);
         let dst = &mut buf[origin_len..];
-        let count = crypter.update(ciphertext, dst).unwrap();
-        let rest = crypter.finalize(&mut dst[count..]).unwrap();
+        let count = crypter
+            .update(ciphertext, dst)
+            .map_err(|e| invalid(e.to_string()))?;
+        let rest = crypter
+            .finalize(&mut dst[count..])
+            .map_err(|e| invalid(e.to_string()))?;
         buf.truncate(origin_len + count + rest);
+        Ok(())
     }
 
     pub fn export(&self) -> Vec<u8> {
@@ -2670,6 +2688,11 @@ mod tests {
 
     #[test]
     fn test_encryption() {
+        for plaintext in [vec![], vec![1; 3]] {
+            EncryptionKey::new(vec![], plaintext, KEY_TYPE_AES_256_CTR)
+                .try_decrypt(b"ciphertext", 1, 2, &mut Vec::new())
+                .unwrap_err();
+        }
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         for encryption_key in [

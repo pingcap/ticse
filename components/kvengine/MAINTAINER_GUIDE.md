@@ -1826,6 +1826,13 @@ Why:
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
+- Experimental restart warmup is explicit: `cache_warmup` captures resident
+  current WRITE_CF L1+ blocks using cached indexes, and replays only against
+  matching live shard/file identities and pinned local backing. Capture bounds
+  scans/manifest size; replay owns IO/cache budgets and only uses ready keys.
+  It installs no startup or Raft gate. Reads run outside cache initialization;
+  foreground values/initializers win. Timeout retains the worker slot and memory
+  until the actual read exits; caller and worker share one monotonic deadline.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

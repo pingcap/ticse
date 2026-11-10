@@ -25,6 +25,7 @@ use tikv_util::{codec::bytes::encode_bytes, info};
 use tokio::runtime::Runtime;
 mod backup;
 mod builtin_dfs;
+mod cache_warmup;
 mod cdc;
 mod columnar;
 mod delete_range;
