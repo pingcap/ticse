@@ -432,6 +432,15 @@ class ManualEnvironment:
                             w_last_index=witness["last_index"],
                             w_truncated_index=witness["truncated_index"])
         if require_gap and not gap_proven(baseline_lag["last_index"], witness["truncated_index"]):
+            # The witness only truncates up to its durable checkpoint, so the
+            # log has to move past the stopped peer's last index first.
+            written, witness = self.advance_until_gap(region_id, baseline_lag["last_index"],
+                                                      tidb_port)
+            self.journal.record("advanced_for_gap", rows=written,
+                                w_last_index=witness["last_index"],
+                                w_truncated_index=witness["truncated_index"],
+                                data_persisted=witness.get("data_persisted_log_index"))
+        if require_gap and not gap_proven(baseline_lag["last_index"], witness["truncated_index"]):
             self.signal(lagging_pod, pids[lagging_pod], "CONT")
             raise RuntimeError(
                 "no log gap: witness truncated %d <= lagging last %d; lower the GC watermark "
@@ -515,6 +524,34 @@ class ManualEnvironment:
                             origin_state=self.process_state(origin_pod, pids[origin_pod]),
                             pd_state=self.process_state(pd_pod, pd_pid))
         return {"recovered": final.get("last_index"), "sha256": digest}
+
+    def advance_until_gap(self, region_id, lagging_last_index, tidb_port=TIDB_PORT,
+                          budget_rows=40000, seconds=420):
+        """Bulk-load until the witness checkpoint, and then its truncation, pass the Full."""
+        import pymysql
+        connection = pymysql.connect(host="127.0.0.1", port=tidb_port, user="root", password="",
+                                     autocommit=True, connect_timeout=10, read_timeout=600)
+        pad = "x" * 8000
+        written = 0
+        state = None
+        started = time.time()
+        try:
+            cursor = connection.cursor()
+            cursor.execute("CREATE TABLE IF NOT EXISTS witness_probe.bulk (k INT PRIMARY KEY, pad VARCHAR(8192))")
+            cursor.execute("SELECT COALESCE(MAX(k), 0) FROM witness_probe.bulk")
+            next_key = cursor.fetchone()[0] + 1
+            while written < budget_rows and time.time() - started < seconds:
+                rows = [(next_key + written + index, pad) for index in range(400)]
+                cursor.execute("INSERT IGNORE INTO witness_probe.bulk (k, pad) VALUES " +
+                               ",".join(["(%s,%s)"] * len(rows)),
+                               [value for row in rows for value in row])
+                written += len(rows)
+                state = self.peer_state(W_STATUS_PORT, region_id)
+                if gap_proven(lagging_last_index, state["truncated_index"]):
+                    break
+        finally:
+            connection.close()
+        return written, state
 
     def install_and_probe(self, argv, request):
         results = self.probe(*argv, [request])
