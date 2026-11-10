@@ -335,11 +335,17 @@ class ManualEnvironment:
         return result
 
     # -- recovery scenario --------------------------------------------------
-    def start_forwards(self, witness_pod):
+    def start_pd_forward(self):
+        if getattr(self, "pd_forwarded", False):
+            return
         self.forward("svc/tc-pd", PD_PORT, 2379)
-        self.forward("pod/" + witness_pod, W_STATUS_PORT, 20180)
         self.wait(lambda: self.http_ok("http://127.0.0.1:%d/pd/api/v1/cluster" % PD_PORT),
                   120, 2, "PD forward")
+        self.pd_forwarded = True
+
+    def start_witness_forward(self, witness_pod):
+        self.start_pd_forward()
+        self.forward("pod/" + witness_pod, W_STATUS_PORT, 20180)
         self.wait(lambda: self.http_ok("http://127.0.0.1:%d/config" % W_STATUS_PORT),
                   120, 2, "witness status forward")
 
@@ -356,13 +362,14 @@ class ManualEnvironment:
 
     def region_identity(self, region_id):
         """Peers, leader, epoch, addresses and the forwarded status ports."""
+        self.start_pd_forward()
         region = self.pd_get("/pd/api/v1/region/id/%d" % region_id)
         stores = self.pd_get("/pd/api/v1/stores")["stores"]
         addresses = {item["store"]["id"]: item["store"]["address"] for item in stores}
         pods = {store_id: self.pod_of_address(address)
                 for store_id, address in addresses.items()}
         witness_store = next(peer["store_id"] for peer in region["peers"] if peer.get("is_witness"))
-        self.start_forwards(pods[witness_store])
+        self.start_witness_forward(pods[witness_store])
         state = self.peer_state(W_STATUS_PORT, region_id)
         classified = classify_region(region, state)
         lagging_store = classified["lagging"]["store_id"]
