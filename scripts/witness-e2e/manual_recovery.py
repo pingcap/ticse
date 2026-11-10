@@ -214,17 +214,20 @@ class ManualEnvironment:
         for cluster in clusters:
             self.kubectl("patch", "tidbcluster", cluster, "--type", "merge",
                          "-p", json.dumps({"spec": {"paused": True}}))
-            self.journal.data["clusters"][cluster] = {"paused": True}
+            # Keep the first record: a re-run must not journal our own wrapper
+            # as the original command.
+            self.journal.data["clusters"].setdefault(cluster, {"paused": True})
         self.journal.save()
+        instrumented = set()
         for sts_kind, command in (("tikv", tikv_command), ("pd", pd_command)):
             for cluster in clusters:
                 for name in self.cluster_statefulsets(cluster, sts_kind):
                     current = json.loads(self.kubectl("get", "statefulset", name, "-o", "json").stdout)
                     partition = current["spec"]["updateStrategy"]["rollingUpdate"].get("partition", 0)
                     container = current["spec"]["template"]["spec"]["containers"][0]
-                    self.journal.data["statefulsets"][name] = {
+                    self.journal.data["statefulsets"].setdefault(name, {
                         "command": container["command"], "partition": partition,
-                        "cluster": cluster}
+                        "cluster": cluster})
                     self.journal.save()
                     # The operator parks the partition at the replica count, so a
                     # template change alone never rolls the Pods.
@@ -234,6 +237,10 @@ class ManualEnvironment:
                         {"op": "replace", "path": "/spec/updateStrategy/rollingUpdate/partition",
                          "value": 0}]))
                     self.kubectl("rollout", "status", "sts/" + name, "--timeout=600s", timeout=620)
+                    instrumented.add(cluster)
+        missing = sorted(set(clusters) - instrumented)
+        if missing:
+            raise RuntimeError("clusters without a TiKV/PD StatefulSet: %s" % ", ".join(missing))
         return {"wrapper_sha256": wrapper_sha, "statefulsets": sorted(self.journal.data["statefulsets"])}
 
     def cluster_statefulsets(self, cluster, kind):
@@ -246,10 +253,8 @@ class ManualEnvironment:
             owners = item["metadata"].get("ownerReferences") or []
             if len(owners) == 1 and owners[0]["kind"] == "TidbCluster" and owners[0]["name"] == cluster:
                 names.append(item["metadata"]["name"])
-        names = [name for name in names if name.endswith(suffix)]
-        if not names:
-            raise RuntimeError("no %s StatefulSet for cluster %s" % (kind, cluster))
-        return sorted(names)
+        # A TiKV-only cluster (a Log Store group) legitimately has no PD.
+        return sorted(name for name in names if name.endswith(suffix))
 
     def restore(self):
         for name, item in sorted(self.journal.data["statefulsets"].items()):
