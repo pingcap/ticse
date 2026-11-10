@@ -4,12 +4,11 @@
 use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
-use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
+use bytes::Buf;
+use cloud_encryption::EncryptionKeyError;
 use collections::HashSet;
 use kvengine::{
-    Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
-    collect_snap_lock_txn_file_refs,
+    Engine, Shard, ShardMeta, collect_snap_lock_txn_file_refs,
     table::{
         SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
@@ -31,6 +30,7 @@ use slog_global::info;
 use tikv_util::{debug, warn};
 use trace_event::types::TraceContext;
 
+use super::recovery_log::{prepare_txn_file_ref, recover_change_set};
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
     RegionIdVer, TERM_KEY, is_change_set_affect_mem_table, is_property_change_set,
@@ -176,48 +176,6 @@ impl RecoverHandler {
         self.black_list.take()
     }
 
-    fn load_region_meta(&self, shard_id: u64, shard_ver: u64) -> (metapb::Region, u64) {
-        let peer_id = self.get_peer_id(shard_id);
-        let tag = PeerTag::new(self.store_id, RegionIdVer::new(shard_id, shard_ver));
-
-        let mut region_state = self
-            .rf_engine
-            .load_region_state(peer_id, shard_ver)
-            .unwrap_or_else(|| {
-                panic!(
-                    "{} failed to get region state, state key {:?}, state keys {:?}",
-                    tag,
-                    region_state_key(shard_ver),
-                    self.get_state_keys(peer_id)
-                );
-            });
-        let region = region_state.take_region();
-
-        let raft_state_key = raft_state_key(shard_ver);
-        let raft_state_val = self
-            .rf_engine
-            .get_state(peer_id, &raft_state_key)
-            .unwrap_or_else(|| {
-                panic!(
-                    "{} failed to get raft state, state keys {:?}",
-                    tag,
-                    self.get_state_keys(peer_id)
-                );
-            });
-        let mut raft_state = RaftState::default();
-        raft_state.unmarshal(raft_state_val.as_ref());
-        (region, raft_state.last_preprocessed_index)
-    }
-
-    fn get_state_keys(&self, peer_id: u64) -> Vec<Bytes> {
-        let mut state_keys = vec![];
-        self.rf_engine.iterate_peer_states(peer_id, false, |k, _| {
-            state_keys.push(k.clone());
-            true
-        });
-        state_keys
-    }
-
     fn execute_admin_request(
         applier: &mut Applier,
         ctx: &mut ApplyContext,
@@ -251,28 +209,22 @@ impl RecoverHandler {
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
         let apply_state = RaftApplyState::new(applied_index, applied_index_term);
-        let (region_meta, preprocessed_index) = self.load_region_meta(shard.id, shard.ver);
+        let peer_id = self.get_peer_id(shard.id);
+        let (region_meta, preprocessed_index) =
+            load_region_meta(&self.rf_engine, self.store_id, peer_id, shard.id, shard.ver);
         let low_idx = applied_index + 1;
         let high_idx = preprocessed_index + 1;
         info!("{} recover: [{}, {})", tag, low_idx, high_idx,);
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
-        let peer_id = self.get_peer_id(shard.id);
-        self.rf_engine
-            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries, None)
-            .map_err(|e| {
-                let stats = self.rf_engine.get_peer_stats(peer_id);
-                let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
-                let err_msg = format!(
-                    "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    tag,
-                    e,
-                    stats,
-                    truncated_state,
-                    low_idx,
-                    high_idx
-                );
-                kvengine::Error::ErrOpen(err_msg)
-            })?;
+        fetch_entries(
+            &self.rf_engine,
+            &tag,
+            peer_id,
+            low_idx,
+            high_idx,
+            None,
+            &mut entries,
+        )?;
         if entries.is_empty() {
             return Ok(());
         }
@@ -289,7 +241,6 @@ impl RecoverHandler {
             }
             Err(err) => return Err(err),
         };
-        let encryption_key = snap.get_encryption_key();
         let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
 
         for e in &entries {
@@ -300,9 +251,7 @@ impl RecoverHandler {
             ctx.exec_log_term = e.get_term();
             let req = match applier.parse_cmd(e) {
                 Ok(req) => req,
-                Err(err) => {
-                    return defer_encryption_recover(tag, ctx.exec_log_index, err);
-                }
+                Err(err) => return defer_encryption_recover(tag, ctx.exec_log_index, err),
             };
             if req.get_header().get_region_epoch().version != shard.ver {
                 continue;
@@ -313,27 +262,41 @@ impl RecoverHandler {
                 if is_split_or_prepare_merge && shard.has_txn_file_locks() {
                     info!("{} recover: split/prepare_merge is ignored due to txn file locks", tag; "log_index" => ctx.exec_log_index);
                 } else if is_split_or_prepare_merge || admin.has_commit_merge() {
-                    // We are recovering an parent shard, we need to switch the mem-table for
-                    // children to copy.
                     ctx.engine.switch_mem_table(
                         shard,
                         SnapVersion::new(meta.base_version, ctx.exec_log_index),
                         true,
                         ctx.exec_log_index,
                     );
-                    // It is the last command for a parent shard, we should return here.
                     return Ok(());
                 } else {
                     Self::execute_admin_request(&mut applier, ctx, req)?;
                 }
             } else if let Some(custom) = rlog::get_custom_log(&req) {
-                if rlog::is_txn_file_ref(custom.data) {
-                    let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    let encryption_state = encryption_key.to_encryption_state();
-                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state)?;
+                let encryption_state = applier.current_encryption_state();
+                if custom.is_txn_file_ref() {
+                    prepare_txn_file_ref(
+                        &ctx.engine,
+                        &custom.get_txn_file_ref().unwrap(),
+                        encryption_state.clone(),
+                    )?;
                 }
-                let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {
-                    // parent table may failed to apply change set, because write cf sst is mising.
+                let cs = if custom.get_type() == rlog::CustomRaftLogType::EngineMeta && !is_parent {
+                    let change_set = custom.get_change_set().unwrap();
+                    let encryption_key = if is_property_change_set(&change_set) {
+                        None
+                    } else {
+                        match encryption_state.resolve_ready_key() {
+                            Ok(key) => key,
+                            Err(err) => {
+                                warn!(
+                                    "[CMEK] {} defer startup recover at engine meta log {}; error {}",
+                                    tag, ctx.exec_log_index, err,
+                                );
+                                return Ok(());
+                            }
+                        }
+                    };
                     Some(recover_change_set(
                         ctx,
                         e,
@@ -361,7 +324,7 @@ impl RecoverHandler {
                             return Ok(());
                         }
                         Err(ApplyLogError::Error(err)) => {
-                            // Only duplicated pre-split may fail, we can ignore this error.
+                            // Only duplicated pre-split may fail, so this error is safe to ignore.
                             warn!("{} failed to execute custom log {:?}", tag, err);
                         }
                     }
@@ -396,51 +359,6 @@ impl kvengine::RecoverHandler for RecoverHandler {
     fn meta_pack_reader(&self) -> Option<&MetaPackReader> {
         self.meta_pack_reader.as_ref()
     }
-}
-
-fn prepare_txn_file_ref(
-    kv: &Engine,
-    txn_file_ref: &kvenginepb::TxnFileRef,
-    encryption_state: EncryptionState,
-) -> kvengine::Result<()> {
-    let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(
-        txn_file_ref.chunk_ids.clone(),
-        encryption_state,
-        IoType::Other,
-    )
-}
-
-fn recover_change_set(
-    ctx: &mut ApplyContext,
-    e: &eraftpb::Entry,
-    meta: &ShardMeta,
-    encryption_key: Option<&EncryptionKey>,
-    custom: &CustomRaftLog<'_>,
-    meta_pack_reader: Option<&MetaPackReader>,
-) -> kvengine::Result<ChangeSet> {
-    let mut cs = custom.get_change_set().unwrap();
-    // Change sets that only set property are applied synchronously by
-    // exec_custom_log, other change sets are applied asynchronously.
-    if !is_property_change_set(&cs) {
-        cs.sequence = e.get_index();
-        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
-            // We don't have a background region worker now, should do it
-            // synchronously.
-            let cs1 = ctx.engine.prepare_change_set(
-                std::mem::take(&mut cs),
-                PrepareOpts {
-                    prepare_type: FilePrepareType::from_shard_meta(meta),
-                    encryption_state: encryption_key.to_encryption_state(),
-                    meta_pack_reader,
-                    ..Default::default()
-                },
-            )?;
-            ctx.engine.apply_change_set(&cs1)?;
-            cs = cs1.into_inner();
-        }
-    }
-    Ok(cs)
 }
 
 struct PeerToDestroy {
@@ -701,4 +619,70 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+fn load_region_meta(
+    rf_engine: &rfengine::RfEngine,
+    store_id: u64,
+    peer_id: u64,
+    shard_id: u64,
+    shard_ver: u64,
+) -> (metapb::Region, u64) {
+    let tag = PeerTag::new(store_id, RegionIdVer::new(shard_id, shard_ver));
+    let get_state_keys = || {
+        let mut state_keys = vec![];
+        rf_engine.iterate_peer_states(peer_id, false, |key, _| {
+            state_keys.push(key.clone());
+            true
+        });
+        state_keys
+    };
+
+    let mut region_state = rf_engine
+        .load_region_state(peer_id, shard_ver)
+        .unwrap_or_else(|| {
+            panic!(
+                "{} failed to get region state, state key {:?}, state keys {:?}",
+                tag,
+                region_state_key(shard_ver),
+                get_state_keys()
+            );
+        });
+    let region = region_state.take_region();
+
+    let raft_state_key = raft_state_key(shard_ver);
+    let raft_state_val = rf_engine
+        .get_state(peer_id, &raft_state_key)
+        .unwrap_or_else(|| {
+            panic!(
+                "{} failed to get raft state, state keys {:?}",
+                tag,
+                get_state_keys()
+            );
+        });
+    let mut raft_state = RaftState::default();
+    raft_state.unmarshal(raft_state_val.as_ref());
+    (region, raft_state.last_preprocessed_index)
+}
+
+fn fetch_entries(
+    rf_engine: &rfengine::RfEngine,
+    tag: &impl std::fmt::Display,
+    peer_id: u64,
+    low_idx: u64,
+    high_idx: u64,
+    max_size: Option<usize>,
+    entries: &mut Vec<eraftpb::Entry>,
+) -> kvengine::Result<()> {
+    rf_engine
+        .fetch_raft_entries_to(peer_id, low_idx, high_idx, max_size, entries, None)
+        .map(|_| ())
+        .map_err(|err| {
+            let stats = rf_engine.get_peer_stats(peer_id);
+            let truncated_state = load_raft_truncated_state(rf_engine, peer_id);
+            kvengine::Error::ErrOpen(format!(
+                "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
+                tag, err, stats, truncated_state, low_idx, high_idx
+            ))
+        })
 }

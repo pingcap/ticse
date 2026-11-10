@@ -1227,8 +1227,9 @@ CMEK data key auto rotation.
 rfstore includes a recovery path for offline or special restore flows.
 
 Recover handler overview.
-- `RecoverHandler` loads region meta and raft state from rfengine.
-- It replays entries from applied index to last preprocessed index.
+- `RecoverHandler` handles best-effort startup recovery. It loads region meta
+  and raft state from rfengine and replays entries from applied index to last
+  preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
 - Whole-keyspace cleanup persists a full empty checkpoint at its Raft index
   and term. Replacing the metadata base and diffs together lets normal and
@@ -1237,6 +1238,42 @@ Recover handler overview.
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
+- `raft_log_backup::replay::Replayer` uses shared preprocessing to validate the
+  source layout, including compactions, while its restore target retains their
+  inputs because compaction outputs are unavailable. Their mutable properties
+  must be independent: source cleanup must leave target delete prefixes pending.
+  Retained inputs can hide a source-accepted ingest. Replay rewrites conflicting
+  SSTs as WRITE-only L0s under new IDs, preserving data/index bytes. Their
+  synthetic version follows the ingest index; ordering against delayed source
+  flushes remains unresolved, as documented at the rewrite call site. Only
+  conflicting SSTs undergo rewrite on the DFS runtime. The Region awaits each
+  result before advancing its target layout. Region-owned preprocess and apply
+  contexts remain valid across yields and worker migration. The Region future
+  owns cancellation of DFS tasks; they retain only the engine and I/O inputs.
+  This boundary requires careful review: hard-limit switches happen during writes,
+  and a flush record can follow later writes in another batch. Replay loads the
+  retained SST snapshot first, then passes entries above its data sequence to
+  the normal applier after scanning metadata through the Region's target.
+  Offline snapshots eagerly load L0s containing LOCK_CF; other L0s remain
+  available for lazy reads, including duplicate-commit recovery. This preserves
+  pre-tail locks without materializing split WRITE-only flush outputs. Replay
+  owns this filter: loaded L0 metadata avoids I/O; otherwise local/remote footer
+  reads establish CF membership before preparation. Remote probes use the
+  existing per-request DFS concurrency limit. Flush timestamps exclude LOCK_CF,
+  so timestamp bounds alone cannot replace CF classification.
+  Archive classification shares the peer request-decoding gate and includes
+  ConfChanges for sanitizing. Keep these decisions coupled when adding commands;
+  ordinary payloads, including encrypted writes, remain opaque.
+  Block publication ranges preserve continuity checks despite sparse entry
+  indexes, while sanitized preprocessing tail entries must survive into apply.
+  Its scene suppresses asynchronous prepare messages. Final persistence uses
+  the shared restore flush. Source Region identity stays in the
+  checkpoint while apply uses synthetic peers. Each Region runs as an actor; its
+  handle keeps the mailbox open, preserving entry and checkpoint order.
+  Each actor advances preprocessing and tail apply from publication coverage;
+  checkpoint requests only observe its current state. The session joins replay
+  workers before releasing its empty scratch RfEngine;
+  replay never writes source logs or metadata into it.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

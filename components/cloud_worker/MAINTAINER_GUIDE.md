@@ -1173,6 +1173,9 @@ The key correctness points are in the restore state machine.
   keyspace. It is selected only by the explicit
   `restore_mode=online_snapshot` query parameter and rejects backup/PiTR
   parameters.
+- **RaftLogBackup**: restore a managed export's manifest through the v1x
+  task API. The source keyspace is selected by ID because these
+  manifests retain Region identities rather than PD keyspace-name metadata.
 
 A PiTR request can select:
 - An existing incremental backup after the target time.

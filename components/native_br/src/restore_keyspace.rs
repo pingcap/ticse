@@ -83,9 +83,10 @@ use slog_global::{debug, error, info, warn};
 use tempfile::Builder as TempDirBuilder;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
-    defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
-    retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try,
+    codec::bytes::encode_bytes_maybe_empty, config::AbsoluteOrPercentSize, defer,
+    http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
+    sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{
     runtime::Runtime,
@@ -137,13 +138,14 @@ const RECENT_FILE_RETAIN_SKIP_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const RESTORE_SCHEDULE_GUARD_TTL: Duration = Duration::from_secs(60);
 const RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 
-const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
+pub(crate) const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
 const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
+/// Loads materialized snapshots without replaying a local Raft engine.
 #[derive(Clone)]
-struct SnapshotNoopRecovery;
+pub struct SnapshotNoopRecovery;
 
 impl kvengine::RecoverHandler for SnapshotNoopRecovery {
     fn recover(
@@ -158,13 +160,13 @@ impl kvengine::RecoverHandler for SnapshotNoopRecovery {
 }
 
 fn build_packed_restore_table_filter(shards_need_truncate: HashSet<u64>) -> LoadTableFilterFn {
-    Arc::new(move |shard_id, _: &_| shards_need_truncate.contains(&shard_id))
+    Arc::new(move |shard_id, _, _: &_| shards_need_truncate.contains(&shard_id))
 }
 
 fn build_lock_resolving_restore_table_filter(
     shards_need_truncate: HashSet<u64>,
 ) -> LoadTableFilterFn {
-    Arc::new(move |shard_id, table: &kvengine::FileMeta| {
+    Arc::new(move |shard_id, _, table: &kvengine::FileMeta| {
         shards_need_truncate.contains(&shard_id) || table.has_locks()
     })
 }
@@ -234,6 +236,7 @@ pub enum RestoreStep {
     CaptureOnlineSnapshot,
     RemoveTiFlashReplicas,
     LoadBackupMeta,
+    ReplayRaftLogBackup,
     ExtractBackupShards,
     ResolveLocks,
     FlushShards,
@@ -960,7 +963,7 @@ pub fn restore_keyspace(
     )
 }
 
-fn resolve_flush_and_restore_cluster(
+pub(crate) fn resolve_flush_and_restore_cluster(
     cluster: &mut BackupCluster,
     config: RestoreConfig,
     runtime: &Runtime,
@@ -1155,10 +1158,9 @@ fn prepare_and_restore_cluster_with_schedule_guard(
         }
         None => cluster.pause_merge_and_scheduler_during_restore(&key_range, runtime)?,
     };
-    let scheduling_guard_state =
-        (!cluster.static_region_metas.is_empty()).then(|| scheduling_guard.state());
+    let scheduling_guard_state = cluster.is_online_snapshot.then(|| scheduling_guard.state());
 
-    if !cluster.static_region_metas.is_empty() {
+    if cluster.is_online_snapshot {
         check_restore_deadline(deadline, "online snapshot placement")?;
         let placement_timeout = match deadline {
             Some(deadline) => deadline.cap_timeout(
@@ -2357,7 +2359,9 @@ pub struct BackupCluster {
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id -> StorePeer{store_id, peer_id}. Used to resolve locks.
     shards_store_map: Option<Arc<HashMap<u64 /* shard_id */, StorePeer>>>,
-    // Static source Region metadata used by online snapshot lock resolution.
+    // Online snapshot sources require source-voter placement and target epoch fences.
+    is_online_snapshot: bool,
+    // Static source Region metadata used by direct snapshot lock resolution.
     static_region_metas: HashMap<u64, (metapb::Region, metapb::Peer)>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
@@ -2423,7 +2427,8 @@ impl Drop for BackupCluster {
     }
 }
 
-fn resolve_master_key(
+/// Reuses the caller's master key or resolves it once for the restore path.
+pub fn resolve_master_key(
     dfs: &Arc<dyn Dfs>,
     security_conf: &SecurityConfig,
     injected: Option<MasterKey>,
@@ -2458,6 +2463,7 @@ impl BackupCluster {
         self.store_shards.clear();
         self.shards_store_map = None;
         self.static_region_metas.clear();
+        self.is_online_snapshot = false;
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
@@ -2562,6 +2568,7 @@ impl BackupCluster {
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
+            is_online_snapshot: false,
             static_region_metas: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
@@ -2580,7 +2587,6 @@ impl BackupCluster {
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
-
         // If the cluster backup already has tolerate error, we can't tolerate more
         // errors in restoration.
         let mut tolerate_err = if cluster_meta.get_tolerated_err() > 0 {
@@ -2764,6 +2770,7 @@ impl BackupCluster {
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
+            is_online_snapshot: false,
             static_region_metas: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
@@ -2828,6 +2835,28 @@ impl BackupCluster {
         Ok(())
     }
 
+    fn initialize_static_region_metas(
+        &mut self,
+        regions: impl IntoIterator<Item = (u64, metapb::Region, metapb::Peer)>,
+    ) {
+        let regions = regions.into_iter();
+        let capacity = regions.size_hint().0;
+        let mut shard_store_map = HashMap::with_capacity(capacity);
+        let mut static_region_metas = HashMap::with_capacity(capacity);
+        for (shard_id, region, leader) in regions {
+            shard_store_map.insert(
+                shard_id,
+                StorePeer {
+                    store_id: leader.get_store_id(),
+                    peer_id: leader.get_id(),
+                },
+            );
+            static_region_metas.insert(shard_id, (region, leader));
+        }
+        self.shards_store_map = Some(Arc::new(shard_store_map));
+        self.static_region_metas = static_region_metas;
+    }
+
     pub fn of_packed(
         packed_backup: &PackedBackup,
         path: PathBuf,
@@ -2867,6 +2896,68 @@ impl BackupCluster {
             .unwrap()
             .take_shards()
             .unwrap();
+        Ok(cluster)
+    }
+
+    /// Builds a cluster from complete, durable snapshots whose locks may still
+    /// need resolution. Region metadata is derived from the snapshot ranges.
+    pub fn of_snapshots<'a>(
+        source_cluster_id: u64,
+        keyspace_id: u32,
+        snapshots: impl IntoIterator<Item = &'a pb::ChangeSet>,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: Option<PdControl>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        master_key: Option<MasterKey>,
+    ) -> Result<Self> {
+        let mut cluster = Self::new_snapshot_restore_cluster(
+            source_cluster_id,
+            keyspace_id,
+            path,
+            pd_client,
+            pd_control,
+            dfs,
+            restore_conf,
+            target_keyspace_id,
+            truncate_ts,
+            master_key,
+        )?;
+        cluster.initialize_snapshot_shards(snapshots)?;
+        cluster.verify_snapshot_shards()?;
+
+        let regions = cluster
+            .shards
+            .values()
+            .map(|shard| {
+                let mut peer = metapb::Peer::default();
+                peer.set_id(SNAPSHOT_RESTORE_PEER_ID);
+                peer.set_store_id(SNAPSHOT_RESTORE_STORE_ID);
+                let mut region = metapb::Region::default();
+                region.set_id(shard.region_id);
+                region.mut_region_epoch().set_version(shard.ver());
+                region.set_start_key(encode_bytes_maybe_empty(shard.start()));
+                if shard.end() != GLOBAL_SHARD_END_KEY {
+                    region.set_end_key(encode_bytes_maybe_empty(shard.end()));
+                }
+                region.set_peers(vec![peer.clone()].into());
+                (shard.region_id, region, peer)
+            })
+            .collect::<Vec<_>>();
+        cluster.initialize_static_region_metas(regions);
+        cluster.check_all_shard_files()?;
+
+        let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
+        let table_filter = cluster.lock_resolving_restore_table_filter();
+        cluster.setup_kv_engine_with(
+            SNAPSHOT_RESTORE_STORE_ID,
+            &config,
+            SnapshotNoopRecovery,
+            table_filter,
+        )?;
         Ok(cluster)
     }
 
@@ -2971,22 +3062,14 @@ impl BackupCluster {
             .initialize_snapshot_shards(snapshots.iter().map(|snapshot| &snapshot.change_set))?;
         cluster.verify_snapshot_shards()?;
 
-        let mut shard_store_map = HashMap::with_capacity(snapshots.len());
-        let mut static_region_metas = HashMap::with_capacity(snapshots.len());
-        for snapshot in &snapshots {
-            let shard_id = snapshot.change_set.get_shard_id();
-            shard_store_map.insert(
-                shard_id,
-                StorePeer {
-                    store_id: snapshot.leader.get_store_id(),
-                    peer_id: snapshot.leader.get_id(),
-                },
-            );
-            static_region_metas
-                .insert(shard_id, (snapshot.region.clone(), snapshot.leader.clone()));
-        }
-        cluster.shards_store_map = Some(Arc::new(shard_store_map));
-        cluster.static_region_metas = static_region_metas;
+        cluster.is_online_snapshot = true;
+        cluster.initialize_static_region_metas(snapshots.iter().map(|snapshot| {
+            (
+                snapshot.change_set.get_shard_id(),
+                snapshot.region.clone(),
+                snapshot.leader.clone(),
+            )
+        }));
 
         let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
         // Reuse the restore filter: shards marked for truncation select all
@@ -3241,8 +3324,8 @@ impl BackupCluster {
     fn setup_kv_engine(&mut self, store_id: u64) -> Result<()> {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
-        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let table_filter = self.lock_resolving_restore_table_filter();
+        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         self.setup_kv_engine_with(store_id, &conf, recoverer, table_filter)
     }
 
@@ -4418,7 +4501,7 @@ impl BackupCluster {
         &self,
         aligned_regions: &[AlignedRegion],
     ) -> Result<usize> {
-        if self.static_region_metas.is_empty() {
+        if !self.is_online_snapshot {
             return Ok(0);
         }
         let mut unaligned = 0;
@@ -4467,7 +4550,7 @@ impl BackupCluster {
         scheduling_guard: &RestoreScheduleGuardState,
         runtime: &Runtime,
     ) -> Result<()> {
-        if self.static_region_metas.is_empty() {
+        if !self.is_online_snapshot {
             return Ok(());
         }
         let Some(pd_control) = self.pd_control.clone() else {
@@ -4507,7 +4590,7 @@ impl BackupCluster {
         key_ranges: &[(&[u8], &[u8])],
         runtime: &Runtime,
     ) -> Result<RestoreScheduleGuard> {
-        let required = !self.static_region_metas.is_empty();
+        let required = self.is_online_snapshot;
         let Some(pd) = self.pd_control.clone() else {
             if required {
                 return Err(box_err!(
@@ -4568,7 +4651,7 @@ impl BackupCluster {
         // Online snapshot restore follows every split reconciliation with an
         // exact source-voter placement pass. A best-effort scatter would only
         // create unrelated PD operators that the placement pass must wait for.
-        let scatter_coarse_regions = self.static_region_metas.is_empty();
+        let scatter_coarse_regions = !self.is_online_snapshot;
         self.split_regions_for_keys(
             coarse_split_keys,
             split_keys,
@@ -7502,14 +7585,14 @@ mod tests {
         lock_table.set_level(1);
         let lock_cf_file = kvengine::FileMeta::from_table(&lock_table);
 
-        assert!(packed_filter(1, &regular_file));
-        assert!(online_filter(1, &regular_file));
-        assert!(!packed_filter(2, &lock_file));
-        assert!(online_filter(2, &lock_file));
-        assert!(!packed_filter(2, &lock_cf_file));
-        assert!(online_filter(2, &lock_cf_file));
-        assert!(!packed_filter(2, &regular_file));
-        assert!(!online_filter(2, &regular_file));
+        assert!(packed_filter(1, 42, &regular_file));
+        assert!(online_filter(1, 42, &regular_file));
+        assert!(!packed_filter(2, 42, &lock_file));
+        assert!(online_filter(2, 42, &lock_file));
+        assert!(!packed_filter(2, 42, &lock_cf_file));
+        assert!(online_filter(2, 42, &lock_cf_file));
+        assert!(!packed_filter(2, 42, &regular_file));
+        assert!(!online_filter(2, 42, &regular_file));
     }
 
     #[test]

@@ -119,9 +119,10 @@ impl Engine {
 const FILE_LOCK_SLOTS: usize = 1024;
 
 /// LoadTableFilterFn is used to filter tables which are not necessary to load
-/// from DFS to local disks during restoration.
+/// from DFS to local disks during restoration. The predicate receives the shard
+/// ID, file ID, and file metadata.
 pub type LoadTableFilterFn =
-    Arc<dyn Fn(u64 /* shard_id */, &FileMeta) -> bool + Send + Sync + 'static>;
+    Arc<dyn Fn(u64 /* shard_id */, u64 /* file_id */, &FileMeta) -> bool + Send + Sync + 'static>;
 
 impl Engine {
     #[allow(deprecated)]
@@ -636,6 +637,11 @@ impl Drop for EngineCore {
 }
 
 impl EngineCore {
+    /// Allocates a fresh file ID from the engine's shared allocator.
+    pub async fn alloc_file_id(&self) -> Result<u64> {
+        Ok(self.id_allocator.alloc_id_async(1).await?[0])
+    }
+
     pub fn set_engine_id(&self, engine_id: u64) {
         self.engine_id.store(engine_id, Ordering::Release);
     }

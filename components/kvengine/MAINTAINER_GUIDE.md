@@ -900,7 +900,9 @@ Why:
 - `prepare_change_set` resolves file ids and loads local handles.
 - When prepared, the ChangeSet contains actual table objects.
 - PrepareType can limit loading to row or columnar files.
-- Table filters can skip files during restore or partial recovery.
+- Table filters can skip files during restore or partial recovery. Callers may
+  classify files before preparation; the synchronous predicate consumes those
+  results while deferred descriptors remain available for lazy loading.
 - `PrepareOpts::io_type` defaults to `Other` and is passed explicitly through
   asynchronous table, schema, and transaction-chunk loading. It labels
   remote-read metrics and synchronous local OS I/O; rate-limiter scheduling
@@ -1982,6 +1984,10 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
+- Segment metadata and data objects use the same hash partitions as SSTs to
+  spread object-store traffic. `Dfs::enumerate` owns discovery and returns
+  ascending, unique IDs per `FileType`, keeping file consumers independent of
+  object layout. Raw listing serves named objects and storage properties.
 - File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
   [critical config check](../../src/config.rs) preserves both membership and
   order across restarts. Changing either would remap existing files.

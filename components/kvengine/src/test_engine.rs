@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env,
     ops::Deref,
     path::Path,
@@ -67,6 +68,195 @@ pub const DEF_BLOCK_SIZE: usize = 4 << 10;
 pub const DEF_MIN_BLOB_SIZE: u32 = 64;
 
 pub const TABLE_KEY_PREFIX: &str = "t_";
+
+/// Creates a single-key prewrite lock with a short value.
+pub fn new_test_lock(key: &[u8], start_ts: u64, value: &[u8]) -> txn_types::Lock {
+    txn_types::Lock::new(
+        txn_types::LockType::Put,
+        key.to_vec(),
+        start_ts.into(),
+        3000,
+        Some(value.to_vec()),
+        txn_types::TimeStamp::zero(),
+        1,
+        txn_types::TimeStamp::zero(),
+    )
+}
+
+/// Expected MVCC contents, independent of snapshots and Raft log encoding.
+/// Verification scans every supplied shard at version boundaries, including
+/// deletions, and compares the complete unresolved lock set.
+#[derive(Clone, Default)]
+pub struct SnapshotTestData {
+    writes: BTreeMap<Vec<u8>, BTreeMap<u64, Option<Vec<u8>>>>,
+    locks: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl SnapshotTestData {
+    /// Records a committed value at its commit timestamp.
+    pub fn put(&mut self, key: &[u8], commit_ts: u64, value: &[u8]) {
+        self.writes
+            .entry(key.to_vec())
+            .or_default()
+            .insert(commit_ts, Some(value.to_vec()));
+    }
+
+    /// Records a committed deletion while retaining older versions.
+    pub fn delete(&mut self, key: &[u8], commit_ts: u64) {
+        self.writes
+            .entry(key.to_vec())
+            .or_default()
+            .insert(commit_ts, None);
+    }
+
+    /// Records an ordinary or shared lock expected after materialization.
+    pub fn lock(&mut self, key: &[u8], value: &[u8]) {
+        self.locks.insert(key.to_vec(), value.to_vec());
+    }
+
+    /// Selects the requested data independently of the loaded shard ranges.
+    pub fn in_range(&self, start: &[u8], end: &[u8]) -> Self {
+        Self {
+            writes: self
+                .writes
+                .range(start.to_vec()..end.to_vec())
+                .map(|(key, versions)| (key.clone(), versions.clone()))
+                .collect(),
+            locks: self
+                .locks
+                .range(start.to_vec()..end.to_vec())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        }
+    }
+
+    /// Writes the expected contents inside one shard's outer key range.
+    pub fn write_to(&self, batch: &mut WriteBatch, start: &[u8], end: &[u8]) {
+        for (key, versions) in self.writes.range(start.to_vec()..end.to_vec()) {
+            for (&ts, value) in versions {
+                match value {
+                    Some(value) => batch.put(WRITE_CF, key, value, 0, &[], ts),
+                    // MVCC deletion is a committed empty value, distinct from
+                    // the engine tombstone that removes an internal record.
+                    None => batch.put(WRITE_CF, key, &[], 0, &[], ts),
+                }
+            }
+        }
+        for (key, value) in self.locks.range(start.to_vec()..end.to_vec()) {
+            batch.put(LOCK_CF, key, value, 0, &[], 0);
+        }
+    }
+
+    /// Compares committed rows, deletion markers, commit timestamps and locks.
+    /// Checking immediately before each commit detects lost history and
+    /// early visibility; whole-range scans also detect unexpected rows and
+    /// missing tombstones.
+    pub fn verify(&self, engine: &Engine, shard_ids: &[u64]) {
+        let snapshots = shard_ids
+            .iter()
+            .map(|&id| engine.get_shard(id).unwrap().try_new_snap_access().unwrap())
+            .collect::<Vec<_>>();
+        let mut timestamps = BTreeSet::from([u64::MAX]);
+        for versions in self.writes.values() {
+            for &ts in versions.keys() {
+                timestamps.insert(ts);
+                timestamps.insert(ts.saturating_sub(1));
+            }
+        }
+        engine.get_dfs().get_runtime().block_on(async {
+            for ts in timestamps {
+                let expected = self
+                    .writes
+                    .iter()
+                    .filter_map(|(key, versions)| {
+                        let (&version, value) = versions.range(..=ts).next_back()?;
+                        Some((key.clone(), (version, value.clone())))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let mut actual = BTreeMap::new();
+                for snap in &snapshots {
+                    let mut iter = snap
+                        .new_iterator_async(WRITE_CF, false, false, Some(ts), false)
+                        .await;
+                    iter.rewind_async().await;
+                    while iter.valid() {
+                        let key = iter.key().to_vec();
+                        let value = iter.val();
+                        let value = (!value.is_empty()).then(|| value.to_vec());
+                        let row = (iter.version(), value);
+                        assert!(actual.insert(key, row).is_none(), "overlapping shards");
+                        iter.next_async().await;
+                    }
+                }
+                assert_eq!(actual, expected, "committed contents at timestamp {ts}");
+            }
+            let expected = self
+                .locks
+                .iter()
+                .map(|(key, value)| (key.clone(), txn_types::parse_lock(value).unwrap()))
+                .collect::<BTreeMap<_, _>>();
+            let mut actual = BTreeMap::new();
+            for snap in &snapshots {
+                // Lock versions are internal write sequences. A chunk-only
+                // snapshot can retain references beyond its SST data sequence.
+                let mut iter = snap
+                    .new_iterator_async(LOCK_CF, false, false, Some(u64::MAX), false)
+                    .await;
+                iter.rewind_async().await;
+                while iter.valid() {
+                    let key = iter.key().to_vec();
+                    // Txn-file reconstruction appends the short value to an
+                    // existing prefix, so equivalent lock fields can have a
+                    // different serialization order.
+                    let lock = txn_types::parse_lock(iter.val()).unwrap();
+                    assert!(actual.insert(key, lock).is_none());
+                    iter.next_async().await;
+                }
+            }
+            assert_eq!(actual, expected, "unresolved lock contents");
+        });
+    }
+
+    /// Loads durable snapshots in a fresh engine and checks their contents.
+    /// Only DFS and encryption context are shared with the producing engine.
+    pub fn verify_snapshots(
+        &self,
+        fs: Arc<dyn dfs::Dfs>,
+        master_key: MasterKey,
+        snapshots: &[pb::ChangeSet],
+    ) {
+        let tester = EngineTester::new_with_custom_options(false, DEF_BLOCK_SIZE, |opts| {
+            opts.for_restore = true;
+        });
+        tester.metas.clear();
+        for cs in snapshots {
+            tester
+                .metas
+                .insert(cs.shard_id, Arc::new(ShardMeta::new(1, cs)));
+        }
+        let mut iter = tester.clone();
+        let (sender, _receiver) = mpsc::unbounded();
+        let engine = Engine::open(
+            fs,
+            tester.opts.clone(),
+            tester.config.clone(),
+            &mut iter,
+            tester.clone(),
+            tester.core.clone(),
+            Box::new(TestMetaChangeListener { sender }),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(StoreLimiter::dummy()),
+            None,
+            master_key,
+            Arc::new(SecurityManager::default()),
+            true,
+        )
+        .unwrap();
+        tikv_util::defer!(engine.close());
+        let ids = snapshots.iter().map(|cs| cs.shard_id).collect::<Vec<_>>();
+        self.verify(&engine, &ids);
+    }
+}
 
 /// Wrap `Engine` to make sure that it will be closed after the test, and not
 /// interfere with other tests.
