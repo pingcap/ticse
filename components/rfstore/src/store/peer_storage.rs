@@ -804,6 +804,7 @@ impl PeerStorage {
         );
         let snap = ready.snapshot();
         let (region, change_set) = decode_snap_data(snap.get_data())?;
+        let shard_meta = ShardMeta::new(self.store_id, &change_set);
         if region.get_id() != self.get_region_id() {
             return Err(box_err!(
                 "mismatch region id {} != {}",
@@ -835,7 +836,6 @@ impl PeerStorage {
         self.last_term = last_term;
         self.apply_state.applied_index = last_index;
         self.apply_state.applied_index_term = last_term;
-        let shard_meta = ShardMeta::new(self.store_id, &change_set);
         write_engine_meta(ctx.persist.unclassified_writes(), self.peer_id, &shard_meta);
         self.truncate_raft_log(ctx.persist.unclassified_writes(), last_index, last_term);
         if let Some(edge) = recovery_dependency {
@@ -1371,13 +1371,17 @@ pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::Change
     buf.freeze()
 }
 
-pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
-    let mut offset = 0;
-    let size1 = LittleEndian::read_u32(data) as usize;
-    offset += 4;
+/// Decodes the Region identity without loading the snapshot's file metadata.
+pub fn decode_snap_region(data: &[u8]) -> Result<metapb::Region> {
+    let size = LittleEndian::read_u32(data) as usize;
     let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[offset..(offset + size1)])?;
-    offset += size1;
+    region.merge_from_bytes(&data[4..4 + size])?;
+    Ok(region)
+}
+
+pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    let region = decode_snap_region(data)?;
+    let mut offset = 4 + LittleEndian::read_u32(data) as usize;
     let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
     offset += 4;
     let mut change_set = kvenginepb::ChangeSet::default();

@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp, collections::HashMap, iter::Iterator};
+use std::{cmp, collections::HashMap, iter::Iterator, time::Instant};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
@@ -247,7 +247,10 @@ impl Engine {
             usize, // unpersisted_props_size
         )>,
     > {
-        let _t = ENGINE_WRITE_DURATION.start_timer();
+        let write_start = Instant::now();
+        tikv_util::defer!(
+            ENGINE_WRITE_DURATION_STATIC.observe(write_start.elapsed().as_secs_f64())
+        );
         ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
         ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
 

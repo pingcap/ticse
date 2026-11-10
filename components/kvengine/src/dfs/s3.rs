@@ -48,7 +48,7 @@ use crate::dfs::{
     KVENGINE_DFS_THROTTLED, KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options,
     ReservableWriter, S3ErrorClass,
     config::{Config, ConnOptions},
-    fingerprint64, get_file_type_from_key, retry_sleep_duration,
+    get_file_type_from_key, retry_sleep_duration,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -580,72 +580,8 @@ impl S3FsCore {
         }
     }
 
-    pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => {
-                format!("{:02x}/{:016x}.sst", idx, file_id)
-            }
-            FileType::Blob => {
-                format!("blob/{:02x}/{:016x}.blob", idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("txn/{:02x}/{:016x}.txn", idx, file_id)
-            }
-            FileType::Schema => {
-                format!("schema/{:02x}/{:016x}.schema", idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("col/{:02x}/{:016x}.col", idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("vec/{:02x}/{:016x}.vec", idx, file_id)
-            }
-            FileType::FtsPackedFile => {
-                format!("fts/{:02x}/{:016x}.ftspack", idx, file_id)
-            }
-            FileType::FtsDedicatedFile => {
-                format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!("encdict/{:02x}/{:016x}.encdict", idx, file_id)
-            }
-        }
-    }
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => {
-                format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
-            }
-            FileType::Blob => {
-                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
-            }
-            FileType::Schema => {
-                format!("{}/schema/{:02x}/{:016x}.schema", self.prefix, idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
-            }
-            FileType::FtsPackedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
-            }
-            FileType::FtsDedicatedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!(
-                    "{}/encdict/{:02x}/{:016x}.encdict",
-                    self.prefix, idx, file_id
-                )
-            }
-        }
+        file_type.file_key(&self.prefix, file_id)
     }
 
     pub fn get_prefix(&self) -> String {

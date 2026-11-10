@@ -13,6 +13,7 @@ failpoints = ["fail/failpoints"]
 [dependencies]
 anyhow = { workspace = true }
 api_version = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 batch-system = { workspace = true }
 bitflags = { workspace = true }
@@ -61,9 +62,11 @@ rand = { workspace = true }
 resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rfengine = { workspace = true }
+rfenginepb = { workspace = true }
 schema = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
+serde_json = { workspace = true }
 serde_with = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
@@ -76,6 +79,7 @@ tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 trace_event = { workspace = true }
 tracker ={ workspace = true }

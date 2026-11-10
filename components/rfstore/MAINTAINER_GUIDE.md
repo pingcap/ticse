@@ -198,6 +198,8 @@ IO worker thread.
 PD worker thread.
 - `PdRunner` handles store and region heartbeats, split scheduling, and stats.
 - It is wired by `RaftBatchSystem::spawn` and receives `PdTask` from store and peers.
+- Its task consumer shares a pool with heartbeat responses and split continuations.
+  Continuous heartbeat traffic must leave those futures a chance to run.
 
 GC worker thread.
 - `GcRunner` periodically removes unused local files.
@@ -532,7 +534,9 @@ In raft thread persistence.
 - `persist_states` transfers writes, Readies, trackers, dependency work, and
   policy together, applies the writes to rfengine, and submits opaque validated
   units. Only the IO builder constructs independently schedulable units.
-- Cross-peer atomic state changes remain one barrier unit.
+- Cross-peer atomic state changes remain one barrier unit. Export-state writes
+  use the same conservative envelope so fairness cannot reorder them past the
+  metadata or log truncation they accompany.
 
 IO worker flow.
 - `IoWorker` receives persistence units and merges selected write batches.
@@ -548,6 +552,99 @@ Why persistence is split.
 - Raft loop must not block on IO to maintain responsiveness.
 - IO batching improves throughput and reduces sync overhead.
 - The `Persisted` callback synchronizes raft state transitions.
+
+Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mod.rs)).
+- Export publication stays asynchronous to normal Raft processing. Published
+  coverage is replicated by a custom Raft command and constrains log GC;
+  export reads and uploads must never block the Raft loop. Export-only Store
+  messages bypass the auxiliary-worker barrier.
+- Export eligibility is derived from the complete preprocessed shard range and
+  PD's `raft_log_backup_interval` policy. Cross-keyspace regions never export.
+  [Backup policy](src/store/raft_log_backup/policy.rs) owns a metadata subscription task
+  and an immutable parsed map. Each `WatchKeyspaces` stream begins with a full
+  replacement; later batches update the changed keyspaces. There is no per-region
+  enable state or control proposal. Committed
+  progress and backup requests reconsider work without policy-driven peer wakeups.
+- Policy changes preserve published progress. A newer truncated boundary or a
+  Region version change requires a fresh initial snapshot. Startup has an empty
+  policy view; reconnects retain the last observed policy until resync succeeds.
+- Export follows the committed, preprocessed prefix so version changes are
+  classified before publication. It reuses the apply scheduling position, with
+  no entry buffer or second cursor. Batch writes become visible before hints
+  cross the existing main/aux result boundary to StoreFsm.
+- Store-wide batching amortizes publication across Regions. A backup flush waits
+  for all local snapshot reads so per-Peer scheduling cannot fragment its
+  publication. Store captures publication only after source batches become
+  visible at the main/aux boundary. Successful reads share one flush, whose
+  uploaded archive states supply the response. The traffic budget measures
+  new preprocessed commits except export-state commands, avoiding publication
+  feedback from its own metadata; historical tails exposed by enable, restart,
+  or leader change join the next publication.
+- Checksum zero-allocation permits allocations whose total size is fixed at
+  compile time. If checksum processing requires input-dependent allocations
+  before production, replace application checksums with objstorage file-level
+  checksums. Future agents must not treat application checksums as a production
+  requirement.
+  Block references carry checksums of their compressed bytes so range reads can
+  verify integrity before decompression, without reading the entire segment or
+  reserializing entries. The envelope and inline snapshots have no application
+  checksum. DFS object addressing is the sole source of segment identity;
+  serialized envelopes must not introduce a competing identity check.
+  Segment cluster/store IDs are debug provenance reserved for future use;
+  readers must not validate them.
+- Publication owns initial-snapshot selection and generation. Backup-triggered
+  publications carry a per-Region force option. A covered snapshot index is a
+  successful no-op. Forced snapshot generation preserves the published replay
+  tail and never forces a data flush.
+  Snapshot restore and Peer destruction proceed independently of export.
+  GC reaching the exported index preserves the next replay entry, so ordinary
+  flushes retain the initial snapshot while Region identity stays stable.
+  Snapshot telemetry counts actual export constructions with one exclusive cause;
+  required baselines take precedence over requested refresh. Version changes
+  invalidate the previous baseline; metadata recovery and snapshot replacement
+  retain the coverage carried by their metadata image.
+- Entry blocks evolve independently of publication metadata and writer
+  provenance. The archive has one format: independently compressed blocks
+  ordered by preprocessing class and Region. No published archive format
+  predates this layout, so readers and writers need no mixed-block compatibility
+  path.
+- Data files precede segment metadata, including snapshot-only publications.
+  Snapshot references become visible only after segment publication. They use a
+  segment ID and zero-based entry ordinal, independently of Region identity or
+  the snapshot's Raft index. Publication completion releases the Store slot
+  independently of Peer installation, including when preparation or upload fails.
+  Requests complete from the uploaded archive states independently of background
+  Peer installation. Store cancellation and worker shutdown end preparation and
+  uploads. Each publication makes one upload attempt; failed flushes return to
+  the caller.
+- Every proposed export state is complete and independently recoverable from
+  already published objects. Only leaders start publication or propose its
+  result; a result received after leadership loss is abandoned. A committed
+  command is processed on all replicas independently of local backup policy.
+- Committed-entry preprocessing installs progress in `ShardMeta`, persisted
+  through ordinary metadata snapshots and diffs. Metadata clones share the
+  immutable state, and publication captures it with its preprocessed image.
+  Progress joins within one `epoch.version` because overlapping publications
+  may have been built from older state; delayed commands from another version
+  are no-ops. Backup baselines omit publication state because the archive
+  carries that state separately.
+  Initial-flushed snapshots establish the new replay base, allowing historical
+  topology commands to become no-ops. Metadata sequence only deduplicates metadata
+  changes; advancing it beyond persisted data must not skip ordinary replay writes.
+- The request coordinator uses ordinary leader snapshot reads after the caller's
+  timestamp barrier. Snapshot callbacks gate one Store flush; they do not pin KV
+  data through upload or introduce a second wait for preprocessing. Publication
+  freezes the current preprocessed Region and metadata, owns force-refresh
+  decisions, and the caller rejects another range version's publication.
+- Archive states become usable after their data and segment metadata objects
+  have been uploaded. Replicating that progress continues in the background to
+  support future exports and the log GC fence. Offline replay treats
+  export-state commands as no-ops, preserving their indexes and terms.
+- Dependencies comprise both incremental entry references and the initial
+  snapshot's files, retaining their original cluster identity. External services
+  own object retention and GC; export never archives or collects those objects.
+  Flush SSTs remain dependencies so replay can reuse their physical output.
+  Compaction outputs stay outside this set because replay retains their inputs.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
@@ -1475,6 +1572,10 @@ Worker pools and batching.
   configuration range. The bound also leaves framing headroom below rfengine's
   `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
+- `raft_log_export_segment_size` controls the Store publication traffic budget.
+  Backup requests bypass it; joined snapshots can reduce physical object size.
+- `raft_log_export_compression_type` controls entries-only data-file
+  compression, defaults to `lz4`, and also accepts `none` for compatibility.
 
 Metadata persistence.
 - `enable_kv_engine_meta_diff` enables diff based meta persistence.
@@ -1699,6 +1800,18 @@ Unexpected region destruction.
 - Check store FSM logs for `delay_destroy` and `DependentsEmpty`.
 
 ## Tests and references
+
+Keep stateful DSLs under `raft_log_backup::testing`, with fixtures and
+scenario values beside the [cases](src/store/raft_log_backup/exporting/worker.rs)
+in the same source file's `mod tests`; avoid separate test directories or path
+redirects.
+DSLs accept existing runtime objects and use their state; they must not depend
+on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_log_backup/testing/history.rs)
+is shared with native BR through `testexport`, following production dependencies.
+Keep wire-format expectations and the MVCC oracle independent of history construction.
+Before running tests after harness changes, repeat the dependency and redundancy
+review until a complete pass finds no further extraction or reuse to perform.
+
 Tests and references to keep handy.
 - `tests/rfstore/mod.rs` for rfstore specific tests.
 - `tests/cloud_engine` suites for integration flows.

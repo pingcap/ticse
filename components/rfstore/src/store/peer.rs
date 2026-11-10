@@ -542,7 +542,6 @@ pub(crate) struct Peer {
     pub(crate) pending_reads: ReadIndexQueue,
 
     pub(crate) pending_apply_results: Vec<MsgApplyResult>,
-
     // =====================================================================
     // Configurations for "early-apply" feature.
     // =====================================================================
@@ -2102,6 +2101,7 @@ impl Peer {
                 }
                 _ => {}
             }
+            self.schedule_export(ctx);
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
@@ -2332,7 +2332,7 @@ impl Peer {
         fail_point!("schedule_check_split");
     }
 
-    fn prepare_raft_message(&self) -> RaftMessage {
+    pub(crate) fn prepare_raft_message(&self) -> RaftMessage {
         let mut send_msg = RaftMessage::default();
         send_msg.set_region_id(self.region_id);
         // set current epoch
@@ -2454,8 +2454,28 @@ impl Peer {
 
         let was_merge_ready = self.ready_to_check_merge();
         let new_role = ready.ss().map(|ss| ss.raft_state);
-        self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+        let committed_entries = ready.take_committed_entries();
+        let export_bytes = if !committed_entries.is_empty()
+            && self.is_leader()
+            && self.export_enabled(&ctx.global.backup_policy)
+        {
+            let region_id_size =
+                protobuf::rt::value_size(1, self.region_id, protobuf::wire_format::WireTypeVarint)
+                    as usize;
+            committed_entries.iter().fold(0usize, |size, entry| {
+                // Coverage commands must not feed the publication traffic budget.
+                if is_raft_log_backup_region_state_entry(entry) {
+                    return size;
+                }
+                size.saturating_add(region_id_size)
+                    .saturating_add(entry.compute_size() as usize)
+            })
+        } else {
+            0
+        };
+        self.handle_raft_committed_entries(ctx, committed_entries, new_role);
         let check_merge_after_persist = !was_merge_ready && self.ready_to_check_merge();
+        ctx.export_batch.bytes = ctx.export_batch.bytes.saturating_add(export_bytes);
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2504,6 +2524,7 @@ impl Peer {
             if !self.update_store_meta_for_snap(snap_res, store_meta.unwrap()) {
                 return;
             }
+            self.schedule_export(ctx);
         }
 
         if let Some(ss) = ready.ss() {
@@ -2655,6 +2676,7 @@ impl Peer {
             }
         }
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
+        self.schedule_export(ctx);
         let duration = start.saturating_elapsed();
         if duration > SLOW_LOG_DURATION {
             warn!(
@@ -2838,7 +2860,12 @@ impl PreprocessRef<'_> {
         if let Some(cmd) = cmd {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
-                if is_txn_file_ref(custom_req.get_data()) {
+                if rlog::is_raft_log_backup_region_state(custom_req.get_data()) {
+                    let state = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
+                        .get_raft_log_backup_region_state()
+                        .expect("valid export state command");
+                    self.update_raft_log_backup_region_state(ctx, state.into());
+                } else if is_txn_file_ref(custom_req.get_data()) {
                     if barrier_reason.is_some() {
                         ctx.writes.require_barrier(BarrierReason::TxnFile);
                     }
@@ -3772,7 +3799,14 @@ impl Peer {
         if self.pending_truncate.is_none() {
             return;
         }
+        let export_index = self.export_fence(&ctx.global.backup_policy);
+        self.truncate_raft_log_to(ctx, applied_index.min(export_index));
+    }
 
+    pub(crate) fn truncate_raft_log_to(&mut self, ctx: &mut RaftContext, max_truncate_index: u64) {
+        if self.pending_truncate.is_none() {
+            return;
+        }
         let (term, idx) = self.pending_truncate.unwrap();
         if ctx.global.engines.raft.has_dependents(self.region_id) {
             info!(
@@ -3784,18 +3818,21 @@ impl Peer {
             return;
         }
 
-        if self.get_store().truncated_index() < idx && idx <= applied_index {
-            ctx.persist.require_barrier(BarrierReason::LogTruncate);
-            self.mut_store()
-                .truncate_raft_log(ctx.persist.unclassified_writes(), idx, term);
-            self.pending_truncate = None;
-            info!(
-                "{} truncate pending raft log, term {} index {}",
-                self.tag(),
-                term,
-                idx
-            );
+        let truncated_index = self.get_store().truncated_index();
+        if truncated_index >= idx || idx > max_truncate_index {
+            return;
         }
+
+        ctx.persist.require_barrier(BarrierReason::LogTruncate);
+        self.mut_store()
+            .truncate_raft_log(ctx.persist.unclassified_writes(), idx, term);
+        self.pending_truncate = None;
+        info!(
+            "{} truncate pending raft log, term {} index {}",
+            self.tag(),
+            term,
+            idx
+        );
     }
 
     pub(crate) fn get_preprocessed_region(&self) -> &Region {
@@ -4920,6 +4957,7 @@ impl Peer {
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
+                || rlog::is_raft_log_backup_region_state(data)
             {
                 ctx.insert(ProposalContext::PRE_PROCESS);
             } else if self.has_encryption_key() && !rlog::is_switch_mem_table(data) {
@@ -5191,11 +5229,7 @@ impl Peer {
     ///
     /// This is different from `ack_transfer_leader_msg()` which responds to
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
-    pub(crate) fn execute_transfer_leader(
-        &mut self,
-        _ctx: &mut RaftContext,
-        msg: &eraftpb::Message,
-    ) {
+    pub(crate) fn execute_transfer_leader(&mut self, msg: &eraftpb::Message) {
         let pending_snapshot =
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
         if pending_snapshot || msg.get_from() != self.leader_id() {
@@ -5865,12 +5899,26 @@ fn make_transfer_leader_response() -> RaftCmdResponse {
     resp
 }
 
+/// Whether an entry can affect metadata or require sanitizing during
+/// preprocessing. Shared by archive classification and request decoding;
+/// ConfChanges also require preprocessing but use their own payload format.
+/// Ordinary payloads, including encrypted writes, remain opaque here.
+pub fn needs_preprocess(entry: &Entry) -> bool {
+    entry.entry_type != eraftpb::EntryType::EntryNormal
+        || ProposalContext::from_bytes(&entry.context).contains(ProposalContext::PRE_PROCESS)
+}
+
+/// Recognizes backup coverage commands without decoding ordinary write
+/// payloads.
+pub(crate) fn is_raft_log_backup_region_state_entry(entry: &Entry) -> bool {
+    get_preprocess_cmd(entry).is_some_and(|cmd| {
+        cmd.has_custom_request()
+            && rlog::is_raft_log_backup_region_state(cmd.get_custom_request().get_data())
+    })
+}
+
 pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
-    if entry.entry_type != eraftpb::EntryType::EntryNormal {
-        return None;
-    }
-    let pc = ProposalContext::from_bytes(&entry.context);
-    if !pc.contains(ProposalContext::PRE_PROCESS) {
+    if entry.entry_type != eraftpb::EntryType::EntryNormal || !needs_preprocess(entry) {
         return None;
     }
     let mut cmd = RaftCmdRequest::default();
@@ -6578,6 +6626,43 @@ mod tests {
         bytes.push(0);
         req.mut_custom_request().set_data(bytes);
         assert!(!is_plain_memtable_switch(&req));
+    }
+
+    #[test]
+    fn test_preprocess_classification_preserves_commands_and_opaque_writes() {
+        let mut request = RaftCmdRequest::default();
+        request
+            .mut_admin_request()
+            .set_cmd_type(AdminCmdType::RollbackMerge);
+        let data = request.write_to_bytes().unwrap();
+        // Include combinations with unrelated and unknown flags. In particular,
+        // ENCRYPTED must not cause ordinary ciphertext to be decoded.
+        for flags in 0..=u8::MAX {
+            let expected = flags & ProposalContext::PRE_PROCESS.bits() != 0;
+            let mut entry = Entry {
+                context: vec![flags].into(),
+                data: if expected { data.clone() } else { vec![0xff] }.into(),
+                ..Default::default()
+            };
+            assert_eq!(needs_preprocess(&entry), expected);
+            assert_eq!(
+                get_preprocess_cmd(&entry),
+                expected.then(|| request.clone())
+            );
+            // ConfChanges require sanitizing even without PRE_PROCESS; their
+            // payload uses a different protobuf and must not decode as a request.
+            entry.data = vec![0xff].into();
+            for entry_type in [
+                eraftpb::EntryType::EntryConfChange,
+                eraftpb::EntryType::EntryConfChangeV2,
+            ] {
+                entry.entry_type = entry_type;
+                assert!(needs_preprocess(&entry));
+                assert!(get_preprocess_cmd(&entry).is_none());
+            }
+        }
+        assert!(!needs_preprocess(&Entry::default()));
+        assert!(get_preprocess_cmd(&Entry::default()).is_none());
     }
 
     #[test]

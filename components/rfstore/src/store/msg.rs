@@ -12,6 +12,7 @@ use std::{
 };
 
 use cloud_encryption::EncryptionState;
+use futures::channel::oneshot;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
     FilePrepareType,
@@ -37,7 +38,7 @@ use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 use uuid::Uuid;
 
-use super::{Peer, RaftApplyState};
+use super::{Peer, RaftApplyState, raft_log_backup::exporting};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
     util::KeysInfoFormatter,
@@ -234,6 +235,15 @@ impl ApplyMsg {
 
 pub enum StoreMsg {
     Tick,
+    /// Publishes local Regions and returns their complete archive states
+    /// after the objects have been uploaded.
+    FlushRaftLogBackup {
+        regions: Vec<u64>,
+        force_generate_initial_snapshot: bool,
+        completion: oneshot::Sender<Arc<exporting::FlushResults>>,
+    },
+    /// Release the Store's publication slot after all objects are durable.
+    RaftLogExportPublished,
     Start {
         store: metapb::Store,
     },
@@ -819,6 +829,10 @@ pub enum CasualMessage {
         current_size: u64,
         callback: Callback,
     },
+    ProposeRaftLogBackupRegionState {
+        peer_id: u64,
+        update: rfenginepb::RaftLogBackupRegionState,
+    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -887,6 +901,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
+            }
+            CasualMessage::ProposeRaftLogBackupRegionState { peer_id, .. } => {
+                write!(fmt, "update raft log export state for peer {peer_id}")
             }
         }
     }

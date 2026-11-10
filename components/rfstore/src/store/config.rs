@@ -776,6 +776,17 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
+    /// Store-wide durable committed traffic budget for automatic publication.
+    /// Snapshot and committed export progress can make the resulting segment
+    /// smaller. Backup requests bypass the budget to publish a partial
+    /// segment.
+    #[online_config(skip)]
+    pub raft_log_export_segment_size: ReadableSize,
+
+    /// Compression algorithm for committed Raft log data files.
+    #[online_config(skip)]
+    pub raft_log_export_compression_type: rfengine::CompressionType,
+
     // Deprecated! This configuration no longer has any effect.
     // It is retained so old configuration files continue to be accepted.
     #[doc(hidden)]
@@ -957,6 +968,8 @@ impl Default for Config {
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
+            raft_log_export_segment_size: ReadableSize::mb(200),
+            raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -1184,7 +1197,6 @@ impl Config {
         ) {
             return Err(box_err!(error));
         }
-
         if self.txn_file_lock_active_resolve.concurrency == 0 {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
@@ -1588,6 +1600,10 @@ mod tests {
 
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::Lz4Compression
+        );
     }
 
     #[test]
@@ -1699,6 +1715,8 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        raft-log-export-segment-size = "512MiB"
+        raft-log-export-compression-type = "none"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1733,6 +1751,11 @@ mod tests {
             ReadableDuration::secs(7)
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(cfg.raft_log_export_segment_size, ReadableSize::mb(512));
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::NoCompression
+        );
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);

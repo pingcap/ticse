@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
+use tikv_util::metrics::{AutoFlushHistogram, AutoFlushHistogramInner};
 
 use crate::*;
 
@@ -80,15 +81,6 @@ lazy_static! {
 }
 
 make_static_metric! {
-    pub label_enum WriteFlowType {
-        keys,
-        bytes,
-    }
-
-    pub struct WriteFlowVec: Histogram {
-        "type" => WriteFlowType,
-    }
-
     pub label_enum IaIoType {
         remote_read,
         local_write,
@@ -129,6 +121,15 @@ make_static_metric! {
 }
 
 make_auto_flush_static_metric! {
+    pub label_enum WriteFlowType {
+        keys,
+        bytes,
+    }
+
+    pub struct WriteFlowVec: LocalHistogram {
+        "type" => WriteFlowType,
+    }
+
     pub label_enum ChangeSetType {
         clear_columnar,
         columnar_compaction,
@@ -338,21 +339,30 @@ lazy_static! {
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
-    pub static ref ENGINE_SEEK_DURATION_STATIC: SeekDurationVec = auto_flush_from!(ENGINE_SEEK_DURATION_VEC, SeekDurationVec);
+    pub static ref ENGINE_SEEK_DURATION_STATIC: SeekDurationVec =
+        auto_flush_from!(ENGINE_SEEK_DURATION_VEC, SeekDurationVec);
+}
+
+// Split metric declarations to keep macro expansion within the default
+// recursion limit.
+lazy_static! {
     pub static ref ENGINE_WRITE_DURATION: Histogram = register_histogram!(
         "kv_engine_write_duration_seconds",
         "Bucketed histogram of KV Engine write duration",
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
-    pub static ref ENGINE_WRITE_FLOW: WriteFlowVec = register_static_histogram_vec!(
-        WriteFlowVec,
+    pub static ref ENGINE_WRITE_DURATION_STATIC: AutoFlushHistogram =
+        auto_flush_from!(ENGINE_WRITE_DURATION, AutoFlushHistogram);
+    pub static ref ENGINE_WRITE_FLOW_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_write_flow",
         "Bucketed histogram of KV Engine write flow",
         &["type"],
         exponential_buckets(8.0, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref ENGINE_WRITE_FLOW: WriteFlowVec =
+        auto_flush_from!(ENGINE_WRITE_FLOW_VEC, WriteFlowVec);
     pub static ref ENGINE_ARENA_GROW_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_arena_grow_duration_seconds",
         "Bucketed histogram of KV Engine arena grow duration",

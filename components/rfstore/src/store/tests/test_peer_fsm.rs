@@ -55,7 +55,7 @@ use txn_types::{Key, Lock, LockType, PessimisticLock, TimeStamp};
 use super::*;
 use crate::{
     Error, RaftRouter,
-    store::{initial_region, *},
+    store::{initial_region, raft_log_backup::exporting, *},
 };
 
 #[derive(Default)]
@@ -69,6 +69,121 @@ const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
     build_test_env_with_region_and_role(cfg, initial_region(1, 1, 1), metapb::PeerRole::Voter)
+}
+
+#[test]
+fn test_backup_waits_for_read_index_even_with_published_coverage() {
+    let previous_group = tikv_util::thread_group::current_properties();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!({
+        mark_shutdown();
+        set_properties(previous_group);
+    });
+    let mut region = initial_region(1, 211, 103);
+    let (start, end) = api_version::ApiV2::get_keyspace_range_by_id(1);
+    region.start_key = txn_types::Key::from_raw(&start).into_encoded();
+    region.end_key = txn_types::Key::from_raw(&end).into_encoded();
+    append_peer(&mut region, 2, 104);
+    append_peer(&mut region, 3, 105);
+    let (mut fsm, mut ctx, _dir) = new_test_peer_env(&region, None);
+    // The isolated peer still believes it is leader, but has no valid lease.
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = 103;
+    ctx.global
+        .readers
+        .pin()
+        .insert(region.id, ReadDelegate::from_peer(&fsm.peer));
+    ctx.global
+        .backup_policy
+        .update([(1, Some(Duration::from_secs(300)))]);
+    let state = exporting::RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
+        epoch_version: region.get_region_epoch().version,
+        exported_index: fsm.peer.get_store().commit_index(),
+        initial_snapshot: Some(exporting::new_initial_snapshot(
+            &region,
+            fsm.peer.get_store().shard_meta.as_ref().unwrap(),
+        ))
+        .into(),
+        ..Default::default()
+    });
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .raft_log_backup_region_state = Some(Arc::new(state.clone().into()));
+    let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
+    let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
+    ctx.global.router = RaftRouter::new(peer_tx, store_tx);
+    let mut capture = Box::pin(exporting::collect_raft_log_backup_region_states(
+        ctx.global.router.clone(),
+        1,
+        vec![region.clone()],
+        false,
+    ));
+    use futures::FutureExt;
+    assert!(capture.as_mut().now_or_never().is_none());
+    let (_, message) = peer_rx.try_recv().unwrap();
+    assert!(matches!(&*message, PeerMsg::RaftCommand(command)
+        if command.request.requests[0].cmd_type == CmdType::Snap));
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
+    assert!(capture.as_mut().now_or_never().is_none());
+    assert!(fsm.peer.has_pending_reads());
+    store_rx.try_recv().unwrap_err();
+
+    // A quorum heartbeat response completes the existing ReadIndex path.
+    let context = fsm
+        .peer
+        .raft_group
+        .raft
+        .msgs
+        .iter()
+        .find(|msg| msg.msg_type == MessageType::MsgHeartbeat && !msg.context.is_empty())
+        .expect("backup must check quorum")
+        .context
+        .clone();
+    let mut response = raft_proto::eraftpb::Message::default();
+    response.msg_type = MessageType::MsgHeartbeatResponse;
+    response.from = 104;
+    response.to = 103;
+    response.term = fsm.peer.term();
+    response.context = context;
+    fsm.peer.raft_group.step(response).unwrap();
+    fsm.peer.handle_raft_ready(&mut ctx, None);
+    assert!(capture.as_mut().now_or_never().is_none());
+    let StoreMsg::FlushRaftLogBackup {
+        regions,
+        completion,
+        ..
+    } = store_rx.try_recv().unwrap()
+    else {
+        panic!("expected publication after the snapshot read")
+    };
+    assert_eq!(regions, vec![region.id]);
+    completion
+        .send(Arc::new(std::collections::HashMap::from([(
+            region.id,
+            Ok(state.clone().into_region_meta(region.clone())),
+        )])))
+        .unwrap();
+    capture.now_or_never().unwrap()[0].1.as_ref().unwrap();
+
+    // The confirmed quorum renews the lease, so the next snapshot read is local.
+    let mut capture = Box::pin(exporting::collect_raft_log_backup_region_states(
+        ctx.global.router.clone(),
+        1,
+        vec![region],
+        false,
+    ));
+    assert!(capture.as_mut().now_or_never().is_none());
+    let (_, message) = peer_rx.try_recv().unwrap();
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
+    assert!(!fsm.peer.has_pending_reads());
+    assert!(capture.as_mut().now_or_never().is_none());
+    assert!(matches!(
+        store_rx.try_recv().unwrap(),
+        StoreMsg::FlushRaftLogBackup { .. }
+    ));
 }
 
 fn build_cold_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
@@ -97,11 +212,7 @@ fn build_test_env_with_region(
     cfg: TestConfig,
     region: metapb::Region,
 ) -> (PeerFsm, RaftContext, TempDir) {
-    let (engines, tmp_dir) = new_test_engines_with_region(&region);
-    // Build the peer FSM
-    let fsm = new_test_peer_fsm(engines.clone(), &region).expect("Failed to create test PeerFsm");
-    let raft_ctx = new_test_raft_ctx(engines, cfg.pd_scheduler);
-    (fsm, raft_ctx, tmp_dir)
+    new_test_peer_env(&region, cfg.pd_scheduler)
 }
 
 fn set_region_epoch(region: &mut metapb::Region, version: u64, conf_ver: u64) {
@@ -4281,6 +4392,44 @@ fn test_on_restore_shard(
     mark_shutdown();
 }
 
+fn preprocess_scene<'a>(name: &str, ctx: &'a RaftContext) -> PreprocessScene<'a> {
+    match name {
+        "online" => PreprocessScene::Online {
+            kv: &ctx.global.engines.kv,
+            router: &ctx.global.router,
+        },
+        "restore" => PreprocessScene::Restore,
+        "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
+        "merged_engine_with_router" => PreprocessScene::MergedEngine {
+            router: Some(&ctx.global.router),
+        },
+        _ => panic!("unknown preprocess scene: {}", name),
+    }
+}
+
+fn preprocess_entry(
+    fsm: &mut PeerFsm,
+    raft_ctx: &RaftContext,
+    scene: PreprocessScene<'_>,
+    entry: &Entry,
+) -> (PreprocessResult, rfengine::WriteBatch, ApplyMsgs) {
+    let mut wb = rfengine::WriteBatch::new();
+    let mut apply = ApplyMsgs::default();
+    let mut remove_dependents = Vec::new();
+    let mut ctx = PreprocessContext {
+        store_id: fsm.peer.peer.get_store_id(),
+        raft: &raft_ctx.global.engines.raft,
+        writes: PreprocessWrites::offline(&mut wb, &mut remove_dependents),
+        apply_msgs: &mut apply,
+        cfg: &Config::default(),
+        destroying: &mut HashSet::default(),
+        scene,
+    };
+    let result =
+        PreprocessRef::from_peer(&mut fsm.peer).preprocess_committed_entry(&mut ctx, entry);
+    (result, wb, apply)
+}
+
 #[test]
 fn test_preprocess_restore_shard_respects_scene() {
     ::test_util::init_log_for_test();
@@ -4302,25 +4451,12 @@ fn test_preprocess_restore_shard_respects_scene() {
         let entry = build_restore_shard_entry(&region, shard_ver, entry_index, entry_term);
 
         let raft = raft_ctx.global.engines.raft.clone();
-        let kv = raft_ctx.global.engines.kv.clone();
-        let router = raft_ctx.global.router.clone();
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut remove_dependents = Vec::new();
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
-        let scene = match case_name {
-            "online" => PreprocessScene::Online {
-                kv: &kv,
-                router: &router,
-            },
-            "restore" => PreprocessScene::Restore,
-            "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
-            "merged_engine_with_router" => PreprocessScene::MergedEngine {
-                router: Some(&router),
-            },
-            _ => unreachable!("unknown case: {}", case_name),
-        };
+        let scene = preprocess_scene(case_name, &raft_ctx);
         let mut ctx = PreprocessContext {
             store_id: fsm.peer.peer.get_store_id(),
             raft: &raft,
@@ -4417,120 +4553,51 @@ fn test_preprocess_restore_shard_respects_scene() {
 fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-
-    let cases = [
-        ("online", false),
-        ("merged_engine_without_router", true),
-        ("merged_engine_with_router", true),
-    ];
-
-    for (case_name, expect_skip_ids) in cases {
-        let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    tikv_util::defer!(mark_shutdown());
+    for (scene, child_exists, expected_skip) in [
+        ("online", false, vec![]),
+        ("online", true, vec![]),
+        ("merged_engine_without_router", true, vec![1000]),
+        ("merged_engine_with_router", true, vec![1000]),
+    ] {
+        let (mut fsm, ctx, _dir) = build_test_env(TestConfig::default());
         let region = fsm.peer.region().clone();
-        let store_id = fsm.peer.peer.get_store_id();
-        let entry_index = fsm.peer.get_store().snapshot_index() + 1;
-        let entry_term = 7;
-        let split_key = tikv_util::codec::bytes::encode_bytes(b"k50000");
-        let entry = build_batch_split_entry(
-            &region,
-            split_key,
-            1000,
-            vec![1001, 1002, 1003],
-            entry_index,
-            entry_term,
-        );
-        let req = get_preprocess_cmd(&entry).unwrap();
-        let child_region =
-            split_gen_new_region_metas(store_id, &region, req.get_admin_request().get_splits())
-                .unwrap()
-                .into_iter()
-                .find(|region| region.get_id() == 1000)
-                .unwrap();
-        let child_peer_id = get_peer_id_by_store_id(&child_region, store_id).unwrap();
+        let index = fsm.peer.get_store().snapshot_index() + 1;
+        let split_key = encode_bytes(b"k50000");
 
-        let raft = raft_ctx.global.engines.raft.clone();
-        let kv = raft_ctx.global.engines.kv.clone();
-        let router = raft_ctx.global.router.clone();
-        let mut preexisting_state_wb = rfengine::WriteBatch::new();
-        write_peer_state(
-            &mut preexisting_state_wb,
-            child_peer_id,
-            &child_region,
-            PeerState::Normal,
-            None,
-        );
-        raft.write(preexisting_state_wb).unwrap();
+        if child_exists {
+            // Independently construct the pre-existing local child Peer.
+            let mut child = initial_region(1, 1000, 1001);
+            child.mut_region_epoch().version = 2;
+            child.end_key = split_key.clone();
+            append_peer(&mut child, 2, 1002);
+            append_peer(&mut child, 3, 1003);
+            let mut wb = rfengine::WriteBatch::new();
+            write_peer_state(&mut wb, 1001, &child, PeerState::Normal, None);
+            ctx.global.engines.raft.write(wb).unwrap();
+        }
+        let entry =
+            build_batch_split_entry(&region, split_key, 1000, vec![1001, 1002, 1003], index, 7);
 
-        let mut raft_wb = rfengine::WriteBatch::new();
-        let mut remove_dependents = Vec::new();
-        let mut apply_msgs = ApplyMsgs::default();
-        let cfg = Config::default();
-        let mut destroying = HashSet::default();
-        let scene = match case_name {
-            "online" => PreprocessScene::Online {
-                kv: &kv,
-                router: &router,
-            },
-            "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
-            "merged_engine_with_router" => PreprocessScene::MergedEngine {
-                router: Some(&router),
-            },
-            _ => unreachable!("unknown case: {}", case_name),
-        };
-        let mut ctx = PreprocessContext {
-            store_id,
-            raft: &raft,
-            writes: PreprocessWrites::offline(&mut raft_wb, &mut remove_dependents),
-            apply_msgs: &mut apply_msgs,
-            cfg: &cfg,
-            destroying: &mut destroying,
-            scene,
-        };
-
-        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
-        let result = preprocess_ref.preprocess_committed_entry(&mut ctx, &entry);
+        let (result, wb, apply) =
+            preprocess_entry(&mut fsm, &ctx, preprocess_scene(scene, &ctx), &entry);
         assert!(
             matches!(result, PreprocessResult::Ok),
-            "{} unexpected preprocess result: {:?}",
-            case_name,
+            "{}: {:?}",
+            scene,
             result
         );
-        assert_eq!(ctx.apply_msgs.len(), 1, "{case_name}");
-        assert!(
-            ctx.writes.get_latest_peer_state(child_peer_id).is_none(),
-            "{}",
-            case_name
+        assert_eq!(wb.get_latest_peer_state(1001).is_none(), child_exists);
+        assert_eq!(
+            wb.get_state(1001, rfengine::KV_ENGINE_META_KEY).is_none(),
+            child_exists
         );
-        assert!(
-            ctx.writes
-                .get_state(child_peer_id, rfengine::KV_ENGINE_META_KEY)
-                .is_none(),
-            "{}",
-            case_name
-        );
-
-        match ctx.apply_msgs.msgs.pop() {
-            Some(ApplyMsg::PendingSplit(pending_split)) => {
-                assert_eq!(pending_split.cs.get_sequence(), entry_index, "{case_name}");
-                assert_eq!(
-                    pending_split.skip_new_shard_ids.len(),
-                    expect_skip_ids as usize,
-                    "{case_name}"
-                );
-                assert_eq!(
-                    pending_split
-                        .skip_new_shard_ids
-                        .contains(&child_region.get_id()),
-                    expect_skip_ids,
-                    "{case_name}"
-                );
-            }
-            other => panic!("{} unexpected apply msg: {:?}", case_name, other),
-        }
+        let [ApplyMsg::PendingSplit(split)] = apply.msgs.as_slice() else {
+            panic!("unexpected apply messages: {:?}", apply.msgs)
+        };
+        assert_eq!(split.cs.sequence, index);
+        assert_eq!(split.skip_new_shard_ids, expected_skip);
     }
-
-    set_properties(Some(GroupProperties::default()));
-    mark_shutdown();
 }
 
 #[rstest]

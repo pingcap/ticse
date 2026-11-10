@@ -791,6 +791,24 @@ enum FileGcCandidate {
     L0(u64),
 }
 
+fn apply_export_fence_to_pending_truncate(
+    pending_truncate: &mut Option<(u64, u64)>,
+    applied_index: u64,
+    export_fence: u64,
+    current_truncate_index: u64,
+) -> u64 {
+    let Some((_, pending_index)) = *pending_truncate else {
+        return current_truncate_index;
+    };
+    if pending_index > applied_index {
+        return current_truncate_index;
+    }
+    if pending_index <= export_fence {
+        *pending_truncate = None;
+    }
+    cmp::min(pending_index, export_fence)
+}
+
 impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn new(fsm: &'a mut PeerFsm, ctx: &'a mut RaftContext) -> PeerMsgHandler<'a> {
         PeerMsgHandler { fsm, ctx }
@@ -939,6 +957,35 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
+            CasualMessage::ProposeRaftLogBackupRegionState { peer_id, update } => {
+                if peer_id != self.fsm.peer_id()
+                    || !self.fsm.peer.is_leader()
+                    || !self.fsm.peer.export_enabled(&self.ctx.global.backup_policy)
+                    || update.epoch_version
+                        != self
+                            .fsm
+                            .peer
+                            .get_preprocessed_region()
+                            .get_region_epoch()
+                            .version
+                {
+                    return;
+                }
+                let mut builder = CustomBuilder::new();
+                builder.set_raft_log_backup_region_state(&update);
+                let mut request = RaftCmdRequest::default();
+                request.mut_header().set_region_id(self.region_id());
+                request.mut_header().set_region_epoch(
+                    self.fsm
+                        .peer
+                        .get_preprocessed_region()
+                        .get_region_epoch()
+                        .clone(),
+                );
+                request.mut_header().set_peer(self.fsm.peer.peer.clone());
+                request.set_custom_request(builder.build());
+                self.propose_raft_command(request, TraceContext::default(), Callback::None, None);
+            }
         }
     }
 
@@ -1503,7 +1550,7 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         } else {
-            self.fsm.peer.execute_transfer_leader(self.ctx, msg);
+            self.fsm.peer.execute_transfer_leader(msg);
         }
     }
 
@@ -3797,15 +3844,15 @@ impl<'a> PeerMsgHandler<'a> {
         fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         let region_id = self.region_id();
-        let engines = &self.ctx.global.engines;
         if !self.peer.is_initialized()
             || self.peer.is_applying_snapshot()
-            || engines.raft.has_dependents(region_id)
+            || self.ctx.global.engines.raft.has_dependents(region_id)
             || self.peer.pending_merge_state.is_some()
         {
             return;
         }
 
+        let engines = &self.ctx.global.engines;
         let last_idx = self.peer.get_store().last_index();
         let replicated_idx = if self.peer.is_leader() {
             self.peer
@@ -3838,6 +3885,10 @@ impl<'a> PeerMsgHandler<'a> {
         // Shouldn't truncate unapplied logs.
         let applied_idx = self.peer.get_store().applied_index();
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
+
+        let truncated_idx = self.peer.get_store().truncated_index();
+        let export_fence = self.peer.export_fence(&self.ctx.global.backup_policy);
+        to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
         let mut persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
@@ -3895,14 +3946,13 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
 
         // Check if we need to handle pending_truncate.
-        if let Some((_, idx)) = self.peer.pending_truncate {
-            if idx <= applied_idx {
-                to_truncate_idx = idx;
-                self.peer.pending_truncate = None;
-            }
-        }
+        to_truncate_idx = apply_export_fence_to_pending_truncate(
+            &mut self.peer.pending_truncate,
+            applied_idx,
+            export_fence,
+            to_truncate_idx,
+        );
 
-        let truncated_idx = self.peer.get_store().truncated_index();
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
@@ -5081,6 +5131,32 @@ mod tests {
     use kvenginepb::fts::{FtsFieldLayout, FullTextIndexFieldDef};
 
     use super::*;
+
+    #[test]
+    fn test_pending_truncate_waits_for_export_fence() {
+        let mut pending = Some((7, 20));
+        assert_eq!(
+            apply_export_fence_to_pending_truncate(&mut pending, 25, 15, 25),
+            15
+        );
+        assert_eq!(pending, Some((7, 20)));
+
+        assert_eq!(
+            apply_export_fence_to_pending_truncate(&mut pending, 25, 20, 25),
+            20
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn test_pending_truncate_waits_for_apply() {
+        let mut pending = Some((7, 20));
+        assert_eq!(
+            apply_export_fence_to_pending_truncate(&mut pending, 19, 25, 12),
+            12
+        );
+        assert_eq!(pending, Some((7, 20)));
+    }
 
     fn region_with_buckets(raw_keys: &[Vec<u8>]) -> (Region, BucketMeta) {
         let mut region = Region::default();

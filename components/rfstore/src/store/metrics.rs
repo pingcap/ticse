@@ -79,6 +79,24 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER: IntCounterVec =
+        register_int_counter_vec!(
+            "native_br_raft_log_export_initial_snapshots_total",
+            "Initial snapshots constructed by export preparation, labeled by cause; repeated preparations count again",
+            &["reason"],
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES: HistogramVec =
+        register_histogram_vec!(
+            "native_br_raft_log_export_object_upload_bytes",
+            "Bytes in each successful metadata or data object upload, including repeated uploads",
+            &["kind"],
+            exponential_buckets(256.0, 2.0, 32).unwrap()
+        )
+        .unwrap();
+}
+
+lazy_static! {
     pub static ref PERMITTED_SWITCH_APPENDS: IntCounter = register_int_counter!(
         "rfstore_io_independent_memtable_switch_appends_total",
         "Raft log appends carrying independent persistence permission for an ordinary memtable switch."
