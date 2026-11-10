@@ -822,6 +822,11 @@ pub struct WitnessE2eRegionState {
     pub preprocessed_region_epoch: WitnessE2eRegionEpoch,
     /// Absent on Full; collected without stepping Raft or scheduling IO.
     pub witness_gc: Option<WitnessLogGcStatus>,
+    /// Committed control entry this peer cannot interpret. While set, the peer
+    /// withholds that entry and its suffix from apply and from the control
+    /// cursor, and keeps the entry in its Raft log.
+    pub blocked_control_index: Option<u64>,
+    pub blocked_control_term: Option<u64>,
 }
 
 /// Message that will be sent to a peer.

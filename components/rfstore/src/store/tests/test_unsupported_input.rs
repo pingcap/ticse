@@ -335,6 +335,48 @@ fn test_blocked_batch_does_not_queue_an_empty_apply() {
 }
 
 #[test]
+fn test_blocked_control_is_reported_through_the_diagnostic_state() {
+    // Operators need to see which committed entry a peer is withholding
+    // without reading Store logs or stepping Raft.
+    let (_engines, mut fsm, mut context, _directory) = peer_fixture(false);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let callback: Box<dyn FnOnce(WitnessE2eRegionState) + Send> =
+        Box::new(move |state| sender.send(state).unwrap());
+    let before = catch_unwind(AssertUnwindSafe(|| {
+        PeerMsgHandler::new(&mut fsm, &mut context).handle_msgs(&mut vec![Box::new(
+            PeerMsg::CasualMessage(CasualMessage::WitnessE2eRegionState { callback }),
+        )]);
+    }));
+    expect_no_panic(before, "diagnostics must not panic");
+    let state = receiver.try_recv().expect("diagnostics callback");
+    assert_eq!(state.schema_version, 2);
+    assert_eq!(
+        (state.blocked_control_index, state.blocked_control_term),
+        (None, None)
+    );
+
+    let bad = unknown_tag_custom_entry(fsm.peer.region(), 6);
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, vec![bad], None);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let callback: Box<dyn FnOnce(WitnessE2eRegionState) + Send> =
+        Box::new(move |state| sender.send(state).unwrap());
+    PeerMsgHandler::new(&mut fsm, &mut context).handle_msgs(&mut vec![Box::new(
+        PeerMsg::CasualMessage(CasualMessage::WitnessE2eRegionState { callback }),
+    )]);
+    let state = receiver.try_recv().expect("diagnostics callback");
+    assert_eq!(
+        (state.blocked_control_index, state.blocked_control_term),
+        (Some(6), Some(RAFT_INIT_LOG_TERM + 1)),
+        "the blocked control entry must be visible to operators"
+    );
+    assert_eq!(
+        state.control_applied_index, None,
+        "Full peers report no control cursor"
+    );
+}
+
+#[test]
 fn test_duplicated_entry_keeps_existing_rejected_semantics() {
     // `RejectedReason::Duplicated` is a defined result, not poison: it must be
     // skipped without blocking later entries.

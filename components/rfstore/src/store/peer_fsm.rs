@@ -5907,7 +5907,7 @@ impl super::WitnessE2eRegionState {
         let preprocessed_epoch = peer.get_preprocessed_region().get_region_epoch();
         let is_witness = peer.peer.get_is_witness();
         Self {
-            schema_version: 1,
+            schema_version: 2,
             store_id: peer.peer.get_store_id(),
             peer_id: peer.peer_id(),
             region_id: peer.region_id,
@@ -5937,6 +5937,8 @@ impl super::WitnessE2eRegionState {
                 version: preprocessed_epoch.get_version(),
                 conf_ver: preprocessed_epoch.get_conf_ver(),
             },
+            blocked_control_index: peer.blocked_index.map(|(index, _)| index),
+            blocked_control_term: peer.blocked_index.map(|(_, term)| term),
             witness_gc: is_witness.then(|| super::WitnessLogGcStatus {
                 safe_max_index: store.witness_gc_limit(),
                 requested_by_disk_pressure: peer
