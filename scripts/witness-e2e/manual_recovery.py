@@ -526,14 +526,15 @@ class ManualEnvironment:
         key_b64 = base64.b64encode(
             probe_key(self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])).decode()
 
-        def route(kind, key=None, **extra):
+        def route(kind, key=None, target="lagging", **extra):
+            """Route to the lagging Full by default; the gap phase must use the live one."""
+            peer = identity[target]
             request = {"id": "%s-%d" % (kind, int(time.time() * 1e6)), "kind": kind,
-                       "address": identity["addresses"][identity["lagging"]["store"]],
+                       "address": identity["addresses"][peer["store"]],
                        "capability": "full-v1", "region_id": region_id,
                        "conf_ver": identity["epoch"]["conf_ver"],
                        "version": identity["epoch"]["version"],
-                       "peer_id": identity["lagging"]["peer"],
-                       "store_id": identity["lagging"]["store"],
+                       "peer_id": peer["peer"], "store_id": peer["store"],
                        "key": key or key_b64, "timeout_ms": 3000}
             request.update(extra)
             return request
@@ -665,7 +666,8 @@ class ManualEnvironment:
             start_ts = self.reserve_ts()
             # The client rejects duplicate request ids, so each key gets its own.
             prewrites = [route("prewrite", key=base64.b64encode(key).decode(), start_ts=start_ts,
-                               lock_ttl_ms=60000, value=value, id="gw-%d-%d" % (counter, index))
+                               lock_ttl_ms=60000, value=value, target="origin",
+                               id="gw-%d-%d" % (counter, index))
                          for index, key in enumerate(keys)]
             results = self.probe_with_retry(route.argv, prewrites)
             accepted = [item for item in results if item.get("ok")]
@@ -673,7 +675,8 @@ class ManualEnvironment:
                 raise RuntimeError("gap bulk write failed: %s" % json.dumps(results[0])[:300])
             commit_ts = max(self.reserve_ts(), start_ts + 1)
             commits = [route("commit", key=base64.b64encode(key).decode(), start_ts=start_ts,
-                             commit_ts=commit_ts, id="gc-%d-%d" % (counter, index))
+                             commit_ts=commit_ts, target="origin",
+                             id="gc-%d-%d" % (counter, index))
                        for index, key in enumerate(keys[:len(accepted)])]
             self.probe_with_retry(route.argv, commits)
             written += len(accepted) * 59000
