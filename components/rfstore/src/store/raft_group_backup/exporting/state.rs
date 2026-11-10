@@ -229,8 +229,8 @@ impl Peer {
             // Make old nodes drop this as an extra message instead of stepping the
             // empty inner message as MsgHup and starting an election.
             let mut extra_msg = ExtraMessage::default();
-            extra_msg.set_type(ExtraMessageType::MsgGossip);
-            extra_msg.set_gossip(data.clone());
+            extra_msg.set_type(ExtraMessageType::MsgJoinExportState);
+            extra_msg.set_join_export_state(data.clone());
             msg.set_extra_msg(extra_msg);
             let message_bytes = msg.compute_size() as u64;
             match trans.send(msg) {

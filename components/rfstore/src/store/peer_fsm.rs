@@ -1738,8 +1738,8 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_extra_message(&mut self, mut msg: RaftMessage) {
         match msg.get_extra_msg().get_type() {
-            ExtraMessageType::MsgGossip => {
-                let data = msg.get_extra_msg().get_gossip();
+            ExtraMessageType::MsgJoinExportState => {
+                let data = msg.get_extra_msg().get_join_export_state();
                 if data.starts_with(exporting::RAFT_LOG_EXPORT_STATE_PREFIX) {
                     self.fsm.peer.on_raft_log_export_state(self.ctx, data);
                 }
