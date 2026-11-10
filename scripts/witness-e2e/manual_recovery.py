@@ -195,6 +195,13 @@ class ManualEnvironment:
         with urllib.request.urlopen(request, timeout=timeout) as body:
             return json.loads(body.read().decode())
 
+    def http_post(self, url, payload, timeout=30):
+        """TiKV answers a successful online config update with an empty body."""
+        request = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as body:
+            return body.read().decode()
+
     def http_ok(self, url):
         try:
             self.http_json(url)
@@ -310,9 +317,8 @@ class ManualEnvironment:
         self.journal.save()
         if percent is not None:
             try:
-                self.http_json(base + "/config",
-                               {"raftstore.witness-raft-disk-gc-high-watermark": percent},
-                               timeout=30)
+                self.http_post(base + "/config",
+                               {"raftstore.witness-raft-disk-gc-high-watermark": percent})
             except Exception as error:
                 raise RuntimeError(
                     "online config update failed (%s); the Pod must be instrumented with "
