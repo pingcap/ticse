@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use cloud_encryption::KeyspaceEncryptionConfig;
@@ -1154,6 +1155,181 @@ fn test_native_br_service_x(
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
+}
+
+#[test]
+fn test_worker_schedules_raft_log_backup_from_pd_config() {
+    use cloud_worker::native_br::v1x::RestoredRaftLogBackupView;
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
+        conf.rfengine.lightweight_backup = true;
+        conf.storage.check_backup_ts = true;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .pd_server_cnt(1)
+    .build_ext();
+    cluster.wait_region_replicated(&[], 3);
+    let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+    let mut client = cluster.new_client();
+    for keyspace in 1..=5 {
+        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+            keyspace,
+            format!("ks{keyspace}"),
+            &Default::default(),
+            false,
+        ));
+        client.split_keyspace(keyspace);
+        client.put_kv(0..10, i_to_keyspace_key(keyspace), |_| {
+            vec![keyspace as u8; 64]
+        });
+    }
+    // Give the first manifest a nonzero history boundary to preserve.
+    runtime
+        .block_on(pd_client.advance_txn_safe_point(1, 100.into()))
+        .unwrap();
+    runtime
+        .block_on(pd_client.advance_gc_safe_point(1, 100.into()))
+        .unwrap();
+    let dfs = cluster.get_dfs().unwrap();
+    let backup_client = native_br::raft_log_backup::RaftLogBackupClient::new(
+        pd_client.clone(),
+        dfs.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let manifest_prefix = format!("{}/raft_log_backup/", dfs.get_prefix());
+    let backups = |keyspace: u32| {
+        let prefix = format!("raft_log_backup/k{keyspace:016X}/");
+        dfs.list_objects("", Some(&prefix), None)
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|object| object.key.ends_with(".meta"))
+            .map(|object| {
+                object
+                    .key
+                    .strip_prefix(&manifest_prefix)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let worker_id = alloc_node_id();
+    let keyspace_manager = cluster.keyspace_manager().clone();
+    let pd_control = TestPdControlServer::start(&runtime, cluster.get_pd_client(), move |name| {
+        keyspace_manager
+            .get_all_keyspaces()
+            .into_iter()
+            .find_map(|id| {
+                let keyspace = keyspace_manager.get_keyspace_meta(id)?;
+                (keyspace.name() == name).then_some(id)
+            })
+    });
+    cluster.generate_tikv_worker_configs(
+        vec![worker_id],
+        TikvWorkerOptions {
+            pd_control_endpoints: Some(vec![pd_control.endpoint().to_owned()]),
+            ..Default::default()
+        },
+    );
+    let mut config = cluster.tikv_worker_configs()[&worker_id].clone();
+    config.native_br.raft_log_backup_enabled = true;
+    // Enable Store marker draining for the missing-commit assertion.
+    config.native_br.backup_delay = ReadableDuration::secs(1);
+    runtime
+        .block_on(backup_client.set_backup_interval(1, Some(Duration::from_secs(2))))
+        .unwrap();
+    let mut worker = cloud_worker::CloudWorker::new(config, None, 2, cluster.get_pure_pd_client());
+    worker.start();
+    let wait = TryWaiter::timeout(40).interval_dur(Duration::from_millis(100));
+    wait.must_wait(
+        || !backups(1).is_empty(),
+        || "PD policy did not schedule backup".into(),
+    );
+    let backup_name = backups(1)[0].clone();
+    let manifest =
+        native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), &backup_name).unwrap();
+    assert_eq!(manifest.safe_ts, 100);
+    assert!(manifest.safe_ts <= manifest.backup_ts);
+    assert!(
+        manifest
+            .regions
+            .iter()
+            .all(|region| !region.has_missing_commit_record)
+    );
+    let mut expected = client.dump_ref_store();
+    expected.retain(|key, _| ApiV2::get_u32_keyspace_id_by_key(key) == Some(1));
+    expected.rewrite_keyspace_prefix(5);
+
+    // Policy removal stops scheduling while another keyspace starts backing up.
+    runtime
+        .block_on(backup_client.set_backup_interval(1, None))
+        .unwrap();
+    runtime
+        .block_on(backup_client.set_backup_interval(2, Some(Duration::from_secs(2))))
+        .unwrap();
+    wait.must_wait(
+        || !backups(2).is_empty(),
+        || "updated PD policy did not schedule backup".into(),
+    );
+    let removed_backups = backups(1);
+    let backup_count = backups(2).len();
+    wait.must_wait(
+        || backups(2).len() > backup_count,
+        || "periodic backup did not repeat".into(),
+    );
+    assert_eq!(backups(1), removed_backups);
+
+    // Zero disables export through the same policy cache used by scheduling.
+    runtime
+        .block_on(backup_client.set_backup_interval(2, Some(Duration::ZERO)))
+        .unwrap();
+    cluster.wait_backup_policy(2, false);
+
+    // Restore the earlier backup through the same worker and verify exact data.
+    client.put_kv(0..10, i_to_keyspace_key(1), |_| vec![9; 64]);
+    client.put_kv(10..15, i_to_keyspace_key(5), |_| vec![5; 64]);
+    let br_client = NativeBrSvcClient::new(
+        cluster.get_pd_client().get_cluster_id().unwrap(),
+        vec![worker.addr().to_owned()],
+        cluster.get_pd_client().get_security_mgr(),
+    )
+    .unwrap();
+    runtime
+        .block_on(br_client.restore_raft_log_backup(1, 1, "ks5", &backup_name))
+        .unwrap();
+    let restored = TryWaiter::timeout(100).must_wait_result(
+        || {
+            let task = runtime.block_on(br_client.get_task_status(1)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "{:?}",
+                task
+            );
+            let TaskState::Done { info } = task.state() else {
+                return Err(task.state().state_string());
+            };
+            Ok(serde_json::from_value::<RestoredRaftLogBackupView>(info.clone()).unwrap())
+        },
+        || "worker restore did not finish".into(),
+    );
+    assert_eq!(restored.tolerated_err, 0);
+    assert_eq!(restored.source_keyspace_id, 1);
+    assert_eq!(restored.target_keyspace_id, 5);
+    let mut scan_client = runtime.block_on(cluster.new_txn_client());
+    let start = ApiV2::get_keyspace_prefix_by_id(5);
+    let end = ApiV2::get_keyspace_prefix_by_id(6);
+    assert_eq!(
+        runtime
+            .block_on(scan_client.verify_data_by_scan(&expected, Some((&start, &end))))
+            .unwrap(),
+        10
+    );
+    worker.shutdown();
 }
 
 #[test]

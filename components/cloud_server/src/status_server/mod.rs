@@ -74,11 +74,15 @@ use raftstore::{RegionInfo, RegionInfoAccessor, coprocessor::RegionInfoProvider}
 use rfengine::{
     Error, RAFT_TRUNCATED_STATE_KEY, RfEngine, WriteBatch, load_store_ident, raft_state_key,
 };
+use rfenginepb::{
+    RaftLogBackupResponse, RegionMetaResult, RegionMetaResult_oneof_result as RegionResult,
+};
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, StoreMsg, TERM_KEY,
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
+        raft_log_backup::exporting,
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
     },
@@ -3574,6 +3578,41 @@ impl StatusServer {
         }
     }
 
+    /// Installs the optional backup boundary and drains old transaction
+    /// markers. Both backup protocols continue capture after a failed drain
+    /// and record the possibility of missing commit records in their
+    /// metadata.
+    async fn prepare_backup_ts(
+        concurrency_manager: &ConcurrencyManager,
+        backup_ts: Option<u64>,
+        wait_secs: Option<u64>,
+        ttl_secs: Option<u64>,
+    ) -> (bool, Option<Duration>) {
+        let Some(backup_ts) = backup_ts else {
+            return (true, None);
+        };
+        if let Err(e) = concurrency_manager.update_max_ts(backup_ts.into(), "status_server_backup")
+        {
+            warn!("failed to update max_ts in concurrency manager"; "err" => ?e);
+        }
+        concurrency_manager.replace_backup_ts(backup_ts.into());
+        let defaults = rfengine::BackupConfig::default();
+        let wait_timeout =
+            wait_secs.map_or_else(|| defaults.backup_ts_wait_timeout(), Duration::from_secs);
+        let ttl = ttl_secs.map_or_else(|| defaults.backup_ts_ttl(), Duration::from_secs);
+        let start_time = Instant::now_coarse();
+        fail::fail_point!("backup_ts_before_wait_old_markers");
+        let ok = concurrency_manager
+            .wait_old_backup_ts_released(
+                backup_ts.into(),
+                wait_timeout,
+                ttl,
+                BACKUP_TS_WAIT_RETRY_INTERVAL,
+            )
+            .await;
+        (ok, Some(start_time.saturating_elapsed()))
+    }
+
     async fn backup_rfengine(
         req: Request<Body>,
         ctx: StatusContext,
@@ -3594,53 +3633,24 @@ impl StatusServer {
             ));
         }
 
-        let cluster_id = backup_config.cluster_id;
-        let mut store_ident = StoreIdent::default();
-        let data = ctx
-            .rfengine
-            .get_state(0, rfengine::STORE_IDENT_KEY)
-            .unwrap_or_default();
-        store_ident.merge_from_bytes(data.chunk()).unwrap();
-        if store_ident.cluster_id != cluster_id {
-            warn!(
-                "{}: backup id mismatch expect {:?}, got {}",
-                store_ident.store_id, store_ident.cluster_id, cluster_id
-            );
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "cluster id mismatch",
-            ));
-        }
-
-        let (wait_backup_ts_ok, wait_backup_ts_dur) =
-            if let Some(backup_ts) = backup_config.backup_ts {
-                if let Err(e) = ctx
-                    .concurrency_manager
-                    .update_max_ts(backup_ts.into(), "status_server_backup")
-                {
-                    warn!("failed to update max_ts in concurrency manager"; "err" => ?e);
-                }
-
-                ctx.concurrency_manager.replace_backup_ts(backup_ts.into());
-                let start_time = Instant::now_coarse();
-                let ok = ctx
-                    .concurrency_manager
-                    .wait_old_backup_ts_released(
-                        backup_ts.into(),
-                        backup_config.backup_ts_wait_timeout(),
-                        backup_config.backup_ts_ttl(),
-                        BACKUP_TS_WAIT_RETRY_INTERVAL,
-                    )
-                    .await;
-                (ok, Some(start_time.saturating_elapsed()))
-            } else {
-                (true, None)
+        let store_id =
+            match Self::validate_backup_cluster_id(&ctx.rfengine, backup_config.cluster_id) {
+                Ok(store_id) => store_id,
+                Err(response) => return Ok(response),
             };
+
+        let (wait_backup_ts_ok, wait_backup_ts_dur) = Self::prepare_backup_ts(
+            &ctx.concurrency_manager,
+            backup_config.backup_ts,
+            backup_config.backup_ts_wait_secs,
+            backup_config.backup_ts_ttl_secs,
+        )
+        .await;
         let (callback, future) = paired_future_callback();
-        let task = rfengine::BackupTask::new(callback, backup_config);
-        ctx.rfengine.backup(task);
+        ctx.rfengine
+            .backup(rfengine::BackupTask::new(callback, backup_config));
         Ok(match future.await {
-            Ok(resp) => match resp {
+            Ok(result) => match result {
                 Ok(mut meta) => {
                     info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
                     estimate_backup_size_by(&ctx.kvengine, meta.mut_keyspace_size());
@@ -3650,18 +3660,104 @@ impl StatusServer {
                         .unwrap()
                 }
                 Err(err) => {
-                    error!("{}: backup failed {:?}", store_ident.store_id, &err);
+                    error!("{}: backup failed {:?}", store_id, &err);
                     make_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Internal Server Error {}", err),
                     )
                 }
             },
-            Err(e) => make_response(
+            Err(err) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
+                format!("failed to wait for rfengine backup: {err}"),
             ),
         })
+    }
+
+    fn validate_backup_cluster_id(
+        engine: &RfEngine,
+        cluster_id: u64,
+    ) -> std::result::Result<u64, Response<Body>> {
+        let mut store_ident = StoreIdent::default();
+        let data = engine
+            .get_state(0, rfengine::STORE_IDENT_KEY)
+            .unwrap_or_default();
+        store_ident.merge_from_bytes(data.chunk()).unwrap();
+        if store_ident.cluster_id == cluster_id {
+            return Ok(store_ident.store_id);
+        }
+        warn!(
+            "{}: backup id mismatch expect {:?}, got {}",
+            store_ident.store_id, store_ident.cluster_id, cluster_id
+        );
+        Err(make_response(
+            StatusCode::BAD_REQUEST,
+            "cluster id mismatch",
+        ))
+    }
+
+    fn raft_log_backup_regions(
+        backup_range: &exporting::BackupRange,
+        ctx: &StatusContext,
+    ) -> std::result::Result<(u64, Vec<metapb::Region>), Response<Body>> {
+        let store_id = Self::validate_backup_cluster_id(&ctx.rfengine, backup_range.cluster_id)?;
+        let regions = backup_range
+            .local_leader_regions(&ctx.region_info_accessor)
+            .map_err(|err| make_response(StatusCode::BAD_REQUEST, err.to_string()))?;
+        Ok((store_id, regions))
+    }
+
+    async fn create_raft_log_backup(
+        req: Request<Body>,
+        ctx: StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let backup_range: exporting::BackupRange = match serde_json::from_slice(&body) {
+            Ok(backup_range) => backup_range,
+            Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
+        };
+        let (store_id, regions) = match Self::raft_log_backup_regions(&backup_range, &ctx) {
+            Ok(selected) => selected,
+            Err(response) => return Ok(response),
+        };
+        let (wait_backup_ts_ok, wait_backup_ts_dur) = Self::prepare_backup_ts(
+            &ctx.concurrency_manager,
+            backup_range.backup_ts,
+            backup_range.backup_ts_wait_secs,
+            backup_range.backup_ts_ttl_secs,
+        )
+        .await;
+        let results = exporting::collect_raft_log_backup_region_states(
+            ctx.router.clone(),
+            store_id,
+            regions,
+            backup_range.force_generate_initial_snapshot,
+        )
+        .await;
+        let mut response = RaftLogBackupResponse::new();
+        for (region_id, result) in results {
+            let mut region_result = RegionMetaResult::new();
+            region_result.region_id = region_id;
+            region_result.result = Some(match result {
+                Ok(mut region_meta) => {
+                    region_meta.has_missing_commit_record = !wait_backup_ts_ok;
+                    RegionResult::RegionMeta(region_meta)
+                }
+                Err(error) => RegionResult::Error(
+                    kvproto::errorpb::Error::from(error)
+                        .write_to_bytes()
+                        .unwrap()
+                        .into(),
+                ),
+            });
+            response.results.push(region_result);
+        }
+        info!("{}: raft-log backup finished", store_id;
+            "region_count" => response.results.len(),
+            "wait_backup_ts" => ?wait_backup_ts_dur);
+        Ok(Response::builder()
+            .body(Body::from(response.write_to_bytes().unwrap()))
+            .unwrap())
     }
 
     async fn rfengine_track_wal_progress(
@@ -4864,6 +4960,9 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 Self::backup_rfengine(req, ctx).await
+                            }
+                            (Method::POST, "/raft-log-backup/backup") => {
+                                Self::create_raft_log_backup(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await

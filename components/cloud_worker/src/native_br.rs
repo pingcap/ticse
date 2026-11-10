@@ -45,6 +45,7 @@ use native_br::{
     backup_worker::BackupWorker,
     common::get_all_incremental_backups,
     online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
+    raft_log_backup::{RaftLogBackupClient, RaftLogBackupClientConfig},
     restore, restore_keyspace,
     restore_keyspace::{
         ObjectCache, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
@@ -53,7 +54,7 @@ use native_br::{
 };
 pub(crate) use packed_backup_schedule::start_packed_backup_scheduler;
 use packed_backups::PackedBackupContext;
-use pd_client::{PdClient, pd_control::PdControl};
+use pd_client::PdClient;
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
@@ -72,6 +73,7 @@ use crate::{
     common::{get_param, make_json_response, make_response},
     error::{Error, Result},
     metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
+    raft_log_backup::RaftLogBackupController,
 };
 
 const MIN_PITR_INTERVAL_GAP_SECONDS: i64 = 1; // 1s
@@ -1334,6 +1336,9 @@ pub struct NativeBrConfig {
     /// Takes effect at startup. Periodic lightweight backups use
     /// `backup_interval`.
     pub packed_backup_schedule_enabled: bool,
+    /// Startup-only role switch for the designated automatic Raft-log backup
+    /// worker.
+    pub raft_log_backup_enabled: bool,
     /// Interval for gathering backup requests as a batch.
     pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
@@ -1397,6 +1402,7 @@ impl Default for NativeBrConfig {
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
             packed_backup_schedule_enabled: false,
+            raft_log_backup_enabled: false,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
@@ -1432,6 +1438,7 @@ impl NativeBrConfig {
 pub(crate) struct NativeBrManager {
     pub context: Arc<BrContext>,
     pub config: RwLock<Config>,
+    _raft_log_backup: Option<RaftLogBackupController>,
 }
 
 impl NativeBrManager {
@@ -1450,6 +1457,21 @@ impl NativeBrManager {
             config.native_br.backup_interval.0,
             config.native_br.backup_batch_interval.0,
         );
+        let raft_log_backup = config.native_br.raft_log_backup_enabled.then(|| {
+            let client = RaftLogBackupClient::new(
+                pd_client.clone(),
+                dfs.clone(),
+                RaftLogBackupClientConfig {
+                    timeout: config.native_br.instant_backup_timeout.0 / 2,
+                    check_backup_ts: !config.native_br.backup_delay.0.is_zero(),
+                    backup_ts_wait_timeout: config.native_br.backup_ts_wait_timeout.0,
+                    backup_ts_ttl: config.native_br.backup_ts_ttl.0,
+                    ..Default::default()
+                },
+            )
+            .expect("create Raft-log backup client failed");
+            RaftLogBackupController::new(runtime.handle(), pd_client.clone(), client)
+        });
         let restore_concurrency = cmp::max(
             (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
             2,
@@ -1506,11 +1528,18 @@ impl NativeBrManager {
         Self {
             context: Arc::new(context),
             config: RwLock::new(config),
+            _raft_log_backup: raft_log_backup,
         }
     }
 
-    pub(crate) fn update_native_br_config(&self, mut config: NativeBrConfig) {
+    pub(crate) fn update_native_br_config(
+        &self,
+        mut config: NativeBrConfig,
+    ) -> std::result::Result<(), String> {
         let mut ori_config = self.config.write().unwrap();
+        if ori_config.native_br.raft_log_backup_enabled != config.raft_log_backup_enabled {
+            return Err("native-br.raft-log-backup-enabled requires restart".to_owned());
+        }
         let schedule_enabled = ori_config.native_br.packed_backup_schedule_enabled;
         if config.packed_backup_schedule_enabled != schedule_enabled {
             warn!("changing packed-backup-schedule-enabled requires restarting the worker");
@@ -1525,6 +1554,7 @@ impl NativeBrManager {
                 .update_global_limiter(&config.restore_rate_limit);
             ori_config.native_br = config;
         }
+        Ok(())
     }
 
     async fn list_backups(
@@ -1678,14 +1708,6 @@ impl NativeBrManager {
     ) -> Result<Option<IncrementalBackupFile>> {
         let (backup_files, _) = self.list_backups(ts, 1).await?;
         Ok(backup_files.first().cloned())
-    }
-
-    #[allow(dead_code)]
-    pub fn get_pd_ctl(&self) -> Result<PdControl> {
-        let cfg = self.config.rl().pd.clone();
-        let sec_mgr = self.context.pd_client.get_security_mgr();
-        let pd_ctl = PdControl::new(cfg, sec_mgr)?;
-        Ok(pd_ctl)
     }
 }
 
@@ -5228,7 +5250,7 @@ mod tests {
         config.restore_rate_limit.enable = true;
         config.restore_rate_limit.max_throughput = limit;
 
-        manager.update_native_br_config(config);
+        manager.update_native_br_config(config).unwrap();
 
         let running = manager.config.rl();
         assert!(!running.native_br.packed_backup_schedule_enabled);

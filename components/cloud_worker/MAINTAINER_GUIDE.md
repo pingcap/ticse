@@ -195,7 +195,8 @@ Key categories and why they exist:
   - Each subsystem has its own config block.
 
 Dynamic reloading:
-- Only native BR configuration is reloaded by the background worker.
+- Native BR configuration is reloaded by the background worker. Raft-group
+  backup intervals come from PD's `WatchKeyspaces` stream.
 - Security config and the startup-resolved master key are not hot-reloaded.
 - Other config fields require restart to take effect.
 
@@ -1059,6 +1060,28 @@ errors fail the request; missing objects and payload integrity are outside its s
 The GC thread reads its protection window at startup (default one day). See
 [schedule semantics](../../doc/features/packed-backup-schedule.md).
 
+[Raft-log backup scheduling](src/raft_log_backup/mod.rs) consumes the
+[backup config cache](../rfstore/src/store/raft_log_backup/policy.rs), which
+subscribes to PD's `WatchKeyspaces`. A positive `raft_log_backup_interval` string enables
+export and periodic backup; zero or absence disables both. The designated backup
+worker enables the startup-only `native-br.raft-log-backup-enabled` setting
+(default false) and schedules from that view without issuing Region control requests.
+Changes preserve per-keyspace request serialization and GC renewal deadlines;
+removal drains in-flight work before releasing protection. The controller calls
+`RaftLogBackupClient` directly, keeping per-keyspace scheduling, execution and GC
+lifetime together. Lightweight backups retain their independent worker queue.
+GC protection uses a separate per-keyspace service barrier through
+[native_br's shared GC operations](../native_br/src/gc.rs). The controller owns
+renewal timing and barrier lifetime.
+It renews while idle, waiting for admission, or executing requests, so failed
+backups retain the previous recovery boundary. Only successful manifest
+publication permits advancing the barrier to that backup's timestamp. Policy
+removal waits for in-flight work before releasing the barrier; a zero interval
+follows the same removal path. Process shutdown leaves the TTL in
+place for a successor to reclaim. An outage longer than the TTL can break
+continuity; renewal failures must remain visible rather than silently adopting
+a newer boundary.
+
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.
@@ -1282,11 +1305,10 @@ Rationale:
 Optional features:
 - Object cache for frequently accessed restore objects.
 - Throughput limiter for rate-limiting restore IO.
-- PD metadata watch cache for periodic native BR backup, which is disabled by
-  default and falls back to etcd scans when the cache is not proven current.
+- Native BR's optional PD metadata watcher supplies backup snapshots and falls
+  back to etcd scans. Backup scheduling independently consumes `WatchKeyspaces`.
 
-Both are configured via `native_br` config.
-They are optional and disabled by default.
+Object caching and throughput limiting are optional `native_br` settings.
 
 ### TTL cleanup
 
@@ -1783,7 +1805,9 @@ Common symptoms and causes:
 --------------------------------------------------------------------------
 ## Testing and Validation
 
-The worker is covered by multiple test suites.
+Backup renewal timing tests use scripted RPC outcomes under a paused clock.
+The probe records TTLs without duplicating PD's GC model; worker configuration
+and backup/restore behavior are exercised through the cluster harness.
 Use targeted tests during iteration:
 
 - Remote coprocessor:

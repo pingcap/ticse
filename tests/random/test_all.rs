@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io::Write as _,
     path::Path,
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
@@ -42,6 +42,7 @@ use native_br::{backup, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
+use rfstore::store::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER;
 use schema::schema::{StorageClass, StorageClassSpec};
 use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
@@ -91,7 +92,6 @@ const ON_DEMAND_BACKUP_INTERVAL_MAX: Duration = Duration::from_secs(25);
 const BACKUP_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const ONLINE_SNAPSHOT_RESTORE_RATIO_ENV: &str = "ONLINE_SNAPSHOT_RESTORE_RATIO";
 const ONLINE_SNAPSHOT_RESTORE_RATIO_DEFAULT: f64 = 0.1;
-
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
@@ -99,15 +99,31 @@ const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to
 
 #[test]
 fn test_random_all() {
-    test_random_all_impl(false);
+    test_random_all_impl(RandomTestOptions {
+        use_builtin_dfs: false,
+        enable_raft_log_export: true,
+    });
 }
 
 #[test]
 fn test_random_builtin_all() {
-    test_random_all_impl(true);
+    test_random_all_impl(RandomTestOptions {
+        use_builtin_dfs: true,
+        enable_raft_log_export: false,
+    });
 }
 
-fn test_random_all_impl(use_builtin_dfs: bool) {
+#[derive(Clone, Copy)]
+struct RandomTestOptions {
+    use_builtin_dfs: bool,
+    enable_raft_log_export: bool,
+}
+
+fn test_random_all_impl(options: RandomTestOptions) {
+    let RandomTestOptions {
+        use_builtin_dfs,
+        enable_raft_log_export,
+    } = options;
     init_logger();
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -143,6 +159,18 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
+    let raft_log_backup_keyspaces = if enable_raft_log_export {
+        let count = env_param("RAFT_LOG_BACKUP_KEYSPACE_COUNT", 10);
+        assert!(count > 0);
+        keyspace_manager
+            .get_all_keyspaces()
+            .into_iter()
+            .filter(|id| !ApiV2::is_default_keyspace(*id))
+            .choose_multiple(&mut rand::thread_rng(), count)
+    } else {
+        Vec::new()
+    };
+    info!("selected raft-log backup sources"; "keyspaces" => ?raft_log_backup_keyspaces);
 
     let load_data_config = {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
@@ -230,6 +258,25 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 switches.online_snapshot_restore_ratio,
                 active_source_restores.clone(),
             ));
+        }
+        if enable_raft_log_export {
+            let restore_concurrency = env_param("RAFT_LOG_BACKUP_RESTORE_CONCURRENCY", 1);
+            assert!(restore_concurrency > 0);
+            let restore_permits = Arc::new(tokio::sync::Semaphore::new(restore_concurrency));
+            for keyspace_id in raft_log_backup_keyspaces {
+                handles.push(spawn_raft_log_backup_restore(
+                    keyspace_id,
+                    cluster.get_pd_client(),
+                    runtime.block_on(cluster.new_keyspace_client()),
+                    cluster.backup_policy_waiter(),
+                    restore_config.clone(),
+                    keyspace_manager.clone(),
+                    s3fs.clone(),
+                    switches.enable_cmek,
+                    restore_permits.clone(),
+                    TIMEOUT,
+                ));
+            }
         }
         let load_data_task_timeout =
             Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 90));
@@ -370,6 +417,10 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     // So must wait for destroy range to finish before verifying.
     info!("wait destroy range");
     cluster.wait_for_destroy_range(Duration::from_secs(30));
+
+    if enable_raft_log_export {
+        check_raft_log_backup_restore();
+    }
 
     // Verify.
     info!("verify cluster");
@@ -742,7 +793,6 @@ fn prepare_cluster(
         }
     }
 
-    // Scatter regions.
     let move_scheduler = cluster.new_scheduler();
     for _ in 0..(keyspace_keys.len() + data_keys_len + 1) {
         move_scheduler.move_random_region();
@@ -872,6 +922,9 @@ struct WorkloadStats {
     backup_count: usize,
     on_demand_backup_count: usize,
     backup_tolerated_err_count: usize,
+    raft_log_backup_count: usize,
+    raft_log_backup_restore_count: usize,
+    raft_log_backup_snapshot_counts: BTreeMap<&'static str, u64>,
     restore_count: usize,
     online_snapshot_restore_count: usize,
     restore_tolerated_err_count: usize,
@@ -899,6 +952,18 @@ impl WorkloadStats {
         let backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
         let on_demand_backup_count = ON_DEMAND_BACKUP_COUNTER.load(Ordering::SeqCst);
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
+        let raft_log_backup_count = RAFT_LOG_BACKUP_COUNTER.load(Ordering::SeqCst);
+        let raft_log_backup_restore_count = RAFT_LOG_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
+        let raft_log_backup_snapshot_counts =
+            ["initial", "state_reset", "log_gc", "forced_refresh"]
+                .iter()
+                .map(|&reason| {
+                    let count = NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
+                        .with_label_values(&[reason])
+                        .get();
+                    (reason, count)
+                })
+                .collect();
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
         let online_snapshot_restore_count = ONLINE_SNAPSHOT_RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
@@ -940,6 +1005,9 @@ impl WorkloadStats {
             backup_count,
             on_demand_backup_count,
             backup_tolerated_err_count,
+            raft_log_backup_count,
+            raft_log_backup_restore_count,
+            raft_log_backup_snapshot_counts,
             restore_count,
             online_snapshot_restore_count,
             restore_tolerated_err_count,

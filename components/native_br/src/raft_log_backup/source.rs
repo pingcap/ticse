@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{cmp::Reverse, collections::HashSet, ops::RangeInclusive};
+use std::{cmp::Reverse, collections::{BTreeMap, HashSet}, num::NonZeroUsize, ops::RangeInclusive};
 
 use bytes::Bytes;
-use futures::Stream;
+use engine_traits::ListObjectContent;
+use futures::{Stream, TryStreamExt, stream};
 use itertools::Itertools;
 use kvengine::{
     ShardMeta,
@@ -30,8 +31,152 @@ use rfenginepb::{
 use rfstore::store::{needs_preprocess, peer_storage::decode_snap_data, raft_log_backup::format};
 use txn_types::Key;
 
-use super::decode_error_source;
-use crate::error::{RaftLogBackupError, Result};
+use super::{SegmentMeta, decode_error_source};
+use crate::error::{Error, RaftLogBackupError, Result};
+
+const LIST_PAGE_SIZE: u32 = 1_000;
+
+struct RegionReplayRange {
+    indexes: RangeInclusive<u64>,
+}
+
+/// One inclusive replay range per Region. Gaps between backup ranges are
+/// extremely rare; any exports in those gaps are retained.
+#[derive(Default)]
+pub(super) struct ReplayRanges(BTreeMap<u64, RegionReplayRange>);
+
+impl ReplayRanges {
+    pub fn add_region(&mut self, region: &RegionMeta) -> Result<()> {
+        let end = replay_target(region)?;
+        let snapshot = region.get_state().get_initial_snapshot();
+        if snapshot.index < end {
+            let start = snapshot.index + 1;
+            self.0
+                .entry(region.region_id)
+                .and_modify(|range| {
+                    range.indexes =
+                        (*range.indexes.start()).min(start)..=(*range.indexes.end()).max(end);
+                })
+                .or_insert(RegionReplayRange {
+                    indexes: start..=end,
+                });
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Selects data files with any overlapping block, independently of
+    /// export order and duplicate coverage.
+    pub fn files<'a>(&'a self, segment: &'a SegmentMeta) -> impl Iterator<Item = u64> + 'a {
+        segment
+            .metadata
+            .segment_refs
+            .iter()
+            .filter(|file| {
+                file.block_refs.iter().any(|block| {
+                    self.0
+                        .get(&block.region_id)
+                        .and_then(|range| range.overlap(block))
+                        .is_some()
+                })
+            })
+            .map(|file| file.segment_id)
+    }
+}
+
+impl RegionReplayRange {
+    fn overlap(&self, block: &RaftLogSegmentBlockRef) -> Option<RangeInclusive<u64>> {
+        let start = (*self.indexes.start()).max(block.first_index);
+        let end = (*self.indexes.end()).min(block.last_index);
+        (start <= end).then_some(start..=end)
+    }
+}
+
+/// Checks the archive boundary before selecting files or starting Region
+/// replay.
+pub(super) fn replay_target(region: &RegionMeta) -> Result<u64> {
+    let state = region.get_state();
+    debug_assert!(state.exported_index >= state.get_initial_snapshot().index);
+    let target = state.replay_index();
+    if target > state.exported_index {
+        return Err(RaftLogBackupError::InvalidArchive(format!(
+            "Region {} has replay target {target} past exported index {}",
+            region.region_id, state.exported_index
+        ))
+        .into());
+    }
+    Ok(target)
+}
+
+/// Archive listing and segment metadata reads extending a DFS backend.
+pub trait BackupStorageExt: Dfs {
+    /// Streams decoded segment metadata with at most `concurrency` concurrent
+    /// DFS reads.
+    /// Panics if `concurrency` cannot be converted to a nonzero `usize`.
+    fn read_segment_metadata<C>(
+        &self,
+        concurrency: C,
+    ) -> impl Stream<Item = Result<SegmentMeta>> + Send + '_
+    where
+        C: TryInto<NonZeroUsize>,
+        C::Error: std::fmt::Debug;
+
+    /// Streams objects under `prefix` using paginated DFS listing.
+    fn stream_objects<'s>(
+        &'s self,
+        prefix: impl Into<String>,
+    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's;
+}
+
+impl<T: Dfs + ?Sized> BackupStorageExt for T {
+    fn read_segment_metadata<C>(
+        &self,
+        concurrency: C,
+    ) -> impl Stream<Item = Result<SegmentMeta>> + Send + '_
+    where
+        C: TryInto<NonZeroUsize>,
+        C::Error: std::fmt::Debug,
+    {
+        let concurrency = concurrency
+            .try_into()
+            .expect("metadata concurrency must be a nonzero usize");
+        self.enumerate(FileType::RaftLogSegmentMeta, Default::default())
+            .err_into::<Error>()
+            .map_ok(move |segment_meta_id| async move {
+                SegmentMeta::read(self, segment_meta_id)
+                    .await
+                    .map_err(|source| {
+                        super::archive_read_error(format!("segment {segment_meta_id}"), source)
+                    })
+            })
+            .try_buffer_unordered(concurrency.get())
+    }
+
+    fn stream_objects<'s>(
+        &'s self,
+        prefix: impl Into<String>,
+    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's {
+        stream::try_unfold(
+            (Some(String::new()), prefix.into()),
+            move |(cursor, prefix)| async move {
+                let Some(cursor) = cursor else {
+                    return Ok::<_, Error>(None);
+                };
+                let (objects, _, next) = self
+                    .list(&cursor, Some(&prefix), Some(LIST_PAGE_SIZE))
+                    .await?;
+                Ok(Some((
+                    stream::iter(objects.into_iter().map(Ok::<_, Error>)),
+                    (next, prefix),
+                )))
+            },
+        )
+        .try_flatten()
+    }
+}
 
 /// Object-store operations specific to Raft-log backup archives.
 pub trait BackupStorageExt: Dfs {

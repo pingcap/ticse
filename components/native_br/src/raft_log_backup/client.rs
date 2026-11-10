@@ -1,0 +1,479 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
+
+//! Store backup operations and keyspace coverage.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::{
+        Bound::{Excluded, Included, Unbounded},
+        Range,
+    },
+    sync::Arc,
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use kvengine::dfs::Dfs;
+use kvproto::{errorpb, metapb::Store};
+use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
+use protobuf::Message;
+use rfenginepb::{
+    RaftLogBackupResponse, RegionMeta, RegionMetaResult_oneof_result as RegionResult,
+};
+use rfstore::store::raft_log_backup::exporting;
+use security::{HttpClient, SecurityManager};
+use slog_global::{info, warn};
+use tikv_util::time::Instant;
+
+use super::{
+    keyspace_region_range,
+    manifest::{backup_file_full_path, backup_name, build_backup_meta},
+};
+use crate::{
+    backup::{BACKUP_TS_TTL_DEFAULT, BACKUP_TS_WAIT_TIMEOUT_DEFAULT},
+    error::{Error, Result},
+    metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
+};
+
+/// Request budgets and retry policy shared by all Raft-group operations.
+#[derive(Clone, Debug)]
+pub struct RaftLogBackupClientConfig {
+    /// Overall budget for completing keyspace coverage, including retries.
+    pub timeout: Duration,
+    /// Budget for receiving a Store's HTTP response; body processing shares
+    /// the overall operation timeout.
+    pub request_timeout: Duration,
+    /// Delay between retries of transport failures or incomplete coverage.
+    pub retry_interval: Duration,
+    /// Maximum retry rounds after the first attempt. Zero disables retries;
+    /// `usize::MAX` retries until the overall timeout.
+    pub max_retries: usize,
+    /// Installs the Store timestamp barrier and drains old transaction markers.
+    pub check_backup_ts: bool,
+    /// Maximum time each Store waits for old transaction markers to be
+    /// released.
+    pub backup_ts_wait_timeout: Duration,
+    /// Maximum timestamp age of an old marker that is still referenced.
+    pub backup_ts_ttl: Duration,
+}
+
+impl Default for RaftLogBackupClientConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(300),
+            request_timeout: Duration::from_secs(120),
+            retry_interval: Duration::from_secs(1),
+            max_retries: usize::MAX,
+            check_backup_ts: false,
+            backup_ts_wait_timeout: BACKUP_TS_WAIT_TIMEOUT_DEFAULT.0,
+            backup_ts_ttl: BACKUP_TS_TTL_DEFAULT.0,
+        }
+    }
+}
+
+/// Captures Raft-log backup checkpoints directly from the cluster.
+/// Reuses one authenticated HTTP client across operations and retry rounds.
+pub struct RaftLogBackupClient {
+    pd_client: Arc<dyn PdClient>,
+    dfs: Arc<dyn Dfs>,
+    cluster_id: u64,
+    security_mgr: Arc<SecurityManager>,
+    http_client: HttpClient,
+    config: RaftLogBackupClientConfig,
+}
+
+impl RaftLogBackupClient {
+    /// Binds backup storage, request policy and authentication to the routing
+    /// PD client.
+    pub fn new(
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<dyn Dfs>,
+        config: RaftLogBackupClientConfig,
+    ) -> Result<Self> {
+        let security_mgr = pd_client.get_security_mgr();
+        Ok(Self {
+            cluster_id: pd_client.get_cluster_id()?,
+            http_client: security_mgr.http_client(hyper::Client::builder())?,
+            pd_client,
+            dfs,
+            security_mgr,
+            config,
+        })
+    }
+
+    /// Collects a complete keyspace checkpoint and publishes its manifest.
+    /// The caller selects the backup timestamp and owns GC protection for
+    /// continuity between backups. The manifest records the
+    /// effective GC boundary observed after capture as `safe_ts`.
+    /// The force option refreshes snapshots from durable metadata without
+    /// forcing a data flush; already covered snapshot indexes are reused.
+    pub async fn backup(
+        &self,
+        keyspace_id: u32,
+        backup_ts: u64,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<String> {
+        let begin = Instant::now();
+        let regions = self
+            .load_log_backup_state_for(
+                keyspace_id,
+                BackupOptions {
+                    backup_ts,
+                    force_generate_initial_snapshot,
+                },
+            )
+            .await?;
+        // Read after capture: even if GC protection expired during an outage,
+        // the manifest must not promise history that GC could have removed.
+        let safe_ts = self.backup_safe_ts(keyspace_id).await?;
+        let backup_key = self
+            .publish_backup_meta(backup_ts, safe_ts, regions, keyspace_id)
+            .await?;
+        info!("raft-log backup done";
+            "cluster_id" => self.cluster_id,
+            "keyspace_id" => keyspace_id, "backup_ts" => backup_ts,
+            "force_generate_initial_snapshot" => force_generate_initial_snapshot,
+            "path" => &backup_key, "takes" => ?begin.saturating_elapsed());
+        Ok(backup_key)
+    }
+
+    /// Reads the effective GC boundary, including inherited cluster-level
+    /// state.
+    async fn backup_safe_ts(&self, keyspace: u32) -> Result<u64> {
+        let states = self.pd_client.get_all_keyspaces_gc_states().await?;
+        let local = states.keyspace_gc_states.get(&keyspace);
+        let inherits_global = local.map_or(keyspace == txn_types::DEFAULT_KEYSPACE_ID, |state| {
+            !state.is_keyspace_level_gc
+        });
+        let state = if inherits_global {
+            states
+                .keyspace_gc_states
+                .get(&txn_types::NULL_KEYSPACE_ID)
+                .or(local)
+        } else {
+            local
+        };
+        state
+            .map(|state| state.gc_safe_point.into_inner())
+            .ok_or_else(|| {
+                Error::RangeRequestFailed(format!("missing GC state for keyspace {keyspace}"))
+            })
+    }
+
+    /// Builds and publishes one self-contained raft-log backup meta.
+    async fn publish_backup_meta(
+        &self,
+        backup_ts: u64,
+        safe_ts: u64,
+        regions: Vec<RegionMeta>,
+        keyspace_id: u32,
+    ) -> Result<String> {
+        let meta = build_backup_meta(regions, self.cluster_id, backup_ts, safe_ts)?;
+        let first_region = &meta.regions[0];
+        let first_state = first_region.get_state();
+        let mut min_exported_index = first_state.exported_index;
+        let mut max_exported_index = first_state.exported_index;
+        for region in meta.regions.iter().skip(1) {
+            let state = region.get_state();
+            min_exported_index = min_exported_index.min(state.exported_index);
+            max_exported_index = max_exported_index.max(state.exported_index);
+        }
+        let key =
+            backup_file_full_path(&self.dfs.get_prefix(), &backup_name(backup_ts, keyspace_id));
+        let data = Bytes::from(meta.write_to_bytes().unwrap());
+        let manifest_size = data.len();
+        self.dfs.put_object(key.clone(), data, key.clone()).await?;
+        let regions_with_missing_commit_record = meta
+            .regions
+            .iter()
+            .filter_map(|region| region.has_missing_commit_record.then_some(region.region_id))
+            .collect::<Vec<_>>();
+        if !regions_with_missing_commit_record.is_empty() {
+            NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
+            warn!("raft-log backup: has missing commit record";
+                "backup" => &key, "regions" => ?regions_with_missing_commit_record);
+        }
+        info!("published raft-log backup meta";
+            "path" => &key,
+            "keyspace_id" => keyspace_id,
+            "backup_ts" => backup_ts,
+            "safe_ts" => safe_ts,
+            "selected_region_count" => meta.regions.len(),
+            "min_exported_index" => min_exported_index,
+            "max_exported_index" => max_exported_index,
+            "manifest_size" => manifest_size);
+        Ok(key)
+    }
+}
+
+/// Successful, disjoint ranges, ordered by start key.
+struct RegionTree<T>(BTreeMap<Bytes, (Bytes, T)>);
+
+impl<T> RegionTree<T> {
+    /// Replaces every intersecting range with the new range.
+    fn insert(&mut self, range: Range<Bytes>, output: T) {
+        // Existing ranges do not overlap, so only the immediate predecessor
+        // can overlap while starting before the new range.
+        let predecessor = self
+            .0
+            .range::<[u8], _>((Unbounded, Excluded(range.start.as_ref())))
+            .next_back()
+            .filter(|(_, (old_end, _))| *old_end > range.start)
+            .map(|(key, _)| key.clone());
+        let overlap_start = predecessor.as_ref().unwrap_or(&range.start);
+        let overlaps = (Included(overlap_start), Excluded(&range.end));
+        self.0.extract_if(overlaps, |_, _| true).for_each(drop);
+        self.0.insert(range.start, (range.end, output));
+    }
+
+    fn missing_ranges(&self, range: &Range<Bytes>) -> Vec<Range<Bytes>> {
+        let mut missing = Vec::new();
+        let mut covered = &range.start;
+        for (range_start, (range_end, _)) in &self.0 {
+            if covered < range_start {
+                missing.push(covered.clone()..range_start.clone());
+            }
+            covered = range_end;
+        }
+        if covered < &range.end {
+            missing.push(covered.clone()..range.end.clone());
+        }
+        missing
+    }
+}
+
+impl RegionTree<RegionMeta> {
+    /// Collects complete coverage and reports every Region ID collision.
+    fn into_regions(self, keyspace: u32) -> Result<Vec<RegionMeta>> {
+        // Capture: R10 [a,m), missing [m,z).
+        // Merge: R20 [m,z) into R10 -> R10 [a,z).
+        // Split: R30 [a,m), R10 [m,z).
+        // Capture: R10 [m,z).
+        // Restore currently requires unique IDs.
+        let mut seen = HashSet::with_capacity(self.0.len());
+        let duplicates = self
+            .0
+            .values()
+            .filter_map(|(_, region)| (!seen.insert(region.region_id)).then_some(region.region_id))
+            .collect::<HashSet<_>>();
+        if !duplicates.is_empty() {
+            let conflicts = self
+                .0
+                .values()
+                .filter(|(_, region)| duplicates.contains(&region.region_id))
+                .map(|(_, region)| {
+                    format!(
+                        "region={} epoch={} range=[{}, {})",
+                        region.region_id,
+                        region.epoch_version,
+                        hex::encode(&region.start_key),
+                        hex::encode(&region.end_key),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Error::RangeRequestFailed(format!(
+                "duplicate regions in keyspace {keyspace}: {conflicts}"
+            )));
+        }
+        Ok(self.0.into_values().map(|(_, region)| region).collect())
+    }
+}
+
+impl RaftLogBackupClient {
+    /// Loads complete, disjoint keyspace coverage with unique Region IDs,
+    /// retaining successful ranges across retries and topology changes.
+    async fn load_log_backup_state_for(
+        &self,
+        keyspace: u32,
+        opts: BackupOptions,
+    ) -> Result<Vec<RegionMeta>> {
+        let (start, end) = keyspace_region_range(keyspace);
+        let keyspace_range = start..end;
+        // A wrapped keyspace prefix must not look like complete empty coverage.
+        if keyspace_range.is_empty() {
+            return Err(Error::RangeRequestFailed(format!(
+                "keyspace {keyspace} has an empty or reversed range"
+            )));
+        }
+        let config = &self.config;
+        let load = async {
+            let mut tree = RegionTree(BTreeMap::new());
+            let mut missing = vec![keyspace_range.clone()];
+            let mut retries = 0;
+            loop {
+                let stores =
+                    get_all_stores_except_tiflash_async(self.pd_client.as_ref(), true).await?;
+                let mut requests = stores
+                    .iter()
+                    .map(|store| {
+                        let request = self
+                            .http_client
+                            .request(opts.build_request(self, store, &missing));
+                        tokio::time::timeout(config.request_timeout, request).map(|response| {
+                            response
+                                .map_err(|error| {
+                                    security::HttpClientError::Timeout(error.to_string())
+                                })
+                                .flatten()
+                        })
+                    })
+                    .collect::<FuturesUnordered<_>>();
+                while let Some(response) = requests.next().await {
+                    let response = match response {
+                        Ok(response) => response,
+                        Err(error) => {
+                            warn!("raft-log backup request failed"; "error" => ?error);
+                            continue;
+                        }
+                    };
+                    Self::handle_response(response, &keyspace_range, &mut tree).await?;
+                }
+                missing = tree.missing_ranges(&keyspace_range);
+                if missing.is_empty() {
+                    return tree.into_regions(keyspace);
+                }
+                if retries >= config.max_retries {
+                    return Err(Error::RangeRequestFailed(format!(
+                        "keyspace {keyspace} range request incomplete after {retries} retries"
+                    )));
+                }
+                retries += 1;
+                tokio::time::sleep(config.retry_interval).await;
+            }
+        };
+        tokio::time::timeout(config.timeout, load)
+            .await
+            .map_err(|_| {
+                Error::RangeRequestFailed(format!("keyspace {keyspace} range request timed out"))
+            })
+            .flatten()
+    }
+}
+
+struct BackupOptions {
+    backup_ts: u64,
+    force_generate_initial_snapshot: bool,
+}
+
+impl BackupOptions {
+    /// Builds the Store HTTP request for these backup ranges.
+    /// TODO: move it to `RaftLogBackupClient`
+    fn build_request(
+        &self,
+        client: &RaftLogBackupClient,
+        store: &Store,
+        ranges: &[Range<Bytes>],
+    ) -> http::Request<hyper::Body> {
+        let backup_range = exporting::BackupRange {
+            cluster_id: client.cluster_id,
+            ranges: ranges
+                .iter()
+                .map(|range| (range.start.clone(), range.end.clone()))
+                .collect(),
+            force_generate_initial_snapshot: self.force_generate_initial_snapshot,
+            backup_ts: client.config.check_backup_ts.then_some(self.backup_ts),
+            backup_ts_wait_secs: Some(client.config.backup_ts_wait_timeout.as_secs()),
+            backup_ts_ttl_secs: Some(client.config.backup_ts_ttl.as_secs()),
+        };
+        let uri = client
+            .security_mgr
+            .build_uri(format!("{}/raft-log-backup/backup", store.status_address))
+            .unwrap();
+        let body = serde_json::to_vec(&backup_range).unwrap();
+        http::Request::post(uri)
+            .body(hyper::Body::from(body))
+            .unwrap()
+    }
+}
+
+impl RaftLogBackupClient {
+    /// Merges complete Region captures from one Store's HTTP response.
+    /// Retryable HTTP and preparation failures leave coverage missing.
+    async fn handle_response(
+        response: http::Response<hyper::Body>,
+        keyspace_range: &Range<Bytes>,
+        regions: &mut RegionTree<RegionMeta>,
+    ) -> Result<()> {
+        let status = response.status();
+        if status.is_server_error()
+            || status == http::StatusCode::TOO_MANY_REQUESTS
+            || status == http::StatusCode::REQUEST_TIMEOUT
+        {
+            warn!("raft-log backup HTTP request failed"; "status" => %status);
+            return Ok(());
+        }
+        let body = match hyper::body::to_bytes(response.into_body()).await {
+            Ok(body) => body,
+            Err(error) => {
+                warn!("raft-log backup response read failed"; "error" => ?error);
+                return Ok(());
+            }
+        };
+        if !status.is_success() {
+            return Err(Error::HttpError(
+                status,
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+        let response = protobuf::parse_from_bytes::<RaftLogBackupResponse>(&body)
+            .map_err(|error| Error::RangeRequestFailed(error.to_string()))?;
+        for result in response.results.into_iter() {
+            match result.result {
+                Some(RegionResult::RegionMeta(region)) => {
+                    let range = region.start_key.clone()..region.end_key.clone();
+                    if range.is_empty()
+                        || !keyspace_range.contains(&range.start)
+                        || range.end > keyspace_range.end
+                    {
+                        return Err(Error::RangeRequestFailed(format!(
+                            "region {} is outside keyspace range {keyspace_range:?}",
+                            region.region_id
+                        )));
+                    }
+                    regions.insert(range, region);
+                }
+                Some(RegionResult::Error(error)) => {
+                    // Preparation failures (missing Peer, epoch change or export
+                    // not ready) leave this Region uncovered and must be retried.
+                    let error = protobuf::parse_from_bytes::<errorpb::Error>(&error);
+                    warn!("raft-log backup Region capture failed";
+                        "region_id" => result.region_id, "error" => ?error);
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl RaftLogBackupClient {
+    /// Updates a keyspace's export and automatic-backup policy in PD.
+    /// A positive interval enables backup; zero disables it, and `None` removes
+    /// the setting. Policy consumers observe the update asynchronously.
+    pub async fn set_backup_interval(
+        &self,
+        keyspace_id: u32,
+        interval: Option<Duration>,
+    ) -> Result<()> {
+        use std::collections::HashMap;
+
+        use rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL;
+        use tikv_util::config::ReadableDuration;
+
+        self.pd_client
+            .patch_keyspace_config(
+                keyspace_id,
+                HashMap::from([(
+                    RAFT_LOG_BACKUP_INTERVAL.to_owned(),
+                    interval.map(|duration| ReadableDuration(duration).to_string()),
+                )]),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+}

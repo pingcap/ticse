@@ -9,6 +9,7 @@ mod load_data;
 pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
+pub mod raft_log_backup;
 mod remote_cop;
 mod remote_cop_batch;
 mod schema_manager;
@@ -978,7 +979,11 @@ fn spawn_br_background_worker(
                 br_manager.cleanup_expired_restores();
                 br_manager.prune_packed_backup_catalog();
 
-                if lifecycle.wait_closed_timeout(BACKGROUND_WORKER_INTERVAL) {
+                let interval = fail::eval("br_background_worker_interval", |value| {
+                    Duration::from_millis(value.unwrap().parse().unwrap())
+                })
+                .unwrap_or(BACKGROUND_WORKER_INTERVAL);
+                if lifecycle.wait_closed_timeout(interval) {
                     break;
                 }
             }
@@ -989,7 +994,11 @@ fn spawn_br_background_worker(
 fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
     match std::fs::read(path) {
         Ok(data) => match toml::from_slice::<Config>(&data) {
-            Ok(config) => br_manager.update_native_br_config(config.native_br),
+            Ok(config) => {
+                if let Err(err) = br_manager.update_native_br_config(config.native_br) {
+                    error!("invalid raft-log backup config"; "err" => err);
+                }
+            }
             Err(e) => error!("failed to parse config file {:?}", e),
         },
         Err(e) => error!("failed to read config file {:?}", e),

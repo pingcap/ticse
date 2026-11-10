@@ -1290,10 +1290,10 @@ pub struct StorePeer {
 pub struct RegionMetaGetter {
     pub shard_store_map: Arc<HashMap<u64 /* shard_id */, StorePeer>>,
     pub raft_engines: Arc<HashMap<u64 /* store_id */, rfengine::RfEngine>>,
-    /// Region metadata captured together with an online leader snapshot.
+    /// Region metadata captured together with a direct restore snapshot.
     ///
-    /// Online snapshot restore has no local rfengine reconstruction, so lock
-    /// resolution uses this immutable metadata instead.
+    /// Online snapshot and raft-log backup restore have no local rfengine
+    /// reconstruction, so lock resolution uses this immutable metadata instead.
     pub static_regions:
         Arc<HashMap<u64 /* shard_id */, (metapb::Region, metapb::Peer /* leader */)>>,
 }

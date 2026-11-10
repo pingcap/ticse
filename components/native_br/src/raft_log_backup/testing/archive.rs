@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::{collections::HashSet, num::NonZeroUsize, sync::Arc};
 
 use kvengine::{
     LOCK_CF,
@@ -28,7 +28,11 @@ pub struct Archive {
 impl Archive {
     /// Writes tables on the caller's storage.
     pub fn new(dfs: Arc<dyn Dfs>) -> Self {
-        Self { dfs }
+        Self {
+            dfs,
+            segments: Vec::new(),
+            backups: Vec::new(),
+        }
     }
 
     /// Persists a lock-CF SST and returns its descriptor for a Region snapshot.

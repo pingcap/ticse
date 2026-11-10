@@ -23,7 +23,7 @@ use fail::fail_point;
 use futures::{StreamExt, compat::Stream01CompatExt, executor::block_on};
 use http::Request;
 use hyper::Body;
-use kvengine::dfs::{DFSConfig, new_dfs_from_config};
+use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvproto::metapb::Store;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash};
 use protobuf::Message;
@@ -516,9 +516,6 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
     barrier_deadline: Option<Deadline>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
-    let mut stores = get_all_stores_except_tiflash(pd_client)?;
-    let cluster_id = pd_client.get_cluster_id()?;
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("backup-cluster")
         .worker_threads(2)
@@ -528,9 +525,69 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
 
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
+    let cluster_backup_meta = collect_cluster_backup_meta(
+        ClusterBackupContext {
+            runtime: &runtime,
+            dfs: dfs.as_ref(),
+            config: &config,
+            pd_client,
+            pd_meta_provider,
+        },
+        backup_ts,
+        last_backup_meta,
+    )?;
+
+    let backup_key = backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
+    let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
+    if barrier_deadline.is_some_and(|d| d.check().is_err()) {
+        return Err(Error::BackupError(format!(
+            "global gc barrier lease expired before publishing backup at ts {backup_ts}"
+        )));
+    }
+    runtime
+        .block_on(dfs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
+        .unwrap();
+
+    record_missing_commit_records(&cluster_backup_meta, &backup_key);
+    info!(
+        "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}, tolerance_errors:{}, path:{}",
+        cluster_backup_meta.cluster_id,
+        cluster_backup_meta.backup_ts,
+        cluster_backup_meta.alloc_id,
+        cluster_backup_meta.safe_ts,
+        cluster_backup_meta.get_stores().len(),
+        cluster_backup_meta.get_tolerated_err(),
+        backup_key,
+    );
+    info!("backup done"; "takes" => ?begin.saturating_elapsed());
+    Ok((backup_key, cluster_backup_meta))
+}
+
+struct ClusterBackupContext<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    dfs: &'a dyn Dfs,
+    config: &'a BackupConfig,
+    pd_client: &'a dyn PdClient,
+    pd_meta_provider: Option<&'a dyn PdMetaProvider>,
+}
+
+fn collect_cluster_backup_meta(
+    context: ClusterBackupContext<'_>,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+) -> Result<ClusterBackupMeta> {
+    let ClusterBackupContext {
+        runtime,
+        dfs,
+        config,
+        pd_client,
+        pd_meta_provider,
+    } = context;
+    let mut stores = get_all_stores_except_tiflash(pd_client)?;
+    let cluster_id = pd_client.get_cluster_id()?;
     let mut cluster_backup_meta = ClusterBackupMeta::new();
     let last_backup_meta = last_backup_meta.or_else(|| {
-        match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
+        match runtime.block_on(get_latest_backup_meta(dfs, cluster_id)) {
             Ok(latest) => Some(latest),
             Err(err) => {
                 warn!("get latest backup meta failed"; "err" => ?err);
@@ -548,7 +605,7 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
     cluster_backup_meta.set_is_lightweight(true);
 
     runtime.block_on(backup_pd_keyspace_meta(
-        &config,
+        config,
         &mut cluster_backup_meta,
         pd_meta_provider,
     ))?;
@@ -561,7 +618,7 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
     );
     let tolerated_err_stores = loop {
         match runtime.block_on(backup_stores(
-            &config,
+            config,
             backup_ts,
             pd_client,
             stores.clone(),
@@ -597,18 +654,10 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
     cluster_backup_meta.set_tolerated_err(tolerated_err_stores.len() as u32);
     cluster_backup_meta
         .set_tolerated_err_stores(tolerated_err_stores.into_iter().map(|s| s.id).collect());
+    Ok(cluster_backup_meta)
+}
 
-    let backup_key = backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
-    let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
-    if barrier_deadline.is_some_and(|d| d.check().is_err()) {
-        return Err(Error::BackupError(format!(
-            "global gc barrier lease expired before publishing backup at ts {backup_ts}"
-        )));
-    }
-    runtime
-        .block_on(dfs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
-        .unwrap();
-
+fn record_missing_commit_records(cluster_backup_meta: &ClusterBackupMeta, backup_key: &str) {
     let stores_has_missing_commit_record = cluster_backup_meta
         .get_stores()
         .iter()
@@ -617,21 +666,8 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
     if !stores_has_missing_commit_record.is_empty() {
         NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
         warn!("backup cluster: has missing commit record";
-            "backup" => &backup_key, "stores" => ?stores_has_missing_commit_record);
+            "backup" => backup_key, "stores" => ?stores_has_missing_commit_record);
     }
-
-    info!(
-        "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}, tolerance_errors:{}, path:{}",
-        cluster_backup_meta.cluster_id,
-        cluster_backup_meta.backup_ts,
-        cluster_backup_meta.alloc_id,
-        cluster_backup_meta.safe_ts,
-        cluster_backup_meta.get_stores().len(),
-        cluster_backup_meta.get_tolerated_err(),
-        backup_key,
-    );
-    info!("backup done"; "takes" => ?begin.saturating_elapsed());
-    Ok((backup_key, cluster_backup_meta))
 }
 
 async fn backup_stores(
@@ -707,7 +743,6 @@ async fn backup_store(
     let uri = security_mgr
         .build_uri(format!("{}/rfengine/backup", &store.status_address))
         .unwrap();
-    info!("Start backup store with config {:?}", config);
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri.clone())
         .body(Body::from(json_string.clone()))
