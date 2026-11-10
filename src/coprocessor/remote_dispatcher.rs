@@ -2781,7 +2781,7 @@ mod tests {
 
         // Raising the idle threshold above the current ratio makes it idle.
         kvengine_config
-            .update(|cfg| -> Result<(), ()> {
+            .update(|cfg| -> std::result::Result<(), ()> {
                 cfg.remote_coprocessor_load_aware_idle_threshold = 0.45;
                 cfg.remote_coprocessor_load_aware_busy_threshold = 0.6;
                 Ok(())
@@ -2794,7 +2794,7 @@ mod tests {
 
         // Lowering the busy threshold below the current ratio makes it busy.
         kvengine_config
-            .update(|cfg| -> Result<(), ()> {
+            .update(|cfg| -> std::result::Result<(), ()> {
                 cfg.remote_coprocessor_load_aware_idle_threshold = 0.2;
                 cfg.remote_coprocessor_load_aware_busy_threshold = 0.35;
                 Ok(())
