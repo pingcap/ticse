@@ -5942,18 +5942,29 @@ impl super::WitnessE2eRegionState {
             },
             blocked_control_index: peer.blocked_index.map(|(index, _)| index),
             blocked_control_term: peer.blocked_index.map(|(_, term)| term),
-            witness_gc: is_witness.then(|| super::WitnessLogGcStatus {
-                safe_max_index: store.witness_gc_limit(),
-                requested_by_disk_pressure: peer
-                    .witness_pressure
-                    .as_ref()
-                    .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(cfg)),
-                resources_normal: peer.witness_pressure.as_ref().is_some_and(|pressure| {
-                    pressure.has_normal_resources(store.witness_pressure_progress(), cfg)
-                }),
-                parent_region_id: store.parent_id(),
-                has_dependents: store.engines.raft.has_dependents(peer.region_id),
-                store_owner_active,
+            witness_gc: is_witness.then(|| {
+                let evidence = peer.witness_pressure.as_ref().map(|pressure| {
+                    pressure.resource_evidence(store.witness_pressure_progress(), cfg)
+                });
+                let (space_known, retained, available, used_percent) =
+                    evidence.unwrap_or((false, 0, None, None));
+                super::WitnessLogGcStatus {
+                    safe_max_index: store.witness_gc_limit(),
+                    requested_by_disk_pressure: peer
+                        .witness_pressure
+                        .as_ref()
+                        .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(cfg)),
+                    resources_normal: peer.witness_pressure.as_ref().is_some_and(|pressure| {
+                        pressure.has_normal_resources(store.witness_pressure_progress(), cfg)
+                    }),
+                    parent_region_id: store.parent_id(),
+                    has_dependents: store.engines.raft.has_dependents(peer.region_id),
+                    store_owner_active,
+                    raft_disk_space_known: space_known,
+                    retained_log_bytes: retained,
+                    raft_disk_available_bytes: available,
+                    raft_disk_used_percent: used_percent,
+                }
             }),
         }
     }

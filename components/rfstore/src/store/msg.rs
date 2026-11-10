@@ -785,6 +785,13 @@ pub struct WitnessLogGcStatus {
     pub parent_region_id: Option<u64>,
     pub has_dependents: bool,
     pub store_owner_active: bool,
+    /// Whether every pressure input (retained bytes, available bytes and disk
+    /// percentage) was observed. Unknown inputs keep a witness critical, so
+    /// the raw evidence belongs next to the verdict.
+    pub raft_disk_space_known: bool,
+    pub retained_log_bytes: u64,
+    pub raft_disk_available_bytes: Option<u64>,
+    pub raft_disk_used_percent: Option<u64>,
 }
 
 /// Read-only local evidence for witness recovery experiments. Nullable cursors

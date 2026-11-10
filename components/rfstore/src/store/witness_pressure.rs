@@ -480,6 +480,28 @@ impl WitnessPressure {
         report.get_level() == WitnessLogPressureLevel::PressureNormal
     }
 
+    /// Resource evidence behind the last pressure verdict, for diagnostics.
+    /// Unknown inputs are reported as `None`; the caller must not infer a
+    /// healthy disk from a missing value.
+    pub(crate) fn resource_evidence(
+        &self,
+        progress: WitnessPressureProgress,
+        cfg: &Config,
+    ) -> (bool, u64, Option<u64>, Option<u64>) {
+        let mut report = WitnessLogPressure::default();
+        self.update_resource_report(&mut report, progress.retention_boundary(), cfg);
+        (
+            report.get_raft_disk_space_known(),
+            report.get_retained_log_bytes(),
+            Some(report.get_raft_disk_available_bytes())
+                .filter(|_| report.get_raft_disk_space_known()),
+            {
+                let sample = self.current_sample(cfg);
+                sample.and_then(|sample| sample.used_percent)
+            },
+        )
+    }
+
     fn update_resource_report(
         &self,
         report: &mut WitnessLogPressure,

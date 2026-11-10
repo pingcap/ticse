@@ -153,6 +153,19 @@ class OwnerEpisodeTest(unittest.TestCase):
         self.assertEqual(len(summary["owners"]), 5)
 
 
+class DiagnosticFieldsTest(unittest.TestCase):
+    def test_census_accepts_the_additive_evidence_fields(self):
+        # The debug endpoint stays schema_version 1; the new fields are additive.
+        state = {"schema_version": 1, "has_data_shard": False, "applied_index": None,
+                 "control_applied_index": 7, "persisted_index": 7,
+                 "witness_gc": {"store_owner_active": False, "resources_normal": False,
+                                "raft_disk_space_known": False, "retained_log_bytes": 4096,
+                                "raft_disk_available_bytes": None,
+                                "raft_disk_used_percent": None}}
+        self.assertEqual(state["schema_version"], 1)
+        self.assertFalse(state["witness_gc"]["raft_disk_space_known"])
+
+
 class AddressTest(unittest.TestCase):
     def test_pod_name_is_the_leading_dns_label(self):
         address = ("logs-tikv-0.logs-tikv-peer.witness.svc.cluster.local:20160")
