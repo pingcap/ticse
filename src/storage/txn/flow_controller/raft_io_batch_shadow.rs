@@ -272,6 +272,7 @@ impl LearningGates {
         ]
     }
 
+    #[cfg(test)]
     fn old_reject(&self) -> bool {
         self.hits().iter().any(|(_, hit)| *hit)
     }
@@ -833,8 +834,8 @@ impl Shadow {
     ) -> &'static str {
         if self.baseline.is_none() {
             // Record every gate that rejects this window, for both rule sets, before
-            // choosing the decision. The old rule set keeps the removed `active` and
-            // `special` gates; the new rule set never counts them as rejections.
+            // choosing the decision. The effective rule set ignores `active` and
+            // `special`; the old-rule counters retain them as counterfactual evidence.
             let gates = LearningGates::new(second, self.started, &window, &context, &load);
             gates.record();
             if context.memory {
@@ -845,7 +846,7 @@ impl Shadow {
             if context.wal {
                 return self.skip("wal_learning_blocked");
             }
-            if gates.old_reject() {
+            if gates.new_reject() {
                 return "baseline_unqualified";
             }
             self.baseline_samples[self.learned_windows] = window.small_p95().unwrap();
