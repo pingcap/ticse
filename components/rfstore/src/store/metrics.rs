@@ -101,29 +101,6 @@ lazy_static! {
 lazy_static! {
     pub static ref STORE_APPLY_LOG_HISTOGRAM_STATIC: AutoFlushHistogram =
         auto_flush_from!(STORE_APPLY_LOG_HISTOGRAM, AutoFlushHistogram);
-    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER: IntCounter =
-        register_int_counter!(
-            "native_br_raft_log_export_raft_messages_total",
-            "Export state messages accepted by Raft transport per target peer"
-        )
-        .unwrap();
-    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_STATE_BYTES: IntCounter = register_int_counter!(
-        "native_br_raft_log_export_state_bytes_total",
-        "Export state payload bytes, including the format prefix, accepted by Raft transport per target peer"
-    )
-    .unwrap();
-    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_BYTES: IntCounter = register_int_counter!(
-        "native_br_raft_log_export_raft_message_bytes_total",
-        "Serialized export state RaftMessage bytes accepted by Raft transport per target peer, excluding gRPC and TCP framing"
-    )
-    .unwrap();
-    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_APPLY_DURATION_SECONDS: Histogram =
-        register_histogram!(
-            "native_br_raft_log_export_rfengine_apply_duration_seconds",
-            "Duration of applying export state to rfengine memory, excluding WAL persistence",
-            exponential_buckets(0.000001, 2.0, 28).unwrap()
-        )
-        .unwrap();
     pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_REPLAY_DURATION_SECONDS: Histogram =
         register_histogram!(
             "native_br_restore_raft_group_backup_region_replay_duration_seconds",

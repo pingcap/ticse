@@ -547,7 +547,8 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
 ([implementation](src/raft_group_backup/restore.rs)):
 - Raft-group backup is an explicit backup type. Ordinary backup requests do
   not request Raft-group export or return export positions.
-- A backup captures a fixed Raft commit index after `backup_ts`. Later commits
+- A backup captures a fixed Raft index through leader lease validation or
+  ReadIndex after `backup_ts`. Later commits
   and membership-only epoch changes must not delay completion; Region logs need
   not become idle. Adding another completion condition requires explicit
   approval from a non-agent developer.
@@ -564,8 +565,8 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   validate the selected snapshot against that identity before replay. Snapshot
   ordering and replay boundaries follow the
   [rfstore export contract](../rfstore/MAINTAINER_GUIDE.md#persistence-pipeline-rfengine-and-io-worker).
-- Missed export-state gossip across leader changes can very rarely leave peers
-  using different initial snapshots and publish Raft ranges out of order.
+- In-flight publications across leader changes can use different initial
+  snapshots and publish Raft ranges out of order.
   Restore streams contiguous blocks immediately and retains only metadata beyond
   an index hole, independently per Region. Filling the missing prefix releases
   waiting blocks. Replicas export the same committed entries, so contained waiting

@@ -196,7 +196,7 @@ pub async fn collect_export_states(
             let result = result.and_then(|prepared| match prepared {
                 PreparedBackup::Complete(export) => Ok(export),
                 PreparedBackup::Pending(target) => target.resolve(raft).map_err(|target| {
-                    // Another publication or gossip may satisfy this target even if
+                    // Another committed publication may satisfy this target even if
                     // this flush failed. Resolve coverage before considering its error.
                     let message = match publication
                         .as_ref()

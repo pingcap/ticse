@@ -765,8 +765,9 @@ pub struct Config {
     pub raft_log_gc_no_kv_count: u64,
 
     /// Store-wide durable committed traffic budget for automatic publication.
-    /// Snapshot and gossip progress can make the resulting segment smaller.
-    /// Backup requests bypass the budget to publish a partial segment.
+    /// Snapshot and committed export progress can make the resulting segment
+    /// smaller. Backup requests bypass the budget to publish a partial
+    /// segment.
     #[online_config(skip)]
     pub raft_log_export_segment_size: ReadableSize,
 

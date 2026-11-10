@@ -2376,6 +2376,10 @@ impl Peer {
                 protobuf::rt::value_size(1, self.region_id, protobuf::wire_format::WireTypeVarint)
                     as usize;
             committed_entries.iter().fold(0usize, |size, entry| {
+                // Coverage commands must not feed the publication traffic budget.
+                if is_export_state_entry(entry) {
+                    return size;
+                }
                 size.saturating_add(region_id_size)
                     .saturating_add(entry.compute_size() as usize)
             })
@@ -2715,7 +2719,11 @@ impl PreprocessRef<'_> {
             {
                 clear_raft_group_entry(entry);
             } else if let Some(custom) = rlog::get_custom_log(&request) {
-                if custom.get_type() == rlog::CustomRaftLogType::TriggerTrimOverBound {
+                if matches!(
+                    custom.get_type(),
+                    rlog::CustomRaftLogType::TriggerTrimOverBound
+                        | rlog::CustomRaftLogType::UpdateExportState
+                ) {
                     clear_raft_group_entry(entry);
                 } else if custom.get_type() == rlog::CustomRaftLogType::EngineMeta {
                     let cs = custom.get_change_set()?;
@@ -2776,6 +2784,11 @@ impl PreprocessRef<'_> {
                     if !matches!(preprocess_result, PreprocessResult::Ok) {
                         return preprocess_result;
                     }
+                } else if rlog::is_export_state(custom_req.get_data()) {
+                    let state = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
+                        .get_export_state()
+                        .expect("valid export state command");
+                    ctx.update_export_state(self.peer_id(), self.get_preprocessed_region(), state);
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if let Err(err) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
                         return PreprocessResult::Rejected {
@@ -4756,6 +4769,7 @@ impl Peer {
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
+                || rlog::is_export_state(data)
             {
                 ctx.insert(ProposalContext::PRE_PROCESS);
             } else if self.has_encryption_key() {
@@ -5652,6 +5666,14 @@ fn make_transfer_leader_response() -> RaftCmdResponse {
 pub fn needs_preprocess(entry: &Entry) -> bool {
     entry.entry_type != eraftpb::EntryType::EntryNormal
         || ProposalContext::from_bytes(&entry.context).contains(ProposalContext::PRE_PROCESS)
+}
+
+/// Recognizes backup coverage commands without decoding ordinary write
+/// payloads.
+pub(crate) fn is_export_state_entry(entry: &Entry) -> bool {
+    get_preprocess_cmd(entry).is_some_and(|cmd| {
+        cmd.has_custom_request() && rlog::is_export_state(cmd.get_custom_request().get_data())
+    })
 }
 
 pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {

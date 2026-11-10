@@ -18,7 +18,7 @@ use pd_client::PdClient;
 use raft_proto::eraftpb::Entry;
 use rfenginepb::{
     FileDependency, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
-    RegionExportState, RegionExportStateVersion, SegmentPosition,
+    RegionExportState, SegmentPosition,
 };
 use tikv_util::{box_err, error, info, worker::Runnable};
 
@@ -276,7 +276,6 @@ impl Publication {
                 });
                 ordinal += 1;
             }
-            update.version = RegionExportStateVersion::V2;
             let processed = track_processing.then(|| {
                 let (processed, receiver) = oneshot::channel();
                 pending.push((region_id, receiver));
@@ -284,7 +283,7 @@ impl Publication {
             });
             router.send_casual_msg(
                 region_id,
-                CasualMessage::RaftLogExportState {
+                CasualMessage::ProposeRaftGroupBackupState {
                     peer_id,
                     update,
                     processed,
@@ -718,7 +717,9 @@ mod tests {
             StoreMsg::RaftLogExportPublished
         ));
         let (_, message) = exporter.peers.try_recv().unwrap();
-        let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState { processed, .. }) = *message
+        let PeerMsg::CasualMessage(CasualMessage::ProposeRaftGroupBackupState {
+            processed, ..
+        }) = *message
         else {
             panic!("expected publication update")
         };
@@ -762,7 +763,9 @@ mod tests {
         publication.publish_updates(&exporter.runner.router, false);
         for ordinal in 0..2 {
             let (id, message) = exporter.peers.recv_timeout(Duration::from_secs(3)).unwrap();
-            let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState { update, .. }) = *message
+            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftGroupBackupState {
+                update, ..
+            }) = *message
             else {
                 panic!("expected snapshot progress")
             };

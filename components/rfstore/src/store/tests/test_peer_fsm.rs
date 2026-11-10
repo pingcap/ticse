@@ -60,47 +60,226 @@ fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
 }
 
 #[test]
-fn test_future_export_state_gossip_preserves_published_progress_and_gc_fence() {
-    ::test_util::init_log_for_test();
-    set_properties(Some(GroupProperties::default()));
-    tikv_util::defer!(mark_shutdown());
-    let (mut fsm, mut ctx, _tmp_dir) = new_test_peer_env(
-        &crate::store::raft_group_backup::testing::state::export_region(1, 211, 103),
-        None,
+fn test_backup_waits_for_read_index_even_with_published_coverage() {
+    let _group = crate::store::raft_group_backup::testing::state::ThreadGroupGuard::enter(
+        Default::default(),
     );
+    let mut region = crate::store::raft_group_backup::testing::state::export_region(1, 211, 103);
+    append_peer(&mut region, 2, 104);
+    append_peer(&mut region, 3, 105);
+    let (mut fsm, mut ctx, _dir) = new_test_peer_env(&region, None);
+    // The isolated peer still believes it is leader, but has no valid lease.
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = 103;
+    ctx.global
+        .readers
+        .pin()
+        .insert(region.id, ReadDelegate::from_peer(&fsm.peer));
     ctx.global
         .backup_policy
         .update([(1, Some(Duration::from_secs(300)))]);
-    let mut wb = rfengine::WriteBatch::new();
-    let mut published = rfenginepb::RegionExportState::new();
-    published.epoch_version = fsm.peer.region().get_region_epoch().version;
-    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
-    published.set_initial_snapshot(exporting::new_initial_snapshot(fsm.peer.region(), meta));
-    published.exported_index = 42;
-    exporting::write_export_state(&mut wb, 103, fsm.peer.region(), &published);
-    ctx.global.engines.raft.write(wb).unwrap();
-    published.version = rfenginepb::RegionExportStateVersion::V2;
+    let state = rfenginepb::RegionExportState {
+        epoch_version: region.get_region_epoch().version,
+        exported_index: fsm.peer.get_store().commit_index(),
+        initial_snapshot: Some(exporting::new_initial_snapshot(
+            &region,
+            fsm.peer.get_store().shard_meta.as_ref().unwrap(),
+        ))
+        .into(),
+        ..Default::default()
+    };
+    exporting::write_export_state(&mut ctx.raft_wb, 103, &region, &state);
+    ctx.global
+        .engines
+        .raft
+        .write(std::mem::take(&mut ctx.raft_wb))
+        .unwrap();
+    let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
+    let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
+    ctx.global.router = RaftRouter::new(peer_tx, store_tx);
+    let (preparation, mut prepared) = futures::channel::oneshot::channel();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::CasualMessage(
+            CasualMessage::PrepareRaftGroupBackup {
+                requested: exporting::BackupRegion::from_region(&region),
+                force_generate_initial_snapshot: false,
+                preparation,
+            },
+        )],
+    );
+    fsm.export.prepare_publication(&mut fsm.peer, &mut ctx);
+    ctx.export_batch.notify();
+    assert!(prepared.try_recv().unwrap().is_none());
+    assert!(fsm.peer.has_pending_reads());
+    peer_rx.try_recv().unwrap_err();
+
+    // A quorum heartbeat response completes the existing ReadIndex path.
+    let context = fsm
+        .peer
+        .raft_group
+        .raft
+        .msgs
+        .iter()
+        .find(|msg| msg.msg_type == MessageType::MsgHeartbeat && !msg.context.is_empty())
+        .expect("backup must check quorum")
+        .context
+        .clone();
+    let mut response = raft_proto::eraftpb::Message::default();
+    response.msg_type = MessageType::MsgHeartbeatResponse;
+    response.from = 104;
+    response.to = 103;
+    response.term = fsm.peer.term();
+    response.context = context;
+    fsm.peer.raft_group.step(response).unwrap();
+    fsm.handle_raft_ready(&mut ctx, None);
+    let (_, message) = peer_rx.try_recv().unwrap();
+    let PeerMsg::CasualMessage(CasualMessage::RaftGroupBackupReadReady { ref target, .. }) =
+        *message
+    else {
+        panic!("expected confirmed backup read")
+    };
+    assert!(target.index >= state.exported_index);
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
+    fsm.export.prepare_publication(&mut fsm.peer, &mut ctx);
+    assert!(prepared.try_recv().unwrap().is_none());
+    ctx.global.engines.raft.apply(&ctx.raft_wb);
+    ctx.export_batch.notify();
+    prepared.try_recv().unwrap().unwrap().unwrap();
+
+    // The confirmed quorum renews the lease, so the next admission is local.
+    let (preparation, _prepared) = futures::channel::oneshot::channel();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::CasualMessage(
+            CasualMessage::PrepareRaftGroupBackup {
+                requested: exporting::BackupRegion::from_region(&region),
+                force_generate_initial_snapshot: false,
+                preparation,
+            },
+        )],
+    );
+    assert!(!fsm.peer.has_pending_reads());
+    let (_, message) = peer_rx.try_recv().unwrap();
+    assert!(matches!(
+        *message,
+        PeerMsg::CasualMessage(CasualMessage::RaftGroupBackupReadReady { .. })
+    ));
+}
+
+#[test]
+fn test_follower_drops_publication_but_installs_committed_export_state() {
+    let _group = crate::store::raft_group_backup::testing::state::ThreadGroupGuard::enter(
+        Default::default(),
+    );
+    let region = crate::store::raft_group_backup::testing::state::export_region(1, 211, 103);
+    let (mut fsm, mut ctx, _dir) = new_test_peer_env(&region, None);
+    fsm.peer.raft_group.raft.state = Follower;
+    let state = rfenginepb::RegionExportState {
+        epoch_version: region.get_region_epoch().version,
+        exported_index: fsm.peer.get_store().commit_index(),
+        initial_snapshot: Some(exporting::new_initial_snapshot(
+            &region,
+            fsm.peer.get_store().shard_meta.as_ref().unwrap(),
+        ))
+        .into(),
+        ..Default::default()
+    };
+    let (processed, mut processing) = futures::channel::oneshot::channel();
+    let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::CasualMessage(
+            CasualMessage::ProposeRaftGroupBackupState {
+                peer_id: 103,
+                update: state.clone(),
+                processed: Some(processed),
+            },
+        )],
+    );
+    processing.try_recv().unwrap_err();
+    assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
+    assert!(exporting::current_export_state(&ctx, 103).is_none());
+
+    // A leader proposes the complete state through the normal command path.
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = 103;
+    ctx.global
+        .backup_policy
+        .update([(1, Some(Duration::from_secs(300)))]);
+    let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
+    let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
+    ctx.global.router = RaftRouter::new(peer_tx, store_tx);
+    let (processed, mut processing) = futures::channel::oneshot::channel();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::CasualMessage(
+            CasualMessage::ProposeRaftGroupBackupState {
+                peer_id: 103,
+                update: state.clone(),
+                processed: Some(processed),
+            },
+        )],
+    );
+    let mut entry = fsm.peer.raft_group.ready().take_entries().pop().unwrap();
+    assert!(entry.index > state.exported_index);
+    assert!(exporting::current_export_state(&ctx, 103).is_none());
+
+    // A command that commits after leadership loss still installs coverage,
+    // even if the local policy has since been disabled.
+    fsm.peer.raft_group.raft.state = Follower;
+    ctx.global.backup_policy.update([(1, None)]);
+    assert!(crate::store::peer::is_export_state_entry(&entry));
+    fsm.peer
+        .handle_raft_committed_entries(&mut ctx, vec![entry.clone()], None);
+    assert!(
+        exporting::load_ready_export_state(&ctx.global.engines.raft, 103, state.exported_index)
+            .is_none()
+    );
+    assert_eq!(exporting::current_export_state(&ctx, 103).unwrap(), state);
+    let ApplyMsg::Apply { mut apply, .. } = ctx.apply_msgs.msgs.pop().unwrap() else {
+        panic!("expected command apply")
+    };
+    apply
+        .cbs
+        .pop()
+        .unwrap()
+        .cb
+        .invoke_with_response(Default::default());
+    let (_, message) = peer_rx.try_recv().unwrap();
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
+    assert!(processing.try_recv().unwrap().is_none());
+    ctx.global
+        .engines
+        .raft
+        .write(std::mem::take(&mut ctx.raft_wb))
+        .unwrap();
+    ctx.export_batch.notify();
+    assert_eq!(processing.try_recv().unwrap(), Some(()));
     assert_eq!(
-        exporting::load_ready_export_state(&ctx.global.engines.raft, 103, 42).unwrap(),
-        published
+        exporting::load_ready_export_state(&ctx.global.engines.raft, 103, state.exported_index)
+            .unwrap(),
+        state
     );
 
-    let mut future = published.clone();
-    future.mut_initial_snapshot().index = 52;
-    future.exported_index = 67;
-    // Construct the wire input independently of the export-state sender.
-    future.mut_unknown_fields().add_varint(4, 127);
-    let mut data = exporting::RAFT_LOG_EXPORT_STATE_PREFIX.to_vec();
-    data.extend_from_slice(&future.write_to_bytes().unwrap());
-    fsm.peer.on_raft_log_export_state(&mut ctx, &data);
-    let retained = exporting::load_ready_export_state(&ctx.global.engines.raft, 103, 42).unwrap();
-    assert_eq!(retained, published);
-    assert_eq!(
-        fsm.peer
-            .export_fence(&ctx.global.backup_policy, Some(&retained)),
-        42
-    );
-    assert!(exporting::load_ready_export_state(&ctx.global.engines.raft, 103, 67).is_none());
+    // Replay consumes coverage commands as empty entries with the same position.
+    entry.index += 1;
+    let index = entry.index;
+    let term = entry.term;
+    PreprocessRef::from_peer(&mut fsm.peer)
+        .preprocess_raft_group_entry(
+            &mut PreprocessContext::from_raft_context(&mut ctx),
+            &mut entry,
+        )
+        .unwrap();
+    assert!(entry.data.is_empty());
+    assert!(entry.context.is_empty());
+    assert_eq!((entry.index, entry.term), (index, term));
+    assert!(ctx.raft_wb.is_empty());
 }
 
 fn build_cold_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {

@@ -1814,7 +1814,10 @@ impl StoreFsm {
             .filter_map(|(region_id, force_generate_initial_snapshot)| {
                 let peer = ctx.try_get_peer(region_id)?;
                 let peer = peer.peer_fsm.lock().unwrap();
-                if peer.stopped || !peer.peer.export_enabled(&ctx.global.backup_policy) {
+                if peer.stopped
+                    || !peer.peer.is_leader()
+                    || !peer.peer.export_enabled(&ctx.global.backup_policy)
+                {
                     return None;
                 }
                 Some(exporting::worker::Target {

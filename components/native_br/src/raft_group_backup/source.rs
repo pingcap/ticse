@@ -333,8 +333,8 @@ impl SegmentDownloader {
             })
             .try_flatten();
         let blocks = stream::iter(selected.into_iter().map(Ok)).chain(remaining);
-        // Very rarely, missed export-state gossip across leader changes leaves
-        // peers with different initial snapshots. A backup using snapshot 100
+        // In-flight publications across leader changes can use different
+        // initial snapshots. A backup using snapshot 100
         // can encounter 121..130 before 101..140 in segment order. Defer only
         // blocks beyond such a hole instead of collecting and sorting metadata.
         let orders = self

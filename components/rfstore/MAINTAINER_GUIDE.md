@@ -503,11 +503,10 @@ Why persistence is split.
 - The `Persisted` callback synchronizes raft state transitions.
 
 Per-Region Raft-group backup export ([implementation](src/store/raft_group_backup/mod.rs)).
-- Export must affect the normal Raft protocol only through its log-GC fence.
-  Ready, persistence, apply, replication, elections, snapshots, and leader
-  transfer must not depend on completion of export reads, batching, publication,
-  or state installation. Export-only Store messages bypass the auxiliary-worker
-  barrier.
+- Export publication stays asynchronous to normal Raft processing. Published
+  coverage is replicated by a custom Raft command and constrains log GC;
+  export reads and uploads must never block the Raft loop. Export-only Store
+  messages bypass the auxiliary-worker barrier.
 - Export eligibility is derived from the complete preprocessed shard range and
   PD's `raft_group_backup_interval` policy. Cross-keyspace regions never export.
   [Backup policy](src/store/raft_group_backup/policy.rs) owns a metadata subscription task
@@ -526,8 +525,9 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   for all local preparations so per-Peer scheduling cannot fragment its
   publication. Preparation ends at preprocessed visibility; the caller retains
   targets, checks coverage, and returns final errors. The traffic budget measures
-  new preprocessed commits; historical tails exposed by enable, restart, or leader
-  change join the next publication.
+  new preprocessed commits except export-state commands, avoiding publication
+  feedback from its own metadata; historical tails exposed by enable, restart,
+  or leader change join the next publication.
 - Checksum zero-allocation permits allocations whose total size is fixed at
   compile time. If checksum processing requires input-dependent allocations
   before production, replace application checksums with objstorage file-level
@@ -557,36 +557,31 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   the snapshot's Raft index. Upload retries reuse encoded bytes and object IDs.
   Upload completion releases the Store slot independently of Peer installation.
   Flush results wait for publication updates to cross each Peer's batch boundary.
-- Export-state versions gate gossip compatibility only, preserving local state
-  and its GC fence when a peer sends a future version. Compatible field additions
-  keep the version; a bump requires older gossip readers to skip the state.
-  Keeping the export-state payload opaque lets its format evolve independently
-  of kvproto.
-- Rfstore retains the existing `RegionExportState` join, gossip, and backup
-  contract. Publication gossip carries progress independently of leader transfer.
-  A target that missed gossip can re-export under its local GC fence; transfer
-  messages therefore carry no export state. Progress joins only within one
-  `epoch.version`; version changes atomically replace it with an empty interval.
+- Every proposed export state is complete and independently recoverable from
+  already published objects. Only leaders start publication or propose its
+  result; a result received after leadership loss is abandoned. A committed
+  command is processed on all replicas independently of local backup policy.
+- State installation and range-version invalidation share committed-entry
+  preprocessing and its rfengine batch. Progress joins within one `epoch.version`
+  because overlapping publications may have been built from older state.
+  Topology changes replace progress with an empty interval in the same batch;
+  delayed commands from another version are no-ops. Snapshot reception also
+  resets progress, since it does not prove archive coverage.
   Initial-flushed snapshots establish the new replay base, allowing historical
-  topology commands to be consumed as no-ops. Within a version, snapshots are
-  compared by Raft index. Metadata sequence only deduplicates metadata changes;
-  advancing it beyond persisted data must not skip ordinary replay writes.
-- Leadership gates new backup requests, while admitted requests survive leader
-  transfer within the same version. Version changes invalidate preparations and
-  the caller's final coverage check. Existing published coverage satisfies a
-  request independently of its flush result. Preparation results and publication
-  acknowledgments follow batch visibility, including batches containing no writes.
-  Coverage reads and response construction stay on the request future, off the
-  Raft loop. Publication failures report their own results to flush callers;
-  retries continue independently of the caller's final response.
-- State installation uses rfengine's in-memory `apply`. Log GC persists progress
-  together with truncation, so recovery cannot retain truncation ahead of export
-  progress. Installation retries GC waiting on the fence using the selected
-  state. Receiving a snapshot itself never proves that its logs were exported.
-- Admission and recovery integrity remain independent. Disabled keyspaces reject
-  new publications and gossip. Installation requires an initial snapshot and
-  coverage of current truncation. Delayed complete progress can be reused after
-  re-enable when the peer, range version and coverage checks still hold.
+  topology commands to become no-ops. Metadata sequence only deduplicates metadata
+  changes; advancing it beyond persisted data must not skip ordinary replay writes.
+- Backup admission reuses the normal leader lease/ReadIndex path to capture a
+  fixed target. Any complete state covering that target satisfies the request;
+  the state read itself requires no additional quorum round. Forced snapshot
+  requests also constrain the baseline index. Preparation rechecks peer and
+  range identity after the read completes. Leadership loss may fail an uncovered
+  request, which the caller retries.
+- Preparation and publication acknowledgments follow batch visibility. Apply
+  callbacks can precede rfengine batch application, so successful command
+  callbacks return to the Peer before acknowledgment. Final coverage checks
+  remain on the request future and can succeed despite a failed publication.
+  Log GC persists progress together with truncation. Offline replay treats
+  export-state commands as no-ops, preserving their indexes and terms.
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.

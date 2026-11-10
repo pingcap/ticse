@@ -59,7 +59,7 @@ impl Exporter {
         };
         let mut updates = BTreeSet::new();
         while let Ok((region_id, message)) = self.peers.try_recv() {
-            let PeerMsg::CasualMessage(CasualMessage::RaftLogExportState {
+            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftGroupBackupState {
                 peer_id,
                 update,
                 processed,

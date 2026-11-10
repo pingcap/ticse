@@ -14,6 +14,5 @@ pub use requests::{
 pub(crate) use state::tests::open_raft;
 pub use state::{Batch, is_export_enabled, load_ready_export_state, new_initial_snapshot};
 pub(crate) use state::{
-    PeerContext, PublicationRequests, RAFT_LOG_EXPORT_STATE_PREFIX, current_export_state,
-    load_export_state, write_export_state,
+    PeerContext, PublicationRequests, current_export_state, load_export_state, write_export_state,
 };

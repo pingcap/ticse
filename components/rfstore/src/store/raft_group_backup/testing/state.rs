@@ -48,9 +48,27 @@ impl ExportPeer {
         force: bool,
     ) -> oneshot::Receiver<Result<BackupTarget>> {
         let (sender, receiver) = oneshot::channel();
+        let mut region = self.peer.peer.get_preprocessed_region().clone();
+        region.mut_region_epoch().version = requested.epoch_version;
+        let target = BackupTarget {
+            region,
+            peer_id: self.peer.peer_id(),
+            index: self.peer.peer.get_store().commit_index(),
+            snapshot_index: if force {
+                self.peer
+                    .peer
+                    .get_store()
+                    .shard_meta
+                    .as_ref()
+                    .unwrap()
+                    .data_sequence
+            } else {
+                0
+            },
+        };
         self.peer
             .export
-            .prepare_backup(&self.peer.peer, &mut self.ctx, requested, force, sender);
+            .prepare_backup(&self.peer.peer, &mut self.ctx, target, sender);
         receiver
     }
 

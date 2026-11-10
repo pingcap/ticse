@@ -920,24 +920,125 @@ impl<'a> PeerMsgHandler<'a> {
                         .complete_preparation(preparation, Err(error));
                     return;
                 }
-                self.fsm.export.prepare_backup(
-                    &self.fsm.peer,
-                    self.ctx,
-                    requested,
-                    force_generate_initial_snapshot,
-                    preparation,
+                let region = self.fsm.peer.get_preprocessed_region().clone();
+                if !requested.matches(&region) {
+                    self.ctx.export_batch.complete_preparation(
+                        preparation,
+                        Err(Error::EpochNotMatch(
+                            format!("requested {requested:?}"),
+                            vec![region],
+                        )),
+                    );
+                    return;
+                }
+                let region_id = region.id;
+                let mut target = exporting::BackupTarget {
+                    region,
+                    peer_id: self.fsm.peer_id(),
+                    index: 0,
+                    snapshot_index: if force_generate_initial_snapshot {
+                        self.fsm
+                            .peer
+                            .get_store()
+                            .shard_meta
+                            .as_ref()
+                            .unwrap()
+                            .data_sequence
+                    } else {
+                        0
+                    },
+                };
+                let request = new_read_index_request(
+                    region_id,
+                    target.region.get_region_epoch().clone(),
+                    self.fsm.peer.peer.clone(),
+                );
+                let router = self.ctx.global.router.clone();
+                self.propose_raft_command(
+                    request,
+                    TraceContext::default(),
+                    Callback::read(Box::new(move |mut response| {
+                        if response.response.get_header().has_error() {
+                            let error = response.response.mut_header().take_error();
+                            let _ = preparation.send(Err(Error::ExportNotReady {
+                                region_id,
+                                peer_id: target.peer_id,
+                                message: format!("backup read failed: {error:?}"),
+                            }));
+                            return;
+                        }
+                        target.index = response.response.get_responses()[0]
+                            .get_read_index()
+                            .read_index;
+                        router.send_casual_msg(
+                            region_id,
+                            CasualMessage::RaftGroupBackupReadReady {
+                                target,
+                                preparation,
+                            },
+                        );
+                    })),
+                    None,
                 );
             }
-            CasualMessage::RaftLogExportState {
+            CasualMessage::RaftGroupBackupReadReady {
+                target,
+                preparation,
+            } => {
+                self.fsm
+                    .export
+                    .prepare_backup(&self.fsm.peer, self.ctx, target, preparation);
+            }
+            CasualMessage::ProposeRaftGroupBackupState {
                 peer_id,
                 update,
                 processed,
             } => {
-                if peer_id == self.fsm.peer.peer_id() {
-                    self.fsm.peer.apply_export_update(self.ctx, update);
-                    if let Some(processed) = processed {
-                        self.ctx.export_batch.processed.push(processed);
-                    }
+                if peer_id != self.fsm.peer_id()
+                    || !self.fsm.peer.is_leader()
+                    || !self.fsm.peer.export_enabled(&self.ctx.global.backup_policy)
+                    || update.epoch_version
+                        != self
+                            .fsm
+                            .peer
+                            .get_preprocessed_region()
+                            .get_region_epoch()
+                            .version
+                {
+                    return;
+                }
+                let mut builder = CustomBuilder::new();
+                builder.set_export_state(&update);
+                let mut request = RaftCmdRequest::default();
+                request.mut_header().set_region_id(self.region_id());
+                request.mut_header().set_region_epoch(
+                    self.fsm
+                        .peer
+                        .get_preprocessed_region()
+                        .get_region_epoch()
+                        .clone(),
+                );
+                request.mut_header().set_peer(self.fsm.peer.peer.clone());
+                request.set_custom_request(builder.build());
+                let callback = processed.map_or(Callback::None, |processed| {
+                    let router = self.ctx.global.router.clone();
+                    let region_id = self.region_id();
+                    Callback::write(Box::new(move |response| {
+                        if response.response.get_header().has_error() {
+                            return;
+                        }
+                        // Apply may finish before preprocessing's raft_wb becomes visible.
+                        router.send_casual_msg(
+                            region_id,
+                            CasualMessage::RaftGroupBackupStateApplied { peer_id, processed },
+                        );
+                    }))
+                });
+                self.propose_raft_command(request, TraceContext::default(), callback, None);
+            }
+            CasualMessage::RaftGroupBackupStateApplied { peer_id, processed } => {
+                if peer_id == self.fsm.peer_id() {
+                    self.ctx.export_batch.processed.push(processed);
                 }
             }
         }
@@ -1738,12 +1839,6 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_extra_message(&mut self, mut msg: RaftMessage) {
         match msg.get_extra_msg().get_type() {
-            ExtraMessageType::MsgJoinExportState => {
-                let data = msg.get_extra_msg().get_join_export_state();
-                if data.starts_with(exporting::RAFT_LOG_EXPORT_STATE_PREFIX) {
-                    self.fsm.peer.on_raft_log_export_state(self.ctx, data);
-                }
-            }
             ExtraMessageType::MsgWantRollbackMerge => {
                 self.fsm.peer.maybe_add_want_rollback_merge_peer(
                     msg.get_from_peer().get_id(),

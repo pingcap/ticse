@@ -775,7 +775,17 @@ pub enum CasualMessage {
         force_generate_initial_snapshot: bool,
         preparation: oneshot::Sender<crate::Result<exporting::BackupTarget>>,
     },
-    RaftLogExportState {
+    RaftGroupBackupReadReady {
+        target: exporting::BackupTarget,
+        preparation: oneshot::Sender<crate::Result<exporting::BackupTarget>>,
+    },
+    /// Returns a successful command callback to the Raft batch visibility
+    /// boundary.
+    RaftGroupBackupStateApplied {
+        peer_id: u64,
+        processed: oneshot::Sender<()>,
+    },
+    ProposeRaftGroupBackupState {
         peer_id: u64,
         update: rfenginepb::RegionExportState,
         /// Acknowledges processing after batch visibility for an explicit
@@ -854,7 +864,13 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::PrepareRaftGroupBackup { requested, .. } => {
                 write!(fmt, "prepare raft-group backup for {}", requested.region_id)
             }
-            CasualMessage::RaftLogExportState { peer_id, .. } => {
+            CasualMessage::RaftGroupBackupReadReady { target, .. } => {
+                write!(fmt, "backup read ready for {}", target.region.id)
+            }
+            CasualMessage::RaftGroupBackupStateApplied { peer_id, .. } => {
+                write!(fmt, "backup state applied for {peer_id}")
+            }
+            CasualMessage::ProposeRaftGroupBackupState { peer_id, .. } => {
                 write!(fmt, "update raft log export state for peer {peer_id}")
             }
         }
