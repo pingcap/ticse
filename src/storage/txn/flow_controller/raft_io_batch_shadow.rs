@@ -46,7 +46,39 @@ lazy_static! {
         &["decision"]
     )
     .unwrap();
+    static ref BASELINE_WINDOW_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_tenant_store_limiter_raft_io_shadow_baseline_windows_total",
+        "Closed windows evaluated while the Store baseline is not ready, by rule set. \
+         The same window is counted once for the old and once for the new rule set.",
+        &["rule"]
+    )
+    .unwrap();
+    static ref BASELINE_REJECTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_tenant_store_limiter_raft_io_shadow_baseline_reject_total",
+        "Gate hits of closed windows evaluated while the baseline is not ready. \
+         A window may hit several gates. The old rule set also counts gates that the new \
+         rule set removed, so old and new counters must not be added together.",
+        &["rule", "reason"]
+    )
+    .unwrap();
 }
+
+/// Gate labels shared by both rule sets. `active` and `special` are old-rule
+/// gates that the current learning rules no longer enforce.
+const BASELINE_REASONS: [&str; 10] = [
+    "warmup",
+    "memory",
+    "wal_or_epoch",
+    "learning_blocked",
+    "active",
+    "small_count",
+    "small_ratio",
+    "special",
+    "backlog",
+    "busy",
+];
+
+const REMOVED_BASELINE_REASONS: [&str; 2] = ["active", "special"];
 
 pub(super) struct Load {
     pub active: usize,
@@ -160,12 +192,116 @@ impl WindowContext {
     }
 }
 
+/// Baseline gates for one closed window. Both rule sets share one measurement
+/// so they can be counted on the same window: `active` and `special` are
+/// reported for the old rule set only and never as new-rule rejections.
+struct LearningGates {
+    warmup: bool,
+    memory: bool,
+    wal: bool,
+    blocked: bool,
+    active: bool,
+    small_count: bool,
+    small_ratio: bool,
+    special: bool,
+    backlog: bool,
+    busy: bool,
+}
+
+impl LearningGates {
+    fn new(
+        second: u64,
+        started: u64,
+        window: &RaftIoBatchWindow,
+        context: &WindowContext,
+        load: &Load,
+    ) -> Self {
+        Self::from_measurements(
+            second < started + WARMUP_SECONDS,
+            context.memory,
+            context.wal,
+            context.learning_blocked,
+            load.active,
+            window.small_batches(),
+            window.batches(),
+            window.special_batches,
+            !selection_queue_quiet(window),
+            window.busy_seconds() >= BUSY_FRACTION,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_measurements(
+        warmup: bool,
+        memory: bool,
+        wal: bool,
+        blocked: bool,
+        active_tenants: usize,
+        small_batches: u64,
+        ordinary_batches: u64,
+        special_batches: u64,
+        backlog: bool,
+        busy: bool,
+    ) -> Self {
+        Self {
+            warmup,
+            memory,
+            wal,
+            blocked,
+            active: active_tenants > 1,
+            small_count: small_batches < MIN_BATCHES,
+            small_ratio: small_batches * 10 < ordinary_batches * 9,
+            special: special_batches != 0,
+            backlog,
+            busy,
+        }
+    }
+
+    fn hits(&self) -> [(&'static str, bool); 10] {
+        [
+            ("warmup", self.warmup),
+            ("memory", self.memory),
+            ("wal_or_epoch", self.wal),
+            ("learning_blocked", self.blocked),
+            ("active", self.active),
+            ("small_count", self.small_count),
+            ("small_ratio", self.small_ratio),
+            ("special", self.special),
+            ("backlog", self.backlog),
+            ("busy", self.busy),
+        ]
+    }
+
+    fn old_reject(&self) -> bool {
+        self.hits().iter().any(|(_, hit)| *hit)
+    }
+
+    fn new_reject(&self) -> bool {
+        self.hits()
+            .iter()
+            .any(|(reason, hit)| *hit && !REMOVED_BASELINE_REASONS.contains(reason))
+    }
+
+    fn record(&self) {
+        BASELINE_WINDOW_TOTAL.with_label_values(&["old"]).inc();
+        BASELINE_WINDOW_TOTAL.with_label_values(&["new"]).inc();
+        for (reason, hit) in self.hits() {
+            if !hit {
+                continue;
+            }
+            BASELINE_REJECTS.with_label_values(&["old", reason]).inc();
+            if !REMOVED_BASELINE_REASONS.contains(&reason) {
+                BASELINE_REJECTS.with_label_values(&["new", reason]).inc();
+            }
+        }
+    }
+}
+
 struct Baseline {
     learned: Duration,
     jitter: Duration,
     low: Duration,
 }
-
 impl Baseline {
     fn learn(samples: &mut [Duration; BASELINE_WINDOWS]) -> Self {
         samples.sort_unstable();
@@ -518,6 +654,12 @@ impl Shadow {
         ] {
             DECISIONS.with_label_values(&[decision]);
         }
+        for rule in ["old", "new"] {
+            BASELINE_WINDOW_TOTAL.with_label_values(&[rule]);
+            for reason in BASELINE_REASONS {
+                BASELINE_REJECTS.with_label_values(&[rule, reason]);
+            }
+        }
         Self {
             source,
             last_sample: None,
@@ -689,26 +831,21 @@ impl Shadow {
         context: WindowContext,
         load: Load,
     ) -> &'static str {
-        if context.memory {
-            return self.skip("memory_protection");
-        }
-        // A congested WAL window never teaches the baseline: guard and rotation
-        // stalls do not represent the healthy path. Once ready, the baseline
-        // remains usable for pressure evaluation during WAL congestion.
-        if context.wal && self.baseline.is_none() {
-            return self.skip("wal_learning_blocked");
-        }
-        let Some(baseline) = &self.baseline else {
-            let ordinary = window.batches();
-            if second < self.started + WARMUP_SECONDS
-                || context.learning_blocked
-                || load.active > 1
-                || window.small_batches() < MIN_BATCHES
-                || window.small_batches() * 10 < ordinary * 9
-                || window.special_batches != 0
-                || !selection_queue_quiet(&window)
-                || window.busy_seconds() >= BUSY_FRACTION
-            {
+        if self.baseline.is_none() {
+            // Record every gate that rejects this window, for both rule sets, before
+            // choosing the decision. The old rule set keeps the removed `active` and
+            // `special` gates; the new rule set never counts them as rejections.
+            let gates = LearningGates::new(second, self.started, &window, &context, &load);
+            gates.record();
+            if context.memory {
+                return self.skip("memory_protection");
+            }
+            // A congested WAL window never teaches the baseline: guard and rotation
+            // stalls do not represent the healthy path.
+            if context.wal {
+                return self.skip("wal_learning_blocked");
+            }
+            if gates.old_reject() {
                 return "baseline_unqualified";
             }
             self.baseline_samples[self.learned_windows] = window.small_p95().unwrap();
@@ -718,7 +855,11 @@ impl Shadow {
                 return "baseline_ready";
             }
             return "baseline_learning";
-        };
+        }
+        if context.memory {
+            return self.skip("memory_protection");
+        }
+        let baseline = self.baseline.as_ref().expect("baseline ready above");
 
         let competition = self.decisions.competition(&load);
         if self.sparse.seconds != 0 && self.sparse.competition != competition {
@@ -922,6 +1063,67 @@ mod tests {
         let competition = decisions.competition(load);
         decisions.observe_load(second, load, competition);
         decisions.evaluate(second, load, evidence)
+    }
+
+    #[test]
+    fn test_learning_gates_count_removed_rules_only_for_the_old_rule_set() {
+        let multi_tenant = LearningGates::from_measurements(
+            false, false, false, false, 2, 64, 64, 0, false, false,
+        );
+        assert!(multi_tenant.old_reject());
+        assert!(!multi_tenant.new_reject());
+        assert_eq!(
+            multi_tenant.hits().iter().filter(|(_, hit)| *hit).count(),
+            1
+        );
+
+        let with_special = LearningGates::from_measurements(
+            false, false, false, false, 1, 64, 64, 1, false, false,
+        );
+        assert!(with_special.old_reject());
+        assert!(!with_special.new_reject());
+    }
+
+    #[test]
+    fn test_learning_gates_keep_common_rejections_for_both_rule_sets() {
+        let sparse = LearningGates::from_measurements(
+            false, false, false, false, 1, 32, 64, 0, false, false,
+        );
+        assert!(sparse.old_reject());
+        assert!(sparse.new_reject());
+        assert!(sparse.hits().contains(&("small_count", true)));
+
+        let multi_hit =
+            LearningGates::from_measurements(true, true, true, true, 3, 32, 64, 2, true, true);
+        assert!(multi_hit.old_reject());
+        assert!(multi_hit.new_reject());
+        for reason in [
+            "warmup",
+            "memory",
+            "wal_or_epoch",
+            "learning_blocked",
+            "active",
+            "small_count",
+            "small_ratio",
+            "special",
+            "backlog",
+            "busy",
+        ] {
+            assert!(
+                multi_hit.hits().contains(&(reason, true)),
+                "missing gate: {}",
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn test_learning_gates_accept_a_window_that_only_the_old_rules_rejected() {
+        let healthy_multi_tenant = LearningGates::from_measurements(
+            false, false, false, false, 2, 64, 64, 3, false, false,
+        );
+        assert!(!healthy_multi_tenant.new_reject());
+        assert!(healthy_multi_tenant.old_reject());
     }
 
     #[test]

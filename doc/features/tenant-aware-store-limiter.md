@@ -290,6 +290,18 @@ Raft IO cap and whether it limits `B`. No callback-latency cap or action metrics
 remain.
 The Raft IO shadow gauges `moderate_qualified_windows` and `last_cut_moderate`
 show recent qualifying windows and whether the last cut used them.
+`tikv_tenant_store_limiter_raft_io_shadow_baseline_windows_total{rule}` counts
+closed windows evaluated while the Store baseline is not ready, and
+`tikv_tenant_store_limiter_raft_io_shadow_baseline_reject_total{rule,reason}`
+counts which gates rejected them. The same window is counted for both rule
+sets: `rule="old"` keeps the `active` and `special` gates, while `rule="new"`
+does not report those two as rejections. A window can hit several gates, so
+reasons are not additive; summing old and new counters double-counts one
+window. The reasons are `warmup`, `memory`, `wal_or_epoch`, `learning_blocked`,
+`active`, `small_count`, `small_ratio`, `special`, `backlog` and `busy`. These
+counters explain why a baseline is not ready; they do not change qualification
+or pressure decisions. A long in-flight batch is not a baseline gate: it is
+visible only through `inflight_age_seconds` and the ready-state stall check.
 `local_cohort_size` reports the selected group size, with zero when the
 controller is using single-tenant evidence or has no attribution.
 `local_cohort_grant_share` and `local_cohort_grants_qualified` describe the
