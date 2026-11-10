@@ -582,11 +582,31 @@ class ManualEnvironment:
 
         start_ts = self.reserve_ts(tidb_port)
         time.sleep(2)
+        warm_start = self.reserve_ts(tidb_port)
+        warm_commit = self.reserve_ts(tidb_port)
         commit_ts = self.reserve_ts(tidb_port)
         read_ts = commit_ts + 1
         check_timestamps(start_ts, commit_ts, read_ts)
         self.journal.record("timestamps_reserved", start_ts=start_ts, commit_ts=commit_ts,
                             read_ts=read_ts)
+
+        # The transaction scheduler bumps a Region's max_ts through PD before it
+        # serves a write whose start_ts is newer than anything it has seen; with
+        # PD stopped that call blocks for as long as the fault. Commit a warm
+        # transaction that ends past start_ts first, so the recovery write only
+        # needs the Region's own state.
+        warm_key = base64.b64encode(located_key + b"\x00warm").decode()
+        warm_value = base64.b64encode(b"warm").decode()
+        self.probe(*route.argv, [route(
+            "prewrite", key=warm_key, start_ts=warm_start, lock_ttl_ms=60000,
+            value=warm_value, target="origin")])
+        warm = self.probe(*route.argv, [route(
+            "commit", key=warm_key, start_ts=warm_start, commit_ts=warm_commit,
+            target="origin")])[0]
+        if not warm.get("ok"):
+            raise RuntimeError("warm commit failed: %s" % json.dumps(warm)[:300])
+        self.journal.record("warmed_region_max_ts", warm_start=warm_start,
+                            warm_commit=warm_commit)
 
         self.signal(origin_pod, pids[origin_pod], "STOP")
         self.signal(pd_pod, pd_pid, "STOP")
