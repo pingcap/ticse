@@ -651,9 +651,10 @@ class ManualEnvironment:
                 counter += 1
                 keys.append(prefix + counter.to_bytes(6, "big"))
             start_ts = self.reserve_ts()
+            # The client rejects duplicate request ids, so each key gets its own.
             prewrites = [route("prewrite", key=base64.b64encode(key).decode(), start_ts=start_ts,
-                               lock_ttl_ms=60000, value=value, id="gw-%d" % counter)
-                         for key in keys]
+                               lock_ttl_ms=60000, value=value, id="gw-%d-%d" % (counter, index))
+                         for index, key in enumerate(keys)]
             results = self.probe(*route.argv, prewrites)
             accepted = [item for item in results if item.get("ok")]
             if not accepted:
