@@ -112,6 +112,47 @@ class JournalTest(unittest.TestCase):
                 manual_recovery.Journal(path)
 
 
+class OwnerEpisodeTest(unittest.TestCase):
+    LOG = [
+        '{"level":"INFO","caller":"peer_fsm.rs:1600","message":"freeze active witness owner for physical reclamation",'
+        '"time":"2026/11/10 12:52:22.429 +00:00","truncated_index":10608,"control_applied_index":11830,'
+        '"required_data_index":10608,"checkpoint_only":true,"region_id":170475,"peer_id":170478,'
+        '"owner_id":"03d576ae"}',
+        '{"level":"INFO","caller":"peer_worker.rs:3122","message":"witness owner reclamation phase changed",'
+        '"time":"2026/11/10 12:52:22.432 +00:00","phase":"Sealing","region_id":170475,'
+        '"peer_id":170478,"owner_id":"03d576ae"}',
+        '{"level":"INFO","caller":"peer_worker.rs:3122","message":"witness owner reclamation phase changed",'
+        '"time":"2026/11/10 12:52:24.432 +00:00","phase":"Clearing","region_id":170475,'
+        '"peer_id":170478,"owner_id":"03d576ae"}',
+        '{"level":"INFO","caller":"peer_fsm.rs:1600","message":"freeze active witness owner for physical reclamation",'
+        '"time":"2026/11/10 12:52:24.457 +00:00","truncated_index":10608,"control_applied_index":11830,'
+        '"required_data_index":10608,"checkpoint_only":false,"region_id":170475,"peer_id":170478,'
+        '"owner_id":"1e9e3b01"}',
+        'not a json line',
+    ]
+
+    def test_classifies_checkpoint_and_retire_freezes(self):
+        summary = manual_recovery.parse_owner_episodes(self.LOG)
+        self.assertEqual(summary["episodes"], 2)
+        self.assertEqual(summary["checkpoint_only"], 1)
+        self.assertEqual(summary["retire"], 1)
+        phases = summary["owners"][0]["phases"]
+        self.assertEqual(phases, ["Sealing", "Clearing"])
+
+    def test_ignores_lines_without_a_freeze_or_phase(self):
+        summary = manual_recovery.parse_owner_episodes(['{"message":"unrelated"}'])
+        self.assertEqual(summary["episodes"], 0)
+
+    def test_keeps_only_the_last_five_episodes(self):
+        lines = []
+        for index in range(8):
+            lines.append(json.dumps({"message": "freeze active witness owner for physical reclamation",
+                                     "owner_id": "owner-%d" % index, "checkpoint_only": True}))
+        summary = manual_recovery.parse_owner_episodes(lines)
+        self.assertEqual(summary["episodes"], 8)
+        self.assertEqual(len(summary["owners"]), 5)
+
+
 class AddressTest(unittest.TestCase):
     def test_pod_name_is_the_leading_dns_label(self):
         address = ("logs-tikv-0.logs-tikv-peer.witness.svc.cluster.local:20160")

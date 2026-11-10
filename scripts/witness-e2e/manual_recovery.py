@@ -136,6 +136,53 @@ def restore_plan(journal_data):
     return plan
 
 
+def parse_owner_episodes(lines):
+    """Summarise witness drain-owner episodes from a TiKV JSON log tail.
+
+    The freeze line carries `checkpoint_only`, which is the only field that
+    distinguishes an ordinary retirement (`retire` branch, false) from a
+    checkpoint handoff/seal (true). A long run of one-off owners with a
+    checkpoint_only freeze means the witness keeps sealing without reclaiming.
+    """
+    owners = {}
+    order = []
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        message = entry.get("message", "")
+        owner_id = entry.get("owner_id")
+        if message == "freeze active witness owner for physical reclamation" and owner_id:
+            if owner_id not in owners:
+                owners[owner_id] = {"freeze": {}, "phases": []}
+                order.append(owner_id)
+            owners[owner_id]["freeze"] = {
+                "checkpoint_only": entry.get("checkpoint_only"),
+                "region_id": entry.get("region_id"),
+                "peer_id": entry.get("peer_id"),
+                "required_data_index": entry.get("required_data_index"),
+                "truncated_index": entry.get("truncated_index"),
+                "control_applied_index": entry.get("control_applied_index"),
+                "at": entry.get("time"),
+            }
+        elif message == "witness owner reclamation phase changed" and owner_id:
+            if owner_id not in owners:
+                owners[owner_id] = {"freeze": None, "phases": []}
+                order.append(owner_id)
+            owners[owner_id]["phases"].append(entry.get("phase"))
+    checkpoint_only = sum(1 for owner in owners.values()
+                          if (owner["freeze"] or {}).get("checkpoint_only") is True)
+    retired = sum(1 for owner in owners.values()
+                  if (owner["freeze"] or {}).get("checkpoint_only") is False)
+    return {"episodes": len(owners), "checkpoint_only": checkpoint_only,
+            "retire": retired, "owners": [owner for owner in
+                                          (owners[key] for key in order[-5:])]}
+
+
 class ManualEnvironment:
     """Kubeconfig-scoped operations on one hand-built testbed namespace."""
 
@@ -262,6 +309,19 @@ class ManualEnvironment:
                 names.append(item["metadata"]["name"])
         # A TiKV-only cluster (a Log Store group) legitimately has no PD.
         return sorted(name for name in names if name.endswith(suffix))
+
+    def owner_episodes(self, pod, tail=4000):
+        """Read and summarise the drain-owner episodes of one witness Pod."""
+        done = self.kubectl("exec", pod, "--", "sh", "-c",
+                            "tail -%d /var/lib/tikv/log/tikv.log" % tail, timeout=120)
+        if done.returncode != 0:
+            raise RuntimeError("cannot read the service log: %s" % done.stderr[:300])
+        summary = parse_owner_episodes(done.stdout.splitlines())
+        summary["pod"] = pod
+        self.journal.record("owner_episodes", pod=pod, episodes=summary["episodes"],
+                            checkpoint_only=summary["checkpoint_only"],
+                            retire=summary["retire"])
+        return summary
 
     def restore(self):
         for name, item in sorted(self.journal.data["statefulsets"].items()):
@@ -587,7 +647,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("instrument", "install-probe", "gc-watermark",
-                                            "recover-log", "restore"))
+                                            "recover-log", "owner-episodes", "restore"))
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--kubeconfig", required=True, type=Path)
     parser.add_argument("--evidence", required=True, type=Path)
@@ -621,6 +681,10 @@ def main():
             if args.percent is None:
                 parser.error("gc-watermark requires --percent or --restore-watermark")
             print(json.dumps(environment.set_gc_watermark(args.pod, args.percent)))
+    elif args.command == "owner-episodes":
+        if args.pod is None:
+            parser.error("owner-episodes requires --pod")
+        print(json.dumps(environment.owner_episodes(args.pod), indent=1))
     elif args.command == "recover-log":
         if args.region is None or args.pod is None:
             parser.error("recover-log requires --region and --pod")
