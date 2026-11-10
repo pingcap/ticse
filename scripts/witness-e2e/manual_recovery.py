@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+# Copyright 2026 PingCAP, Inc.
+"""Run the PD-down witness recovery checks against a hand-built testbed.
+
+`run.py` owns the full 2:2:1 allocation: frozen identity, manifest, submission
+journal and harness-driven faults. Some validation happens on small hand-built
+testbeds that only have a TiDBCluster and a kubeconfig, and that is what this
+tool covers. It never allocates anything and never touches a shared resource:
+
+* `instrument` moves the TiKV/PD start scripts behind a shell so the servers are
+  not PID 1 (SIGSTOP on PID 1 is ignored), pauses only the named TiDBClusters so
+  the operator does not fight the faults, and records every original value;
+* `install-probe` copies the cached-RPC client into an owned Pod;
+* `gc-watermark` temporarily lowers the witness raft-log GC watermark through the
+  online config API, which only works while the Pod is instrumented because the
+  config file is a read-only ConfigMap mount;
+* `recover-log` reproduces the single-Region PD-down recovery and, with
+  `--require-gap`, refuses to continue unless the witness really truncated past
+  the lagging peer's last index;
+* `restore` puts every instrumented StatefulSet, partition and pause flag back.
+
+Every step appends to a journal, so a later `restore` works even after the
+process that made the changes exited.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+JOURNAL_VERSION = 1
+PD_PORT = 12379
+TIDB_PORT = 14000
+W_STATUS_PORT = 22080
+LAG_STATUS_PORT = 22081
+
+
+class Journal:
+    """Durable record of everything this tool changed."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        if self.path.exists():
+            self.data = json.loads(self.path.read_text())
+            if self.data.get("schema_version") != JOURNAL_VERSION:
+                raise RuntimeError("unexpected journal schema in %s" % self.path)
+        else:
+            self.data = {"schema_version": JOURNAL_VERSION, "clusters": {},
+                         "statefulsets": {}, "watermarks": {}, "steps": []}
+
+    def record(self, step, **values):
+        entry = {"step": step, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **values}
+        self.data["steps"].append(entry)
+        self.save()
+        print(json.dumps(entry), flush=True)
+        return entry
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        temporary.write_text(json.dumps(self.data, indent=2) + "\n")
+        temporary.replace(self.path)
+
+
+def classify_region(region, debug_state):
+    """Split a 2F1W Region into the leader Full, the lagging Full and the witness.
+
+    `region` is PD's `/pd/api/v1/region/id/<id>` body, `debug_state` is the
+    witness-e2e state of any peer in that Region (it carries the leader peer id).
+    """
+    peers = region.get("peers") or []
+    full = [peer for peer in peers if not peer.get("is_witness")]
+    witness = [peer for peer in peers if peer.get("is_witness")]
+    if len(full) != 2 or len(witness) != 1:
+        raise ValueError("region is not 2F1W: %d full, %d witness" % (len(full), len(witness)))
+    leader_peer = debug_state.get("leader_id")
+    leader = next((peer for peer in full if peer["id"] == leader_peer), None)
+    if leader is None:
+        raise ValueError("leader peer %r is not a Full peer" % leader_peer)
+    lagging = next(peer for peer in full if peer["id"] != leader["id"])
+    return {"origin": leader, "lagging": lagging, "witness": witness[0],
+            "full_peers": full, "epoch": debug_state.get("region_epoch")}
+
+
+def probe_key(start_key_hex):
+    """A key strictly inside the Region that still carries the API-v2 prefix."""
+    start = bytes.fromhex(start_key_hex)
+    if len(start) < 5 or start[0:1] != b"x":
+        raise ValueError("region start key is not an API-v2 key")
+    return start + b"\x00\x00"
+
+
+def check_timestamps(start_ts, commit_ts, read_ts):
+    """Reject any prepared timestamp triple that cannot drive one 2PC."""
+    values = (start_ts, commit_ts, read_ts)
+    if any(not isinstance(value, int) or value <= 0 for value in values):
+        raise ValueError("prepared timestamps must be positive integers")
+    if not start_ts < commit_ts:
+        raise ValueError("start_ts %d is not below commit_ts %d" % (start_ts, commit_ts))
+    if read_ts <= commit_ts:
+        raise ValueError("read_ts %d is not after commit_ts %d" % (read_ts, commit_ts))
+    return values
+
+
+def prewrite_guard(result, commit_ts):
+    """Fail the run when the prewrite invalidated the prepared commit timestamp."""
+    if not result.get("ok"):
+        raise RuntimeError("prewrite failed: %s" % json.dumps(result)[:400])
+    min_commit_ts = result.get("min_commit_ts") or 0
+    if min_commit_ts > commit_ts:
+        raise RuntimeError("min_commit_ts %d exceeds the prepared commit_ts %d"
+                           % (min_commit_ts, commit_ts))
+    return result
+
+
+def gap_proven(lagging_last_index, witness_truncated_index):
+    """The snapshot branch needs a real gap: F.last < W.truncated."""
+    return witness_truncated_index > lagging_last_index
+
+
+def restore_plan(journal_data):
+    """Derive the exact StatefulSet/TiDBCluster reverts from the journal."""
+    plan = []
+    for name, item in sorted(journal_data["statefulsets"].items()):
+        plan.append({"kind": "statefulset", "name": name,
+                     "command": item["command"], "partition": item["partition"]})
+    for name in sorted(journal_data["clusters"]):
+        plan.append({"kind": "tidbcluster", "name": name, "paused": False})
+    return plan
+
+
+class ManualEnvironment:
+    """Kubeconfig-scoped operations on one hand-built testbed namespace."""
+
+    def __init__(self, namespace, kubeconfig, evidence):
+        self.namespace = namespace
+        self.kubeconfig = str(kubeconfig)
+        self.evidence = Path(evidence)
+        self.evidence.mkdir(parents=True, exist_ok=True)
+        self.journal = Journal(self.evidence / "manual-recovery-journal.json")
+        self.forwards = []
+
+    # -- plumbing -----------------------------------------------------------
+    def kubectl(self, *args, stdin=None, timeout=180):
+        command = ["kubectl", "--kubeconfig", self.kubeconfig, "-n", self.namespace, *args]
+        return subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=timeout)
+
+    def exec_sh(self, pod, script, timeout=180):
+        done = self.kubectl("exec", pod, "--", "sh", "-c", script, timeout=timeout)
+        if done.returncode != 0:
+            raise RuntimeError("exec on %s failed: %s" % (pod, done.stderr.strip()[:400]))
+        return done.stdout.strip()
+
+    def server_pid(self, pod, binary):
+        """The images have no `pidof`, and the scan's exit status is its last test."""
+        script = ('for p in /proc/[0-9]*; do c=$(cat $p/comm 2>/dev/null); '
+                  'test "$c" = %s && echo "${p#/proc/}"; done; true' % binary)
+        return self.kubectl("exec", pod, "--", "sh", "-c", script, timeout=60).stdout.strip()
+
+    def process_state(self, pod, pid):
+        return self.exec_sh(pod, "awk '{print $3}' /proc/%s/stat" % pid)
+
+    def signal(self, pod, pid, name):
+        self.exec_sh(pod, "kill -%s %s" % (name, pid))
+
+    def wait(self, predicate, timeout, interval=2.0, description=""):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(interval)
+        raise TimeoutError("timed out waiting for %s" % description)
+
+    def forward(self, target, local, remote):
+        process = subprocess.Popen(
+            ["kubectl", "--kubeconfig", self.kubeconfig, "port-forward", target,
+             "%d:%d" % (local, remote), "-n", self.namespace, "--request-timeout=7200s"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.forwards.append(process)
+        return process
+
+    @staticmethod
+    def http_json(url, payload=None, timeout=15):
+        data = None if payload is None else json.dumps(payload).encode()
+        request = urllib.request.Request(url, data=data,
+                                         headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as body:
+            return json.loads(body.read().decode())
+
+    def http_ok(self, url):
+        try:
+            self.http_json(url)
+            return True
+        except Exception:
+            return False
+
+    # -- instrumentation ----------------------------------------------------
+    def instrument(self, clusters):
+        """Wrap TiKV/PD off PID 1 and pause only these TiDBClusters."""
+        wrapper = (Path(__file__).resolve().parent / "test-init.sh").read_text()
+        wrapper_sha = hashlib.sha256(wrapper.encode()).hexdigest()
+        tikv_command = ["/bin/sh", "-c", wrapper, "witness-e2e-test-init", "--writable-tikv-config",
+                        "/etc/tikv/tikv.toml", "/bin/sh", "/usr/local/bin/tikv_start_script.sh"]
+        pd_command = ["/bin/sh", "-c", wrapper, "witness-e2e-test-init",
+                      "/bin/sh", "/usr/local/bin/pd_start_script.sh"]
+        for cluster in clusters:
+            self.kubectl("patch", "tidbcluster", cluster, "--type", "merge",
+                         "-p", json.dumps({"spec": {"paused": True}}))
+            self.journal.data["clusters"][cluster] = {"paused": True}
+        self.journal.save()
+        for sts_kind, command in (("tikv", tikv_command), ("pd", pd_command)):
+            for cluster in clusters:
+                for name in self.cluster_statefulsets(cluster, sts_kind):
+                    current = json.loads(self.kubectl("get", "statefulset", name, "-o", "json").stdout)
+                    partition = current["spec"]["updateStrategy"]["rollingUpdate"].get("partition", 0)
+                    container = current["spec"]["template"]["spec"]["containers"][0]
+                    self.journal.data["statefulsets"][name] = {
+                        "command": container["command"], "partition": partition,
+                        "cluster": cluster}
+                    self.journal.save()
+                    # The operator parks the partition at the replica count, so a
+                    # template change alone never rolls the Pods.
+                    self.kubectl("patch", "statefulset", name, "--type", "json", "-p", json.dumps([
+                        {"op": "replace", "path": "/spec/template/spec/containers/0/command",
+                         "value": command},
+                        {"op": "replace", "path": "/spec/updateStrategy/rollingUpdate/partition",
+                         "value": 0}]))
+                    self.kubectl("rollout", "status", "sts/" + name, "--timeout=600s", timeout=620)
+        return {"wrapper_sha256": wrapper_sha, "statefulsets": sorted(self.journal.data["statefulsets"])}
+
+    def cluster_statefulsets(self, cluster, kind):
+        """Find the TiKV/PD StatefulSets that belong to one TiDBCluster."""
+        done = self.kubectl("get", "statefulset", "-o", "json")
+        items = json.loads(done.stdout).get("items") or []
+        suffix = {"tikv": "-tikv", "pd": "-pd"}[kind]
+        names = []
+        for item in items:
+            owners = item["metadata"].get("ownerReferences") or []
+            if len(owners) == 1 and owners[0]["kind"] == "TidbCluster" and owners[0]["name"] == cluster:
+                names.append(item["metadata"]["name"])
+        names = [name for name in names if name.endswith(suffix)]
+        if not names:
+            raise RuntimeError("no %s StatefulSet for cluster %s" % (kind, cluster))
+        return sorted(names)
+
+    def restore(self):
+        for name, item in sorted(self.journal.data["statefulsets"].items()):
+            self.kubectl("patch", "statefulset", name, "--type", "json", "-p", json.dumps([
+                {"op": "replace", "path": "/spec/template/spec/containers/0/command",
+                 "value": item["command"]},
+                {"op": "replace", "path": "/spec/updateStrategy/rollingUpdate/partition",
+                 "value": item["partition"]}]))
+        # Partitions are back at the replica count, so roll once to apply the
+        # original command, then park them again.
+        for name, item in sorted(self.journal.data["statefulsets"].items()):
+            self.kubectl("patch", "statefulset", name, "--type", "json", "-p", json.dumps([
+                {"op": "replace", "path": "/spec/updateStrategy/rollingUpdate/partition", "value": 0}]))
+        for name in sorted(self.journal.data["statefulsets"]):
+            self.kubectl("rollout", "status", "sts/" + name, "--timeout=600s", timeout=620)
+        for name, item in sorted(self.journal.data["statefulsets"].items()):
+            self.kubectl("patch", "statefulset", name, "--type", "json", "-p", json.dumps([
+                {"op": "replace", "path": "/spec/updateStrategy/rollingUpdate/partition",
+                 "value": item["partition"]}]))
+        for cluster in sorted(self.journal.data["clusters"]):
+            self.kubectl("patch", "tidbcluster", cluster, "--type", "merge",
+                         "-p", json.dumps({"spec": {"paused": False}}))
+        self.journal.record("restored", statefulsets=sorted(self.journal.data["statefulsets"]))
+
+    # -- cached RPC client --------------------------------------------------
+    def install_probe(self, pod, binary, pod_path):
+        payload = Path(binary).read_bytes()
+        done = self.kubectl("exec", "-i", pod, "--", "sh", "-c",
+                            "cat > %s && chmod +x %s" % (pod_path, pod_path),
+                            stdin=payload, timeout=300)
+        if done.returncode != 0:
+            raise RuntimeError("cannot install the probe: %s" % done.stderr[:300])
+        digest = hashlib.sha256(payload).hexdigest()
+        self.journal.record("probe_installed", pod=pod, path=pod_path, sha256=digest)
+        return digest
+
+    def probe(self, pod, pod_path, namespace, cluster_id, keyspace_id, keyspace_name, requests):
+        batch = {"namespace": namespace, "cluster_id": cluster_id, "keyspace_id": keyspace_id,
+                 "keyspace_name": keyspace_name, "parallelism": 1, "requests": requests}
+        done = self.kubectl("exec", "-i", pod, "--", pod_path, stdin=json.dumps(batch), timeout=180)
+        if done.returncode != 0:
+            raise RuntimeError("kv-probe failed: %s" % done.stderr[:400])
+        return json.loads(done.stdout)["results"]
+
+    # -- disk-pressure fixture ---------------------------------------------
+    def set_gc_watermark(self, pod, percent, status_port=W_STATUS_PORT):
+        """Lower the witness raft-log GC watermark through the online API."""
+        self.forward("pod/" + pod, status_port, 20180)
+        base = "http://127.0.0.1:%d" % status_port
+        self.wait(lambda: self.http_ok(base + "/config"), 120, 2, "TiKV config endpoint")
+        previous = self.http_json(base + "/config")["raftstore"]["witness-raft-disk-gc-high-watermark"]
+        self.journal.data["watermarks"][pod] = previous
+        self.journal.save()
+        if percent is not None:
+            try:
+                self.http_json(base + "/config",
+                               {"raftstore.witness-raft-disk-gc-high-watermark": percent},
+                               timeout=30)
+            except Exception as error:
+                raise RuntimeError(
+                    "online config update failed (%s); the Pod must be instrumented with "
+                    "--writable-tikv-config so the config file is writable" % error)
+        current = self.http_json(base + "/config")["raftstore"]["witness-raft-disk-gc-high-watermark"]
+        self.journal.record("gc_watermark", pod=pod, previous=previous, current=current)
+        return {"previous": previous, "current": current}
+
+    def restore_gc_watermark(self, pod, status_port=W_STATUS_PORT):
+        previous = self.journal.data["watermarks"].get(pod)
+        if previous is None:
+            raise RuntimeError("no recorded watermark for %s" % pod)
+        result = self.set_gc_watermark(pod, previous, status_port)
+        return result
+
+    # -- recovery scenario --------------------------------------------------
+    def start_forwards(self, witness_pod):
+        self.forward("svc/tc-pd", PD_PORT, 2379)
+        self.forward("pod/" + witness_pod, W_STATUS_PORT, 20180)
+        self.wait(lambda: self.http_ok("http://127.0.0.1:%d/pd/api/v1/cluster" % PD_PORT),
+                  120, 2, "PD forward")
+        self.wait(lambda: self.http_ok("http://127.0.0.1:%d/config" % W_STATUS_PORT),
+                  120, 2, "witness status forward")
+
+    def pd_get(self, path):
+        return self.http_json("http://127.0.0.1:%d%s" % (PD_PORT, path))
+
+    def peer_state(self, port, region_id):
+        return self.http_json("http://127.0.0.1:%d/debug/witness-e2e/regions/%d" % (port, region_id))
+
+    @staticmethod
+    def pod_of_address(address):
+        """A TiKV advertise address starts with the Pod name."""
+        return address.split(".")[0]
+
+    def region_identity(self, region_id):
+        """Peers, leader, epoch, addresses and the forwarded status ports."""
+        region = self.pd_get("/pd/api/v1/region/id/%d" % region_id)
+        stores = self.pd_get("/pd/api/v1/stores")["stores"]
+        addresses = {item["store"]["id"]: item["store"]["address"] for item in stores}
+        pods = {store_id: self.pod_of_address(address)
+                for store_id, address in addresses.items()}
+        witness_store = next(peer["store_id"] for peer in region["peers"] if peer.get("is_witness"))
+        self.start_forwards(pods[witness_store])
+        state = self.peer_state(W_STATUS_PORT, region_id)
+        classified = classify_region(region, state)
+        lagging_store = classified["lagging"]["store_id"]
+        self.forward("pod/" + pods[lagging_store], LAG_STATUS_PORT, 20180)
+        self.wait(lambda: self.http_ok("http://127.0.0.1:%d/debug/witness-e2e/regions/%d"
+                                       % (LAG_STATUS_PORT, region_id)),
+                  120, 2, "lagging Full status forward")
+        identity = {"region_id": region_id, "epoch": classified["epoch"],
+                    "addresses": addresses, "pods": pods,
+                    "origin": {"store": classified["origin"]["store_id"],
+                               "peer": classified["origin"]["id"]},
+                    "lagging": {"store": lagging_store, "peer": classified["lagging"]["id"]},
+                    "witness": {"store": witness_store, "peer": classified["witness"]["id"]}}
+        self.journal.record("region_identity", **identity)
+        return identity
+
+    def reserve_ts(self, tidb_port=TIDB_PORT):
+        """Reserve one legal TSO through a transaction that writes nothing."""
+        import pymysql
+        connection = pymysql.connect(host="127.0.0.1", port=tidb_port, user="root", password="",
+                                     autocommit=False, connect_timeout=10)
+        try:
+            cursor = connection.cursor()
+            cursor.execute("BEGIN")
+            cursor.execute("SELECT @@tidb_current_ts")
+            value = int(cursor.fetchone()[0])
+        finally:
+            connection.rollback()
+            connection.close()
+        if value <= 0:
+            raise RuntimeError("reserved a zero timestamp")
+        return value
+
+    def write_rows(self, tidb_port=TIDB_PORT, rows=8, table="witness_probe.probe"):
+        """Advance the Region log with committed SQL writes."""
+        import pymysql
+        connection = pymysql.connect(host="127.0.0.1", port=tidb_port, user="root", password="",
+                                     autocommit=True, connect_timeout=10)
+        try:
+            cursor = connection.cursor()
+            cursor.execute("SELECT COALESCE(MAX(k), 0) FROM " + table)
+            next_key = cursor.fetchone()[0] + 1
+            payload = [(next_key + index, "manual-recovery-%05d" % (next_key + index))
+                       for index in range(rows)]
+            cursor.executemany("INSERT IGNORE INTO " + table + " (k, v) VALUES (%s, %s)", payload)
+        finally:
+            connection.close()
+        return rows
+
+    def recover_log(self, region_id, probe_pod, probe_path, require_gap=False,
+                    tidb_port=TIDB_PORT, wait_seconds=240):
+        """Stop the lagging Full, advance the log, fail PD down, then run the first 2PC."""
+        identity = self.region_identity(region_id)
+        lagging_pod = identity["pods"][identity["lagging"]["store"]]
+        origin_pod = identity["pods"][identity["origin"]["store"]]
+        pids = {pod: self.wait(lambda p=pod: self.server_pid(p, "tikv-server"), 300, 3, pod)
+                for pod in (lagging_pod, origin_pod)}
+        pd_pods = json.loads(self.kubectl("get", "pod", "-l", "app.kubernetes.io/component=pd",
+                                          "-o", "json").stdout)["items"]
+        if len(pd_pods) != 1:
+            raise RuntimeError("expected exactly one PD Pod, found %d" % len(pd_pods))
+        pd_pod = pd_pods[0]["metadata"]["name"]
+        pd_pid = self.wait(lambda: self.server_pid(pd_pod, "pd-server"), 300, 3, pd_pod)
+        for pod, pid in list(pids.items()) + [(pd_pod, pd_pid)]:
+            if pid == "1":
+                raise RuntimeError("%s runs its service as PID 1; run instrument first" % pod)
+
+        baseline_lag = self.peer_state(LAG_STATUS_PORT, region_id)
+        self.signal(lagging_pod, pids[lagging_pod], "STOP")
+        self.journal.record("lagging_full_stopped", pod=lagging_pod,
+                            state=self.process_state(lagging_pod, pids[lagging_pod]),
+                            last_index=baseline_lag["last_index"])
+
+        written = self.write_rows(tidb_port)
+        time.sleep(3)
+        witness = self.peer_state(W_STATUS_PORT, region_id)
+        self.journal.record("writes_while_lagging_stopped", rows=written,
+                            w_last_index=witness["last_index"],
+                            w_truncated_index=witness["truncated_index"])
+        if require_gap and not gap_proven(baseline_lag["last_index"], witness["truncated_index"]):
+            self.signal(lagging_pod, pids[lagging_pod], "CONT")
+            raise RuntimeError(
+                "no log gap: witness truncated %d <= lagging last %d; lower the GC watermark "
+                "fixture or write more" % (witness["truncated_index"], baseline_lag["last_index"]))
+
+        start_ts = self.reserve_ts(tidb_port)
+        time.sleep(2)
+        commit_ts = self.reserve_ts(tidb_port)
+        read_ts = commit_ts + 1
+        check_timestamps(start_ts, commit_ts, read_ts)
+        self.journal.record("timestamps_reserved", start_ts=start_ts, commit_ts=commit_ts,
+                            read_ts=read_ts)
+
+        self.signal(origin_pod, pids[origin_pod], "STOP")
+        self.signal(pd_pod, pd_pid, "STOP")
+        self.journal.record("origin_full_and_pd_stopped",
+                            origin_state=self.process_state(origin_pod, pids[origin_pod]),
+                            pd_state=self.process_state(pd_pod, pd_pid))
+        self.signal(lagging_pod, pids[lagging_pod], "CONT")
+
+        def recovered():
+            try:
+                state = self.peer_state(LAG_STATUS_PORT, region_id)
+            except Exception:
+                return None
+            if state.get("raft_role") != "Leader":
+                return None
+            if state.get("last_index", 0) < witness["last_index"]:
+                return None
+            if state.get("applied_index") is None or state["applied_index"] < witness["last_index"]:
+                return None
+            return state
+
+        final = self.wait(recovered, wait_seconds, 2, "lagging Full to lead and catch up")
+        self.journal.record("recovered", state={key: final.get(key) for key in
+                                                ("store_id", "raft_role", "leader_id", "last_index",
+                                                 "persisted_index", "applied_index",
+                                                 "truncated_index", "has_data_shard")})
+
+        key = probe_key(self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])
+        key_b64 = base64.b64encode(key).decode()
+        value = b"manual-recovery:" + str(time.time()).encode()
+
+        def route(kind, **extra):
+            request = {"id": "%s-%d" % (kind, int(time.time() * 1000)), "kind": kind,
+                       "address": identity["addresses"][identity["lagging"]["store"]],
+                       "capability": "full-v1", "region_id": region_id,
+                       "conf_ver": identity["epoch"]["conf_ver"],
+                       "version": identity["epoch"]["version"],
+                       "peer_id": identity["lagging"]["peer"],
+                       "store_id": identity["lagging"]["store"],
+                       "key": key_b64, "timeout_ms": 3000}
+            request.update(extra)
+            return request
+
+        cluster_id = self.pd_get("/pd/api/v1/cluster")["id"]
+        argv = (probe_pod, probe_path, self.namespace, cluster_id, 1, "witness_e2e")
+        prewrite = prewrite_guard(self.install_and_probe(
+            argv, route("prewrite", start_ts=start_ts, lock_ttl_ms=60000,
+                        value=base64.b64encode(value).decode())),
+            commit_ts)
+        self.journal.record("prewrite", ok=True, elapsed_us=prewrite.get("elapsed_us"))
+        still_down = {"origin": self.process_state(origin_pod, pids[origin_pod]),
+                      "pd": self.process_state(pd_pod, pd_pid)}
+        if still_down["origin"] != "T" or still_down["pd"] != "T":
+            raise RuntimeError("a stopped process resumed before commit")
+        self.journal.record("fault_still_active_before_commit", **still_down)
+
+        commit = self.install_and_probe(argv, route("commit", start_ts=start_ts, commit_ts=commit_ts))
+        if not commit.get("ok"):
+            raise RuntimeError("commit failed: %s" % json.dumps(commit)[:400])
+        read = self.install_and_probe(argv, route("get", read_ts=read_ts, return_value=True))
+        digest = hashlib.sha256(value).hexdigest()
+        if not read.get("ok") or read.get("not_found") or read.get("value_sha256") != digest:
+            raise RuntimeError("read back %s, expected %s" % (read.get("value_sha256"), digest))
+        self.journal.record("committed_and_read", sha256=digest, elapsed_us=read.get("elapsed_us"))
+
+        self.signal(origin_pod, pids[origin_pod], "CONT")
+        self.signal(pd_pod, pd_pid, "CONT")
+        self.journal.record("processes_resumed",
+                            origin_state=self.process_state(origin_pod, pids[origin_pod]),
+                            pd_state=self.process_state(pd_pod, pd_pid))
+        return {"recovered": final.get("last_index"), "sha256": digest}
+
+    def install_and_probe(self, argv, request):
+        results = self.probe(*argv, [request])
+        return results[0]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("instrument", "install-probe", "gc-watermark",
+                                            "recover-log", "restore"))
+    parser.add_argument("--namespace", required=True)
+    parser.add_argument("--kubeconfig", required=True, type=Path)
+    parser.add_argument("--evidence", required=True, type=Path)
+    parser.add_argument("--cluster", action="append", default=[],
+                        help="TiDBCluster to instrument; repeat per cluster")
+    parser.add_argument("--pod")
+    parser.add_argument("--pod-path", default="/tmp/kv-probe")
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--percent", type=int)
+    parser.add_argument("--restore-watermark", action="store_true")
+    parser.add_argument("--region", type=int)
+    parser.add_argument("--require-gap", action="store_true",
+                        help="with recover-log, require F.last < W.truncated before continuing")
+    args = parser.parse_args()
+
+    environment = ManualEnvironment(args.namespace, args.kubeconfig, args.evidence)
+    if args.command == "instrument":
+        if not args.cluster:
+            parser.error("instrument requires at least one --cluster")
+        print(json.dumps(environment.instrument(args.cluster)))
+    elif args.command == "install-probe":
+        if args.binary is None or args.pod is None:
+            parser.error("install-probe requires --binary and --pod")
+        print(json.dumps({"sha256": environment.install_probe(args.pod, args.binary, args.pod_path)}))
+    elif args.command == "gc-watermark":
+        if args.pod is None:
+            parser.error("gc-watermark requires --pod")
+        if args.restore_watermark:
+            print(json.dumps(environment.restore_gc_watermark(args.pod)))
+        else:
+            if args.percent is None:
+                parser.error("gc-watermark requires --percent or --restore-watermark")
+            print(json.dumps(environment.set_gc_watermark(args.pod, args.percent)))
+    elif args.command == "recover-log":
+        if args.region is None or args.pod is None:
+            parser.error("recover-log requires --region and --pod")
+        print(json.dumps(environment.recover_log(args.region, args.pod, args.pod_path,
+                                                 require_gap=args.require_gap)))
+    else:
+        environment.restore()
+
+
+if __name__ == "__main__":
+    main()
