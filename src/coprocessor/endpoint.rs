@@ -4328,6 +4328,10 @@ mod tests {
     #[test]
     fn test_stream_cache_match_does_not_use_copr_cache_hit() {
         let mut engine = TestKvEngine::new().unwrap();
+        let row_key = table::encode_row_key(1, 0);
+        let row_value =
+            table::encode_row(&mut EvalContext::default(), vec![Datum::I64(1)], &[1]).unwrap();
+        put_db9_committed_row(&mut engine, row_key, row_value, 1, 2);
         let snap = block_on(crate::storage::Engine::async_snapshot(
             &mut engine,
             Default::default(),
@@ -4337,25 +4341,26 @@ mod tests {
         let mut copr = build_db9_test_endpoint(engine.clone());
         copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
             remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
-            remote_coprocessor_min_blocks_size: 0,
+            // Keep the request local: the remote fallback handler does not support streaming.
+            remote_coprocessor_min_blocks_size: usize::MAX,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
             remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
-        let responses = block_on_stream(copr.parse_and_handle_stream_request(
-            make_remote_cache_test_dag_request(&engine, data_version),
-            None,
-        ))
-        .collect::<Vec<_>>();
+        let mut request = make_remote_test_dag_request(&engine, ExecType::TypeTableScan);
+        request.set_is_cache_enabled(true);
+        request.set_cache_if_match_version(data_version);
+        let responses = block_on_stream(copr.parse_and_handle_stream_request(request, None))
+            .collect::<Vec<_>>();
         assert_eq!(responses.len(), 1);
         assert!(
             !responses[0].get_is_cache_hit(),
             "streaming requests must not use the coprocessor cache-hit response"
         );
         assert!(
-            responses[0].get_other_error().contains("invalid"),
-            "cache-valid streaming request should follow normal remote policy, got: {}",
+            responses[0].get_other_error().is_empty(),
+            "cache-valid streaming request should run locally, got: {}",
             responses[0].get_other_error()
         );
     }
