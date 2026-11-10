@@ -768,6 +768,10 @@ impl Shadow {
                         closed.selection_backlogged_batches as f64,
                     ),
                     ("window_busy_seconds", closed.busy_seconds()),
+                    (
+                        "window_compaction_overlap_seconds",
+                        closed.compaction_overlap_seconds(),
+                    ),
                     ("window_p95_seconds", seconds(closed.p95())),
                     (
                         "window_oldest_batch_seconds",

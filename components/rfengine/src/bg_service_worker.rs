@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, BytesMut};
 use file_system::IoRateLimiter;
@@ -273,6 +273,9 @@ pub(crate) struct CompactWorker {
 
     rate_limiter: Option<Arc<IoRateLimiter>>,
 
+    /// Late-bound observer used for compaction-overlap diagnostics only.
+    raft_io_batch_observer: Arc<ArcSwapOption<RaftIoBatchObserver>>,
+
     // Size limit (bytes) for splitting rlog files during WAL
     // compaction.
     rlog_file_size: u32,
@@ -297,7 +300,31 @@ struct CachedWriteBatch {
     wb: WriteBatch,
 }
 
+/// Marks background compaction active for overlap observation. Dropping the
+/// guard ends the interval on success, error and early return.
+struct CompactionOverlapGuard(Arc<RaftIoBatchObserver>);
+
+impl CompactionOverlapGuard {
+    fn start(observer: &Arc<RaftIoBatchObserver>) -> Self {
+        observer.set_compacting(true);
+        Self(observer.clone())
+    }
+}
+
+impl Drop for CompactionOverlapGuard {
+    fn drop(&mut self) {
+        self.0.set_compacting(false);
+    }
+}
+
 impl CompactWorker {
+    pub(crate) fn bind_raft_io_batch_observer(
+        &mut self,
+        observer: Arc<ArcSwapOption<RaftIoBatchObserver>>,
+    ) {
+        self.raft_io_batch_observer = observer;
+    }
+
     pub(crate) fn new(
         dir: PathBuf,
         cfg: &RfEngineConfig,
@@ -345,6 +372,7 @@ impl CompactWorker {
             snapshot_rlog_max_object_size,
             snapshot_rlog_multipart_dfs,
             rate_limiter,
+            raft_io_batch_observer: Arc::new(ArcSwapOption::empty()),
             rlog_file_size,
             #[cfg(any(test, feature = "testexport"))]
             force_stop,
@@ -473,6 +501,8 @@ impl CompactWorker {
 
     fn compact(&mut self, epoch_id: u32, delayed_epoches: u32) -> Result<()> {
         try_force_stop_err!(self);
+        let overlap_observer = self.raft_io_batch_observer.load_full();
+        let _compaction_overlap = overlap_observer.as_ref().map(CompactionOverlapGuard::start);
         let timer = Instant::now_coarse();
         let mut batch = if let Some(wb) = self.cached_write_batches.front()
             && wb.epoch_id <= epoch_id

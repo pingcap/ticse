@@ -284,7 +284,12 @@ The latter two differ because each write includes a reusable EOF page. These
 counters aggregate copies within a writer kind and are not device bandwidth.
 `raft_engine_rlog_write_bytes_total` and `raft_engine_rlog_write_files_total`
 measure completed durable rlog-file work, including successful files from a
-retried epoch. None of these counters estimates or installs a WAL rate; use them
+retried epoch.
+`window_compaction_overlap_seconds` records how much of the closed observation
+window overlapped background WAL compaction, including its read, encode, write
+and sync work. It is observation only: it does not gate baseline learning or
+pressure decisions, and it must be read together with the learning counters
+when judging whether compaction polluted a sample. None of these counters estimates or installs a WAL rate; use them
 with compaction duration to explain why epoch progress changes.
 `raft_io_rate_control_enabled` reports the configured Raft IO switch.
 `raft_io_rate_limit_bytes` and `raft_io_rate_binding` show the applied physical

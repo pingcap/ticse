@@ -19,7 +19,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::{Buf, Bytes};
 use chrono::Utc;
 use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
@@ -191,6 +191,8 @@ pub struct RfEngineCore {
     pub(crate) writer: Mutex<WalWriterExt>,
 
     raft_io_batch_observer: OnceLock<Arc<RaftIoBatchObserver>>,
+    /// Late-bound handle for background workers that need the same observer.
+    raft_io_batch_observer_slot: Arc<ArcSwapOption<RaftIoBatchObserver>>,
 
     /// A concurrent map for storing all peers' in-memory state.
     pub(crate) peers: RaftPeers,
@@ -345,6 +347,7 @@ impl RfEngineCore {
             dependants: Default::default(),
             writer: Mutex::new(writer_ext),
             raft_io_batch_observer: OnceLock::new(),
+            raft_io_batch_observer_slot: Arc::new(ArcSwapOption::empty()),
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
@@ -425,6 +428,7 @@ impl RfEngineCore {
                 #[cfg(any(test, feature = "testexport"))]
                 compact_force_stop,
                 peer_rlog_files,
+                en.raft_io_batch_observer_slot.clone(),
             );
             if let Some(dfs_statistic) = service_worker.dfs_statistic() {
                 en.dfs_statistics = dfs_statistic
@@ -619,9 +623,13 @@ impl RfEngineCore {
     /// Enables observation of this Store's physical Raft IO batches. Call
     /// before starting the IO worker and bind the same source to the limiter.
     pub fn enable_raft_io_batch_shadow(&self) -> Arc<RaftIoBatchObserver> {
-        self.raft_io_batch_observer
+        let observer = self
+            .raft_io_batch_observer
             .get_or_init(Arc::default)
-            .clone()
+            .clone();
+        self.raft_io_batch_observer_slot
+            .store(Some(observer.clone()));
+        observer
     }
 
     /// Returns the optional local batch observation without retaining the

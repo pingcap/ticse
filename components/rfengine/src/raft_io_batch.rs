@@ -70,6 +70,8 @@ pub struct RaftIoBatchWindow {
     pub backlogged_batches: u64,
     /// Ordinary batches that left work behind when selection ended.
     pub selection_backlogged_batches: u64,
+    /// Nanoseconds of this second covered by an active WAL compaction.
+    compaction_overlap_ns: u64,
 }
 
 impl RaftIoBatchWindow {
@@ -81,6 +83,7 @@ impl RaftIoBatchWindow {
         self.special_batches += other.special_batches;
         self.backlogged_batches += other.backlogged_batches;
         self.selection_backlogged_batches += other.selection_backlogged_batches;
+        self.compaction_overlap_ns += other.compaction_overlap_ns;
     }
 
     /// Number of completed ordinary physical batches.
@@ -106,6 +109,14 @@ impl RaftIoBatchWindow {
     /// Time the worker spent in physical batches during the window.
     pub fn busy_seconds(&self) -> f64 {
         self.busy_ns as f64 / SECOND_NS as f64
+    }
+
+    /// Portion of this second covered by an active WAL compaction.
+    ///
+    /// This is observation only: it records whether the window overlapped
+    /// background compaction, including its read, encode, write and sync work.
+    pub fn compaction_overlap_seconds(&self) -> f64 {
+        self.compaction_overlap_ns as f64 / SECOND_NS as f64
     }
 }
 
@@ -146,6 +157,9 @@ struct BatchObservations {
     sequence: u64,
     inflight: Option<InFlight>,
     windows: [(u64, RaftIoBatchWindow); KEEP_WINDOWS],
+    compacting: bool,
+    /// Origin-relative time already attributed to compaction activity.
+    compaction_accounted_ns: u64,
 }
 
 impl BatchObservations {
@@ -189,6 +203,32 @@ impl RaftIoBatchObserver {
         at.saturating_duration_since(self.origin).as_nanos() as u64
     }
 
+    /// Marks the beginning or end of background WAL compaction.
+    ///
+    /// The observer only records overlap; it never gates learning or pressure
+    /// decisions. Time between calls is attributed to the seconds it covers.
+    pub fn set_compacting(&self, compacting: bool) {
+        let mut state = self.observations.lock().unwrap();
+        let now_ns = self.elapsed_ns(Instant::now());
+        self.account_compaction(&mut state, now_ns);
+        state.compacting = compacting;
+        state.compaction_accounted_ns = now_ns;
+    }
+
+    fn account_compaction(&self, state: &mut BatchObservations, now_ns: u64) {
+        let start = state.compaction_accounted_ns.min(now_ns);
+        if !state.compacting || now_ns <= start {
+            state.compaction_accounted_ns = now_ns;
+            return;
+        }
+        let last = now_ns / SECOND_NS;
+        let first = (start / SECOND_NS).max(last.saturating_sub(KEEP_WINDOWS as u64 - 1));
+        for second in first..=last {
+            state.window_mut(second).compaction_overlap_ns += overlap_ns(start, now_ns, second);
+        }
+        state.compaction_accounted_ns = now_ns;
+    }
+
     /// Publishes the selection time of the first write-bearing unit.
     pub fn begin(&self, started: Instant) {
         let mut state = self.observations.lock().unwrap();
@@ -223,6 +263,7 @@ impl RaftIoBatchObserver {
         let start_ns = self.elapsed_ns(inflight.started);
         let end_ns = self.elapsed_ns(finished);
         let duration = finished.saturating_duration_since(inflight.started);
+        self.account_compaction(&mut state, end_ns);
         // Assign the completion while holding the observation lock so it
         // cannot be added to a closed window after that window was sampled.
         let second = self.origin.elapsed().as_secs();
@@ -247,9 +288,10 @@ impl RaftIoBatchObserver {
 
     /// Samples the last closed second and the current in-flight batch.
     pub fn snapshot(&self) -> RaftIoBatchSnapshot {
-        let state = self.observations.lock().unwrap();
+        let mut state = self.observations.lock().unwrap();
         let now = Instant::now();
         let now_ns = self.elapsed_ns(now);
+        self.account_compaction(&mut state, now_ns);
         let second = now_ns / SECOND_NS;
         let closed = second.checked_sub(1).map(|slot| {
             let mut window = state.window(slot);
@@ -276,6 +318,7 @@ impl RaftIoBatchObserver {
         state.generation += 1;
         state.inflight = None;
         state.windows = Default::default();
+        state.compaction_accounted_ns = self.elapsed_ns(Instant::now());
     }
 }
 
@@ -288,6 +331,27 @@ fn overlap_ns(start: u64, end: u64, second: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compaction_overlap_is_attributed_to_the_closed_window() {
+        let observer = RaftIoBatchObserver::default();
+        observer.set_compacting(true);
+        std::thread::sleep(Duration::from_millis(120));
+        observer.set_compacting(false);
+        std::thread::sleep(Duration::from_millis(950));
+        let closed = observer.snapshot().closed.expect("a full first second");
+        let overlap = closed.compaction_overlap_seconds();
+        assert!((0.10..=0.35).contains(&overlap), "overlap {}", overlap);
+    }
+
+    #[test]
+    fn test_compaction_overlap_stays_zero_without_compaction() {
+        let observer = RaftIoBatchObserver::default();
+        observer.set_compacting(false);
+        std::thread::sleep(Duration::from_millis(1050));
+        let closed = observer.snapshot().closed.expect("a full first second");
+        assert_eq!(closed.compaction_overlap_seconds(), 0.0);
+    }
 
     #[test]
     fn test_raft_io_batch_observer_counts_nonempty_batches_and_resets() {
