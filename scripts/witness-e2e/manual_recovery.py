@@ -552,13 +552,8 @@ class ManualEnvironment:
         route.argv = (probe_pod, probe_path, self.namespace,
                       self.pd_get("/pd/api/v1/cluster")["id"], keyspace_id, "witness_e2e")
 
-        # Fail before any fault when the transaction key is outside the Region
-        # the leader actually serves.
-        check = self.probe(*route.argv, [route("get", read_ts=self.reserve_ts(),
-                                               target="origin")])[0]
-        error = check.get("region_error") or {}
-        if error.get("key_not_in_region"):
-            raise RuntimeError("transaction key is outside Region %d" % region_id)
+        located_key, located_start = self.locate_region_key(route, region_id)
+        key_b64 = base64.b64encode(located_key).decode()
 
         baseline_lag = self.peer_state(LAG_STATUS_PORT, region_id)
         self.signal(lagging_pod, pids[lagging_pod], "STOP")
@@ -573,7 +568,8 @@ class ManualEnvironment:
                             w_last_index=witness["last_index"],
                             w_truncated_index=witness["truncated_index"])
         if require_gap and not gap_proven(baseline_lag["last_index"], witness["truncated_index"]):
-            written, witness = self.advance_until_gap(region_id, baseline_lag["last_index"], route)
+            written, witness = self.advance_until_gap(region_id, located_start,
+                                                      baseline_lag["last_index"], route)
             self.journal.record("advanced_for_gap", bytes_written=written,
                                 w_last_index=witness["last_index"],
                                 w_truncated_index=witness["truncated_index"],
@@ -645,6 +641,29 @@ class ManualEnvironment:
                             pd_state=self.process_state(pd_pod, pd_pid))
         return {"recovered": final.get("last_index"), "sha256": digest}
 
+    def locate_region_key(self, route, region_id):
+        """Return a transaction key the leader reports as inside the Region.
+
+        PD's `start_key` and the bounds TiKV validates are not the same
+        encoding, so a key derived from PD can fall outside the served range.
+        The `key_not_in_region` error carries the bounds TiKV actually uses.
+        """
+        start = bytes.fromhex(self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])
+        key = probe_key(start.hex())
+        for _ in range(3):
+            result = self.probe(*route.argv, [
+                route("get", key=base64.b64encode(key).decode(),
+                      read_ts=self.reserve_ts(), target="origin")])[0]
+            error = (result.get("region_error") or {}).get("key_not_in_region")
+            if not error:
+                return key, start
+            start = base64.b64decode(error["start_key"])
+            end = base64.b64decode(error["end_key"])
+            key = start + b"\x00\x00"
+            if not start < key < end:
+                raise RuntimeError("cannot derive a key inside Region %d" % region_id)
+        raise RuntimeError("cannot place the transaction key inside Region %d" % region_id)
+
     def probe_with_retry(self, argv, requests, attempts=3):
         """A kubectl exec stream can reset mid-batch; the RPCs are idempotent."""
         for attempt in range(attempts):
@@ -656,14 +675,14 @@ class ManualEnvironment:
                     raise
                 time.sleep(2)
 
-    def advance_until_gap(self, region_id, lagging_last_index, route, gap_mb=160, seconds=600):
+    def advance_until_gap(self, region_id, start_key, lagging_last_index, route,
+                          gap_mb=160, seconds=600):
         """Write into the Region's own key range until the witness can truncate past the Full.
 
         SQL writes land in whichever Region owns the key, which is not the one
         under test, so this phase drives the cached RPC client: every key is
         derived from the Region's own start key.
         """
-        start_key = bytes.fromhex(self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])
         prefix = start_key + b"\x00"
         state = self.peer_state(W_STATUS_PORT, region_id)
         # Large values keep the number of RPCs (and exec streams) small.
