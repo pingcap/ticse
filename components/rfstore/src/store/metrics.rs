@@ -420,6 +420,79 @@ lazy_static! {
 
 }
 
+// Kept in a separate block: the main metrics block already sits at the
+// prometheus macro recursion limit.
+lazy_static! {
+    pub static ref IO_SEND_CALL_DURATION: Histogram = register_histogram!(
+        "rfstore_io_send_call_seconds",
+        "Time inside the producer send call for one persistence envelope, including time blocked on a full channel.",
+        exponential_buckets(0.000001, 3.0, 14).unwrap()
+    )
+    .unwrap();
+    pub static ref IO_SEND_BLOCKED: IntCounter = register_int_counter!(
+        "rfstore_io_send_blocked_total",
+        "Persistence envelopes whose producer send call took at least one millisecond."
+    )
+    .unwrap();
+    pub static ref IO_DELIVERY_STAGE_DURATION: HistogramVec = register_histogram_vec!(
+        "rfstore_io_delivery_stage_seconds",
+        "Per-unit delivery stages: prepare is envelope build to unit, handoff is send call, channel dwell and receive, pending is queue push to selection.",
+        &["stage"],
+        exponential_buckets(0.000002, 2.5, 18).unwrap()
+    )
+    .unwrap();
+    pub static ref IO_PENDING_UNITS_AT_SELECTION: HistogramVec = register_histogram_vec!(
+        "rfstore_io_pending_units",
+        "Units in the fair queue immediately before and after one selection round.",
+        &["point"],
+        exponential_buckets(1.0, 2.0, 14).unwrap()
+    )
+    .unwrap();
+    pub static ref IO_PENDING_LIMIT_HITS: IntCounter = register_int_counter!(
+        "rfstore_io_pending_limit_hits_total",
+        "Selection rounds where draining the channel stopped because the pending unit limit was reached."
+    )
+    .unwrap();
+    pub static ref IO_DRAIN_STOP: IntCounterVec = register_int_counter_vec!(
+        "rfstore_io_drain_stop_total",
+        "Why the fair IO worker stopped selecting units for one round.",
+        &["reason"]
+    )
+    .unwrap();
+    pub static ref IO_CHANNEL_ENVELOPES: IntGauge = register_int_gauge!(
+        "rfstore_io_channel_envelopes",
+        "Envelopes waiting in the IO worker channel when a selection round starts."
+    )
+    .unwrap();
+    pub static ref IO_WORKER_IDLE: Counter = register_counter!(
+        "rfstore_io_worker_idle_seconds_total",
+        "Time the fair IO worker spent blocked waiting for work while its queue was empty."
+    )
+    .unwrap();
+    pub static ref IO_BATCH_SELECTION_DURATION: Histogram = register_histogram!(
+        "rfstore_io_batch_selection_seconds",
+        "Time spent draining and selecting units for one physical batch."
+    )
+    .unwrap();
+    pub static ref IO_BATCH_NOTIFY_DURATION: Histogram = register_histogram!(
+        "rfstore_io_batch_notify_seconds",
+        "Time from successful persist return to finishing Ready dispatch, dependency release and transport flush for one batch."
+    )
+    .unwrap();
+    pub static ref IO_MIN_WRITE_OVERSLEEP: Histogram = register_histogram!(
+        "rfstore_io_min_write_oversleep_seconds",
+        "Actual pause beyond the requested min_write_duration for one batch."
+    )
+    .unwrap();
+    pub static ref IO_PERSIST_UNIT_PENDING: HistogramVec = register_histogram_vec!(
+        "tikv_raftstore_io_persist_unit_pending_seconds",
+        "Fair-queue residency of an attributable unit, from enqueue to selection.",
+        &["keyspace_id", "role"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+}
+
 #[inline]
 pub(crate) fn record_txn_file_split_denied(phase: &'static str, lock_count: usize) {
     TXN_FILE_SPLIT_DENIED_REGIONS_TOTAL

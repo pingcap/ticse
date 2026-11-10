@@ -41,6 +41,19 @@ lazy_static! {
         exponential_buckets(0.000025, 2.0, 19).unwrap()
     )
     .unwrap();
+    static ref KEYSPACE_SELECTIONS: IntCounterVec = register_int_counter_vec!(
+        "rfstore_io_fair_keyspace_selections_total",
+        "Sampled fair-queue selection outcomes by keyspace: present, blocked by a fence, or selected.",
+        &["keyspace_id", "outcome"]
+    )
+    .unwrap();
+    static ref KEYSPACE_HEAD_COST: HistogramVec = register_histogram_vec!(
+        "rfstore_io_fair_keyspace_head_cost_bytes",
+        "Sampled charged cost of a keyspace queue head when the selection started.",
+        &["keyspace_id"],
+        exponential_buckets(1024.0, 2.0, 18).unwrap()
+    )
+    .unwrap();
     static ref UNIT_ESTIMATED_BYTES: HistogramVec = register_histogram_vec!(
         "rfstore_io_persist_unit_estimated_bytes",
         "Estimated write-batch bytes per selected persistence unit, before the fairness minimum charge.",
@@ -141,6 +154,8 @@ struct KeyspaceSeries {
     label: String,
     barrier: Option<(IntCounter, IntCounter, Histogram)>,
     io_stage: Option<(Histogram, Histogram)>,
+    // present, blocked by a fence, selected, head cost
+    selection: Option<(IntCounter, IntCounter, IntCounter, Histogram)>,
     last_active: Instant,
 }
 
@@ -149,6 +164,7 @@ impl KeyspaceSeries {
         Self {
             barrier: None,
             io_stage: None,
+            selection: None,
             label,
             last_active: now,
         }
@@ -163,6 +179,12 @@ impl KeyspaceSeries {
         if self.io_stage.is_some() {
             let _ = KEYSPACE_IO_STAGE.remove_label_values(&[&self.label, "queue"]);
             let _ = KEYSPACE_IO_STAGE.remove_label_values(&[&self.label, "persist"]);
+        }
+        if self.selection.is_some() {
+            for outcome in ["present", "blocked", "selected"] {
+                let _ = KEYSPACE_SELECTIONS.remove_label_values(&[&self.label, outcome]);
+            }
+            let _ = KEYSPACE_HEAD_COST.remove_label_values(&[&self.label]);
         }
     }
 }
@@ -209,6 +231,43 @@ impl KeyspaceWriteMetrics {
         } else {
             unblocked.inc_by(entries);
         }
+    }
+
+    /// Records one sampled selection round for a keyspace that had a head.
+    /// `head_cost` is the charge the queue would have applied to that head.
+    pub(super) fn observe_selection(&mut self, keyspace_id: u32, head_cost: u64, blocked: bool) {
+        let series = self.get_series(keyspace_id, Instant::now());
+        let label = &series.label;
+        let (present, fenced, _selected, head_cost_histogram) =
+            series.selection.get_or_insert_with(|| {
+                (
+                    KEYSPACE_SELECTIONS.with_label_values(&[label, "present"]),
+                    KEYSPACE_SELECTIONS.with_label_values(&[label, "blocked"]),
+                    KEYSPACE_SELECTIONS.with_label_values(&[label, "selected"]),
+                    KEYSPACE_HEAD_COST.with_label_values(&[label]),
+                )
+            });
+        present.inc();
+        head_cost_histogram.observe(head_cost as f64);
+        if blocked {
+            fenced.inc();
+        }
+    }
+
+    /// Records that this keyspace won a sampled selection round.
+    pub(super) fn observe_selection_selected(&mut self, keyspace_id: u32) {
+        let series = self.get_series(keyspace_id, Instant::now());
+        let label = &series.label;
+        let (_present, _fenced, selected, _head_cost_histogram) =
+            series.selection.get_or_insert_with(|| {
+                (
+                    KEYSPACE_SELECTIONS.with_label_values(&[label, "present"]),
+                    KEYSPACE_SELECTIONS.with_label_values(&[label, "blocked"]),
+                    KEYSPACE_SELECTIONS.with_label_values(&[label, "selected"]),
+                    KEYSPACE_HEAD_COST.with_label_values(&[label]),
+                )
+            });
+        selected.inc();
     }
 
     pub(super) fn observe_io(
@@ -276,7 +335,7 @@ mod tests {
     use raft_proto::eraftpb::Entry;
     use tikv_util::time::Instant as TikvInstant;
 
-    use super::*;
+    use super::{super::DeliveryTiming, *};
     use crate::store::PersistReady;
 
     #[test]
@@ -301,6 +360,7 @@ mod tests {
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![],
             send_time: TikvInstant::now(),
+            delivery: DeliveryTiming::default(),
         };
         for (peer, context) in [
             (1, ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec()),
@@ -336,6 +396,7 @@ mod tests {
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![],
             send_time: TikvInstant::now(),
+            delivery: DeliveryTiming::default(),
         };
         let marked = ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec();
         for (index, term, context, data) in [

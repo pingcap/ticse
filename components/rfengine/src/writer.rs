@@ -19,7 +19,7 @@ use std::{
 
 use bytes::{Buf, BufMut};
 use file_system::open_direct_file;
-use prometheus::IntCounter;
+use prometheus::{Histogram, IntCounter};
 use tikv_util::{
     error, info,
     mpsc::{Receiver, Sender},
@@ -307,6 +307,32 @@ impl WalWriteByteCounters {
     }
 }
 
+// Bind labels once when creating a writer; flushing only observes durations.
+struct WalWritePhaseMetrics {
+    encode: Histogram,
+    rotation_wait: Histogram,
+    rotation_waits: IntCounter,
+    guard_actual: Histogram,
+    guard_oversleep: Histogram,
+}
+
+impl WalWritePhaseMetrics {
+    fn new(writer_type: WriterType) -> Self {
+        let writer = match writer_type {
+            WriterType::Sync => "sync",
+            WriterType::Async => "async",
+            WriterType::CliMode => "cli",
+        };
+        Self {
+            encode: ENGINE_WAL_ENCODE_DURATION_HISTOGRAM.with_label_values(&[writer]),
+            rotation_wait: ENGINE_WAL_ROTATION_WAIT_DURATION_HISTOGRAM.with_label_values(&[writer]),
+            rotation_waits: ENGINE_WAL_ROTATION_WAIT_COUNTER.with_label_values(&[writer]),
+            guard_actual: ENGINE_WAL_GUARD_ACTUAL_DURATION_HISTOGRAM.with_label_values(&[writer]),
+            guard_oversleep: ENGINE_WAL_GUARD_OVERSLEEP_HISTOGRAM.with_label_values(&[writer]),
+        }
+    }
+}
+
 pub(crate) struct WalWriter {
     pub(crate) dir: PathBuf,
     pub(crate) version: Version,
@@ -318,6 +344,7 @@ pub(crate) struct WalWriter {
     batch_buf: DmaBuffer,
     compression_threshold: usize,
     byte_counters: WalWriteByteCounters,
+    phase_metrics: WalWritePhaseMetrics,
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
@@ -356,6 +383,7 @@ impl WalWriter {
             batch_buf: DmaBuffer::new(INITIAL_BUF_SIZE),
             compression_threshold,
             byte_counters: WalWriteByteCounters::new(writer_type),
+            phase_metrics: WalWritePhaseMetrics::new(writer_type),
             file_off: 0,
             compacted_epoch,
             writer_type,
@@ -432,6 +460,7 @@ impl WalWriter {
     }
 
     pub(crate) fn flush(&mut self, request_rotate: bool) -> Result<(u32, u64, bool)> {
+        let encode_started = Instant::now();
         let uncompressed_len = self.batch_buf.len();
         self.compress_batch();
         let batch = self.buf.as_mut();
@@ -445,17 +474,27 @@ impl WalWriter {
         // An empty batch header is added after each new batch to differentiate the old
         // record.
         write_eof(&mut self.buf);
+        self.phase_metrics
+            .encode
+            .observe(encode_started.saturating_elapsed().as_secs_f64());
 
         let mut rotated = false;
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
         let mut throttle_sleep = Duration::ZERO;
         if self.should_rotate(request_rotate) {
+            let rotation_wait_started = Instant::now();
             while !self.safe_to_rotate() {
                 let throttle_once_duration = Duration::from_secs(1);
                 std::thread::sleep(throttle_once_duration);
                 throttle_sleep += throttle_once_duration;
                 warn!("epoch {} is not safe to rotate", self.epoch_id);
+            }
+            if !throttle_sleep.is_zero() {
+                self.phase_metrics.rotation_waits.inc();
+                self.phase_metrics
+                    .rotation_wait
+                    .observe(rotation_wait_started.saturating_elapsed().as_secs_f64());
             }
             if !throttle_sleep.is_zero() {
                 RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(throttle_sleep.as_secs_f64());
@@ -467,7 +506,15 @@ impl WalWriter {
         }
         if let Some(duration) = self.need_throttle() {
             RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
+            let guard_started = Instant::now();
             std::thread::sleep(duration);
+            let guard_actual = guard_started.saturating_elapsed();
+            self.phase_metrics
+                .guard_actual
+                .observe(guard_actual.as_secs_f64());
+            self.phase_metrics
+                .guard_oversleep
+                .observe(guard_actual.saturating_sub(duration).as_secs_f64());
             throttle_sleep += duration;
         }
         if throttle_sleep > Duration::ZERO {

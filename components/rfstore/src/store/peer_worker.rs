@@ -52,9 +52,12 @@ use super::{recovery_dependency::DependencyRelease, *};
 use crate::{
     RaftRouter,
     store::metrics::{
-        COLD_LEADER_PROBE_PENDING_COUNT, IO_FAIR_ACTIVE_KEYSPACES, IO_FAIR_BARRIERS,
-        IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS, IO_PERSIST_BATCH_DURATION,
-        IO_PERSIST_UNIT_DURATION, IO_PERSIST_UNIT_EVENTS, STORE_PROC_MSGS_DURATION_HISTOGRAM,
+        COLD_LEADER_PROBE_PENDING_COUNT, IO_BATCH_NOTIFY_DURATION, IO_BATCH_SELECTION_DURATION,
+        IO_CHANNEL_ENVELOPES, IO_DELIVERY_STAGE_DURATION, IO_DRAIN_STOP, IO_FAIR_ACTIVE_KEYSPACES,
+        IO_FAIR_BARRIERS, IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS, IO_MIN_WRITE_OVERSLEEP,
+        IO_PENDING_LIMIT_HITS, IO_PENDING_UNITS_AT_SELECTION, IO_PERSIST_BATCH_DURATION,
+        IO_PERSIST_UNIT_DURATION, IO_PERSIST_UNIT_EVENTS, IO_PERSIST_UNIT_PENDING, IO_SEND_BLOCKED,
+        IO_SEND_CALL_DURATION, IO_WORKER_IDLE, STORE_PROC_MSGS_DURATION_HISTOGRAM,
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
@@ -928,6 +931,25 @@ impl RaftAuxWorker {
 /// independently schedulable work from an unclassified raw write batch.
 pub(crate) struct PersistUnits(Vec<PersistUnit>);
 
+/// Observation-only delivery timestamps for one persistence unit.
+///
+/// `sent_at` is recorded immediately before the producer send call, so the
+/// handoff stage covers the blocking send, channel residency and receive. It is
+/// deliberately not the receiver's start time. A stage is published only when
+/// every timestamp it needs exists, which keeps synthetic test units silent.
+#[derive(Clone, Copy, Default)]
+struct DeliveryTiming {
+    /// Envelope construction to the finished unit split.
+    ///
+    /// Measured on the producer clock (`send_time`) to avoid mixing clock
+    /// domains; the remaining stages use this thread's monotonic clock.
+    prepare: Option<Duration>,
+    /// Immediately before the producer sends the containing envelope.
+    sent_at: Option<StdInstant>,
+    /// The unit has been pushed into the fair or FIFO queue.
+    enqueued_at: Option<StdInstant>,
+}
+
 /// One scheduling unit; a missing owner marks an indivisible ordering barrier.
 struct PersistUnit {
     barrier_reason: Option<BarrierReason>,
@@ -938,6 +960,8 @@ struct PersistUnit {
     remove_dependents: Vec<DependencyRelease>,
     raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     send_time: Instant,
+    // Observation only; never read by scheduling or admission.
+    delivery: DeliveryTiming,
     // Set only when an observed ordinary unit is selected for a batch.
     io_sample: Option<PersistUnitIoSample>,
 }
@@ -948,10 +972,20 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     }
     let batch = mem::take(&mut ctx.persist);
     ctx.global.engines.raft.apply(&batch);
-    let units = build_persist_units(batch, ctx.cfg.io_worker_keyspace_fairness);
+    let mut units = build_persist_units(batch, ctx.cfg.io_worker_keyspace_fairness);
+    let sent_at = StdInstant::now();
+    for unit in &mut units.0 {
+        unit.delivery.sent_at = Some(sent_at);
+    }
+    let send_started = StdInstant::now();
     io_sender
         .send(Some(IoWorkerTask::PersistUnits(units)))
         .unwrap();
+    let send_call = send_started.saturating_elapsed();
+    IO_SEND_CALL_DURATION.observe(send_call.as_secs_f64());
+    if send_call >= Duration::from_millis(1) {
+        IO_SEND_BLOCKED.inc();
+    }
 }
 
 /// Consume all writes and notifications together. A producer cannot recover a
@@ -968,12 +1002,16 @@ fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUn
         remove_dependents: parts.remove_dependents,
         raft_wb_entry_trackers: parts.raft_wb_entry_trackers,
         send_time: Instant::now(),
+        delivery: DeliveryTiming::default(),
     };
-    PersistUnits(build_envelope_units(
-        original,
-        fairness_enabled,
-        parts.barrier,
-    ))
+    let send_time = original.send_time;
+    let mut units = build_envelope_units(original, fairness_enabled, parts.barrier);
+    // The split cost, identical for every unit of one envelope.
+    let prepare = send_time.saturating_elapsed();
+    for unit in &mut units {
+        unit.delivery.prepare = Some(prepare);
+    }
+    PersistUnits(units)
 }
 
 /// Split an envelope only when all of these conditions hold:
@@ -1038,6 +1076,7 @@ fn try_split_peer_persist_units(
                     remove_dependents: vec![],
                     raft_wb_entry_trackers: Vec::with_capacity(1),
                     send_time: original.send_time,
+                    delivery: DeliveryTiming::default(),
                 });
             }
         }
@@ -1095,6 +1134,7 @@ fn try_split_peer_persist_units(
                     remove_dependents: vec![],
                     raft_wb_entry_trackers: vec![],
                     send_time: original.send_time,
+                    delivery: DeliveryTiming::default(),
                 });
             }
         }
@@ -1392,6 +1432,23 @@ impl<T> ThroughputFairQueue<T> {
             .filter(|queue| !queue.tasks.is_empty())
             .count()
     }
+
+    /// Sampled diagnostic: each keyspace head, its charged cost and whether a
+    /// pending fence keeps it out of this selection.
+    fn selection_state(&self) -> Vec<(u32, u64, bool)> {
+        let barrier_sequence = self.barrier_sequence();
+        self.keyspaces
+            .iter()
+            .filter_map(|(&keyspace_id, queue)| {
+                let task = queue.tasks.front()?;
+                Some((
+                    keyspace_id,
+                    task.cost.max(self.min_cost),
+                    task.sequence >= barrier_sequence,
+                ))
+            })
+            .collect()
+    }
 }
 
 enum PersistQueue {
@@ -1446,6 +1503,13 @@ impl PersistQueue {
     fn is_fair(&self) -> bool {
         matches!(self, Self::Fair(_))
     }
+
+    fn selection_state(&self) -> Vec<(u32, u64, bool)> {
+        match self {
+            Self::Fifo(_) => Vec::new(),
+            Self::Fair(queue) => queue.selection_state(),
+        }
+    }
 }
 
 // A nonempty per-peer unit is attributable only when its Readies agree on
@@ -1471,6 +1535,7 @@ struct IoPersistUnitMetrics {
     submitted: IntCounter,
     selected: IntCounter,
     persisted: IntCounter,
+    pending: Histogram,
     durations: [[Histogram; 3]; 2],
 }
 
@@ -1483,6 +1548,7 @@ impl IoPersistUnitMetrics {
             submitted: events("submitted"),
             selected: events("selected"),
             persisted: events("persisted"),
+            pending: IO_PERSIST_UNIT_PENDING.with_label_values(&[&keyspace, role]),
             durations: ["queue_wait", "selected_to_persisted"].map(|dominant| {
                 ["queue_wait", "selected_to_persisted", "submit_to_persisted"].map(|stage| {
                     IO_PERSIST_UNIT_DURATION.with_label_values(&[&keyspace, role, stage, dominant])
@@ -1606,12 +1672,24 @@ impl IoWorker {
     ) -> usize {
         let queue_wait = io_task.send_time.saturating_elapsed();
         self.metrics.task_wait.observe(duration_to_sec(queue_wait));
+        let pending_wait = io_task
+            .delivery
+            .enqueued_at
+            .map(|enqueued_at| enqueued_at.saturating_elapsed());
+        if let Some(pending) = pending_wait {
+            IO_DELIVERY_STAGE_DURATION
+                .with_label_values(&["pending"])
+                .observe(pending.as_secs_f64());
+        }
         if matches!(kind, PersistKind::Fair)
             && !self.unit_metrics.is_empty()
             && let Some((keyspace_id, role)) = persist_unit_metric_key(&io_task)
             && let Some(metrics) = self.unit_metrics.get(&(keyspace_id, role))
         {
             metrics.selected.inc();
+            if let Some(pending) = pending_wait {
+                metrics.pending.observe(pending.as_secs_f64());
+            }
             io_task.io_sample = Some(PersistUnitIoSample {
                 keyspace_id,
                 role,
@@ -1702,7 +1780,10 @@ impl IoWorker {
         let mut stopping = false;
         loop {
             if self.pending.len() == 0 && !stopping {
-                match self.receiver.recv() {
+                let idle_started = StdInstant::now();
+                let received = self.receiver.recv();
+                IO_WORKER_IDLE.inc_by(idle_started.saturating_elapsed().as_secs_f64());
+                match received {
                     Ok(Some(task)) => self.enqueue(task),
                     Ok(None) | Err(_) => stopping = true,
                 }
@@ -1738,6 +1819,25 @@ impl IoWorker {
                 continue;
             }
 
+            let selection_started = StdInstant::now();
+            IO_CHANNEL_ENVELOPES.set(self.receiver.len() as i64);
+            IO_PENDING_UNITS_AT_SELECTION
+                .with_label_values(&["before"])
+                .observe(self.pending.len() as f64);
+            if self.pending.len() >= self.pending_limit {
+                IO_PENDING_LIMIT_HITS.inc();
+            }
+            // One batch in `IO_STAGE_SAMPLE_INTERVAL` records the queue heads
+            // that were present, fenced, or selected. The sample never changes
+            // the winner.
+            let sample_heads = self.batch_seq.is_multiple_of(IO_STAGE_SAMPLE_INTERVAL);
+            if sample_heads {
+                let heads = self.pending.selection_state();
+                for (keyspace_id, head_cost, blocked) in heads {
+                    self.keyspace_write_metrics
+                        .observe_selection(keyspace_id, head_cost, blocked);
+                }
+            }
             let mut tasks = Vec::new();
             let mut total_estimated_size = 0;
             let mut batch_started = false;
@@ -1768,6 +1868,10 @@ impl IoWorker {
                     PersistKind::Barrier
                 } else {
                     self.keyspace_write_metrics.observe(&unit, barrier_wait);
+                    if sample_heads && let Some(keyspace_id) = unit.keyspace_id {
+                        self.keyspace_write_metrics
+                            .observe_selection_selected(keyspace_id);
+                    }
                     PersistKind::Fair
                 };
                 total_estimated_size += self.handle_io_task(unit, &mut tasks, kind);
@@ -1787,6 +1891,23 @@ impl IoWorker {
             } else {
                 PersistKind::Fair
             };
+            IO_BATCH_SELECTION_DURATION
+                .observe(selection_started.saturating_elapsed().as_secs_f64());
+            IO_PENDING_UNITS_AT_SELECTION
+                .with_label_values(&["after"])
+                .observe(self.pending.len() as f64);
+            let stop_reason = if ends_at_barrier {
+                "barrier"
+            } else if self.pending.len() >= self.pending_limit {
+                "pending_limit"
+            } else if total_estimated_size >= self.max_batch_size {
+                "batch_size"
+            } else if self.pending.len() == 0 {
+                "queue_empty"
+            } else {
+                "no_selectable_unit"
+            };
+            IO_DRAIN_STOP.with_label_values(&[stop_reason]).inc();
             self.handle_tasks(tasks, total_estimated_size, kind, selected);
             if ends_at_barrier {
                 self.pending.finish_barrier();
@@ -1797,7 +1918,19 @@ impl IoWorker {
     fn enqueue(&mut self, task: IoWorkerTask) {
         match task {
             IoWorkerTask::PersistUnits(units) => {
-                for unit in units.0 {
+                for mut unit in units.0 {
+                    let received_at = StdInstant::now();
+                    if let Some(prepare) = unit.delivery.prepare {
+                        IO_DELIVERY_STAGE_DURATION
+                            .with_label_values(&["prepare"])
+                            .observe(prepare.as_secs_f64());
+                    }
+                    if let Some(sent_at) = unit.delivery.sent_at {
+                        IO_DELIVERY_STAGE_DURATION
+                            .with_label_values(&["handoff"])
+                            .observe(received_at.saturating_duration_since(sent_at).as_secs_f64());
+                    }
+                    unit.delivery.enqueued_at = Some(received_at);
                     let key = if self.unit_metrics.is_empty() {
                         None
                     } else {
@@ -1932,6 +2065,7 @@ impl IoWorker {
             STORE_WRITE_RAFTDB_DURATION_HISTOGRAM.observe(duration_to_sec(write_raft_db_dur));
             STORE_WRITE_TRIGGER_SIZE_HISTOGRAM.observe(write_size as f64);
         }
+        let notify_started = StdInstant::now();
         if !self.sampled_readies.is_empty() {
             let persisted = after_write.saturating_duration_since(timer).as_secs_f64();
             for (keyspace_id, queued) in self.sampled_readies.drain(..) {
@@ -1990,11 +2124,15 @@ impl IoWorker {
         if self.trans.need_flush() {
             self.trans.flush();
         }
+        IO_BATCH_NOTIFY_DURATION.observe(notify_started.saturating_elapsed().as_secs_f64());
         let end_time = StdInstant::now();
         let handle_time = end_time.saturating_duration_since(timer);
         if self.min_write_duration > handle_time {
             let duration = self.min_write_duration - handle_time;
+            let pause_started = StdInstant::now();
             std::thread::sleep(duration);
+            let paused = pause_started.saturating_elapsed();
+            IO_MIN_WRITE_OVERSLEEP.observe(paused.saturating_sub(duration).as_secs_f64());
             STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         }
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
@@ -3024,6 +3162,7 @@ mod tests {
                     remove_dependents: vec![],
                     raft_wb_entry_trackers: trackers,
                     send_time: Instant::now(),
+                    delivery: DeliveryTiming::default(),
                 },
                 true,
                 None,
@@ -3803,6 +3942,7 @@ mod tests {
                 .map(|len| vec![TimeTracker::default(); len])
                 .collect(),
             send_time: Instant::now(),
+            delivery: DeliveryTiming::default(),
         }
     }
 
@@ -3865,6 +4005,7 @@ mod tests {
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![vec![]],
             send_time: Instant::now(),
+            delivery: DeliveryTiming::default(),
             io_sample: None,
         };
         assert_eq!(
@@ -4163,6 +4304,7 @@ mod tests {
                 remove_dependents: vec![],
                 raft_wb_entry_trackers: vec![],
                 send_time: Instant::now(),
+                delivery: DeliveryTiming::default(),
             };
             let keyspace_id = batch_keyspace.unwrap_or_default();
             original
@@ -4288,6 +4430,7 @@ mod tests {
                 remove_dependents: vec![],
                 raft_wb_entry_trackers: vec![vec![], vec![]],
                 send_time: Instant::now(),
+                delivery: DeliveryTiming::default(),
             },
             true,
             None,
@@ -4343,6 +4486,7 @@ mod tests {
                     remove_dependents: remove_dependents.clone(),
                     raft_wb_entry_trackers: vec![],
                     send_time: Instant::now(),
+                    delivery: DeliveryTiming::default(),
                 },
                 true,
                 explicit_barrier.then_some(BarrierReason::UnclassifiedWrite),

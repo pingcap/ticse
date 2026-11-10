@@ -468,7 +468,10 @@ impl RfEngineCore {
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now();
         let wb = Arc::new(wb.into_vector());
+        let lock_started = Instant::now();
         let mut writer = self.writer.lock().unwrap();
+        ENGINE_PERSIST_WRITER_LOCK_HISTOGRAM
+            .observe(lock_started.saturating_elapsed().as_secs_f64());
         let old_file_off = writer.get_file_off();
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
         let last_rotation_gap =
