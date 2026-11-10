@@ -178,8 +178,8 @@ Key categories and why they exist:
   - Each subsystem has its own config block.
 
 Dynamic reloading:
-- Native BR configuration and managed Raft-group backup policies are reloaded
-  by the background worker.
+- Native BR configuration is reloaded by the background worker. Raft-group
+  backup intervals come from PD's `WatchKeyspaces` stream.
 - Security config and the startup-resolved master key are not hot-reloaded.
 - Other config fields require restart to take effect.
 
@@ -815,14 +815,15 @@ model: cluster backup requests are routed to one designated cloud worker. Its
 `BackupWorker` owns periodic and instant backups, including instant requests
 made while a client temporarily enables DFS workers.
 
-[Raft-group backup policies](src/raft_group_backup.rs) define ownership of
-keyspaces on one designated worker. A zero interval means managed and disabled;
-removal relinquishes ownership and cancels future backups without changing TiKV
-mode. Startup and configuration diffs enqueue work, with per-keyspace
-serialization and bounded concurrency. Positive interval changes only reschedule
-backups. This deliberately provides no full reconciliation: unchanged policies
-do not repair out-of-band TiKV mode changes. Failed requests retry with backoff;
-backup execution reuses the existing worker's batching and timestamp ordering.
+[Raft-group backup scheduling](src/raft_group_backup/mod.rs) consumes the
+[backup config cache](../rfstore/src/store/raft_group_backup/policy.rs), which
+subscribes to PD's `WatchKeyspaces`. A positive `raft_group_backup_interval` string enables
+export and periodic backup; zero or absence disables both. The designated backup
+worker enables the startup-only `native-br.raft-group-backup-enabled` setting
+(default false) and schedules from that view without issuing Region control requests.
+Changes preserve per-keyspace request serialization and GC renewal deadlines;
+removal drains in-flight work before releasing protection. Backup execution
+reuses the existing worker's batching and timestamp ordering.
 GC protection uses a separate per-keyspace service barrier through
 [native_br's shared GC operations](../native_br/src/gc.rs). The controller owns
 renewal timing and barrier lifetime.
@@ -830,7 +831,7 @@ It renews while idle, waiting for admission, or executing requests, so failed
 backups retain the previous recovery boundary. Only successful manifest
 publication permits advancing the barrier to that backup's timestamp. Policy
 removal waits for in-flight work before releasing the barrier; a zero interval
-releases it after export has been disabled. Process shutdown leaves the TTL in
+follows the same removal path. Process shutdown leaves the TTL in
 place for a successor to reclaim. An outage longer than the TTL can break
 continuity; renewal failures must remain visible rather than silently adopting
 a newer boundary.
@@ -976,11 +977,10 @@ Rationale:
 Optional features:
 - Object cache for frequently accessed restore objects.
 - Throughput limiter for rate-limiting restore IO.
-- PD metadata watch cache for periodic native BR backup, which is disabled by
-  default and falls back to etcd scans when the cache is not proven current.
+- Native BR's optional PD metadata watcher supplies backup snapshots and falls
+  back to etcd scans. Backup scheduling independently consumes `WatchKeyspaces`.
 
-Both are configured via `native_br` config.
-They are optional and disabled by default.
+Object caching and throughput limiting are optional `native_br` settings.
 
 ### TTL cleanup
 

@@ -27,7 +27,6 @@ use native_br::{
     backup_worker::BackupWorker,
     common::get_all_incremental_backups,
     online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
-    raft_group_backup::{RaftGroupBackupClient, RaftGroupBackupClientConfig},
     restore, restore_keyspace,
     restore_keyspace::{
         ObjectCache, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
@@ -1308,6 +1307,9 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    /// Startup-only role switch for the designated automatic Raft-group backup
+    /// worker.
+    pub raft_group_backup_enabled: bool,
     /// Interval for gathering backup requests as a batch.
     pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
@@ -1368,6 +1370,7 @@ impl Default for NativeBrConfig {
                 restore::DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            raft_group_backup_enabled: false,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
@@ -1403,7 +1406,7 @@ impl NativeBrConfig {
 pub(crate) struct NativeBrManager {
     pub context: Arc<BrContext>,
     pub config: RwLock<Config>,
-    raft_group_backup: RaftGroupBackupController,
+    _raft_group_backup: Option<RaftGroupBackupController>,
 }
 
 impl NativeBrManager {
@@ -1422,16 +1425,19 @@ impl NativeBrManager {
             config.native_br.backup_interval.0,
             config.native_br.backup_batch_interval.0,
         );
-        let raft_group_backup = RaftGroupBackupController::new(
-            runtime.handle(),
-            RaftGroupBackupClient::new(pd_client.clone(), RaftGroupBackupClientConfig::default())
-                .expect("create Raft-group backup client"),
-            pd_client.clone(),
-            backup_worker.handle(),
-        );
-        raft_group_backup
-            .update(&config.raft_group_backup)
-            .expect("invalid Raft-group backup config");
+        let raft_group_backup = config.native_br.raft_group_backup_enabled.then(|| {
+            RaftGroupBackupController::new(
+                runtime.handle(),
+                pd_client.clone(),
+                backup_worker.handle(),
+                Arc::new(
+                    rfstore::store::raft_group_backup::policy::BackupPolicy::new(
+                        runtime.handle(),
+                        pd_client.clone(),
+                    ),
+                ),
+            )
+        });
         let restore_concurrency = cmp::max(
             (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
             2,
@@ -1486,15 +1492,16 @@ impl NativeBrManager {
         Self {
             context: Arc::new(context),
             config: RwLock::new(config),
-            raft_group_backup,
+            _raft_group_backup: raft_group_backup,
         }
     }
 
     pub(crate) fn update_config(&self, config: Config) -> std::result::Result<(), String> {
-        self.raft_group_backup.update(&config.raft_group_backup)?;
         let mut ori_config = self.config.write().unwrap();
-        ori_config.raft_group_backup = config.raft_group_backup;
         let config = config.native_br;
+        if ori_config.native_br.raft_group_backup_enabled != config.raft_group_backup_enabled {
+            return Err("native-br.raft-group-backup-enabled requires restart".to_owned());
+        }
         if ori_config.native_br != config {
             info!(
                 "Update native br config from {:?} to {:?}",

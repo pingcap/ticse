@@ -255,6 +255,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
                     keyspace_id,
                     cluster.get_pd_client(),
                     runtime.block_on(cluster.new_keyspace_client()),
+                    cluster.backup_policy_waiter(),
                     restore_config.clone(),
                     keyspace_manager.clone(),
                     s3fs.clone(),

@@ -8,6 +8,7 @@ mod test_cold_region;
 mod test_columnar;
 mod test_drop_table;
 mod test_jepsen;
+mod test_keyspace_watch;
 mod test_load_data;
 mod test_native_br;
 mod test_pd_meta_watch_cache;

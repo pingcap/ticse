@@ -6,7 +6,6 @@ use kvenginepb::ChangeSet;
 use raft_proto::eraftpb;
 
 use super::{ApplyContext, CustomRaftLog, is_property_change_set};
-use crate::store::raft_group_backup::exporting;
 
 pub(super) fn prepare_txn_file_ref(
     kv: &Engine,
@@ -30,7 +29,6 @@ pub(super) fn recover_change_set(
     meta_pack_reader: Option<&kvengine::table::tiny_meta::MetaPackReader>,
 ) -> kvengine::Result<ChangeSet> {
     let mut change_set = custom.get_change_set().unwrap();
-    exporting::prepare_export_control(&mut change_set, meta, entry.index);
     // Change sets that only set property are applied synchronously by
     // exec_custom_log, other change sets are applied asynchronously.
     if !is_property_change_set(&change_set) {

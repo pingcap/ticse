@@ -56,7 +56,6 @@ pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
 use pd_client::{PdClient, keyspace::init_keyspace_manager};
 use prometheus::labels;
-use raft_group_backup::RaftGroupBackup;
 use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
 #[cfg(feature = "testexport")]
 pub use schema_manager::get_keyspace_stats_from_store;
@@ -1099,10 +1098,6 @@ pub struct Config {
     /// default because each active worker/keyspace pair adds histogram series.
     pub coprocessor_keyspace_metrics: bool,
 
-    /// Keyspaces managed by this worker. Removal relinquishes management;
-    /// a zero interval keeps the keyspace managed with export disabled.
-    pub raft_group_backup: Vec<RaftGroupBackup>,
-
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1153,7 +1148,6 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
-            raft_group_backup: Vec::new(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
             cop_block_size: ReadableSize::kb(32),
@@ -1248,7 +1242,6 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        RaftGroupBackup::intervals(&self.raft_group_backup)?;
         coprocessor_pool::pool_config(
             self.coprocessor_fairness,
             1,

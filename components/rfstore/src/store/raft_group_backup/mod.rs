@@ -5,6 +5,7 @@
 
 pub mod exporting;
 pub mod format;
+pub mod policy;
 pub mod replay;
 
 #[cfg(any(test, feature = "testexport"))]

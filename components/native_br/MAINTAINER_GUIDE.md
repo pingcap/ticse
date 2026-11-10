@@ -512,7 +512,7 @@ covers Region snapshots, committed-log publication, and the shared restore
 pipeline. Architectural requirements for the replay/restore boundary:
 
 - Callers coordinate Raft-group backup directly through `native_br`, independently
-  of cloud-worker HTTP tasks. [The client](src/raft_group_backup/client.rs) owns
+  of cloud-worker HTTP tasks. [The client](src/raft_group_backup/client/mod.rs) owns
   authentication and request policy; `BackupWorker` retains batching and
   timestamp ordering. Manifests record `safe_ts` from the effective PD GC state
   after Region capture, so they promise only history retained throughout capture.
@@ -559,7 +559,7 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   durable metadata. Already-covered snapshot indexes are successful no-ops.
   Forced generation preserves existing manifests and replay tails, without
   forcing a data flush.
-  Stopped export requires an explicit mode change.
+  Export eligibility comes from PD keyspace policy; backup requests preserve it.
 - Region identity belongs beside the group-scoped export state. Restore must
   validate the selected snapshot against that identity before replay. Snapshot
   ordering and replay boundaries follow the

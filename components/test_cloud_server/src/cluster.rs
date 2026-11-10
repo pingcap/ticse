@@ -100,6 +100,8 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
+    backup_policies:
+        Arc<DashMap<u16, Arc<rfstore::store::raft_group_backup::policy::BackupPolicy>>>,
     tmp_dir: TempDir,
     env: Arc<Environment>,
     pd_client: Arc<dyn PdClientExt>,
@@ -157,6 +159,7 @@ impl ServerCluster {
         let nodes_count = nodes.len();
         let mut cluster = Self {
             servers: HashMap::new(),
+            backup_policies: Arc::new(DashMap::new()),
             tmp_dir,
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client,
@@ -273,6 +276,8 @@ impl ServerCluster {
         if let Some(ref mut hook) = self.before_run_server {
             hook(node_id, &mut server)
         }
+        self.backup_policies
+            .insert(node_id, server.backup_policy().clone());
         server.run();
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
@@ -306,6 +311,29 @@ impl ServerCluster {
         self.pd.test_client().unwrap_or_else(|| {
             panic!("cluster is not created with TestPdClient");
         })
+    }
+
+    /// Returns a test barrier that tracks live stores across restarts.
+    pub fn backup_policy_waiter(&self) -> Arc<dyn Fn(u32, bool) + Send + Sync> {
+        let policies = self.backup_policies.clone();
+        Arc::new(move |keyspace, enabled| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !policies
+                .iter()
+                .all(|policy| policy.value().export_enabled(keyspace) == enabled)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "backup policy was not applied to every store"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    /// Waits for all live stores to apply a backup policy change.
+    pub fn wait_backup_policy(&self, keyspace: u32, enabled: bool) {
+        self.backup_policy_waiter()(keyspace, enabled);
     }
 
     pub fn get_pure_pd_client(&self) -> Arc<dyn PdClient> {
@@ -377,6 +405,7 @@ impl ServerCluster {
     // Stop node without flush rfengine dfs worker if force is true. Used to cover
     // the case wal chunk recovery.
     pub fn stop_node_force(&mut self, node_id: u16, force: bool) {
+        self.backup_policies.remove(&node_id);
         if let Some(node) = self.servers.remove(&node_id) {
             let store_id = node.get_store_id();
             info!("node stopping"; "node" => node_id, "store" => store_id, "force" => force);
@@ -786,6 +815,7 @@ impl ServerCluster {
     ) -> ClusterDataStats {
         let mut stats = ClusterDataStats::default();
         for server in self.servers.values() {
+            let backup_policy = server.backup_policy();
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
             let all_shard_stats = kv_engine.get_all_shard_stats_ext(skip_shards);
@@ -803,7 +833,10 @@ impl ServerCluster {
                     continue;
                 };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
-                if exporting::Control::load(&raft, peer_id).is_running() {
+                if kv_engine
+                    .get_shard(shard_id)
+                    .is_some_and(|shard| exporting::is_export_enabled(&shard.range, backup_policy))
+                {
                     let export_fence =
                         exporting::load_ready_export_state(&raft, peer_id, truncated_idx)
                             .map_or(truncated_idx, |state| state.exported_index);

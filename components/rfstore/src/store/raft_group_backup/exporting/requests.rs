@@ -3,18 +3,15 @@
 use std::collections::{HashMap, HashSet};
 
 use futures::channel::oneshot;
-use kvproto::{errorpb, metapb, raft_serverpb::RegionLocalState};
+use kvproto::metapb;
 use raftstore::RegionInfoAccessor;
 use serde::{Deserialize, Serialize};
 use tikv_util::box_err;
 
-use super::{
-    control::{Control, EXPORT_CONTROL_KEY, Mode},
-    state::load_export_state,
-};
+use super::state::load_export_state;
 use crate::{
     Error, RaftRouter, RaftStoreRouter, Result,
-    store::{Callback, CasualMessage, StoreMsg, peer_storage::load_last_peer_state},
+    store::{CasualMessage, StoreMsg},
 };
 
 /// One locally selected Region and range version submitted to a Peer.
@@ -43,7 +40,7 @@ impl BackupRegion {
     }
 }
 
-/// Store-side backup or export-control request over encoded, half-open ranges.
+/// Store-side backup request over encoded, half-open ranges.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RangeRequest {
     /// PD cluster ID expected by the Store.
@@ -51,8 +48,7 @@ pub struct RangeRequest {
     /// Ordered, disjoint ranges. Empty start/end keys denote negative/positive
     /// infinity, respectively.
     pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
-    /// Backup requests refresh the initial snapshot from current durable
-    /// metadata. Export-control requests ignore this option.
+    /// Refreshes the initial snapshot from current durable metadata.
     #[serde(default)]
     pub force_generate_initial_snapshot: bool,
 }
@@ -131,36 +127,6 @@ impl BackupTarget {
         export.set_state(state);
         Ok(export)
     }
-}
-
-pub(super) fn matching_peer(
-    raft: &rfengine::RfEngine,
-    region_peers: &std::collections::HashMap<u64, u64>,
-    requested: &BackupRegion,
-) -> Result<(u64, RegionLocalState)> {
-    let peer_id = *region_peers
-        .get(&requested.region_id)
-        .ok_or_else(|| Error::RegionNotFound(requested.region_id, None))?;
-    let region_state = load_last_peer_state(raft, peer_id)
-        .ok_or_else(|| Error::RegionNotInitialized(requested.region_id))?;
-    if region_state.state != kvproto::raft_serverpb::PeerState::Normal {
-        return Err(Error::RegionNotFound(requested.region_id, None));
-    }
-    let region = region_state.get_region();
-    if !requested.matches(region) {
-        return Err(Error::EpochNotMatch(
-            format!(
-                "requested {requested:?}, current region {} epoch {}",
-                region.id,
-                region.get_region_epoch().version
-            ),
-            vec![region.clone()],
-        ));
-    }
-    if !region.peers.iter().any(|peer| peer.id == peer_id) {
-        return Err(Error::RegionNotFound(region.id, None));
-    }
-    Ok((peer_id, region_state))
 }
 
 enum PreparedBackup {
@@ -255,57 +221,6 @@ pub async fn collect_export_states(
             (region_id, result)
         })
         .collect()
-}
-
-/// Proposes control changes in parallel and waits for each local Raft apply.
-/// Success acknowledges the command, independent of later state changes.
-pub async fn set_export_enabled(
-    raft: &rfengine::RfEngine,
-    router: RaftRouter,
-    regions: &[BackupRegion],
-    enabled: bool,
-) -> Vec<(u64, std::result::Result<(), errorpb::Error>)> {
-    let region_peers = raft.get_region_peer_map();
-    futures::future::join_all(regions.iter().map(|requested| {
-        let region_peers = &region_peers;
-        let router = router.clone();
-        async move {
-            let result = async move {
-                let (_, state) = matching_peer(raft, region_peers, requested)?;
-                let mut cs = kvengine::new_change_set(requested.region_id, requested.epoch_version);
-                cs.set_property_key(EXPORT_CONTROL_KEY.to_owned());
-                cs.set_property_value(
-                    Control {
-                        current: if enabled {
-                            Mode::Running
-                        } else {
-                            Mode::default()
-                        },
-                    }
-                    .encode(),
-                );
-                let (completion, future) = oneshot::channel();
-                router.send_store_msg(StoreMsg::ProposeEngineChangeSet {
-                    region_id: requested.region_id,
-                    cs,
-                    expected_region_epoch: Some(state.get_region().get_region_epoch().clone()),
-                    callback: Callback::write(Box::new(move |response| {
-                        let _ = completion.send(response.response);
-                    })),
-                });
-                let mut response = future.await.map_err(|err| {
-                    errorpb::Error::from(crate::Error::Other(tikv_util::box_err!(err)))
-                })?;
-                if response.get_header().has_error() {
-                    return Err(response.mut_header().take_error());
-                }
-                Ok(())
-            }
-            .await;
-            (requested.region_id, result)
-        }
-    }))
-    .await
 }
 
 #[cfg(test)]

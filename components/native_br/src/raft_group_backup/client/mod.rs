@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Store backup and export-control operations.
+//! Store backup operations.
 
 use std::{sync::Arc, time::Duration};
 
@@ -53,7 +53,7 @@ impl Default for RaftGroupBackupClientConfig {
     }
 }
 
-/// Requests Raft-group backup and export control directly from the cluster.
+/// Captures Raft-group backup checkpoints directly from the cluster.
 /// Reuses one authenticated HTTP client across operations and retry rounds.
 pub struct RaftGroupBackupClient {
     pd_client: Arc<dyn PdClient>,
@@ -121,23 +121,6 @@ impl RaftGroupBackupClient {
             "path" => &backup_key, "takes" => ?begin.saturating_elapsed());
         Ok(backup_key)
     }
-
-    /// Enables or disables export and waits for Raft apply across the keyspace.
-    /// Returns Region IDs in range order. A timeout may leave partial changes;
-    /// repeated requests are safe.
-    pub async fn set_export_enabled(&self, keyspace_id: u32, enabled: bool) -> Result<Vec<u64>> {
-        let operation = if enabled {
-            ControlOperation::Enable
-        } else {
-            ControlOperation::Disable
-        };
-        Ok(self
-            .request_keyspace(keyspace_id, &operation)
-            .await?
-            .into_iter()
-            .map(|(region, ())| region.id)
-            .collect())
-    }
 }
 
 struct BackupOperation {
@@ -201,61 +184,6 @@ impl RangeOperation for BackupOperation {
                 region.end_key = export.end_key.clone();
                 (region, export)
             })
-            .collect())
-    }
-}
-
-enum ControlOperation {
-    Enable,
-    Disable,
-}
-
-#[async_trait]
-impl RangeOperation for ControlOperation {
-    type Output = ();
-    async fn request_batch(
-        &self,
-        context: &RaftGroupBackupClient,
-        store: &Store,
-        ranges: &[(Vec<u8>, Vec<u8>)],
-    ) -> Result<Vec<(metapb::Region, ())>> {
-        let (operation, path) = match self {
-            Self::Enable => ("enable", "/raft-group-backup/enable"),
-            Self::Disable => ("disable", "/raft-group-backup/disable"),
-        };
-        let response = async {
-            let body = context.request_store(store, path, ranges, false).await?;
-            let results =
-                serde_json::from_slice::<Vec<(u64, std::result::Result<Vec<u8>, Vec<u8>>)>>(&body)
-                    .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
-            results
-                .into_iter()
-                .map(|(id, result)| {
-                    Ok((
-                        id,
-                        match result {
-                            Ok(bytes) => {
-                                let region: metapb::Region = protobuf::parse_from_bytes(&bytes)
-                                    .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
-                                if id != region.id {
-                                    return Err(Error::RangeRequestFailed(
-                                        "returned metadata does not match the result region ID"
-                                            .into(),
-                                    ));
-                                }
-                                Ok(region)
-                            }
-                            Err(error) => Err(decode_region_error(&error)?),
-                        },
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()
-        }
-        .await;
-        Ok(context
-            .successful_regions(operation, store.id, response)?
-            .into_iter()
-            .map(|region| (region, ()))
             .collect())
     }
 }

@@ -92,7 +92,6 @@ use crate::{
             RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR, STORE_APPLY_LOG_HISTOGRAM_STATIC,
             STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
         },
-        raft_group_backup::exporting,
         worker::SchemaTask,
     },
 };
@@ -1259,7 +1258,7 @@ impl Applier {
                 });
             }
             CustomRaftLogType::EngineMeta => {
-                let mut cs = cs.unwrap_or_else(|| cl.get_change_set().unwrap());
+                let cs = cs.unwrap_or_else(|| cl.get_change_set().unwrap());
                 // Checking kind of change set is duplicated, but it ensures the consistency of
                 // online and recovery process.
                 // Besides, some change sets (e.g. restore shard) do not have the same version
@@ -1268,20 +1267,6 @@ impl Applier {
                     let current_ver = self.region.get_region_epoch().version;
                     if cs.shard_ver == current_ver {
                         if is_property_change_set(&cs) {
-                            if cs.property_key == exporting::EXPORT_CONTROL_KEY {
-                                let shard = engine.get_shard(self.region_id()).unwrap();
-                                let current = exporting::Control::decode(
-                                    shard.get_property(&cs.property_key).as_deref(),
-                                );
-                                let requested =
-                                    exporting::Control::decode(Some(&cs.property_value));
-                                let updated = if shard.get_meta_sequence() >= log_index {
-                                    current
-                                } else {
-                                    current.apply_request(&requested)
-                                };
-                                cs.property_value = updated.encode();
-                            }
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
                                 self.encryption_state = encryption_state_from_meta_bytes(
@@ -1947,36 +1932,12 @@ impl Applier {
             .unwrap_or_else(|| panic!("{} source_id not exists {}", self.tag(), source_id));
         release_if_empty(&mut self.commit_merge_source_tables);
         let region_ver = self.region.get_region_epoch().get_version();
-        let target_shard = ctx
-            .engine
-            .get_shard_with_ver(self.region_id(), region_ver)?;
-        let control = exporting::Control::decode(
-            target_shard
-                .get_property(exporting::EXPORT_CONTROL_KEY)
-                .as_deref(),
-        )
-        .merge(
-            (self.region_id(), region_ver),
-            &exporting::Control::decode(
-                kvengine::get_shard_property(
-                    exporting::EXPORT_CONTROL_KEY,
-                    source_tables.get_snapshot().get_properties(),
-                )
-                .as_deref(),
-            ),
-            (source_tables.shard_id, source_tables.shard_ver),
-            ctx.exec_log_index,
-        );
         ctx.engine.commit_merge(
             self.region_id(),
             region_ver,
             &source_tables,
             ctx.exec_log_index,
         )?;
-        ctx.engine
-            .get_shard(self.region_id())
-            .unwrap()
-            .set_property(exporting::EXPORT_CONTROL_KEY, &control.encode());
         let source = request.get_commit_merge().get_source().clone();
         let region = new_merged_region(&source, &self.region);
         RF_PEER_ADMIN_CMD_HISTOGRAM
@@ -4226,108 +4187,6 @@ mod tests {
 
     use super::*;
     use crate::store::tests::new_test_engines;
-
-    fn change_set_request(cs: &kvenginepb::ChangeSet) -> kvproto::raft_cmdpb::CustomRequest {
-        let mut builder = rlog::CustomBuilder::new();
-        builder.set_change_set(cs);
-        builder.build()
-    }
-
-    fn apply_control_request(
-        applier: &mut Applier,
-        ctx: &mut ApplyContext,
-        raft: &rfengine::RfEngine,
-        meta: &mut kvengine::ShardMeta,
-        cs: &kvenginepb::ChangeSet,
-        index: u64,
-    ) -> (bool, exporting::Control, exporting::Control) {
-        let mut applied = cs.clone();
-        let clears_progress = exporting::prepare_export_control(&mut applied, meta, index);
-        applied.sequence = index;
-        meta.apply_change_set(&applied);
-        let mut wb = rfengine::WriteBatch::new();
-        crate::store::peer_storage::write_engine_meta(&mut wb, 1, meta);
-        raft.write(wb).unwrap();
-        ctx.exec_log_index = index;
-        let req = change_set_request(cs);
-        let log = rlog::CustomRaftLog::new_from_data(req.get_data());
-        applier
-            .exec_custom_log(ctx, TraceContext::default(), &log, None)
-            .unwrap();
-        let shard = ctx.engine.get_shard(1).unwrap();
-        let kv = exporting::Control::decode(
-            shard.get_property(exporting::EXPORT_CONTROL_KEY).as_deref(),
-        );
-        (clears_progress, exporting::Control::load(raft, 1), kv)
-    }
-
-    #[test]
-    fn test_export_control_apply_and_replay_preserve_latest_stop() {
-        use crate::store::{peer_storage::load_engine_meta, recovery_log::recover_change_set};
-
-        let (engines, _tmp_dir) = new_test_engines();
-        let mut meta = load_engine_meta(&engines.raft, 1, 1).unwrap();
-        let mut applier = Applier::new_for_test();
-        applier.region.mut_region_epoch().set_version(meta.ver);
-        let mut ctx = ApplyContext::new(engines.kv.clone(), None, None, None);
-        ctx.exec_log_term = 7;
-        let running = exporting::Control {
-            current: exporting::Mode::Running,
-        };
-        let stopped = exporting::Control {
-            current: exporting::Mode::Stopped { error: None },
-        };
-        let history = [
-            (true, &running, true),
-            (true, &running, false),
-            (false, &stopped, true),
-            (false, &stopped, false),
-            (true, &running, true),
-            (false, &stopped, true),
-        ];
-        // Queue the original requests before applying any of them.
-        let requests = history
-            .iter()
-            .enumerate()
-            .map(|(offset, (enabled, ..))| {
-                (
-                    exporting::control_request(&meta, *enabled),
-                    41 + offset as u64,
-                )
-            })
-            .collect::<Vec<_>>();
-
-        for ((cs, index), (_, expected, clears_progress)) in requests.iter().zip(history) {
-            assert_eq!(
-                apply_control_request(&mut applier, &mut ctx, &engines.raft, &mut meta, cs, *index),
-                (clears_progress, expected.clone(), expected.clone()),
-                "control apply at {index}"
-            );
-        }
-
-        // Replaying older Enables must preserve the final Stop, otherwise restart
-        // silently re-enables export and can retain logs behind its GC fence.
-        for (cs, index) in requests {
-            let mut entry = Entry::default();
-            entry.index = index;
-            let req = change_set_request(&cs);
-            let custom = rlog::CustomRaftLog::new_from_data(req.get_data());
-            let recovered =
-                recover_change_set(&mut ctx, &entry, &meta, None, &custom, None).unwrap();
-            assert_eq!(
-                exporting::Control::decode(Some(&recovered.property_value)),
-                stopped,
-                "replay at {index}"
-            );
-        }
-        // Delayed physical flushes must leave the preprocessed control authoritative.
-        assert!(!kvengine::is_property_need_flush(
-            exporting::EXPORT_CONTROL_KEY
-        ));
-        assert!(!kvengine::is_property_need_initial_flush(
-            exporting::EXPORT_CONTROL_KEY
-        ));
-    }
 
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);

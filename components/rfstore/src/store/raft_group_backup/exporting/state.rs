@@ -15,7 +15,7 @@ use protobuf::{Message, ProtobufEnum};
 use rfenginepb::{FileDependency, InitialSnapshot, RegionExportState, RegionExportStateVersion};
 use tikv_util::error;
 
-use super::{BackupRegion, BackupTarget, Control};
+use super::{BackupRegion, BackupTarget};
 use crate::{
     Result,
     store::{
@@ -68,7 +68,7 @@ impl PeerContext {
         if self.preparations.is_empty() && !peer.is_leader() {
             return;
         }
-        if !peer.export_control().is_running() {
+        if !peer.export_enabled(&ctx.global.backup_policy) {
             self.fail_preparations(peer, &mut ctx.export_batch, "export is stopped");
             return;
         }
@@ -162,7 +162,7 @@ impl Peer {
     /// Joins an incoming contribution and returns whether it installed new
     /// progress.
     fn join_export_update(&mut self, ctx: &mut RaftContext, state: &mut RegionExportState) -> bool {
-        if !self.export_control().is_running()
+        if !self.export_enabled(&ctx.global.backup_policy)
             || state.epoch_version != self.get_preprocessed_region().get_region_epoch().version
         {
             return false;
@@ -276,6 +276,22 @@ impl PeerFsm {
     }
 }
 
+/// Checks keyspace policy for a complete preprocessed shard range without
+/// allocating keyspace boundary buffers.
+pub fn is_export_enabled(
+    range: &kvengine::ShardRange,
+    config: &crate::store::raft_group_backup::policy::BackupPolicy,
+) -> bool {
+    if range.outer_end.is_empty() || !config.export_enabled(range.keyspace_id) {
+        return false;
+    }
+    let prefix = (u32::from(api_version::api_v2::TXN_KEY_PREFIX) << 24) | range.keyspace_id;
+    // The default keyspace ends at the first API V2 prefix. Increment the encoded
+    // prefix so the maximum 24-bit keyspace also has a representable upper bound.
+    let end = (prefix + u32::from(!ApiV2::is_default_keyspace(range.keyspace_id))).to_be_bytes();
+    range.outer_end.as_ref() <= end.as_slice()
+}
+
 impl Peer {
     /// Committed prefix whose metadata and range-version changes are
     /// preprocessed. Publication reads it only after this Raft batch
@@ -284,17 +300,24 @@ impl Peer {
         self.last_applying_idx
     }
 
-    /// Export control from this Peer's preprocessed shard metadata.
-    pub fn export_control(&self) -> Control {
-        self.get_store()
-            .shard_meta
-            .as_ref()
-            .map(Control::from_meta)
-            .unwrap_or_default()
+    /// Queries current keyspace policy for the complete preprocessed shard
+    /// range.
+    pub fn export_enabled(
+        &self,
+        config: &crate::store::raft_group_backup::policy::BackupPolicy,
+    ) -> bool {
+        let Some(meta) = self.get_store().shard_meta.as_ref() else {
+            return false;
+        };
+        is_export_enabled(&meta.range, config)
     }
 
-    pub(crate) fn export_fence(&self, state: Option<&RegionExportState>) -> u64 {
-        if !self.export_control().is_running() {
+    pub(crate) fn export_fence(
+        &self,
+        config: &crate::store::raft_group_backup::policy::BackupPolicy,
+        state: Option<&RegionExportState>,
+    ) -> u64 {
+        if !self.export_enabled(config) {
             return u64::MAX;
         }
         let truncated_index = self.get_store().truncated_index();
@@ -316,18 +339,6 @@ impl PreprocessContext<'_> {
             ..Default::default()
         };
         write_export_state(self.raft_wb, peer_id, region, &state);
-    }
-
-    /// Clear progress in the same batch as the control change, including
-    /// replay.
-    pub(crate) fn clear_export_state(&mut self, peer_id: u64, meta: &ShardMeta) {
-        self.raft_wb.set_state(
-            peer_id,
-            meta.id,
-            meta.range.keyspace_id,
-            RAFT_LOG_EXPORT_STATE_KEY,
-            &[],
-        );
     }
 }
 
@@ -444,9 +455,6 @@ pub fn load_ready_export_state(
     peer_id: u64,
     min_index: u64,
 ) -> Option<RegionExportState> {
-    if !Control::load(raft, peer_id).is_running() {
-        return None;
-    }
     load_export_state(raft, peer_id)
         .filter(|state| state.has_initial_snapshot() && state.exported_index >= min_index)
 }
@@ -542,8 +550,72 @@ pub(super) mod tests {
 
     use super::*;
     use crate::store::{
-        initial_region, raft_group_backup::testing::state::*, tests::new_test_peer_env,
+        raft_group_backup::testing::state::{export_region as initial_region, *},
+        tests::new_test_peer_env,
     };
+
+    #[test]
+    fn test_export_policy_requires_a_complete_single_keyspace_range() {
+        let config = crate::store::raft_group_backup::policy::BackupPolicy::default();
+        config
+            .update([0, 1, 0x00ff_ffff].map(|id| (id, Some(std::time::Duration::from_secs(300)))));
+        for (start, end, enabled) in [
+            (b"".as_slice(), b"x\0\0\0".as_slice(), true),
+            (b"a".as_slice(), b"z".as_slice(), false),
+            (b"".as_slice(), b"x\0\0\x01".as_slice(), false),
+            (b"x\0\0\x01".as_slice(), b"x\0\0\x02".as_slice(), true),
+            (b"x\0\0\x01a".as_slice(), b"x\0\0\x01z".as_slice(), true),
+            (b"x\0\0\x01".as_slice(), b"x\0\0\x03".as_slice(), false),
+            (b"x\0\0\x01".as_slice(), b"".as_slice(), false),
+            (b"x\xff\xff\xff".as_slice(), b"y\0\0\0".as_slice(), true),
+        ] {
+            assert_eq!(
+                is_export_enabled(&kvengine::ShardRange::new(start, end), &config),
+                enabled,
+                "range {start:?}..{end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_policy_changes_preserve_progress_and_follow_preprocessed_keyspace_range() {
+        tikv_util::thread_group::set_properties(Some(Default::default()));
+        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
+        let region = initial_region(1, 211, 103);
+        let (mut peer, mut ctx, _dir) = new_test_peer_env(&region, None);
+        let published = state((10, b"snapshot"), 40, &[]);
+        write_export_state(&mut ctx.raft_wb, 103, &region, &published);
+        ctx.global
+            .engines
+            .raft
+            .write(std::mem::take(&mut ctx.raft_wb))
+            .unwrap();
+        ctx.export_batch.notify();
+        let stored = load_export_state(&ctx.global.engines.raft, 103);
+        let policies = &ctx.global.backup_policy;
+        assert!(!peer.peer.export_enabled(policies));
+        assert_eq!(peer.peer.export_fence(policies, Some(&published)), u64::MAX);
+
+        policies.update([(1, Some(std::time::Duration::from_secs(300)))]);
+        assert!(peer.peer.export_enabled(policies));
+        assert_eq!(peer.peer.export_fence(policies, Some(&published)), 40);
+        policies.update([(1, None)]);
+        assert_eq!(peer.peer.export_fence(policies, Some(&published)), u64::MAX);
+        policies.update([(1, Some(std::time::Duration::from_secs(60)))]);
+        assert_eq!(load_export_state(&ctx.global.engines.raft, 103), stored);
+        assert_eq!(peer.peer.export_fence(policies, Some(&published)), 40);
+
+        // Topology alone changes eligibility, with no new PD event or peer control.
+        let meta = peer.peer.mut_store().shard_meta.as_mut().unwrap();
+        let single_keyspace = meta.range.clone();
+        let (start, _) = ApiV2::get_keyspace_range_by_id(1);
+        let (_, end) = ApiV2::get_keyspace_range_by_id(2);
+        meta.range = kvengine::ShardRange::new(&start, &end);
+        assert!(!peer.peer.export_enabled(policies));
+        assert_eq!(peer.peer.export_fence(policies, Some(&published)), u64::MAX);
+        peer.peer.mut_store().shard_meta.as_mut().unwrap().range = single_keyspace;
+        assert!(peer.peer.export_enabled(policies));
+    }
 
     #[test]
     fn test_epoch_reset_rejects_delayed_updates_and_renews_snapshot() {
@@ -567,7 +639,9 @@ pub(super) mod tests {
         assert_eq!(empty.epoch_version, region.get_region_epoch().version);
         assert!(!empty.has_initial_snapshot());
         assert_eq!(
-            env.peer.peer.export_fence(Some(&old)),
+            env.peer
+                .peer
+                .export_fence(&env.ctx.global.backup_policy, Some(&old)),
             env.peer.peer.get_store().truncated_index()
         );
         env.peer.peer.apply_export_update(
@@ -754,19 +828,10 @@ pub(super) mod tests {
 
     fn export_peer(region: &Region) -> ExportPeer {
         let group = ThreadGroupGuard::enter(Default::default());
-        let (mut peer, ctx, dir) = new_test_peer_env(region, None);
-        peer.peer
-            .mut_store()
-            .shard_meta
-            .as_mut()
-            .unwrap()
-            .set_property(
-                crate::store::raft_group_backup::exporting::EXPORT_CONTROL_KEY,
-                &Control {
-                    current: crate::store::raft_group_backup::exporting::Mode::Running,
-                }
-                .encode(),
-            );
+        let (peer, ctx, dir) = new_test_peer_env(region, None);
+        ctx.global
+            .backup_policy
+            .update([(1, Some(std::time::Duration::from_secs(300)))]);
         ExportPeer {
             peer,
             ctx,

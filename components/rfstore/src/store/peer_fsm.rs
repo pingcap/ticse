@@ -3755,7 +3755,9 @@ impl<'a> PeerMsgHandler<'a> {
 
         let truncated_idx = self.peer.get_store().truncated_index();
         let export_state = exporting::current_export_state(self.ctx, peer_id);
-        let export_fence = self.peer.export_fence(export_state.as_ref());
+        let export_fence = self
+            .peer
+            .export_fence(&self.ctx.global.backup_policy, export_state.as_ref());
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.

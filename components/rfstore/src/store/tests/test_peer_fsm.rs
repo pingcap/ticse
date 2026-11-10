@@ -64,14 +64,14 @@ fn test_future_export_state_gossip_preserves_published_progress_and_gc_fence() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     tikv_util::defer!(mark_shutdown());
-    let (mut fsm, mut ctx, _tmp_dir) = new_test_peer_env(&initial_region(1, 211, 103), None);
-    let control = exporting::Control {
-        current: exporting::Mode::Running,
-    };
-    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
-    meta.set_property(exporting::EXPORT_CONTROL_KEY, &control.encode());
+    let (mut fsm, mut ctx, _tmp_dir) = new_test_peer_env(
+        &crate::store::raft_group_backup::testing::state::export_region(1, 211, 103),
+        None,
+    );
+    ctx.global
+        .backup_policy
+        .update([(1, Some(Duration::from_secs(300)))]);
     let mut wb = rfengine::WriteBatch::new();
-    crate::store::peer_storage::write_engine_meta(&mut wb, 103, meta);
     let mut published = rfenginepb::RegionExportState::new();
     published.epoch_version = fsm.peer.region().get_region_epoch().version;
     let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
@@ -95,7 +95,11 @@ fn test_future_export_state_gossip_preserves_published_progress_and_gc_fence() {
     fsm.peer.on_raft_log_export_state(&mut ctx, &data);
     let retained = exporting::load_ready_export_state(&ctx.global.engines.raft, 103, 42).unwrap();
     assert_eq!(retained, published);
-    assert_eq!(fsm.peer.export_fence(Some(&retained)), 42);
+    assert_eq!(
+        fsm.peer
+            .export_fence(&ctx.global.backup_policy, Some(&retained)),
+        42
+    );
     assert!(exporting::load_ready_export_state(&ctx.global.engines.raft, 103, 67).is_none());
 }
 
@@ -3345,15 +3349,6 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         ("merged_engine_with_router", true, vec![1000]),
     ] {
         let (mut fsm, ctx, _dir) = build_test_env(TestConfig::default());
-        let control = exporting::Control {
-            current: exporting::Mode::Running,
-        };
-        fsm.peer
-            .mut_store()
-            .shard_meta
-            .as_mut()
-            .unwrap()
-            .set_property(exporting::EXPORT_CONTROL_KEY, &control.encode());
         let region = fsm.peer.region().clone();
         let index = fsm.peer.get_store().snapshot_index() + 1;
         let split_key = encode_bytes(b"k50000");
@@ -3404,25 +3399,6 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         };
         assert_eq!(split.cs.sequence, index);
         assert_eq!(split.skip_new_shard_ids, expected_skip);
-
-        // Check the complete child set, including missing or extra inheritances.
-        let mut inherited = split
-            .cs
-            .get_split()
-            .get_new_shards()
-            .iter()
-            .map(|properties| {
-                (
-                    properties.shard_id,
-                    exporting::Control::decode(
-                        kvengine::get_shard_property(exporting::EXPORT_CONTROL_KEY, properties)
-                            .as_deref(),
-                    ),
-                )
-            })
-            .collect::<Vec<_>>();
-        inherited.sort_by_key(|(id, _)| *id);
-        assert_eq!(inherited, vec![(1, control.clone()), (1000, control)]);
     }
 }
 

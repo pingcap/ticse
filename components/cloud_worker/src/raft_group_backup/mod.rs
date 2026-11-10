@@ -1,114 +1,67 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Config-driven export control and backup scheduling for managed keyspaces.
+//! Backup scheduling from the shared PD keyspace policy cache.
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use native_br::{
-    backup_worker::BackupWorkerHandle, error::Result, gc::GcService,
-    raft_group_backup::RaftGroupBackupClient,
-};
+use native_br::{backup_worker::BackupWorkerHandle, error::Result, gc::GcService};
 use pd_client::PdClient;
-use tikv_util::{backoff::ExponentialBackoff, config::ReadableDuration, warn};
-use tokio::{
-    runtime::Handle,
-    sync::{Semaphore, watch},
-    time::Instant,
-};
+use rfstore::store::raft_group_backup::policy::BackupPolicy;
+use tikv_util::{backoff::ExponentialBackoff, warn};
+use tokio::{runtime::Handle, sync::Semaphore, time::Instant};
 use tokio_util::time::{DelayQueue, delay_queue::Key};
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const GC_SERVICE_NAME: &str = "raft_group_backup";
 const GC_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// A managed keyspace. A zero interval disables export; a positive interval
-/// enables export and periodically creates a backup.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub struct RaftGroupBackup {
-    pub keyspace: u32,
-    pub interval: ReadableDuration,
-}
-
-impl RaftGroupBackup {
-    /// Indexes policies by keyspace, rejecting duplicate ownership entries.
-    pub fn intervals(exports: &[Self]) -> std::result::Result<HashMap<u32, Duration>, String> {
-        let mut intervals = HashMap::with_capacity(exports.len());
-        for export in exports {
-            if intervals
-                .insert(export.keyspace, export.interval.0)
-                .is_some()
-            {
-                return Err(format!(
-                    "duplicate raft-group-backup keyspace {}",
-                    export.keyspace
-                ));
-            }
-        }
-        Ok(intervals)
-    }
-}
-
-/// Reconciles configuration changes and schedules backups through a shared
-/// worker. Removing a keyspace relinquishes management and cancels future
-/// backups, leaving its TiKV export mode unchanged. In-flight requests may
-/// finish. Dropping the controller stops scheduling.
+/// Owns automatic backup scheduling. PD metadata is the policy source.
+/// Dropping the controller stops scheduling and preserves service-safe-point
+/// TTLs.
 pub struct RaftGroupBackupController {
-    desired: watch::Sender<HashMap<u32, Duration>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl RaftGroupBackupController {
-    /// Starts an idle controller on the supplied runtime. The client owns
-    /// request timeouts and retries; failed reconciles use per-keyspace
-    /// backoff.
+    /// Starts scheduling from the cache's current policy and future changes.
     pub fn new(
         runtime: &Handle,
-        client: RaftGroupBackupClient,
         pd_client: Arc<dyn PdClient>,
         backup_worker: BackupWorkerHandle,
+        policy: Arc<BackupPolicy>,
     ) -> Self {
-        let (desired, receiver) = watch::channel(HashMap::new());
-        runtime.spawn(run(receiver, Arc::new(client), pd_client, backup_worker));
-        Self { desired }
-    }
-
-    /// Replaces desired policy atomically. Unchanged keyspaces retain their
-    /// timers and mode; pending changes coalesce to the latest policy.
-    pub fn update(&self, exports: &[RaftGroupBackup]) -> std::result::Result<(), String> {
-        let desired = RaftGroupBackup::intervals(exports)?;
-        self.desired.send_if_modified(|current| {
-            if *current == desired {
-                return false;
-            }
-            *current = desired;
-            true
-        });
-        Ok(())
+        Self {
+            task: runtime.spawn(run(policy, pd_client, backup_worker)),
+        }
     }
 }
 
-struct ManagedExport {
+impl Drop for RaftGroupBackupController {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct ScheduledBackup {
     // None relinquishes management after in-flight work and GC cleanup finish.
     interval: Option<Duration>,
     safe_ts: Option<u64>,
     next_backup: Instant,
     next_refresh: Instant,
-    enabled: Option<bool>,
     in_flight: bool,
     timer: Option<Key>,
     backoff: ExponentialBackoff,
 }
 
-impl ManagedExport {
+impl ScheduledBackup {
     fn new(interval: Duration) -> Self {
         Self {
             interval: Some(interval),
             safe_ts: None,
             next_backup: Instant::now() + interval,
             next_refresh: Instant::now(),
-            enabled: None,
             in_flight: false,
             timer: None,
             backoff: Self::backoff(),
@@ -119,20 +72,12 @@ impl ManagedExport {
         ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60), usize::MAX)
     }
 
-    fn needs_control(&self, enabled: bool) -> bool {
-        self.enabled != Some(enabled) || (enabled && self.safe_ts.is_none())
-    }
-
     fn action(&self) -> Action {
-        let Some(interval) = self.interval else {
+        if self.interval.is_none() {
             return Action::Release;
-        };
-        let enabled = !interval.is_zero();
-        if self.needs_control(enabled) {
-            return Action::SetEnabled(enabled);
         }
-        if !enabled {
-            return Action::Release;
+        if self.safe_ts.is_none() {
+            return Action::Pin;
         }
         if self.next_backup <= Instant::now() {
             return Action::Backup;
@@ -140,47 +85,40 @@ impl ManagedExport {
         Action::Refresh
     }
 
-    fn next_delay(&self) -> Option<Duration> {
-        let Some(interval) = self.interval else {
-            return Some(Duration::ZERO);
-        };
-        if self.needs_control(!interval.is_zero()) {
-            return Some(Duration::ZERO);
+    fn next_delay(&self) -> Duration {
+        if self.interval.is_none() || self.safe_ts.is_none() {
+            return Duration::ZERO;
         }
-        if interval.is_zero() {
-            return self.safe_ts.map(|_| Duration::ZERO);
-        }
-        Some(
-            self.next_backup
-                .min(self.next_refresh)
-                .saturating_duration_since(Instant::now()),
-        )
+        self.next_backup
+            .min(self.next_refresh)
+            .saturating_duration_since(Instant::now())
     }
 
-    fn schedule(&mut self, queue: &mut DelayQueue<u32>, keyspace: u32, delay: Option<Duration>) {
+    fn schedule(&mut self, queue: &mut DelayQueue<u32>, keyspace: u32, delay: Duration) {
         if let Some(timer) = self.timer.take() {
             queue.remove(&timer);
         }
-        self.timer = delay.map(|delay| queue.insert(keyspace, delay));
+        self.timer = Some(queue.insert(keyspace, delay));
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
-    SetEnabled(bool),
+    Pin,
     Backup,
     Refresh,
     Release,
 }
 
 async fn run(
-    mut desired: watch::Receiver<HashMap<u32, Duration>>,
-    client: Arc<RaftGroupBackupClient>,
+    policy: Arc<BackupPolicy>,
     pd_client: Arc<dyn PdClient>,
     backup_worker: BackupWorkerHandle,
 ) {
+    let mut desired = policy.subscribe();
+    desired.mark_changed();
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-    let mut exports = HashMap::<u32, ManagedExport>::new();
+    let mut backups = HashMap::<u32, ScheduledBackup>::new();
     let mut queue = DelayQueue::new();
     let mut requests = FuturesUnordered::new();
     loop {
@@ -190,90 +128,84 @@ async fn run(
                     return;
                 }
                 let desired = desired.borrow_and_update();
-                for (&keyspace, export) in &mut exports {
+                for (&keyspace, backup) in &mut backups {
                     if !desired.contains_key(&keyspace) {
-                        export.interval = None;
-                        if !export.in_flight {
-                            export.schedule(&mut queue, keyspace, Some(Duration::ZERO));
+                        backup.interval = None;
+                        if !backup.in_flight {
+                            backup.schedule(&mut queue, keyspace, Duration::ZERO);
                         }
                     }
                 }
                 for (&keyspace, &interval) in desired.iter() {
-                    let export = match exports.entry(keyspace) {
+                    let backup = match backups.entry(keyspace) {
                         std::collections::hash_map::Entry::Occupied(entry) => {
-                            let export = entry.into_mut();
-                            if export.interval == Some(interval) {
+                            let backup = entry.into_mut();
+                            if backup.interval == Some(interval) {
                                 continue;
                             }
-                            export.interval = Some(interval);
-                            export.next_backup = Instant::now() + interval;
-                            export.backoff = ManagedExport::backoff();
-                            export
+                            backup.interval = Some(interval);
+                            backup.next_backup = Instant::now() + interval;
+                            backup.backoff = ScheduledBackup::backoff();
+                            backup
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(ManagedExport::new(interval))
+                            entry.insert(ScheduledBackup::new(interval))
                         }
                     };
                     // Serialize each keyspace even across removal and re-addition
                     // while a previous request is still running.
-                    if !export.in_flight {
-                        export.schedule(&mut queue, keyspace, export.next_delay());
+                    if !backup.in_flight {
+                        backup.schedule(&mut queue, keyspace, backup.next_delay());
                     }
                 }
             }
             Some(expired) = queue.next(), if !queue.is_empty() => {
                 let keyspace = expired.into_inner();
-                let export = exports.get_mut(&keyspace).unwrap();
-                export.timer = None;
-                let action = export.action();
-                let mut safe_ts = export.safe_ts;
-                export.in_flight = true;
-                let client = client.clone();
+                let backup = backups.get_mut(&keyspace).unwrap();
+                backup.timer = None;
+                let action = backup.action();
+                let mut safe_ts = backup.safe_ts;
+                backup.in_flight = true;
                 let pd_client = pd_client.clone();
                 let backup_worker = backup_worker.clone();
                 let permits = permits.clone();
                 requests.push(async move {
                     let result = execute(
-                        action, keyspace, &mut safe_ts, &client, pd_client.as_ref(),
+                        action, keyspace, &mut safe_ts, pd_client.as_ref(),
                         &backup_worker, &permits,
                     ).await;
                     (keyspace, action, safe_ts, result)
                 });
             }
             Some((keyspace, action, safe_ts, result)) = requests.next(), if !requests.is_empty() => {
-                let export = exports.get_mut(&keyspace).unwrap();
-                export.in_flight = false;
-                export.safe_ts = safe_ts;
-                if result.is_ok() && export.interval.is_none() && safe_ts.is_none() {
-                    exports.remove(&keyspace);
+                let backup = backups.get_mut(&keyspace).unwrap();
+                backup.in_flight = false;
+                backup.safe_ts = safe_ts;
+                if result.is_ok() && backup.interval.is_none() && safe_ts.is_none() {
+                    backups.remove(&keyspace);
                     continue;
                 }
                 let delay = match result {
                     Ok(()) => {
-                        export.next_refresh = Instant::now() + GC_REFRESH_INTERVAL;
+                        backup.next_refresh = Instant::now() + GC_REFRESH_INTERVAL;
                         match action {
-                            Action::SetEnabled(enabled) => export.enabled = Some(enabled),
+                            Action::Pin => {}
                             Action::Backup => {
-                                if let Some(interval) = export.interval {
-                                    export.next_backup = Instant::now() + interval;
+                                if let Some(interval) = backup.interval {
+                                    backup.next_backup = Instant::now() + interval;
                                 }
                             }
                             Action::Refresh | Action::Release => {}
                         }
-                        export.backoff = ManagedExport::backoff();
-                        export.next_delay()
+                        backup.backoff = ScheduledBackup::backoff();
+                        backup.next_delay()
                     }
                     Err(err) => {
                         warn!("raft-group backup request failed"; "keyspace" => keyspace, "err" => ?err);
-                        if let Action::SetEnabled(_) = action {
-                            // A failed range request may have changed only part
-                            // of the keyspace, so reassert the latest desired mode.
-                            export.enabled = None;
-                        }
-                        Some(export.backoff.next_delay().unwrap())
+                        backup.backoff.next_delay().unwrap()
                     }
                 };
-                export.schedule(&mut queue, keyspace, delay);
+                backup.schedule(&mut queue, keyspace, delay);
             }
         }
     }
@@ -319,7 +251,6 @@ async fn execute(
     action: Action,
     keyspace: u32,
     safe_ts: &mut Option<u64>,
-    client: &RaftGroupBackupClient,
     pd: &dyn PdClient,
     backup_worker: &BackupWorkerHandle,
     permits: &Semaphore,
@@ -328,51 +259,31 @@ async fn execute(
         name: GC_SERVICE_NAME,
         keyspace_id: keyspace,
     };
-    if matches!(action, Action::SetEnabled(true)) && safe_ts.is_none() {
-        *safe_ts = Some(gc.pin(pd).await?);
-    } else if matches!(action, Action::SetEnabled(true) | Action::Backup) {
-        gc.update(pd, safe_ts.unwrap()).await?;
+    match action {
+        Action::Pin => {
+            *safe_ts = Some(gc.pin(pd).await?);
+            return Ok(());
+        }
+        Action::Release => {
+            gc.remove(pd).await?;
+            *safe_ts = None;
+            return Ok(());
+        }
+        Action::Refresh => return gc.update(pd, safe_ts.unwrap()).await,
+        Action::Backup => {}
     }
-    if matches!(action, Action::Release) {
-        gc.remove(pd).await?;
-        *safe_ts = None;
-        return Ok(());
-    }
-    if matches!(action, Action::Refresh) {
-        return gc.update(pd, safe_ts.unwrap()).await;
-    }
+    let boundary = safe_ts.unwrap();
+    gc.update(pd, boundary).await?;
     let request = async {
         let _permit = permits.acquire().await.unwrap();
-        match action {
-            Action::SetEnabled(enabled) => {
-                client.set_export_enabled(keyspace, enabled).await?;
-                Ok(None)
-            }
-            Action::Backup => {
-                let backup = backup_worker
-                    .instant_raft_group_backup(keyspace, false)
-                    .await?;
-                Ok(Some(backup.backup_ts))
-            }
-            Action::Refresh | Action::Release => unreachable!(),
-        }
+        backup_worker
+            .instant_raft_group_backup(keyspace, false)
+            .await
     };
-    let backup_ts = match *safe_ts {
-        Some(ts) => renew_while(pd, keyspace, ts, request).await?,
-        None => request.await?,
-    };
-    if matches!(action, Action::SetEnabled(false)) {
-        // Also remove a barrier inherited from a previous controller process.
-        gc.remove(pd).await?;
-        *safe_ts = None;
-        return Ok(());
-    }
-    if let Some(backup_ts) = backup_ts {
-        // Publish success is the only event that advances the retained history.
-        *safe_ts = Some(backup_ts);
-        gc.update(pd, backup_ts).await?;
-    }
-    Ok(())
+    let backup = renew_while(pd, keyspace, boundary, request).await?;
+    // Publish success is the only event that advances retained history.
+    *safe_ts = Some(backup.backup_ts);
+    gc.update(pd, backup.backup_ts).await
 }
 
 #[cfg(test)]
@@ -435,5 +346,30 @@ mod tests {
         assert!(pd.updates().iter().all(|renewal| renewal.keyspace == 42
             && renewal.service == GC_SERVICE_NAME
             && renewal.safe_point == 100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_interval_changes_preserve_gc_renewal_deadline() {
+        let mut backup = ScheduledBackup::new(SERVICE_SAFE_POINT_TTL);
+        backup.safe_ts = Some(100);
+        backup.next_refresh = Instant::now() + GC_REFRESH_INTERVAL;
+        tokio::time::advance(GC_REFRESH_INTERVAL).await;
+        backup.interval = Some(SERVICE_SAFE_POINT_TTL * 2);
+        backup.next_backup = Instant::now() + SERVICE_SAFE_POINT_TTL * 2;
+        assert_eq!(backup.next_delay(), Duration::ZERO);
+        assert_eq!(backup.action(), Action::Refresh);
+    }
+
+    #[tokio::test]
+    async fn test_readded_policy_repins_gc_after_in_flight_release() {
+        let mut backup = ScheduledBackup::new(Duration::from_secs(300));
+        backup.safe_ts = Some(100);
+        backup.interval = None;
+        assert_eq!(backup.action(), Action::Release);
+        // Re-add while the release request is running, then finish the release.
+        backup.interval = Some(Duration::from_secs(300));
+        backup.safe_ts = None;
+        assert_eq!(backup.next_delay(), Duration::ZERO);
+        assert_eq!(backup.action(), Action::Pin);
     }
 }

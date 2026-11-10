@@ -220,6 +220,7 @@ pub(crate) fn spawn_raft_group_backup_restore(
     keyspace_id: u32,
     pd_client: Arc<TestPdClient>,
     client: ClusterKeyspaceClient,
+    wait_backup_policy: Arc<dyn Fn(u32, bool) + Send + Sync>,
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     dfs: Arc<dyn Dfs>,
@@ -252,6 +253,22 @@ pub(crate) fn spawn_raft_group_backup_restore(
             },
         )
         .unwrap();
+        let set_export_policy = |enabled: bool| {
+            runtime
+                .block_on(
+                    workload.pd_client.patch_keyspace_config(
+                        keyspace_id,
+                        std::collections::HashMap::from([(
+                            rfstore::store::raft_group_backup::policy::RAFT_GROUP_BACKUP_INTERVAL
+                                .to_owned(),
+                            enabled.then(|| "5m".to_owned()),
+                        )]),
+                        None,
+                    ),
+                )
+                .unwrap();
+            wait_backup_policy(keyspace_id, enabled);
+        };
         let gc = workload.gc_service();
         let mut running = false;
         let mut backups = VecDeque::new();
@@ -282,15 +299,11 @@ pub(crate) fn spawn_raft_group_backup_restore(
                     runtime
                         .block_on(gc.pin(workload.pd_client.as_ref()))
                         .unwrap();
-                    runtime
-                        .block_on(backup_client.set_export_enabled(keyspace_id, true))
-                        .unwrap();
+                    set_export_policy(true);
                     running = true;
                 }
                 RaftGroupBackupEvent::Stop => {
-                    runtime
-                        .block_on(backup_client.set_export_enabled(keyspace_id, false))
-                        .unwrap();
+                    set_export_policy(false);
                     runtime
                         .block_on(gc.remove(workload.pd_client.as_ref()))
                         .unwrap();
@@ -327,9 +340,7 @@ pub(crate) fn spawn_raft_group_backup_restore(
         // Release the export fence and this owner's GC barrier before the final
         // cluster-stat checks, including when the last random event was Start.
         if running {
-            runtime
-                .block_on(backup_client.set_export_enabled(keyspace_id, false))
-                .unwrap();
+            set_export_policy(false);
         }
         runtime
             .block_on(gc.remove(workload.pd_client.as_ref()))

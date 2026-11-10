@@ -94,3 +94,12 @@ impl Drop for ThreadGroupGuard {
         tikv_util::thread_group::set_properties(self.0.take());
     }
 }
+
+/// A complete keyspace range used by export-enabled Peer fixtures.
+pub fn export_region(store_id: u64, region_id: u64, peer_id: u64) -> kvproto::metapb::Region {
+    let mut region = crate::store::initial_region(store_id, region_id, peer_id);
+    let (start, end) = api_version::ApiV2::get_keyspace_range_by_id(1);
+    region.start_key = txn_types::Key::from_raw(&start).into_encoded();
+    region.end_key = txn_types::Key::from_raw(&end).into_encoded();
+    region
+}

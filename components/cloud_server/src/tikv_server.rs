@@ -272,6 +272,7 @@ pub struct TikvServer {
     cfg_controller: Option<ConfigController>,
     security_mgr: Arc<SecurityManager>,
     pd_client: Arc<dyn PdClient>,
+    backup_policy: Arc<rfstore::store::raft_group_backup::policy::BackupPolicy>,
     system: Option<RaftBatchSystem>,
     router: RaftRouter,
     resolver: resolve::PdStoreAddrResolver,
@@ -309,6 +310,11 @@ struct Servers {
 
 #[cfg(feature = "testexport")]
 impl TikvServer {
+    /// Returns the actual per-store backup policy for asynchronous test
+    /// barriers.
+    pub fn backup_policy(&self) -> &Arc<rfstore::store::raft_group_backup::policy::BackupPolicy> {
+        &self.backup_policy
+    }
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
     }
@@ -419,6 +425,12 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
+        let backup_policy = Arc::new(
+            rfstore::store::raft_group_backup::policy::BackupPolicy::new(
+                dfs.get_runtime().handle(),
+                pd_client.clone(),
+            ),
+        );
         report_advertise_addr_probe_failures(&config);
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(
@@ -587,6 +599,7 @@ impl TikvServer {
 
         info!("created tikv server");
         TikvServer {
+            backup_policy,
             config,
             cfg_controller: Some(cfg_controller),
             security_mgr,
@@ -1253,6 +1266,7 @@ impl TikvServer {
             health_controller,
             auto_split_controller,
             collector_reg_handle,
+            self.backup_policy.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 

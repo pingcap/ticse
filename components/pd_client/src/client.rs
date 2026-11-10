@@ -22,7 +22,7 @@ use futures::{
     executor::block_on,
     future::{self, BoxFuture, FutureExt, TryFutureExt},
     sink::SinkExt,
-    stream::StreamExt,
+    stream::{StreamExt, TryStreamExt},
 };
 use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
 use http::{Method, StatusCode};
@@ -46,8 +46,8 @@ use txn_types::TimeStamp;
 use yatp::{ThreadPool, task::future::TaskCell};
 
 use super::{
-    BucketStat, Config, Error, FeatureGate, PdClient, PdFuture, REQUEST_TIMEOUT, RegionInfo,
-    RegionStat, Result, UnixSecs,
+    BucketStat, Config, Error, FeatureGate, KeyspaceWatchStream, PdClient, PdFuture,
+    REQUEST_TIMEOUT, RegionInfo, RegionStat, Result, UnixSecs,
     metrics::*,
     util::{
         Client, PdConnector, call_option_inner, check_resp_header, grpc_error_is_unimplemented,
@@ -1734,6 +1734,32 @@ impl PdClient for RpcClient {
             return Ok(cfg);
         }
         Ok(KeyspaceEncryptionConfig::default())
+    }
+
+    fn watch_keyspaces(&self) -> PdFuture<KeyspaceWatchStream> {
+        let mut request = keyspacepb::WatchKeyspacesRequest::default();
+        request.set_header(self.header());
+        let executor = |client: &Client, request| {
+            let inner = client.inner.rl();
+            let keyspaces = KeyspaceClient::new(inner.client_stub.client.channel().clone());
+            let stream = keyspaces.watch_keyspaces_opt(&request, inner.target_info().call_option());
+            Box::pin(async move {
+                let mut stream = stream?.map(|response| {
+                    let mut response = response?;
+                    check_resp_header(response.get_header())?;
+                    Ok(response.take_keyspaces().into_vec())
+                });
+                // Receiving the first batch here lets the ordinary request path
+                // reconnect to the PD leader when stream setup fails.
+                let first = stream.try_next().await?.ok_or(Error::ChannelDrop)?;
+                Ok(futures::stream::once(future::ready(Ok(first)))
+                    .chain(stream)
+                    .boxed())
+            }) as PdFuture<KeyspaceWatchStream>
+        };
+        self.pd_client
+            .request(request, executor, LEADER_CHANGE_RETRY)
+            .execute()
     }
 
     fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {

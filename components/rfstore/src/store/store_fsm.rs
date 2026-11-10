@@ -160,6 +160,7 @@ impl RaftBatchSystem {
         mut resource_controller: ResourceController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
+        backup_policy: Arc<crate::store::raft_group_backup::policy::BackupPolicy>,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -311,6 +312,7 @@ impl RaftBatchSystem {
             split_check_scheduler,
             read_scheduler,
             raft_log_export_scheduler,
+            backup_policy,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
@@ -1239,6 +1241,7 @@ pub(crate) struct GlobalContext {
     pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) raft_log_export_scheduler: exporting::worker::Scheduler,
+    pub(crate) backup_policy: Arc<crate::store::raft_group_backup::policy::BackupPolicy>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
@@ -1811,7 +1814,7 @@ impl StoreFsm {
             .filter_map(|(region_id, force_generate_initial_snapshot)| {
                 let peer = ctx.try_get_peer(region_id)?;
                 let peer = peer.peer_fsm.lock().unwrap();
-                if peer.stopped || !peer.peer.export_control().is_running() {
+                if peer.stopped || !peer.peer.export_enabled(&ctx.global.backup_policy) {
                     return None;
                 }
                 Some(exporting::worker::Target {

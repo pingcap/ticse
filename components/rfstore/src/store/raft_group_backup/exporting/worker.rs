@@ -634,15 +634,20 @@ mod tests {
     };
 
     #[test]
-    fn test_snapshot_reason_distinguishes_persisted_reset_from_control_clear() {
+    fn test_snapshot_reason_distinguishes_persisted_reset_from_missing_state() {
         let _group = ThreadGroupGuard::enter(Default::default());
         let mut target = target(211, 103, 17, 30);
         target.region = initial_region(1, 211, 103);
-        let (peer, mut ctx, _dir) = new_test_peer_env(&target.region, None);
+        let (_peer, mut ctx, _dir) = new_test_peer_env(&target.region, None);
+        target.force_generate_initial_snapshot = true;
+        // A requested refresh still needs an initial baseline without prior state.
+        assert_eq!(
+            snapshot_creation_reason(None, &target),
+            Some(SnapshotReason::Initial)
+        );
 
         // Publication sees the new epoch already persisted by preprocessing.
         target.region.mut_region_epoch().version += 1;
-        target.force_generate_initial_snapshot = true;
         PreprocessContext::from_raft_context(&mut ctx).reset_export_state(103, &target.region);
         ctx.global
             .engines
@@ -657,22 +662,6 @@ mod tests {
         assert_eq!(
             snapshot_creation_reason(Some(&state), &target),
             Some(SnapshotReason::StateReset)
-        );
-
-        // Enabling export after a control change needs a fresh baseline, even
-        // when the backup also requests a snapshot refresh.
-        PreprocessContext::from_raft_context(&mut ctx)
-            .clear_export_state(103, peer.peer.get_store().shard_meta.as_ref().unwrap());
-        ctx.global
-            .engines
-            .raft
-            .write(std::mem::take(&mut ctx.raft_wb))
-            .unwrap();
-        let state = load_export_state(&ctx.global.engines.raft, 103);
-        assert!(state.is_none());
-        assert_eq!(
-            snapshot_creation_reason(state.as_ref(), &target),
-            Some(SnapshotReason::Initial)
         );
     }
 

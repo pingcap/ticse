@@ -3454,26 +3454,6 @@ impl StatusServer {
         Ok((store_id, regions))
     }
 
-    fn raft_group_backup_control_response(
-        regions: Vec<metapb::Region>,
-        results: Vec<(u64, std::result::Result<(), errorpb::Error>)>,
-    ) -> Response<Body> {
-        // The control operations use join_all, preserving the selected order.
-        let results: Vec<_> = results
-            .into_iter()
-            .zip(regions)
-            .map(|((id, result), region)| {
-                (
-                    id,
-                    result
-                        .map(|()| region.write_to_bytes().unwrap())
-                        .map_err(|error| error.write_to_bytes().unwrap()),
-                )
-            })
-            .collect();
-        make_response(StatusCode::OK, serde_json::to_string(&results).unwrap())
-    }
-
     async fn create_raft_group_backup(
         req: Request<Body>,
         ctx: StatusContext,
@@ -3517,30 +3497,6 @@ impl StatusServer {
         Ok(Response::builder()
             .body(Body::from(response.write_to_bytes().unwrap()))
             .unwrap())
-    }
-
-    async fn set_raft_group_backup_export_enabled(
-        req: Request<Body>,
-        ctx: StatusContext,
-        enabled: bool,
-    ) -> hyper::Result<Response<Body>> {
-        let body = hyper::body::to_bytes(req.into_body()).await?;
-        let request: exporting::RangeRequest = match serde_json::from_slice(&body) {
-            Ok(request) => request,
-            Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
-        };
-        let (_, regions) = match Self::raft_group_backup_regions(&request, &ctx) {
-            Ok(selected) => selected,
-            Err(response) => return Ok(response),
-        };
-        let requested = regions
-            .iter()
-            .map(exporting::BackupRegion::from_region)
-            .collect::<Vec<_>>();
-        let results =
-            exporting::set_export_enabled(&ctx.rfengine, ctx.router.clone(), &requested, enabled)
-                .await;
-        Ok(Self::raft_group_backup_control_response(regions, results))
     }
 
     async fn rfengine_track_wal_progress(
@@ -4699,12 +4655,6 @@ impl StatusServer {
                             }
                             (Method::POST, "/raft-group-backup/backup") => {
                                 Self::create_raft_group_backup(req, ctx).await
-                            }
-                            (Method::POST, "/raft-group-backup/enable") => {
-                                Self::set_raft_group_backup_export_enabled(req, ctx, true).await
-                            }
-                            (Method::POST, "/raft-group-backup/disable") => {
-                                Self::set_raft_group_backup_export_enabled(req, ctx, false).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await

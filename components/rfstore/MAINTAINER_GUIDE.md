@@ -508,10 +508,16 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   transfer must not depend on completion of export reads, batching, publication,
   or state installation. Export-only Store messages bypass the auxiliary-worker
   barrier.
-- Raft-backed control lives in the `raft-log-export-control` shard property;
-  missing control means Stopped. Mode changes clear progress in the same batch,
-  while repeated requests preserve progress and any stop reason. Metadata replay
-  resolves requests using change-set sequence.
+- Export eligibility is derived from the complete preprocessed shard range and
+  PD's `raft_group_backup_interval` policy. Cross-keyspace regions never export.
+  [Backup policy](src/store/raft_group_backup/policy.rs) owns a metadata subscription task
+  and an immutable parsed map. Each `WatchKeyspaces` stream begins with a full
+  replacement; later batches update the changed keyspaces. There is no per-region
+  enable state or control proposal. Committed
+  progress and backup requests reconsider work without policy-driven peer wakeups.
+- Policy changes preserve published progress. A newer truncated boundary or a
+  Region version change requires a fresh initial snapshot. Startup has an empty
+  policy view; reconnects retain the last observed policy until resync succeeds.
 - Export follows the committed, preprocessed prefix so version changes are
   classified before publication. It reuses the apply scheduling position, with
   no entry buffer or second cursor. Batch writes become visible before hints
@@ -577,13 +583,10 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   together with truncation, so recovery cannot retain truncation ahead of export
   progress. Installation retries GC waiting on the fence using the selected
   state. Receiving a snapshot itself never proves that its logs were exported.
-- Admission and recovery integrity remain independent. Stopped Peers reject
-  publications and gossip. Installation requires an initial snapshot and coverage
-  of current truncation. Publication results carry a complete candidate state.
-  Clear allows received complete progress or a freshly published initial-flushed
-  snapshot to supply the next interval.
-  Enable/Disable operation tokens and toggle counters add no recovery invariant
-  and must not gate progress.
+- Admission and recovery integrity remain independent. Disabled keyspaces reject
+  new publications and gossip. Installation requires an initial snapshot and
+  coverage of current truncation. Delayed complete progress can be reused after
+  re-enable when the peer, range version and coverage checks still hold.
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.

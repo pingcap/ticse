@@ -26,7 +26,7 @@ use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Dura
 use async_trait::async_trait;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use dashmap::DashMap;
-use futures::{compat::Future01CompatExt, future::BoxFuture};
+use futures::{compat::Future01CompatExt, future::BoxFuture, stream::BoxStream};
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
     metapb, pdpb,
@@ -54,6 +54,11 @@ pub use self::{
 
 pub type Key = Vec<u8>;
 pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
+
+/// Keyspace metadata batches. The first batch is a complete image; subsequent
+/// batches contain changed keyspaces. A new subscription starts with a full
+/// image.
+pub type KeyspaceWatchStream = BoxStream<'static, Result<Vec<kvproto::keyspacepb::KeyspaceMeta>>>;
 
 #[derive(Default, Clone)]
 pub struct RegionStat {
@@ -833,6 +838,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         _start_id: Option<u32>,
         _limit: Option<u32>,
     ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+        unimplemented!();
+    }
+
+    /// Watches all keyspaces, starting with their current metadata.
+    fn watch_keyspaces(&self) -> PdFuture<KeyspaceWatchStream> {
         unimplemented!();
     }
 
