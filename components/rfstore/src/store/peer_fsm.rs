@@ -5907,7 +5907,7 @@ impl super::WitnessE2eRegionState {
         let preprocessed_epoch = peer.get_preprocessed_region().get_region_epoch();
         let is_witness = peer.peer.get_is_witness();
         Self {
-            schema_version: 2,
+            schema_version: 1,
             store_id: peer.peer.get_store_id(),
             peer_id: peer.peer_id(),
             region_id: peer.region_id,

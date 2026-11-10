@@ -386,7 +386,7 @@ fn test_blocked_control_is_reported_through_the_diagnostic_state() {
     }));
     expect_no_panic(before, "diagnostics must not panic");
     let state = receiver.try_recv().expect("diagnostics callback");
-    assert_eq!(state.schema_version, 2);
+    assert_eq!(state.schema_version, 1);
     assert_eq!(
         (state.blocked_control_index, state.blocked_control_term),
         (None, None)
