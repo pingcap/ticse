@@ -348,12 +348,18 @@ class ManualEnvironment:
 
     # -- cached RPC client --------------------------------------------------
     def install_probe(self, pod, binary, pod_path):
+        """Copy the cached-RPC client in over exec stdin.
+
+        The binary is not text, so this call cannot use the shared text-mode
+        helper.
+        """
         payload = Path(binary).read_bytes()
-        done = self.kubectl("exec", "-i", pod, "--", "sh", "-c",
-                            "cat > %s && chmod +x %s" % (pod_path, pod_path),
-                            stdin=payload, timeout=300)
+        command = ["kubectl", "--kubeconfig", self.kubeconfig, "-n", self.namespace,
+                   "exec", "-i", pod, "--", "sh", "-c",
+                   "cat > %s && chmod +x %s" % (pod_path, pod_path)]
+        done = subprocess.run(command, input=payload, capture_output=True, timeout=300)
         if done.returncode != 0:
-            raise RuntimeError("cannot install the probe: %s" % done.stderr[:300])
+            raise RuntimeError("cannot install the probe: %s" % done.stderr[:300].decode())
         digest = hashlib.sha256(payload).hexdigest()
         self.journal.record("probe_installed", pod=pod, path=pod_path, sha256=digest)
         return digest
