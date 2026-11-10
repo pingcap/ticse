@@ -631,7 +631,7 @@ class ManualEnvironment:
             for attempt in range(3):
                 try:
                     prewrite = prewrite_guard(self.probe(*route.argv, [route(
-                        "prewrite", start_ts=start_ts, lock_ttl_ms=60000,
+                        "prewrite", start_ts=start_ts, lock_ttl_ms=60000, timeout_ms=30000,
                         value=base64.b64encode(value).decode())])[0], commit_ts)
                     break
                 except RuntimeError:
@@ -647,10 +647,12 @@ class ManualEnvironment:
                 raise RuntimeError("a stopped process resumed before commit")
             self.journal.record("fault_still_active_before_commit", **still_down)
 
-            commit = self.probe(*route.argv, [route("commit", start_ts=start_ts, commit_ts=commit_ts)])[0]
+            commit = self.probe(*route.argv, [route(
+                "commit", start_ts=start_ts, commit_ts=commit_ts, timeout_ms=30000)])[0]
             if not commit.get("ok"):
                 raise RuntimeError("commit failed: %s" % json.dumps(commit)[:400])
-            read = self.probe(*route.argv, [route("get", read_ts=read_ts, return_value=True)])[0]
+            read = self.probe(*route.argv, [route(
+                "get", read_ts=read_ts, return_value=True, timeout_ms=30000)])[0]
             digest = hashlib.sha256(value).hexdigest()
             if not read.get("ok") or read.get("not_found") or read.get("value_sha256") != digest:
                 raise RuntimeError("read back %s, expected %s" % (read.get("value_sha256"), digest))
