@@ -208,6 +208,11 @@ impl AdminCmdEpochState {
 pub fn admin_cmd_epoch_state(admin_cmp_type: AdminCmdType) -> Option<AdminCmdEpochState> {
     let state = match admin_cmp_type {
         AdminCmdType::InvalidAdmin => AdminCmdEpochState::new(false, false, false, false),
+        // `CompactLog` keeps its defined, effect-free epoch semantics on
+        // purpose: this branch truncates through the GC tick, and apply answers
+        // a defined error result for the command. It is understood input, so it
+        // must not be treated like an uninterpretable control command that
+        // blocks a Region.
         AdminCmdType::CompactLog => AdminCmdEpochState::new(false, false, false, false),
         AdminCmdType::ComputeHash => AdminCmdEpochState::new(false, false, false, false),
         AdminCmdType::VerifyHash => AdminCmdEpochState::new(false, false, false, false),

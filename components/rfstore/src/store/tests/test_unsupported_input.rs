@@ -319,6 +319,43 @@ fn test_empty_custom_payload_in_committed_entry_does_not_panic() {
 }
 
 #[test]
+fn test_defined_compact_log_is_not_an_uninterpretable_control_entry() {
+    // `CompactLog` is understood: it has no epoch effect, actual truncation is
+    // driven by the GC tick, and apply answers a defined error result. It must
+    // keep flowing instead of blocking the Region like unknown semantics.
+    assert!(is_supported_admin_cmd(AdminCmdType::CompactLog));
+    let epoch = raftstore::store::util::admin_cmd_epoch_state(AdminCmdType::CompactLog)
+        .expect("CompactLog must stay classified");
+    assert!(!epoch.check_ver && !epoch.check_conf_ver);
+    assert!(!epoch.change_ver && !epoch.change_conf_ver);
+
+    let (_engines, mut fsm, mut context, _directory) = peer_fixture(false);
+    let region = fsm.peer.region().clone();
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(region.get_id());
+    request
+        .mut_header()
+        .set_region_epoch(region.get_region_epoch().clone());
+    let mut admin = kvproto::raft_cmdpb::AdminRequest::default();
+    admin.set_cmd_type(AdminCmdType::CompactLog);
+    request.set_admin_request(admin);
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(RAFT_INIT_LOG_TERM + 1);
+    entry.set_index(6);
+    entry.set_context(ProposalContext::CONTROL.to_vec().into());
+    entry.set_data(request.write_to_bytes().unwrap().into());
+
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, vec![entry], None);
+    assert!(
+        fsm.peer.blocked_index.is_none(),
+        "a defined command must not block the Region"
+    );
+    assert_eq!(queued_apply_indices(&context), vec![6]);
+}
+
+#[test]
 fn test_blocked_batch_does_not_queue_an_empty_apply() {
     // The very first committed entry is unprocessable, so the whole batch is
     // withheld. Nothing may be handed to the applier, not even an empty batch.
