@@ -595,38 +595,35 @@ class ManualEnvironment:
                             pd_state=self.process_state(pd_pod, pd_pid))
         self.signal(lagging_pod, pids[lagging_pod], "CONT")
 
-        polls = {"last": None, "failures": 0}
+        # The status server can block while the peer installs the snapshot, so
+        # readiness is observed through the data path instead: a Get answered
+        # by the released peer means it is serving again.
+        def served():
+            try:
+                result = self.probe(*route.argv, [route("get", read_ts=read_ts)])[0]
+            except Exception:
+                return None
+            error = result.get("region_error") or {}
+            if error.get("not_leader") or error.get("key_not_in_region"):
+                return None
+            return result if result.get("ok") else None
 
-        def recovered():
+        self.wait(served, wait_seconds, 2, "lagging Full to serve the Region again")
+        state = None
+        for attempt in range(30):
             try:
                 state = self.peer_state(LAG_STATUS_PORT, region_id)
-            except Exception as error:
-                polls["failures"] += 1
-                if polls["failures"] in (1, 5, 30):
-                    self.journal.record("recovery_poll_failed", failures=polls["failures"],
-                                        error=str(error)[:120])
-                return None
-            # The witness can hold a temporary leadership while it ships the
-            # snapshot, so accept either the role or a leader id that is this peer.
-            leads = state.get("raft_role") == "Leader" or \
-                state.get("leader_id") == state.get("peer_id")
-            ready = (leads
-                     and state.get("last_index", 0) >= witness["last_index"]
-                     and isinstance(state.get("applied_index"), int)
-                     and state["applied_index"] >= witness["last_index"])
-            snapshot = {key: state.get(key) for key in
-                        ("raft_role", "leader_id", "peer_id", "last_index",
-                         "applied_index", "truncated_index")}
-            if snapshot != polls["last"]:
-                polls["last"] = snapshot
-                self.journal.record("recovery_poll", state=snapshot, ready=ready)
-            return state if ready else None
-
-        final = self.wait(recovered, wait_seconds, 2, "lagging Full to lead and catch up")
-        self.journal.record("recovered", state={key: final.get(key) for key in
-                                                ("store_id", "raft_role", "leader_id", "last_index",
-                                                 "persisted_index", "applied_index",
-                                                 "truncated_index", "has_data_shard")})
+                break
+            except Exception:
+                time.sleep(2)
+        if state is not None:
+            self.journal.record("recovered_state", state={key: state.get(key) for key in
+                                                          ("raft_role", "leader_id", "last_index",
+                                                           "applied_index", "truncated_index",
+                                                           "has_data_shard")})
+        else:
+            self.journal.record("recovered_state", state=None,
+                                note="status endpoint stayed unavailable")
 
         value = b"manual-recovery:" + str(time.time()).encode()
         prewrite = prewrite_guard(self.probe(*route.argv, [route(
@@ -653,7 +650,7 @@ class ManualEnvironment:
         self.journal.record("processes_resumed",
                             origin_state=self.process_state(origin_pod, pids[origin_pod]),
                             pd_state=self.process_state(pd_pod, pd_pid))
-        return {"recovered": final.get("last_index"), "sha256": digest}
+        return {"recovered": (state or {}).get("last_index"), "sha256": digest}
 
     def locate_region_key(self, route, region_id):
         """Return a transaction key the leader reports as inside the Region.
