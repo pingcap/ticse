@@ -3878,6 +3878,12 @@ impl Peer {
             }
             None => committed_entries,
         };
+        if committed_entries.is_empty() && new_role.is_none() {
+            // Everything in this batch was withheld. Queueing an empty apply
+            // task would report progress the peer did not make and waste an
+            // apply round on every retransmission.
+            return;
+        }
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
         let duration = start.saturating_elapsed();
         if duration > SLOW_LOG_DURATION {

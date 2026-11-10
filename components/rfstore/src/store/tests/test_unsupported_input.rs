@@ -319,6 +319,22 @@ fn test_empty_custom_payload_in_committed_entry_does_not_panic() {
 }
 
 #[test]
+fn test_blocked_batch_does_not_queue_an_empty_apply() {
+    // The very first committed entry is unprocessable, so the whole batch is
+    // withheld. Nothing may be handed to the applier, not even an empty batch.
+    let (_engines, mut fsm, mut context, _directory) = peer_fixture(false);
+    let bad = unknown_tag_custom_entry(fsm.peer.region(), 6);
+    fsm.peer
+        .handle_raft_committed_entries(&mut context, vec![bad], None);
+    assert_eq!(fsm.peer.blocked_index.map(|(index, _)| index), Some(6));
+    assert!(
+        context.apply_msgs.msgs.is_empty(),
+        "a blocked committed batch must not queue an empty apply message"
+    );
+    assert_eq!(fsm.peer.last_applying_idx, RAFT_INIT_LOG_INDEX);
+}
+
+#[test]
 fn test_duplicated_entry_keeps_existing_rejected_semantics() {
     // `RejectedReason::Duplicated` is a defined result, not poison: it must be
     // skipped without blocking later entries.
