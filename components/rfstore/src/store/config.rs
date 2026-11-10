@@ -717,7 +717,9 @@ pub struct Config {
 
     /// The maximum batch size for raft worker in bytes.
     /// Controls how much data is processed in each raft worker batch for
-    /// efficiency.
+    /// efficiency, and is also the byte target of IO persistence batching.
+    /// The validated keyspace-fairness configuration sets this explicitly to
+    /// 512 KiB; the default stays at the historical 1 MiB value.
     pub raft_worker_max_batch_size: ReadableSize,
 
     /// Schedule independently persistable Raft IO work fairly by keyspace.
@@ -932,7 +934,7 @@ impl Default for Config {
             // The aux worker's max CPU utilization is lower because it must sync with main
             // worker.
             aux_worker_max_util: 60,
-            raft_worker_max_batch_size: ReadableSize::kb(512),
+            raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_keyspace_fairness: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
@@ -1552,7 +1554,7 @@ mod tests {
     fn test_raft_batch_size_limits() {
         let mut cfg = Config::new();
         assert_eq!(cfg.raft_entry_max_size, ReadableSize::mb(16));
-        assert_eq!(cfg.raft_worker_max_batch_size, ReadableSize::kb(512));
+        assert_eq!(cfg.raft_worker_max_batch_size, ReadableSize::mb(1));
         cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
         cfg.validate(
             ReadableSize::mb(96),
