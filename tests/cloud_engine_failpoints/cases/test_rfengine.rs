@@ -137,6 +137,103 @@ fn test_rfengine_recover_from_unhealthy() {
 // - In this codebase, `sync_dir` is that parent-directory fsync helper
 //   (`components/file_system/src/lib.rs::sync_dir`).
 //
+fn snapshot_rlog_files(
+    dir: &std::path::Path,
+) -> std::collections::HashMap<String, (u64, std::time::SystemTime)> {
+    let mut files = std::collections::HashMap::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return files,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".rlog") {
+            continue;
+        }
+        if let Ok(metadata) = entry.metadata() {
+            files.insert(name, (metadata.len(), metadata.modified().unwrap()));
+        }
+    }
+    files
+}
+
+/// A manifest persist may fail after the complete record has been written but
+/// before `sync_data` reports success. The record can therefore be durable even
+/// though the worker saw an error. Retrying the compaction in place rewrites
+/// (truncates) the same rlog names that record may already reference, and a
+/// crash during that retry can leave recovery at epoch N with an incomplete
+/// rlog while WAL epoch N is skipped.
+///
+/// The fix retries only the idempotent manifest append and stops the compaction
+/// worker when the result remains unknown. This test asserts the observable
+/// consequences: no panic / epoch assertion, rlog files are not rewritten after
+/// the failure, and a restart still verifies the data from the durable
+/// manifest.
+#[test]
+fn test_manifest_persist_uncertain_stops_retry_and_recovers() {
+    const MANIFEST_SYNC_ERROR_FP: &str = "rfengine::manifest_sync_error";
+
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
+        conf.raft_store.raft_log_gc_count_limit = Some(1_000_000);
+        conf.raft_store.raft_log_gc_threshold = 100_000;
+        conf.raft_store.raft_log_reserve_max_ticks = 1_000_000;
+        conf.rfengine.target_file_size = ReadableSize::kb(2);
+        conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(8);
+    });
+    cluster.wait_region_replicated(&[], nodes.len());
+    cluster.get_pd_client().disable_default_operator();
+
+    let mut client = cluster.new_client();
+    client.put_kv(0..1, crate::cases::i_to_key, |_| b"v0000".to_vec());
+    let region = client.get_region_by_key(&[]);
+    let leader_store_id = region.get_leader().get_store_id();
+    let leader_node_id = nodes
+        .iter()
+        .copied()
+        .find(|&node_id| cluster.get_store_id(node_id) == leader_store_id)
+        .unwrap();
+    let rfengine_dir = cluster
+        .get_rfengine(leader_node_id)
+        .db_dir()
+        .unwrap()
+        .to_path_buf();
+    let manifest_path = rfengine_dir.join("MANIFEST");
+
+    // The engine opens the manifest eagerly; the record written by the failing
+    // compaction grows the file even when its sync is reported as failed.
+    let manifest_before = fs::metadata(&manifest_path).map(|m| m.len()).unwrap_or(0);
+
+    fail::cfg(MANIFEST_SYNC_ERROR_FP, "return").unwrap();
+    let large_value = vec![b'x'; 1024];
+    client.put_kv(1..2000, crate::cases::i_to_key, |_| large_value.clone());
+    must_wait(
+        || fs::metadata(&manifest_path).map(|m| m.len()).unwrap_or(0) > manifest_before,
+        60,
+        || "timed out waiting for the manifest record to be written".to_string(),
+    );
+    // Let the bounded manifest retries exhaust and the worker stop.
+    thread::sleep(Duration::from_secs(2));
+
+    let after_failure = snapshot_rlog_files(&rfengine_dir);
+    thread::sleep(Duration::from_secs(2));
+    let later = snapshot_rlog_files(&rfengine_dir);
+    for (name, fingerprint) in &after_failure {
+        if let Some(later_fingerprint) = later.get(name) {
+            assert_eq!(
+                fingerprint, later_fingerprint,
+                "rlog {name} was rewritten after an uncertain manifest persist"
+            );
+        }
+    }
+
+    fail::remove(MANIFEST_SYNC_ERROR_FP);
+    cluster.stop_node(leader_node_id);
+    cluster.start_node(leader_node_id, |_, _| {});
+    client.verify_data_with_ref_store();
+    cluster.stop();
+}
+
 // Bug window under test:
 // - rfengine compaction does: write `.rlog` -> fsync `.rlog` data
 //   (`sync_files`) -> `sync_dir` -> write+fsync MANIFEST.

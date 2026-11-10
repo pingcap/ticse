@@ -968,6 +968,12 @@ impl EngineCore {
         } else {
             let mut file = std::fs::File::create(&tmp_file_name)
                 .table_ctx(id, "write_local_file.create_tmp")?;
+            fail::fail_point!("kvengine::write_local_file_write_error", |_| {
+                Err(Error::Io {
+                    err: std::io::Error::other("injected: write_local_file write error"),
+                    ctx: "write_local_file.write_tmp".to_owned(),
+                })
+            });
             let synced_data = file_system::write_all_with_rate_limiter(
                 &mut file,
                 data.chunk(),
@@ -977,6 +983,12 @@ impl EngineCore {
             )
             .table_ctx(id, "write_local_file.write_tmp")?;
             if synced_data < data.len() {
+                fail::fail_point!("kvengine::write_local_file_sync_error", |_| {
+                    Err(Error::Io {
+                        err: std::io::Error::other("injected: write_local_file sync error"),
+                        ctx: "write_local_file.sync_tmp".to_owned(),
+                    })
+                });
                 file.sync_data()
                     .table_ctx(id, "write_local_file.sync_tmp")?;
             }
@@ -984,7 +996,19 @@ impl EngineCore {
 
         fail_point!("before_rename_tmp_to_sst");
         let rename_time = Instant::now_coarse();
-        std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
+        fail::fail_point!("kvengine::write_local_file_rename_error", |_| {
+            Err(Error::Io {
+                err: std::io::Error::other("injected: write_local_file rename error"),
+                ctx: "write_local_file.rename".to_owned(),
+            })
+        });
+        std::fs::rename(&tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
+        // The file content is durable before the rename, but the directory entry
+        // is not. Persist it so a crash after this call cannot lose a published
+        // file; this matters for the built-in DFS path, which has no object
+        // storage copy to fall back to.
+        file_system::sync_dir(file_path.parent().unwrap_or_else(|| Path::new(".")))
+            .table_ctx(id, "write_local_file.sync_dir")?;
         let end_time = Instant::now_coarse();
         if let Some(local_dir) = file_path.parent() {
             record_local_dir_sync_success(local_dir);
@@ -1874,6 +1898,53 @@ mod tests {
             u64::from_str(segs[1]).unwrap();
             assert_eq!(segs[2], "tmp");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "failpoints")]
+    fn test_buffered_write_local_file_failures_do_not_publish() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![temp_dir.path().to_path_buf()];
+        opts.dfs_load_memory_limit = 1024 * 1024;
+        let opts = Arc::new(opts);
+        let mock_fs = Arc::new(MockDfs::new(2048));
+        let config = KvEngineConfig::default();
+        let limiter = DfsLoadLimiter::new(&config, &opts);
+        let engine = EngineCore::new_for_test(mock_fs, limiter, opts);
+
+        let file_path = temp_dir.path().join("100.sst");
+        let data = Bytes::from(vec![7u8; 256 * 1024 + 13]);
+        let write = |id: u64| {
+            engine.write_local_file_with_file_path(
+                id,
+                data.clone(),
+                false,
+                IoType::Compaction,
+                &file_path,
+            )
+        };
+
+        fail::cfg("kvengine::write_local_file_write_error", "return").unwrap();
+        assert!(write(1).is_err());
+        fail::remove("kvengine::write_local_file_write_error");
+        assert!(!file_path.exists(), "a write error must not publish a file");
+
+        fail::cfg("kvengine::write_local_file_sync_error", "return").unwrap();
+        assert!(write(2).is_err());
+        fail::remove("kvengine::write_local_file_sync_error");
+        assert!(!file_path.exists(), "a sync error must not publish a file");
+
+        fail::cfg("kvengine::write_local_file_rename_error", "return").unwrap();
+        assert!(write(3).is_err());
+        fail::remove("kvengine::write_local_file_rename_error");
+        assert!(
+            !file_path.exists(),
+            "a rename error must not publish a file"
+        );
+
+        write(4).unwrap();
+        assert_eq!(std::fs::read(&file_path).unwrap(), data.to_vec());
     }
 
     /// Test load_tables_by_ids with memory limiter using 2 concurrent threads

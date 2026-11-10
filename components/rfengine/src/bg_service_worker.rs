@@ -285,6 +285,10 @@ pub(crate) struct CompactWorker {
     peer_rlog_files: Option<Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>>,
     sub_compaction_pool: SubCompactionPool,
     compaction_batch_size: usize,
+    /// Stop the worker instead of retrying an epoch whose manifest persist
+    /// result is unknown; a retry could truncate rlog files that a durable
+    /// manifest record may already reference.
+    stop_after_manifest_error: bool,
 
     // cache write batches used for compaction, each write belongs to exact 1 epoch.
     cached_write_batches: VecDeque<CachedWriteBatch>,
@@ -352,6 +356,7 @@ impl CompactWorker {
             peer_rlog_files: cfg.rlog_offloading_enabled().then_some(peer_rlog_files),
             sub_compaction_pool: SubCompactionPool::new(cfg.compaction_concurrency),
             compaction_batch_size: cfg.compaction_batch_size,
+            stop_after_manifest_error: false,
             cached_write_batches: VecDeque::new(),
             current_batch: CachedWriteBatch::default(),
         }
@@ -370,6 +375,13 @@ impl CompactWorker {
                     self.handle_prepare_snapshot_backup(request_token);
                 }
                 CompactTask::Close => return,
+            }
+            if self.stop_after_manifest_error {
+                error!(
+                    "{}: compaction worker stops after an uncertain manifest persist",
+                    self.manifest.get_engine_id()
+                );
+                return;
             }
         }
     }
@@ -390,6 +402,14 @@ impl CompactWorker {
                 Ok(_) => break,
                 Err(Error::CompactWorkerForceStop) => return,
                 Err(err) => {
+                    if self.manifest.persist_uncertain() {
+                        error!(
+                            "{}: manifest persist for epoch {} is uncertain; refusing to retry the compaction: {:?}",
+                            engine_id, epoch_id, err
+                        );
+                        self.stop_after_manifest_error = true;
+                        return;
+                    }
                     error!(
                         "{}: failed to compact epoch {} retry_times: {}, {:?}",
                         engine_id,

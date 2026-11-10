@@ -38,6 +38,10 @@ use crate::{
 
 const REWRITE_DIFF: u32 = 10;
 
+/// Attempts to persist one complete manifest record before declaring the result
+/// uncertain. Repeating the write at the same offset is idempotent.
+const MANIFEST_PERSIST_RETRIES: usize = 3;
+
 #[derive(Debug)]
 pub(crate) struct Manifest {
     pub(crate) epoch_id: u32,
@@ -48,6 +52,11 @@ pub(crate) struct Manifest {
     pub(crate) offset: u64,
     pub(crate) engine_id: Arc<AtomicU64>,
     first_epoch: u32,
+    /// A previous change-set persist returned an error after the complete
+    /// record had been written. The record may already be durable, so the
+    /// in-memory epoch and the rlog files referenced by that epoch must not be
+    /// rewritten by a retry of the same compaction.
+    persist_uncertain: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,6 +148,7 @@ impl Manifest {
             peers: HashMap::new(),
             offset: 0,
             first_epoch: 0,
+            persist_uncertain: false,
         };
         manifest.init()?;
         Ok(manifest)
@@ -171,6 +181,14 @@ impl Manifest {
     }
 
     pub(crate) fn handle_compaction(&mut self, cs: rfenginepb::ChangeSet) -> crate::Result<()> {
+        if self.persist_uncertain {
+            // A complete record may already be durable. Appending another epoch
+            // would overwrite the unresolved record at the same offset and lose
+            // the change set it carries; only a restart may resolve this state.
+            return Err(crate::Error::Other(
+                "manifest persist result is uncertain; restart is required".to_owned(),
+            ));
+        }
         let gc_peer_ids = cs
             .get_peers()
             .iter()
@@ -178,21 +196,79 @@ impl Manifest {
             .collect::<Vec<_>>();
         self.apply_change_set(&cs)?;
         let engine_id = self.get_engine_id();
-        if self.epoch_id - self.first_epoch > REWRITE_DIFF {
+        let rewritten = self.epoch_id - self.first_epoch > REWRITE_DIFF;
+        let persisted = if rewritten {
             info!("{}: rewrite manifest epoch: {}", engine_id, self.epoch_id);
-            self.rewrite()?;
-            self.first_epoch = self.epoch_id;
+            self.retry_rewrite()
         } else {
             info!("{}: append manifest epoch: {}", engine_id, self.epoch_id);
-            self.persist_change_set(cs)?;
+            self.retry_persist_change_set(&cs)
+        };
+        match persisted {
+            Ok(()) => {
+                self.persist_uncertain = false;
+                if rewritten {
+                    self.first_epoch = self.epoch_id;
+                }
+                self.truncate_files(&gc_peer_ids);
+                Ok(())
+            }
+            Err(err) => {
+                // The complete record may already be durable even though the
+                // sync returned an error. Do not let a retry of this epoch
+                // rewrite (truncate) the rlog files that the durable record may
+                // reference; the worker stops and recovery decides from disk.
+                self.persist_uncertain = true;
+                error!(
+                    "{}: manifest persist failed for epoch {}, refusing an in-place retry: {}",
+                    engine_id, self.epoch_id, err
+                );
+                Err(err)
+            }
         }
-        self.truncate_files(&gc_peer_ids);
+    }
+
+    /// Retries the idempotent manifest append at the same offset. A complete
+    /// record written before a failed sync must not be followed by a compaction
+    /// retry that truncates the rlog files it may already reference.
+    fn retry_persist_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
+        let mut last = None;
+        for attempt in 0..MANIFEST_PERSIST_RETRIES {
+            match self.persist_change_set(cs) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    warn!("manifest append attempt {} failed: {}", attempt + 1, err);
+                    last = Some(err);
+                }
+            }
+        }
+        Err(last.expect("at least one manifest persist attempt").into())
+    }
+
+    /// Retries the atomic manifest rewrite (tmp file, rename, directory sync).
+    fn retry_rewrite(&mut self) -> crate::Result<()> {
+        let mut last = None;
+        for attempt in 0..MANIFEST_PERSIST_RETRIES {
+            match self.rewrite() {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    warn!("manifest rewrite attempt {} failed: {}", attempt + 1, err);
+                    last = Some(err);
+                }
+            }
+        }
+        Err(last.expect("at least one manifest rewrite attempt"))
+    }
+
+    fn persist_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> io::Result<()> {
+        self.offset = persist_change_set(&self.file, self.offset, cs)?;
         Ok(())
     }
 
-    fn persist_change_set(&mut self, cs: rfenginepb::ChangeSet) -> io::Result<()> {
-        self.offset = persist_change_set(&self.file, self.offset, &cs)?;
-        Ok(())
+    /// Whether a manifest persist result is unknown and the compaction worker
+    /// must stop instead of retrying the same epoch.
+    pub(crate) fn persist_uncertain(&self) -> bool {
+        self.persist_uncertain
     }
 
     fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
@@ -333,6 +409,9 @@ pub(crate) fn persist_change_set(
     offset += 8;
     file.write_all_at(&buf, offset)?;
     offset += buf.len() as u64;
+    fail::fail_point!("rfengine::manifest_sync_error", |_| Err(io::Error::other(
+        "injected: manifest sync error"
+    )));
     file.sync_data()?;
     Ok(offset)
 }
@@ -852,6 +931,53 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(retained_files, vec![rewritten_file]);
         assert!(raft_log_file_name(tmp_path, peer_id, 10, 20).exists());
+    }
+
+    #[cfg(feature = "failpoints")]
+    static MANIFEST_FAILPOINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[cfg(feature = "failpoints")]
+    fn test_manifest_persist_retries_transient_sync_error() {
+        let _serial = MANIFEST_FAILPOINT_LOCK.lock().unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::open(tmp_dir.path(), Arc::new(AtomicU64::new(999))).unwrap();
+        let mut cs = rfenginepb::ChangeSet::new();
+        cs.set_epoch_id(1);
+        fail::cfg("rfengine::manifest_sync_error", "1*return").unwrap();
+        manifest.handle_compaction(cs).unwrap();
+        fail::remove("rfengine::manifest_sync_error");
+        assert!(!manifest.persist_uncertain());
+        assert_eq!(manifest.epoch_id, 1);
+        let reopened = Manifest::open(tmp_dir.path(), Arc::new(AtomicU64::new(999))).unwrap();
+        assert_eq!(reopened.epoch_id, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "failpoints")]
+    fn test_manifest_persist_uncertain_blocks_retry_and_keeps_record() {
+        let _serial = MANIFEST_FAILPOINT_LOCK.lock().unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut manifest = Manifest::open(tmp_dir.path(), Arc::new(AtomicU64::new(999))).unwrap();
+        let mut cs = rfenginepb::ChangeSet::new();
+        cs.set_epoch_id(1);
+        fail::cfg("rfengine::manifest_sync_error", "return").unwrap();
+        assert!(manifest.handle_compaction(cs).is_err());
+        fail::remove("rfengine::manifest_sync_error");
+        assert!(manifest.persist_uncertain());
+        assert_eq!(manifest.epoch_id, 1);
+
+        // In-process retries must be refused: appending another epoch would
+        // overwrite the possibly-durable record at the same offset.
+        let mut retry = rfenginepb::ChangeSet::new();
+        retry.set_epoch_id(2);
+        assert!(manifest.handle_compaction(retry).is_err());
+        assert!(manifest.persist_uncertain());
+
+        // The complete record is already visible after reopening, so recovery
+        // starts from epoch 1 rather than replaying WAL epoch 1 again.
+        let reopened = Manifest::open(tmp_dir.path(), Arc::new(AtomicU64::new(999))).unwrap();
+        assert_eq!(reopened.epoch_id, 1);
     }
 
     #[test]
