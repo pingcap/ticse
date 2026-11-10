@@ -444,31 +444,28 @@ Why this design exists:
 ### 7.6 Tenant-aware Store flow control
 
 - The opt-in tenant policy runs after MVCC preparation and before `async_write`.
-  Its prepared-byte budget is bounded by Store memory, WAL reuse and backend
-  readiness; it is not CPU-cost admission or a hard memory reservation.
-  Region eligibility precedes
-  tenant byte grants, and Apply/flush work does not wait on this queue.
-- Request receipts retain their accounting owner across online configuration
-  changes. Mode handoffs drain old requests and debt; burst changes settle the
-  old refill window and clamp only positive credit, preserving outstanding debt.
-  Removing the last finite budget must still repay old limited debt without
-  accumulating positive credit. WAL feedback can be observation-only online;
-  this removes both its cap and backend-recovery headroom gate, never the writer
-  guard. Re-enabling learns a fresh WAL cap without changing byte ownership.
-  Cancellation refunds only known-unsubmitted tenant grants; an indeterminate
-  engine result retains outstanding accounting just as it retains the latch.
-- Sample backend readiness at the final callback's entrance, before cleanup
-  and scheduler wake. It includes quorum/apply/CDC, not just WAL persistence.
-  Only small foreground writes train this bound; dropped or untracked pending
-  probes cannot establish healthy recovery. Keep callback observation locks
-  independent of the policy and memory-source freshness independent of timers.
-- Raft IO rate control uses the Store's physical batch observer and leaves
-  callback latency in observation only. It limits local foreground writers
-  through the same byte ledger and defers to global memory fallback. Two or
-  three heavy writers can qualify together while lighter traffic is active.
-  Keep the attributed group stable across first-cut grant observations. A
-  nonbinding memory recovery cap must allow Raft IO recovery to proceed.
-  See [the byte-accounting and fallback contract](doc/features/tenant-aware-store-limiter.md).
+  Its prepared-byte budget is the lower of Store memory feedback and local
+  physical Raft IO feedback. Region eligibility precedes tenant byte grants;
+  Apply/flush work does not wait on this queue. It is neither CPU-cost admission
+  nor a hard memory reservation.
+- Request receipts retain their accounting owner across online mode, burst and
+  Raft IO changes. Handoffs drain old requests and debt. Burst changes settle
+  elapsed refill before clamping positive credit; no change erases debt or
+  refunds a submitted write. Unknown engine results retain their receipt and
+  latch until restart, because client cancellation cannot prove non-execution.
+- Physical Raft IO feedback is the only latency controller. Removing its cap
+  leaves the memory budget; callback-ready feedback, probes and configuration
+  no longer exist. Preserve memory-source freshness and the memory veto on
+  the first IO cut. Two or three heavy writers may qualify together while
+  lighter traffic is active; retain that group across first-cut observations.
+- WAL epochs and reuse margin never calculate a rate. Congestion and rotation
+  exclude baseline learning but do not block evaluation after learning finishes.
+  Healthy margin permits upward probes after five continuous seconds; it does
+  not block first cuts, idle cap release or memory recovery. The original writer
+  guard remains independent. Before the IO baseline and tenant attribution are
+  ready there is no new victim latency guarantee, and follower pressure is not
+  sent to the source leader.
+- See [the byte-accounting and fallback contract](doc/features/tenant-aware-store-limiter.md).
 
 ## 8. Read path and coprocessor execution
 

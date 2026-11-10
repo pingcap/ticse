@@ -3,8 +3,8 @@
 This prototype changes who waits for the Store memory limiter. Under selective
 pressure it throttles high-load keyspaces first, leaving lower-load keyspaces
 outside that byte bucket. It combines the existing Store memory pressure curve
-with sustained memtable-growth feedback and either
-small-write backend-ready latency or local Raft IO batch feedback. It uses
+with sustained memtable-growth feedback and local physical Raft IO batch
+feedback. It uses
 prepared write bytes for charging.
 The [Chinese design](https://pingcap.feishu.cn/wiki/UYgowKQwGiQ87Ok7Q63cWeE8nOe)
 describes the motivation and acceptance criteria. Performance claims require a
@@ -16,8 +16,6 @@ same-version workload comparison, with scheduler and Raft IO fairness enabled.
 [storage.flow-control]
 tenant-aware-mode = "legacy"
 tenant-aware-burst-window = "20ms"
-tenant-aware-backend-ready-latency-target = "5ms"
-tenant-aware-backend-ready-rate-control-enabled = true
 tenant-aware-raft-io-rate-control-enabled = false
 tenant-aware-raft-io-high-jitter-multiplier = 3.0
 tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
@@ -26,8 +24,7 @@ tenant-aware-metrics-keyspaces = []
 
 `legacy` remains the default. `observe` computes classifications but still uses
 the legacy bucket. `enforce` uses tenant selection and the managed byte bucket.
-The mode, burst window, backend-ready latency target, Raft IO feedback parameters
-and both latency feedback switches are online configurable. Observe, enforce
+The mode, burst window and Raft IO feedback parameters are online configurable. Observe, enforce
 and Raft IO rate feedback require enabled flow control and a positive Store soft
 memory limit. Raft IO rate feedback also requires the startup settings
 `raftstore.io-worker-batch-shadow = true` and
@@ -40,9 +37,8 @@ includes all tracked keyspaces, regardless of that allowlist.
 An online burst change settles elapsed credit using the old window and current
 accounting owner, then caps positive credit at the new capacity. Increasing the
 window does not fill the bucket immediately; decreasing it never erases debt.
-Mode, burst, latency target, Raft IO feedback parameters and feedback switches
-in one update are validated before any mutation and applied under one controller
-lock. The target accepts 1 ms through 1 s. Pending FIFO, issued receipts,
+Mode, burst and Raft IO feedback parameters in one update are validated before
+any mutation and applied under one controller lock. Pending FIFO, issued receipts,
 refunds and the ledger handoff remain intact.
 The background worker recomputes its token deadline; the setter itself grants no
 requests and runs no pressure feedback. Unmanaged Legacy/observe retain no
@@ -106,7 +102,7 @@ attribution is explicitly a proxy; those two measurements must not be confused.
 
 With fresh observations, the memory-derived budget is the lower of the legacy
 curve and an internal growth cap. The managed rate `B` is the lower of that
-memory budget and the selected latency cap described below. Recovery in one domain cannot erase the other domains' finite caps.
+memory budget and the physical Raft IO cap described below. Recovery in one domain cannot erase the other domains' finite caps.
 Sustained growth above the soft memory limit, with shrinking headroom, lowers this
 cap using recent local grants as its starting point. Each sufficiently spaced new
 sample can lower it once, with the existing minimum rate as a floor. This can
@@ -175,8 +171,8 @@ three continuously for five seconds, a performance controller may probe a
 higher effective budget. Lower headroom resets that qualification. This rule
 does not calculate a rate, convert epochs to bytes, seed a cap from grants or
 lower an unlimited budget. It does not block the first IO cut, idle IO-cap
-release, or recovery from a memory emergency. IO and callback-ready feedback
-consume the same eligibility result; an increase that remains hidden behind
+release, or recovery from a memory emergency. Raft IO recovery consumes this
+eligibility result; an increase that remains hidden behind
 another tighter cap does not raise the effective budget.
 
 Unhealthy WAL and rotation windows remain ineligible for healthy-baseline
@@ -189,81 +185,12 @@ qualified IO baseline and tenant attribution exist, memory protection and the
 engine writer guard remain, but there is no new admission latency fallback.
 A guard-stopped-time controller would require separate design and validation.
 
-## Backend-ready latency feedback
-
-`tenant-aware-backend-ready-rate-control-enabled = false` leaves this feedback
-in observation only. Enabling Raft IO rate feedback also makes backend-ready
-feedback observation only, regardless of the backend switch. When effective
-backend-ready control changes, its learned cap and recovery evidence are cleared.
-The latency observations remain available with either control switch setting.
-
-The scheduler starts a probe after flow-control permission immediately before
-`async_write`. It finishes at the existing final `on_applied` callback entrance,
-before lock cleanup and the future's notify/wake. The elapsed time includes
-Raft queues, required-quorum progress, apply and possible CDC barriers; it is
-neither pure local persist time nor the RPC time of an early response. A slow
-noncritical follower is not necessarily visible through this signal.
-
-Only foreground pessimistic lock, prewrite and commit writes with nonzero
-prepared size at most 4 KiB train the controller. Larger foreground writes have
-a separate diagnostic histogram and cannot bias the small-write threshold.
-An independent fixed 64-slot ring of 100 ms buckets and at most 4096 live timed small
-probes bounds storage. The callback takes only this publisher's short mutex; it
-cannot acquire the policy lock, drive grants, settle bytes or retain an engine.
-There is no request/Region map. Errors, callback drops, capacity overflow and
-callbacks from an invalidated observation generation are unknown evidence,
-separate from the existing unknown-byte-owner ledger. They never count as fast
-successes. Pending probes remain visible until real completion/drop, including
-after their start bucket is reused.
-
-The feedback evaluates two seconds of closed completion buckets every two
-seconds. A bad window needs at least 20 successes spread over ten 100 ms buckets,
-at least ten slow buckets constituting half the occupied buckets, and at least
-1% of successes above the target. Two consecutive bad windows permit a 20% cut.
-A single 100 ms peak straddling two windows cannot meet that time coverage.
-A probe still unfinished after at least two seconds is right-censored slow
-evidence even without successful completions; the same two-observation rule
-allows sustained stalled work to cut after roughly four to six seconds, subject
-to available grant evidence and control scheduling. Missing completions alone
-never establish health.
-
-The first cap starts at 80% of recent **actual grants**, only above the existing
-Store minimum and with fresh write demand. It does not require a previously
-limited tenant: pure IO overload must be able to create a finite budget and let
-the existing selection policy identify the largest contributor. Further cuts
-start from the lower of this cap and the other domains' current budget, rather
-than learning already throttled throughput as capacity. The positive Store
-minimum remains a floor. Legacy does not run this feedback or change its rate;
-Observe computes shadow feedback using actual legacy grants.
-
-Recovery requires fresh, sufficient small-write samples: none above target and
-at least 99% below 70% of target, no unknown observations and no overdue live
-probe. Ten seconds of these healthy observations permit a 5% increase only while
-this cap binds, limited demand is queued, memory is healthy and WAL reuse
-headroom has qualified for performance recovery when a source exists. Recovery does not require
-a new compacted epoch. A new explicit slow sample or target-overdue probe during
-this tentative increase withdraws only that increase at the normal 100 ms
-control cadence; it need not wait for the stronger sustained-cut condition.
-Consecutive failed probes back off by 20, 40, 80 and at most 160 seconds. Unknown
-or idle observations hold the finite cap and prohibit further recovery; they
-never stop token refill or clear the cap to infinity. A mode/target update
-invalidates good/bad observation windows while retaining the cap, receipts,
-pending work, virtual positions and debt.
-
-`tikv_tenant_store_limiter_backend_ready_seconds{size="small"|"other"}` records
-successful callback latency in every mode, including Legacy. The separate
-`backend_observations_total` counter identifies eligible starts, excluded large
-writes, ready callbacks and unknown outcomes. Store state exposes the target,
-closed-window samples/slow buckets/unknown count, last-success age, pending
-probe count/a lower bound on oldest age, byte cap/binding status, cuts, probes, rollbacks and
-recovery-probe age/cooldown. Observation gauges remain live in Legacy; control
-cap/action gauges still retain the last policy state while Legacy is inactive.
-All are bounded Store-level fields without new tenant/Region cardinality.
-Capacity-overflow probes retain a scalar live-unknown count until completion or
-drop; the unknown gauge includes this count even after the start event's window
-expires. It is then replaced by a windowed unknown outcome. Retired start buckets
-publish only the fixed ring-span-minus-one-bucket age lower bound; finishing an
-older retired probe cannot overstate the remaining probes' ages.
+The former callback-ready feedback, its latency target and rate-control switch,
+callback probes and related metrics have been removed. Disabling Raft IO rate
+feedback therefore leaves only the memory-derived budget; it cannot activate a
+different latency controller. Remove the two retired `tenant-aware-backend-ready-*`
+settings from deployment configuration. Online updates using those keys are
+rejected atomically, including batches that also change supported settings.
 
 ## Raft IO batch feedback
 
@@ -357,10 +284,10 @@ counters aggregate copies within a writer kind and are not device bandwidth.
 measure completed durable rlog-file work, including successful files from a
 retried epoch. None of these counters estimates or installs a WAL rate; use them
 with compaction duration to explain why epoch progress changes.
-`raft_io_rate_control_enabled` and `backend_ready_rate_control_enabled` report
-the configured switches. `raft_io_rate_limit_bytes` and `raft_io_rate_binding`
-show the applied Raft IO cap and whether it limits `B`. `backend_control_active`
-shows whether backend-ready control is effective.
+`raft_io_rate_control_enabled` reports the configured Raft IO switch.
+`raft_io_rate_limit_bytes` and `raft_io_rate_binding` show the applied physical
+Raft IO cap and whether it limits `B`. No callback-latency cap or action metrics
+remain.
 The Raft IO shadow gauges `moderate_qualified_windows` and `last_cut_moderate`
 show recent qualifying windows and whether the last cut used them.
 `local_cohort_size` reports the selected group size, with zero when the

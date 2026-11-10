@@ -78,12 +78,6 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             let burst = flow_control
                 .remove("tenant_aware_burst_window")
                 .map(ReadableDuration::from);
-            let backend_target = flow_control
-                .remove("tenant_aware_backend_ready_latency_target")
-                .map(ReadableDuration::from);
-            let backend_ready_rate_control = flow_control
-                .remove("tenant_aware_backend_ready_rate_control_enabled")
-                .map(bool::from);
             let raft_io_rate_control = flow_control
                 .remove("tenant_aware_raft_io_rate_control_enabled")
                 .map(bool::from);
@@ -101,20 +95,13 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
                 high_jitter_multiplier: raft_io_high_jitter_multiplier,
                 min_anchor_rate_ratio: raft_io_min_anchor_rate_ratio,
             });
-            if mode.is_some()
-                || burst.is_some()
-                || backend_target.is_some()
-                || backend_ready_rate_control.is_some()
-                || raft_io.is_some()
-            {
+            if mode.is_some() || burst.is_some() || raft_io.is_some() {
                 self.scheduler
                     .lock()
                     .unwrap()
                     .update_tenant_store_limiter_config(
                         mode.as_deref(),
                         burst.map(|v| v.0),
-                        backend_target.map(|v| v.0),
-                        backend_ready_rate_control,
                         raft_io,
                     )?;
             }

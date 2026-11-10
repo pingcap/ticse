@@ -4,7 +4,6 @@ use std::{sync::Arc, time::Duration};
 
 use kvengine::limiter::{RegionLimiter, StoreLimiter};
 
-pub mod backend_ready;
 mod raft_io_batch_shadow;
 pub mod tenant;
 mod tenant_policy;

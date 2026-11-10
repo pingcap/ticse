@@ -688,18 +688,12 @@ pub struct FlowControlConfig {
     pub tenant_aware_mode: String,
     /// Maximum positive credit retained by the shared tenant-aware byte bucket.
     pub tenant_aware_burst_window: ReadableDuration,
-    /// Target for small foreground writes from submission to final callback;
-    /// includes quorum/apply/CDC and excludes the subsequent scheduler wake.
-    pub tenant_aware_backend_ready_latency_target: ReadableDuration,
-    /// Applies the backend-ready rate cap when Raft IO feedback is disabled.
-    /// Disabling it preserves backend-ready observations.
-    pub tenant_aware_backend_ready_rate_control_enabled: bool,
     /// Deprecated no-op, retained only to read older configuration files.
     /// WAL epochs and reuse headroom are always observed; no WAL rate is set.
     #[online_config(skip)]
     pub tenant_aware_wal_rate_control_enabled: bool,
-    /// Applies the Raft IO rate cap in enforce mode and supersedes the
-    /// backend-ready cap. Requires the startup Raft IO batch observer.
+    /// Applies the local physical Raft IO rate cap in enforce mode.
+    /// Requires the startup Raft IO batch observer.
     pub tenant_aware_raft_io_rate_control_enabled: bool,
     /// Multiplier on the learned healthy jitter when setting the Raft IO high
     /// latency threshold. The threshold is at least twice the healthy baseline.
@@ -752,8 +746,6 @@ impl Default for FlowControlConfig {
             enable: true,
             tenant_aware_mode: "legacy".to_owned(),
             tenant_aware_burst_window: ReadableDuration::millis(20),
-            tenant_aware_backend_ready_latency_target: ReadableDuration::millis(5),
-            tenant_aware_backend_ready_rate_control_enabled: true,
             tenant_aware_wal_rate_control_enabled: false,
             tenant_aware_raft_io_rate_control_enabled: false,
             tenant_aware_raft_io_high_jitter_multiplier:
@@ -801,11 +793,6 @@ impl FlowControlConfig {
             );
         }
         let mut metric_keyspaces = std::collections::HashSet::new();
-        if !(Duration::from_millis(1)..=Duration::from_secs(1))
-            .contains(&self.tenant_aware_backend_ready_latency_target.0)
-        {
-            return Err("storage.flow-control.tenant-aware-backend-ready-latency-target must be between 1ms and 1s".into());
-        }
         validate_tenant_raft_io_tuning(
             Some(self.tenant_aware_raft_io_high_jitter_multiplier),
             Some(self.tenant_aware_raft_io_min_anchor_rate_ratio),
@@ -1115,16 +1102,10 @@ mod tests {
             config.tenant_aware_burst_window,
             ReadableDuration::millis(20)
         );
-        assert_eq!(
-            config.tenant_aware_backend_ready_latency_target,
-            ReadableDuration::millis(5)
-        );
         let defaults: FlowControlConfig = toml::from_str("").unwrap();
         assert_eq!(defaults, config);
-        assert!(defaults.tenant_aware_backend_ready_rate_control_enabled);
         assert!(!defaults.tenant_aware_wal_rate_control_enabled);
         assert!(!defaults.tenant_aware_raft_io_rate_control_enabled);
-        config.tenant_aware_backend_ready_rate_control_enabled = false;
         config.tenant_aware_wal_rate_control_enabled = false;
         config.tenant_aware_raft_io_rate_control_enabled = true;
         config.tenant_aware_raft_io_high_jitter_multiplier = 1.25;
@@ -1155,15 +1136,6 @@ mod tests {
         for burst in [Duration::ZERO, Duration::from_millis(1001)] {
             let mut config = valid.clone();
             config.tenant_aware_burst_window = ReadableDuration(burst);
-            config.validate().unwrap_err();
-        }
-        for target in [
-            Duration::ZERO,
-            Duration::from_micros(999),
-            Duration::from_millis(1001),
-        ] {
-            let mut config = valid.clone();
-            config.tenant_aware_backend_ready_latency_target = ReadableDuration(target);
             config.validate().unwrap_err();
         }
         for multiplier in [1.24, 4.01, f64::INFINITY, f64::NAN] {

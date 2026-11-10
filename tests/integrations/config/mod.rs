@@ -694,8 +694,6 @@ fn test_serde_custom_tikv_config() {
             enable: false,
             tenant_aware_mode: "legacy".to_owned(),
             tenant_aware_burst_window: ReadableDuration::millis(20),
-            tenant_aware_backend_ready_latency_target: ReadableDuration::millis(5),
-            tenant_aware_backend_ready_rate_control_enabled: true,
             tenant_aware_wal_rate_control_enabled: false,
             tenant_aware_raft_io_rate_control_enabled: false,
             tenant_aware_raft_io_high_jitter_multiplier: 3.0,

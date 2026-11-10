@@ -487,14 +487,6 @@
 ## Online positive credit window, between 1ms and 1s. A legal request
 ## larger than this window uses one full byte debt, not an extra token bucket.
 # tenant-aware-burst-window = "20ms"
-# Target from small foreground write submission to final callback, including
-# quorum/apply/CDC, excluding the subsequent scheduler wake. Online: 1ms..1s.
-# tenant-aware-backend-ready-latency-target = "5ms"
-
-## Online backend-ready rate feedback. False keeps backend-ready observations
-## and removes its cap. Enabling Raft IO rate feedback also removes this cap.
-# tenant-aware-backend-ready-rate-control-enabled = true
-
 ## Online Raft IO rate feedback in tenant-aware enforce mode. It uses the
 ## existing byte bucket and the Store's physical batch observations.
 ## Requires raftstore.io-worker-batch-shadow at startup. Disabling this

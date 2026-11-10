@@ -12,15 +12,9 @@ use std::{
 
 use rfengine::WalPressureSnapshot;
 
-use super::{
-    backend_ready::{
-        Conditions as BackendConditions, Feedback as BackendFeedback,
-        Observation as BackendObservation,
-    },
-    raft_io_batch_shadow::{
-        Cohort as RaftIoCohort, Load as RaftIoLoad, MultiAttribution as RaftIoMultiAttribution,
-        Safety as RaftIoSafety,
-    },
+use super::raft_io_batch_shadow::{
+    Cohort as RaftIoCohort, Load as RaftIoLoad, MultiAttribution as RaftIoMultiAttribution,
+    Safety as RaftIoSafety,
 };
 
 const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
@@ -119,16 +113,9 @@ pub struct Snapshot {
     pub wal_reuse_headroom: usize,
     /// WAL reuse pressure blocks performance-cap increases, not grants.
     pub wal_recovery_blocked: bool,
-    pub backend_ready_rate_control_enabled: bool,
     pub raft_io_rate_control_enabled: bool,
     pub raft_io_rate_limit: f64,
     pub raft_io_rate_binding: bool,
-    pub backend_rate_limit: f64,
-    pub backend_cuts: u64,
-    pub backend_probes: u64,
-    pub backend_rollbacks: u64,
-    pub backend_probe_age_seconds: f64,
-    pub backend_probe_cooldown_seconds: f64,
 }
 
 /// An on-demand view for a bounded keyspace metrics allowlist.
@@ -391,9 +378,6 @@ pub struct Policy {
     growth_idle_since: Option<Instant>,
     wal_pressure: Option<WalPressureSnapshot>,
     wal_recovery_healthy_since: Option<Instant>,
-    backend_observation: Option<BackendObservation>,
-    backend_feedback: BackendFeedback,
-    backend_ready_rate_control_enabled: bool,
     raft_io_rate_control_enabled: bool,
     raft_io_rate_limit: f64,
     last_limited_wait: Instant,
@@ -453,9 +437,6 @@ impl Policy {
             growth_idle_since: None,
             wal_pressure: None,
             wal_recovery_healthy_since: None,
-            backend_observation: None,
-            backend_feedback: BackendFeedback::new(now),
-            backend_ready_rate_control_enabled: true,
             raft_io_rate_control_enabled: false,
             raft_io_rate_limit: f64::INFINITY,
             last_limited_wait: now,
@@ -478,17 +459,6 @@ impl Policy {
     /// sample timestamp. No source preserves the memory-only policy.
     pub fn set_wal_pressure(&mut self, pressure: Option<WalPressureSnapshot>) {
         self.wal_pressure = pressure;
-    }
-
-    /// Caches an independent callback observation; no feedback runs here.
-    pub fn set_backend_observation(&mut self, observation: BackendObservation) {
-        self.backend_observation = Some(observation);
-    }
-
-    /// Invalidates decision windows without changing the finite cap or ledger.
-    pub fn reset_backend_evidence(&mut self, target: Duration, now: Instant) {
-        self.backend_observation = None;
-        self.backend_feedback.reset(target, now);
     }
 
     fn ensure_tenant(&mut self, keyspace: u32, now: Instant) -> Result<(), QueueFull> {
@@ -664,41 +634,25 @@ impl Policy {
             })
     }
 
-    /// Selects at most one latency feedback source and settles the old refill
-    /// rate before the next control tick. Request ownership stays on this
-    /// ledger.
-    pub fn update_latency_rate_control(
+    /// Changes Raft IO feedback after settling the old refill rate. Disabling
+    /// feedback clears its cap without moving request ownership or byte debt.
+    pub fn update_raft_io_rate_control(
         &mut self,
-        backend: Option<bool>,
-        raft_io: Option<bool>,
+        enabled: bool,
         now: Instant,
         pressure: Pressure,
         allow_grant: bool,
     ) -> bool {
-        let backend = backend.unwrap_or(self.backend_ready_rate_control_enabled);
-        let raft_io = raft_io.unwrap_or(self.raft_io_rate_control_enabled);
-        if backend == self.backend_ready_rate_control_enabled
-            && raft_io == self.raft_io_rate_control_enabled
-        {
+        if enabled == self.raft_io_rate_control_enabled {
             return false;
         }
         self.refill_for_mode(now, pressure, allow_grant);
-        let backend_was_active = self.backend_rate_control_active();
-        self.backend_ready_rate_control_enabled = backend;
-        self.raft_io_rate_control_enabled = raft_io;
-        if backend_was_active != self.backend_rate_control_active() {
-            self.backend_feedback.clear_rate(now);
-            self.backend_observation = None;
-        }
-        if !raft_io {
+        self.raft_io_rate_control_enabled = enabled;
+        if !enabled {
             self.set_raft_io_rate_limit(f64::INFINITY);
         }
         self.last_control = None;
         true
-    }
-
-    pub fn backend_rate_control_active(&self) -> bool {
-        self.backend_ready_rate_control_enabled && !self.raft_io_rate_control_enabled
     }
 
     pub fn raft_io_rate_control_enabled(&self) -> bool {
@@ -918,9 +872,8 @@ impl Policy {
                 .wal_pressure
                 .is_some_and(|wal| wal.reuse_headroom() <= 1),
             wal_epoch: self.wal_pressure.map(|wal| wal.current_epoch_id),
-            // A memory or latency cap must not teach the healthy baseline.
-            learning_blocked: self.memory_rate.is_finite()
-                || self.backend_feedback.rate.is_finite(),
+            // Memory throttling cannot establish a healthy IO baseline.
+            learning_blocked: self.memory_rate.is_finite(),
         }
     }
 
@@ -1082,32 +1035,7 @@ impl Policy {
                 self.last_recovery_step = now;
             }
         }
-        let other_rate = self.memory_rate;
-        if self.backend_rate_control_active()
-            && let Some(sample) = self.backend_observation
-        {
-            let conditions = BackendConditions {
-                actual_grant_rate: self.granted_rate(tick),
-                demand: (sample.pending != 0 || sample.success_age <= Duration::from_millis(500))
-                    && (self.has_pending() || self.demand_rate(tick) > pressure.min_rate)
-                    && !self.global_fallback
-                    && emergency.is_none(),
-                limited_backlog: self
-                    .tenants
-                    .values()
-                    .any(|tenant| tenant.limited && !tenant.queue.is_empty()),
-                other_rate,
-                safe_to_recover: recovering
-                    && !self.global_fallback
-                    && emergency.is_none()
-                    && (self.wal_recovery_allowed() || self.backend_feedback.rate >= other_rate),
-                min_rate: pressure.min_rate.max(1.0),
-            };
-            self.backend_feedback.observe(now, sample, conditions);
-        }
-        self.total_rate = other_rate
-            .min(self.backend_feedback.rate)
-            .min(self.effective_raft_io_rate_limit());
+        self.total_rate = self.memory_rate.min(self.effective_raft_io_rate_limit());
 
         // Metadata is retained for outstanding receipts, queues and debt. This
         // avoids recreating a tenant with a zero virtual position after a pause.
@@ -1192,10 +1120,6 @@ impl Policy {
             && self.effective_raft_io_rate_limit() <= self.memory_rate
         {
             "raft_io"
-        } else if self.backend_feedback.rate.is_finite()
-            && self.backend_feedback.rate <= self.memory_rate
-        {
-            "backend_ready"
         } else if pressure.rate.is_infinite() {
             "recovering"
         } else {
@@ -1447,23 +1371,10 @@ impl Policy {
             wal_ring_len: self.wal_pressure.map_or(0, |wal| wal.epoch_rotate_len),
             wal_reuse_headroom: self.wal_pressure.map_or(0, |wal| wal.reuse_headroom()),
             wal_recovery_blocked: !self.wal_recovery_allowed(),
-            backend_ready_rate_control_enabled: self.backend_ready_rate_control_enabled,
             raft_io_rate_control_enabled: self.raft_io_rate_control_enabled,
             raft_io_rate_limit: self.effective_raft_io_rate_limit(),
             raft_io_rate_binding: self.reason == "raft_io"
                 && self.effective_raft_io_rate_limit().is_finite(),
-            backend_rate_limit: self.backend_feedback.rate,
-            backend_cuts: self.backend_feedback.cuts,
-            backend_probes: self.backend_feedback.probes,
-            backend_rollbacks: self.backend_feedback.rollbacks,
-            backend_probe_age_seconds: self
-                .backend_feedback
-                .probe_age(self.last_control.unwrap_or(self.origin))
-                .as_secs_f64(),
-            backend_probe_cooldown_seconds: self
-                .backend_feedback
-                .probe_cooldown(self.last_control.unwrap_or(self.origin))
-                .as_secs_f64(),
         }
     }
 
@@ -1535,85 +1446,6 @@ fn finite_rate(pressure: Pressure) -> f64 {
         pressure.min_rate.max(1.0)
     } else {
         pressure.rate.max(0.0)
-    }
-}
-
-#[cfg(test)]
-mod backend_tests {
-    use super::*;
-
-    #[test]
-    fn test_backend_pure_io_budget_classifies_heavy_tenant_and_keeps_victim_bypass() {
-        let origin = Instant::now();
-        let mut policy = Policy::new(Duration::from_millis(5), 1 << 20, origin);
-        for step in 1..=40 {
-            let now = origin + Duration::from_millis(step * 100);
-            policy.record_observed(1, 100, now);
-            policy.record_observed(2, 1, now);
-            policy.set_backend_observation(BackendObservation {
-                observed_at: now,
-                successes: 200,
-                slow: 200,
-                healthy: 0,
-                sample_buckets: 20,
-                slow_buckets: 20,
-                unknown: 0,
-                pending: 0,
-                oldest_pending_age: Duration::ZERO,
-                success_age: Duration::ZERO,
-            });
-            let pressure = Pressure {
-                usage: 0,
-                soft: 1000,
-                hard: 2000,
-                min_rate: 10.0,
-                rate: f64::INFINITY,
-                observed_at: now,
-                age: Duration::ZERO,
-                process_pressure: false,
-            };
-            assert!(policy.tick(now, pressure, false).is_empty());
-        }
-        let snapshot = policy.snapshot();
-        assert!(snapshot.source_rate.is_infinite());
-        assert_eq!(snapshot.backend_cuts, 1);
-        assert_eq!(snapshot.total_rate, snapshot.backend_rate_limit);
-        assert_eq!(snapshot.reason, "backend_ready");
-        assert!(!snapshot.global_fallback);
-        assert!(policy.tenants[&1].limited);
-        assert!(!policy.tenants[&2].limited);
-        assert_eq!(snapshot.inflight_bytes, 0);
-        assert_eq!(snapshot.balance, 0.0);
-    }
-
-    #[test]
-    fn test_backend_target_reset_preserves_finite_cap_and_existing_receipt() {
-        let origin = Instant::now();
-        let mut policy = Policy::new(Duration::from_millis(5), 1 << 20, origin);
-        let id = policy.enqueue(1, 100, origin).unwrap();
-        let pressure = Pressure {
-            usage: 0,
-            soft: 1000,
-            hard: 2000,
-            min_rate: 10.0,
-            rate: f64::INFINITY,
-            observed_at: origin,
-            age: Duration::ZERO,
-            process_pressure: false,
-        };
-        let mut grants = policy.tick(origin, pressure, true);
-        assert_eq!(grants.len(), 1);
-        let grant = grants.pop().unwrap();
-        assert_eq!(grant.id, id);
-        policy.backend_feedback.rate = 500.0;
-        let before = policy.snapshot();
-        policy.reset_backend_evidence(Duration::from_millis(10), origin);
-        let after = policy.snapshot();
-        assert_eq!(after.backend_rate_limit, 500.0);
-        assert_eq!(before.balance, after.balance);
-        assert_eq!(before.inflight_bytes, after.inflight_bytes);
-        policy.refund(grant, origin);
-        assert!(policy.drained());
     }
 }
 
@@ -1831,10 +1663,7 @@ mod tests {
             usage: 800,
             ..pressure(1000.0)
         };
-        p.backend_feedback.rate = 80.0;
-        assert!(p.update_latency_rate_control(None, Some(true), now, healthy, true));
-        assert!(!p.backend_rate_control_active());
-        assert!(p.backend_feedback.rate.is_infinite());
+        assert!(p.update_raft_io_rate_control(true, now, healthy, true));
         p.set_raft_io_rate_limit(200.0);
 
         record_load(&mut p, 1, 900, now);
@@ -1851,8 +1680,7 @@ mod tests {
         assert_eq!(p.balance, -500.0);
 
         let queued = p.enqueue(1, 500, now).unwrap();
-        assert!(p.update_latency_rate_control(None, Some(false), now, healthy, true));
-        assert!(p.backend_rate_control_active());
+        assert!(p.update_raft_io_rate_control(false, now, healthy, true));
         assert!(p.tick(now, healthy, true).is_empty());
         assert_eq!(p.total_rate, 1000.0);
         assert_eq!(p.balance, -500.0);
@@ -1929,7 +1757,7 @@ mod tests {
             usage: 2000,
             ..pressure(300.0)
         };
-        p.update_latency_rate_control(None, Some(true), now, hard, true);
+        p.update_raft_io_rate_control(true, now, hard, true);
         p.set_raft_io_rate_limit(200.0);
         p.tick(now, hard, true);
         assert!(p.global_fallback);
