@@ -12,3 +12,4 @@ mod test_prevote;
 mod test_region_heartbeat;
 mod test_split_region;
 mod test_transfer_leader;
+mod test_witness_unsupported_control;

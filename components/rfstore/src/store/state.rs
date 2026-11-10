@@ -73,7 +73,9 @@ pub struct RaftState {
 }
 
 impl RaftState {
-    pub(crate) fn marshal(&self) -> Bytes {
+    /// Encodes the durable raft state exactly as RFEngine stores it. Public so
+    /// recovery tooling and integration fixtures can round-trip the same bytes.
+    pub fn marshal(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(40);
         buf.put_u64_le(self.term);
         buf.put_u64_le(self.vote);

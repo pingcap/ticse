@@ -800,7 +800,6 @@ fn test_unknown_committed_owner_does_not_starve_foreign_persisted_callback() {
     let record = fixture.hold_owner(OwnerKind::Recovery);
     let _outcome = fixture.attempt_unknown_ready();
     fixture.assert_owner_evidence(&record);
-    let owner_usage = record.io_used();
     assert_eq!(
         fixture.owner.phase(record.id()),
         Some(DrainPhase::Sealing),
@@ -846,7 +845,6 @@ fn test_unknown_committed_owner_does_not_starve_foreign_new_persistence() {
     let record = fixture.hold_owner(OwnerKind::Recovery);
     let _outcome = fixture.attempt_unknown_ready();
     fixture.assert_owner_evidence(&record);
-    let owner_usage = record.io_used();
     fixture.complete_quarantine();
     assert!(
         fixture.owner.record().is_none(),
