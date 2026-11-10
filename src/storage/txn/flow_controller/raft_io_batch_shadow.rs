@@ -53,6 +53,12 @@ lazy_static! {
         &["rule"]
     )
     .unwrap();
+    static ref BASELINE_QUALIFIED: IntCounterVec = register_int_counter_vec!(
+        "tikv_tenant_store_limiter_raft_io_shadow_baseline_qualified_windows_total",
+        "Closed windows that would qualify while the Store baseline is not ready,          by rule set. Each window contributes one result per rule set.",
+        &["rule"]
+    )
+    .unwrap();
     static ref BASELINE_REJECTS: IntCounterVec = register_int_counter_vec!(
         "tikv_tenant_store_limiter_raft_io_shadow_baseline_reject_total",
         "Gate hits of closed windows evaluated while the baseline is not ready. \
@@ -272,7 +278,6 @@ impl LearningGates {
         ]
     }
 
-    #[cfg(test)]
     fn old_reject(&self) -> bool {
         self.hits().iter().any(|(_, hit)| *hit)
     }
@@ -294,6 +299,12 @@ impl LearningGates {
             if !REMOVED_BASELINE_REASONS.contains(&reason) {
                 BASELINE_REJECTS.with_label_values(&["new", reason]).inc();
             }
+        }
+        if !self.old_reject() {
+            BASELINE_QUALIFIED.with_label_values(&["old"]).inc();
+        }
+        if !self.new_reject() {
+            BASELINE_QUALIFIED.with_label_values(&["new"]).inc();
         }
     }
 }
@@ -657,6 +668,7 @@ impl Shadow {
         }
         for rule in ["old", "new"] {
             BASELINE_WINDOW_TOTAL.with_label_values(&[rule]);
+            BASELINE_QUALIFIED.with_label_values(&[rule]);
             for reason in BASELINE_REASONS {
                 BASELINE_REJECTS.with_label_values(&[rule, reason]);
             }

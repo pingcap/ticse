@@ -289,7 +289,11 @@ retried epoch.
 window overlapped background WAL compaction, including its read, encode, write
 and sync work. It is observation only: it does not gate baseline learning or
 pressure decisions, and it must be read together with the learning counters
-when judging whether compaction polluted a sample. None of these counters estimates or installs a WAL rate; use them
+when judging whether compaction polluted a sample. Observation starts when the
+Store enables batch observation, so a compaction that finishes before binding
+is not covered; overlap zero is not proof that no compaction ran. This is a
+per-window overlap, not a per-unit join: a long batch that completes after
+compaction ended can still have been delayed by it. None of these counters estimates or installs a WAL rate; use them
 with compaction duration to explain why epoch progress changes.
 `raft_io_rate_control_enabled` reports the configured Raft IO switch.
 `raft_io_rate_limit_bytes` and `raft_io_rate_binding` show the applied physical
@@ -305,10 +309,13 @@ sets: `rule="new"` is effective and no longer rejects a window only because
 more than one tenant is active or a barrier batch appeared, while `rule="old"`
 keeps those two counterfactual gates. A window can hit several gates, so
 reasons are not additive; summing old and new counters double-counts one
-window. The reasons are `warmup`, `memory`, `wal_or_epoch`, `learning_blocked`,
-`active`, `small_count`, `small_ratio`, `special`, `backlog` and `busy`. These
-counters explain why a baseline is not ready; they do not change pressure
-decisions or sampling. A long in-flight batch is not a baseline gate: it is
+window. `tikv_tenant_store_limiter_raft_io_shadow_baseline_qualified_windows_total{rule}`
+counts the complementary result, one per window and rule set, so the
+qualification rate is `qualified / windows` for that rule; reasons alone cannot
+be summed into a rejected-window count. The reasons are `warmup`, `memory`,
+`wal_or_epoch`, `learning_blocked`, `active`, `small_count`, `small_ratio`,
+`special`, `backlog` and `busy`. These counters explain why a baseline is not
+ready; they do not change pressure decisions or sampling. A long in-flight batch is not a baseline gate: it is
 visible only through `inflight_age_seconds` and the ready-state stall check.
 `local_cohort_size` reports the selected group size, with zero when the
 controller is using single-tenant evidence or has no attribution.

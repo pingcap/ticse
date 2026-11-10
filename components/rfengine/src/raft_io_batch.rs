@@ -212,19 +212,45 @@ impl RaftIoBatchObserver {
         let now_ns = self.elapsed_ns(Instant::now());
         self.account_compaction(&mut state, now_ns);
         state.compacting = compacting;
-        state.compaction_accounted_ns = now_ns;
+        state.compaction_accounted_ns = state.compaction_accounted_ns.max(now_ns);
+    }
+
+    #[cfg(test)]
+    fn set_compacting_at(&self, at: Instant, compacting: bool) {
+        let mut state = self.observations.lock().unwrap();
+        let now_ns = self.elapsed_ns(at);
+        self.account_compaction(&mut state, now_ns);
+        state.compacting = compacting;
+        state.compaction_accounted_ns = state.compaction_accounted_ns.max(now_ns);
+    }
+
+    #[cfg(test)]
+    fn account_compaction_at(&self, at: Instant) {
+        let mut state = self.observations.lock().unwrap();
+        let now_ns = self.elapsed_ns(at);
+        self.account_compaction(&mut state, now_ns);
+    }
+
+    #[cfg(test)]
+    fn window_overlap_seconds(&self, second: u64) -> f64 {
+        let state = self.observations.lock().unwrap();
+        state.window(second).compaction_overlap_seconds()
     }
 
     fn account_compaction(&self, state: &mut BatchObservations, now_ns: u64) {
-        let start = state.compaction_accounted_ns.min(now_ns);
-        if !state.compacting || now_ns <= start {
-            state.compaction_accounted_ns = now_ns;
+        // `persisted` carries the batch completion instant, which may predate a
+        // snapshot that already accounted this observer. Never move the cursor
+        // backwards: the already covered interval would be counted twice.
+        if now_ns <= state.compaction_accounted_ns {
             return;
         }
-        let last = now_ns / SECOND_NS;
-        let first = (start / SECOND_NS).max(last.saturating_sub(KEEP_WINDOWS as u64 - 1));
-        for second in first..=last {
-            state.window_mut(second).compaction_overlap_ns += overlap_ns(start, now_ns, second);
+        let start = state.compaction_accounted_ns;
+        if state.compacting {
+            let last = now_ns / SECOND_NS;
+            let first = (start / SECOND_NS).max(last.saturating_sub(KEEP_WINDOWS as u64 - 1));
+            for second in first..=last {
+                state.window_mut(second).compaction_overlap_ns += overlap_ns(start, now_ns, second);
+            }
         }
         state.compaction_accounted_ns = now_ns;
     }
@@ -331,6 +357,20 @@ fn overlap_ns(start: u64, end: u64, second: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compaction_overlap_cursor_never_rewinds() {
+        let observer = RaftIoBatchObserver::default();
+        let origin = observer.origin;
+        observer.set_compacting_at(origin, true);
+        observer.account_compaction_at(origin + Duration::from_millis(800));
+        // A persisted() call may carry a completion instant already covered.
+        observer.account_compaction_at(origin + Duration::from_millis(700));
+        observer.account_compaction_at(origin + Duration::from_millis(1000));
+        observer.set_compacting_at(origin + Duration::from_millis(1000), false);
+        let overlap = observer.window_overlap_seconds(0);
+        assert!((0.95..=1.01).contains(&overlap), "overlap {}", overlap);
+    }
 
     #[test]
     fn test_compaction_overlap_is_attributed_to_the_closed_window() {
