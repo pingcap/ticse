@@ -54,6 +54,103 @@ def setUpModule() -> None:
 
 
 class DashboardContractsTest(unittest.TestCase):
+    def test_raft_io_fairness_keeps_store_and_tenant_populations_separate(self):
+        tenant_panels = (
+            "Keyspace Charged Throughput",
+            "Keyspace Pending Units",
+            "Keyspace IO Queue Wait",
+            "Keyspace Shared Persist Duration",
+            "Barrier Blocked Entry Ratio",
+            "Barrier Wait Duration",
+        )
+        store_panels = (
+            "Fairness Mode",
+            "Queued Work",
+            "Active Keyspaces",
+            "Barrier Selections by Reason",
+            "MVCC Bytes Carried by Barriers",
+            "Persistence Unit Size",
+            "Persist Batch Size",
+        )
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            dashboard = load_dashboard(path)
+            row = find_row(dashboard, "Raft IO Keyspace Fairness")
+            self.assertEqual(len(row["panels"]), len(tenant_panels) + len(store_panels))
+            for title in tenant_panels:
+                for expression in target_expressions(find_graph_panel(row, title)):
+                    self.assertIn('keyspace_id=~"$keyspace_id"', expression)
+                    self.assertRegex(expression, r"by \(instance,\s*keyspace_id[,)]")
+                    self.assertIn('instance=~"${instance:regex}"', expression)
+                    self.assertNotIn("$worker_instance", expression)
+                    self.assertNotIn("${worker_instance", expression)
+            for title in store_panels:
+                for expression in target_expressions(find_graph_panel(row, title)):
+                    self.assertNotIn("$keyspace_id", expression)
+                    self.assertIn("instance", expression)
+            # Gauge snapshots must not turn into rates or manufacture zeroes
+            # for disabled/older stores. FIFO queue and persist latency remains visible.
+            for title in (
+                "Fairness Mode",
+                "Queued Work",
+                "Active Keyspaces",
+                "Keyspace Pending Units",
+            ):
+                for expression in target_expressions(find_graph_panel(row, title)):
+                    self.assertNotIn("rate(", expression)
+            for title in ("Keyspace IO Queue Wait", "Keyspace Shared Persist Duration"):
+                for expression in target_expressions(find_graph_panel(row, title)):
+                    self.assertNotIn("rfstore_io_fair_enabled", expression)
+            for panel in row["panels"]:
+                self.assertEqual(panel["nullPointMode"], "null")
+                for expression in target_expressions(panel):
+                    self.assertNotIn("vector(0)", expression)
+                    if path == DETAILS_JSON:
+                        self.assertIn('k8s_cluster="$k8s_cluster"', expression)
+                        self.assertIn('tidb_cluster="$tidb_cluster"', expression)
+                    else:
+                        self.assertNotIn("$tidb_cluster", expression)
+                        self.assertNotIn("$k8s_cluster", expression)
+
+    def test_raft_io_fairness_ratios_sizes_and_keyspace_discovery(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            dashboard = load_dashboard(path)
+            row = find_row(dashboard, "Raft IO Keyspace Fairness")
+            ratio = target_expressions(
+                find_graph_panel(row, "Barrier Blocked Entry Ratio")
+            )[0]
+            self.assertIn('blocked="true"', ratio)
+            self.assertIn(" > 0", ratio)
+            self.assertIn("and on(instance)", ratio)
+            self.assertNotIn("clamp_min", ratio)
+            self.assertEqual(ratio.count('blocked="true"'), 1)
+            for title in (
+                "Keyspace Charged Throughput",
+                "Barrier Selections by Reason",
+                "MVCC Bytes Carried by Barriers",
+            ):
+                for expression in target_expressions(find_graph_panel(row, title)):
+                    self.assertIn("$__rate_interval", expression)
+                    self.assertIn("and on(instance)", expression)
+            batch_queries = target_expressions(
+                find_graph_panel(row, "Persist Batch Size")
+            )
+            self.assertTrue(
+                any(
+                    "rfstore_io_persist_batch_target_bytes" in query
+                    for query in batch_queries
+                )
+            )
+            for query in batch_queries:
+                if "histogram_quantile" in query:
+                    self.assertRegex(query, r"by \(instance,\s*kind,\s*stage,\s*le\)")
+            variable = next(
+                v for v in dashboard["templating"]["list"] if v["name"] == "keyspace_id"
+            )
+            query = str(variable["query"])
+            self.assertIn("rfstore_io_keyspace_persist_stage_seconds_count", query)
+            self.assertIn("rfstore_io_fair_keyspace_pending_units", query)
+            self.assertTrue(variable["includeAll"])
+
     def test_scheduler_metrics_keep_pool_tenant_instance_boundaries(self):
         for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
             row = find_row(load_dashboard(path), "Scheduler Keyspace Metrics")

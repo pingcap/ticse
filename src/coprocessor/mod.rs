@@ -39,6 +39,8 @@ pub mod readpool_impl;
 pub mod remote_dispatcher;
 mod runtime_budget;
 mod statistics;
+#[cfg(test)]
+mod test_util;
 mod tracker;
 
 use std::{any::Any, ops::Deref, sync::Arc};
@@ -206,15 +208,6 @@ pub trait RequestHandler: Send {
         panic!("unary request is not supported for this handler");
     }
 
-    /// Processes the current request as one item of a worker batch. Unlike
-    /// `handle_request`, the output may keep its result mergeable (see
-    /// `HandlerOutput::mergeable_with_trace`) so the batch finalizer can merge
-    /// it with sibling items before serialization. The default materializes
-    /// through `handle_request`.
-    async fn handle_request_for_batch(&mut self) -> Result<HandlerOutput> {
-        self.handle_request().await
-    }
-
     /// Processes current request and produces streaming responses.
     async fn handle_streaming_request(&mut self) -> HandlerStreamStepResult {
         panic!("streaming request is not supported for this handler");
@@ -275,6 +268,27 @@ pub trait RequestHandler: Send {
 
 type RequestHandlerBuilder<Snap> =
     Box<dyn for<'a> FnOnce(Snap, &ReqContext) -> Result<Box<dyn RequestHandler>> + Send>;
+
+type RequestExecutionBuilder<Snap> =
+    Box<dyn FnOnce(Snap, &ReqContext) -> Result<RequestExecution<Snap>> + Send>;
+
+/// What a request builder builds over the snapshot.
+enum RequestExecution<Snap> {
+    /// A handler that runs the request.
+    Handler(Box<dyn RequestHandler>),
+    /// A remote Analyze handler, whose request a V2 batch can send with others.
+    RemoteAnalyze(remote_dispatcher::RemoteAnalyzeHandler<Snap>),
+}
+
+impl<Snap: crate::storage::Snapshot + 'static> RequestExecution<Snap> {
+    /// Returns a handler that runs the request alone.
+    fn into_handler(self) -> Box<dyn RequestHandler> {
+        match self {
+            Self::Handler(handler) => handler,
+            Self::RemoteAnalyze(handler) => Box::new(handler),
+        }
+    }
+}
 
 /// The inner state of ReqContext.
 #[derive(Debug, Clone, PartialEq)]
@@ -347,11 +361,7 @@ impl ReqContextInner {
         cache_match_version: Option<u64>,
         lazy_remote_pattern: Option<String>,
     ) -> Self {
-        let mut deadline_duration = max_handle_duration;
-        if context.max_execution_duration_ms > 0 {
-            deadline_duration = Duration::from_millis(context.max_execution_duration_ms);
-        }
-        let deadline = Deadline::from_now(deadline_duration);
+        let deadline = Deadline::from_now(max_execution_duration(&context, max_handle_duration));
         let bypass_locks = TsSet::from_u64s(context.get_resolved_locks().to_vec());
         let access_locks = TsSet::from_u64s(context.get_committed_locks().to_vec());
         let lower_bound = match ranges.first().as_ref() {
@@ -405,6 +415,15 @@ impl ReqContextInner {
                 return;
             }
         }
+    }
+}
+
+/// The time a request may run: `max_execution_duration_ms` if the client set
+/// it, and `max_handle_duration` otherwise.
+fn max_execution_duration(context: &kvrpcpb::Context, max_handle_duration: Duration) -> Duration {
+    match context.get_max_execution_duration_ms() {
+        0 => max_handle_duration,
+        ms => Duration::from_millis(ms),
     }
 }
 

@@ -8,7 +8,7 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use http::{StatusCode, header::CONTENT_TYPE, request::Parts};
+use http::{StatusCode, request::Parts};
 use hyper::{Body, body::HttpBody};
 use kvengine::SnapAccess;
 use protobuf::Message;
@@ -21,8 +21,7 @@ use tikv::coprocessor::{
     remote_dispatcher::{decode_remote_analyze_batch, decode_remote_cop_request},
 };
 use tikv_util::{
-    deadline::Deadline, http::CONTENT_TYPE_PROTOBUF, http_response, info,
-    memory::MemoryLimiterGuard, time::Instant, warn,
+    deadline::Deadline, http_response, info, memory::MemoryLimiterGuard, time::Instant, warn,
 };
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
@@ -34,7 +33,7 @@ use crate::{
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     server::{
         Context, DEFAULT_COP_TIMEOUT, get_cop_req_tag, get_dfs_remote_cache_addr,
-        is_strict_file_memory_quota_err,
+        is_strict_file_memory_quota_err, make_coprocessor_response, memory_pressure_response,
     },
     worker_limiter::Permit,
 };
@@ -118,6 +117,16 @@ pub(crate) async fn handle_remote_coprocessor_batch(
     ctx: Arc<Context>,
     request: hyper::Request<Body>,
 ) -> hyper::Result<hyper::Response<Body>> {
+    // Reject new batches before reading their body, as the unary route does.
+    // No item has run, so the store's 503 retry repeats no work.
+    if ctx.memory_pressure() {
+        record_remote_cop_outcome(
+            RemoteCopRequestType::Unknown,
+            RemoteCopRequestOutcome::failure,
+        );
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(memory_pressure_response());
+    }
     // The store sends a fixed-length body that stays alive for the whole
     // batch. Charge it before reading, and reject chunked bodies rather than
     // buffering them without a bound.
@@ -468,6 +477,12 @@ async fn execute_remote_coprocessor_batch_item(
             )
             .with_reason(RemoteCopFailureType::queue_full)
         })?;
+    // Recheck after the permit wait, as the unary route does, and fail only
+    // this item, like a snapshot that the memory limiter rejects.
+    if ctx.memory_pressure() {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(Err(tikv::coprocessor::Error::MemoryQuotaExceeded));
+    }
     let admission = BatchItemAdmission::new(data, permit);
 
     let snap_start = Instant::now_coarse();
@@ -698,24 +713,21 @@ async fn try_execute_remote_coprocessor_batch(
     //
     // No deadline applies either: the deadline stops scans, and discarding their
     // finished results here would make the client repeat them.
+    let memory_limiter = ctx.memory_limiter.clone();
     set_tls_tracker_token(top_tracker.token());
     let finalize = TrackedFuture::new(async move {
         let _top_tracker = top_tracker;
         let response = finalize_remote_cop_batch(top, children).await;
         let response_bytes = remote_batch_response_data_bytes(&response);
-        // No size cap is applied: the unary Analyze route has no response cap
-        // either, since `cop_max_resp_size` only bounds DAG handlers, and
-        // capping the combined response would reject work the store would then
-        // redo over V1.
-        let data = response.write_to_bytes().map_err(|error| {
+        let response = make_coprocessor_response(&response, &memory_limiter).map_err(|error| {
             BatchHttpError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:?}"))
                 .with_reason(RemoteCopFailureType::response_encode_error)
         })?;
-        Ok::<_, BatchHttpError>((response_bytes, data))
+        Ok::<_, BatchHttpError>((response_bytes, response))
     })
     .in_resource_metering_tag(ctx.resource_tag_factory.new_tag(&top_context));
     clear_tls_tracker_token();
-    let (response_bytes, data) = finalize.await?;
+    let (response_bytes, response) = finalize.await?;
     // One request duration per batch, covering the items, merge, and encode,
     // so the histogram keeps counting HTTP requests.
     let handle_duration = started_at.saturating_elapsed();
@@ -729,11 +741,7 @@ async fn try_execute_remote_coprocessor_batch(
     REMOTE_ANALYZE_REQ_COUNTER.inc();
     REMOTE_ANALYZE_RESP_SIZE.inc_by(response_bytes);
     request_outcome.succeed();
-    Ok(hyper::Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-        .body(Body::from(data))
-        .unwrap())
+    Ok(response)
 }
 
 #[cfg(test)]
