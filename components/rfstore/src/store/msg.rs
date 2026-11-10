@@ -357,6 +357,8 @@ pub(crate) struct PersistUnitIoSample {
     pub(crate) keyspace_id: u32,
     pub(crate) role: PersistUnitRole,
     pub(crate) queue_wait: Duration,
+    /// Send call, channel residency and receive, excluding queue expansion.
+    pub(crate) handoff: Duration,
 }
 
 pub(crate) enum IoWorkerTask {

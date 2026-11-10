@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 use collections::HashMap;
 use lazy_static::lazy_static;
 use prometheus::{
-    Histogram, HistogramVec, IntCounter, IntCounterVec, exponential_buckets, local::LocalHistogram,
-    register_histogram_vec, register_int_counter_vec,
+    Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, exponential_buckets,
+    local::LocalHistogram, register_histogram_vec, register_int_counter_vec, register_int_gauge,
+    register_int_gauge_vec,
 };
 use raft_proto::eraftpb::EntryType;
 
-use super::{BarrierReason, IO_FAIR_LEDGER_TTL, PersistUnit, ProposalContext};
+use super::{BarrierReason, IO_FAIR_LEDGER_TTL, PersistUnit, ProposalContext, SelectionSample};
 
 const MAX_KEYSPACES: usize = 64;
 const METRIC_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -52,6 +53,17 @@ lazy_static! {
         "Sampled charged cost of a keyspace queue head when the selection started.",
         &["keyspace_id"],
         exponential_buckets(1024.0, 2.0, 18).unwrap()
+    )
+    .unwrap();
+    static ref KEYSPACE_THROUGHPUT: IntGaugeVec = register_int_gauge_vec!(
+        "rfstore_io_fair_keyspace_throughput_bytes",
+        "Cumulative charged bytes, the fair queue virtual time, per keyspace at the last sample.",
+        &["keyspace_id"]
+    )
+    .unwrap();
+    static ref MAX_THROUGHPUT: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_max_throughput_bytes",
+        "Largest cumulative charged virtual time among keyspaces at the last sample."
     )
     .unwrap();
     static ref UNIT_ESTIMATED_BYTES: HistogramVec = register_histogram_vec!(
@@ -154,8 +166,8 @@ struct KeyspaceSeries {
     label: String,
     barrier: Option<(IntCounter, IntCounter, Histogram)>,
     io_stage: Option<(Histogram, Histogram)>,
-    // present, blocked by a fence, selected, head cost
-    selection: Option<(IntCounter, IntCounter, IntCounter, Histogram)>,
+    // present, blocked by a fence, selected, head cost, virtual time
+    selection: Option<(IntCounter, IntCounter, IntCounter, Histogram, IntGauge)>,
     last_active: Instant,
 }
 
@@ -185,6 +197,7 @@ impl KeyspaceSeries {
                 let _ = KEYSPACE_SELECTIONS.remove_label_values(&[&self.label, outcome]);
             }
             let _ = KEYSPACE_HEAD_COST.remove_label_values(&[&self.label]);
+            let _ = KEYSPACE_THROUGHPUT.remove_label_values(&[&self.label]);
         }
     }
 }
@@ -233,41 +246,37 @@ impl KeyspaceWriteMetrics {
         }
     }
 
-    /// Records one sampled selection round for a keyspace that had a head.
-    /// `head_cost` is the charge the queue would have applied to that head.
-    pub(super) fn observe_selection(&mut self, keyspace_id: u32, head_cost: u64, blocked: bool) {
-        let series = self.get_series(keyspace_id, Instant::now());
-        let label = &series.label;
-        let (present, fenced, _selected, head_cost_histogram) =
-            series.selection.get_or_insert_with(|| {
-                (
-                    KEYSPACE_SELECTIONS.with_label_values(&[label, "present"]),
-                    KEYSPACE_SELECTIONS.with_label_values(&[label, "blocked"]),
-                    KEYSPACE_SELECTIONS.with_label_values(&[label, "selected"]),
-                    KEYSPACE_HEAD_COST.with_label_values(&[label]),
-                )
-            });
-        present.inc();
-        head_cost_histogram.observe(head_cost as f64);
-        if blocked {
-            fenced.inc();
+    /// Records one sampled selection round: every candidate head, the winner,
+    /// and the resulting virtual times. Candidates and the winner come from the
+    /// same pop, so their counts are comparable.
+    pub(super) fn observe_selection_sample(&mut self, sample: &SelectionSample) {
+        let now = Instant::now();
+        for &(keyspace_id, head_cost, throughput, blocked) in &sample.candidates {
+            let series = self.get_series(keyspace_id, now);
+            let label = &series.label;
+            let (present, fenced, selected, head_cost_histogram, throughput_gauge) =
+                series.selection.get_or_insert_with(|| {
+                    (
+                        KEYSPACE_SELECTIONS.with_label_values(&[label, "present"]),
+                        KEYSPACE_SELECTIONS.with_label_values(&[label, "blocked"]),
+                        KEYSPACE_SELECTIONS.with_label_values(&[label, "selected"]),
+                        KEYSPACE_HEAD_COST.with_label_values(&[label]),
+                        KEYSPACE_THROUGHPUT.with_label_values(&[label]),
+                    )
+                });
+            present.inc();
+            head_cost_histogram.observe(head_cost as f64);
+            if blocked {
+                fenced.inc();
+            }
+            if sample.winner == Some(keyspace_id) {
+                selected.inc();
+                throughput_gauge.set(sample.winner_throughput as i64);
+            } else {
+                throughput_gauge.set(throughput as i64);
+            }
         }
-    }
-
-    /// Records that this keyspace won a sampled selection round.
-    pub(super) fn observe_selection_selected(&mut self, keyspace_id: u32) {
-        let series = self.get_series(keyspace_id, Instant::now());
-        let label = &series.label;
-        let (_present, _fenced, selected, _head_cost_histogram) =
-            series.selection.get_or_insert_with(|| {
-                (
-                    KEYSPACE_SELECTIONS.with_label_values(&[label, "present"]),
-                    KEYSPACE_SELECTIONS.with_label_values(&[label, "blocked"]),
-                    KEYSPACE_SELECTIONS.with_label_values(&[label, "selected"]),
-                    KEYSPACE_HEAD_COST.with_label_values(&[label]),
-                )
-            });
-        selected.inc();
+        MAX_THROUGHPUT.set(sample.max_throughput as i64);
     }
 
     pub(super) fn observe_io(

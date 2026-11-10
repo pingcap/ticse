@@ -88,7 +88,7 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_WAL_GUARD_ACTUAL_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "raft_engine_wal_guard_actual_duration_seconds",
-        "Actual time blocked by the WAL write guard, by writer",
+        "Actual time blocked by the WAL write guard, by writer; one sample per nominal guard sleep of that writer. Both copies of a double writer are labelled sync. The aggregate raft_engine_write_throttle_duration_seconds also includes unsafe rotation waits, so it is not equal to any single writer's count.",
         &["writer"],
         exponential_buckets(0.00005, 2.0, 20).unwrap()
     )
@@ -102,7 +102,8 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_PERSIST_WRITER_LOCK_HISTOGRAM: Histogram = register_histogram!(
         "raft_engine_persist_writer_lock_seconds",
-        "Time to acquire the WAL writer mutex inside engine persist"
+        "Time to acquire the WAL writer mutex inside engine persist",
+        exponential_buckets(0.0000005, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref ENGINE_RLOG_WRITE_BYTES: IntCounter = register_int_counter!(

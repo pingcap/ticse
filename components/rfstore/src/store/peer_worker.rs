@@ -52,11 +52,12 @@ use super::{recovery_dependency::DependencyRelease, *};
 use crate::{
     RaftRouter,
     store::metrics::{
-        COLD_LEADER_PROBE_PENDING_COUNT, IO_BATCH_NOTIFY_DURATION, IO_BATCH_SELECTION_DURATION,
-        IO_CHANNEL_ENVELOPES, IO_DELIVERY_STAGE_DURATION, IO_DRAIN_STOP, IO_FAIR_ACTIVE_KEYSPACES,
-        IO_FAIR_BARRIERS, IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS, IO_MIN_WRITE_OVERSLEEP,
-        IO_PENDING_LIMIT_HITS, IO_PENDING_UNITS_AT_SELECTION, IO_PERSIST_BATCH_DURATION,
-        IO_PERSIST_UNIT_DURATION, IO_PERSIST_UNIT_EVENTS, IO_PERSIST_UNIT_PENDING, IO_SEND_BLOCKED,
+        COLD_LEADER_PROBE_PENDING_COUNT, IO_BATCH_NOTIFY_DURATION, IO_BATCH_RECEIVE_DURATION,
+        IO_BATCH_SELECTION_DURATION, IO_CHANNEL_ENVELOPES, IO_DELIVERY_STAGE_DURATION,
+        IO_DRAIN_STOP, IO_FAIR_ACTIVE_KEYSPACES, IO_FAIR_BARRIERS, IO_FAIR_CHARGED_BYTES,
+        IO_FAIR_PENDING_UNITS, IO_MIN_WRITE_OVERSLEEP, IO_PENDING_LIMIT_HITS,
+        IO_PENDING_UNITS_AT_SELECTION, IO_PERSIST_BATCH_DURATION, IO_PERSIST_UNIT_DURATION,
+        IO_PERSIST_UNIT_EVENTS, IO_PERSIST_UNIT_HANDOFF, IO_PERSIST_UNIT_PENDING, IO_SEND_BLOCKED,
         IO_SEND_CALL_DURATION, IO_WORKER_IDLE, STORE_PROC_MSGS_DURATION_HISTOGRAM,
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
@@ -944,8 +945,15 @@ struct DeliveryTiming {
     /// Measured on the producer clock (`send_time`) to avoid mixing clock
     /// domains; the remaining stages use this thread's monotonic clock.
     prepare: Option<Duration>,
+    /// Envelope first write to the unit split on the producer clock.
+    queued_at: Option<Instant>,
     /// Immediately before the producer sends the containing envelope.
     sent_at: Option<StdInstant>,
+    /// When the consumer took this envelope off the channel.
+    ///
+    /// Shared by all units of one envelope; the per-unit push time is
+    /// `enqueued_at`.
+    received_at: Option<StdInstant>,
     /// The unit has been pushed into the fair or FIFO queue.
     enqueued_at: Option<StdInstant>,
 }
@@ -1010,6 +1018,7 @@ fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUn
     let prepare = send_time.saturating_elapsed();
     for unit in &mut units {
         unit.delivery.prepare = Some(prepare);
+        unit.delivery.queued_at = parts.first_write_at;
     }
     PersistUnits(units)
 }
@@ -1236,6 +1245,19 @@ struct PendingPeer {
     units: usize,
 }
 
+/// Observation-only snapshot of one fair selection.
+///
+/// Candidates and the winner come from the same `pop`, so their counts are
+/// directly comparable. Virtual time is the cumulative charged bytes the queue
+/// already maintains; it is not a measured rate.
+struct SelectionSample {
+    /// keyspace, charged head cost, virtual time before selection, fenced
+    pub(super) candidates: Vec<(u32, u64, u64, bool)>,
+    pub(super) winner: Option<u32>,
+    pub(super) winner_throughput: u64,
+    pub(super) max_throughput: u64,
+}
+
 struct ThroughputFairQueue<T> {
     keyspaces: HashMap<u32, KeyspacePersistQueue<T>>,
     pending_peers: HashMap<u64, PendingPeer>,
@@ -1330,16 +1352,38 @@ impl<T> ThroughputFairQueue<T> {
 
     // An empty batch has no remaining-byte limit, so even an oversized unit
     // can make progress. Otherwise leave a non-fitting winner in the queue.
+    #[cfg(test)]
     fn pop(&mut self, remaining_bytes: Option<u64>) -> Option<(T, bool, u64, Option<Duration>)> {
+        self.pop_sampled(remaining_bytes, false).0
+    }
+
+    fn pop_sampled(
+        &mut self,
+        remaining_bytes: Option<u64>,
+        sampled: bool,
+    ) -> (
+        Option<(T, bool, u64, Option<Duration>)>,
+        Option<SelectionSample>,
+    ) {
         let barrier_sequence = self.barrier_sequence();
         let mut best_blocked = None;
+        let mut candidates = Vec::new();
         let selected_keyspace = self
             .keyspaces
             .iter()
             .filter_map(|(&keyspace_id, queue)| {
                 let task = queue.tasks.front()?;
                 let priority = (queue.throughput, task.sequence, keyspace_id);
-                if task.sequence < barrier_sequence {
+                let blocked = task.sequence >= barrier_sequence;
+                if sampled {
+                    candidates.push((
+                        keyspace_id,
+                        task.cost.max(self.min_cost),
+                        queue.throughput,
+                        blocked,
+                    ));
+                }
+                if !blocked {
                     Some((priority, task.cost))
                 } else {
                     if best_blocked.is_none_or(|best| priority < best) {
@@ -1351,9 +1395,18 @@ impl<T> ThroughputFairQueue<T> {
             .min();
         let selected_size = selected_keyspace
             .map(|(_, cost)| cost)
-            .or_else(|| self.barriers.front().map(|task| task.cost))?;
+            .or_else(|| self.barriers.front().map(|task| task.cost));
+        let Some(selected_size) = selected_size else {
+            return (
+                None,
+                sampled.then(|| self.selection_sample(candidates, None)),
+            );
+        };
         if remaining_bytes.is_some_and(|remaining| selected_size > remaining) {
-            return None;
+            return (
+                None,
+                sampled.then(|| self.selection_sample(candidates, None)),
+            );
         }
 
         // Count only a queue head that would have won this selection with the
@@ -1385,13 +1438,55 @@ impl<T> ThroughputFairQueue<T> {
             self.max_throughput = self.max_throughput.max(queue.throughput);
             self.len -= 1;
             self.finish_selection(task.peer_id);
-            return Some((task.value, false, charged_cost, task.barrier_wait));
+            let sample = sampled.then(|| self.selection_sample(candidates, Some(keyspace_id)));
+            return (
+                Some((task.value, false, charged_cost, task.barrier_wait)),
+                sample,
+            );
         }
 
-        let task = self.barriers.pop_front()?;
+        let Some(task) = self.barriers.pop_front() else {
+            return (
+                None,
+                sampled.then(|| self.selection_sample(candidates, None)),
+            );
+        };
         self.len -= 1;
         self.finish_selection(task.peer_id);
-        Some((task.value, true, task.cost.max(self.min_cost), None))
+        (
+            Some((task.value, true, task.cost.max(self.min_cost), None)),
+            sampled.then(|| self.selection_sample(candidates, None)),
+        )
+    }
+
+    fn selection_sample(
+        &self,
+        candidates: Vec<(u32, u64, u64, bool)>,
+        winner: Option<u32>,
+    ) -> SelectionSample {
+        let winner_throughput = winner
+            .and_then(|keyspace_id| self.keyspaces.get(&keyspace_id))
+            .map_or(0, |queue| queue.throughput);
+        SelectionSample {
+            candidates,
+            winner,
+            winner_throughput,
+            max_throughput: self.max_throughput,
+        }
+    }
+
+    /// Why a pop with this budget returned nothing. Read-only; the queue state
+    /// is not modified, so callers can report the reason after a failed pop.
+    ///
+    /// A failed pop with units queued is always a byte-budget mismatch: a
+    /// fenced head is preceded by a barrier, and `pop` selects that barrier
+    /// instead.
+    fn selection_blocker(&self, _remaining_bytes: Option<u64>) -> &'static str {
+        if self.len == 0 {
+            "queue_empty"
+        } else {
+            "head_exceeds_remaining"
+        }
     }
 
     /// Release waits only after the barrier's physical batch completes.
@@ -1432,23 +1527,6 @@ impl<T> ThroughputFairQueue<T> {
             .filter(|queue| !queue.tasks.is_empty())
             .count()
     }
-
-    /// Sampled diagnostic: each keyspace head, its charged cost and whether a
-    /// pending fence keeps it out of this selection.
-    fn selection_state(&self) -> Vec<(u32, u64, bool)> {
-        let barrier_sequence = self.barrier_sequence();
-        self.keyspaces
-            .iter()
-            .filter_map(|(&keyspace_id, queue)| {
-                let task = queue.tasks.front()?;
-                Some((
-                    keyspace_id,
-                    task.cost.max(self.min_cost),
-                    task.sequence >= barrier_sequence,
-                ))
-            })
-            .collect()
-    }
 }
 
 enum PersistQueue {
@@ -1470,13 +1548,25 @@ impl PersistQueue {
         }
     }
 
-    fn pop(
+    fn pop_sampled(
         &mut self,
         remaining_bytes: Option<u64>,
-    ) -> Option<(PersistUnit, bool, u64, Option<Duration>)> {
+        sampled: bool,
+    ) -> (
+        Option<(PersistUnit, bool, u64, Option<Duration>)>,
+        Option<SelectionSample>,
+    ) {
         match self {
-            Self::Fifo(queue) => queue.pop_front().map(|unit| (unit, false, 0, None)),
-            Self::Fair(queue) => queue.pop(remaining_bytes),
+            Self::Fifo(queue) => (queue.pop_front().map(|unit| (unit, false, 0, None)), None),
+            Self::Fair(queue) => queue.pop_sampled(remaining_bytes, sampled),
+        }
+    }
+
+    fn selection_blocker(&self, remaining_bytes: Option<u64>) -> &'static str {
+        match self {
+            Self::Fifo(queue) if queue.is_empty() => "queue_empty",
+            Self::Fifo(_) => "head_exceeds_remaining",
+            Self::Fair(queue) => queue.selection_blocker(remaining_bytes),
         }
     }
 
@@ -1502,13 +1592,6 @@ impl PersistQueue {
 
     fn is_fair(&self) -> bool {
         matches!(self, Self::Fair(_))
-    }
-
-    fn selection_state(&self) -> Vec<(u32, u64, bool)> {
-        match self {
-            Self::Fifo(_) => Vec::new(),
-            Self::Fair(queue) => queue.selection_state(),
-        }
     }
 }
 
@@ -1536,6 +1619,7 @@ struct IoPersistUnitMetrics {
     selected: IntCounter,
     persisted: IntCounter,
     pending: Histogram,
+    handoff: Histogram,
     durations: [[Histogram; 3]; 2],
 }
 
@@ -1549,6 +1633,7 @@ impl IoPersistUnitMetrics {
             selected: events("selected"),
             persisted: events("persisted"),
             pending: IO_PERSIST_UNIT_PENDING.with_label_values(&[&keyspace, role]),
+            handoff: IO_PERSIST_UNIT_HANDOFF.with_label_values(&[&keyspace, role]),
             durations: ["queue_wait", "selected_to_persisted"].map(|dominant| {
                 ["queue_wait", "selected_to_persisted", "submit_to_persisted"].map(|stage| {
                     IO_PERSIST_UNIT_DURATION.with_label_values(&[&keyspace, role, stage, dominant])
@@ -1557,13 +1642,14 @@ impl IoPersistUnitMetrics {
         }
     }
 
-    fn observe_persisted(&self, queue_wait: Duration, total: Duration) {
-        let after_selection = total.saturating_sub(queue_wait);
-        let dominant = usize::from(after_selection > queue_wait);
+    fn observe_persisted(&self, sample: PersistUnitIoSample, total: Duration) {
+        let after_selection = total.saturating_sub(sample.queue_wait);
+        let dominant = usize::from(after_selection > sample.queue_wait);
         let [queue, selected_to_persisted, submit_to_persisted] = &self.durations[dominant];
-        queue.observe(queue_wait.as_secs_f64());
+        queue.observe(sample.queue_wait.as_secs_f64());
         selected_to_persisted.observe(after_selection.as_secs_f64());
         submit_to_persisted.observe(total.as_secs_f64());
+        self.handoff.observe(sample.handoff.as_secs_f64());
         self.persisted.inc();
     }
 }
@@ -1690,10 +1776,19 @@ impl IoWorker {
             if let Some(pending) = pending_wait {
                 metrics.pending.observe(pending.as_secs_f64());
             }
+            // Same completed-unit population as queue_wait: measured at
+            // selection and recorded when the unit is persisted.
+            let handoff = match (io_task.delivery.received_at, io_task.delivery.sent_at) {
+                (Some(received_at), Some(sent_at)) => {
+                    received_at.saturating_duration_since(sent_at)
+                }
+                _ => Duration::ZERO,
+            };
             io_task.io_sample = Some(PersistUnitIoSample {
                 keyspace_id,
                 role,
                 queue_wait,
+                handoff,
             });
         }
 
@@ -1779,12 +1874,20 @@ impl IoWorker {
     fn run_fair(&mut self) {
         let mut stopping = false;
         loop {
+            // Receive and expand work for this round. The receive timestamp of
+            // one envelope is shared by all of its units, so per-envelope cost
+            // is not charged to later units.
+            let mut receive_work = Duration::ZERO;
             if self.pending.len() == 0 && !stopping {
                 let idle_started = StdInstant::now();
                 let received = self.receiver.recv();
                 IO_WORKER_IDLE.inc_by(idle_started.saturating_elapsed().as_secs_f64());
                 match received {
-                    Ok(Some(task)) => self.enqueue(task),
+                    Ok(Some(task)) => {
+                        let started = StdInstant::now();
+                        self.enqueue(task);
+                        receive_work += started.saturating_elapsed();
+                    }
                     Ok(None) | Err(_) => stopping = true,
                 }
             }
@@ -1796,7 +1899,9 @@ impl IoWorker {
             for _ in 0..available {
                 match self.receiver.recv() {
                     Ok(Some(task)) => {
+                        let started = StdInstant::now();
                         self.enqueue(task);
+                        receive_work += started.saturating_elapsed();
                         // The channel is bounded in batch messages, while one
                         // message can expand into many per-peer units. Stop as
                         // soon as the unit limit is reached instead of draining
@@ -1819,25 +1924,29 @@ impl IoWorker {
                 continue;
             }
 
-            let selection_started = StdInstant::now();
+            IO_BATCH_RECEIVE_DURATION.observe(receive_work.as_secs_f64());
             IO_CHANNEL_ENVELOPES.set(self.receiver.len() as i64);
             IO_PENDING_UNITS_AT_SELECTION
                 .with_label_values(&["before"])
                 .observe(self.pending.len() as f64);
-            if self.pending.len() >= self.pending_limit {
+            let receive_stop = if self.pending.len() >= self.pending_limit {
                 IO_PENDING_LIMIT_HITS.inc();
-            }
-            // One batch in `IO_STAGE_SAMPLE_INTERVAL` records the queue heads
-            // that were present, fenced, or selected. The sample never changes
-            // the winner.
-            let sample_heads = self.batch_seq.is_multiple_of(IO_STAGE_SAMPLE_INTERVAL);
-            if sample_heads {
-                let heads = self.pending.selection_state();
-                for (keyspace_id, head_cost, blocked) in heads {
-                    self.keyspace_write_metrics
-                        .observe_selection(keyspace_id, head_cost, blocked);
-                }
-            }
+                "pending_limit"
+            } else if stopping {
+                "channel_closed"
+            } else {
+                "snapshot_exhausted"
+            };
+            IO_DRAIN_STOP
+                .with_label_values(&["receive", receive_stop])
+                .inc();
+
+            let selection_started = StdInstant::now();
+            // One batch in `IO_STAGE_SAMPLE_INTERVAL` records the candidates
+            // and the winner of the same pop. The sample never changes the
+            // winner.
+            let mut sample_next = self.batch_seq.is_multiple_of(IO_STAGE_SAMPLE_INTERVAL);
+            let mut selection_stop = None;
             let mut tasks = Vec::new();
             let mut total_estimated_size = 0;
             let mut batch_started = false;
@@ -1846,9 +1955,14 @@ impl IoWorker {
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
                 let remaining_bytes = (!tasks.is_empty())
                     .then(|| (self.max_batch_size - total_estimated_size) as u64);
-                let Some((unit, barrier, charged_cost, barrier_wait)) =
-                    self.pending.pop(remaining_bytes)
-                else {
+                let (popped, sample) = self.pending.pop_sampled(remaining_bytes, sample_next);
+                sample_next = false;
+                if let Some(sample) = sample {
+                    self.keyspace_write_metrics
+                        .observe_selection_sample(&sample);
+                }
+                let Some((unit, barrier, charged_cost, barrier_wait)) = popped else {
+                    selection_stop = Some(self.pending.selection_blocker(remaining_bytes));
                     break;
                 };
                 if let Some(observer) = &self.batch_observer {
@@ -1868,10 +1982,6 @@ impl IoWorker {
                     PersistKind::Barrier
                 } else {
                     self.keyspace_write_metrics.observe(&unit, barrier_wait);
-                    if sample_heads && let Some(keyspace_id) = unit.keyspace_id {
-                        self.keyspace_write_metrics
-                            .observe_selection_selected(keyspace_id);
-                    }
                     PersistKind::Fair
                 };
                 total_estimated_size += self.handle_io_task(unit, &mut tasks, kind);
@@ -1896,18 +2006,21 @@ impl IoWorker {
             IO_PENDING_UNITS_AT_SELECTION
                 .with_label_values(&["after"])
                 .observe(self.pending.len() as f64);
-            let stop_reason = if ends_at_barrier {
+            // Reported where the round actually stopped: a barrier, the batch
+            // byte budget, an exhausted queue, or a head that does not fit the
+            // remaining bytes.
+            let selection_stop = if ends_at_barrier {
                 "barrier"
-            } else if self.pending.len() >= self.pending_limit {
-                "pending_limit"
+            } else if let Some(reason) = selection_stop {
+                reason
             } else if total_estimated_size >= self.max_batch_size {
                 "batch_size"
-            } else if self.pending.len() == 0 {
-                "queue_empty"
             } else {
-                "no_selectable_unit"
+                "queue_empty"
             };
-            IO_DRAIN_STOP.with_label_values(&[stop_reason]).inc();
+            IO_DRAIN_STOP
+                .with_label_values(&["selection", selection_stop])
+                .inc();
             self.handle_tasks(tasks, total_estimated_size, kind, selected);
             if ends_at_barrier {
                 self.pending.finish_barrier();
@@ -1918,8 +2031,19 @@ impl IoWorker {
     fn enqueue(&mut self, task: IoWorkerTask) {
         match task {
             IoWorkerTask::PersistUnits(units) => {
+                // One receive timestamp per envelope: later units must not
+                // absorb the handling time of earlier units.
+                let received_at = StdInstant::now();
                 for mut unit in units.0 {
-                    let received_at = StdInstant::now();
+                    if let Some(queued_at) = unit.delivery.queued_at {
+                        IO_DELIVERY_STAGE_DURATION
+                            .with_label_values(&["sender_accumulate"])
+                            .observe(
+                                unit.send_time
+                                    .saturating_duration_since(queued_at)
+                                    .as_secs_f64(),
+                            );
+                    }
                     if let Some(prepare) = unit.delivery.prepare {
                         IO_DELIVERY_STAGE_DURATION
                             .with_label_values(&["prepare"])
@@ -1930,12 +2054,23 @@ impl IoWorker {
                             .with_label_values(&["handoff"])
                             .observe(received_at.saturating_duration_since(sent_at).as_secs_f64());
                     }
-                    unit.delivery.enqueued_at = Some(received_at);
+                    unit.delivery.received_at = Some(received_at);
                     let key = if self.unit_metrics.is_empty() {
                         None
                     } else {
                         persist_unit_metric_key(&unit)
                     };
+                    // Stamp the push time per unit: later units of one envelope
+                    // must not absorb this unit's expansion work into pending.
+                    let enqueued_at = StdInstant::now();
+                    IO_DELIVERY_STAGE_DURATION
+                        .with_label_values(&["receive_to_enqueue"])
+                        .observe(
+                            enqueued_at
+                                .saturating_duration_since(received_at)
+                                .as_secs_f64(),
+                        );
+                    unit.delivery.enqueued_at = Some(enqueued_at);
                     // The consumer can turn an otherwise attributable unit into
                     // an ordering barrier when an older owner is still pending.
                     if self.pending.push(unit)
@@ -2081,7 +2216,7 @@ impl IoWorker {
                 && let Some(metrics) = self.unit_metrics.get(&(sample.keyspace_id, sample.role))
             {
                 metrics.observe_persisted(
-                    sample.queue_wait,
+                    sample,
                     persisted_at.saturating_duration_since(task.send_time),
                 );
             }
@@ -2544,6 +2679,176 @@ mod tests {
             queue.pop(None).unwrap(),
             ("empty-next", false, IO_FAIR_MIN_UNIT_COST as u64, None)
         );
+    }
+
+    #[test]
+    fn test_selection_blocker_attributes_a_short_batch_to_the_byte_budget() {
+        let mut queue = ThroughputFairQueue::new(IO_FAIR_MIN_UNIT_COST, IO_FAIR_MAX_REJOIN_LAG);
+        assert_eq!(queue.selection_blocker(None), "queue_empty");
+
+        // Two 300 KiB heads under a 512 KiB batch: the second does not fit the
+        // remaining bytes, which must not be reported as an empty selection.
+        queue.push(Some((10, 1)), 300 * 1024, "first");
+        queue.push(Some((20, 2)), 300 * 1024, "second");
+        assert!(queue.pop(Some(512 * 1024)).is_some());
+        assert!(queue.pop(Some(212 * 1024)).is_none());
+        assert_eq!(
+            queue.selection_blocker(Some(212 * 1024)),
+            "head_exceeds_remaining"
+        );
+    }
+
+    #[test]
+    fn test_sampled_pop_reports_candidates_and_winner_of_one_selection() {
+        let mut queue = ThroughputFairQueue::new(IO_FAIR_MIN_UNIT_COST, IO_FAIR_MAX_REJOIN_LAG);
+        queue.push(Some((10, 1)), 8 * 1024, "one");
+        queue.push(Some((20, 2)), 8 * 1024, "two");
+
+        let (popped, sample) = queue.pop_sampled(None, true);
+        let winner = popped.expect("a head is selectable").0;
+        let sample = sample.expect("sampling is enabled");
+        let winner_keyspace = if winner == "one" { 1 } else { 2 };
+
+        // Candidates and the winner come from the same pop, so exactly one
+        // candidate is the winner.
+        assert_eq!(sample.candidates.len(), 2);
+        assert_eq!(sample.winner, Some(winner_keyspace));
+        assert_eq!(
+            sample
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.0 == winner_keyspace)
+                .count(),
+            1
+        );
+        let before = sample
+            .candidates
+            .iter()
+            .find(|candidate| candidate.0 == winner_keyspace)
+            .unwrap()
+            .2;
+        assert!(sample.winner_throughput >= before);
+        assert!(sample.max_throughput >= sample.winner_throughput);
+    }
+
+    #[test]
+    fn test_envelope_units_share_one_producer_timestamp() {
+        let mut batch = PersistBatch::new();
+        for (peer_id, region_id, keyspace_id) in [(10, 100, 1), (20, 200, 2)] {
+            let entry = raft_proto::eraftpb::Entry {
+                index: 1,
+                term: 1,
+                context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
+                data: b"payload".to_vec().into(),
+                ..Default::default()
+            };
+            batch.append_raft_log(peer_id, region_id, keyspace_id, &entry);
+            batch.record_ready(
+                PersistReady {
+                    io_metrics_role: None,
+                    region_id,
+                    peer_id,
+                    keyspace_id,
+                    ready_number: 1,
+                    _commit_idx: 1,
+                    raft_messages: vec![],
+                },
+                vec![],
+            );
+        }
+        let units = build_persist_units(batch, true);
+        assert_eq!(units.0.len(), 2);
+        let first = units.0[0].delivery;
+        assert!(first.queued_at.is_some(), "the producer stamp is recorded");
+        assert!(first.prepare.is_some(), "the split cost is recorded");
+        for unit in &units.0 {
+            assert_eq!(unit.delivery.queued_at, first.queued_at);
+            assert_eq!(unit.delivery.sent_at, None);
+            assert_eq!(unit.delivery.enqueued_at, None);
+        }
+    }
+
+    #[test]
+    fn test_io_worker_stamps_each_enqueue_after_expanding_its_unit() {
+        use crate::store::tests::{MockTransport, new_test_engines};
+
+        let (engines, _dir) = new_test_engines();
+        let (peer_sender, _peer_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let (mut worker, _sender) = IoWorker::new(
+            engines.raft.clone(),
+            RaftRouter::new(peer_sender, store_sender),
+            Box::new(MockTransport::new()),
+            1024 * 1024,
+            Duration::ZERO,
+            0,
+            false,
+            true,
+            &[],
+        );
+
+        let mut batch = PersistBatch::new();
+        for (peer_id, region_id, keyspace_id) in [(10, 100, 1), (20, 200, 2)] {
+            let entry = raft_proto::eraftpb::Entry {
+                index: 1,
+                term: 1,
+                context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
+                data: b"payload".to_vec().into(),
+                ..Default::default()
+            };
+            batch.append_raft_log(peer_id, region_id, keyspace_id, &entry);
+            batch.record_ready(
+                PersistReady {
+                    io_metrics_role: None,
+                    region_id,
+                    peer_id,
+                    keyspace_id,
+                    ready_number: 1,
+                    _commit_idx: 1,
+                    raft_messages: vec![],
+                },
+                vec![],
+            );
+        }
+        let mut units = build_persist_units(batch, true);
+        assert_eq!(units.0.len(), 2);
+        let sent_at = std::time::Instant::now();
+        for unit in &mut units.0 {
+            unit.delivery.sent_at = Some(sent_at);
+        }
+        worker.enqueue(IoWorkerTask::PersistUnits(units));
+
+        let PersistQueue::Fair(queue) = &worker.pending else {
+            panic!("keyspace fairness is enabled");
+        };
+        let first = queue
+            .keyspaces
+            .get(&1)
+            .unwrap()
+            .tasks
+            .front()
+            .unwrap()
+            .value
+            .delivery;
+        let second = queue
+            .keyspaces
+            .get(&2)
+            .unwrap()
+            .tasks
+            .front()
+            .unwrap()
+            .value
+            .delivery;
+
+        // One receipt time is shared by the envelope, while each unit is
+        // stamped when it is actually pushed, so a later unit cannot absorb an
+        // earlier unit's expansion time into its pending wait.
+        assert_eq!(first.received_at, second.received_at);
+        let received_at = first.received_at.unwrap();
+        let first_enqueued = first.enqueued_at.unwrap();
+        let second_enqueued = second.enqueued_at.unwrap();
+        assert!(first_enqueued >= received_at);
+        assert!(second_enqueued >= first_enqueued);
     }
 
     #[test]

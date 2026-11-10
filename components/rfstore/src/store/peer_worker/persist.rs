@@ -6,6 +6,7 @@ use kvengine::ShardMeta;
 use raft_proto::eraftpb::{Entry, EntryType};
 use raftstore::store::local_metrics::TimeTracker;
 use rfengine::{WriteBatch, raft_state_key};
+use tikv_util::time::Instant;
 
 use crate::store::{
     PersistReady, ProposalContext, RaftState, recovery_dependency::DependencyRelease,
@@ -78,6 +79,8 @@ impl BarrierReason {
 pub struct PersistBatch {
     raft_wb: WriteBatch,
     readies: Vec<PersistReady>,
+    // Observation only; never read by mutation or persistence policy.
+    first_write_at: Option<Instant>,
     raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     remove_dependents: Vec<DependencyRelease>,
     barrier: Option<BarrierReason>,
@@ -90,6 +93,12 @@ pub(super) struct PersistBatchParts {
     pub(super) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(super) remove_dependents: Vec<DependencyRelease>,
     pub(super) barrier: Option<BarrierReason>,
+    /// Observation only: when this envelope first received work.
+    ///
+    /// Set from the first reachable mutation entry point. A caller that only
+    /// mutates the batch through `unclassified_writes` is timestamped when the
+    /// reference is taken, which is the closest hook available.
+    pub(super) first_write_at: Option<Instant>,
 }
 
 impl PersistBatch {
@@ -104,7 +113,13 @@ impl PersistBatch {
     /// Classification happens before the mutable borrow. A permitted log added
     /// before or after this borrow cannot authorize the caller's metadata
     /// writes.
+    /// Marks the envelope as carrying work, without changing any policy.
+    fn mark_queued(&mut self) {
+        self.first_write_at.get_or_insert_with(Instant::now);
+    }
+
     pub fn unclassified_writes(&mut self) -> &mut WriteBatch {
+        self.mark_queued();
         self.require_barrier(BarrierReason::UnclassifiedWrite);
         &mut self.raft_wb
     }
@@ -140,6 +155,7 @@ impl PersistBatch {
         keyspace_id: u32,
         entry: &Entry,
     ) -> i64 {
+        self.mark_queued();
         if let Some(reason) = BarrierReason::for_entry(entry) {
             self.require_barrier(reason);
         }
@@ -153,6 +169,7 @@ impl PersistBatch {
     /// another peer or a shared object. Snapshot and lifecycle callers
     /// retain their veto.
     pub fn write_raft_state(&mut self, peer_id: u64, meta: &ShardMeta, raft_state: &RaftState) {
+        self.mark_queued();
         self.raft_wb.set_state(
             peer_id,
             meta.id,
@@ -168,6 +185,7 @@ impl PersistBatch {
     /// than an empty-log permission check. Messages must belong to that peer;
     /// arbitrary post-persist actions use their own conservative entry points.
     pub fn record_ready(&mut self, ready: PersistReady, trackers: Vec<TimeTracker>) {
+        self.mark_queued();
         // Keep this exhaustive so a new continuation field requires a policy
         // choice here, rather than inheriting the current permission silently.
         let PersistReady {
@@ -201,6 +219,7 @@ impl PersistBatch {
             raft_wb_entry_trackers,
             remove_dependents,
             barrier,
+            first_write_at,
         } = self;
         PersistBatchParts {
             raft_wb,
@@ -208,6 +227,7 @@ impl PersistBatch {
             raft_wb_entry_trackers,
             remove_dependents,
             barrier,
+            first_write_at,
         }
     }
 }

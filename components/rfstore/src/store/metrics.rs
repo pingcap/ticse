@@ -455,8 +455,8 @@ lazy_static! {
     .unwrap();
     pub static ref IO_DRAIN_STOP: IntCounterVec = register_int_counter_vec!(
         "rfstore_io_drain_stop_total",
-        "Why the fair IO worker stopped selecting units for one round.",
-        &["reason"]
+        "Why one fair IO worker round stopped receiving or selecting units.",
+        &["side", "reason"]
     )
     .unwrap();
     pub static ref IO_CHANNEL_ENVELOPES: IntGauge = register_int_gauge!(
@@ -469,19 +469,35 @@ lazy_static! {
         "Time the fair IO worker spent blocked waiting for work while its queue was empty."
     )
     .unwrap();
+    pub static ref IO_BATCH_RECEIVE_DURATION: Histogram = register_histogram!(
+        "rfstore_io_batch_receive_seconds",
+        "Time spent receiving envelopes and expanding them into queued units for one physical batch.",
+        exponential_buckets(0.0000005, 2.0, 20).unwrap()
+    )
+    .unwrap();
     pub static ref IO_BATCH_SELECTION_DURATION: Histogram = register_histogram!(
         "rfstore_io_batch_selection_seconds",
-        "Time spent draining and selecting units for one physical batch."
+        "Time spent selecting queued units for one physical batch, after receiving.",
+        exponential_buckets(0.0000005, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref IO_BATCH_NOTIFY_DURATION: Histogram = register_histogram!(
         "rfstore_io_batch_notify_seconds",
-        "Time from successful persist return to finishing Ready dispatch, dependency release and transport flush for one batch."
+        "Time from successful persist return to finishing Ready dispatch, dependency release and transport flush for one batch.",
+        exponential_buckets(0.0000005, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref IO_MIN_WRITE_OVERSLEEP: Histogram = register_histogram!(
         "rfstore_io_min_write_oversleep_seconds",
-        "Actual pause beyond the requested min_write_duration for one batch."
+        "Actual pause beyond the requested min_write_duration for one batch.",
+        exponential_buckets(0.000001, 2.0, 18).unwrap()
+    )
+    .unwrap();
+    pub static ref IO_PERSIST_UNIT_HANDOFF: HistogramVec = register_histogram_vec!(
+        "tikv_raftstore_io_persist_unit_handoff_seconds",
+        "Producer send call, channel residency and receive of an attributable completed unit, from just before send to envelope receipt.",
+        &["keyspace_id", "role"],
+        exponential_buckets(0.000002, 2.5, 20).unwrap()
     )
     .unwrap();
     pub static ref IO_PERSIST_UNIT_PENDING: HistogramVec = register_histogram_vec!(
