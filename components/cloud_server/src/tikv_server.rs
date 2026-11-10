@@ -404,8 +404,11 @@ impl TikvServer {
             .create();
         // The one keyspace config watcher of this TiKV. Components that read
         // keyspace config take it from here instead of watching PD themselves.
-        background_worker
-            .spawn_async_task(Arc::new(KeyspaceConfigWatcher::default()).run(pd_client.clone()));
+        if config.pd.watch_keyspace_config {
+            background_worker.spawn_async_task(
+                Arc::new(KeyspaceConfigWatcher::default()).run(pd_client.clone()),
+            );
+        }
 
         let resolver =
             resolve::new_resolver(Arc::clone(&pd_client), &background_worker, router.clone());
