@@ -2586,7 +2586,21 @@ impl Applier {
             "reg_region_id" => reg.region.get_id(),
         );
         assert_eq!(self.get_peer().get_id(), reg.peer.id);
-        assert!(self.apply_state.applied_index <= reg.apply_state.applied_index);
+        if self.apply_state.applied_index > reg.apply_state.applied_index {
+            // A registration older than what this applier already produced
+            // cannot be honoured: rewinding would silently re-apply or lose
+            // entries. Refuse it instead of panicking on the apply worker, and
+            // stop serving so the inconsistency is visible instead of silent.
+            error!(
+                "refusing stale applier registration";
+                "tag" => self.tag(),
+                "applier_applied" => self.apply_state.applied_index,
+                "registration_applied" => reg.apply_state.applied_index,
+                "registration_generation" => reg.apply_generation,
+            );
+            self.stopped = true;
+            return;
+        }
         self.term = reg.term;
         self.clear_all_commands_as_stale();
         *self = Applier::new_from_reg(reg);

@@ -200,6 +200,32 @@ fn test_witness_restore_control_is_epoch_fenced_and_cleared_on_registration() {
 }
 
 #[test]
+fn test_stale_registration_is_refused_without_panicking() {
+    // A registration below the applier's produced cursor cannot be honoured.
+    // It must not crash the apply worker; it marks the applier stopped and
+    // keeps the existing state so the inconsistency stays visible.
+    let mut applier = witness_applier();
+    applier.apply_state = RaftApplyState::new(12, 2);
+    applier.apply_generation = 3;
+
+    applier.handle_registration(MsgRegistration {
+        peer: applier.peer.clone(),
+        term: 2,
+        apply_generation: 4,
+        apply_state: RaftApplyState::new(6, 2),
+        region: applier.region.clone(),
+        encryption_state: EncryptionState::Disabled,
+    });
+
+    assert!(
+        applier.stopped,
+        "a stale registration must stop the applier"
+    );
+    assert_eq!(applier.apply_state.applied_index, 12);
+    assert_eq!(applier.apply_generation, 3);
+}
+
+#[test]
 fn test_witness_split_publishes_children_without_kvengine_shards() {
     let (engine, _receiver) = kvengine::test_engine::new_test_engine();
     engine.engine.remove_shard(1);
