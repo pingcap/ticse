@@ -31,12 +31,12 @@ use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
     compaction::prefetch::{SegmentFetcher, StreamedInputs, open_inputs},
-    context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    context::{CoprocessorStreaming, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
     local_compact,
     metrics::{
-        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL,
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL, ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL,
         ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC, RemoteCompactMemoryLimitStage,
         StreamingDecision,
     },
@@ -128,9 +128,8 @@ pub(crate) struct Context {
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     /// Where compaction reads input segments. Not an `Option`: the gate is per
-    /// request, in `pick_segment_fetcher`. Independent of `ia_ctx`, which is
-    /// the snapshot read path's cache — checksum and analyze stay on
-    /// whole-file reads under `strict_file_memory_quota` either way.
+    /// request, in `pick_segment_fetcher` or `enable_coprocessor_streaming`.
+    /// Independent of `ia_ctx`, which is the snapshot read path's cache.
     pub segment_fetcher: SegmentFetcher,
     pub read_columnar: bool,
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
@@ -184,7 +183,39 @@ impl Context {
             meta_file_cache: self.meta_file_cache.clone(),
             strict_file_memory_quota: self.strict_file_memory_quota.clone(),
             strict_file_memory_quota_wait_timeout: self.strict_file_memory_quota_wait_timeout,
+            coprocessor_streaming: None,
         }
+    }
+
+    pub(crate) fn enable_coprocessor_streaming(
+        &self,
+        snap_ctx: &mut SnapCtx,
+        request: &kvproto::coprocessor::Request,
+    ) {
+        let req_type = match request.get_tp() {
+            REQ_TYPE_ANALYZE => "analyze",
+            REQ_TYPE_CHECKSUM => "checksum",
+            _ => return,
+        };
+        if !self.config.coprocessor_streaming.enabled {
+            ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL
+                .with_label_values(&[req_type, "disabled"])
+                .inc();
+            return;
+        }
+        snap_ctx.coprocessor_streaming = Some(CoprocessorStreaming {
+            segment_fetcher: self.segment_fetcher.clone(),
+            segment_size: self.config.ia.segment_size as u64,
+            min_streamed_input_size: self.config.coprocessor_streaming.min_streamed_input_size.0,
+            ranges: request
+                .get_ranges()
+                .iter()
+                .map(|range| (range.get_start().to_vec(), range.get_end().to_vec()))
+                .collect(),
+            req_type,
+            memory_limiter: self.memory_limiter.clone(),
+            plan: None,
+        });
     }
 }
 
@@ -1274,6 +1305,7 @@ async fn handle_remote_coprocessor_internal(
     let query_digest = decode_query_digest(cop_req.get_context().get_resource_group_tag());
     let snap_start = Instant::now_coarse();
     let mut snap_ctx = ctx.get_snap_ctx(dfs_remote_cache_addr.as_deref());
+    ctx.enable_coprocessor_streaming(&mut snap_ctx, &cop_req);
     snap_ctx.prepare_on_caller = control.is_some();
     let mem_limiter = ctx.memory_limiter.clone();
     fail::fail_point!("worker_cop_before_snapshot");

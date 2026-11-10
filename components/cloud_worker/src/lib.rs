@@ -1102,6 +1102,24 @@ impl Default for CompactionStreamingConfig {
     }
 }
 
+/// Enables bounded segment reads for remote Analyze and checksum snapshots.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct CoprocessorStreamingConfig {
+    pub enabled: bool,
+    pub min_streamed_input_size: ReadableSize,
+}
+
+impl Default for CoprocessorStreamingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_streamed_input_size: ReadableSize::mb(128),
+        }
+    }
+}
+
 /// Restart-only storage backend for the IA main segment queue.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -1213,6 +1231,7 @@ pub struct Config {
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
     pub compaction_streaming: CompactionStreamingConfig,
+    pub coprocessor_streaming: CoprocessorStreamingConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
     pub load_data: LoadDataWorkerConfig,
     pub schema_manager: SchemaManagerConfig,
@@ -1271,6 +1290,7 @@ impl Default for Config {
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             compaction_streaming: CompactionStreamingConfig::default(),
+            coprocessor_streaming: CoprocessorStreamingConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
             txn_chunk_limiter: TxnChunkLimiterConfig::default(),
             load_data: LoadDataWorkerConfig::default(),
@@ -1375,6 +1395,16 @@ impl Config {
         if self.compaction_streaming.enabled && self.ia.segment_size <= 0 {
             return Err(
                 "ia.segment-size must be positive when compaction-streaming is enabled".into(),
+            );
+        }
+        if self.coprocessor_streaming.enabled && self.ia.dfs_concurrency == 0 {
+            return Err(
+                "ia.dfs-concurrency must be positive when coprocessor-streaming is enabled".into(),
+            );
+        }
+        if self.coprocessor_streaming.enabled && self.ia.segment_size <= 0 {
+            return Err(
+                "ia.segment-size must be positive when coprocessor-streaming is enabled".into(),
             );
         }
         if self.ia_segment_store == IaSegmentStore::Memory {
@@ -1704,10 +1734,22 @@ report-wru = false
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
 
-        // Streaming off: nothing acquires a permit, so zero is harmless.
-        let mut cfg: Config = toml::from_str("[compaction-streaming]\nenabled = false\n").unwrap();
+        // Both streaming readers off: nothing acquires a permit.
+        let mut cfg: Config = toml::from_str(
+            "[compaction-streaming]\nenabled = false\n[coprocessor-streaming]\nenabled = false\n",
+        )
+        .unwrap();
         cfg.ia.dfs_concurrency = 0;
         cfg.validate().unwrap();
+
+        let mut cfg: Config = toml::from_str("[compaction-streaming]\nenabled = false\n").unwrap();
+        cfg.ia.dfs_concurrency = 0;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("coprocessor-streaming")
+        );
     }
 
     #[test]
@@ -1717,5 +1759,13 @@ report-wru = false
         cfg.ia.segment_size = 0;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("segment-size"), "unexpected error: {}", err);
+        let mut cfg: Config = toml::from_str("[compaction-streaming]\nenabled = false\n").unwrap();
+        cfg.ia.segment_size = 0;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("coprocessor-streaming")
+        );
     }
 }

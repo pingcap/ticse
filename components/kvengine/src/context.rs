@@ -17,9 +17,11 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use quick_cache::sync::Cache;
-use tikv_util::memory::MemoryQuota;
+use tikv_util::memory::{MemoryLimiter, MemoryQuota};
 
 use crate::{
+    FileMeta,
+    compaction::prefetch::SegmentFetcher,
     dfs,
     ia::{manager::IaManager, transition::TransitionLimiter, util::IaConfig},
     table::{
@@ -55,6 +57,27 @@ pub struct SnapCtx {
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     pub strict_file_memory_quota: Arc<MemoryQuota>,
     pub strict_file_memory_quota_wait_timeout: Duration,
+    pub coprocessor_streaming: Option<CoprocessorStreaming>,
+}
+
+/// Request-local streaming settings; the plan is populated during admission.
+#[derive(Clone)]
+pub struct CoprocessorStreaming {
+    pub segment_fetcher: SegmentFetcher,
+    pub segment_size: u64,
+    pub min_streamed_input_size: u64,
+    pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    pub req_type: &'static str,
+    pub memory_limiter: MemoryLimiter,
+    pub plan: Option<SnapshotStreamPlan>,
+}
+
+/// The files whose data bytes are replaced by bounded prefetch windows.
+#[derive(Clone, Debug)]
+pub struct SnapshotStreamPlan {
+    pub sst_levels: Vec<Vec<(u64, FileMeta)>>,
+    pub blob_tables: Vec<(u64, FileMeta)>,
+    pub data_size: u64,
 }
 
 const ESTIMATED_META_FILE_SIZE: u64 = 64 * 1024; // 64KB

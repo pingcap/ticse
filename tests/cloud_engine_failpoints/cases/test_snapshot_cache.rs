@@ -285,6 +285,7 @@ fn check_snapshot_cache_rejects_resolve(crossbeam: bool, race: SnapshotRace) {
         encryption_key_manager: engine.get_encryption_key_manager(),
         strict_file_memory_quota: Arc::new(MemoryQuota::new(usize::MAX)),
         strict_file_memory_quota_wait_timeout: Duration::from_secs(2),
+        coprocessor_streaming: None,
     };
     let (snapshot, _memory_guard) = snap_ctx
         .dfs

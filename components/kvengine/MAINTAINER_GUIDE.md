@@ -580,7 +580,14 @@ Why:
   files and WRITE_CF memtable txn files. Neither snapshot construction nor file
   enumeration reparses the `TXN_FILE_REF` property. New immutable file types
   must be added there and to DFS GC together.
-- Acquire a MemoryLimiter guard before loading tables to avoid OOM.
+- Remote Analyze/checksum can stream write-CF L1+ SSTs and overlapping blob
+  tables through `compaction::prefetch`. All write-CF L1+ SSTs must be streamable;
+  range order must be strictly ascending and non-overlapping. Otherwise the
+  snapshot uses whole-file reads. Coprocessor windows retain one previous
+  segment for range-boundary seeks; compaction windows remain forward-only.
+- Reserve memtables and whole-file inputs before loading. After streaming
+  metadata opens, reserve its tails and measured prefetch windows. The second
+  guard belongs to `SnapAccessCore`, including across task handoff and clones.
 - With IA enabled, relax table size estimation to avoid double-counting.
 
 Why:

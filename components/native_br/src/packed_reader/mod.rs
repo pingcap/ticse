@@ -343,6 +343,7 @@ impl PackedBackupReader {
             encryption_key_manager: self.encryption_key_manager.clone(),
             strict_file_memory_quota: self.strict_file_memory_quota.clone(),
             strict_file_memory_quota_wait_timeout: self.strict_file_memory_quota_wait_timeout,
+            coprocessor_streaming: None,
         }
     }
 

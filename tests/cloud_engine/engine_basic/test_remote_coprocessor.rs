@@ -7,11 +7,16 @@ use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
     STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
-    context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
+    compaction::prefetch::SegmentFetcher,
+    context::{CoprocessorStreaming, IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{Dfs, new_dfs_from_config},
     ia::{
         manager::IaManager,
         util::{IaCapacity, IaManagerOptionsBuilder},
+    },
+    metrics::{
+        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL,
+        ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL,
     },
     table::{
         columnar::ColumnarMetaCache,
@@ -454,6 +459,164 @@ fn test_checksum(#[case] enable_ia: bool) {
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
     dag_test.check_ia();
+}
+
+#[test]
+fn test_coprocessor_streaming_analyze_and_checksum_match_whole_file_reads() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert_rows(1000);
+    dag_test.perform_major_compaction();
+    let start_ts = dag_test.get_ts().into_inner();
+    let mut ranges = vec![
+        dag_test.get_key_range(10, 15),
+        dag_test.get_key_range(15, 20),
+    ];
+    let boundary = ranges[1].get_start().to_vec();
+    ranges[0].set_end(boundary);
+    let snapshot_ranges = vec![dag_test.get_key_range(10, 20)];
+    let mut columns = tipb::AnalyzeColumnsReq::default();
+    columns.set_columns_info(product.columns_info().into());
+    columns.set_sample_rate(1.0);
+    columns.set_ndv_rate(1.0);
+    columns.set_sketch_size(1000);
+    let mut analyze = tipb::AnalyzeReq::default();
+    analyze.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    analyze.set_col_req(columns);
+    let mut analyze_request = coppb::Request::default();
+    analyze_request.set_tp(REQ_TYPE_ANALYZE);
+    analyze_request.set_start_ts(start_ts);
+    analyze_request.set_ranges(ranges.clone().into());
+    analyze_request.set_data(analyze.write_to_bytes().unwrap());
+    let mut checksum_request = coppb::Request::default();
+    checksum_request.set_tp(REQ_TYPE_CHECKSUM);
+    checksum_request.set_start_ts(start_ts);
+    checksum_request.set_ranges(ranges.clone().into());
+    checksum_request.set_data(tipb::ChecksumRequest::default().write_to_bytes().unwrap());
+
+    let snapshot = dag_test.fetch_snapshot(start_ts, snapshot_ranges.clone());
+    let whole_analyze = dag_test.execute(snapshot, analyze_request.clone()).unwrap();
+    let snapshot = dag_test.fetch_snapshot(start_ts, snapshot_ranges.clone());
+    let whole_checksum = dag_test
+        .execute(snapshot, checksum_request.clone())
+        .unwrap();
+    dag_test.snap_ctx.coprocessor_streaming = Some(CoprocessorStreaming {
+        segment_fetcher: SegmentFetcher::new(dag_test.snap_ctx.dfs.clone(), 8),
+        segment_size: IA_SEGMENT_SIZE as u64,
+        min_streamed_input_size: 0,
+        ranges: ranges
+            .iter()
+            .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()))
+            .collect(),
+        req_type: "analyze",
+        memory_limiter: dag_test.mem_limiter.clone(),
+        plan: None,
+    });
+    let analyze_backward_before = ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+        .with_label_values(&["analyze"])
+        .get();
+    let streamed_snapshot = dag_test.get_snap_access(start_ts, snapshot_ranges.clone());
+    assert!(!streamed_snapshot.core.is_sync());
+    assert!(dag_test.mem_limiter.used() > 0);
+    drop(streamed_snapshot);
+    assert_eq!(dag_test.mem_limiter.used(), 0);
+    let snapshot = dag_test.fetch_snapshot(start_ts, snapshot_ranges.clone());
+    let streamed_analyze = dag_test.execute(snapshot, analyze_request).unwrap();
+    assert_eq!(
+        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+            .with_label_values(&["analyze"])
+            .get(),
+        analyze_backward_before
+    );
+    dag_test
+        .snap_ctx
+        .coprocessor_streaming
+        .as_mut()
+        .unwrap()
+        .req_type = "checksum";
+    let checksum_backward_before = ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+        .with_label_values(&["checksum"])
+        .get();
+    let snapshot = dag_test.fetch_snapshot(start_ts, snapshot_ranges);
+    let streamed_checksum = dag_test.execute(snapshot, checksum_request).unwrap();
+    assert_eq!(
+        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+            .with_label_values(&["checksum"])
+            .get(),
+        checksum_backward_before
+    );
+    let mut whole_result = tipb::AnalyzeColumnsResp::default();
+    whole_result
+        .merge_from_bytes(whole_analyze.get_data())
+        .unwrap();
+    let mut streamed_result = tipb::AnalyzeColumnsResp::default();
+    streamed_result
+        .merge_from_bytes(streamed_analyze.get_data())
+        .unwrap();
+    let whole_rows = whole_result.get_row_collector();
+    let streamed_rows = streamed_result.get_row_collector();
+    assert_eq!(whole_rows.get_count(), 11);
+    assert_eq!(whole_rows.get_samples().len(), 11);
+    assert_eq!(whole_rows.get_count(), streamed_rows.get_count());
+    assert_eq!(whole_rows.get_samples(), streamed_rows.get_samples());
+    assert_eq!(whole_checksum.get_data(), streamed_checksum.get_data());
+}
+
+#[test]
+fn test_coprocessor_streaming_rejects_non_monotonic_ranges() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert_rows(1000);
+    dag_test.perform_major_compaction();
+    let start_ts = dag_test.get_ts().into_inner();
+    let full_range = dag_test.get_key_range(10, 20);
+    let snapshot = dag_test.fetch_snapshot(start_ts, vec![full_range]);
+    dag_test.snap_ctx.coprocessor_streaming = Some(CoprocessorStreaming {
+        segment_fetcher: SegmentFetcher::new(dag_test.snap_ctx.dfs.clone(), 8),
+        segment_size: IA_SEGMENT_SIZE as u64,
+        min_streamed_input_size: 0,
+        ranges: Vec::new(),
+        req_type: "analyze",
+        memory_limiter: dag_test.mem_limiter.clone(),
+        plan: None,
+    });
+    let metric = ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL
+        .with_label_values(&["analyze", "ranges_not_monotonic"]);
+    let before = metric.get();
+    let invalid_ranges = [
+        vec![
+            dag_test.get_key_range(15, 20),
+            dag_test.get_key_range(10, 15),
+        ],
+        vec![
+            dag_test.get_key_range(10, 16),
+            dag_test.get_key_range(15, 20),
+        ],
+    ];
+    for ranges in invalid_ranges {
+        dag_test
+            .snap_ctx
+            .coprocessor_streaming
+            .as_mut()
+            .unwrap()
+            .ranges = ranges
+            .iter()
+            .map(|range| (range.get_start().to_vec(), range.get_end().to_vec()))
+            .collect();
+        let (access, _guard) = dag_test
+            .ctx
+            .rt
+            .block_on(SnapAccess::construct_snapshot(
+                "invalid-ranges",
+                &dag_test.snap_ctx,
+                &snapshot.memtable_rows,
+                &snapshot.cs,
+                dag_test.mem_limiter.clone(),
+            ))
+            .unwrap();
+        assert!(access.core.is_sync());
+    }
+    assert_eq!(metric.get(), before + 2);
 }
 
 #[rstest]
@@ -2890,6 +3053,7 @@ impl<'a> DagTest<'a> {
             encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
             strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+            coprocessor_streaming: None,
         };
         let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 

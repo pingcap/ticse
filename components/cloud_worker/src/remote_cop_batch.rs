@@ -486,7 +486,8 @@ async fn execute_remote_coprocessor_batch_item(
     let admission = BatchItemAdmission::new(data, permit);
 
     let snap_start = Instant::now_coarse();
-    let snap_ctx = ctx.get_snap_ctx(cache_addr.as_deref());
+    let mut snap_ctx = ctx.get_snap_ctx(cache_addr.as_deref());
+    ctx.enable_coprocessor_streaming(&mut snap_ctx, &request);
     let memory_limiter = ctx.memory_limiter.clone();
     let snap_tag = tag.clone();
     // Snapshot construction starts DFS downloads and blocking file work that
