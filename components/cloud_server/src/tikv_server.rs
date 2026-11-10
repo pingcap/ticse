@@ -1378,6 +1378,9 @@ impl TikvServer {
         if !ia_mgr.keyspace_isolation_enabled() {
             return;
         }
+        if self.keyspace_config_watcher.is_none() {
+            info!("pd.watch-keyspace-config is off, IA keyspace caches use the global ratio");
+        }
         let ratios = KeyspaceConfigCacheRatios(self.keyspace_config_watcher.clone());
         if let Err(err) = ia_mgr.set_keyspace_cache_ratios(Box::new(ratios)) {
             warn!("set IA keyspace cache ratios failed"; "err" => ?err);
