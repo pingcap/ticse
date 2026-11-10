@@ -437,6 +437,24 @@ class ManualEnvironment:
             if pid == "1":
                 raise RuntimeError("%s runs its service as PID 1; run instrument first" % pod)
 
+        key_b64 = base64.b64encode(
+            probe_key(self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])).decode()
+
+        def route(kind, key=None, **extra):
+            request = {"id": "%s-%d" % (kind, int(time.time() * 1e6)), "kind": kind,
+                       "address": identity["addresses"][identity["lagging"]["store"]],
+                       "capability": "full-v1", "region_id": region_id,
+                       "conf_ver": identity["epoch"]["conf_ver"],
+                       "version": identity["epoch"]["version"],
+                       "peer_id": identity["lagging"]["peer"],
+                       "store_id": identity["lagging"]["store"],
+                       "key": key or key_b64, "timeout_ms": 3000}
+            request.update(extra)
+            return request
+
+        route.argv = (probe_pod, probe_path, self.namespace,
+                      self.pd_get("/pd/api/v1/cluster")["id"], 1, "witness_e2e")
+
         baseline_lag = self.peer_state(LAG_STATUS_PORT, region_id)
         self.signal(lagging_pod, pids[lagging_pod], "STOP")
         self.journal.record("lagging_full_stopped", pod=lagging_pod,
@@ -450,11 +468,8 @@ class ManualEnvironment:
                             w_last_index=witness["last_index"],
                             w_truncated_index=witness["truncated_index"])
         if require_gap and not gap_proven(baseline_lag["last_index"], witness["truncated_index"]):
-            # The witness only truncates up to its durable checkpoint, so the
-            # log has to move past the stopped peer's last index first.
-            written, witness = self.advance_until_gap(region_id, baseline_lag["last_index"],
-                                                      tidb_port)
-            self.journal.record("advanced_for_gap", rows=written,
+            written, witness = self.advance_until_gap(region_id, baseline_lag["last_index"], route)
+            self.journal.record("advanced_for_gap", bytes_written=written,
                                 w_last_index=witness["last_index"],
                                 w_truncated_index=witness["truncated_index"],
                                 data_persisted=witness.get("data_persisted_log_index"))
@@ -498,28 +513,10 @@ class ManualEnvironment:
                                                  "persisted_index", "applied_index",
                                                  "truncated_index", "has_data_shard")})
 
-        key = probe_key(self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])
-        key_b64 = base64.b64encode(key).decode()
         value = b"manual-recovery:" + str(time.time()).encode()
-
-        def route(kind, **extra):
-            request = {"id": "%s-%d" % (kind, int(time.time() * 1000)), "kind": kind,
-                       "address": identity["addresses"][identity["lagging"]["store"]],
-                       "capability": "full-v1", "region_id": region_id,
-                       "conf_ver": identity["epoch"]["conf_ver"],
-                       "version": identity["epoch"]["version"],
-                       "peer_id": identity["lagging"]["peer"],
-                       "store_id": identity["lagging"]["store"],
-                       "key": key_b64, "timeout_ms": 3000}
-            request.update(extra)
-            return request
-
-        cluster_id = self.pd_get("/pd/api/v1/cluster")["id"]
-        argv = (probe_pod, probe_path, self.namespace, cluster_id, 1, "witness_e2e")
-        prewrite = prewrite_guard(self.install_and_probe(
-            argv, route("prewrite", start_ts=start_ts, lock_ttl_ms=60000,
-                        value=base64.b64encode(value).decode())),
-            commit_ts)
+        prewrite = prewrite_guard(self.probe(*route.argv, [route(
+            "prewrite", start_ts=start_ts, lock_ttl_ms=60000,
+            value=base64.b64encode(value).decode())])[0], commit_ts)
         self.journal.record("prewrite", ok=True, elapsed_us=prewrite.get("elapsed_us"))
         still_down = {"origin": self.process_state(origin_pod, pids[origin_pod]),
                       "pd": self.process_state(pd_pod, pd_pid)}
@@ -527,10 +524,10 @@ class ManualEnvironment:
             raise RuntimeError("a stopped process resumed before commit")
         self.journal.record("fault_still_active_before_commit", **still_down)
 
-        commit = self.install_and_probe(argv, route("commit", start_ts=start_ts, commit_ts=commit_ts))
+        commit = self.probe(*route.argv, [route("commit", start_ts=start_ts, commit_ts=commit_ts)])[0]
         if not commit.get("ok"):
             raise RuntimeError("commit failed: %s" % json.dumps(commit)[:400])
-        read = self.install_and_probe(argv, route("get", read_ts=read_ts, return_value=True))
+        read = self.probe(*route.argv, [route("get", read_ts=read_ts, return_value=True)])[0]
         digest = hashlib.sha256(value).hexdigest()
         if not read.get("ok") or read.get("not_found") or read.get("value_sha256") != digest:
             raise RuntimeError("read back %s, expected %s" % (read.get("value_sha256"), digest))
@@ -543,32 +540,42 @@ class ManualEnvironment:
                             pd_state=self.process_state(pd_pod, pd_pid))
         return {"recovered": final.get("last_index"), "sha256": digest}
 
-    def advance_until_gap(self, region_id, lagging_last_index, tidb_port=TIDB_PORT,
-                          budget_rows=40000, seconds=420):
-        """Bulk-load until the witness checkpoint, and then its truncation, pass the Full."""
-        import pymysql
-        connection = pymysql.connect(host="127.0.0.1", port=tidb_port, user="root", password="",
-                                     autocommit=True, connect_timeout=10, read_timeout=600)
-        pad = "x" * 8000
+    def advance_until_gap(self, region_id, lagging_last_index, route, gap_mb=160, seconds=600):
+        """Write into the Region's own key range until the witness can truncate past the Full.
+
+        SQL writes land in whichever Region owns the key, which is not the one
+        under test, so this phase drives the cached RPC client: every key is
+        derived from the Region's own start key.
+        """
+        start_key = bytes.fromhex(self.pd_get("/pd/api/v1/region/id/%d" % region_id)["start_key"])
+        prefix = start_key + b"\x00"
+        state = self.peer_state(W_STATUS_PORT, region_id)
+        value = base64.b64encode(b"gap-fill:" + b"g" * 6000).decode()
         written = 0
-        state = None
+        counter = 0
         started = time.time()
-        try:
-            cursor = connection.cursor()
-            cursor.execute("CREATE TABLE IF NOT EXISTS witness_probe.bulk (k INT PRIMARY KEY, pad VARCHAR(8192))")
-            cursor.execute("SELECT COALESCE(MAX(k), 0) FROM witness_probe.bulk")
-            next_key = cursor.fetchone()[0] + 1
-            while written < budget_rows and time.time() - started < seconds:
-                rows = [(next_key + written + index, pad) for index in range(400)]
-                cursor.execute("INSERT IGNORE INTO witness_probe.bulk (k, pad) VALUES " +
-                               ",".join(["(%s,%s)"] * len(rows)),
-                               [value for row in rows for value in row])
-                written += len(rows)
-                state = self.peer_state(W_STATUS_PORT, region_id)
-                if gap_proven(lagging_last_index, state["truncated_index"]):
-                    break
-        finally:
-            connection.close()
+        while written < gap_mb * 1_000_000 and time.time() - started < seconds:
+            keys = []
+            for _ in range(200):
+                counter += 1
+                keys.append(prefix + counter.to_bytes(6, "big"))
+            start_ts = self.reserve_ts()
+            prewrites = [route("prewrite", key=base64.b64encode(key).decode(), start_ts=start_ts,
+                               lock_ttl_ms=60000, value=value, id="gw-%d" % counter)
+                         for key in keys]
+            results = self.probe(*route.argv, prewrites)
+            accepted = [item for item in results if item.get("ok")]
+            if not accepted:
+                raise RuntimeError("gap bulk write failed: %s" % json.dumps(results[0])[:300])
+            commit_ts = max(self.reserve_ts(), start_ts + 1)
+            commits = [route("commit", key=base64.b64encode(key).decode(), start_ts=start_ts,
+                             commit_ts=commit_ts, id="gc-%d-%d" % (counter, index))
+                       for index, key in enumerate(keys[:len(accepted)])]
+            self.probe(*route.argv, commits)
+            written += len(accepted) * 6000
+            state = self.peer_state(W_STATUS_PORT, region_id)
+            if gap_proven(lagging_last_index, state["truncated_index"]):
+                break
         return written, state
 
     def install_and_probe(self, argv, request):
