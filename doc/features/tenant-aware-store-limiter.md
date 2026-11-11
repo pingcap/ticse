@@ -197,11 +197,14 @@ rejected atomically, including batches that also change supported settings.
 The batch observer times a physical Raft write batch from first task selection
 to successful local persistence. It also measures the age of an unfinished batch
 so that sustained stalls can be detected while completion samples are missing.
-The Store learns a latency baseline from valid quiet windows and holds that
-baseline during pressure. Multiple active tenants or a barrier batch no longer
-disqualify a window by themselves; the ordinary small-batch sample, selection
-backlog, busy fraction, memory, WAL and clock conditions still gate learning.
-Cold, idle or invalid observations cannot establish recovery. The batch observer collects measurements in every mode. In enforce
+The Store learns a latency baseline from healthy windows using the P95 of all
+ordinary batches and holds that baseline during pressure. Physical batch size is
+not a health signal: a healthy second with fewer than 64 completed ordinary
+batches is merged with adjacent healthy seconds (at most five) and sampled once.
+Selection backlog, busy fraction, memory, WAL and clock conditions still gate
+learning, and a bad or missing second breaks the merge. Multiple active tenants
+or a barrier batch no longer disqualify a window by themselves. Cold, idle or
+invalid observations cannot establish recovery. The batch observer collects measurements in every mode. In enforce
 mode the controller also evaluates the candidate cap, which affects the managed
 byte bucket only when the Raft IO rate switch is enabled. Global memory fallback
 takes precedence.
@@ -302,21 +305,46 @@ remain.
 The Raft IO shadow gauges `moderate_qualified_windows` and `last_cut_moderate`
 show recent qualifying windows and whether the last cut used them.
 `tikv_tenant_store_limiter_raft_io_shadow_baseline_windows_total{rule}` counts
-closed windows evaluated while the Store baseline is not ready, and
+closed source windows evaluated while the Store baseline is not ready, and
 `tikv_tenant_store_limiter_raft_io_shadow_baseline_reject_total{rule,reason}`
-counts which gates rejected them. The same window is counted for both rule
-sets: `rule="new"` is effective and no longer rejects a window only because
-more than one tenant is active or a barrier batch appeared, while `rule="old"`
-keeps those two counterfactual gates. A window can hit several gates, so
-reasons are not additive; summing old and new counters double-counts one
-window. `tikv_tenant_store_limiter_raft_io_shadow_baseline_qualified_windows_total{rule}`
-counts the complementary result, one per window and rule set, so the
-qualification rate is `qualified / windows` for that rule; reasons alone cannot
-be summed into a rejected-window count. The reasons are `warmup`, `memory`,
+counts which health gates rejected them. The same window is counted for both
+rule sets: `rule="new"` is effective and no longer rejects a window only because
+more than one tenant is active, a barrier batch appeared, or the physical
+batches were not small; `rule="old"` keeps those counterfactual gates. A window
+can hit several gates, so reasons are not additive; summing old and new
+counters double-counts one window. The reasons are `warmup`, `memory`,
 `wal_or_epoch`, `learning_blocked`, `active`, `small_count`, `small_ratio`,
-`special`, `backlog` and `busy`. These counters explain why a baseline is not
-ready; they do not change pressure decisions or sampling. A long in-flight batch is not a baseline gate: it is
-visible only through `inflight_age_seconds` and the ready-state stall check.
+`special`, `backlog` and `busy`.
+
+`tikv_tenant_store_limiter_raft_io_shadow_baseline_qualified_windows_total{rule}`
+counts source windows that passed the health gates, one per window and rule
+set, so `qualified / windows` is a source-window health rate; it is **not**
+the number of accepted learning samples. The effective rule learns from
+ordinary batches of healthy windows and uses their P95. If a healthy second
+has fewer than 64 completed ordinary batches, up to five consecutive healthy
+seconds are merged and the merged histogram is sampled once; an unhealthy or
+missing window breaks the block. This removes physical batch size from the
+learning gate without averaging away a bad second.
+
+`tikv_tenant_store_limiter_raft_io_shadow_baseline_samples_total` counts
+accepted learning samples (a merged block counts once), and
+`baseline_windows` on the state gauge is the number of accepted samples, not
+source seconds. A block that still has fewer than 64 batches after five healthy
+seconds is discarded and counted by
+`tikv_tenant_store_limiter_raft_io_shadow_baseline_block_discard_total{reason="insufficient_batches"}`;
+it is not a source-window gate rejection, and the decision is
+`baseline_block_discarded`. While a block is being collected, the decision is
+`baseline_collecting_samples`; `baseline_learning` means a sample was accepted.
+Other health-gate rejections remain `baseline_unqualified`; memory and WAL
+boundaries keep their own `memory_protection` and `wal_learning_blocked`
+decisions. `baseline_samples_total` is process-cumulative and is not cleared by
+an observer generation change, while the `baseline_windows` gauge is cleared
+when a generation restarts. The block-discard counter covers only the
+five-second insufficient-batch case; bad/missing seconds and resets are not
+added to it. These counters explain why a baseline is not ready; they do not
+change pressure decisions or sampling. A long in-flight batch is not a
+baseline gate: it is visible only through `inflight_age_seconds` and the
+ready-state stall check.
 `local_cohort_size` reports the selected group size, with zero when the
 controller is using single-tenant evidence or has no attribution.
 `local_cohort_grant_share` and `local_cohort_grants_qualified` describe the

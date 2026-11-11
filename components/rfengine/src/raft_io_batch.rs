@@ -74,6 +74,38 @@ pub struct RaftIoBatchWindow {
     compaction_overlap_ns: u64,
 }
 
+#[cfg(feature = "testexport")]
+impl RaftIoBatchWindow {
+    /// Builds a deterministic window for cross-crate tests.
+    ///
+    /// This is compiled only with the `testexport` feature. Production code
+    /// must keep constructing windows through the local observer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_window(
+        ordinary: &[Duration],
+        small: &[Duration],
+        special_batches: u64,
+        backlogged_batches: u64,
+        selection_backlogged_batches: u64,
+        busy: Duration,
+        compaction_overlap: Duration,
+    ) -> Self {
+        let mut window = Self::default();
+        for duration in ordinary {
+            window.ordinary.observe(*duration);
+        }
+        for duration in small {
+            window.small.observe(*duration);
+        }
+        window.special_batches = special_batches;
+        window.backlogged_batches = backlogged_batches;
+        window.selection_backlogged_batches = selection_backlogged_batches;
+        window.busy_ns = busy.as_nanos().min(u64::MAX as u128) as u64;
+        window.compaction_overlap_ns = compaction_overlap.as_nanos().min(u64::MAX as u128) as u64;
+        window
+    }
+}
+
 impl RaftIoBatchWindow {
     /// Merges consecutive windows without averaging percentiles.
     pub fn merge(&mut self, other: Self) {

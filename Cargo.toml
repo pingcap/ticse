@@ -29,7 +29,7 @@ failpoints = [
 cloud-aws = ["encryption_export/cloud-aws", "sst_importer/cloud-aws"]
 cloud-gcp = ["encryption_export/cloud-gcp", "sst_importer/cloud-gcp"]
 cloud-azure = ["encryption_export/cloud-azure", "sst_importer/cloud-azure"]
-testexport = ["raftstore/testexport", "api_version/testexport"]
+testexport = ["raftstore/testexport", "api_version/testexport", "rfengine/testexport"]
 cloud-storage-grpc = ["sst_importer/cloud-storage-grpc"]
 cloud-storage-dylib = ["sst_importer/cloud-storage-dylib"]
 
@@ -183,6 +183,7 @@ hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }
 reqwest = { workspace = true }
+rfengine = { workspace = true, features = ["testexport"] }
 rstest = { workspace = true }
 test_sst_importer = { workspace = true }
 test_util = { workspace = true }

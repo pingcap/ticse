@@ -1,6 +1,11 @@
 // Copyright 2026 PingCAP, Inc.
 
 //! Store-local Raft IO pressure evidence and candidate write limits.
+//!
+//! Baseline learning uses healthy ordinary batches regardless of physical batch
+//! size. If one healthy second has too few completed batches, adjacent healthy
+//! seconds are merged (up to `MAX_SPARSE_WINDOWS`) and the merged histogram is
+//! sampled once; unqualified windows are never forced into the baseline.
 
 use std::{
     sync::Arc,
@@ -8,7 +13,10 @@ use std::{
 };
 
 use lazy_static::lazy_static;
-use prometheus::{GaugeVec, IntCounterVec, register_gauge_vec, register_int_counter_vec};
+use prometheus::{
+    GaugeVec, IntCounter, IntCounterVec, register_gauge_vec, register_int_counter,
+    register_int_counter_vec,
+};
 use rfengine::{RaftIoBatchObserver, RaftIoBatchWindow, RaftIoInFlightBatch};
 
 use crate::storage::config::{
@@ -55,22 +63,35 @@ lazy_static! {
     .unwrap();
     static ref BASELINE_QUALIFIED: IntCounterVec = register_int_counter_vec!(
         "tikv_tenant_store_limiter_raft_io_shadow_baseline_qualified_windows_total",
-        "Closed windows that would qualify while the Store baseline is not ready,          by rule set. Each window contributes one result per rule set.",
+        "Closed source windows that passed the health gates while the Store baseline is not ready, by rule set. This is not the number of accepted learning samples.",
         &["rule"]
+    )
+    .unwrap();
+    static ref BASELINE_SAMPLES: IntCounter = register_int_counter!(
+        "tikv_tenant_store_limiter_raft_io_shadow_baseline_samples_total",
+        "Accepted learning samples for the effective rule. A merged block counts once."
+    )
+    .unwrap();
+    static ref BASELINE_BLOCK_DISCARDS: IntCounterVec = register_int_counter_vec!(
+        "tikv_tenant_store_limiter_raft_io_shadow_baseline_block_discard_total",
+        "Merged learning blocks discarded by the effective rule, by reason.",
+        &["reason"]
     )
     .unwrap();
     static ref BASELINE_REJECTS: IntCounterVec = register_int_counter_vec!(
         "tikv_tenant_store_limiter_raft_io_shadow_baseline_reject_total",
         "Gate hits of closed windows evaluated while the baseline is not ready. \
          A window may hit several gates. The old rule set also counts gates that the new \
-         rule set removed, so old and new counters must not be added together.",
+         rule set removed, so old and new counters must not be added together. Block-level \
+         discard of a merged learning block is counted separately.",
         &["rule", "reason"]
     )
     .unwrap();
 }
 
-/// Gate labels shared by both rule sets. `active` and `special` are old-rule
-/// gates that the current learning rules no longer enforce.
+/// Gate labels shared by both rule sets. `active`, `special`, `small_count` and
+/// `small_ratio` are old-rule gates that the current learning rules no longer
+/// enforce; they remain as diagnostics for the old rule set.
 const BASELINE_REASONS: [&str; 10] = [
     "warmup",
     "memory",
@@ -84,7 +105,7 @@ const BASELINE_REASONS: [&str; 10] = [
     "busy",
 ];
 
-const REMOVED_BASELINE_REASONS: [&str; 2] = ["active", "special"];
+const REMOVED_BASELINE_REASONS: [&str; 4] = ["active", "special", "small_count", "small_ratio"];
 
 pub(super) struct Load {
     pub active: usize,
@@ -199,8 +220,9 @@ impl WindowContext {
 }
 
 /// Baseline gates for one closed window. Both rule sets share one measurement
-/// so they can be counted on the same window: `active` and `special` are
-/// reported for the old rule set only and never as new-rule rejections.
+/// so they can be counted on the same window: `active`, `special`,
+/// `small_count` and `small_ratio` are reported for the old rule set only and
+/// never as new-rule rejections.
 struct LearningGates {
     warmup: bool,
     memory: bool,
@@ -336,6 +358,12 @@ struct Sparse {
     window: RaftIoBatchWindow,
     seconds: u64,
     competition: Competition,
+}
+
+#[derive(Default)]
+struct LearningSparse {
+    window: RaftIoBatchWindow,
+    seconds: u64,
 }
 
 struct Evidence {
@@ -653,6 +681,7 @@ pub(super) struct Shadow {
     baseline: Option<Baseline>,
     high_jitter_multiplier: f64,
     sparse: Sparse,
+    learning_sparse: LearningSparse,
     decisions: Decisions,
 }
 
@@ -663,6 +692,8 @@ impl Shadow {
             "would_probe",
             "would_rollback",
             "would_release",
+            "baseline_collecting_samples",
+            "baseline_block_discarded",
         ] {
             DECISIONS.with_label_values(&[decision]);
         }
@@ -673,6 +704,9 @@ impl Shadow {
                 BASELINE_REJECTS.with_label_values(&[rule, reason]);
             }
         }
+        BASELINE_BLOCK_DISCARDS.with_label_values(&["insufficient_batches"]);
+        // Register the zero value even if this process never accepts a sample.
+        let _ = BASELINE_SAMPLES.get();
         Self {
             source,
             last_sample: None,
@@ -686,6 +720,7 @@ impl Shadow {
             baseline: None,
             high_jitter_multiplier: TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER,
             sparse: Sparse::default(),
+            learning_sparse: LearningSparse::default(),
             decisions: Decisions::default(),
         }
     }
@@ -699,6 +734,7 @@ impl Shadow {
     pub fn reset_decisions(&mut self) {
         self.decisions.reset();
         self.sparse = Sparse::default();
+        self.learning_sparse = LearningSparse::default();
         self.context.invalid = true;
         self.publish_decisions();
     }
@@ -753,6 +789,7 @@ impl Shadow {
             self.learned_windows = 0;
             self.baseline = None;
             self.sparse = Sparse::default();
+            self.learning_sparse = LearningSparse::default();
             self.decisions.reset();
             self.publish_decisions();
         }
@@ -837,6 +874,7 @@ impl Shadow {
 
     fn skip(&mut self, reason: &'static str) -> &'static str {
         self.sparse = Sparse::default();
+        self.learning_sparse = LearningSparse::default();
         self.decisions.clear_streaks();
         reason
     }
@@ -850,8 +888,9 @@ impl Shadow {
     ) -> &'static str {
         if self.baseline.is_none() {
             // Record every gate that rejects this window, for both rule sets, before
-            // choosing the decision. The effective rule set ignores `active` and
-            // `special`; the old-rule counters retain them as counterfactual evidence.
+            // choosing the decision. The effective rule set ignores `active`,
+            // `special`, `small_count` and `small_ratio`; the old-rule counters
+            // retain them as counterfactual evidence.
             let gates = LearningGates::new(second, self.started, &window, &context, &load);
             gates.record();
             if context.memory {
@@ -863,9 +902,36 @@ impl Shadow {
                 return self.skip("wal_learning_blocked");
             }
             if gates.new_reject() {
+                self.learning_sparse = LearningSparse::default();
                 return "baseline_unqualified";
             }
-            self.baseline_samples[self.learned_windows] = window.small_p95().unwrap();
+            // Learn from ordinary batches only. A fast writer may merge its writes
+            // into large physical batches; batch size is not a health signal. Merge
+            // at most MAX_SPARSE_WINDOWS healthy seconds when one window has too few
+            // completed batches, and count the merged block as one sample.
+            let mut block = window;
+            let mut block_seconds = 1;
+            if self.learning_sparse.seconds != 0 {
+                block.merge(self.learning_sparse.window);
+                block_seconds += self.learning_sparse.seconds;
+            }
+            if block.batches() < MIN_BATCHES {
+                if block_seconds >= MAX_SPARSE_WINDOWS {
+                    self.learning_sparse = LearningSparse::default();
+                    BASELINE_BLOCK_DISCARDS
+                        .with_label_values(&["insufficient_batches"])
+                        .inc();
+                    return "baseline_block_discarded";
+                }
+                self.learning_sparse = LearningSparse {
+                    window: block,
+                    seconds: block_seconds,
+                };
+                return "baseline_collecting_samples";
+            }
+            self.learning_sparse = LearningSparse::default();
+            self.baseline_samples[self.learned_windows] = block.p95().unwrap();
+            BASELINE_SAMPLES.inc();
             self.learned_windows += 1;
             if self.learned_windows == BASELINE_WINDOWS {
                 self.baseline = Some(Baseline::learn(&mut self.baseline_samples));
@@ -935,6 +1001,14 @@ impl Shadow {
     fn publish_decisions(&self) {
         for (field, value) in [
             ("baseline_windows", self.learned_windows as f64),
+            (
+                "baseline_pending_seconds",
+                self.learning_sparse.seconds as f64,
+            ),
+            (
+                "baseline_pending_batches",
+                self.learning_sparse.window.batches() as f64,
+            ),
             (
                 "baseline_seconds",
                 seconds(self.baseline.as_ref().map(|b| b.learned)),
@@ -1099,6 +1173,20 @@ mod tests {
         );
         assert!(with_special.old_reject());
         assert!(!with_special.new_reject());
+
+        // Batch size is no longer a learning gate. Both small-batch rules are
+        // retained as diagnostics for the old rule set only.
+        let large_batches = LearningGates::from_measurements(
+            false, false, false, false, 1, 0, 128, 0, false, false,
+        );
+        assert!(large_batches.old_reject());
+        assert!(!large_batches.new_reject());
+        assert_eq!(
+            large_batches.hits().iter().filter(|(_, hit)| *hit).count(),
+            2
+        );
+        assert!(large_batches.hits().contains(&("small_count", true)));
+        assert!(large_batches.hits().contains(&("small_ratio", true)));
     }
 
     #[test]
@@ -1107,7 +1195,7 @@ mod tests {
             false, false, false, false, 1, 32, 64, 0, false, false,
         );
         assert!(sparse.old_reject());
-        assert!(sparse.new_reject());
+        assert!(!sparse.new_reject());
         assert!(sparse.hits().contains(&("small_count", true)));
 
         let multi_hit =
@@ -1853,6 +1941,311 @@ mod tests {
         shadow.decisions.cap = 90.0;
         shadow.decisions.anchor = Some(100.0);
         shadow
+    }
+
+    fn learning_window(batches: usize, duration: Duration) -> RaftIoBatchWindow {
+        RaftIoBatchWindow::test_window(
+            &vec![duration; batches],
+            &[],
+            0,
+            0,
+            0,
+            Duration::from_millis(10),
+            Duration::ZERO,
+        )
+    }
+
+    fn learn(shadow: &mut Shadow, second: u64, window: RaftIoBatchWindow) -> &'static str {
+        shadow.evaluate(second, window, WindowContext::default(), mixed_load())
+    }
+
+    #[test]
+    fn test_ordinary_large_batches_learn_without_small_batch_gate() {
+        let mut shadow = Shadow::new(Arc::default());
+        let cap = shadow.cap();
+        let mut decision = "";
+        for second in 5..35 {
+            decision = learn(
+                &mut shadow,
+                second,
+                learning_window(128, Duration::from_millis(2)),
+            );
+        }
+        assert_eq!(decision, "baseline_ready");
+        assert_eq!(shadow.learned_windows, BASELINE_WINDOWS);
+        assert!(shadow.baseline.is_some());
+        assert_eq!(shadow.cap(), cap, "learning must not install a cap");
+    }
+
+    #[test]
+    fn test_merged_windows_use_merged_histogram_once() {
+        let mut shadow = Shadow::new(Arc::default());
+        assert_eq!(
+            learn(
+                &mut shadow,
+                5,
+                learning_window(32, Duration::from_millis(1))
+            ),
+            "baseline_collecting_samples"
+        );
+        assert_eq!(
+            learn(
+                &mut shadow,
+                6,
+                learning_window(32, Duration::from_millis(4))
+            ),
+            "baseline_learning"
+        );
+        assert_eq!(shadow.learned_windows, 1);
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+        let mut combined = vec![Duration::from_millis(1); 32];
+        combined.extend([Duration::from_millis(4); 32]);
+        let equivalent = RaftIoBatchWindow::test_window(
+            &combined,
+            &[],
+            0,
+            0,
+            0,
+            Duration::from_millis(10),
+            Duration::ZERO,
+        );
+        let expected = equivalent.p95().expect("combined histogram");
+        let last_only = learning_window(32, Duration::from_millis(4))
+            .p95()
+            .expect("last-second histogram");
+        assert_eq!(
+            shadow.baseline_samples[0], expected,
+            "merged sample must be the P95 of both seconds"
+        );
+        assert_ne!(
+            shadow.baseline_samples[0], last_only,
+            "the last-second P95 would hide the first second"
+        );
+    }
+
+    #[test]
+    fn test_fifth_healthy_second_reaching_64_batches_is_accepted() {
+        let mut shadow = Shadow::new(Arc::default());
+        for second in 5..9 {
+            assert_eq!(
+                learn(
+                    &mut shadow,
+                    second,
+                    learning_window(15, Duration::from_millis(2))
+                ),
+                "baseline_collecting_samples"
+            );
+        }
+        assert_eq!(
+            learn(&mut shadow, 9, learning_window(4, Duration::from_millis(2))),
+            "baseline_learning"
+        );
+        assert_eq!(shadow.learned_windows, 1);
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+    }
+
+    #[test]
+    fn test_fifth_healthy_second_below_64_discards_the_block() {
+        let mut shadow = Shadow::new(Arc::default());
+        for second in 5..9 {
+            assert_eq!(
+                learn(
+                    &mut shadow,
+                    second,
+                    learning_window(15, Duration::from_millis(2))
+                ),
+                "baseline_collecting_samples"
+            );
+        }
+        assert_eq!(
+            learn(&mut shadow, 9, learning_window(0, Duration::from_millis(2))),
+            "baseline_block_discarded"
+        );
+        assert_eq!(shadow.learned_windows, 0);
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+        assert_eq!(
+            learn(
+                &mut shadow,
+                10,
+                learning_window(15, Duration::from_millis(2))
+            ),
+            "baseline_collecting_samples"
+        );
+        assert_eq!(
+            shadow.learning_sparse.seconds, 1,
+            "the next second starts a fresh block"
+        );
+    }
+
+    #[test]
+    fn test_bad_second_breaks_the_learning_block() {
+        let mut shadow = Shadow::new(Arc::default());
+        assert_eq!(
+            learn(
+                &mut shadow,
+                5,
+                learning_window(32, Duration::from_millis(2))
+            ),
+            "baseline_collecting_samples"
+        );
+        let busy = RaftIoBatchWindow::test_window(
+            &vec![Duration::from_millis(2); 32],
+            &[],
+            0,
+            0,
+            0,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        assert_eq!(learn(&mut shadow, 6, busy), "baseline_unqualified");
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+        assert_eq!(
+            learn(
+                &mut shadow,
+                7,
+                learning_window(32, Duration::from_millis(2))
+            ),
+            "baseline_collecting_samples"
+        );
+        assert_eq!(shadow.learning_sparse.seconds, 1);
+        assert_eq!(shadow.learned_windows, 0);
+    }
+
+    #[test]
+    fn test_memory_and_wal_boundaries_clear_the_learning_block() {
+        let mut shadow = Shadow::new(Arc::default());
+        assert_eq!(
+            learn(
+                &mut shadow,
+                5,
+                learning_window(32, Duration::from_millis(2))
+            ),
+            "baseline_collecting_samples"
+        );
+        let memory = WindowContext {
+            memory: true,
+            ..WindowContext::default()
+        };
+        assert_eq!(
+            shadow.evaluate(
+                6,
+                learning_window(32, Duration::from_millis(2)),
+                memory,
+                mixed_load()
+            ),
+            "memory_protection"
+        );
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+
+        assert_eq!(
+            learn(
+                &mut shadow,
+                7,
+                learning_window(32, Duration::from_millis(2))
+            ),
+            "baseline_collecting_samples"
+        );
+        let wal = WindowContext {
+            wal: true,
+            ..WindowContext::default()
+        };
+        assert_eq!(
+            shadow.evaluate(
+                8,
+                learning_window(32, Duration::from_millis(2)),
+                wal,
+                mixed_load()
+            ),
+            "wal_learning_blocked"
+        );
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+    }
+
+    #[test]
+    fn test_generation_change_clears_learning_state() {
+        let observer = Arc::new(RaftIoBatchObserver::default());
+        let mut shadow = Shadow::new(observer.clone());
+        let first = Instant::now();
+        shadow.sample(first, None, mixed_load);
+        assert_eq!(shadow.generation, 0);
+        assert!(
+            shadow.second.is_some(),
+            "the first sample must bind a close second"
+        );
+
+        assert_eq!(
+            learn(
+                &mut shadow,
+                5,
+                learning_window(128, Duration::from_millis(2))
+            ),
+            "baseline_learning"
+        );
+        assert_eq!(shadow.learned_windows, 1);
+        assert_eq!(
+            learn(
+                &mut shadow,
+                6,
+                learning_window(32, Duration::from_millis(2))
+            ),
+            "baseline_collecting_samples"
+        );
+        assert_eq!(shadow.learning_sparse.seconds, 1);
+
+        observer.reset();
+        shadow.sample(first + POLL_INTERVAL * 2, None, mixed_load);
+        assert_eq!(shadow.generation, 1);
+        assert_eq!(shadow.learned_windows, 0);
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+        assert!(shadow.baseline.is_none());
+    }
+
+    #[test]
+    fn test_skip_and_reset_clear_the_learning_block() {
+        let mut shadow = Shadow::new(Arc::default());
+        assert_eq!(
+            learn(
+                &mut shadow,
+                5,
+                learning_window(32, Duration::from_millis(2))
+            ),
+            "baseline_collecting_samples"
+        );
+        let _ = shadow.skip("missing_window");
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+        assert_eq!(
+            learn(
+                &mut shadow,
+                7,
+                learning_window(32, Duration::from_millis(2))
+            ),
+            "baseline_collecting_samples"
+        );
+        shadow.reset_decisions();
+        assert_eq!(shadow.learning_sparse.seconds, 0);
+    }
+
+    #[test]
+    fn test_ready_baseline_is_frozen() {
+        let mut shadow = Shadow::new(Arc::default());
+        for second in 5..35 {
+            learn(
+                &mut shadow,
+                second,
+                learning_window(128, Duration::from_millis(2)),
+            );
+        }
+        let learned = shadow.baseline.as_ref().expect("baseline ready").learned;
+        learn(
+            &mut shadow,
+            40,
+            learning_window(128, Duration::from_millis(50)),
+        );
+        assert_eq!(shadow.learned_windows, BASELINE_WINDOWS);
+        assert_eq!(
+            shadow.baseline.as_ref().expect("baseline ready").learned,
+            learned
+        );
     }
 
     #[test]
