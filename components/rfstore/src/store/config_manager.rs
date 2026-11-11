@@ -303,6 +303,7 @@ mod tests {
     #[test]
     fn test_dispatch_validates_raft_entry_batch_limits() {
         let (mut manager, _limiter, apply_pool) = build_manager(1);
+        let original_batch_size = manager.get_config().raft_worker_max_batch_size;
         let update_entry_size = |size| {
             let mut change = ConfigChange::new();
             change.insert("raft_entry_max_size".to_owned(), ConfigValue::Size(size));
@@ -336,7 +337,7 @@ mod tests {
         assert!(error.contains("plus three times"));
         assert_eq!(
             manager.get_config().raft_worker_max_batch_size,
-            ReadableSize::mb(1)
+            original_batch_size
         );
 
         let mut change = ConfigChange::new();

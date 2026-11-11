@@ -3954,7 +3954,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::config::{ServerConfigManager, TxnProtocolAdmissionConfig};
+    use crate::server::config::{
+        RpcWorkerSwitches, ServerConfigManager, TxnProtocolAdmissionConfig,
+    };
 
     #[test]
     fn test_case_macro() {
@@ -4715,12 +4717,14 @@ mod tests {
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         let txn_protocol_admission =
             TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
+        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.server.rpc_worker);
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
                 txn_protocol_admission.clone(),
+                rpc_worker_switches.clone(),
                 Box::new(DummyCfgMgr),
             )),
         );
@@ -4757,6 +4761,30 @@ mod tests {
         check_cfg(&cfg);
 
         cfg_controller
+            .update_config("server.rpc-worker.request-enabled", "true")
+            .unwrap();
+        cfg.server.rpc_worker.request_enabled = true;
+        assert!(rpc_worker_switches.request_enabled());
+        assert!(!rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.rpc-worker.response-enabled", "true")
+            .unwrap();
+        cfg.server.rpc_worker.response_enabled = true;
+        assert!(rpc_worker_switches.request_enabled());
+        assert!(rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.rpc-worker.request-enabled", "false")
+            .unwrap();
+        cfg.server.rpc_worker.request_enabled = false;
+        assert!(!rpc_worker_switches.request_enabled());
+        assert!(rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
             .update_config("server.dfs-file-read-concurrency", "0")
             .unwrap_err();
         check_cfg(&cfg);
@@ -4780,6 +4808,7 @@ mod tests {
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         let txn_protocol_admission =
             TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
+        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.server.rpc_worker);
 
         let (cop_tx, cop_rx) = channel::unbounded();
         let cop_manager = TestConfigManager(cop_tx);
@@ -4789,6 +4818,7 @@ mod tests {
                 version_tracker.clone(),
                 ResourceQuota::new(None),
                 txn_protocol_admission,
+                rpc_worker_switches,
                 Box::new(cop_manager),
             )),
         );

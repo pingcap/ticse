@@ -353,7 +353,13 @@ fn build_columnar_scanner_internal(
 
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
-    let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
+    // Only the start key's API V2 prefix was validated above. Reject a short
+    // end key instead of panicking or treating it as an unbounded handle range.
+    let end_table_key = key_range.end.get(KEYSPACE_PREFIX_LEN..).ok_or_else(|| {
+        StorageError(anyhow!(
+            "columnar scan range end is shorter than the keyspace prefix"
+        ))
+    })?;
     let (start_handle, end_handle) = if schema.is_common_handle() {
         let start_handle = table::decode_common_handle(start_table_key)?;
         let end_handle = table::decode_common_handle(end_table_key)?;

@@ -27,6 +27,8 @@ make_static_metric! {
         wait_timeout,
         black_list,
         memory_limiter,
+        body_read_timeout,
+        body_allocation_failure,
         snapshot_error,
         snapshot_timeout,
         prefetch_error,
@@ -90,6 +92,13 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref UPLOAD_REJECTIONS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_upload_rejections_total",
+        "Upload requests rejected by resource admission",
+        &["endpoint", "reason"]
+    )
+    .unwrap();
+
     pub static ref NATIVE_BR_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_worker_native_br_duration_seconds",
         "Bucketed histogram of native br duration",
