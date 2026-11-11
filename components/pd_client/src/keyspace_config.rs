@@ -45,18 +45,18 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// A watch that lasts this long resets the backoff.
 const STABLE_WATCH_DURATION: Duration = Duration::from_secs(30);
 
-/// Keyspace config synced from PD. Each TiKV runs one watcher, and components
+/// Keyspace config synced from PD. Each TiKV runs one provider, and components
 /// read the config through it.
 ///
 /// Only keyspaces with a non-empty config are stored.
 #[derive(Default)]
-pub struct KeyspaceConfigWatcher {
+pub struct KeyspaceConfigProvider {
     /// Config of each keyspace that has one.
     configs: RwLock<HashMap<u32, HashMap<String, String>>>,
     synced: AtomicBool,
 }
 
-impl KeyspaceConfigWatcher {
+impl KeyspaceConfigProvider {
     /// Whether a full keyspace list has been received. Before that, a missing
     /// value does not mean the keyspace leaves the key unset. It stays true
     /// while the watch reconnects, and values keep their last known state.
@@ -181,8 +181,8 @@ mod tests {
 
     #[test]
     fn test_keyspace_config_replaces_config_of_changed_keyspaces() {
-        let watcher = KeyspaceConfigWatcher::default();
-        assert!(!watcher.is_synced());
+        let provider = KeyspaceConfigProvider::default();
+        assert!(!provider.is_synced());
 
         // The full list keeps only keyspaces with a non-empty config.
         let full = vec![
@@ -190,32 +190,32 @@ mod tests {
             meta(2, &[]),
             meta(3, &[("ratio", "0.2")]),
         ];
-        block_on(watcher.apply_stream(stream::iter(vec![Ok(full)]))).unwrap();
-        assert!(watcher.is_synced());
-        assert_eq!(watcher.get(1, "ratio").as_deref(), Some("0.5"));
-        assert_eq!(watcher.get(1, "other").as_deref(), Some("x"));
-        assert_eq!(watcher.configs.read().unwrap().len(), 2);
+        block_on(provider.apply_stream(stream::iter(vec![Ok(full)]))).unwrap();
+        assert!(provider.is_synced());
+        assert_eq!(provider.get(1, "ratio").as_deref(), Some("0.5"));
+        assert_eq!(provider.get(1, "other").as_deref(), Some("x"));
+        assert_eq!(provider.configs.read().unwrap().len(), 2);
 
         // A change replaces the config of only the listed keyspaces.
         let change = vec![meta(1, &[("ratio", "0.1")]), meta(3, &[])];
-        block_on(watcher.apply_stream(stream::iter(vec![Ok(change)]))).unwrap();
-        assert_eq!(watcher.get(1, "ratio").as_deref(), Some("0.1"));
-        assert_eq!(watcher.get(1, "other"), None);
-        assert_eq!(watcher.get(3, "ratio"), None);
-        assert_eq!(watcher.configs.read().unwrap().len(), 1);
+        block_on(provider.apply_stream(stream::iter(vec![Ok(change)]))).unwrap();
+        assert_eq!(provider.get(1, "ratio").as_deref(), Some("0.1"));
+        assert_eq!(provider.get(1, "other"), None);
+        assert_eq!(provider.get(3, "ratio"), None);
+        assert_eq!(provider.configs.read().unwrap().len(), 1);
     }
 
     #[test]
     fn test_keyspace_config_stops_applying_at_stream_error() {
-        let watcher = KeyspaceConfigWatcher::default();
+        let provider = KeyspaceConfigProvider::default();
         let responses = vec![
             Ok(vec![meta(1, &[("ratio", "0.5")])]),
             Err(unavailable()),
             Ok(vec![meta(1, &[("ratio", "0.1")])]),
         ];
-        let result = block_on(watcher.apply_stream(stream::iter(responses)));
+        let result = block_on(provider.apply_stream(stream::iter(responses)));
         assert!(matches!(result, Err(Error::Grpc(_))));
-        assert_eq!(watcher.get(1, "ratio").as_deref(), Some("0.5"));
+        assert_eq!(provider.get(1, "ratio").as_deref(), Some("0.5"));
     }
 
     #[test]
@@ -226,22 +226,22 @@ mod tests {
             vec![Ok(vec![meta(1, &[("ratio", "0.5")])]), Err(unavailable())],
             vec![Ok(vec![meta(1, &[]), meta(2, &[("ratio", "0.2")])])],
         ]));
-        let watcher = Arc::new(KeyspaceConfigWatcher::default());
+        let provider = Arc::new(KeyspaceConfigProvider::default());
         // `run` returns once the mock reports that the watch is unsupported.
-        block_on(watcher.clone().run(Arc::new(pd)));
-        assert!(watcher.is_synced());
-        assert_eq!(watcher.get(1, "ratio"), None);
-        assert_eq!(watcher.get(2, "ratio").as_deref(), Some("0.2"));
+        block_on(provider.clone().run(Arc::new(pd)));
+        assert!(provider.is_synced());
+        assert_eq!(provider.get(1, "ratio"), None);
+        assert_eq!(provider.get(2, "ratio").as_deref(), Some("0.2"));
     }
 
     #[test]
     fn test_keyspace_config_never_syncs_without_pd_support() {
-        let watcher = Arc::new(KeyspaceConfigWatcher::default());
+        let provider = Arc::new(KeyspaceConfigProvider::default());
         block_on(
-            watcher
+            provider
                 .clone()
                 .run(Arc::new(MockPd(Mutex::new(Vec::new())))),
         );
-        assert!(!watcher.is_synced());
+        assert!(!provider.is_synced());
     }
 }

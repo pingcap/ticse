@@ -17,19 +17,19 @@
 use std::sync::Arc;
 
 use kvengine::ia::manager::{KeyspaceCacheRatios, validate_cache_capacity_ratio};
-use pd_client::keyspace_config::KeyspaceConfigWatcher;
+use pd_client::keyspace_config::KeyspaceConfigProvider;
 
 /// Keyspace meta config key written by the control plane.
 pub const KEYSPACE_CONFIG_IA_CACHE_RATIO: &str = "ia_cache_ratio";
 
 /// IA cache ratios read from the `ia_cache_ratio` keyspace config. Without a
-/// keyspace config watcher (`pd.watch-keyspace-config` is off), no keyspace
+/// keyspace config provider (`pd.watch-keyspace-config` is off), no keyspace
 /// sets a ratio, so every keyspace uses the global ratio.
-pub struct KeyspaceConfigCacheRatios(pub Option<Arc<KeyspaceConfigWatcher>>);
+pub struct KeyspaceConfigCacheRatios(pub Option<Arc<KeyspaceConfigProvider>>);
 
 impl KeyspaceCacheRatios for KeyspaceConfigCacheRatios {
     fn is_synced(&self) -> bool {
-        self.0.as_ref().is_none_or(|watcher| watcher.is_synced())
+        self.0.as_ref().is_none_or(|provider| provider.is_synced())
     }
 
     /// An invalid value is logged and treated as unset.
@@ -69,13 +69,13 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_ratios_use_global_ratio_without_watcher() {
+    fn test_cache_ratios_use_global_ratio_without_provider() {
         let ratios = KeyspaceConfigCacheRatios(None);
         assert!(ratios.is_synced());
         assert_eq!(ratios.cache_ratio(1), None);
 
-        // A watcher that has not received the keyspace list is not synced.
-        let watcher = Arc::new(KeyspaceConfigWatcher::default());
-        assert!(!KeyspaceConfigCacheRatios(Some(watcher)).is_synced());
+        // A provider that has not received the keyspace list is not synced.
+        let provider = Arc::new(KeyspaceConfigProvider::default());
+        assert!(!KeyspaceConfigCacheRatios(Some(provider)).is_synced());
     }
 }
