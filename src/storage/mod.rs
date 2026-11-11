@@ -2779,7 +2779,7 @@ mod tests {
     use cloud_server::mock_kv_engine::TestKvEngine;
     use collections::HashMap;
     use cpu_time::ThreadTime;
-    use engine_traits::CF_DEFAULT;
+    use engine_traits::{CF_DEFAULT, CF_WRITE};
     use error_code::ErrorCodeExt;
     use errors::extract_key_error;
     use futures::{channel::oneshot, executor::block_on};
