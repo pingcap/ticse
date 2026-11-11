@@ -47,6 +47,7 @@ type operation struct {
 	CommitTS    uint64 `json:"commit_ts,omitempty"`
 	ReadTS      uint64 `json:"read_ts,omitempty"`
 	LockTTLMS   uint64 `json:"lock_ttl_ms,omitempty"`
+	MinCommitTS uint64 `json:"min_commit_ts,omitempty"`
 	TimeoutMS   uint64 `json:"timeout_ms"`
 	ReturnValue bool   `json:"return_value,omitempty"`
 }
@@ -180,6 +181,7 @@ func executeOne(parent context.Context, b batch, request operation, client kvCli
 		response, err = client.KvPrewrite(ctx, &kvrpcpb.PrewriteRequest{
 			Context: routing, Mutations: []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_Put, Key: request.Key, Value: request.Value}},
 			PrimaryLock: request.Key, StartVersion: request.StartTS, LockTtl: request.LockTTLMS, TxnSize: 1,
+			MinCommitTs: request.MinCommitTS,
 		})
 		if err == nil && response == nil {
 			err = errors.New("empty Prewrite response")

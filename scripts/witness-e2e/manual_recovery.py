@@ -582,9 +582,9 @@ class ManualEnvironment:
 
         start_ts = self.reserve_ts(tidb_port)
         time.sleep(2)
+        commit_ts = self.reserve_ts(tidb_port)
         warm_start = self.reserve_ts(tidb_port)
         warm_commit = self.reserve_ts(tidb_port)
-        commit_ts = self.reserve_ts(tidb_port)
         read_ts = commit_ts + 1
         check_timestamps(start_ts, commit_ts, read_ts)
         self.journal.record("timestamps_reserved", start_ts=start_ts, commit_ts=commit_ts,
@@ -652,7 +652,7 @@ class ManualEnvironment:
                 try:
                     prewrite = prewrite_guard(self.probe(*route.argv, [route(
                         "prewrite", start_ts=start_ts, lock_ttl_ms=60000, timeout_ms=5000,
-                        value=base64.b64encode(value).decode())])[0], commit_ts)
+                        min_commit_ts=commit_ts, value=base64.b64encode(value).decode())])[0], commit_ts)
                     break
                 except RuntimeError:
                     # The first request after an election can exceed the probe's
