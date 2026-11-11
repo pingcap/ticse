@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashMap,
@@ -158,6 +170,17 @@ where
     /// returns, later [`MultiGroupFairQueue::pop`] calls are expected to
     /// observe that task, unless another pop has already taken it.
     pub fn pop(&self) -> Option<T> {
+        self.pop_with(|_, _, task| task)
+    }
+
+    /// Pops one task like [`MultiGroupFairQueue::pop`] and passes it to
+    /// `finish` together with its group's key and inner queue.
+    ///
+    /// This lets callers update per-group state only for tasks they actually
+    /// dispatch, for example when some popped tasks are moved to another
+    /// group instead. `finish` runs while the registry read lock is held, so it
+    /// must be short and must not call back into this queue.
+    pub fn pop_with<R>(&self, mut finish: impl FnMut(K, &Q, T) -> R) -> Option<R> {
         if self.is_empty() {
             return None;
         }
@@ -175,12 +198,15 @@ where
         loop {
             let popped = self.registry.operate_min_vt_entry(
                 |key, g| !g.is_empty() && !skip_list.contains(&key),
-                |key, g| g.pop().ok_or(key),
+                |key, g| match g.pop() {
+                    Some(task) => Ok(finish(key, &g.queue, task)),
+                    None => Err(key),
+                },
             )?;
             match popped {
-                Ok(task) => {
+                Ok(finished) => {
                     self.len.fetch_sub(1, Ordering::AcqRel);
-                    return Some(task);
+                    return Some(finished);
                 }
                 Err(key) => {
                     // The selected group had no task by the time we popped it.
@@ -218,6 +244,19 @@ where
     #[inline]
     pub fn group_count(&self) -> usize {
         self.registry.entry_count()
+    }
+
+    /// Ensures the group identified by `key` exists and has no catch-up
+    /// credit.
+    ///
+    /// A new group normally starts `max_vt_lag` behind the maximum virtual
+    /// time. This method raises the group to at least the current maximum
+    /// instead, for a group whose owner has already consumed its share
+    /// elsewhere. Creating the group takes the registry write lock.
+    pub fn ensure_group_at_max_vt(&self, key: K) {
+        self.registry.ensure_entry_vt_at_least_max(key, || {
+            FairGroup::new(self.create_group_queue.as_ref()(key))
+        });
     }
 
     /// Drains tasks from all groups present in the current key snapshot.
@@ -566,6 +605,28 @@ where
             }
             None => false,
         }
+    }
+
+    /// Ensures an entry exists and raises its virtual time to at least the
+    /// registry's maximum virtual time.
+    ///
+    /// If `key` is missing, `create` builds the value under the registry write
+    /// lock. Unlike [`FairRegistry::ensure_entry_with_op`], the entry does not
+    /// keep the `max_vt_lag` catch-up credit.
+    pub fn ensure_entry_vt_at_least_max(&self, key: K, create: impl FnOnce() -> V) {
+        let raise_to_max_vt = |entry: &FairRegistryEntry<K, V>| {
+            let max_vt = self.max_vt.load(Ordering::Acquire);
+            entry.virtual_time.fetch_max(max_vt, Ordering::AcqRel);
+        };
+        if let Some(entry) = self.entries.read().unwrap().get(&key) {
+            raise_to_max_vt(entry);
+            return;
+        }
+        let mut entries = self.entries.write().unwrap();
+        let entry = entries
+            .entry(key)
+            .or_insert_with(|| self.new_entry(key, create()));
+        raise_to_max_vt(entry);
     }
 
     /// Removes an entry if it exists and satisfies `cond`.
@@ -1106,6 +1167,29 @@ mod tests {
         registry.decrease_entry_vt(1, 1_000);
         assert_eq!(entry_vt(&registry, 1), 900);
         assert_eq!(registry.max_vt.load(Ordering::Acquire), 1_000);
+    }
+
+    #[test]
+    fn test_fair_registry_ensure_entry_vt_at_least_max_removes_catch_up_credit() {
+        let registry = FairRegistry::new(100);
+
+        // Advance max vt so a regular new entry would start 100 behind it.
+        registry.ensure_entry_with_op(1, || (), |_| ());
+        registry.increase_entry_vt(1, 1_000);
+
+        // A missing entry starts at max vt instead of max vt minus the lag.
+        registry.ensure_entry_vt_at_least_max(2, || ());
+        assert_eq!(entry_vt(&registry, 2), 1_000);
+
+        // An existing entry behind max vt is raised to it.
+        registry.ensure_entry_with_op(3, || (), |_| ());
+        assert_eq!(entry_vt(&registry, 3), 900);
+        registry.ensure_entry_vt_at_least_max(3, || unreachable!());
+        assert_eq!(entry_vt(&registry, 3), 1_000);
+
+        // An entry already at max vt keeps its value.
+        registry.ensure_entry_vt_at_least_max(1, || unreachable!());
+        assert_eq!(entry_vt(&registry, 1), 1_000);
     }
 
     #[test]

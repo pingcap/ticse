@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     cmp::{Ordering, min},
@@ -16,7 +28,6 @@ use arrow_buffer::i256;
 use async_trait::async_trait;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
-use futures::future::try_join_all;
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -55,7 +66,7 @@ use crate::{
     next_async, next_version_async,
     table::{
         self, InnerKey,
-        blobtable::blobtable::BlobTable,
+        blobtable::BlobTables,
         columnar::{
             columnar::{
                 Block, ColumnBuffer, ColumnMeta, ColumnarFile, TableMeta, decompress_pack,
@@ -1484,7 +1495,7 @@ async fn prefetch_ia_remote_segments_by_idents(
     };
     let mut reservations = reservations.into_iter();
     let _enter = ia_mgr.enter_runtime();
-    let mut tasks = vec![];
+    let mut tasks = tokio::task::JoinSet::new();
     let prefetch_segments = segments.len();
     for (ident, ftype) in segments {
         let mgr = ia_mgr.clone();
@@ -1493,21 +1504,24 @@ async fn prefetch_ia_remote_segments_by_idents(
             mgr.prefetch_segment(ident, ftype, keyspace_id, deadline, None, true, reservation)
                 .await
         };
-        tasks.push(tokio::spawn(task));
+        tasks.spawn(task);
     }
     drop(_enter);
 
-    match timeout_at(deadline, try_join_all(tasks)).await {
-        Ok(res) => {
-            let res = res.map_err(|err| -> crate::table::Error {
-                crate::table::Error::Other(format!("{} prefetch segment failed: {:?}", tag, err))
+    let collect = async move {
+        let mut results = Vec::with_capacity(tasks.len());
+        while let Some(result) = tasks.join_next().await {
+            let result = result.map_err(|err| {
+                crate::table::Error::Other(format!("prefetch task failed: {err:?}"))
             })?;
-            let retained = res
-                .into_iter()
-                .collect::<crate::table::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
+            results.push(result?);
+        }
+        Ok::<_, crate::table::Error>(results)
+    };
+
+    match timeout_at(deadline, collect).await {
+        Ok(res) => {
+            let retained = res?.into_iter().flatten().collect();
             let cache_hit =
                 total_segments.saturating_sub(prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
@@ -2780,7 +2794,7 @@ pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<V
 pub struct ColumnarRowTableReader {
     schema: Schema,
     iter: Box<dyn table::Iterator>,
-    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    blob_tbls: Option<Arc<BlobTables>>,
     prefix: Vec<u8>,
     default_vals: Vec<Option<Vec<u8>>>,
     is_int_handle: bool,
@@ -2795,7 +2809,7 @@ impl ColumnarRowTableReader {
     pub fn new(
         schema: Schema,
         iter: Box<dyn table::Iterator>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> table::Result<ColumnarRowTableReader> {
@@ -2805,7 +2819,7 @@ impl ColumnarRowTableReader {
     pub fn new_with_schema_version(
         schema: Schema,
         iter: Box<dyn table::Iterator>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         schema_version: i64,
@@ -2896,7 +2910,7 @@ impl ColumnarRowTableReader {
             let blob_tbl = self
                 .blob_tbls
                 .as_ref()
-                .and_then(|tbls| tbls.get(&blob_ref.fid))
+                .and_then(|tbls| tbls.get_by_ref(&blob_ref))
                 .ok_or_else(|| {
                     table::Error::Other(format!(
                         "{ctx} blob table not found (fid={})",
@@ -3422,7 +3436,7 @@ impl RowMvccReader {
     pub fn new(
         schema: Schema,
         iters: Vec<Box<dyn table::Iterator>>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         read_ts: u64,
@@ -3530,7 +3544,7 @@ impl RowToColumnarReader {
     pub fn new(
         schema: Schema,
         iters: Vec<Box<dyn table::Iterator>>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         schema_version: i64,

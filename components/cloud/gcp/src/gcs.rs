@@ -34,12 +34,23 @@ const GOOGLE_APIS: &str = "https://www.googleapis.com";
 const HARDCODED_ENDPOINTS_SUFFIX: &[&str] = &["upload/storage/v1/", "storage/v1/"];
 pub(crate) const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     bucket: BucketConf,
     predefined_acl: Option<PredefinedAcl>,
     storage_class: Option<StorageClass>,
     svc_info: Option<ServiceAccountInfo>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bucket", &self.bucket)
+            .field("predefined_acl", &self.predefined_acl)
+            .field("storage_class", &self.storage_class)
+            .field("svc_info", &"?")
+            .finish()
+    }
 }
 
 impl Config {
@@ -632,6 +643,20 @@ mod tests {
         "https://www.googleapis.com/upload/storage/v1",
         "https://www.googleapis.com/storage/v1",
     ];
+
+    #[test]
+    fn test_config_debug_omits_service_account_key() {
+        let input = InputConfig {
+            bucket: "bucket".to_owned(),
+            credentials_blob: r#"{"private_key":"<private_key>","client_email":"<client_email>","token_uri":"https://oauth2.googleapis.com/token"}"#.to_owned(),
+            ..Default::default()
+        };
+        let config = Config::from_input(input).unwrap();
+        assert!(config.svc_info.is_some());
+
+        let debug_str = format!("{:?}", config);
+        assert!(!debug_str.contains("<private_key>"), "{}", debug_str);
+    }
 
     #[test]
     fn test_change_host() {

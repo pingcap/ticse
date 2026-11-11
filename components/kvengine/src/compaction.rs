@@ -64,6 +64,7 @@ use crate::{
     compaction::prefetch::StreamedInputs,
     dfs,
     dfs::FileType,
+    engine::{GcStatesCache, WatchedGcState},
     metrics::{
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
@@ -74,8 +75,10 @@ use crate::{
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
         blobtable::{
+            BlobTables,
             blobtable::BlobTable,
             builder::{BlobTableBuildOptions, BlobTableBuilder},
+            validate_blob_id_map,
         },
         columnar::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
@@ -613,8 +616,8 @@ impl CompactionClient {
 }
 
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
-/// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
-/// new feature to remote compactor.
+/// remote compactor. Increase it when older compactors must reject new
+/// requests.
 pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
@@ -709,6 +712,8 @@ pub struct CompactionRequest {
     /// output WRITE_CF SSTs. `None` from older requesters leaves the property
     /// out, and readers fall back to estimating it.
     pub min_blob_size: Option<u32>,
+    /// SST blob reference IDs mapped to physical input blob files.
+    pub blob_id_map: HashMap<u64, u64>,
 }
 
 impl std::fmt::Debug for CompactionRequest {
@@ -1498,13 +1503,26 @@ macro_rules! try_set_alloc_ids_for_request {
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
+    /// Selects legacy APIs within polling mode, returning the previous
+    /// selection.
     pub fn set_fallback_to_legacy_gc_api(&self, fallback: bool) -> bool {
-        self.fallback_to_legacy_gc_api
-            .swap(fallback, Ordering::Release)
+        let GcStatesCache::Polling {
+            fallback_to_legacy, ..
+        } = &self.cluster_gc_states
+        else {
+            panic!("legacy GC publication requires polling mode");
+        };
+        fallback_to_legacy.swap(fallback, Ordering::AcqRel)
     }
 
+    /// Returns whether polling currently uses the legacy safe point APIs.
     pub fn fallback_to_legacy_gc_api(&self) -> bool {
-        self.fallback_to_legacy_gc_api.load(Ordering::Acquire)
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(_) => false,
+            GcStatesCache::Polling {
+                fallback_to_legacy, ..
+            } => fallback_to_legacy.load(Ordering::Acquire),
+        }
     }
 
     #[deprecated(note = "Legacy code kept for fallback.")]
@@ -1578,9 +1596,10 @@ impl Engine {
         }
     }
 
+    /// Replaces the full view while retaining explicit legacy source selection.
     pub fn update_cluster_gc_states_cache(&self, gc_states: ClusterGcStates) {
         // Check if there's still any keyspaces configured to use unified GC. If any,
-        // print a warning log.
+        // print an error log.
         // There are two ways to GC for a keyspace: keyspace level GC and unified GC,
         // the latter of which is not expected to be enabled anymore for user
         // keyspaces. But there are exceptions:
@@ -1605,46 +1624,148 @@ impl Engine {
             })
             .peekable();
         if unified_gc_keyspaces.peek().is_some() {
-            warn!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.collect::<Vec<_>>());
+            error!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.collect::<Vec<_>>());
         }
-        self.cluster_gc_states.put(Arc::new(gc_states));
+        let GcStatesCache::Polling { states, .. } = &self.cluster_gc_states else {
+            panic!("complete GC state publication requires polling mode");
+        };
+        states.put(Arc::new(gc_states));
     }
 
+    /// Applies ordered Watch changes. The first valid response resets the
+    /// cache; readers may observe missing scopes or a partially applied
+    /// response. PD is authoritative: later changes replace earlier values even
+    /// when their safe points decrease.
+    pub fn apply_gc_states_changes(&self, reset: bool, changes: Vec<txn_types::GcStateChange>) {
+        use txn_types::GcStateChange::{Removed, Upsert};
+
+        let GcStatesCache::Watch(states) = &self.cluster_gc_states else {
+            panic!("GC state changes require Watch mode");
+        };
+        if reset {
+            // Remove historical scopes but retain capacity for the immediate reload;
+            // shrinking here would force reallocation. Clear locks one shard at a time.
+            states.clear();
+            fail_point!("kvengine_gc_states_after_reset");
+        }
+        for change in changes {
+            match change {
+                Upsert(state) => {
+                    if !state.is_keyspace_level_gc
+                        && state.keyspace_id != txn_types::NULL_KEYSPACE_ID
+                        && state.keyspace_id != txn_types::DEFAULT_KEYSPACE_ID
+                    {
+                        error!("changed keyspace is still using unified GC"; "keyspace_id" => state.keyspace_id);
+                    }
+                    states.insert(
+                        state.keyspace_id,
+                        WatchedGcState {
+                            is_keyspace_level_gc: state.is_keyspace_level_gc,
+                            gc_safe_point: state.gc_safe_point,
+                        },
+                    );
+                }
+                Removed(id) => {
+                    states.remove(&id);
+                }
+            }
+            // Test callbacks must run after every DashMap guard has been released.
+            fail_point!("kvengine_gc_states_after_change");
+        }
+    }
+
+    /// Copies requested raw scope safe points for bounded metrics reads.
+    /// Missing scopes are omitted; cached zero values are retained. GC
+    /// decisions must use `get_gc_safe_point` to resolve unified/default
+    /// scopes.
+    pub fn gc_safe_points_for_keyspaces(
+        &self,
+        keyspaces: impl IntoIterator<Item = u32>,
+    ) -> Vec<(u32, u64)> {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => keyspaces
+                .into_iter()
+                .filter_map(|id| {
+                    states
+                        .get(&id)
+                        .map(|state| (id, state.gc_safe_point.into_inner()))
+                })
+                .collect(),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                keyspaces
+                    .into_iter()
+                    .filter_map(|id| {
+                        snapshot
+                            .keyspace_gc_states
+                            .get(&id)
+                            .map(|state| (id, state.gc_safe_point.into_inner()))
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// Returns the cached scope count; Watch's shard counts are not one atomic
+    /// snapshot.
+    pub fn gc_states_cache_len(&self) -> usize {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states.len(),
+            GcStatesCache::Polling { states, .. } => states.read(|s| s.keyspace_gc_states.len()),
+        }
+    }
+
+    /// Resolves the effective GC boundary using the startup mode's scope rules.
     pub fn get_gc_safe_point(&self, keyspace_id: u32) -> TimeStamp {
-        if self.fallback_to_legacy_gc_api() {
-            #[allow(deprecated)]
-            return self.get_keyspace_gc_safepoint_v2(keyspace_id).into();
-        }
-        self.get_gc_safe_point_from_cluster_gc_states(keyspace_id)
-            .unwrap_or_default()
-    }
-
-    fn get_gc_safe_point_from_cluster_gc_states(&self, keyspace_id: u32) -> Option<TimeStamp> {
-        let gc_states = self.cluster_gc_states.get_cloned();
-        if gc_states.keyspace_gc_states.is_empty() {
-            return None;
-        }
-
-        let null_keyspace_gc_state = gc_states
-            .keyspace_gc_states
-            .get(&txn_types::NULL_KEYSPACE_ID);
-        gc_states
-            .keyspace_gc_states
-            .get(&keyspace_id)
-            .map(|gc_state| {
-                if keyspace_id != txn_types::NULL_KEYSPACE_ID && !gc_state.is_keyspace_level_gc {
-                    null_keyspace_gc_state.unwrap_or(gc_state).gc_safe_point
-                } else {
-                    gc_state.gc_safe_point
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => {
+                // Copy scalars and release the shard guard before looking up null:
+                // the two keys may share a shard, whose writer could be waiting.
+                let scope = states
+                    .get(&keyspace_id)
+                    .map(|s| (s.is_keyspace_level_gc, s.gc_safe_point));
+                match scope {
+                    Some((false, point)) if keyspace_id != txn_types::NULL_KEYSPACE_ID => states
+                        .get(&txn_types::NULL_KEYSPACE_ID)
+                        .map_or(point, |s| s.gc_safe_point),
+                    Some((_, point)) => point,
+                    None => TimeStamp::zero(),
                 }
-            })
-            .or_else(|| {
-                if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID {
-                    null_keyspace_gc_state.map(|gc_state| gc_state.gc_safe_point)
-                } else {
-                    None
+            }
+            GcStatesCache::Polling {
+                states,
+                fallback_to_legacy,
+            } => {
+                if fallback_to_legacy.load(Ordering::Acquire) {
+                    #[allow(deprecated)]
+                    return self.get_keyspace_gc_safepoint_v2(keyspace_id).into();
                 }
-            })
+                states.read(|snapshot| {
+                    let null = snapshot
+                        .keyspace_gc_states
+                        .get(&txn_types::NULL_KEYSPACE_ID);
+                    snapshot
+                        .keyspace_gc_states
+                        .get(&keyspace_id)
+                        .map(|state| {
+                            if keyspace_id != txn_types::NULL_KEYSPACE_ID
+                                && !state.is_keyspace_level_gc
+                            {
+                                null.unwrap_or(state).gc_safe_point
+                            } else {
+                                state.gc_safe_point
+                            }
+                        })
+                        .or_else(|| {
+                            if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID {
+                                null.map(|state| state.gc_safe_point)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
+                })
+            }
+        }
     }
 
     pub(crate) fn run_compaction(&self, compact_rx: tikv_util::mpsc::Receiver<CompactMsg>) {
@@ -1894,6 +2015,7 @@ impl Engine {
             input_size: 0,
             input_files: HashMap::new(),
             min_blob_size: Some(self.opts.blob_table_build_options.min_blob_size),
+            blob_id_map: HashMap::new(),
         }
     }
 
@@ -3213,8 +3335,13 @@ impl Engine {
             req.input_files
                 .insert(l0.id(), FileMeta::from_l0_table(&l0.to_l0_create()));
         }
-        total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
-        for (&id, tbl) in data.blob_tbl_map.iter() {
+        total_size += data
+            .blob_tbl_map
+            .files
+            .values()
+            .map(|t| t.size())
+            .sum::<u64>();
+        for (&id, tbl) in data.blob_tbl_map.files.iter() {
             req.input_files
                 .insert(id, FileMeta::from_blob_table(&tbl.to_blob_create()));
         }
@@ -3251,14 +3378,15 @@ impl Engine {
         try_set_alloc_ids_for_request!(
             &mut req,
             self.id_allocator,
-            data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
+            data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.files.len(),
             estimated_num_files
         );
+        req.blob_id_map = data.blob_tbl_map.id_map.clone();
         let major_compaction = MajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
-            blob_tables: data.blob_tbl_map.keys().copied().collect(),
+            blob_tables: data.blob_tbl_map.files.keys().copied().collect(),
             sst_config,
             bt_config,
         };
@@ -4031,6 +4159,7 @@ impl Engine {
 
         let blob_tbls = data
             .blob_tbl_map
+            .files
             .values()
             .filter(|t| {
                 let data_bound = t.data_bound();
@@ -4055,6 +4184,16 @@ impl Engine {
             l0_tbls.len() + num_ln_files + blob_tbls.len(),
             estimated_num_files
         );
+        if !data.blob_tbl_map.id_map.is_empty() {
+            let blob_ids: HashSet<_> = blob_tbls.iter().map(|t| t.id()).collect();
+            req.blob_id_map = data
+                .blob_tbl_map
+                .id_map
+                .iter()
+                .filter(|(_, id)| blob_ids.contains(id))
+                .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
+                .collect();
+        }
         let major_compaction = ColumnarMajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
@@ -4969,7 +5108,7 @@ async fn load_blob_tables(
     blob_table_ids: &[u64],
     opts: dfs::Options,
     streamed_inputs: Option<&StreamedInputs>,
-) -> Result<HashMap<u64, BlobTable>> {
+) -> Result<BlobTables> {
     let opts = opts.with_type(FileType::Blob);
     // Streamed inputs come back from `streamed_inputs`; the rest are loaded as
     // before.
@@ -5002,7 +5141,11 @@ async fn load_blob_tables(
         blob_tables.insert(file.id(), BlobTable::new(file)?);
     }
     debug_assert_eq!(blob_tables.len(), blob_table_ids.len());
-    Ok(blob_tables)
+    validate_blob_id_map(&ctx.req.blob_id_map, blob_table_ids.iter().copied())?;
+    Ok(BlobTables {
+        files: blob_tables,
+        id_map: ctx.req.blob_id_map.clone(),
+    })
 }
 
 impl EngineCore {
@@ -5027,7 +5170,7 @@ impl EngineCore {
             return;
         }
         let data = shard.get_data();
-        if data.blob_tbl_map.is_empty() || data.has_unconverted_l0s() {
+        if data.blob_tbl_map.files.is_empty() || data.has_unconverted_l0s() {
             return;
         }
         let mut priority = shard.compaction_priority.write().unwrap();
@@ -6819,7 +6962,7 @@ async fn compact_for_cf(
     sst_config: &TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
     keep_latest_obsolete_tombstone: bool,
-    blob_tables: &HashMap<u64, BlobTable>,
+    blob_tables: &BlobTables,
     id_allocator: &mut LocalIdAllocator,
     stats: &mut CompactionFileStats,
 ) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
@@ -6854,7 +6997,7 @@ async fn compact_for_cf_internal(
     sst_config: &TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
     keep_latest_obsolete_tombstone: bool,
-    blob_tables: &HashMap<u64, BlobTable>,
+    blob_tables: &BlobTables,
     id_allocator: &mut LocalIdAllocator,
     stats: &mut CompactionFileStats,
     uploads: &mut OutputUploads,
@@ -7013,14 +7156,14 @@ async fn compact_for_cf_internal(
             }
             let mut need_recompress_blob = false;
             if val.is_blob_ref() {
-                if blob_tables.is_empty() {
+                if blob_tables.files.is_empty() {
                     sst_builder.add(key, &val, None)?;
                     output_rows += 1;
                 } else {
                     // If it is a blob link, we need to deref it and may need to decompress it as
                     // well.
                     let blob_ref = val.get_blob_ref();
-                    let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
+                    let blob_table = blob_tables.get_by_ref(&blob_ref).unwrap_or_else(|| {
                         panic!(
                             "[{}] blob table {} not found for key {:?}",
                             shard_id, blob_ref.fid, key,
@@ -7083,9 +7226,9 @@ async fn compact_for_cf_internal(
             // If we are not building blob tables, we can still convert blob refs to inline
             // values when the caller provides the referenced blob tables (e.g.
             // blob enabled -> disabled).
-            if val.is_blob_ref() && !blob_tables.is_empty() {
+            if val.is_blob_ref() && !blob_tables.files.is_empty() {
                 let blob_ref = val.get_blob_ref();
-                let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
+                let blob_table = blob_tables.get_by_ref(&blob_ref).unwrap_or_else(|| {
                     panic!(
                         "[{}] blob table {} not found for key {:?}",
                         shard_id, blob_ref.fid, key,
@@ -7223,7 +7366,7 @@ async fn l0_compact(
             l0_compaction.bt_config,
             //&None,
             true,
-            &HashMap::new(),
+            &BlobTables::default(),
             id_allocator,
             &mut stats,
         )
@@ -7297,7 +7440,7 @@ async fn l1_plus_compact(
         &l1_plus_compaction.sst_config,
         l1_plus_compaction.bt_config,
         l1_plus_compaction.keep_latest_obsolete_tombstone,
-        &HashMap::new(),
+        &BlobTables::default(),
         id_allocator,
         &mut stats,
     )
@@ -7593,7 +7736,7 @@ async fn set_columnar_reader_handle_range(
 async fn transform_for_columnar(
     ctx: &CompactionCtx,
     tbls: &Vec<SsTable>,
-    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    blob_tbls: Option<Arc<BlobTables>>,
     table_ids: Vec<i64>,
     schema_file: &SchemaFile,
     target_lvl: u32,
@@ -9890,6 +10033,7 @@ mod tests {
             input_size: 0,
             input_files: HashMap::new(),
             min_blob_size: None,
+            blob_id_map: HashMap::new(),
         }
     }
 

@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{mem, ops::Deref};
 
@@ -161,7 +173,7 @@ pub struct BlobTableBuilder {
     block_indexes: Vec<BlobTableIndexEntry>,
     current_block_size: u32,
     block_size: u32,
-    checksum_tp: u8,
+    checksum_tp: ChecksumType,
     compression_tp: u8,
     compression_lvl: i32,
     min_blob_size: u32,
@@ -210,7 +222,7 @@ impl BlobTableBuilder {
             buf: vec![],
             block_indexes: vec![],
             current_block_size: 0,
-            checksum_tp: checksum_type as u8,
+            checksum_tp: checksum_type,
             compression_tp,
             compression_lvl,
             min_blob_size,
@@ -311,7 +323,8 @@ impl BlobTableBuilder {
         // Count stored bytes, the same unit as the `BlobRef::len` sums recorded
         // in SSTs, so blob GC compares like with like.
         self.total_blob_size += data_len as u64;
-        let checksum = ChecksumType::from(self.checksum_tp)
+        let checksum = self
+            .checksum_tp
             .checksum(&self.buf[(begin_off + BLOB_ENTRY_VALUE_OFFSET)..]);
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[begin_off..], checksum); // put checksum at the reserved place.
@@ -370,11 +383,7 @@ impl BlobTableBuilder {
         let index_offset = self.buf.len();
         self.set_table_meta_off(index_offset as u32);
 
-        Self::build_index_static(
-            &self.block_indexes,
-            &mut self.buf,
-            ChecksumType::from(self.checksum_tp),
-        );
+        Self::build_index_static(&self.block_indexes, &mut self.buf, self.checksum_tp);
 
         let properties_offset = self.buf.len();
         BlobTableBuilder::add_property(&mut self.buf, PROP_KEY_SMALLEST, &self.smallest_key);
@@ -393,7 +402,7 @@ impl BlobTableBuilder {
         footer.properties_offset = properties_offset as u32;
         footer.total_blob_size = self.total_blob_size as u32;
         footer.compression_type = self.compression_tp;
-        footer.checksum_type = self.checksum_tp;
+        footer.checksum_type = self.checksum_tp.value();
         footer.blob_format_version = BLOB_FORMAT_V1;
         footer.min_blob_size = self.min_blob_size;
         footer.magic = BLOB_MAGIC_NUMBER;

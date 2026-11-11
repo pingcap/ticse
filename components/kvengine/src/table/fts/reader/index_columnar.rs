@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::sync::Arc;
 
@@ -10,7 +22,7 @@ use tikv_util::sys::SysQuota;
 
 use crate::table::{
     self, Error, Result,
-    blobtable::blobtable::BlobTable,
+    blobtable::BlobTables,
     columnar::{Block, ColumnarReader},
     fts::{
         CommonPk, FtsDeltaCache, FtsIndexReader, IntPk, PkType,
@@ -53,7 +65,7 @@ pub struct FtsIndexColumnarReader {
     delta_sources: Vec<FtsDeltaSource>,
     delta_build_specs: Vec<FtsDeltaBuildSpec>,
     fts_delta_cache: FtsDeltaCache,
-    blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+    blob_tables: Arc<BlobTables>,
     encryption_key: Option<EncryptionKey>,
     start_handle: Option<Bytes>, // Inclusive
     end_handle: Option<Bytes>,   // Exclusive
@@ -74,7 +86,7 @@ impl FtsIndexColumnarReader {
         delta_sources: Vec<FtsDeltaSource>,
         delta_build_specs: Vec<FtsDeltaBuildSpec>,
         fts_delta_cache: FtsDeltaCache,
-        blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+        blob_tables: Arc<BlobTables>,
         encryption_key: Option<EncryptionKey>,
         start_handle: Option<Bytes>, // Inclusive
         end_handle: Option<Bytes>,   // Exclusive
@@ -113,7 +125,7 @@ impl FtsIndexColumnarReader {
         delta_sources: Vec<FtsDeltaSource>,
         delta_build_specs: Vec<FtsDeltaBuildSpec>,
         fts_delta_cache: FtsDeltaCache,
-        blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+        blob_tables: Arc<BlobTables>,
         encryption_key: Option<EncryptionKey>,
         // Handle bounds for FTS index search.
         //
@@ -353,7 +365,7 @@ mod tests {
             vec![],
             vec![],
             FtsDeltaCache::disabled(),
-            Arc::new(std::collections::HashMap::new()),
+            Arc::new(crate::table::blobtable::BlobTables::default()),
             None,
             None,
             None,
@@ -414,7 +426,7 @@ mod tests {
             vec![],
             vec![],
             FtsDeltaCache::disabled(),
-            Arc::new(std::collections::HashMap::new()),
+            Arc::new(crate::table::blobtable::BlobTables::default()),
             None,
             None,
             None,
@@ -475,7 +487,7 @@ mod tests {
             vec![],
             vec![],
             FtsDeltaCache::disabled(),
-            Arc::new(std::collections::HashMap::new()),
+            Arc::new(crate::table::blobtable::BlobTables::default()),
             None,
             None,
             None,
