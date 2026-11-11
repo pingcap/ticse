@@ -31,7 +31,6 @@ use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdCli
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
-    register_io_stats_for_current_thread,
 };
 use fs2::FileExt;
 use futures::executor::block_on;
@@ -201,7 +200,6 @@ pub struct TikvServer {
     check_leader_worker: Option<Worker>,
     background_worker: Worker,
     io_rate_limiter: Arc<IoRateLimiter>,
-    io_stats_collector_enabled: bool,
     flow_controller: Arc<FlowController>,
     resource_controller: ResourceController,
     dfs: Arc<dyn Dfs>,
@@ -284,7 +282,6 @@ impl TikvServer {
                         tikv_alloc::add_thread_memory_accessor();
                     };
                     tikv_alloc::thread_allocate_exclusive_arena().unwrap();
-                    register_io_stats_for_current_thread();
                 })
                 .before_stop(|| {
                     tikv_alloc::remove_thread_memory_accessor();
@@ -329,12 +326,6 @@ impl TikvServer {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
     ) -> TikvServer {
-        // Engine initialization starts background threads, so install the I/O
-        // accounting hook before creating either engine or its runtime pools.
-        let io_stats_collector_enabled = file_system::init_io_stats_collector()
-            .map_err(|e| warn!("failed to init I/O stats collector: {}", e))
-            .is_ok();
-
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
@@ -526,7 +517,6 @@ impl TikvServer {
             check_leader_worker,
             background_worker,
             io_rate_limiter,
-            io_stats_collector_enabled,
             flow_controller: Arc::new(flow_controller),
             resource_controller,
             dfs,
@@ -540,7 +530,6 @@ impl TikvServer {
         let memory_limit = self.config.memory_usage_limit.unwrap().0;
         let high_water = (self.config.memory_usage_high_water * memory_limit as f64) as u64;
         register_memory_usage_high_water(high_water);
-        let fetcher = self.io_bytes_fetcher();
 
         self.check_conflict_addr();
         self.init_fs();
@@ -555,6 +544,7 @@ impl TikvServer {
         );
 
         self.register_services();
+        let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
         self.run_server(server_config.clone());
@@ -1321,8 +1311,12 @@ impl TikvServer {
         }
     }
 
-    fn io_bytes_fetcher(&self) -> BytesFetcher {
-        if self.io_stats_collector_enabled {
+    fn init_io_utility(&mut self) -> BytesFetcher {
+        let stats_collector_enabled = file_system::init_io_stats_collector()
+            .map_err(|e| warn!("failed to init I/O stats collector: {}", e))
+            .is_ok();
+
+        if stats_collector_enabled {
             BytesFetcher::FromIoStatsCollector()
         } else {
             BytesFetcher::FromRateLimiter(self.io_rate_limiter.statistics().unwrap())

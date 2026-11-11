@@ -27,7 +27,6 @@ use std::{
 use crossbeam::channel::{Receiver, Sender, bounded};
 use health_controller::types::LatencyInspector;
 use tikv_util::{
-    sys::thread::StdThreadBuildWrapper,
     time::Instant,
     warn,
     worker::{Builder, Runnable, Worker},
@@ -133,31 +132,28 @@ impl Runner {
                 StdSender<StdSender<Option<Duration>>>,
                 StdReceiver<StdSender<Option<Duration>>>,
             ) = mpsc::channel();
-            let handle = std::thread::Builder::new()
-                .name("disk-io-probe".to_owned())
-                .spawn_wrapper(move || {
-                    // Worker loop: wait for a oneshot sender to perform the
-                    // inspection and return the result. If the channel is closed
-                    // we exit the loop and terminate the thread.
-                    while let Ok(resp_tx) = cmd_rx.recv() {
-                        let res = (|| -> Option<Duration> {
-                            let mut file = std::fs::OpenOptions::new()
-                                .create(true)
-                                .write(true)
-                                .truncate(true)
-                                .open(target.clone())
-                                .ok()?;
-                            let start = Instant::now();
-                            file.write_all(Self::DISK_IO_LATENCY_INSPECT_FLUSH_STR)
-                                .ok()?;
-                            file.sync_all().ok()?;
-                            Some(start.saturating_elapsed())
-                        })();
-                        // Ignore send errors (receiver might be dropped).
-                        let _ = resp_tx.send(res);
-                    }
-                })
-                .unwrap();
+            let handle = std::thread::spawn(move || {
+                // Worker loop: wait for a oneshot sender to perform the
+                // inspection and return the result. If the channel is closed
+                // we exit the loop and terminate the thread.
+                while let Ok(resp_tx) = cmd_rx.recv() {
+                    let res = (|| -> Option<Duration> {
+                        let mut file = std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(target.clone())
+                            .ok()?;
+                        let start = Instant::now();
+                        file.write_all(Self::DISK_IO_LATENCY_INSPECT_FLUSH_STR)
+                            .ok()?;
+                        file.sync_all().ok()?;
+                        Some(start.saturating_elapsed())
+                    })();
+                    // Ignore send errors (receiver might be dropped).
+                    let _ = resp_tx.send(res);
+                }
+            });
             cmd_senders.push(cmd_tx);
             handles.push(handle);
         }
