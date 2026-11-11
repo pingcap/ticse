@@ -598,14 +598,26 @@ class ManualEnvironment:
         warm_value = base64.b64encode(b"warm").decode()
 
         def warm_region(target):
-            self.probe(*route.argv, [route(
-                "prewrite", key=warm_key, start_ts=warm_start, lock_ttl_ms=60000,
-                value=warm_value, target=target)])
-            warm = self.probe(*route.argv, [route(
-                "commit", key=warm_key, start_ts=warm_start, commit_ts=warm_commit,
-                target=target)])[0]
-            if not warm.get("ok"):
-                raise RuntimeError("warm commit failed: %s" % json.dumps(warm)[:300])
+            # The recovered leader can still be installing a large snapshot;
+            # give the warm transaction the probe maximum and retry once.
+            for attempt in range(2):
+                try:
+                    self.probe(*route.argv, [route(
+                        "prewrite", key=warm_key, start_ts=warm_start, lock_ttl_ms=60000,
+                        value=warm_value, target=target, timeout_ms=5000)])
+                    warm = self.probe(*route.argv, [route(
+                        "commit", key=warm_key, start_ts=warm_start, commit_ts=warm_commit,
+                        target=target, timeout_ms=5000)])[0]
+                except RuntimeError:
+                    if attempt == 1:
+                        raise
+                    time.sleep(2)
+                    continue
+                if warm.get("ok"):
+                    break
+                if attempt == 1:
+                    raise RuntimeError("warm commit failed: %s" % json.dumps(warm)[:300])
+                time.sleep(2)
             self.journal.record("warmed_region_max_ts", warm_start=warm_start,
                                 warm_commit=warm_commit, target=target)
 
