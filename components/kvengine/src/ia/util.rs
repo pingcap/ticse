@@ -667,7 +667,8 @@ pub struct IaConfig {
     /// reconciliation. The small queue uses a proportional step.
     pub cache_capacity_shrink_step: ReadableSize,
     /// Give each keyspace its own main queue with a capacity derived from the
-    /// keyspace `ia_cache_ratio` in PD keyspace meta. Keyspaces without it use
+    /// keyspace `ia_cache_ratio` in PD keyspace meta, which TiKV then watches
+    /// through PD `WatchKeyspaces`. Keyspaces without it use
     /// `cache-cap-to-total-data-size-ratio`. Takes effect only with
     /// `dynamic-capacity`; ignored otherwise.
     #[online_config(skip)]

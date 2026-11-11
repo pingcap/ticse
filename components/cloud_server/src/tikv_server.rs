@@ -202,7 +202,8 @@ pub struct TikvServer {
     check_leader_worker: Option<Worker>,
     background_worker: Worker,
     /// Keyspace config synced from PD, shared by every component that reads it.
-    /// `None` when `pd.watch-keyspace-config` is off.
+    /// `None` when neither `pd.watch-keyspace-config` nor IA keyspace isolation
+    /// is on.
     keyspace_config_provider: Option<Arc<KeyspaceConfigProvider>>,
     io_rate_limiter: Arc<IoRateLimiter>,
     flow_controller: Arc<FlowController>,
@@ -408,7 +409,14 @@ impl TikvServer {
             .create();
         // The one keyspace config provider of this TiKV. Components that read
         // keyspace config take it from here instead of watching PD themselves.
-        let keyspace_config_provider = config.pd.watch_keyspace_config.then(|| {
+        // IA keyspace isolation reads per-keyspace cache ratios from it, so it
+        // turns the watch on as well.
+        let ia_keyspace_isolation = matches!(
+            raw_engines.kv.ia_ctx(),
+            kvengine::context::IaCtx::Enabled(ia_mgr, _) if ia_mgr.keyspace_isolation_enabled()
+        );
+        let watch_keyspace_config = config.pd.watch_keyspace_config || ia_keyspace_isolation;
+        let keyspace_config_provider = watch_keyspace_config.then(|| {
             let provider = Arc::new(KeyspaceConfigProvider::default());
             background_worker.spawn_async_task(provider.clone().run(pd_client.clone()));
             provider
@@ -1370,8 +1378,7 @@ impl TikvServer {
     }
 
     /// Hands the keyspace config provider to IA as the source of per-keyspace
-    /// cache ratios when IA keyspace isolation is on. Without a provider, every
-    /// keyspace uses the global ratio.
+    /// cache ratios when IA keyspace isolation is on.
     fn init_ia_keyspace_cache_ratios(&mut self) {
         let kvengine::context::IaCtx::Enabled(ia_mgr, _) = self.raw_engines.kv.ia_ctx() else {
             return;
@@ -1379,10 +1386,11 @@ impl TikvServer {
         if !ia_mgr.keyspace_isolation_enabled() {
             return;
         }
-        if self.keyspace_config_provider.is_none() {
-            info!("pd.watch-keyspace-config is off, IA keyspace caches use the global ratio");
-        }
-        let ratios = KeyspaceConfigCacheRatios(self.keyspace_config_provider.clone());
+        let provider = self
+            .keyspace_config_provider
+            .clone()
+            .expect("IA keyspace isolation starts the keyspace config provider");
+        let ratios = KeyspaceConfigCacheRatios(provider);
         if let Err(err) = ia_mgr.set_keyspace_cache_ratios(Box::new(ratios)) {
             warn!("set IA keyspace cache ratios failed"; "err" => ?err);
         }
