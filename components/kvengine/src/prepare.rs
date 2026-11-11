@@ -181,7 +181,6 @@ impl EngineCore {
             loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
-            cache_warmup_running: std::sync::atomic::AtomicBool::new(false),
             startup_cache_warmup: std::sync::OnceLock::new(),
             ks_safepoint_v2: None,
             cluster_gc_states,

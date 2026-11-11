@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
-
-use kvengine::cache_warmup::CaptureLimits;
 use test_cloud_server::{alloc_node_id_vec, must_wait};
 
 #[path = "../cache_warmup_support/mod.rs"]
@@ -39,18 +36,7 @@ fn test_cache_warmup_restart_and_automatic_leader_return() {
         || "startup warmup did not finish".to_owned(),
     );
     assert!(!path.exists());
-    let restored = engine
-        .capture_cache_warmup(
-            &[region],
-            &CaptureLimits {
-                shards: 1,
-                tables: 128,
-                index_entries: 4096,
-                manifest_bytes: 1 << 20,
-                timeout: Duration::from_secs(1),
-            },
-        )
-        .unwrap();
+    let restored = engine.capture_cache_warmup();
     assert!(
         restored.capture.selected_cache_bytes * 10 >= manifest.capture.selected_cache_bytes * 9
     );

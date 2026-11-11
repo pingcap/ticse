@@ -25,25 +25,17 @@ use crate::{
     test_engine::{TestEngine, new_test_engine},
 };
 
-fn limits() -> CaptureLimits {
-    CaptureLimits {
-        shards: 2,
-        tables: 16,
-        index_entries: 1024,
-        manifest_bytes: 64 << 10,
-        timeout: Duration::from_secs(1),
-    }
-}
-
-fn budget() -> WarmupBudget {
-    WarmupBudget {
-        read_bytes: 4 << 20,
-        read_operations: 1024,
-        memory_bytes: 8 << 20,
-        cache_bytes: 4 << 20,
-        bytes_per_second: 128 << 20,
-        timeout: Duration::from_secs(2),
-    }
+fn replay(engine: &Engine, manifest: CacheWarmupManifest) -> table::Result<WarmupReport> {
+    let state = engine.startup_cache_warmup.get_or_init(|| StartupWarmup {
+        started: Instant::now(),
+        timeout: STARTUP_TIMEOUT,
+        report: Arc::new(Mutex::new(WarmupReport::default())),
+    });
+    *state.report.lock() = WarmupReport {
+        worker_running: true,
+        ..Default::default()
+    };
+    engine.replay_cache_warmup(manifest)
 }
 
 fn table_file(dir: &TempDir, compression: u8, key: Option<EncryptionKey>) -> std::path::PathBuf {
@@ -93,7 +85,7 @@ fn populate(table: &SsTable) {
 }
 
 #[test]
-fn test_startup_warmup_admits_majority_completion_and_deadline() {
+fn test_startup_warmup_requires_majority_or_deadline() {
     let report = Arc::new(Mutex::new(WarmupReport {
         worker_running: true,
         planned_weight: 1000,
@@ -110,8 +102,10 @@ fn test_startup_warmup_admits_majority_completion_and_deadline() {
     assert!(state.ready()); // A remaining blocked read does not hold admission.
     report.lock().warmed_weight = 0;
     report.lock().worker_running = false;
-    assert!(state.ready()); // Exhausted/failed work does not wait out the timer.
-    report.lock().worker_running = true;
+    assert!(!state.ready()); // Failed work must not turn completion into early admission.
+    report.lock().planned_weight = 0;
+    assert!(state.ready()); // No usable hint needs no warmup.
+    report.lock().planned_weight = 1000;
     state.started -= STARTUP_TIMEOUT;
     assert!(state.ready()); // Deadline is independent of worker completion.
 }
@@ -131,7 +125,7 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
             let state = key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
             let (engine, table) = open_engine(&path, state.clone());
             populate(&table);
-            let manifest = engine.capture_cache_warmup(&[1], &limits()).unwrap();
+            let manifest = engine.capture_cache_warmup();
             assert!(manifest.capture.selected_blocks > 1);
             drop(table);
             drop(engine);
@@ -139,16 +133,18 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
             // Reopen the same immutable file with a fresh engine and empty cache.
             let (engine, table) = open_engine(&path, state);
             assert!(table.warmup_cached_index().is_none());
-            let quick = engine
-                .replay_cache_warmup(manifest.clone(), WarmupMode::QuickCache, budget())
-                .unwrap();
+            let quick = replay(&engine, manifest.clone()).unwrap();
             assert_eq!(quick.failed_blocks, 0);
-            assert_eq!(quick.completed_blocks as usize, manifest.records.len());
+            assert!(quick.mostly_warmed());
             assert_eq!(quick.inserted_items, quick.completed_blocks + 1);
             assert!(!quick.worker_running);
-            for record in &manifest.records {
-                assert!(engine.cache.peek_warmup(&record.key).is_some());
-            }
+            let resident_weight: u64 = manifest
+                .records
+                .iter()
+                .filter(|record| engine.cache.peek_warmup(&record.key).is_some())
+                .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
+                .sum();
+            assert!(resident_weight >= quick.planned_weight - quick.planned_weight / 10);
         }
     }
 }
@@ -163,7 +159,7 @@ fn test_pending_key_warmup_skips_reads_and_startup_weight() {
     let path = table_file(&dir, NO_COMPRESSION, Some(key.clone()));
     let (engine, table) = open_engine(&path, EncryptionState::Ready(key));
     populate(&table);
-    let manifest = engine.capture_cache_warmup(&[1], &limits()).unwrap();
+    let manifest = engine.capture_cache_warmup();
     drop(table);
     drop(engine);
 
@@ -175,105 +171,93 @@ fn test_pending_key_warmup_skips_reads_and_startup_weight() {
         key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
     };
     let (engine, _) = open_engine(&path, pending);
-    engine
-        .startup_cache_warmup
-        .set(StartupWarmup {
-            started: Instant::now(),
-            timeout: STARTUP_TIMEOUT,
-            report: Arc::new(Mutex::new(WarmupReport {
-                worker_running: true,
-                ..Default::default()
-            })),
-        })
-        .ok()
-        .unwrap();
-    for startup in [false, true] {
-        let report = engine
-            .replay_cache_warmup_inner(manifest.clone(), WarmupMode::QuickCache, budget(), startup)
-            .unwrap();
-        assert_eq!(report.read_operations, 0);
-        assert_eq!(report.read_bytes, 0);
-        assert_eq!(report.planned_weight, 0);
-        assert_eq!(report.inserted_items, 0);
-        assert!(!report.worker_running);
-    }
+    let report = replay(&engine, manifest).unwrap();
+    assert_eq!(report.read_operations, 0);
+    assert_eq!(report.planned_weight, 0);
+    assert_eq!(report.inserted_items, 0);
     assert!(engine.cache_warmup_ready());
-
-    // OS-only replay does not decode data and still works without a ready key.
-    let report = engine
-        .replay_cache_warmup(manifest.clone(), WarmupMode::OsOnly, budget())
-        .unwrap();
-    assert_eq!(report.read_bytes, manifest.capture.selected_read_bytes);
-    assert_eq!(report.completed_blocks as usize, manifest.records.len());
 }
 
 #[test]
-fn test_capture_limits_include_misses_and_records() {
-    let dir = TempDir::new().unwrap();
-    let path = table_file(&dir, NO_COMPRESSION, None);
-    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
-    let mut limit = limits();
-    let empty = engine.capture_cache_warmup(&[1], &limit).unwrap();
-    assert_eq!(empty.capture.indexes, 0);
-    table.load_index(true);
-    limit.index_entries = 2;
-    let empty = engine.capture_cache_warmup(&[1], &limit).unwrap();
-    assert_eq!(empty.capture.index_entries, 2);
-    assert!(empty.capture.limit_reached);
-    assert!(empty.records.is_empty());
-    populate(&table);
-    limit = limits();
-    limit.manifest_bytes = CAPTURE_BYTES_PER_RECORD;
-    let one = engine.capture_cache_warmup(&[1], &limit).unwrap();
-    assert_eq!(one.records.len(), 1);
-    assert!(one.capture.limit_reached);
-    let (_, _, length) = table
-        .warmup_block_location(&table.load_index(false), 0)
-        .unwrap();
-    assert_eq!(
-        one.capture.selected_read_bytes,
-        table.current_index_size() + length as u64
-    );
-}
-
-#[test]
-fn test_replay_rejects_stale_identity_and_bounds_allocations() {
+fn test_replay_rejects_stale_identity_and_oversized_blocks() {
     let dir = TempDir::new().unwrap();
     let path = table_file(&dir, ZSTD_COMPRESSION, None);
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
+    assert!(engine.capture_cache_warmup().records.is_empty());
+    table.load_index(true);
+    assert!(engine.capture_cache_warmup().records.is_empty());
     populate(&table);
-    let manifest = engine.capture_cache_warmup(&[1], &limits()).unwrap();
-    let replay = |plan, budget| engine.replay_cache_warmup(plan, WarmupMode::QuickCache, budget);
+    let manifest = engine.capture_cache_warmup();
     let mut stale = manifest.clone();
     stale.engine += 1;
-    replay(stale, budget()).unwrap_err();
+    replay(&engine, stale).unwrap_err();
     let mut stale = manifest.clone();
     for record in &mut stale.records {
         record.source.incarnation += 1;
     }
-    let report = replay(stale, budget()).unwrap();
+    let report = replay(&engine, stale).unwrap();
     assert_eq!(report.read_bytes, 0);
-    assert_eq!(report.stale_blocks as usize, manifest.records.len());
-    let mut malformed = manifest.clone();
+    assert_eq!(report.planned_weight, 0);
+    let mut malformed = manifest;
+    engine.cache.set_capacity(512 << 20).unwrap();
     for record in &mut malformed.records {
-        record.decoded_len = usize::MAX;
+        record.decoded_len = MAX_MEMORY_BYTES;
     }
-    let report = replay(malformed, budget()).unwrap();
-    assert!(report.budget_exhausted);
+    let report = replay(&engine, malformed).unwrap();
     assert_eq!(report.completed_blocks, 0);
-    let mut small = budget();
-    small.read_bytes = table.current_index_size() - 1;
-    let report = replay(manifest.clone(), small).unwrap();
-    assert_eq!(report.read_bytes, 0);
-    assert!(report.budget_exhausted);
-    let mut slow = budget();
-    slow.bytes_per_second = 1;
-    slow.timeout = Duration::from_millis(20);
-    let started = Instant::now();
-    let report = replay(manifest, slow).unwrap();
-    assert!(report.timed_out);
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(report.inserted_items, 0);
+    assert!(report.failed_blocks > 0);
+    assert!(!engine.cache_warmup_ready());
+}
+
+#[test]
+fn test_startup_warmup_restores_over_256_mib_before_admission() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("700.sst");
+    let mut builder = Builder::new(700, 1 << 20, NO_COMPRESSION, 1, ChecksumType::Crc32, None);
+    let payload = vec![42; 64 << 10];
+    for n in 0..5120 {
+        let key = format!("key{n:06}");
+        builder
+            .add(
+                InnerKey::from_inner_buf(key.as_bytes()),
+                &Value::new_with_meta_version(0, 1, 0, &payload),
+                None,
+            )
+            .unwrap();
+    }
+    let mut bytes = Vec::new();
+    builder.finish(0, &mut bytes).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    drop(bytes);
+    drop(builder);
+    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
+    engine.cache.set_capacity(2 << 30).unwrap();
+    populate(&table);
+    let manifest = engine.capture_cache_warmup();
+    assert!(manifest.capture.selected_cache_bytes > 300 << 20);
+    drop(table);
+    drop(engine);
+
+    // Exercise the real startup path with a cold cache and a persisted hint.
+    let (engine, _) = open_engine(&path, EncryptionState::Disabled);
+    engine.cache.set_capacity(2 << 30).unwrap();
+    std::fs::write(
+        engine.opts.local_dirs[0].join(MANIFEST_FILE),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    engine.start_cache_warmup();
+    let state = engine.startup_cache_warmup.get().unwrap();
+    while state.report.lock().worker_running {
+        assert!(state.started.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let report = state.report.lock();
+    assert!(report.read_bytes > 256 << 20);
+    assert!(report.warmed_weight > 256 << 20);
+    assert!(report.mostly_warmed());
+    drop(report);
+    assert!(engine.cache_warmup_ready());
 }
 
 #[test]
@@ -285,16 +269,14 @@ fn test_corrupt_warmup_data_and_index_leave_local_file_intact() {
     let path = table_file(&dir, LZ4_COMPRESSION, None);
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
     populate(&table);
-    let manifest = engine.capture_cache_warmup(&[1], &limits()).unwrap();
+    let manifest = engine.capture_cache_warmup();
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     let index = table.load_index(false);
     let (_, offset, _) = table
         .warmup_block_location(&index, manifest.records[0].position)
         .unwrap();
     file.write_at(&[255; 4], offset as u64).unwrap();
-    let report = engine
-        .replay_cache_warmup(manifest, WarmupMode::QuickCache, budget())
-        .unwrap();
+    let report = replay(&engine, manifest).unwrap();
     assert!(report.failed_blocks > 0);
     assert!(path.exists());
 

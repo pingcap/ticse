@@ -20,7 +20,7 @@ use std::{
     fs,
     io::Read,
     mem::size_of,
-    sync::{Arc, atomic::Ordering, mpsc},
+    sync::{Arc, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use tikv_util::sys::thread::StdThreadBuildWrapper;
 
 use crate::{
-    Engine, EngineCore, WRITE_CF,
+    Engine, WRITE_CF,
     table::{
         self,
         file::{File, LocalFile},
@@ -39,46 +39,18 @@ use crate::{
 };
 
 const MANIFEST_VERSION: u32 = 1;
-const MAX_RECORDS: usize = 16_384;
 const MANIFEST_FILE: &str = "cache-warmup.json";
-const MAX_MANIFEST_BYTES: u64 = 8 << 20;
+const MAX_MEMORY_BYTES: usize = 64 << 20;
+const MAX_MANIFEST_BYTES: u64 = MAX_MEMORY_BYTES as u64;
+const READ_BYTES_PER_SECOND: u64 = 32 << 20;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 // Includes capture's bounded hash sets and spare Vec capacity, not just the
 // serialized record. Capture never retains cached data payloads in the
 // manifest.
-const CAPTURE_BYTES_PER_RECORD: usize = 256;
+const CAPTURE_BYTES_PER_RECORD: usize = 512;
+const MAX_RECORDS: usize = MAX_MEMORY_BYTES / CAPTURE_BYTES_PER_RECORD;
 
-/// Bounds both successful capture and unsuccessful probes. All limits must be
-/// positive. A partial result includes the number of objects actually
-/// inspected.
-#[derive(Clone, Debug)]
-pub struct CaptureLimits {
-    pub shards: usize,
-    pub tables: usize,
-    pub index_entries: usize,
-    pub manifest_bytes: usize,
-    pub timeout: Duration,
-}
-
-/// Resource bounds for one replay.
-#[derive(Clone, Debug)]
-pub struct WarmupBudget {
-    pub read_bytes: u64,
-    pub read_operations: u64,
-    pub memory_bytes: usize,
-    pub cache_bytes: u64,
-    pub bytes_per_second: u64,
-    pub timeout: Duration,
-}
-
-/// The same manifest and order are used for both experimental modes.
-#[derive(Clone, Copy, Debug)]
-pub enum WarmupMode {
-    OsOnly,
-    QuickCache,
-}
-
-/// Capture coverage is relative to the inspected cohort, not the whole engine.
+/// Coverage of the resident-block snapshot taken during shutdown.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CaptureStats {
     pub shards: usize,
@@ -111,7 +83,7 @@ struct Record {
 }
 
 /// Versioned, identity-only resident snapshot. Callers must bound serialized
-/// input before deserialization (at most 8 MiB).
+/// input before deserialization (at most 64 MiB).
 /// Replay independently validates record count, memory and all physical ranges.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CacheWarmupManifest {
@@ -121,8 +93,8 @@ pub struct CacheWarmupManifest {
     pub capture: CaptureStats,
 }
 
-/// A point-in-time replay summary. On timeout a synchronous read may still be
-/// in flight; the engine remains busy until that worker actually exits.
+/// Progress of the single automatic startup replay. A synchronous read may
+/// remain in flight after the transfer-admission deadline.
 #[derive(Clone, Debug, Default)]
 pub struct WarmupReport {
     pub read_bytes: u64,
@@ -133,7 +105,6 @@ pub struct WarmupReport {
     pub stale_blocks: u64,
     pub failed_blocks: u64,
     pub skipped_publications: u64,
-    pub budget_exhausted: bool,
     pub timed_out: bool,
     pub worker_running: bool,
     /// Expected data-block cache weight after filtering unusable references.
@@ -161,7 +132,7 @@ impl StartupWarmup {
             return true;
         }
         let report = self.report.lock();
-        !report.worker_running || report.mostly_warmed()
+        (report.planned_weight == 0 && !report.worker_running) || report.mostly_warmed()
     }
 }
 
@@ -242,19 +213,7 @@ impl Engine {
         );
         let manifest = serde_json::from_slice(&bytes)?;
         drop(bytes);
-        let report = self.replay_cache_warmup_inner(
-            manifest,
-            WarmupMode::QuickCache,
-            WarmupBudget {
-                read_bytes: 256 << 20,
-                read_operations: 1_000_000,
-                memory_bytes: 64 << 20,
-                cache_bytes: self.cache.warmup_capacity().min(256 << 20),
-                bytes_per_second: 32 << 20,
-                timeout: self.startup_cache_warmup.get().unwrap().timeout,
-            },
-            true,
-        )?;
+        let report = self.replay_cache_warmup(manifest)?;
         info!("startup cache warmup finished"; "engine" => self.get_engine_id(), "report" => ?report);
         Ok(())
     }
@@ -264,17 +223,7 @@ impl Engine {
         if self.startup_cache_warmup.get().is_none() {
             return Ok(());
         }
-        let shards: Vec<_> = self.shards.pin().keys().take(1024).copied().collect();
-        let manifest = self.capture_cache_warmup(
-            &shards,
-            &CaptureLimits {
-                shards: 1024,
-                tables: 65_536,
-                index_entries: 1_000_000,
-                manifest_bytes: MAX_RECORDS * CAPTURE_BYTES_PER_RECORD,
-                timeout: Duration::from_secs(1),
-            },
-        )?;
+        let manifest = self.capture_cache_warmup();
         let bytes = serde_json::to_vec(&manifest)?;
         anyhow::ensure!(
             bytes.len() as u64 <= MAX_MANIFEST_BYTES,
@@ -288,51 +237,30 @@ impl Engine {
         Ok(())
     }
 
-    /// Captures resident current-version WRITE_CF L1+ blocks from an explicit
-    /// bounded cohort, without disk reads or foreground cache-access
-    /// accounting.
-    pub fn capture_cache_warmup(
-        &self,
-        shards: &[u64],
-        limits: &CaptureLimits,
-    ) -> table::Result<CacheWarmupManifest> {
-        let capacity = limits.manifest_bytes / CAPTURE_BYTES_PER_RECORD;
-        if capacity == 0
-            || capacity > MAX_RECORDS
-            || limits.shards == 0
-            || limits.shards > 1024
-            || limits.tables == 0
-            || limits.tables > 65_536
-            || limits.index_entries == 0
-            || limits.index_entries > 1_000_000
-            || limits.timeout.is_zero()
-            || limits.timeout > Duration::from_secs(5)
-        {
-            return Err(invalid("invalid cache capture limits"));
-        }
-        let deadline = Instant::now() + limits.timeout;
+    /// Captures resident WRITE_CF L1+ blocks without disk reads or updating
+    /// access accounting. Snapshot time and metadata memory are bounded so
+    /// shutdown does not scan an unbounded working set.
+    pub fn capture_cache_warmup(&self) -> CacheWarmupManifest {
+        let deadline = Instant::now() + Duration::from_secs(1);
         let mut manifest = CacheWarmupManifest {
             version: MANIFEST_VERSION,
             engine: self.get_engine_id(),
-            records: Vec::with_capacity(capacity),
+            records: Vec::new(),
             capture: CaptureStats::default(),
         };
-        let mut keys = HashSet::with_capacity(capacity);
+        let mut keys = HashSet::new();
         // Only selected files enter this set, keeping it bounded by record count.
-        let mut files = HashSet::with_capacity(capacity);
-        'capture: for id in shards {
-            if manifest.capture.shards >= limits.shards || Instant::now() >= deadline {
+        let mut files = HashSet::new();
+        'capture: for (_, shard) in self.shards.pin().iter() {
+            if Instant::now() >= deadline {
                 manifest.capture.limit_reached = true;
                 break;
             }
             manifest.capture.shards += 1;
-            let Some(shard) = self.get_shard(*id) else {
-                continue;
-            };
             let data = shard.get_data();
             for (level, tables) in data.cfs[WRITE_CF].levels.iter().enumerate() {
                 for (table_slot, table) in tables.tables.iter().enumerate() {
-                    if manifest.capture.tables >= limits.tables || Instant::now() >= deadline {
+                    if Instant::now() >= deadline {
                         manifest.capture.limit_reached = true;
                         break 'capture;
                     }
@@ -355,10 +283,7 @@ impl Engine {
                     let (index_key, index_item) = table.warmup_index_item(index.clone());
                     let index_weight = BlockCache::warmup_weight(&index_key, &index_item);
                     for position in 0..index.num_blocks() {
-                        if manifest.capture.index_entries >= limits.index_entries
-                            || manifest.records.len() == capacity
-                            || Instant::now() >= deadline
-                        {
+                        if manifest.records.len() == MAX_RECORDS || Instant::now() >= deadline {
                             manifest.capture.limit_reached = true;
                             break 'capture;
                         }
@@ -394,119 +319,64 @@ impl Engine {
                 }
             }
         }
-        Ok(manifest)
+        manifest
     }
 
-    /// Replays one manifest with a caller deadline independent of disk
-    /// progress. A timed-out worker retains the engine's single replay slot
-    /// and resources.
-    pub fn replay_cache_warmup(
-        &self,
-        manifest: CacheWarmupManifest,
-        mode: WarmupMode,
-        budget: WarmupBudget,
-    ) -> table::Result<WarmupReport> {
-        self.replay_cache_warmup_inner(manifest, mode, budget, false)
-    }
-
-    fn replay_cache_warmup_inner(
+    // Runs only on the one startup worker; admission observes its deadline
+    // independently, without joining a blocked IO operation.
+    fn replay_cache_warmup(
         &self,
         mut manifest: CacheWarmupManifest,
-        mode: WarmupMode,
-        budget: WarmupBudget,
-        startup: bool,
     ) -> table::Result<WarmupReport> {
         let manifest_memory =
             manifest.records.capacity() * size_of::<Record>() + size_of::<CacheWarmupManifest>();
         if manifest.version != MANIFEST_VERSION
             || manifest.engine != self.get_engine_id()
             || manifest.records.len() > MAX_RECORDS
-            || manifest_memory >= budget.memory_bytes
-            || budget.memory_bytes > 64 << 20
-            || budget.read_bytes == 0
-            || budget.read_bytes > 256 << 20
-            || budget.read_operations == 0
-            || budget.read_operations > 1_000_000
-            || budget.cache_bytes == 0
-            || budget.cache_bytes > 256 << 20
-            || budget.bytes_per_second == 0
-            || budget.bytes_per_second > 256 << 20
-            || budget.timeout.is_zero()
-            || budget.timeout > STARTUP_TIMEOUT
+            || manifest_memory >= MAX_MEMORY_BYTES
         {
-            return Err(invalid("invalid warmup manifest or budget"));
+            return Err(invalid("invalid warmup manifest"));
         }
-        if self.shutting_down.load(Ordering::Acquire)
-            || self
-                .cache_warmup_running
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            return Err(invalid("cache warmup is busy or engine is shutting down"));
-        }
-        let slot = WorkerSlot(self.core.clone());
-        let timeout = budget.timeout;
-        let (started, report) = if startup {
-            let state = self.startup_cache_warmup.get().unwrap();
-            (state.started, state.report.clone())
-        } else {
-            (
-                Instant::now(),
-                Arc::new(Mutex::new(WarmupReport {
-                    worker_running: true,
-                    ..Default::default()
-                })),
-            )
-        };
+        let state = self.startup_cache_warmup.get().unwrap();
         let mut replay = Replay {
             engine: self.clone(),
-            budget,
-            mode,
-            started,
-            report: report.clone(),
+            started: state.started,
+            timeout: state.timeout,
+            report: state.report.clone(),
             manifest_memory,
-            selected_weight: 0,
-            stop_at_majority: startup,
         };
-        let (tx, rx) = mpsc::channel();
-        let worker = move || {
-            if startup {
-                // Count only live, decodable blocks, without IO or key resolution.
-                manifest.records.retain(|record| {
-                    replay
-                        .resolve(&record.source)
-                        .is_some_and(|table| table.warmup_encryption_key().is_ok())
-                });
-                replay.report.lock().planned_weight = manifest
-                    .records
-                    .iter()
-                    .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
-                    .fold(0, u64::saturating_add);
+        // Select live, local, decodable blocks that fit the actual cache,
+        // including their index dependencies. No IO or key resolution here.
+        let mut remaining = self.cache.warmup_capacity();
+        let mut last_file = None;
+        manifest.records.retain(|record| {
+            let Some(table) = replay.resolve(&record.source) else {
+                return false;
+            };
+            if table.warmup_encryption_key().is_err() || table.warmup_local_file().is_none() {
+                return false;
             }
-            replay.run(&manifest);
-            // Release the plan before making another worker admissible.
-            drop(manifest);
-            drop(slot);
-            replay.report.lock().worker_running = false;
-            let _ = tx.send(());
-        };
-        if startup {
-            // Already on the startup worker. Transfer admission observes the
-            // shared progress/deadline without waiting for this call to return.
-            worker();
-        } else {
-            thread::Builder::new()
-                .name("cache-warmup".to_owned())
-                .spawn_wrapper(worker)
-                .map_err(|err| invalid(&err.to_string()))?;
-            if rx
-                .recv_timeout(timeout.saturating_sub(started.elapsed()))
-                .is_err()
-            {
-                report.lock().timed_out = true;
+            let mut weight = BlockCache::warmup_payload_weight(record.decoded_len);
+            if last_file != Some(table.id()) {
+                weight = weight.saturating_add(BlockCache::warmup_payload_weight(
+                    table.current_index_size() as usize + size_of::<Index>(),
+                ));
             }
-        }
-        let result = report.lock().clone();
+            if weight > remaining {
+                return false;
+            }
+            remaining -= weight;
+            last_file = Some(table.id());
+            true
+        });
+        replay.report.lock().planned_weight = manifest
+            .records
+            .iter()
+            .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
+            .fold(0, u64::saturating_add);
+        replay.run(&manifest);
+        replay.report.lock().worker_running = false;
+        let result = replay.report.lock().clone();
         Ok(result)
     }
 }
@@ -518,29 +388,19 @@ fn startup_timeout() -> Duration {
     STARTUP_TIMEOUT
 }
 
-struct WorkerSlot(Arc<EngineCore>);
-impl Drop for WorkerSlot {
-    fn drop(&mut self) {
-        self.0.cache_warmup_running.store(false, Ordering::Release);
-    }
-}
-
 struct Replay {
     engine: Engine,
-    budget: WarmupBudget,
-    mode: WarmupMode,
     started: Instant,
+    timeout: Duration,
     report: Arc<Mutex<WarmupReport>>,
     manifest_memory: usize,
-    selected_weight: u64,
-    stop_at_majority: bool,
 }
 
 impl Replay {
     fn stopped(&self) -> bool {
         self.engine.shutting_down.load(Ordering::Acquire)
-            || self.started.elapsed() >= self.budget.timeout
-            || (self.stop_at_majority && self.report.lock().mostly_warmed())
+            || self.started.elapsed() >= self.timeout
+            || self.report.lock().mostly_warmed()
     }
 
     fn resolve(&self, source: &Source) -> Option<SsTable> {
@@ -559,15 +419,7 @@ impl Replay {
     }
 
     fn memory_fits(&self, bytes: usize) -> bool {
-        let fits = bytes
-            <= self
-                .budget
-                .memory_bytes
-                .saturating_sub(self.manifest_memory);
-        if !fits {
-            self.report.lock().budget_exhausted = true;
-        }
-        fits
+        bytes <= MAX_MEMORY_BYTES.saturating_sub(self.manifest_memory)
     }
 
     fn read(&mut self, file: &dyn File, offset: u64, length: usize) -> table::Result<Bytes> {
@@ -578,16 +430,10 @@ impl Replay {
             return Err(table::Error::InvalidFileSize);
         }
         let mut report = self.report.lock();
-        if length as u64 > self.budget.read_bytes.saturating_sub(report.read_bytes)
-            || report.read_operations >= self.budget.read_operations
-        {
-            report.budget_exhausted = true;
-            return Err(invalid("warmup read budget exhausted"));
-        }
         // Pace before each operation, including the first, without refunding
         // failed reads or duplicates. Sleep in cancellable short intervals.
         let due = Duration::from_secs_f64(
-            (report.read_bytes + length as u64) as f64 / self.budget.bytes_per_second as f64,
+            (report.read_bytes + length as u64) as f64 / READ_BYTES_PER_SECOND as f64,
         );
         drop(report);
         while !self.stopped()
@@ -614,22 +460,12 @@ impl Replay {
     }
 
     fn publish(&self, source: &Source, key: BlockCacheKey, item: CacheItem) {
-        if matches!(self.mode, WarmupMode::OsOnly) || self.stopped() {
+        if self.stopped() {
             return;
         }
-        fail::fail_point!("cache_warmup_before_publish");
         let weight = BlockCache::warmup_weight(&key, &item);
-        let capacity = self.engine.cache.warmup_capacity();
-        let inserted_weight = self.report.lock().inserted_weight;
-        if weight
-            > self
-                .budget
-                .cache_bytes
-                .min(capacity)
-                .saturating_sub(inserted_weight)
-            || tikv_util::sys::memory_usage_reaches_high_water(&mut 0)
-        {
-            self.report.lock().budget_exhausted = true;
+        if tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
+            self.report.lock().skipped_publications += 1;
         } else if self.resolve(source).is_none() {
             self.report.lock().stale_blocks += 1;
         } else if !self.stopped() && self.engine.cache.publish_warmup(key, item) {
@@ -651,8 +487,7 @@ impl Replay {
                 self.report.lock().stale_blocks += records.len() as u64;
                 continue;
             };
-            if matches!(self.mode, WarmupMode::QuickCache) && table.warmup_encryption_key().is_err()
-            {
+            if table.warmup_encryption_key().is_err() {
                 self.report.lock().failed_blocks += records.len() as u64;
                 continue;
             }
@@ -675,16 +510,8 @@ impl Replay {
                 file
             };
             let index_len = table.current_index_size() as usize;
-            let index_weight = BlockCache::warmup_payload_weight(index_len + size_of::<Index>());
-            let remaining = self.budget.cache_bytes.saturating_sub(self.selected_weight);
-            if !records.iter().any(|record| {
-                index_weight.saturating_add(BlockCache::warmup_payload_weight(record.decoded_len))
-                    <= remaining
-            }) {
-                self.report.lock().budget_exhausted = true;
-                continue;
-            }
             if !self.memory_fits(index_len + size_of::<Index>()) {
+                self.report.lock().failed_blocks += records.len() as u64;
                 continue;
             }
             let index = self
@@ -698,7 +525,6 @@ impl Replay {
                 }
             };
             let (index_key, index_item) = table.warmup_index_item(index.clone());
-            self.selected_weight += index_weight;
             self.publish(source, index_key, index_item);
             for record in records {
                 if self.stopped() {
@@ -710,7 +536,7 @@ impl Replay {
                 }
             }
         }
-        if self.started.elapsed() >= self.budget.timeout {
+        if self.started.elapsed() >= self.timeout {
             self.report.lock().timed_out = true;
         }
     }
@@ -739,18 +565,11 @@ impl Replay {
             return Err(invalid("warmup memory budget exhausted"));
         }
         let weight = BlockCache::warmup_payload_weight(record.decoded_len);
-        if weight > self.budget.cache_bytes.saturating_sub(self.selected_weight) {
-            self.report.lock().budget_exhausted = true;
-            return Err(invalid("warmup cache budget exhausted"));
-        }
-        self.selected_weight += weight;
         let raw = self.read(file, offset as u64, length)?;
-        if matches!(self.mode, WarmupMode::QuickCache) {
-            let block = table.warmup_decode_block(raw, key, offset, record.decoded_len)?;
-            self.publish(&record.source, key, CacheItem::Block(block));
-            if self.engine.cache.peek_warmup(&key).is_some() {
-                self.report.lock().warmed_weight += weight;
-            }
+        let block = table.warmup_decode_block(raw, key, offset, record.decoded_len)?;
+        self.publish(&record.source, key, CacheItem::Block(block));
+        if self.engine.cache.peek_warmup(&key).is_some() {
+            self.report.lock().warmed_weight += weight;
         }
         self.report.lock().completed_blocks += 1;
         Ok(())

@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use api_version::ApiV2;
-use kvengine::cache_warmup::{CacheWarmupManifest, CaptureLimits};
+use kvengine::cache_warmup::CacheWarmupManifest;
 use test_cloud_server::{MajorCompactionTarget, ServerCluster, must_wait};
 
 pub fn key(i: usize) -> Vec<u8> {
@@ -57,19 +57,7 @@ pub fn setup(nodes: Vec<u16>) -> (ServerCluster, u16, u64, CacheWarmupManifest) 
             Some(vec![42; 1024])
         );
     }
-    let manifest = cluster
-        .get_kvengine(node)
-        .capture_cache_warmup(
-            &[region],
-            &CaptureLimits {
-                shards: 1,
-                tables: 128,
-                index_entries: 4096,
-                manifest_bytes: 1 << 20,
-                timeout: Duration::from_secs(1),
-            },
-        )
-        .unwrap();
+    let manifest = cluster.get_kvengine(node).capture_cache_warmup();
     assert!(manifest.capture.selected_blocks > 0);
     (cluster, node, region, manifest)
 }

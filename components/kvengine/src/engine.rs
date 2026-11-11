@@ -225,7 +225,6 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
-            cache_warmup_running: AtomicBool::new(false),
             startup_cache_warmup: OnceLock::new(),
             ks_safepoint_v2: ks_gc_sp_map,
             cluster_gc_states: GcStatesCache::new(opts.enable_watch_gc_states),
@@ -528,7 +527,6 @@ pub struct EngineCore {
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
-    pub(crate) cache_warmup_running: AtomicBool,
     pub(crate) startup_cache_warmup: OnceLock<crate::cache_warmup::StartupWarmup>,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
