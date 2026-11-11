@@ -1203,6 +1203,10 @@ Why:
   placeholders. They must never be passed into MVCC filtering or returned for
   projected handle/version columns. Callers that use internal block handles for
   scan progress must disable pack clean read.
+- Synchronous Columnar FFI waits use `columnar_cancel` to interrupt async reads.
+  Tokens are Rust-owned and cloned into concurrent workers; scopes stay on their
+  entering thread. After cancellation drops a read future, discard the reader:
+  its cursor or pending materialization batch may be partially updated.
 
 Why:
 

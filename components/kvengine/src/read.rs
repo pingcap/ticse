@@ -44,6 +44,7 @@ use tokio::runtime::Handle;
 use txn_types::LockOrSharedLocks;
 
 use crate::{
+    columnar_cancel::{self, Cancellation},
     context::{IaCtx, SnapCtx},
     dfs::FileType,
     ia::types::FileSegmentIdent,
@@ -2851,8 +2852,9 @@ impl SnapAccessCore {
         // storage.
         let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
 
-        let row_iter =
-            runtime.block_on(self.new_table_iterator_async(WRITE_CF, false, false, None));
+        let row_iter = runtime.block_on(columnar_cancel::cancellable(
+            self.new_table_iterator_async(WRITE_CF, false, false, None),
+        ))?;
         let join = FtsJoinReader::new(
             cond,
             vec![row_iter],
@@ -3925,6 +3927,7 @@ impl CloudColumnarReaders {
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
+        Cancellation::current().check()?;
         // If there is only one table, we use sequential read.
         if !self.need_concurrency() {
             return self.sequential_read_block(read_limit);
@@ -3948,7 +3951,15 @@ impl CloudColumnarReaders {
         let Some(rx) = self.result_rx.as_ref() else {
             return Ok(0);
         };
-        match rx.recv() {
+        let cancellation = Cancellation::current();
+        let received = loop {
+            cancellation.check()?;
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) => continue,
+                result => break result,
+            }
+        };
+        match received {
             Ok(ReadResult::Block(block)) => {
                 let read_count = block.read_count;
                 self.current_block = Some(block);
@@ -3977,6 +3988,7 @@ impl CloudColumnarReaders {
         read_limit: usize,
         early_column_ids: &[i64],
     ) -> Result<Option<(u64, usize, i64)>> {
+        Cancellation::current().check()?;
         self.ensure_lm_single_table()?;
         if read_limit == 0 {
             return Ok(None);
@@ -4166,7 +4178,9 @@ impl CloudColumnarReaders {
             let runtime = self.runtime.clone();
             let shared_stats = Arc::clone(&shared_stats);
 
+            let cancellation = Cancellation::current();
             self.runtime.spawn_blocking(move || {
+                let _scope = cancellation.enter();
                 let send_finished = Self::worker_loop(
                     &runtime,
                     &queue_clone,
@@ -4208,6 +4222,9 @@ impl CloudColumnarReaders {
         shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
     ) -> bool {
         while let Some(table_ctx) = Self::pop_table(queue) {
+            if Cancellation::current().check().is_err() {
+                return false;
+            }
             if !Self::process_table(
                 runtime,
                 table_ctx,
@@ -4707,19 +4724,18 @@ impl CloudColumnarReader {
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
-            let (prefetch, prefetched_segments) = self
-                .runtime
-                .block_on(self.reader.prefetch_ia_remote_segments(
+            let (prefetch, prefetched_segments) = columnar_cancel::block_on(
+                &self.runtime,
+                self.reader.prefetch_ia_remote_segments(
                     &self.tag,
                     &ia_mgr,
                     self.keyspace_id,
                     Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
-                ))
-                .map_err(|e| {
-                    crate::Error::Other(
-                        format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
-                    )
-                })?;
+                ),
+            )
+            .map_err(|e| {
+                crate::Error::Other(format!("prefetch_ia_remote_segments failed: {:?}", e).into())
+            })?;
             self.prefetched_segments = prefetched_segments;
             let prefetch_elapsed = start.saturating_elapsed();
             self.runtime_stats.prefetch_ns = self
@@ -4732,7 +4748,7 @@ impl CloudColumnarReader {
             }
         }
         let rt = self.runtime.clone();
-        rt.block_on(self.update_range_handle())?;
+        columnar_cancel::block_on(&rt, self.update_range_handle())?;
         self.inited = true;
         let init_elapsed = init_start.saturating_elapsed();
         self.runtime_stats.init_reader_ns = self
@@ -4845,9 +4861,7 @@ impl CloudColumnarReader {
             .runtime_stats
             .total_segments
             .saturating_add(total_segments as u64);
-        self.runtime
-            .clone()
-            .block_on(self.update_hybrid_range_handle())?;
+        columnar_cancel::block_on(&self.runtime.clone(), self.update_hybrid_range_handle())?;
         self.hybrid_inited = true;
         Ok(true)
     }
@@ -4945,7 +4959,7 @@ impl CloudColumnarReader {
         self.block.reset();
         let start = Instant::now_coarse();
         let rt = self.runtime.clone();
-        let ret = rt.block_on(self.read_block_with_range(read_limit));
+        let ret = columnar_cancel::block_on(&rt, self.read_block_with_range(read_limit));
         let read_elapsed = start.saturating_elapsed();
         self.runtime_stats.read_block_ns = self
             .runtime_stats
@@ -4990,10 +5004,10 @@ impl CloudColumnarReader {
                     .collect(),
             );
             let start = Instant::now_coarse();
-            let row_count = self
-                .runtime
-                .clone()
-                .block_on(self.read_hybrid_batch_with_range(&mut batch, read_limit))?;
+            let row_count = columnar_cancel::block_on(
+                &self.runtime.clone(),
+                self.read_hybrid_batch_with_range(&mut batch, read_limit),
+            )?;
             self.runtime_stats.read_block_ns = self.runtime_stats.read_block_ns.saturating_add(
                 start
                     .saturating_elapsed()
@@ -5244,7 +5258,7 @@ impl CloudColumnarReader {
         };
         let schema = self.schema.clone();
         let key = self.lm_snap_access.encryption_key.clone();
-        let result = self.runtime.block_on(async {
+        let result = columnar_cancel::block_on(&self.runtime, async {
             stream::iter(specs.into_iter().map(|(id, idx)| {
                 let plan = &plan;
                 let schema = &schema;
@@ -5339,15 +5353,17 @@ impl CloudColumnarReader {
                         )
                     })?;
             let column_info = schema.find_column_by_id(column_id).unwrap();
-            let (column, late_stats) =
-                runtime.block_on(hybrid.materialize_selected_late_column(
+            let (column, late_stats) = columnar_cancel::block_on(
+                &runtime,
+                hybrid.materialize_selected_late_column(
                     materialization_plan,
                     late_column_idx,
                     column_id,
                     &schema,
                     &pending.l2_files,
                     encryption_key,
-                ))?;
+                ),
+            )?;
             self.runtime_stats.lm_late_packs_loaded = self
                 .runtime_stats
                 .lm_late_packs_loaded
