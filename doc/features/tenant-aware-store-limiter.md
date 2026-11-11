@@ -199,7 +199,7 @@ to successful local persistence. It also measures the age of an unfinished batch
 so that sustained stalls can be detected while completion samples are missing.
 The Store learns a latency baseline from healthy windows using the P95 of all
 ordinary batches and holds that baseline during pressure. Physical batch size is
-not a health signal: a healthy second with fewer than 64 completed ordinary
+not a health signal: a healthy second with fewer than 8 completed ordinary
 batches is merged with adjacent healthy seconds (at most 30) and sampled once.
 Selection backlog, busy fraction, memory, WAL and clock conditions still gate
 learning, and a bad or missing second breaks the merge. Multiple active tenants
@@ -321,7 +321,7 @@ counts source windows that passed the health gates, one per window and rule
 set, so `qualified / windows` is a source-window health rate; it is **not**
 the number of accepted learning samples. The effective rule learns from
 ordinary batches of healthy windows and uses their P95. If a healthy second
-has fewer than 64 completed ordinary batches, up to 30 consecutive healthy
+has fewer than 8 completed ordinary batches, up to 30 consecutive healthy
 seconds are merged and the merged histogram is sampled once; an unhealthy or
 missing window breaks the block. This removes physical batch size from the
 learning gate without averaging away a bad second.
@@ -329,7 +329,7 @@ learning gate without averaging away a bad second.
 `tikv_tenant_store_limiter_raft_io_shadow_baseline_samples_total` counts
 accepted learning samples (a merged block counts once), and
 `baseline_windows` on the state gauge is the number of accepted samples, not
-source seconds. A block that still has fewer than 64 batches after the maximum
+source seconds. A block that still has fewer than 8 batches after the maximum
 learning window is discarded and counted by
 `tikv_tenant_store_limiter_raft_io_shadow_baseline_block_discard_total{reason="insufficient_batches"}`;
 it is not a source-window gate rejection, and the decision is
