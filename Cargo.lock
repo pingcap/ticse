@@ -2397,7 +2397,6 @@ dependencies = [
  "toml",
  "tracker",
  "url",
- "uuid 0.8.2",
  "workspace-hack",
  "yatp",
 ]
