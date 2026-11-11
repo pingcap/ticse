@@ -80,6 +80,7 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
     let mut pack = PackContext::create_from_env(
         PackEnv {
             pd_client: offline_pd,
+            offline: true,
             dfs: content_dfs.clone(),
             tmpfs,
             work_path: work_dir.path().to_owned(),
