@@ -426,6 +426,13 @@ impl WitnessPressure {
                 || sample.available.is_some_and(|available| {
                     available <= cfg.witness_control_reserve.0.saturating_mul(2)
                 })
+                // The pressure level turns critical at the hard limit, so a
+                // witness whose disk is far from full would otherwise stay
+                // critical forever while refusing to truncate: keep growing
+                // the retained suffix, and loop through recovery handoffs.
+                || sample.usage.as_ref().is_some_and(|usage| {
+                    usage.bytes_after_checkpoint >= cfg.witness_log_retention_soft_limit.0
+                })
         })
     }
 

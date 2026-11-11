@@ -3,6 +3,7 @@
 use kvproto::raft_serverpb::{WitnessLogPressure, WitnessLogPressureLevel};
 
 use super::*;
+use crate::store::witness_pressure::{WitnessPressure, WitnessResourceSample};
 
 fn empty_witness_env() -> (PeerFsm, RaftContext, TempDir) {
     let (_initialized, context, directory) = build_witness_test_env(TestConfig::default());
@@ -519,4 +520,38 @@ fn test_witness_pressure_startup_checks_both_joint_voter_majorities() {
     witness.matched = committed;
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
     mark_shutdown();
+}
+
+#[test]
+fn test_checkpoint_gc_triggers_on_retained_bytes_with_free_disk() {
+    set_properties(Some(GroupProperties::default()));
+    let cfg = Config::default();
+    let mut pressure = WitnessPressure::default();
+    let (sample_id, received) = pressure.start_sample(std::time::Duration::ZERO).unwrap();
+
+    // The disk is almost empty and only one percent used, so the two original
+    // triggers stay false; the retained suffix itself must authorize reclaiming
+    // the checkpointed prefix, otherwise the witness grows without a bound.
+    let sample = |bytes_after_checkpoint| WitnessResourceSample {
+        usage: Some(rfengine::RetainedLogUsage {
+            bytes_after_checkpoint,
+            ..Default::default()
+        }),
+        available: Some(16 << 30),
+        used_percent: Some(1),
+    };
+    pressure.complete_sample(
+        sample_id,
+        received,
+        sample(cfg.witness_log_retention_soft_limit.0 / 2),
+    );
+    assert!(!pressure.should_gc_checkpointed_prefix(&cfg));
+
+    let (sample_id, received) = pressure.start_sample(std::time::Duration::ZERO).unwrap();
+    pressure.complete_sample(
+        sample_id,
+        received,
+        sample(cfg.witness_log_retention_soft_limit.0),
+    );
+    assert!(pressure.should_gc_checkpointed_prefix(&cfg));
 }
