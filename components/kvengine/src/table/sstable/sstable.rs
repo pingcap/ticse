@@ -604,6 +604,20 @@ impl SsTableCore {
         (self.index_cache_key(), CacheItem::Index(index))
     }
 
+    /// Checks warmup eligibility without initiating key resolution or KMS
+    /// retries.
+    pub(crate) fn warmup_encryption_key(&self) -> Result<Option<&EncryptionKey>> {
+        match &self.encryption_state {
+            EncryptionState::Disabled => Ok(None),
+            EncryptionState::Ready(key) if key.encryption_header() == self.encryption_ver => {
+                Ok(Some(key))
+            }
+            _ => Err(table::Error::EncryptionKeyUnavailable(
+                "warmup requires a ready key".to_owned(),
+            )),
+        }
+    }
+
     /// Pure, bounded decoding: a failed warmup never repairs or deletes files.
     pub(crate) fn warmup_decode_block(
         &self,
@@ -612,19 +626,7 @@ impl SsTableCore {
         offset: u32,
         decoded_len: usize,
     ) -> Result<Bytes> {
-        // Warmup must not initiate key resolution or KMS retries.
-        let encryption_key = match &self.encryption_state {
-            EncryptionState::Disabled => None,
-            EncryptionState::Ready(key) if key.encryption_header() == self.encryption_ver => {
-                Some(key)
-            }
-            _ => {
-                return Err(table::Error::EncryptionKeyUnavailable(
-                    "warmup requires a ready key".to_owned(),
-                ));
-            }
-        };
-        if let Some(encryption_key) = encryption_key {
+        if let Some(encryption_key) = self.warmup_encryption_key()? {
             let mut plaintext =
                 Vec::with_capacity(raw.len() + encryption_key.encryption_block_size());
             encryption_key

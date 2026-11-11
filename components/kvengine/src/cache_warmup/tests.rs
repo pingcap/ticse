@@ -154,6 +154,60 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
 }
 
 #[test]
+fn test_pending_key_warmup_skips_reads_and_startup_weight() {
+    let dir = TempDir::new().unwrap();
+    let key = MasterKey::new(&[7; 32])
+        .generate_encryption_key_v2()
+        .with_key_id(7)
+        .unwrap();
+    let path = table_file(&dir, NO_COMPRESSION, Some(key.clone()));
+    let (engine, table) = open_engine(&path, EncryptionState::Ready(key));
+    populate(&table);
+    let manifest = engine.capture_cache_warmup(&[1], &limits()).unwrap();
+    drop(table);
+    drop(engine);
+
+    // CMEK recovery opens tables Pending; warmup must not try to resolve keys.
+    let pending = EncryptionState::Pending {
+        keyspace_id: 42,
+        data_key_id: 7,
+        encryption_meta: Arc::new(kvenginepb::EncryptionMeta::default()),
+        key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+    };
+    let (engine, _) = open_engine(&path, pending);
+    engine
+        .startup_cache_warmup
+        .set(StartupWarmup {
+            started: Instant::now(),
+            timeout: STARTUP_TIMEOUT,
+            report: Arc::new(Mutex::new(WarmupReport {
+                worker_running: true,
+                ..Default::default()
+            })),
+        })
+        .ok()
+        .unwrap();
+    for startup in [false, true] {
+        let report = engine
+            .replay_cache_warmup_inner(manifest.clone(), WarmupMode::QuickCache, budget(), startup)
+            .unwrap();
+        assert_eq!(report.read_operations, 0);
+        assert_eq!(report.read_bytes, 0);
+        assert_eq!(report.planned_weight, 0);
+        assert_eq!(report.inserted_items, 0);
+        assert!(!report.worker_running);
+    }
+    assert!(engine.cache_warmup_ready());
+
+    // OS-only replay does not decode data and still works without a ready key.
+    let report = engine
+        .replay_cache_warmup(manifest.clone(), WarmupMode::OsOnly, budget())
+        .unwrap();
+    assert_eq!(report.read_bytes, manifest.capture.selected_read_bytes);
+    assert_eq!(report.completed_blocks as usize, manifest.records.len());
+}
+
+#[test]
 fn test_capture_limits_include_misses_and_records() {
     let dir = TempDir::new().unwrap();
     let path = table_file(&dir, NO_COMPRESSION, None);

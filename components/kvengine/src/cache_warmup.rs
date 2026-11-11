@@ -136,7 +136,7 @@ pub struct WarmupReport {
     pub budget_exhausted: bool,
     pub timed_out: bool,
     pub worker_running: bool,
-    /// Expected data-block cache weight after filtering obsolete references.
+    /// Expected data-block cache weight after filtering unusable references.
     pub planned_weight: u64,
     /// Successfully published or already resident data-block cache weight.
     pub warmed_weight: u64,
@@ -471,10 +471,12 @@ impl Engine {
         let (tx, rx) = mpsc::channel();
         let worker = move || {
             if startup {
-                // Compute the denominator from live references, without IO.
-                manifest
-                    .records
-                    .retain(|record| replay.resolve(&record.source).is_some());
+                // Count only live, decodable blocks, without IO or key resolution.
+                manifest.records.retain(|record| {
+                    replay
+                        .resolve(&record.source)
+                        .is_some_and(|table| table.warmup_encryption_key().is_ok())
+                });
                 replay.report.lock().planned_weight = manifest
                     .records
                     .iter()
@@ -649,6 +651,11 @@ impl Replay {
                 self.report.lock().stale_blocks += records.len() as u64;
                 continue;
             };
+            if matches!(self.mode, WarmupMode::QuickCache) && table.warmup_encryption_key().is_err()
+            {
+                self.report.lock().failed_blocks += records.len() as u64;
+                continue;
+            }
             let Some(file) = table.warmup_local_file() else {
                 self.report.lock().stale_blocks += records.len() as u64;
                 continue;
