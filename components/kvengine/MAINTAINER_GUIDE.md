@@ -682,11 +682,6 @@ Each SSTable contains:
 - `entries` and `tombs` properties describe only latest-version data-block
   entries; old-version data is accounted separately through `old_entries` and
   old data block bytes.
-- Upload format checks live beside the builders: `Builder::add`/`finish` check
-  before mutation, while txn upload callers use `TxnChunkBuilder::check_add_entry`
-  and `check_finish` before its infallible encoding APIs. Bounds include temporary
-  entry offsets, block addresses and cumulative section/footer offsets; full-key
-  and codec bounds may reject files that would fit only after compression.
 
 Why:
 
@@ -1479,6 +1474,10 @@ Invariants:
 - TxnFile is identified by (shard_id, shard_ver, start_ts).
 - Contains a list of TxnChunks, each with an index over key ranges.
 - TxnCtx records the key bounds and metadata used for reads.
+- Txn upload callers use `TxnChunkBuilder::check_add_entry` and `check_finish`
+  before its infallible encoding APIs. Bounds include temporary entry offsets,
+  block addresses and cumulative section/footer offsets, using full keys rather
+  than prefix-compression savings.
 
 ### 21.3 TxnChunkManager
 

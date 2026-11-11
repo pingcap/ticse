@@ -15,10 +15,7 @@ use crate::table::{
     BIT_HAS_OLD_VERSION, ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result,
     SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
     blobtable::BlobRef,
-    compression::{
-        lz4_compress_append, lz4_compress_bound_checked, zstd_compress_append,
-        zstd_compress_bound_checked,
-    },
+    compression::{lz4_compress_append, zstd_compress_append},
     format,
 };
 
@@ -315,69 +312,6 @@ impl Builder {
         buf.put_slice(val);
     }
 
-    /// Checks a wire entry's full encoded lengths before its payload is
-    /// buffered. `value_len` includes the value preamble and user metadata,
-    /// not just payload.
-    pub fn check_entry_size(key_len: usize, value_len: usize) -> Result<usize> {
-        u16::try_from(key_len).map_err(|_| Error::FormatLimitExceeded)?;
-        // Keep room for the old-version pointer that may be added later.
-        let entry_size = format::sum(&[2, key_len, value_len])?;
-        format::sum(&[entry_size, VALUE_VERSION_LEN])?;
-        Ok(entry_size)
-    }
-
-    /// Checks all section lengths and cumulative offsets before finalization.
-    /// Bounds ignore prefix savings and use codec output bounds: compression is
-    /// never required to make an otherwise unrepresentable file fit.
-    fn check_finish(&self, base_off: u32) -> Result<()> {
-        let (data, index) = self.block_builder.checked_section_sizes()?;
-        let (old_data, old_index) = self.old_builder.checked_section_sizes()?;
-        let filter = checked_filter_size(self.key_hashes.len())?;
-        let biggest_len = if self.block_builder.block.tmp_keys.length() > 0 {
-            self.block_builder.block.tmp_keys.get_last().len()
-        } else {
-            self.biggest.len()
-        };
-        // Include all optional scalar properties, even when absent. Property
-        // framing is u16 key length + key + u32 value length + value.
-        let scalar_properties = [
-            (PROP_KEY_MAX_TS, 8),
-            (PROP_KEY_MAX_LOCK_TS, 8),
-            (PROP_KEY_ENTRIES, 4),
-            (PROP_KEY_OLD_ENTRIES, 4),
-            (PROP_KEY_TOMBS, 4),
-            (PROP_KEY_KV_SIZE, 8),
-            (PROP_KEY_OLD_KV_SIZE, 8),
-            (PROP_KEY_OLD_BLOB_SIZE, 8),
-            (PROP_KEY_IN_USE_TOTAL_BLOB_SIZE, 8),
-            (PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE, 8),
-            (PROP_KEY_ENCRYPTION_VER, 4),
-            (PROP_KEY_SNAP_VERSION, 8),
-        ]
-        .iter()
-        .map(|(key, len)| 6 + key.len() + len)
-        .sum::<usize>();
-        let properties = format::sum(&[
-            4,
-            6 + PROP_KEY_SMALLEST.len(),
-            self.smallest.len(),
-            6 + PROP_KEY_BIGGEST.len(),
-            biggest_len,
-            scalar_properties,
-        ])?;
-        format::sum(&[
-            base_off as usize,
-            data,
-            old_data,
-            index,
-            old_index,
-            filter,
-            properties,
-            FOOTER_SIZE,
-        ])?;
-        Ok(())
-    }
-
     // Keys must be added in increasing order; otherwise, an out-of-order error will
     // be returned.
     pub fn add(
@@ -387,23 +321,9 @@ impl Builder {
         blob_ref: Option<BlobRef>,
     ) -> Result<()> {
         let key = inner_key.deref();
-        let encoded_size = if blob_ref.is_some() {
-            val.encoded_size_with_blob_ref()
-        } else {
-            val.encoded_size()
-        };
-        Self::check_entry_size(key.len(), encoded_size)?;
         let value_blob_ref = blob_ref.or_else(|| val.is_blob_ref().then(|| val.get_blob_ref()));
         match self.block_builder.last_key_order(key) {
             Some(Ordering::Equal) => {
-                self.old_builder
-                    .check_add_entry(key.len(), encoded_size, false)?;
-                // Updating the latest version adds a u64 pointer to its entry.
-                self.block_builder.checked_pending_size(
-                    self.block_builder.block.tmp_keys.length(),
-                    self.block_builder.block.kv_size,
-                )?;
-                format::sum(&[self.old_entries as usize, 1])?;
                 self.block_builder
                     .set_last_entry_old_ver_if_zero(val.version);
                 self.old_builder.add_entry(key, *val, blob_ref);
@@ -426,11 +346,6 @@ impl Builder {
                 ));
             }
             _ => {
-                let rotate = self.block_builder.need_finish_block(self.block_size);
-                self.block_builder
-                    .check_add_entry(key.len(), encoded_size, rotate)?;
-                self.old_builder.checked_section_sizes()?;
-                format::sum(&[self.key_hashes.len(), 1])?;
                 // Only try to finish block when the key is different than last.
                 if self.block_builder.need_finish_block(self.block_size) {
                     self.block_builder
@@ -520,7 +435,6 @@ impl Builder {
     }
 
     pub fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> Result<BuildResult> {
-        self.check_finish(base_off)?;
         if self.block_builder.block.kv_size > 0 {
             let last_key = self.block_builder.block.tmp_keys.get_last();
             self.biggest.extend_from_slice(last_key);
@@ -902,77 +816,6 @@ pub struct BlockBuilder {
 }
 
 impl BlockBuilder {
-    fn check_add_entry(&self, key_len: usize, value_len: usize, rotate: bool) -> Result<()> {
-        let entry_size = Builder::check_entry_size(key_len, value_len)?;
-        let (entries, kv_size, data_size) = if rotate {
-            let (data, _) = self.checked_section_sizes()?;
-            (1, entry_size, data)
-        } else {
-            self.block.tmp_keys.check_append(key_len)?;
-            self.block.tmp_vals.check_append(value_len)?;
-            (
-                format::sum(&[self.block.tmp_keys.length(), 1])?,
-                format::sum(&[self.block.kv_size, entry_size])?,
-                self.buf.len(),
-            )
-        };
-        format::sum(&[data_size, self.checked_pending_size(entries, kv_size)?])?;
-        let blocks = format::sum(&[self.block_addrs.len(), 1, usize::from(rotate)])?;
-        let keys = format::sum(&[
-            self.block_keys.data_len(),
-            key_len,
-            if rotate {
-                self.block.tmp_keys.get_entry(0).len()
-            } else {
-                0
-            },
-        ])?;
-        checked_index_size(blocks, keys)?;
-        Ok(())
-    }
-
-    fn checked_pending_size(&self, entries: usize, kv_size: usize) -> Result<usize> {
-        if entries == 0 {
-            return Ok(0);
-        }
-        // Full keys, offsets and a possible old-version pointer for every row.
-        let raw = format::sum(&[
-            10,
-            format::product(entries, 4 + VALUE_VERSION_LEN)?,
-            kv_size,
-        ])?;
-        let compressed = match self.compression_tp {
-            NO_COMPRESSION => raw,
-            LZ4_COMPRESSION => format::sum(&[
-                4,
-                lz4_compress_bound_checked(raw).map_err(|_| Error::FormatLimitExceeded)? as usize,
-            ])?,
-            ZSTD_COMPRESSION => {
-                zstd_compress_bound_checked(raw).map_err(|_| Error::FormatLimitExceeded)?
-            }
-            _ => return Err(Error::Other("unexpected compression type".into())),
-        };
-        format::sum(&[4, compressed])
-    }
-
-    fn checked_section_sizes(&self) -> Result<(usize, usize)> {
-        let pending = self.block.tmp_keys.length() > 0;
-        let data = format::sum(&[
-            self.buf.len(),
-            self.checked_pending_size(self.block.tmp_keys.length(), self.block.kv_size)?,
-        ])?;
-        let blocks = format::sum(&[self.block_addrs.len(), usize::from(pending)])?;
-        let keys = format::sum(&[
-            self.block_keys.data_len(),
-            if pending {
-                self.block.tmp_keys.get_entry(0).len()
-            } else {
-                0
-            },
-        ])?;
-        Ok((data, checked_index_size(blocks, keys)?))
-    }
-
     pub fn get_buf(&self) -> &Vec<u8> {
         &self.buf
     }
@@ -1051,7 +894,6 @@ impl BlockBuilder {
     // Note: on error, the buffer content is unspecified/invalid.
     // Callers must reset (or drop) the builder before reusing it.
     pub fn finish_block(&mut self, sst_fid: u64, checksum_tp: ChecksumType) -> Result<()> {
-        self.checked_section_sizes()?;
         self.block_keys.append(self.block.tmp_keys.get_entry(0));
         self.block_addrs
             .push(BlockAddress::new(sst_fid, self.buf.len() as u32));
@@ -1174,18 +1016,6 @@ impl BlockBuilder {
     }
 }
 
-fn checked_index_size(blocks: usize, key_bytes: usize) -> Result<usize> {
-    // checksum, format, count, offsets, addresses, prefix length, key length.
-    format::sum(&[18, format::product(blocks, 4 + BLOCK_ADDR_SIZE)?, key_bytes])
-}
-
-fn checked_filter_size(entries: usize) -> Result<usize> {
-    // xorf 96518a2: size_factor <= 6 for n >= 2; segment length <= 262144.
-    // Rounding uses at most three extra segments; serialization adds 20 bytes,
-    // and the SST aux section adds another 12. Also bounds xorf's u32 math.
-    format::sum(&[format::product(entries, 6)?, 3 * 262144, 32])
-}
-
 #[derive(Default, Clone, Copy, Debug)]
 pub struct BlockAddress {
     pub origin_fid: u64,
@@ -1245,141 +1075,6 @@ mod tests {
         BIT_BLOB_REF,
         sstable::{BlockCache, BlockCacheType, SsTable},
     };
-
-    #[test]
-    fn test_sst_format_boundaries() {
-        let max = u32::MAX as usize;
-        Builder::check_entry_size(65535, 10).unwrap();
-        Builder::check_entry_size(65536, 10).unwrap_err();
-        Builder::check_entry_size(1, max).unwrap_err();
-        Builder::check_entry_size(1, usize::MAX).unwrap_err();
-        assert_eq!(checked_index_size(0, max - 18).unwrap(), max);
-        checked_index_size(0, max - 17).unwrap_err();
-        checked_index_size(max, 0).unwrap_err();
-        let block = BlockBuilder::default();
-        assert_eq!(block.checked_pending_size(1, max - 26).unwrap(), max);
-        block.checked_pending_size(1, max - 25).unwrap_err();
-        block.checked_pending_size(max, 0).unwrap_err();
-        block.checked_pending_size(usize::MAX, 0).unwrap_err();
-        let lz4 = BlockBuilder {
-            compression_tp: LZ4_COMPRESSION,
-            ..Default::default()
-        };
-        lz4.checked_pending_size(1, i32::MAX as usize).unwrap_err();
-        let zstd = BlockBuilder {
-            compression_tp: ZSTD_COMPRESSION,
-            ..Default::default()
-        };
-        zstd.checked_pending_size(1, max - 26).unwrap_err();
-    }
-
-    #[test]
-    fn test_sst_format_rejection_precedes_mutation() {
-        let mut builder = Builder::new(1, usize::MAX, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
-        let value = Value::new_with_version(b"val", 1);
-        builder
-            .add(InnerKey::from_inner_buf(b"a"), &value, None)
-            .unwrap();
-        builder.block_builder.block.kv_size = u32::MAX as usize;
-        assert!(matches!(
-            builder.add(InnerKey::from_inner_buf(b"b"), &value, None),
-            Err(Error::FormatLimitExceeded)
-        ));
-        assert_eq!(builder.block_builder.block.tmp_keys.length(), 1);
-        assert_eq!(builder.key_hashes.len(), 1);
-        let mut output = vec![42];
-        assert!(matches!(
-            builder.finish(0, &mut output),
-            Err(Error::FormatLimitExceeded)
-        ));
-        assert_eq!(output, [42]);
-        assert!(builder.block_builder.block_addrs.is_empty());
-        assert!(matches!(
-            builder.block_builder.finish_block(1, ChecksumType::Crc32),
-            Err(Error::FormatLimitExceeded)
-        ));
-        assert!(builder.block_builder.block_addrs.is_empty());
-        assert!(builder.block_builder.buf.is_empty());
-    }
-
-    #[test]
-    fn test_sst_old_entry_format_rejection_preserves_latest_metadata() {
-        let mut builder = Builder::new(1, usize::MAX, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
-        builder
-            .add(
-                InnerKey::from_inner_buf(b"a"),
-                &Value::new_with_version(b"v", 2),
-                None,
-            )
-            .unwrap();
-        builder.old_builder.block.kv_size = u32::MAX as usize;
-        assert!(matches!(
-            builder.add(
-                InnerKey::from_inner_buf(b"a"),
-                &Value::new_with_version(b"v", 1),
-                None
-            ),
-            Err(Error::FormatLimitExceeded)
-        ));
-        assert_eq!(builder.block_builder.block.old_vers, [0]);
-        assert_eq!(builder.old_builder.block.tmp_keys.length(), 0);
-        assert_eq!(builder.old_entries, 0);
-    }
-
-    #[test]
-    fn test_sst_cumulative_offsets_include_base_and_metadata() {
-        let mut builder = Builder::new(1, 65536, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
-        builder
-            .add(
-                InnerKey::from_inner_buf(b"a"),
-                &Value::new_with_version(b"v", 1),
-                None,
-            )
-            .unwrap();
-        builder.check_finish(0).unwrap();
-        // Each section fits by itself, but their sum with the base does not.
-        assert!(matches!(
-            builder.check_finish(u32::MAX - 1),
-            Err(Error::FormatLimitExceeded)
-        ));
-        let mut output = vec![];
-        assert!(matches!(
-            builder.finish(u32::MAX - 1, &mut output),
-            Err(Error::FormatLimitExceeded)
-        ));
-        assert!(output.is_empty());
-        assert!(builder.block_builder.block_addrs.is_empty());
-    }
-
-    #[test]
-    fn test_sst_codec_and_filter_format_bounds_cover_outputs() {
-        for compression in [NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION] {
-            let mut block = BlockBuilder {
-                compression_tp: compression,
-                compression_lvl: 3,
-                ..Default::default()
-            };
-            for i in 0..100u32 {
-                let key = i.to_be_bytes();
-                let value = Value::new_with_version(&key, 1);
-                block
-                    .check_add_entry(key.len(), value.encoded_size(), false)
-                    .unwrap();
-                block.add_entry(&key, value, None);
-            }
-            let (data_bound, index_bound) = block.checked_section_sizes().unwrap();
-            block.finish_block(1, ChecksumType::Crc32).unwrap();
-            assert!(block.buf.len() <= data_bound);
-            block.build_index(0, ChecksumType::Crc32);
-            assert!(block.buf.len() <= index_bound);
-        }
-        for count in (0..128).chain([1000, 10000]) {
-            let hashes: Vec<u64> = (0..count as u64).collect();
-            if let Ok(filter) = BinaryFuse8::try_from(&hashes) {
-                assert!(12 + filter.to_vec().len() <= checked_filter_size(count).unwrap());
-            }
-        }
-    }
 
     #[test]
     fn test_entry_slice() {

@@ -32,11 +32,7 @@ use tikv_util::info;
 use tokio::sync::Mutex;
 use url::form_urlencoded;
 
-use crate::{
-    common::{make_response, reject_upload},
-    encryption,
-    worker_limiter::WorkerLimiter,
-};
+use crate::{common::make_response, encryption, worker_limiter::WorkerLimiter};
 
 /// Handle the /write_sst HTTP endpoint for chunked SST file writing and
 /// building. TiDB calls this API to write kv pairs, returns the SST filename in
@@ -118,7 +114,7 @@ pub async fn handle_write_sst(
         let mut builder: Option<Builder> = None;
         let mut keyspace_id: Option<u32> = None;
         let mut entries = 0;
-        let mut uncompressed_size = 0usize;
+        let mut uncompressed_size = 0;
         let um = UserMeta::new(commit_ts, commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
         let base_val_len = val_buf.len();
@@ -129,11 +125,7 @@ pub async fn handle_write_sst(
         while let Some(chunk) = stream.next().await {
             // On client side, The chunk maybe truncated by the network layer, so chunk
             // could be incomplete. Stack the incomplete chunk to the buffer.
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(e) => return Ok(reject_upload("write_sst", "malformed_input", e.to_string())),
-            };
-            buffer.extend_from_slice(&chunk);
+            buffer.extend_from_slice(&chunk?);
 
             // parse chunk: key_len(2), key, val_len(4), value
             loop {
@@ -148,36 +140,22 @@ pub async fn handle_write_sst(
                 }
                 let key = &buffer[2..2 + key_len];
                 let val_len = (&buffer[2 + key_len..2 + key_len + 4]).get_u32_le() as usize;
-                let total_len = match checked_entry_lengths(key_len, val_len, base_val_len) {
-                    Ok(total_len) => total_len,
-                    Err(e) => return Ok(reject_upload("write_sst", "format_limit", e.to_string())),
-                };
+                let total_len = 2 + key_len + 4 + val_len;
                 if buffer.len() < total_len {
                     break;
                 }
                 let val_start = 2 + key_len + 4;
                 let val = &buffer[val_start..val_start + val_len];
 
-                uncompressed_size =
-                    match uncompressed_size.checked_add(key_len + base_val_len + val_len) {
-                        Some(size) => size,
-                        None => {
-                            return Ok(reject_upload(
-                                "write_sst",
-                                "format_limit",
-                                "uncompressed size overflow",
-                            ));
-                        }
-                    };
+                uncompressed_size += key_len + base_val_len + val_len;
                 val_buf.resize(base_val_len, 0);
                 val_buf.extend_from_slice(val);
 
                 let current_keyspace_id = match ApiV2::get_u32_keyspace_id_by_key(key) {
                     Some(id) => id,
                     None => {
-                        return Ok(reject_upload(
-                            "write_sst",
-                            "malformed_input",
+                        return Ok(make_response(
+                            StatusCode::BAD_REQUEST,
                             "missing keyspace_id in key".to_string(),
                         ));
                     }
@@ -187,9 +165,8 @@ pub async fn handle_write_sst(
                     None => keyspace_id = Some(current_keyspace_id),
                     Some(id) if id == current_keyspace_id => {}
                     Some(id) => {
-                        return Ok(reject_upload(
-                            "write_sst",
-                            "malformed_input",
+                        return Ok(make_response(
+                            StatusCode::BAD_REQUEST,
                             format!(
                                 "multiple keyspace_id in one request is not allowed: first={}, current={}",
                                 id, current_keyspace_id
@@ -233,14 +210,8 @@ pub async fn handle_write_sst(
                 let inner_key = InnerKey::from_outer_key(key);
                 let builder = builder.as_mut().unwrap();
                 if let Err(e) = builder.add(inner_key, &Value::decode(&val_buf), None) {
-                    let reason = if matches!(e, kvengine::table::Error::FormatLimitExceeded) {
-                        "format_limit"
-                    } else {
-                        "malformed_input"
-                    };
-                    return Ok(reject_upload(
-                        "write_sst",
-                        reason,
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
                         format!("failed to add entry: {}", e),
                     ));
                 }
@@ -252,17 +223,15 @@ pub async fn handle_write_sst(
         if !buffer.is_empty() {
             // If there are remaining bytes in the buffer, we need to handle them.
             // This could be a partial entry or an error.
-            return Ok(reject_upload(
-                "write_sst",
-                "malformed_input",
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
                 "incomplete chunk".to_string(),
             ));
         }
 
         if entries == 0 {
-            return Ok(reject_upload(
-                "write_sst",
-                "malformed_input",
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
                 "empty chunk".to_string(),
             ));
         }
@@ -270,13 +239,6 @@ pub async fn handle_write_sst(
         let mut buf = vec![];
         let res = match builder.finish(0, &mut buf) {
             Ok(res) => res,
-            Err(kvengine::table::Error::FormatLimitExceeded) => {
-                return Ok(reject_upload(
-                    "write_sst",
-                    "format_limit",
-                    "SST exceeds file-format limits",
-                ));
-            }
             Err(e) => {
                 return Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -320,21 +282,6 @@ pub async fn handle_write_sst(
     }
 }
 
-fn checked_entry_lengths(
-    key_len: usize,
-    val_len: usize,
-    metadata_len: usize,
-) -> kvengine::table::Result<usize> {
-    let encoded_val_len = val_len
-        .checked_add(metadata_len)
-        .ok_or(kvengine::table::Error::FormatLimitExceeded)?;
-    Builder::check_entry_size(key_len, encoded_val_len)?;
-    key_len
-        .checked_add(6)
-        .and_then(|len| len.checked_add(val_len))
-        .ok_or(kvengine::table::Error::FormatLimitExceeded)
-}
-
 /// Manages SST file writing sessions, including file ID allocation.
 pub struct WriteSstManager {
     id_allocator: Arc<dyn kvengine::IdAllocator>,
@@ -370,20 +317,5 @@ impl WriteSstManager {
         let ids = self.id_allocator.alloc_id_async(count).await?;
         cached_file_ids.extend(ids);
         Ok(cached_file_ids.pop().unwrap())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sst_wire_value_metadata_and_arithmetic_bounds() {
-        let meta_len = Value::encode_buf(0, &UserMeta::new(1, 1).to_array(), 1, &[]).len();
-        assert_eq!(checked_entry_lengths(5, 3, meta_len).unwrap(), 14);
-        // The wire u32 is representable; the encoded value and entry are not.
-        checked_entry_lengths(5, u32::MAX as usize - meta_len + 1, meta_len).unwrap_err();
-        checked_entry_lengths(5, usize::MAX, meta_len).unwrap_err();
-        checked_entry_lengths(usize::MAX, 0, meta_len).unwrap_err();
     }
 }

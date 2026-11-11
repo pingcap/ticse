@@ -904,11 +904,11 @@ Reasoning:
 - After CRC verification, txn fields are decoded with checked slices; truncated
   fields, unsupported operations/actions and descending inner keys return `400`
   without publishing a file. Sorted keys are required by block prefix encoding.
-- Upload builders check format bounds before mutation/finalization. Txn addresses
-  are u16; file offsets and SST entry/block/index lengths are u32. SST bounds use
-  full keys and codec output bounds, not hoped-for compression savings. These
-  limits are independent of memory admission; upload payload memory is not
-  charged to the shared limiter. Rejections are counted by endpoint and bounded
+- Txn uploads check format bounds before mutation/finalization. Txn addresses
+  are u16; file offsets and section lengths are u32. Bounds use full keys rather
+  than prefix-compression savings. These limits are independent of memory
+  admission; upload payload memory is not charged to the shared limiter.
+  Rejections are counted by endpoint and bounded
   `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
   txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 
