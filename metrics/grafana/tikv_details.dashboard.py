@@ -259,6 +259,16 @@ def Templates() -> Templating:
                 multi=True,
                 include_all=True,
             ),
+            template(
+                name="tenant_store_keyspace",
+                type="query",
+                query='label_values({__name__=~"tikv_tenant_store_limiter_bytes_total|tikv_tenant_store_limiter_keyspace_state", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster", instance=~"${instance:regex}"}, keyspace)',
+                data_source=DATASOURCE,
+                hide=SHOW,
+                multi=True,
+                include_all=True,
+                all_value=".*",
+            ),
         ]
     )
 
@@ -3642,6 +3652,346 @@ def FlowControl() -> RowPanel:
                 title="Throttle duration",
                 metric="tikv_scheduler_throttle_duration_seconds_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
+def TenantStoreLimiter() -> RowPanel:
+    layout = Layout(title="Tenant-aware Store Limiter")
+    prefix = "tikv_tenant_store_limiter_"
+    instance = ['instance=~"${instance:regex}"']
+    keyspace = instance + ['keyspace=~"${tenant_store_keyspace:regex}"']
+    tenant_labels = ["instance", "keyspace"]
+    tenant_legend = "{{instance}} / {{keyspace}}"
+    policy_note = "Policy gauges can retain their last values in Legacy mode. "
+    tenant_note = "Unlisted keyspaces share the 'other' label. "
+    allowlist_note = (
+        "Requires storage.flow-control.tenant-aware-metrics-keyspaces. "
+        "Only explicitly allowlisted keyspaces have policy gauges. "
+    )
+
+    def panel(title, description, unit, targets):
+        return graph_panel(
+            title=title,
+            description=description,
+            yaxes=yaxes(left_format=unit),
+            targets=targets,
+            null_point_mode=NULL_AS_NULL,
+        )
+
+    def state(fields, family="state", tenant=False):
+        return expr_max(
+            prefix + family,
+            label_selectors=(keyspace if tenant else instance) + [f'field=~"{fields}"'],
+            by_labels=(tenant_labels if tenant else ["instance"]) + ["field"],
+            skip_default_instance=True,
+        )
+
+    def rate(family, selectors, labels):
+        return expr_sum_rate(
+            prefix + family,
+            label_selectors=selectors,
+            by_labels=labels,
+            skip_default_instance=True,
+        )
+
+    def write_bytes(tenant=False):
+        labels = tenant_labels if tenant else ["instance"]
+        return rate(
+            "bytes_total",
+            (keyspace if tenant else instance) + ['event=~"offered|granted|completed"'],
+            labels + ["event"],
+        )
+
+    wal_available = expr_operator(
+        expr_max(
+            prefix + "state",
+            label_selectors=instance + ['field="wal_source_available"'],
+            skip_default_instance=True,
+        ),
+        "==",
+        "1",
+    )
+
+    layout.row(
+        [
+            panel(
+                "Store Admission State",
+                policy_note
+                + "Managed is 1 when the managed ledger owns accounting. Observe uses "
+                "the legacy ledger. Transition indicates a handoff. Emergency means "
+                "currently unsafe pressure, while global fallback includes the recovery hold. "
+                "Raft IO binding indicates the applied cap is limiting the Store budget. "
+                "The active pressure reason is shown at 1.",
+                UNITS.SHORT,
+                [
+                    target(
+                        state(
+                            "managed|transition|global_fallback|emergency_active|"
+                            "raft_io_rate_control_enabled|raft_io_rate_binding"
+                        )
+                    ),
+                    target(
+                        expr_operator(
+                            expr_max(
+                                prefix + "pressure",
+                                label_selectors=instance,
+                                by_labels=["instance", "reason"],
+                                skip_default_instance=True,
+                            ),
+                            "==",
+                            "1",
+                        ),
+                        legend_format="{{instance}} / {{reason}}",
+                    ),
+                ],
+            ),
+            panel(
+                "Store Admission Budget",
+                policy_note
+                + "The effective budget (total) combines the memory-derived budget and "
+                "any applied Raft IO cap. StoreLimiter memory feedback is the original "
+                "StoreLimiter rate before tenant memory-growth and Raft IO limits. The "
+                "Raft IO candidate comes from the observer and can change while feedback "
+                "is off. The applied cap shows the value used by admission. Estimated "
+                "bypass demand and the limited rate share a finite budget. Unbounded "
+                "rates are omitted.",
+                UNITS.BYTES_SEC_IEC,
+                [
+                    target(
+                        expr_operator(state("source_rate_bytes"), "<", "+Inf"),
+                        legend_format="{{instance}} / StoreLimiter memory feedback",
+                    ),
+                    target(
+                        expr_operator(state("raft_io_rate_limit_bytes"), "<", "+Inf"),
+                        legend_format="{{instance}} / Raft IO applied cap",
+                    ),
+                    target(
+                        expr_operator(
+                            state(
+                                "candidate_rate_bytes_per_sec",
+                                family="raft_io_shadow_state",
+                            ),
+                            "<",
+                            "+Inf",
+                        ),
+                        legend_format="{{instance}} / Raft IO candidate cap",
+                    ),
+                    target(
+                        expr_operator(
+                            state(
+                                "growth_rate_limit_bytes|total_rate_bytes|"
+                                "bypass_rate_bytes|limited_rate_bytes"
+                            ),
+                            "<",
+                            "+Inf",
+                        ),
+                        legend_format="{{instance}} / {{field}}",
+                    ),
+                ],
+            ),
+            panel(
+                "Store Write Byte Rates",
+                "Prepared bytes offered to admission, granted permission, or confirmed "
+                "successful at completion. Aggregates all keyspaces on each Store. "
+                "Grants are counted at the admission boundary.",
+                UNITS.BYTES_SEC_IEC,
+                [target(write_bytes())],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Store Memtable Pressure",
+                policy_note
+                + "Observed live memtable bytes and Store soft/hard limits.",
+                UNITS.BYTES_IEC,
+                [target(state("memtable_bytes|soft_bytes|hard_bytes"))],
+            ),
+            panel(
+                "Pressure Signal Age and Fallback Hold",
+                policy_note
+                + "A memtable signal older than 3 seconds triggers conservative admission. "
+                "Fallback hold shows time remaining in the protection window.",
+                UNITS.SECONDS,
+                [target(state("signal_age_seconds|fallback_hold_seconds"))],
+            ),
+            panel(
+                "Store Queued and Outstanding Bytes",
+                policy_note
+                + "Prepared bytes in the managed queue, issued managed receipts, or "
+                "requests waiting for a ledger handoff. Negative bucket balance is debt.",
+                UNITS.BYTES_IEC,
+                [
+                    target(
+                        state(
+                            "pending_bytes|inflight_bytes|transition_bytes|"
+                            "balance_bytes|bucket_capacity_bytes"
+                        )
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Keyspace Write Byte Rates",
+                tenant_note
+                + "Prepared bytes offered, granted, and completed for the selected "
+                "Store Limiter Keyspace values.",
+                UNITS.BYTES_SEC_IEC,
+                [target(write_bytes(tenant=True))],
+            ),
+            panel(
+                "Keyspace Oldest Pending Request",
+                allowlist_note
+                + policy_note
+                + "Age of the FIFO head for each keyspace. An empty queue reports zero.",
+                UNITS.SECONDS,
+                [
+                    target(
+                        state(
+                            "oldest_pending_age_seconds",
+                            family="keyspace_state",
+                            tenant=True,
+                        ),
+                        legend_format=tenant_legend,
+                    )
+                ],
+            ),
+            panel(
+                "Keyspace Granted Acquisition P99",
+                tenant_note
+                + "Time to acquire write permission for granted requests, including "
+                "Region eligibility, Store admission, and ledger handoff.",
+                UNITS.SECONDS,
+                [
+                    target(
+                        expr_histogram_quantile(
+                            0.99,
+                            prefix + "acquire_seconds",
+                            label_selectors=keyspace + ['outcome="granted"'],
+                            by_labels=tenant_labels,
+                            skip_default_instance=True,
+                        ),
+                        legend_format=tenant_legend,
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Keyspace Acquisition Outcomes",
+                tenant_note
+                + "Acquisition attempts per second by outcome. Full indicates a "
+                "queue limit. Deadline and cancelled include waits for Region "
+                "eligibility or ledger handoff.",
+                UNITS.OPS_PER_SEC,
+                [
+                    target(
+                        rate(
+                            "acquire_seconds_count",
+                            keyspace,
+                            tenant_labels + ["outcome"],
+                        )
+                    )
+                ],
+            ),
+            panel(
+                "Keyspace Limiting and Exit State",
+                allowlist_note
+                + policy_note
+                + "Shows the active state for each tracked keyspace, including "
+                "bypass, exit trial, or the reason it remains limited.",
+                UNITS.SHORT,
+                [
+                    target(
+                        expr_operator(
+                            expr_max(
+                                prefix + "exit_state",
+                                label_selectors=keyspace,
+                                by_labels=tenant_labels + ["state"],
+                                skip_default_instance=True,
+                            ),
+                            "==",
+                            "1",
+                        ),
+                        legend_format=tenant_legend + " / {{state}}",
+                    )
+                ],
+            ),
+            panel(
+                "Store Control Events",
+                "Mode and configuration changes, pressure reason changes, queued "
+                "cancellations, and writes with unknown completion.",
+                UNITS.OPS_PER_SEC,
+                [target(rate("events_total", instance, ["instance", "event"]))],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Raft IO Batch Latency",
+                "Requires the Raft IO batch observer. Shows local physical batch "
+                "P95, learned pressure and recovery thresholds, and age of the current "
+                "unfinished batch. Closed-window P95 updates on valid enforce windows. "
+                "Thresholds are zero until a baseline is learned.",
+                UNITS.SECONDS,
+                [
+                    target(
+                        state(
+                            "window_p95_seconds|inflight_age_seconds|"
+                            "baseline_seconds|high_seconds|low_seconds",
+                            family="raft_io_shadow_state",
+                        )
+                    )
+                ],
+            ),
+            panel(
+                "Raft IO Feedback Decisions",
+                "Candidate cuts, probes, rollbacks, releases, and key blockers. "
+                "Candidate decisions can occur with Raft IO rate control off. "
+                "See Store Admission Budget for the applied cap.",
+                UNITS.OPS_PER_SEC,
+                [
+                    target(
+                        rate(
+                            "raft_io_shadow_decisions_total",
+                            instance
+                            + [
+                                'decision=~"would_cut|would_probe|would_rollback|'
+                                "would_release|wal_learning_blocked|wal_recovery_blocked|"
+                                'memory_protection|missing_window|baseline_ready"'
+                            ],
+                            ["instance", "decision"],
+                        )
+                    )
+                ],
+            ),
+            panel(
+                "WAL Reuse Headroom",
+                policy_note
+                + "Reusable slots and effective ring length from the local WAL source. "
+                "At least three reusable slots for five seconds satisfies the WAL "
+                "eligibility check for a higher-budget probe.",
+                UNITS.SHORT,
+                [
+                    target(
+                        expr_operator(
+                            state("wal_reuse_headroom|wal_ring_len"),
+                            "and on(instance)",
+                            wal_available,
+                        ),
+                        legend_format="{{instance}} / {{field}}",
+                    )
+                ],
             ),
         ]
     )
@@ -10172,6 +10522,7 @@ dashboard = Dashboard(
         StatusServer(),
         Encryption(),
         TTL(),
+        TenantStoreLimiter(),
     ],
     # Set 14 or larger to support shared crosshair or shared tooltip.
     # See https://github.com/grafana/grafana/blob/v10.2.2/public/app/features/dashboard/state/DashboardMigrator.ts#L443-L445
