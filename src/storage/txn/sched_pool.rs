@@ -26,9 +26,10 @@ use tikv_util::{
     sys::{SysQuota, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     yatp_pool::{
-        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceTaskObserver,
-        PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue,
-        YatpPoolBuilder,
+        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceMetricsKeyResolver,
+        KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle,
+        ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        keyspace_metrics_key_resolver,
     },
 };
 use tracker::TrackedFuture;
@@ -67,7 +68,7 @@ pub enum SchedPool {
         pool: FuturePool,
         fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fairness_config: SchedulerKeyspaceFairnessConfig,
-        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        keyspace_metrics: Option<(Arc<KeyspaceMetrics>, KeyspaceMetricsKeyResolver)>,
     },
     Tokio {
         handle: ScalableTokioHandle,
@@ -95,9 +96,11 @@ impl<F: Future> Future for ObserveSchedFuture<F> {
         if let Some(metrics) = this.metrics.as_mut() {
             metrics.on_poll_start();
         }
-        if let Some(recorder) = this.recorder.as_ref() {
-            recorder.precharge();
-        }
+        // Charge this poll to the group its dispatch popped the task from.
+        let charge = this
+            .recorder
+            .as_ref()
+            .map(KeyspaceFairnessRecorder::precharge);
         // Observability alone must not enable cooperative checkpoints. Zero
         // retains the write pool's queue-only fairness policy.
         let guard = this
@@ -110,8 +113,8 @@ impl<F: Future> Future for ObserveSchedFuture<F> {
         drop(guard);
         let cpu_time = cpu_start.elapsed();
         let wall_time = wall_start.elapsed();
-        if let Some(recorder) = this.recorder.as_ref() {
-            recorder.observe_poll(cpu_time, wall_time);
+        if let Some(charge) = charge {
+            charge.complete(cpu_time, wall_time);
         }
         if let Some(metrics) = this.metrics.as_mut() {
             metrics.on_poll_end(cpu_time, wall_time, result.is_ready());
@@ -187,7 +190,12 @@ impl SchedPool {
         let (pool, fair_queue) = if fairness_config.enabled {
             // Writes use their own ledger without the read pool's CPU gate or
             // per-keyspace task cap. Internal force_spawn must remain accepted.
-            let (pool, queue) = builder.build_keyspace_fair_pool(None);
+            // Yielded commands retain latches. Do not demote them behind newer
+            // commands in the same keyspace based on accumulated running time.
+            let (pool, queue) = builder
+                .keyspace_queue_policy(KeyspaceQueuePolicy::Fifo)
+                .max_active_keyspaces(fairness_config.max_active_keyspaces)
+                .build_keyspace_fair_pool(None);
             (
                 FuturePool::from_pool(pool, name_prefix, pool_size, usize::MAX),
                 Some(queue),
@@ -195,6 +203,8 @@ impl SchedPool {
         } else {
             (builder.build_future_pool(), None)
         };
+        let keyspace_metrics = keyspace_metrics
+            .map(|metrics| (metrics, keyspace_metrics_key_resolver(fair_queue.clone())));
         SchedPool::Yatp {
             pool,
             fair_queue,
@@ -250,10 +260,9 @@ impl SchedPool {
             .build()
             .unwrap();
 
-        let scalable_runtime =
-            ScalableTokioRuntime::new_with_before_pause(runtime, max_pool_size, pool_size, || {
-                flush_sched_ticker();
-            });
+        let scalable_runtime = ScalableTokioRuntime::new(runtime, max_pool_size, pool_size, || {
+            flush_sched_ticker();
+        });
         let handle = scalable_runtime.handle().unwrap();
         // Create TaskMonitor for schedule wait time metrics
         let task_monitor = tokio_metrics::TaskMonitor::new();
@@ -291,7 +300,7 @@ impl SchedPool {
     pub fn spawn<F>(
         &self,
         future: F,
-        priority: CommandPri,
+        _priority: CommandPri,
         keyspace_id: u32,
         task_id: u64,
     ) -> Result<(), yatp_pool::Full>
@@ -318,15 +327,15 @@ impl SchedPool {
                 if fair_queue.is_none() && keyspace_metrics.is_none() {
                     return pool.spawn(tracked_future);
                 }
-                let metrics = keyspace_metrics.as_ref().map(|metrics| {
+                let metrics = keyspace_metrics.as_ref().map(|(metrics, resolve_key)| {
                     metrics.clear_inactive_keyspace_metrics_if_needed();
-                    KeyspaceTaskObserver::new(metrics.get_keyspace_metrics(keyspace_id))
+                    KeyspaceTaskObserver::new(metrics.clone(), keyspace_id, resolve_key.clone())
                 });
                 let recorder = fair_queue.as_ref().map(|queue| {
                     queue.maintain_queue_if_needed();
                     KeyspaceFairnessRecorder::new(
                         keyspace_id,
-                        queue.get_fairness_recorder(),
+                        queue.get_fairness_ledger(),
                         fairness_config.use_wall_time,
                         fairness_config.slice_precharge_us,
                         Duration::from_micros(fairness_config.max_time_slice_us),
@@ -340,14 +349,10 @@ impl SchedPool {
                 if fair_queue.is_none() {
                     return pool.spawn(future);
                 }
-                // Priority orders tasks within the selected tenant. It does
-                // not bypass the outer keyspace virtual-time ordering.
-                let fixed_level = match priority {
-                    CommandPri::High => Some(0),
-                    CommandPri::Normal => None,
-                    CommandPri::Low => Some(2),
-                };
-                let mut extras = Extras::new_multilevel(task_id, fixed_level);
+                // The custom YATP runner needs per-task timing from these
+                // extras. FIFO preserves the command ID without using levels
+                // or attaching accumulated execution history.
+                let mut extras = Extras::new_multilevel(task_id, None);
                 yatp_pool::set_task_meta(
                     &mut extras,
                     &TaskMetadata {
@@ -474,7 +479,15 @@ mod tests {
     use engine_traits::CF_LOCK;
     use futures::{channel::oneshot, future::poll_fn, task::noop_waker};
     use raftstore::store::ReadStats;
-    use tikv_util::{fairness::FairnessRecorder, task_reschedule::is_reschedule_context_active};
+    use tikv_util::{
+        fairness::FairnessRecorder,
+        task_reschedule::is_reschedule_context_active,
+        yatp_pool::{KeyspaceFairnessLedger, KeyspaceGroupKey},
+    };
+    use yatp::{
+        queue::{PopResult, TaskCell as _, TaskQueue},
+        task::future::TaskCell,
+    };
 
     use super::*;
     use crate::storage::{
@@ -510,6 +523,7 @@ mod tests {
         })
         .thread_count(1, 1, 1)
         .name_prefix(name)
+        .keyspace_queue_policy(KeyspaceQueuePolicy::Fifo)
         .build_keyspace_fair_pool(None);
         SchedPool::Yatp {
             pool: FuturePool::from_pool(pool, name, 1, usize::MAX),
@@ -521,6 +535,58 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_preserves_fifo_on_requeue() {
+        let pool = SchedPool::new_yatp(
+            TestEngineBuilder::new().build().unwrap(),
+            1,
+            TestReporter::default(),
+            latest_feature_gate(),
+            "sched-fair-fifo",
+            SchedulerKeyspaceFairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let SchedPool::Yatp {
+            pool,
+            fair_queue: Some(queue),
+            ..
+        } = pool
+        else {
+            panic!("expected a fair YATP pool");
+        };
+        // Use the production constructor, then stop workers so they cannot
+        // consume tasks while checking the configured queue's ordering.
+        pool.shutdown();
+        for (id, fixed_level) in [(1, None), (2, Some(0)), (3, Some(2)), (4, None)] {
+            let mut extras = Extras::new_multilevel(id, fixed_level);
+            yatp_pool::set_task_meta(
+                &mut extras,
+                &TaskMetadata {
+                    keyspace_id: 7,
+                    fair_cpu_admission: None,
+                },
+            );
+            queue.push(TaskCell::new(std::future::pending::<()>(), extras));
+        }
+        for (index, expected_id) in [1, 2, 3, 4, 1].iter().copied().enumerate() {
+            let PopResult::Ready(mut task) = queue.pop() else {
+                panic!("expected a ready scheduler task");
+            };
+            let extras = task.task_cell.mut_extras();
+            assert_eq!(extras.task_id(), expected_id);
+            // FIFO must not attach execution history that could demote a
+            // command while it continues holding scheduler latches.
+            assert!(extras.running_time().is_none());
+            if index == 0 {
+                queue.push(task.task_cell);
+            }
+        }
+        assert!(queue.pop().is_empty());
     }
 
     #[test]
@@ -602,7 +668,9 @@ mod tests {
             else {
                 panic!("expected a fair YATP pool");
             };
-            queue.get_fairness_recorder().increase_vt(1, 1_000_000);
+            queue
+                .get_fairness_ledger()
+                .increase_vt(KeyspaceGroupKey::Keyspace(1), 1_000_000);
             release_tx.send(()).unwrap();
             assert_eq!(
                 result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -763,15 +831,23 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct PollCharges(Mutex<Vec<(u32, bool)>>);
+    struct PollCharges(Mutex<Vec<(KeyspaceGroupKey, bool)>>);
 
-    impl FairnessRecorder<u32> for PollCharges {
-        fn increase_vt(&self, keyspace: u32, _vt: u64) {
-            self.0.lock().unwrap().push((keyspace, true));
+    impl FairnessRecorder<KeyspaceGroupKey> for PollCharges {
+        fn increase_vt(&self, group: KeyspaceGroupKey, _vt: u64) {
+            self.0.lock().unwrap().push((group, true));
         }
-        fn decrease_vt(&self, keyspace: u32, _vt: u64) {
-            self.0.lock().unwrap().push((keyspace, false));
+        fn decrease_vt(&self, group: KeyspaceGroupKey, _vt: u64) {
+            self.0.lock().unwrap().push((group, false));
         }
+    }
+
+    impl KeyspaceFairnessLedger for PollCharges {
+        fn route(&self, keyspace_id: u32) -> KeyspaceGroupKey {
+            KeyspaceGroupKey::Keyspace(keyspace_id)
+        }
+
+        fn record_usage(&self, _keyspace_id: u32, _used_us: u64) {}
     }
 
     #[test]
@@ -803,12 +879,16 @@ mod tests {
             let mut cx = Context::from_waker(&waker);
             assert!(future.as_mut().poll(&mut cx).is_pending());
             assert!(!is_reschedule_context_active());
-            assert_eq!(*charges.0.lock().unwrap(), vec![(42, true), (42, false)]);
+            let group = KeyspaceGroupKey::Keyspace(42);
+            assert_eq!(
+                *charges.0.lock().unwrap(),
+                vec![(group, true), (group, false)]
+            );
             assert!(future.as_mut().poll(&mut cx).is_ready());
             assert!(!is_reschedule_context_active());
             assert_eq!(
                 *charges.0.lock().unwrap(),
-                vec![(42, true), (42, false), (42, true), (42, false)]
+                vec![(group, true), (group, false), (group, true), (group, false)]
             );
         }
     }

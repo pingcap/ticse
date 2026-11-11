@@ -44,7 +44,8 @@ core.*
 # Ignore all logs
 *.log
 
-.claude/
+**/.claude/*
+!/.claude/skills
 .codex/
 
 # Coverage directory

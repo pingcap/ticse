@@ -919,8 +919,38 @@ impl ServerCluster {
     pub async fn update_gc_states_immediately(&self) -> std::result::Result<(), Error> {
         let cluster_gc_states = self.get_pd_client().get_all_keyspaces_gc_states().await?;
         for node_id in self.get_nodes() {
-            self.get_kvengine(node_id)
-                .update_cluster_gc_states_cache(cluster_gc_states.clone());
+            let engine = self.get_kvengine(node_id);
+            if self
+                .get_node_config(node_id)
+                .raft_store
+                .enable_watch_gc_states
+            {
+                // A Watch owner must stay the only writer. Await its progress
+                // instead of injecting a snapshot that races later stream batches.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                for (&id, state) in &cluster_gc_states.keyspace_gc_states {
+                    let expected = if !state.is_keyspace_level_gc {
+                        cluster_gc_states
+                            .keyspace_gc_states
+                            .get(&txn_types::NULL_KEYSPACE_ID)
+                            .unwrap_or(state)
+                            .gc_safe_point
+                    } else {
+                        state.gc_safe_point
+                    };
+                    while engine.get_gc_safe_point(id) < expected {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(box_err!(
+                                "timed out waiting for GC Watch for keyspace {}",
+                                id
+                            ));
+                        }
+                        tikv_util::retry::sleep_async(Duration::from_millis(10)).await;
+                    }
+                }
+            } else {
+                engine.update_cluster_gc_states_cache(cluster_gc_states.clone());
+            }
         }
         Ok(())
     }
@@ -1102,11 +1132,15 @@ impl ServerCluster {
                     restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
                     ..Default::default()
                 },
+                ia_segment_store: opts.ia_segment_store,
                 ia: IaConfig {
                     segment_size: opts.ia_segment_size,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),
                     disk_cap: opts.ia_disk_cap.into(),
+                    // Test options predate the separate memory-mode cap; use
+                    // the legacy value for the selected backend.
+                    memory_main_queue_cap: opts.ia_disk_cap.into(),
                     table_meta_mtime_interval: ReadableDuration::secs(10),
                     ..Default::default()
                 },
@@ -1125,6 +1159,11 @@ impl ServerCluster {
                     .coprocessor_limiter
                     .keyspace_concurrency_factor = keyspace;
             }
+
+            tikv_worker_conf
+                .compaction_streaming
+                .min_streamed_input_size = opts.streaming_min_streamed_input_size;
+            tikv_worker_conf.compaction_streaming.enabled = opts.streaming_enabled;
 
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
             // The value is not used as replication worker is disabled.
@@ -1836,10 +1875,17 @@ pub struct TikvWorkerOptions {
     pub cop_block_cache_size: ReadableSize,
     pub register: bool,
 
+    pub ia_segment_store: cloud_worker::IaSegmentStore,
     pub ia_segment_size: i64,
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
+    /// Turns on compaction input streaming, as `[compaction-streaming]
+    /// enabled` does in production. Off by default in tests.
+    pub streaming_enabled: bool,
+    /// Streamable inputs below this are never streamed; lower it so tiny test
+    /// inputs are.
+    pub streaming_min_streamed_input_size: ReadableSize,
 
     pub backup_interval: Duration,
     pub backup_delay: Duration,
@@ -1863,10 +1909,13 @@ impl Default for TikvWorkerOptions {
             kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
             register: true,
+            ia_segment_store: cloud_worker::IaSegmentStore::Disk,
             ia_segment_size: IA_SEGMENT_SIZE_DEF,
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
+            streaming_enabled: false,
+            streaming_min_streamed_input_size: ReadableSize::mb(128),
             backup_interval: Duration::ZERO,
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,

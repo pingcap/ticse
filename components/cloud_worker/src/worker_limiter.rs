@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     error::Error,
@@ -10,8 +22,14 @@ use std::{
 };
 
 use dashmap::DashMap;
+use kvengine::DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
 use slog_global::warn;
-use tikv_util::{config::ReadableDuration, defer, sys::SysQuota, time::Instant};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    defer,
+    sys::SysQuota,
+    time::Instant,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::metrics::{
@@ -75,11 +93,14 @@ impl CoprocessorLimiterConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-#[serde(deny_unknown_fields)]
 pub struct CompactionLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
     pub wait_timeout: ReadableDuration,
+    /// Output bytes one compaction may keep uploading at once. Default 64 MiB,
+    /// the default `max_blob_table_size`. Raising it means re-checking
+    /// `global_concurrency_factor * reservation` against the pod budget.
+    pub max_inflight_upload_size: ReadableSize,
 }
 
 impl Default for CompactionLimiterConfig {
@@ -88,6 +109,7 @@ impl Default for CompactionLimiterConfig {
             global_concurrency_factor: 6.0,
             max_queue_size: 32,
             wait_timeout: ReadableDuration::secs(5),
+            max_inflight_upload_size: ReadableSize(DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE),
         }
     }
 }
@@ -110,7 +132,6 @@ impl CompactionLimiterConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-#[serde(deny_unknown_fields)]
 pub struct WriteSstLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
@@ -139,12 +160,82 @@ impl WriteSstLimiterConfig {
     }
 }
 
+/// Restart-only transaction upload admission, independent of other worker
+/// pools.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct TxnChunkLimiterConfig {
+    pub global_concurrency_factor: f64,
+    pub keyspace_concurrency_factor: f64,
+    pub max_queue_size: usize,
+    pub wait_timeout: ReadableDuration,
+}
+
+impl Default for TxnChunkLimiterConfig {
+    fn default() -> Self {
+        Self {
+            global_concurrency_factor: 24.0,
+            keyspace_concurrency_factor: 8.0,
+            max_queue_size: 32,
+            wait_timeout: ReadableDuration::secs(30),
+        }
+    }
+}
+
+impl TxnChunkLimiterConfig {
+    /// Validate factors against the process CPU quota, queue accounting, and
+    /// representable permit-wait deadlines.
+    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        self.validate_with_cpu_quota(SysQuota::cpu_cores_quota())
+    }
+
+    fn validate_with_cpu_quota(&self, cpu_quota: f64) -> Result<(), Box<dyn Error>> {
+        for factor in [
+            self.global_concurrency_factor,
+            self.keyspace_concurrency_factor,
+        ] {
+            if !factor.is_finite() || factor <= 0.0 {
+                return Err(
+                    "txn chunk concurrency factors must be finite and greater than 0".into(),
+                );
+            }
+            let permits = (cpu_quota * factor).floor();
+            // Check before the limiter's saturating float-to-usize conversion. Use
+            // an integer comparison because MAX_PERMITS can round up as f64.
+            if !permits.is_finite()
+                || permits < 0.0
+                || permits as u128 > Semaphore::MAX_PERMITS as u128
+            {
+                return Err("txn chunk effective concurrency exceeds semaphore capacity".into());
+            }
+        }
+        if self.keyspace_concurrency_factor > self.global_concurrency_factor {
+            return Err("txn chunk keyspace concurrency factor must not exceed global".into());
+        }
+        if self.max_queue_size == 0 || self.max_queue_size as u128 > i64::MAX as u128 {
+            return Err("txn chunk max queue size must be in 1..=i64::MAX".into());
+        }
+        // ReadableDuration parses through floating-point microseconds and
+        // saturates at u64::MAX for infinity or out-of-range input.
+        if self.wait_timeout.0.is_zero()
+            || self.wait_timeout.0.as_micros() >= u64::MAX as u128
+            || std::time::Instant::now()
+                .checked_add(self.wait_timeout.0)
+                .is_none()
+        {
+            return Err("txn chunk wait timeout must be positive and finite".into());
+        }
+        Ok(())
+    }
+}
+
 /// The type of worker, used for metrics and configuration
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerType {
     Coprocessor,
     Compaction,
     WriteSst,
+    TxnChunk,
 }
 
 impl WorkerType {
@@ -154,6 +245,7 @@ impl WorkerType {
             WorkerType::Coprocessor => "coprocessor",
             WorkerType::Compaction => "compaction",
             WorkerType::WriteSst => "write_sst",
+            WorkerType::TxnChunk => "txn_chunk",
         }
     }
 }
@@ -178,6 +270,10 @@ pub(crate) struct WorkerLimiter {
 
 const MIN_CONCURRENCY: usize = 2;
 
+fn concurrency(cpu_quota: f64, factor: f64) -> usize {
+    MIN_CONCURRENCY.max((cpu_quota * factor) as usize)
+}
+
 impl WorkerLimiter {
     pub fn new(
         global_concurrency_factor: f64,
@@ -188,11 +284,9 @@ impl WorkerLimiter {
         worker_type: WorkerType,
     ) -> Self {
         let cpu_cores = SysQuota::cpu_cores_quota();
-        let global_concurrency =
-            MIN_CONCURRENCY.max((cpu_cores * global_concurrency_factor) as usize);
+        let global_concurrency = concurrency(cpu_cores, global_concurrency_factor);
         let global_semaphore = Arc::new(Semaphore::new(global_concurrency));
-        let vector_index_concurrency =
-            MIN_CONCURRENCY.max((cpu_cores * vector_index_concurrency_factor) as usize);
+        let vector_index_concurrency = concurrency(cpu_cores, vector_index_concurrency_factor);
         let vector_index_semaphore = Arc::new(Semaphore::new(vector_index_concurrency));
         Self {
             keyspace_concurrency_factor,
@@ -248,8 +342,10 @@ impl WorkerLimiter {
             .keyspace_semaphores
             .entry(keyspace_id)
             .or_insert_with(|| {
-                let keyspace_concurrency = MIN_CONCURRENCY
-                    .max((SysQuota::cpu_cores_quota() * self.keyspace_concurrency_factor) as usize);
+                let keyspace_concurrency = concurrency(
+                    SysQuota::cpu_cores_quota(),
+                    self.keyspace_concurrency_factor,
+                );
                 Arc::new(Semaphore::new(keyspace_concurrency))
             })
             .clone();
@@ -285,12 +381,152 @@ mod tests {
         time::Duration,
     };
 
+    use futures::FutureExt;
     use tikv_util::sys::SysQuota;
 
     use crate::worker_limiter::{
-        CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
-        WriteSstLimiterConfig,
+        CompactionLimiterConfig, CoprocessorLimiterConfig, TxnChunkLimiterConfig, WorkerLimiter,
+        WorkerType, WriteSstLimiterConfig,
     };
+
+    #[test]
+    fn test_txn_chunk_limiter_rejects_invalid_config() {
+        for factor in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ] {
+            let mut config = TxnChunkLimiterConfig::default();
+            config.global_concurrency_factor = factor;
+            assert!(
+                config.validate_with_cpu_quota(1.0).is_err(),
+                "global {}",
+                factor
+            );
+            config = TxnChunkLimiterConfig::default();
+            config.keyspace_concurrency_factor = factor;
+            assert!(
+                config.validate_with_cpu_quota(1.0).is_err(),
+                "keyspace {}",
+                factor
+            );
+        }
+        let mut config = TxnChunkLimiterConfig::default();
+        config.keyspace_concurrency_factor = config.global_concurrency_factor + 0.1;
+        assert!(config.validate().is_err());
+        config = TxnChunkLimiterConfig::default();
+        for bound in [0, usize::MAX] {
+            config.max_queue_size = bound;
+            assert!(config.validate().is_err());
+        }
+        config.max_queue_size = i64::MAX as usize;
+        config.validate().unwrap();
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            config.wait_timeout.0 = timeout;
+            assert!(config.validate().is_err());
+        }
+        for value in ["0s", "NaNs", "infs", "-1s"] {
+            if let Ok(config) =
+                toml::from_str::<TxnChunkLimiterConfig>(&format!("wait-timeout = '{value}'"))
+            {
+                assert!(config.validate().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn test_txn_chunk_limiter_effective_permit_bounds() {
+        let mut config = TxnChunkLimiterConfig::default();
+        for (quota, global, keyspace) in [(0.1, 2, 2), (0.5, 12, 4), (1.25, 30, 10), (2.75, 66, 22)]
+        {
+            config.validate_with_cpu_quota(quota).unwrap();
+            assert_eq!(
+                super::concurrency(quota, config.global_concurrency_factor),
+                global
+            );
+            assert_eq!(
+                super::concurrency(quota, config.keyspace_concurrency_factor),
+                keyspace
+            );
+        }
+        // The f64 representation of MAX_PERMITS rounds up past the boundary.
+        config.global_concurrency_factor = tokio::sync::Semaphore::MAX_PERMITS as f64;
+        assert!(config.validate_with_cpu_quota(1.0).is_err());
+        config.global_concurrency_factor = config.global_concurrency_factor.next_down();
+        config.validate_with_cpu_quota(1.0).unwrap();
+        assert!(config.validate_with_cpu_quota(2.0).is_err());
+        config.keyspace_concurrency_factor = config.global_concurrency_factor;
+        config.validate_with_cpu_quota(1.0).unwrap();
+        assert!(config.validate_with_cpu_quota(f64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_worker_limiter_acquisition_cancellation_restores_waiting_and_permits() {
+        for waiting_keyspace in [1, 3] {
+            let quota = SysQuota::cpu_cores_quota();
+            let limiter = WorkerLimiter::new(
+                4.5 / quota,
+                2.5 / quota,
+                1.0,
+                Duration::from_secs(10),
+                8,
+                WorkerType::Coprocessor,
+            );
+            let mut holders = Vec::new();
+            for keyspace_id in [1, 1, 2, 2] {
+                holders.push(
+                    limiter
+                        .acquire_permit(keyspace_id)
+                        .now_or_never()
+                        .flatten()
+                        .expect("configured capacity must be immediately available"),
+                );
+            }
+
+            // Keyspace 1 waits at the first gate; keyspace 3 owns a partial
+            // permit while waiting at the global gate.
+            let mut waiter = Box::pin(limiter.acquire_permit(waiting_keyspace));
+            assert!(futures::poll!(&mut waiter).is_pending());
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 1);
+            let semaphore = limiter.keyspace_semaphores.get(&waiting_keyspace).unwrap();
+            let expected = if waiting_keyspace == 1 { 0 } else { 1 };
+            assert_eq!(semaphore.available_permits(), expected);
+            drop(semaphore);
+
+            // Dropping the acquisition future must immediately release waiting
+            // accounting and any partial permit.
+            drop(waiter);
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+            let expected = if waiting_keyspace == 1 { 0 } else { 2 };
+            assert_eq!(
+                limiter
+                    .keyspace_semaphores
+                    .get(&waiting_keyspace)
+                    .unwrap()
+                    .available_permits(),
+                expected
+            );
+            assert_eq!(limiter.global_semaphore.available_permits(), 0);
+            holders.clear();
+            assert_eq!(limiter.global_semaphore.available_permits(), 4);
+            for semaphore in limiter.keyspace_semaphores.iter() {
+                assert_eq!(semaphore.available_permits(), 2);
+            }
+
+            // Recovery also exercises the queue bound's internal accounting.
+            for keyspace_id in [waiting_keyspace, waiting_keyspace, 2, 2] {
+                let mut acquire = Box::pin(limiter.acquire_permit(keyspace_id));
+                match futures::poll!(&mut acquire) {
+                    std::task::Poll::Ready(Some(permit)) => holders.push(permit),
+                    _ => panic!("cancelled acquisition must leave full capacity available"),
+                }
+            }
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+        }
+    }
 
     #[test]
     fn test_coprocessor_limiter_validate_default_ok() {

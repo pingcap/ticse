@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
@@ -8,7 +20,10 @@ use super::inplace::{
     InplaceResult, InplaceSpec, KeyRange, rewrite_dedicated_file, rewrite_packed_file,
 };
 use crate::table::fts::{
-    dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
+    dedicated_file::{
+        DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile,
+        test::{assert_phrase_query_pks, multifield_dedicated_file, open_term_aligned_test_index},
+    },
     iter::{IntPk, OrderedPkIterator, PkReader, PkType},
     packed_file::{PackedFile, PackedFileBuilderOptions},
     test_util::{Doc, doc, new_ded, new_packed},
@@ -22,6 +37,58 @@ enum ExpectOutcome<'a> {
 
 const PACKED_INDEX_ID: i64 = 1;
 const DEDICATED_INDEX_ID: i64 = 0;
+
+#[tokio::test]
+async fn test_multifield_rewrite_preserves_phrases_and_empties_removed_field() -> Result<()> {
+    let data = multifield_dedicated_file(
+        1,
+        &[
+            (1, "alpha beta", "beta alpha"),
+            (2, "beta alpha", "alpha beta"),
+            (3, "alpha gap beta", "beta gap alpha"),
+            (4, "alpha beta", ""),
+            (5, "beta alpha", ""),
+        ],
+    )?;
+    let source = DedicatedFile::from_buffer(&data)?;
+    assert_phrase_query_pks(data.clone(), "title", "alpha beta", &[2]).await?;
+    assert_phrase_query_pks(data, "title", "beta alpha", &[1]).await?;
+
+    // Remove the only documents with title terms, while retaining body postings.
+    let spec = InplaceSpec::TrimOverbound(KeyRange {
+        start: Some(encode_row_key(100, 4)),
+        end: Some(encode_row_key(100, 6)),
+    });
+    let mut options = DedicatedFileBuilderOptions::default();
+    options.tantivy_idx_pos_sub_size = 1;
+    let InplaceResult::Rewritten { data, summary } =
+        rewrite_dedicated_file(&source, &spec, &options).await?
+    else {
+        panic!("partial trim must rewrite the Dedicated file");
+    };
+    assert_eq!(summary.props.get_pk_total(), 2);
+    assert_eq!(summary.props.get_snap_version(), 1);
+    let index = open_term_aligned_test_index(data.clone())?;
+    let title = index.schema().get_field("title")?;
+    let searcher = index.reader()?.searcher();
+    assert_eq!(
+        searcher
+            .segment_reader(0)
+            .inverted_index(title)?
+            .terms()
+            .num_terms(),
+        0,
+        "trimming all title documents must leave an empty term dictionary"
+    );
+
+    // Reopen rewritten bytes; removed PKs and now-empty title phrases must vanish.
+    assert_phrase_query_pks(data.clone(), "body", "alpha beta", &[4]).await?;
+    assert_phrase_query_pks(data.clone(), "body", "beta alpha", &[5]).await?;
+    assert_phrase_query_pks(data.clone(), "body", "alpha gap", &[]).await?;
+    assert_phrase_query_pks(data.clone(), "title", "alpha beta", &[]).await?;
+    assert_phrase_query_pks(data, "title", "beta alpha", &[]).await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn test_fts_trim_overbound() -> Result<()> {

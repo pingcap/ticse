@@ -377,6 +377,12 @@ backups, packing disables online WAL fallback and aborts before publishing the
 manifest when DFS does not cover the backup offset. Archive-backed packing
 relies on the archive index's completeness invariant.
 
+Unpacking allocates new physical IDs for blob files as well as SSTs. Snapshot
+`blob_id_map` preserves the IDs embedded in SST references and composes directly
+to the latest physical files on subsequent migrations. Restore range alignment
+must retain and merge these mappings with the selected blob files, rejecting
+conflicting references.
+
 ## Full restore: store and PD recovery
 
 Full restore is less frequent but has strict correctness requirements.

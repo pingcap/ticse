@@ -26,7 +26,7 @@ use tikv_util::{
 
 use crate::store::{
     Applier as RfApplier, ApplyContext, ApplyMsg, ApplyMsgs, Config, MsgApply, PreprocessContext,
-    PreprocessRef, PreprocessScene, RaftApplyState, TERM_KEY,
+    PreprocessRef, PreprocessScene, PreprocessWrites, RaftApplyState, TERM_KEY,
     metrics::{
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_ENTRY_COUNT,
         NATIVE_BR_RAFT_GROUP_BACKUP_REGION_RAFT_BYTES,
@@ -517,11 +517,12 @@ impl Applier {
             learner_skip_idx: &mut 0,
             encryption_state: &mut Default::default(),
         };
+        let mut raft_writes = rfengine::WriteBatch::new();
+        let mut remove_dependents = Vec::new();
         let mut preprocess_ctx = PreprocessContext {
             store_id: self.store_id,
             raft: &ctx.raft,
-            raft_wb: &mut rfengine::WriteBatch::new(),
-            remove_dependents: &mut Vec::new(),
+            writes: PreprocessWrites::offline(&mut raft_writes, &mut remove_dependents),
             apply_msgs: &mut ApplyMsgs::default(),
             cfg: &ctx.cfg,
             destroying: &mut Default::default(),

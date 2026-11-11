@@ -27,6 +27,7 @@ use tikv::{
     config::BackupConfig,
     storage::{
         Statistics,
+        config::StorageRuntimeConfig,
         kv::{Engine, SnapContext},
         mvcc::Error as MvccError,
         txn::{CloudStore, EntryBatch, Error as TxnError, TxnEntryScanner, TxnEntryStore},
@@ -327,7 +328,7 @@ impl BackupRange {
             Default::default(),
             false,
             false,
-            Default::default(),
+            StorageRuntimeConfig::default(),
         );
         let start_key = self.start_key.clone();
         let end_key = self.end_key.clone();

@@ -206,6 +206,8 @@ pub enum ErrorInner {
     #[error("check_txn_status sent to secondary lock, current lock: {0:?}")]
     PrimaryMismatch(kvproto::kvrpcpb::LockInfo),
     #[error("{0:?}")]
+    IncompatibleRequest(crate::storage::txn_protocol::IncompatibleRequest),
+    #[error("{0:?}")]
     Other(#[from] Box<dyn error::Error + Sync + Send>),
 }
 
@@ -357,6 +359,9 @@ impl ErrorInner {
                 reason: *reason,
             }),
             ErrorInner::PrimaryMismatch(l) => Some(ErrorInner::PrimaryMismatch(l.clone())),
+            ErrorInner::IncompatibleRequest(err) => {
+                Some(ErrorInner::IncompatibleRequest(err.clone()))
+            }
             ErrorInner::Io(_) | ErrorInner::Other(_) => None,
         }
     }
@@ -473,6 +478,7 @@ impl ErrorCodeExt for Error {
             ErrorInner::InvalidMaxTsUpdate(_) => error_code::storage::INVALID_MAX_TS_UPDATE,
             ErrorInner::SharedLocksNeedShrink { .. } => error_code::storage::UNKNOWN,
             ErrorInner::PrimaryMismatch(_) => error_code::storage::PRIMARY_MISMATCH,
+            ErrorInner::IncompatibleRequest(_) => error_code::storage::TXN_PROTOCOL_INCOMPATIBLE,
             ErrorInner::Other(_) => error_code::storage::UNKNOWN,
         }
     }

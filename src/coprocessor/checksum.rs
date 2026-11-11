@@ -25,7 +25,7 @@ use crate::{
         },
         *,
     },
-    storage::{Snapshot, Statistics, config::ReadRescheduleOptions, txn::CloudStore},
+    storage::{Snapshot, Statistics, config::StorageRuntimeConfig, txn::CloudStore},
 };
 
 // `ChecksumContext` is used to handle `ChecksumRequest`
@@ -46,7 +46,7 @@ impl<S: Snapshot> ChecksumContext<S> {
         req_ctx: &ReqContext,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
-        read_reschedule_options: ReadRescheduleOptions,
+        storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
         let remote_ctx = remote_ctx
             .filter(|ctx| ctx.active_worker_addr().is_some())
@@ -69,6 +69,7 @@ impl<S: Snapshot> ChecksumContext<S> {
                 remote_req.key = format!("checksum:{}", key);
                 remote_req.req_body = Bytes::from(req_body);
             });
+        let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
             snap,
             start_ts,
@@ -76,7 +77,7 @@ impl<S: Snapshot> ChecksumContext<S> {
             req_ctx.access_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
             false,
-            read_reschedule_options,
+            storage_runtime_config,
         );
         info!("checksum ranges"; "ranges" => ?ranges);
         let scanner = RangesScanner::new(RangesScannerOptions {

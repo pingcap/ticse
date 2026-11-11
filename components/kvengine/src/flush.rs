@@ -293,7 +293,8 @@ impl Engine {
             }
         }
 
-        for blob in flush.shard_data.blob_tbl_map.values() {
+        initial_flush.blob_id_map = flush.shard_data.blob_tbl_map.id_map.clone();
+        for blob in flush.shard_data.blob_tbl_map.files.values() {
             initial_flush.mut_blob_creates().push(blob.to_blob_create());
         }
         if let Some(schema_file) = &flush.shard_data.schema_file {
@@ -476,6 +477,7 @@ impl Engine {
                 (1, WRITE_CF)
             };
         let checksum_type = self.comp_client.checksum_type;
+        let min_blob_size = self.opts.blob_table_build_options.min_blob_size;
         let mut l0s = vec![];
         let mut fids = self.id_allocator.alloc_id_async(fid_count as usize).await?;
         let l0_fid = fids.pop().unwrap();
@@ -489,6 +491,7 @@ impl Engine {
                 encryption_key.clone(),
             );
             write_cf_builder.set_snap_version(m.get_snap_version());
+            write_cf_builder.set_min_blob_size(min_blob_size);
             let mut it = m.get_cf(WRITE_CF).new_flush_iterator();
             it.seek(start);
             let mut last_key = vec![];
@@ -528,6 +531,7 @@ impl Engine {
             checksum_type,
             encryption_key,
         );
+        l0_builder.set_min_blob_size(min_blob_size);
         for cf in l0_builder_start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {

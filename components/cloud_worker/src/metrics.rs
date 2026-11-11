@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -15,12 +27,15 @@ make_static_metric! {
         wait_timeout,
         black_list,
         memory_limiter,
+        body_read_timeout,
+        body_allocation_failure,
         snapshot_error,
         snapshot_timeout,
         prefetch_error,
         prefetch_timeout,
         process_timeout,
         process_error,
+        batch_timeout,
         cancelled,
         delegate_error,
         response_encode_error,
@@ -77,6 +92,13 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref UPLOAD_REJECTIONS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_upload_rejections_total",
+        "Upload requests rejected by resource admission",
+        &["endpoint", "reason"]
+    )
+    .unwrap();
+
     pub static ref NATIVE_BR_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_worker_native_br_duration_seconds",
         "Bucketed histogram of native br duration",

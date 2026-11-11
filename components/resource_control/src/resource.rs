@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::time::Duration;
 
@@ -222,7 +234,6 @@ pub enum ResourceType {
     Memory,
     Disk,
     Network,
-    Read,
     Write,
     PendingCompactionWal,
     MemTable,
@@ -247,7 +258,6 @@ pub enum Resource {
     Disk { used_bytes: u64 },
     Network { used_bytes: u64 },
     // Logical
-    Read { bytes: u64 },
     Write { bytes: u64 },
     PendingCompactionWal { count: u64 },
     MemTable { bytes: u64 },
@@ -294,10 +304,6 @@ impl Resource {
             Resource::Network { used_bytes } => Usage {
                 resource_type: ResourceType::Network,
                 resource_value: ResourceValue::Bytes { value: *used_bytes },
-            },
-            Resource::Read { bytes } => Usage {
-                resource_type: ResourceType::Read,
-                resource_value: ResourceValue::Bytes { value: *bytes },
             },
             Resource::Write { bytes } => Usage {
                 resource_type: ResourceType::Write,

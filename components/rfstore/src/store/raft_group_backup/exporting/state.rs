@@ -220,7 +220,7 @@ impl PreprocessContext<'_> {
             return;
         }
         let current = self
-            .raft_wb
+            .writes
             .get_state(peer_id, RAFT_LOG_EXPORT_STATE_KEY)
             .and_then(decode_export_state)
             .or_else(|| load_export_state(self.raft, peer_id));
@@ -228,7 +228,7 @@ impl PreprocessContext<'_> {
             join_export_state(&mut current, state);
             state = current;
         }
-        write_export_state(self.raft_wb, peer_id, region, &state);
+        write_export_state(&mut self.writes, peer_id, region, &state);
     }
 
     /// Starts a new export interval in the triggering event's write batch.
@@ -237,7 +237,7 @@ impl PreprocessContext<'_> {
             epoch_version: region.get_region_epoch().version,
             ..Default::default()
         };
-        write_export_state(self.raft_wb, peer_id, region, &state);
+        write_export_state(&mut self.writes, peer_id, region, &state);
     }
 }
 
@@ -305,7 +305,7 @@ fn decode_export_state(data: &[u8]) -> Option<RegionExportState> {
 }
 
 pub(crate) fn current_export_state(ctx: &RaftContext, peer_id: u64) -> Option<RegionExportState> {
-    if let Some(data) = ctx.raft_wb.get_state(peer_id, RAFT_LOG_EXPORT_STATE_KEY) {
+    if let Some(data) = ctx.persist.get_state(peer_id, RAFT_LOG_EXPORT_STATE_KEY) {
         return decode_export_state(data);
     }
     load_export_state(&ctx.global.engines.raft, peer_id)
@@ -433,11 +433,11 @@ pub(super) mod tests {
         let region = initial_region(1, 211, 103);
         let (mut peer, mut ctx, _dir) = new_test_peer_env(&region, None);
         let published = state((10, b"snapshot"), 40, &[]);
-        write_export_state(&mut ctx.raft_wb, 103, &region, &published);
+        write_export_state(ctx.persist.unclassified_writes(), 103, &region, &published);
         ctx.global
             .engines
             .raft
-            .write(std::mem::take(&mut ctx.raft_wb))
+            .write(std::mem::take(ctx.persist.unclassified_writes()))
             .unwrap();
         ctx.export_batch.notify();
         let stored = load_export_state(&ctx.global.engines.raft, 103);
@@ -471,7 +471,7 @@ pub(super) mod tests {
         let region = initial_region(1, 211, 103);
         let mut env = export_peer(&region);
         let old = state((10, b"old"), 40, &[(FileType::Sst, 123, 35)]);
-        write_export_state(&mut env.ctx.raft_wb, 103, &region, &old);
+        write_export_state(env.ctx.persist.unclassified_writes(), 103, &region, &old);
         let old_reply = env.prepare(BackupRegion::from_region(&region), false);
 
         // A version change replaces the entire interval before delayed results arrive.

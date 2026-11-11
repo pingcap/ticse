@@ -38,7 +38,7 @@ use tikv_util::{
     time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
-use txn_types::ClusterGcStates;
+use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     apply::ChangeSet,
@@ -226,14 +226,8 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
-            fallback_to_legacy_gc_api: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
-            cluster_gc_states: RollingRetriever::new_with(|| {
-                Arc::new(ClusterGcStates::new(
-                    HashMap::default(),
-                    tikv_util::time::Instant::now(),
-                ))
-            }),
+            cluster_gc_states: GcStatesCache::new(opts.enable_watch_gc_states),
             master_key,
             encryption_key_manager,
             txn_chunk_mgr,
@@ -530,10 +524,9 @@ pub struct EngineCore {
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
-    pub(crate) fallback_to_legacy_gc_api: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
-    pub(crate) cluster_gc_states: RollingRetriever<Arc<ClusterGcStates>>,
+    pub(crate) cluster_gc_states: GcStatesCache,
     pub(crate) master_key: MasterKey,
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
@@ -898,7 +891,16 @@ impl EngineCore {
         let keyspace_id = shard.keyspace_id;
         self.insert_keyspace_shard(keyspace_id, shard_id);
         let shards = self.shards.pin();
-        shards.insert(shard_id, shard).cloned()
+        let old_shard = shards.insert(shard_id, shard).cloned();
+        drop(shards);
+        if let Some(old_shard) = &old_shard {
+            if old_shard.keyspace_id != keyspace_id {
+                if let Some(shards) = self.keyspace_shard_ids(old_shard.keyspace_id) {
+                    shards.wl().remove(&shard_id);
+                }
+            }
+        }
+        old_shard
     }
 
     pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
@@ -1449,6 +1451,7 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.schedule_blob_inline_compaction(shard);
         self.try_trigger_compact(shard);
     }
 
@@ -1883,7 +1886,7 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 }
 
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCache) -> IaCtx {
-    if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
+    if !opts.ia.disk_cap.is_zero() {
         let segment_paths = opts
             .local_dirs
             .iter()
@@ -1957,9 +1960,59 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
     available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
 }
 
+/// The fields needed to resolve a watched scope's GC boundary.
+pub(crate) struct WatchedGcState {
+    pub is_keyspace_level_gc: bool,
+    pub gc_safe_point: TimeStamp,
+}
+
+/// Startup fixes both the publisher and missing-scope read policy.
+pub(crate) enum GcStatesCache {
+    Watch(DashMap<u32, WatchedGcState>),
+    Polling {
+        states: RollingRetriever<Arc<ClusterGcStates>>,
+        fallback_to_legacy: AtomicBool,
+    },
+}
+
+impl GcStatesCache {
+    /// Constructs the cache and read policy for the engine's lifetime.
+    pub fn new(watch: bool) -> Self {
+        if watch {
+            Self::Watch(DashMap::new())
+        } else {
+            Self::Polling {
+                states: RollingRetriever::new_with(|| {
+                    Arc::new(ClusterGcStates::new(Default::default(), Instant::now()))
+                }),
+                fallback_to_legacy: AtomicBool::new(false),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ia_enabled_with_zero_mem_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![dir.path().to_path_buf()];
+        opts.ia.mem_cap = 0_u64.into();
+        opts.ia.disk_cap = (1_u64 << 20).into();
+        opts.ia.dynamic_capacity = false;
+        let mut opts = Arc::new(opts);
+        let fs = Arc::new(dfs::InMemFs::new());
+
+        let ctx = create_ia_ctx(opts.clone(), fs.clone(), FdCache::new(16));
+        assert!(ctx.is_enabled());
+        drop(ctx);
+
+        Arc::get_mut(&mut opts).unwrap().ia.disk_cap = 0_u64.into();
+        assert!(!create_ia_ctx(opts, fs, FdCache::new(16)).is_enabled());
+    }
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {

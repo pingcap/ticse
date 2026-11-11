@@ -23,6 +23,7 @@
 
 #![allow(clippy::diverging_sub_expression)]
 
+mod batch;
 mod cache;
 mod checksum;
 mod config_manager;
@@ -37,18 +38,20 @@ pub(crate) mod metrics;
 pub mod readpool_impl;
 pub mod remote_dispatcher;
 mod runtime_budget;
-mod scan_limiter;
 mod statistics;
+#[cfg(test)]
+mod test_util;
 mod tracker;
 
-use std::{ops::Deref, sync::Arc};
+use std::{any::Any, ops::Deref, sync::Arc};
 
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
-    RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult, RemoteCopScanStats,
-    make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
-    remote_cop_request_type,
+    RemoteCopBatchOutput, RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult,
+    RemoteCopScanStats, finalize_remote_cop_batch, make_error_response,
+    parse_request_and_handle_remote_cop, parse_request_and_handle_remote_cop_for_batch,
+    prefetch_ia_remote_segments, remote_cop_request_type,
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
@@ -93,6 +96,18 @@ pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
 
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
+/// An in-memory result that can be combined before serialization.
+pub(crate) trait MergeableResult: Any + Send {
+    /// Merges another result of the same concrete type. Callers may choose any
+    /// merge order, so implementations must produce the same logical result
+    /// independent of that order.
+    fn merge(&mut self, other: Box<dyn MergeableResult>);
+
+    /// Serializes the result into response data. The result must keep any
+    /// memory it holds tracked until it is merged away or serialized.
+    fn into_data(self: Box<Self>) -> Result<Vec<u8>>;
+}
+
 /// A coprocessor response with its response-data memory trace.
 pub(crate) type TracedResponse = MemoryTraceGuard<coppb::Response>;
 
@@ -106,6 +121,14 @@ pub struct HandlerOutput {
 /// Whether the response data is ready or still mergeable and unserialized.
 enum HandlerOutputState {
     Ready,
+    Mergeable(Box<dyn MergeableResult>),
+}
+
+/// A serialization failure that retains the partial response's trace guard so
+/// batch finalization can reuse it when constructing an error response.
+struct ResponseMaterializationFailure {
+    error: Error,
+    partial_response: Box<TracedResponse>,
 }
 
 impl HandlerOutput {
@@ -133,6 +156,45 @@ impl HandlerOutput {
         Self {
             response,
             state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A response whose data still lives in `result` as an in-memory
+    /// [`MergeableResult`]. Finalization merges compatible results, serializes
+    /// them into `partial_response`, and retraces the data against `trace`.
+    /// `partial_response` must not carry data yet.
+    pub(crate) fn mergeable_with_trace(
+        partial_response: coppb::Response,
+        result: Box<dyn MergeableResult>,
+        trace: &Arc<MemoryTrace>,
+    ) -> Self {
+        debug_assert!(partial_response.get_data().is_empty());
+        let data_capacity = partial_response.data.capacity();
+        Self {
+            response: trace.trace_guard(partial_response, data_capacity),
+            state: HandlerOutputState::Mergeable(result),
+        }
+    }
+
+    fn into_response(self) -> std::result::Result<TracedResponse, ResponseMaterializationFailure> {
+        let Self {
+            mut response,
+            state,
+        } = self;
+        match state {
+            HandlerOutputState::Ready => Ok(response),
+            HandlerOutputState::Mergeable(result) => match result.into_data() {
+                Ok(data) => {
+                    response.set_data(data);
+                    let data_capacity = response.data.capacity();
+                    response.retrace(data_capacity);
+                    Ok(response)
+                }
+                Err(error) => Err(ResponseMaterializationFailure {
+                    error,
+                    partial_response: Box::new(response),
+                }),
+            },
         }
     }
 }
@@ -207,6 +269,27 @@ pub trait RequestHandler: Send {
 type RequestHandlerBuilder<Snap> =
     Box<dyn for<'a> FnOnce(Snap, &ReqContext) -> Result<Box<dyn RequestHandler>> + Send>;
 
+type RequestExecutionBuilder<Snap> =
+    Box<dyn FnOnce(Snap, &ReqContext) -> Result<RequestExecution<Snap>> + Send>;
+
+/// What a request builder builds over the snapshot.
+enum RequestExecution<Snap> {
+    /// A handler that runs the request.
+    Handler(Box<dyn RequestHandler>),
+    /// A remote Analyze handler, whose request a V2 batch can send with others.
+    RemoteAnalyze(remote_dispatcher::RemoteAnalyzeHandler<Snap>),
+}
+
+impl<Snap: crate::storage::Snapshot + 'static> RequestExecution<Snap> {
+    /// Returns a handler that runs the request alone.
+    fn into_handler(self) -> Box<dyn RequestHandler> {
+        match self {
+            Self::Handler(handler) => handler,
+            Self::RemoteAnalyze(handler) => Box::new(handler),
+        }
+    }
+}
+
 /// The inner state of ReqContext.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReqContextInner {
@@ -278,11 +361,7 @@ impl ReqContextInner {
         cache_match_version: Option<u64>,
         lazy_remote_pattern: Option<String>,
     ) -> Self {
-        let mut deadline_duration = max_handle_duration;
-        if context.max_execution_duration_ms > 0 {
-            deadline_duration = Duration::from_millis(context.max_execution_duration_ms);
-        }
-        let deadline = Deadline::from_now(deadline_duration);
+        let deadline = Deadline::from_now(max_execution_duration(&context, max_handle_duration));
         let bypass_locks = TsSet::from_u64s(context.get_resolved_locks().to_vec());
         let access_locks = TsSet::from_u64s(context.get_committed_locks().to_vec());
         let lower_bound = match ranges.first().as_ref() {
@@ -336,6 +415,15 @@ impl ReqContextInner {
                 return;
             }
         }
+    }
+}
+
+/// The time a request may run: `max_execution_duration_ms` if the client set
+/// it, and `max_handle_duration` otherwise.
+fn max_execution_duration(context: &kvrpcpb::Context, max_handle_duration: Duration) -> Duration {
+    match context.get_max_execution_duration_ms() {
+        0 => max_handle_duration,
+        ms => Duration::from_millis(ms),
     }
 }
 

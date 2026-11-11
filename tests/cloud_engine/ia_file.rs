@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
@@ -66,6 +78,7 @@ fn make_file_meta(file_type: FileType) -> FileMeta {
 #[case::memory(IaCapacity::MemoryCap(3000.into()), 300, 2700)]
 #[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()), 1000, 10000)]
 #[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()), 256, 1024)]
+#[case::disk_only(IaCapacity::MemoryAndDiskCap(0.into(), vec![PathBuf::from("ia")], 1024.into()), 0, 1024)]
 fn test_read(#[case] mut ia_cap: IaCapacity, #[case] small_cap: i64, #[case] main_cap: i64) {
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();

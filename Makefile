@@ -173,14 +173,13 @@ TIKV_COMPOSE_IMAGE_CONTEXT ?= $(BIN_PATH)/compose-tikv-image
 # https://internals.rust-lang.org/t/evaluating-pipelined-rustc-compilation/10199/68
 export CARGO_BUILD_PIPELINING=true
 
-# Compiler gave us the following error message when using a specific version of gcc on
-# aarch64 architecture and TIKV_FRAME_POINTER=1:
-#     .../atomic.rs: undefined reference to __aarch64_xxx
-# This is a temporary workaround.
+# All supported aarch64 Linux CPUs have LSE atomics. Use them directly to avoid
+# LL/SC retry loops when shared reference counts are contended. Keep outline
+# atomics disabled to avoid __aarch64_* linker errors with older GCC versions.
 # See: https://github.com/rust-lang/rust/issues/93166
 #      https://bugzilla.redhat.com/show_bug.cgi?id=1830472
 ifeq ($(TIKV_BUILD_RUSTC_TARGET),aarch64-unknown-linux-gnu)
-export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=-outline-atomics
+export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=+lse,-outline-atomics
 endif
 
 # Almost all the rules in this Makefile are PHONY
@@ -584,7 +583,7 @@ UNIT_TEST_PACKAGES := \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
-	cloud_server pd_client api_version \
+	cloud_server pd_client api_version security \
 	concurrency_manager cdc \
 	trace_event txn_types \
 	merged_engine replication_worker

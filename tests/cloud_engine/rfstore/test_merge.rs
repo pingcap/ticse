@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{iter::*, sync::*, thread, time::*};
 
@@ -1382,4 +1394,82 @@ fn test_prepare_merge_with_5_nodes_snapshot() {
     cluster.clear_send_filters();
     // Now leader should replicate more logs and figure out a safe index.
     pd_client.must_merge(left.get_id(), right.get_id());
+}
+
+/// After commit merge, the target leader must re-sync max ts from PD, because
+/// a newer read of the source range may have been served by the source leader
+/// on another store. Async-commit and 1PC rely on the synced max ts to compute
+/// `min_commit_ts`.
+#[test]
+fn test_sync_max_ts_after_region_merge() {
+    test_util::init_log_for_test();
+    let mut cluster = new_node_cluster(1, 3);
+    configure_for_merge(&mut cluster);
+    // Use a long election timeout to keep the target leader stable during merge.
+    configure_for_lease_read(&mut cluster, None, Some(100));
+    let pd_client = Arc::clone(&cluster.pd_client);
+    cluster.run();
+
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
+    let region = pd_client.get_region(b"k1").unwrap();
+    let split_k2 = Key::from_raw(b"k2");
+    cluster.must_split(&region, split_k2.as_encoded());
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k3").unwrap();
+
+    // Keep the target leader on store 1 and wait for its become-leader max ts sync.
+    let right_on_store1 = find_peer(&right, 1).unwrap().to_owned();
+    cluster.must_transfer_leader(right.get_id(), right_on_store1);
+    let txn_ext = cluster.sim.rl().get_txn_ext(1, right.get_id()).unwrap();
+    assert!(
+        test_cloud_server::try_wait(|| txn_ext.is_max_ts_synced(), 5),
+        "become-leader max ts sync not finished"
+    );
+    let status_before_merge = txn_ext.max_ts_sync_status.load(atomic::Ordering::SeqCst);
+    let cm = cluster.sim.rl().get_concurrency_manager(1);
+    let max_ts_before_merge = cm.max_ts();
+
+    pd_client.must_merge(left.get_id(), right.get_id());
+
+    // The sync status encodes the epoch version in bits [1, 32), see
+    // `Peer::require_updating_max_ts`. Commit merge must restart the sync under
+    // the merged epoch, and the sync must push max ts with a fresh TSO.
+    let merged = pd_client.get_region(b"k1").unwrap();
+    assert_eq!(merged.get_id(), right.get_id());
+    let merged_version = merged.get_region_epoch().get_version();
+    let resynced = test_cloud_server::try_wait(
+        || {
+            let status = txn_ext.max_ts_sync_status.load(atomic::Ordering::SeqCst);
+            let synced_version = (status >> 1) & ((1 << 31) - 1);
+            synced_version == merged_version && status & 1 == 1
+        },
+        5,
+    );
+    let status_after_merge = txn_ext.max_ts_sync_status.load(atomic::Ordering::SeqCst);
+    // A leader change also re-syncs max ts under the merged epoch, which would
+    // hide a missing re-sync on commit merge.
+    let leader = cluster
+        .query_leader(1, right.get_id(), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(leader.get_store_id(), 1, "leader changed during merge");
+    assert_eq!(
+        status_after_merge >> 32,
+        status_before_merge >> 32,
+        "leader term changed during merge: status before merge {:#x}, after merge {:#x}",
+        status_before_merge,
+        status_after_merge
+    );
+    assert!(
+        resynced,
+        "max ts is not re-synced after merge: status before merge {:#x}, after merge {:#x}, merged version {}",
+        status_before_merge, status_after_merge, merged_version
+    );
+    let max_ts_after_merge = cm.max_ts();
+    assert!(
+        max_ts_after_merge > max_ts_before_merge,
+        "max ts is not pushed after merge: before {}, after {}",
+        max_ts_before_merge,
+        max_ts_after_merge
+    );
 }

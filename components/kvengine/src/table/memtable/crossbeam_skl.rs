@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Crossbeam-backed memtable ordered map.
 //!
@@ -272,15 +284,15 @@ type ValueHeadGuard = Arc<ValueNode>;
 // Its narrow API prevents the embedded `'static` references from escaping.
 struct OwnedEntry {
     entry: Option<MapEntry>,
-    _list: SkipList,
+    _list: Arc<SkipList>,
 }
 
 impl OwnedEntry {
-    fn new(list: &SkipList, entry: Entry<'_, Bytes, VersionChain>) -> Self {
-        let list = list.clone();
+    fn new(list: &Arc<SkipList>, entry: Entry<'_, Bytes, VersionChain>) -> Self {
+        let list = Arc::clone(list);
         // SAFETY: at pinned Crossbeam revision c4abd1b9, Entry owns an atomic
-        // reference to its node independently of epoch guards. The cloned list
-        // keeps the borrowed map alive, and Drop releases entry before list.
+        // reference to its node independently of epoch guards. The iterator's
+        // shared owner keeps the map alive, and Drop releases entry before list.
         // The forged lifetime stays encapsulated behind methods that borrow
         // OwnedEntry. Re-audit these invariants before changing the revision.
         let entry = unsafe { mem::transmute::<Entry<'_, Bytes, VersionChain>, MapEntry>(entry) };
@@ -310,9 +322,9 @@ impl OwnedEntry {
 // SAFETY: at pinned Crossbeam revision c4abd1b9, map::Entry contains only a map
 // reference and an atomically reference-counted node pointer, not an epoch
 // Guard or LocalHandle. Navigation and Drop pin whichever thread calls them;
-// key and value are Send + Sync; and OwnedEntry's cloned map outlives entry.
-// Re-audit Entry/RefEntry, navigation, release, and these tests before changing
-// the pinned Crossbeam revision.
+// key and value are Send + Sync; and OwnedEntry's shared map owner outlives
+// entry. Re-audit Entry/RefEntry, navigation, release, and these tests before
+// changing the pinned Crossbeam revision.
 unsafe impl Send for OwnedEntry {}
 
 impl Drop for OwnedEntry {
@@ -352,7 +364,9 @@ impl SkipList {
             entry: None,
             value_head: None,
             older_value_node: None,
-            list: self.clone(),
+            // Each iterator has its own owner so repositioning its entries
+            // does not contend on the shared core's reference count.
+            list: Arc::new(self.clone()),
             reversed,
         }
     }
@@ -568,7 +582,7 @@ pub struct SkIterator {
     entry: Option<OwnedEntry>,
     value_head: Option<ValueHeadGuard>,
     older_value_node: Option<Arc<ValueNode>>,
-    list: SkipList,
+    list: Arc<SkipList>,
     reversed: bool,
 }
 
@@ -883,6 +897,55 @@ mod tests {
         assert_eq!(reverse.key().deref(), b"b");
         reverse.next();
         assert_eq!(reverse.key().deref(), b"a");
+    }
+
+    #[test]
+    fn test_iterator_seeks_do_not_clone_shared_map() {
+        let list = SkipList::new();
+        put(&list, b"b", 1, b"value");
+        let mut forward = list.new_iterator(false);
+        let mut reverse = list.new_iterator(true);
+        let owners = Arc::strong_count(&list.core);
+
+        for iter in [&mut forward, &mut reverse] {
+            iter.rewind();
+            assert!(iter.valid());
+            assert_eq!(Arc::strong_count(&list.core), owners);
+            for key in [b"".as_slice(), b"a", b"b", b"c"] {
+                iter.seek(InnerKey::from_inner_buf(key));
+                assert_eq!(Arc::strong_count(&list.core), owners);
+                iter.next();
+                assert_eq!(Arc::strong_count(&list.core), owners);
+            }
+        }
+    }
+
+    #[test]
+    fn test_iterator_keeps_map_alive_after_source_drop() {
+        for reversed in [false, true] {
+            let mut iter = {
+                let list = SkipList::new();
+                put(&list, b"b", 1, b"value-1");
+                put(&list, b"b", 2, b"value-2");
+                let mut iter = list.new_iterator(reversed);
+                iter.seek(InnerKey::from_inner_buf(b"b"));
+                iter
+            };
+
+            std::thread::spawn(move || {
+                assert_eq!(iter.value().get_value(), b"value-2");
+                assert!(iter.next_version());
+                assert_eq!(iter.value().get_value(), b"value-1");
+                iter.next();
+                assert!(!iter.valid());
+                iter.seek(InnerKey::from_inner_buf(b"b"));
+                assert!(iter.valid());
+                assert_eq!(iter.key().deref(), b"b");
+                assert_eq!(iter.value().get_value(), b"value-2");
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     fn collect_entries(iterator: &mut dyn Iterator) -> Vec<(Vec<u8>, u64, bool, Vec<u8>)> {

@@ -1043,7 +1043,7 @@ slice-cpu-us = 50
 
         let report = run(&config, &handle, metric_store, worker_cpu_time).unwrap();
         drop(handle);
-        pool.shutdown();
+        drop(pool);
 
         assert!(!report.slow_tasks.is_empty());
         assert!(report.slow_tasks.iter().all(|task| {

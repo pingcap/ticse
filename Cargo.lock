@@ -416,6 +416,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "asn1-rs"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
+dependencies = [
+ "asn1-rs-derive",
+ "asn1-rs-impl",
+ "displaydoc",
+ "nom 7.1.3",
+ "num-traits",
+ "rusticata-macros",
+ "thiserror 2.0.18",
+ "time 0.3.47",
+]
+
+[[package]]
+name = "asn1-rs-derive"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.104",
+ "synstructure",
+]
+
+[[package]]
+name = "asn1-rs-impl"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.104",
+]
+
+[[package]]
 name = "assert-json-diff"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2228,7 +2267,6 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
- "overload_protector",
  "papaya",
  "paste",
  "pd_client",
@@ -2240,6 +2278,7 @@ dependencies = [
  "raft",
  "raftstore",
  "rand 0.8.5",
+ "rcgen",
  "recovery",
  "regex",
  "resolved_ts",
@@ -2249,6 +2288,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rustls",
  "schema",
  "seahash",
  "security",
@@ -2271,6 +2311,7 @@ dependencies = [
  "tikv_kv",
  "tikv_util",
  "tokio",
+ "tokio-rustls",
  "tokio-timer",
  "tokio-util",
  "toml",
@@ -3045,6 +3086,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bef552e6f588e446098f6ba40d89ac146c8c7b64aade83c051ee00bb5d2bc18d"
 dependencies = [
  "uuid 1.2.2",
+]
+
+[[package]]
+name = "der-parser"
+version = "10.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
+dependencies = [
+ "asn1-rs",
+ "displaydoc",
+ "nom 7.1.3",
+ "num-bigint 0.4.6",
+ "num-traits",
+ "rusticata-macros",
 ]
 
 [[package]]
@@ -5545,7 +5600,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=107095f#107095f1d2508bb8b9aaba877a9e2450ff7d0ab0"
+source = "git+https://github.com/pingcap/kvproto.git?rev=d80b6c5e7821b55f78092caead501ab0f00102da#d80b6c5e7821b55f78092caead501ab0f00102da"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -6736,6 +6791,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oid-registry"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
+dependencies = [
+ "asn1-rs",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6743,9 +6807,9 @@ checksum = "42f5e15c9953c5e4ccceeb2e7382a716482c34515315f7b03532b8b4e8393d2d"
 
 [[package]]
 name = "oneshot"
-version = "0.1.11"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4ce411919553d3f9fa53a0880544cda985a112117a0444d5ff1e870a893d6ea"
+checksum = "269bca4c2591a28585d6bf10d9ed0332b7d76900a1b02bec41bdc3a2cdcda107"
 
 [[package]]
 name = "online_config"
@@ -6865,23 +6929,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
-name = "overload_protector"
-version = "0.1.0"
-dependencies = [
- "online_config",
- "serde",
- "serde_derive",
- "slog",
- "slog-global",
- "tikv_util",
- "txn_types",
- "workspace-hack",
-]
-
-[[package]]
 name = "ownedbytes"
 version = "0.7.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -8055,6 +8105,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time 0.3.47",
+ "yasna",
+]
+
+[[package]]
 name = "recovery"
 version = "0.1.0"
 dependencies = [
@@ -8353,6 +8416,7 @@ dependencies = [
  "toml",
  "tracker",
  "workspace-hack",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -8747,6 +8811,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusticata-macros"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
+dependencies = [
+ "nom 7.1.3",
+]
+
+[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8774,9 +8847,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.40"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef86cd5876211988985292b91c96a8f2d298df24e75989a43a3c73f2d4d8168b"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "log",
  "once_cell",
@@ -8807,9 +8880,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -8984,6 +9057,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "prometheus",
+ "rcgen",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -8998,6 +9072,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "workspace-hack",
+ "x509-parser",
 ]
 
 [[package]]
@@ -10149,7 +10224,7 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.22.1"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "aho-corasick",
  "arc-swap 1.7.1",
@@ -10199,7 +10274,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.6.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "bitpacking",
 ]
@@ -10207,7 +10282,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.3.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -10222,7 +10297,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.7.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -10245,7 +10320,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.22.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "nom 7.1.3",
 ]
@@ -10253,7 +10328,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.3.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "tantivy-bitpacker",
  "tantivy-common",
@@ -10264,7 +10339,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.3.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "murmurhash32",
  "rand_distr",
@@ -10274,16 +10349,16 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.3.0"
-source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#392142b1eefa9258731b1c8483632c4a70bc32d8"
+source = "git+https://github.com/pingcap/tantivy.git?branch=cse-0.22.1#ee0e1088d2326ac65ba12d2a90134e9f530a95f6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tar"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22692a6476a21fa75fdfc11d452fda482af402c008cdbaf3476414e122040973"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
  "filetime",
  "libc",
@@ -10996,6 +11071,7 @@ dependencies = [
  "log_wrappers",
  "match-template",
  "protobuf 2.8.0",
+ "rand 0.8.5",
  "slog",
  "slog-global",
  "smallvec",
@@ -11130,7 +11206,6 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
- "overload_protector",
  "panic_hook",
  "papaya",
  "parking_lot 0.12.5",
@@ -11358,6 +11433,7 @@ dependencies = [
 name = "tikv_util"
 version = "0.1.0"
 dependencies = [
+ "arc-swap 1.7.1",
  "async-speed-limit",
  "backtrace",
  "byteorder",
@@ -11543,7 +11619,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#9fd33ded6f2c94633e601104cde26f2bdb5147d5"
+source = "git+https://github.com/pingcap/tipb.git#59b678398b175538bba2599a1aefd3b4ecb1fd3d"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
@@ -11563,9 +11639,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.41.1"
+version = "1.43.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cfb5bee7a6a52939ca9224d6ac897bb669134078daa8735560897f69de4d33"
+checksum = "492a604e2fd7f814268a378409e6c92b5525d747d10db9a229723f55a417958c"
 dependencies = [
  "backtrace",
  "bytes",
@@ -11601,9 +11677,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-macros"
-version = "2.4.0"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "693d596312e88961bc67d7f1f97af8a70227d9f90c31bba5806eec004978d752"
+checksum = "6e06d43f1345a3bcd39f6a56dbb7dcab2ba47e68e8ac134855e7e2bdbaf8cab8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12477,9 +12553,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.7"
+version = "1.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52f5ee44c96cf55f1b349600768e3ece3a8f26010c05265ab73f945bb1a2eb9d"
+checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -12761,6 +12837,7 @@ dependencies = [
  "data-encoding",
  "deranged",
  "digest 0.10.7",
+ "displaydoc",
  "either",
  "event-listener 5.4.1",
  "flate2",
@@ -12792,6 +12869,7 @@ dependencies = [
  "multimap",
  "nom 7.1.3",
  "num 0.4.3",
+ "num-bigint 0.4.6",
  "num-integer",
  "num-iter",
  "num-rational 0.4.2",
@@ -12829,6 +12907,7 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "time 0.3.47",
+ "time-macros 0.2.27",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -12858,6 +12937,23 @@ checksum = "d59cefebd0c892fa2dd6de581e937301d8552cb44489cdff035c6187cb63fa5e"
 dependencies = [
  "winapi 0.2.8",
  "winapi-build",
+]
+
+[[package]]
+name = "x509-parser"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
+dependencies = [
+ "asn1-rs",
+ "data-encoding",
+ "der-parser",
+ "lazy_static",
+ "nom 7.1.3",
+ "oid-registry",
+ "rusticata-macros",
+ "thiserror 2.0.18",
+ "time 0.3.47",
 ]
 
 [[package]]
@@ -12919,6 +13015,15 @@ name = "yansi"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time 0.3.47",
+]
 
 [[package]]
 name = "yatp"

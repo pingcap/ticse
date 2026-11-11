@@ -39,6 +39,7 @@ const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
 pub const DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS: usize = 32;
 pub const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 32;
 pub const DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
+pub const DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(1);
 const MIN_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100;
 const MAX_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100_000;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
@@ -58,6 +59,10 @@ pub struct SchedulerKeyspaceFairnessConfig {
     pub slice_precharge_us: u64,
     /// Cooperative poll slice. Zero disables checkpoints for queue-only tests.
     pub max_time_slice_us: u64,
+    /// Maximum number of keyspaces with their own fair-queue group. Zero gives
+    /// every keyspace its own group; a nonzero `K` shares `K / 2` lanes among
+    /// all other keyspaces.
+    pub max_active_keyspaces: usize,
 }
 
 impl Default for SchedulerKeyspaceFairnessConfig {
@@ -67,6 +72,7 @@ impl Default for SchedulerKeyspaceFairnessConfig {
             use_wall_time: true,
             slice_precharge_us: 100,
             max_time_slice_us: tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+            max_active_keyspaces: 0,
         }
     }
 }
@@ -83,6 +89,17 @@ impl SchedulerKeyspaceFairnessConfig {
         }
         if self.max_time_slice_us != 0 && !(100..=100_000).contains(&self.max_time_slice_us) {
             return Err("storage.scheduler-keyspace-fairness.max-time-slice-us must be 0 or between 100 and 100000".into());
+        }
+        let active_keyspaces_range = tikv_util::yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE;
+        if self.max_active_keyspaces != 0
+            && !active_keyspaces_range.contains(&self.max_active_keyspaces)
+        {
+            return Err(format!(
+                "storage.scheduler-keyspace-fairness.max-active-keyspaces must be 0 or between {} and {}",
+                active_keyspaces_range.start(),
+                active_keyspaces_range.end()
+            )
+            .into());
         }
         Ok(())
     }
@@ -247,6 +264,7 @@ impl Default for ReadRescheduleConfig {
 #[derive(Clone, Debug)]
 pub struct StorageRuntimeConfig {
     read_reschedule: ReadRescheduleConfig,
+    read_through_lock_cache_bytes: Arc<AtomicUsize>,
     enable_get_in_read_pool: Arc<AtomicBool>,
     lock_hints: LockHintConfig,
 }
@@ -256,6 +274,9 @@ impl StorageRuntimeConfig {
     pub fn new(config: &Config) -> Self {
         Self {
             read_reschedule: ReadRescheduleConfig::new(config),
+            read_through_lock_cache_bytes: Arc::new(AtomicUsize::new(
+                usize::try_from(config.read_through_lock_cache_size.0).unwrap_or(usize::MAX),
+            )),
             enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
             lock_hints: LockHintConfig::new(
                 &config.committed_locks_allowed_origins,
@@ -268,6 +289,14 @@ impl StorageRuntimeConfig {
     /// Returns the shared online read-reschedule configuration.
     pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
         &self.read_reschedule
+    }
+
+    /// Returns the current maximum total bytes of committed-lock keys and
+    /// values that a CloudStore scanner may cache while validating one range.
+    /// Read requests should load it once to keep the limit stable while they
+    /// run.
+    pub fn read_through_lock_cache_bytes(&self) -> usize {
+        self.read_through_lock_cache_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns the lock-hint policy shared with coprocessor and the config
@@ -284,6 +313,13 @@ impl StorageRuntimeConfig {
 
     pub(crate) fn set_enable_get_in_read_pool(&self, value: bool) {
         self.enable_get_in_read_pool.store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_read_through_lock_cache_size(&self, value: ReadableSize) {
+        self.read_through_lock_cache_bytes.store(
+            usize::try_from(value.0).unwrap_or(usize::MAX),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -387,6 +423,10 @@ pub struct Config {
     /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
     /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
+    /// Maximum total size of committed-lock keys and values cached while a
+    /// CloudStore scanner validates one range. Zero disables read-through for
+    /// scans by returning `KeyIsLocked` for the first matching lock.
+    pub read_through_lock_cache_size: ReadableSize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
     pub scheduler_worker_pool_size: usize,
@@ -409,8 +449,9 @@ pub struct Config {
     /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
     /// Comma-separated request origins allowed to use committed-lock hints.
-    /// Supports `tidb`, `unknown`, and `*`; `!` excludes an origin and always
-    /// wins. Empty denies all; a deny-only list implicitly allows others.
+    /// Supports `tidb`, `unknown`, `ticdc`, `br`, `tiflash`, and `*`.
+    /// `!` excludes an origin and always wins. Empty denies all; a deny-only
+    /// list implicitly allows others.
     pub committed_locks_allowed_origins: String,
     /// Origin policy for resolved-lock hints, with the same syntax as above.
     pub resolved_locks_allowed_origins: String,
@@ -481,6 +522,7 @@ impl Default for Config {
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
             cloud_store_fair_cpu_checkpoint_entries:
                 DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            read_through_lock_cache_size: DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
             scheduler_worker_pool_size: default_scheduler_worker_pool_size(cpu_num),
             scheduler_low_priority_worker_pool_size: None,
@@ -1032,6 +1074,14 @@ mod tests {
         config.scheduler_keyspace_fairness.slice_precharge_us = 10_001;
         assert!(config.validate().is_err());
         config.scheduler_keyspace_fairness.slice_precharge_us = 100;
+        for max_active_keyspaces in [1, 33] {
+            config.scheduler_keyspace_fairness.max_active_keyspaces = max_active_keyspaces;
+            assert!(config.validate().is_err());
+        }
+        for max_active_keyspaces in [0, 2, 32, 16] {
+            config.scheduler_keyspace_fairness.max_active_keyspaces = max_active_keyspaces;
+            config.validate().unwrap();
+        }
         config.scheduler_keyspace_fairness.use_wall_time = false;
         config.validate().unwrap();
         let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();

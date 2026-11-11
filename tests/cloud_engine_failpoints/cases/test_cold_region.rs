@@ -18,7 +18,7 @@ use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, ColdPeerStateKind, ColdRegionPolicy, PeerMsg, ReadResponse, StoreMsg,
-        metrics::COLD_CAMPAIGN_EVENT_COUNTER_VEC,
+        load_last_peer_state, metrics::COLD_CAMPAIGN_EVENT_COUNTER_VEC,
     },
 };
 use test_cloud_server::{
@@ -27,7 +27,7 @@ use test_cloud_server::{
     keyspace::{CreateKeyspaceOptions, make_row_key},
     util::Mutation,
 };
-use test_raftstore::{new_read_index_cmd, new_request};
+use test_raftstore::{new_admin_request, new_prepare_merge, new_read_index_cmd, new_request};
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableDuration;
 
@@ -59,18 +59,32 @@ fn new_cluster() -> (
     Vec<u16>,
     Arc<Mutex<HashMap<u16, RaftRouter>>>,
 ) {
+    new_cluster_with_election_timeout(ELECTION_TIMEOUT)
+}
+
+fn new_cluster_with_election_timeout(
+    election_timeout: Duration,
+) -> (
+    ServerCluster,
+    Vec<u16>,
+    Arc<Mutex<HashMap<u16, RaftRouter>>>,
+) {
     let nodes = alloc_node_id_vec(NODE_COUNT);
     let routers = Arc::new(Mutex::new(HashMap::new()));
     let hook_routers = routers.clone();
-    let cluster = ServerClusterBuilder::new(nodes.clone(), configure_cold_region)
-        .memory_capacity_ratio(1.0 / NODE_COUNT as f64)
-        .before_run_server(move |node_id, server| {
-            hook_routers
-                .lock()
-                .unwrap()
-                .insert(node_id, server.get_raft_router());
-        })
-        .build();
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |node, cfg| {
+        configure_cold_region(node, cfg);
+        cfg.raft_store.raft_election_timeout_ticks =
+            (election_timeout.as_millis() / BASE_TICK.as_millis()) as usize;
+    })
+    .memory_capacity_ratio(1.0 / NODE_COUNT as f64)
+    .before_run_server(move |node_id, server| {
+        hook_routers
+            .lock()
+            .unwrap()
+            .insert(node_id, server.get_raft_router());
+    })
+    .build();
     cluster.wait_region_replicated(&[], NODE_COUNT);
     (cluster, nodes, routers)
 }
@@ -314,4 +328,62 @@ fn test_cold_read_index_timeout_lifecycle() {
     drop(pause_guard);
 
     wait_all_peers_cold(&cluster, &nodes, &routers, region_id);
+}
+
+#[test]
+fn test_store_prepare_merge_from_cold_leader_rolls_back_automatically() {
+    // Keep the same leader while the post-PrepareMerge initial flush drains.
+    let (cluster, nodes, routers) = new_cluster_with_election_timeout(Duration::from_secs(10));
+    let mut client = cluster.new_client();
+    let (source, _) = create_cold_region(&cluster, &mut client);
+    let (target, _) = create_cold_region(&cluster, &mut client);
+    assert_eq!(source.get_end_key(), target.get_start_key());
+    cluster.get_pd_client().disable_default_operator();
+    wait_all_peers_cold(&cluster, &nodes, &routers, source.get_id());
+
+    let leader = cluster.leader_of_region(source.get_id()).unwrap();
+    let leader_node = cluster.get_server_node_id(leader.get_store_id()).unwrap();
+    let leader_router = routers.lock().unwrap()[&leader_node].clone();
+    let source_states = || {
+        source
+            .get_peers()
+            .iter()
+            .map(|peer| {
+                let node = cluster.get_server_node_id(peer.get_store_id()).unwrap();
+                load_last_peer_state(&cluster.get_rfengine(node), peer.get_id()).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    // Force the rollback obligation that a stale target would also produce.
+    // PrepareMerge itself still passes the normal leader checks and applies.
+    let _guard = FailpointGuard::new().cfg("on_schedule_merge_error", "return");
+    let mut request = new_admin_request(
+        source.get_id(),
+        source.get_region_epoch(),
+        new_prepare_merge(target),
+    );
+    request.mut_header().set_peer(leader.clone());
+    let (tx, rx) = mpsc::channel();
+    leader_router.send_store_msg(StoreMsg::PrepareMerge {
+        region_id: source.get_id(),
+        req: request,
+        callback: Callback::write(Box::new(move |response| tx.send(response).unwrap())),
+    });
+    let response = rx.recv_timeout(STATE_WAIT_TIMEOUT).unwrap().response;
+    assert!(!response.get_header().has_error(), "{:?}", response);
+
+    // Regular ticks must publish the initial-flush commit and drive quorum
+    // rollback without any test-injected ticks or a replacement leader.
+    wait_until(
+        || {
+            source_states().iter().all(|state| {
+                state.get_state() == kvproto::raft_serverpb::PeerState::Normal
+                    && !state.has_merge_state()
+                    && state.get_region().get_region_epoch().get_version()
+                        > source.get_region_epoch().get_version() + 1
+            })
+        },
+        "automatic rollback on all three replicas",
+    );
+    assert_eq!(cluster.leader_of_region(source.get_id()), Some(leader));
 }

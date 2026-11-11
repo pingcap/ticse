@@ -651,7 +651,7 @@ mod tests {
         ctx.global
             .engines
             .raft
-            .write(std::mem::take(&mut ctx.raft_wb))
+            .write(std::mem::take(ctx.persist.unclassified_writes()))
             .unwrap();
         let state = load_export_state(&ctx.global.engines.raft, 103).unwrap();
         assert_eq!(

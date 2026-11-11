@@ -3,6 +3,8 @@
 
 #![cfg_attr(test, feature(test))]
 #![feature(debug_closure_helpers)]
+// Combined backup and persistence metrics exceed the default macro recursion depth.
+#![recursion_limit = "256"]
 
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;

@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
 
@@ -370,7 +382,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
         ia_mgr: &crate::ia::manager::IaManager,
         keyspace_id: u32,
         timeout: std::time::Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> crate::table::columnar::ColumnarPrefetchResult {
         self.inner
             .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
             .await
@@ -1088,8 +1100,8 @@ mod tests {
             _ia_mgr: &crate::ia::manager::IaManager,
             _keyspace_id: u32,
             _timeout: std::time::Duration,
-        ) -> crate::table::Result<Option<f64>> {
-            Ok(None)
+        ) -> crate::table::columnar::ColumnarPrefetchResult {
+            Ok((None, Vec::new()))
         }
 
         async fn try_read_block(

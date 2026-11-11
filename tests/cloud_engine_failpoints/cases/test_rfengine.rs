@@ -1,18 +1,36 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
-    fs,
+    fs, io,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
 };
 
 use api_version::ApiV2;
-use kvproto::kvrpcpb::Op;
-use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
+use kvproto::{kvrpcpb::Op, raft_serverpb::RegionLocalState};
+use protobuf::Message;
+use raft::eraftpb::Entry;
+use rfengine::{
+    RFENGINE_DFS_WORKER_HEALTHY_GAUGE, RfEngine, RfEngineConfig, WriteBatch, region_state_key,
+};
 use test_cloud_server::{
     ServerCluster, alloc_node_id_vec,
     client::{MutateOptions, PrewriteExt, TxnMutations},
@@ -24,7 +42,7 @@ use test_pd_client::PdClientExt;
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableSize, info};
 
-use crate::cases::{i_to_key, i_to_keyspace_key, random_value_1kb};
+use crate::cases::{FailpointGuard, i_to_key, i_to_keyspace_key, random_value_1kb};
 
 fn new_lock_mutation(key: Vec<u8>) -> Mutation {
     Mutation {
@@ -290,6 +308,133 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
     cluster.start_node(target_node_id, |_, _| {});
     client.verify_data_with_ref_store();
     cluster.stop();
+}
+
+#[test]
+fn test_cross_keyspace_reopen_across_compaction_publish() {
+    let source = tempfile::tempdir().unwrap();
+    let before = tempfile::tempdir().unwrap();
+    let after = tempfile::tempdir().unwrap();
+    let mut cfg = RfEngineConfig::default();
+    // The header, two small batches, and the EOF marker occupy four 4 KiB
+    // blocks. The third batch rotates before being written to the next epoch.
+    cfg.target_file_size = ReadableSize::kb(16);
+    cfg.compaction_batch_size = 1;
+    let engine = RfEngine::open(source.path(), &cfg, None, None).unwrap();
+
+    let (captured, images) = mpsc::channel();
+    let capture = |target: &Path| {
+        let source = source.path().to_path_buf();
+        let target = target.to_path_buf();
+        let captured = captured.clone();
+        move || {
+            // Rotate is queued after the successor is persisted. The foreground
+            // writes are finished, and the compactor itself is copying the files.
+            let result = (|| -> io::Result<()> {
+                for entry in fs::read_dir(&source)? {
+                    let entry = entry?;
+                    if entry.file_name() != "LOCK" {
+                        fs::copy(entry.path(), target.join(entry.file_name()))?;
+                    }
+                }
+                Ok(())
+            })();
+            let _ = captured.send(result);
+        }
+    };
+    let guard = FailpointGuard::new()
+        .cfg_callback("rfengine::compact_before_sync_dir", capture(before.path()))
+        .cfg_callback(
+            "rfengine::compact_after_manifest_persist",
+            capture(after.path()),
+        );
+
+    let peers = [(11, 21, 1), (12, 22, 2)];
+    let states = [
+        (1, b"predecessor".as_slice()),
+        (2, b"envelope"),
+        (3, b"successor"),
+    ];
+    let start_epoch = engine.get_epoch_offset().0;
+    for (index, state) in states {
+        let mut batch = WriteBatch::new();
+        for (peer_id, region_id, keyspace_id) in peers {
+            let mut entry = Entry::new();
+            entry.set_index(u64::from(index));
+            entry.set_term(1);
+            entry.set_data(vec![keyspace_id, index].into());
+            let keyspace_id = u32::from(keyspace_id);
+            if index == 1 {
+                // WAL replay derives the keyspace from the region state.
+                let (start_key, end_key) = ApiV2::get_txn_keyspace_range(keyspace_id);
+                let mut local_state = RegionLocalState::new();
+                let region = local_state.mut_region();
+                region.set_id(region_id);
+                region.set_start_key(start_key);
+                region.set_end_key(end_key);
+                batch.set_state(
+                    peer_id,
+                    region_id,
+                    keyspace_id,
+                    &region_state_key(1),
+                    &local_state.write_to_bytes().unwrap(),
+                );
+            }
+            batch.append_raft_log(peer_id, region_id, keyspace_id, &entry);
+            batch.set_state(peer_id, region_id, keyspace_id, state, entry.get_data());
+            batch.set_state(peer_id, region_id, keyspace_id, b"latest", entry.get_data());
+        }
+        engine.write(batch).unwrap();
+        assert_eq!(
+            engine.get_epoch_offset().0,
+            start_epoch + u32::from(index == 3)
+        );
+    }
+    for _ in 0..2 {
+        images
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .unwrap();
+    }
+    drop(guard);
+    engine.stop_worker(false);
+
+    cfg.disable_compaction = true;
+    for (image, published) in [(before, false), (after, true)] {
+        let manifest = fs::metadata(image.path().join("MANIFEST")).unwrap();
+        assert_eq!(manifest.len() > 0, published);
+        let reopened = RfEngine::open(image.path(), &cfg, None, None).unwrap();
+        for (peer_id, region_id, keyspace_id) in peers {
+            let stats = reopened.get_peer_stats(peer_id);
+            assert_eq!(stats.region_id, region_id);
+            assert_eq!(stats.keyspace_id, u32::from(keyspace_id));
+            // After publication only the successor comes from WAL. Fetching
+            // the same range must stitch the compacted .rlog and WAL entries.
+            assert_eq!(stats.first_idx, if published { 3 } else { 1 });
+            assert_eq!(reopened.get_last_index(peer_id), Some(3));
+            let mut entries = Vec::new();
+            assert_eq!(
+                reopened
+                    .fetch_raft_entries_to(peer_id, 1, 4, None, &mut entries, None)
+                    .unwrap(),
+                3
+            );
+            for (entry, (index, state)) in entries.iter().zip(states) {
+                let data = [keyspace_id, index];
+                assert_eq!(entry.get_index(), u64::from(index));
+                assert_eq!(entry.get_term(), 1);
+                assert_eq!(entry.get_data(), data);
+                assert_eq!(
+                    reopened.get_state(peer_id, state).as_deref(),
+                    Some(data.as_slice())
+                );
+            }
+            assert_eq!(
+                reopened.get_state(peer_id, b"latest").as_deref(),
+                Some([keyspace_id, 3].as_slice())
+            );
+        }
+    }
 }
 
 #[test]

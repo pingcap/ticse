@@ -34,7 +34,9 @@ use super::recovery_log::{prepare_txn_file_ref, recover_change_set};
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
     RegionIdVer, TERM_KEY, is_change_set_affect_mem_table, is_property_change_set,
-    load_raft_engine_meta, load_raft_truncated_state, load_region_state, rlog,
+    load_raft_engine_meta, load_raft_truncated_state, load_region_state,
+    recovery_dependency::{DependencyRelease, RecoveryDependency},
+    rlog,
 };
 
 #[derive(Clone)]
@@ -364,7 +366,7 @@ struct PeerToDestroy {
     region_id: u64,
     peer_id: u64,
     shard_ver: u64,
-    parent_id: Option<u64>,
+    release: Option<DependencyRelease>,
 }
 
 impl kvengine::MetaIterator for RecoverHandler {
@@ -378,13 +380,18 @@ impl kvengine::MetaIterator for RecoverHandler {
 
         let mut peers_to_destroy = vec![];
         let mut region_ids_to_destroy = HashSet::default();
-        let mut destroy_peer = |region_local_state, region_id, peer_id, shard_ver, parent_id| {
+        let mut destroy_peer = |region_local_state,
+                                region_id,
+                                peer_id,
+                                shard_ver,
+                                dependency: Option<RecoveryDependency>,
+                                cause| {
             peers_to_destroy.push(PeerToDestroy {
                 region_local_state,
                 region_id,
                 peer_id,
                 shard_ver,
-                parent_id,
+                release: dependency.map(|edge| DependencyRelease::new(edge, cause)),
             });
             region_ids_to_destroy.insert(region_id);
         };
@@ -403,11 +410,12 @@ impl kvengine::MetaIterator for RecoverHandler {
                         );
                     });
 
-                let parent_id = cs.has_parent().then(|| {
-                    let parent = cs.get_parent();
-                    self.rf_engine.add_dependent(parent.shard_id, region_id);
-                    parent.shard_id
-                });
+                let dependency = RecoveryDependency::from_change_set(&cs);
+                if let Some(edge) = dependency {
+                    if self.rf_engine.add_dependent(edge.parent.id, region_id) {
+                        edge.log(store_id, "recovered", "recovery_scan");
+                    }
+                }
 
                 if region_local_state.get_state() == PeerState::Tombstone {
                     info!(
@@ -420,7 +428,8 @@ impl kvengine::MetaIterator for RecoverHandler {
                         region_id,
                         peer_id,
                         cs.shard_ver,
-                        parent_id,
+                        dependency,
+                        "recovery_tombstone",
                     );
                     continue;
                 }
@@ -445,7 +454,8 @@ impl kvengine::MetaIterator for RecoverHandler {
                         region_id,
                         peer_id,
                         cs.shard_ver,
-                        parent_id,
+                        dependency,
+                        "recovery_removed_peer",
                     );
                     continue;
                 }
@@ -457,7 +467,8 @@ impl kvengine::MetaIterator for RecoverHandler {
                             region_id,
                             peer_id,
                             cs.shard_ver,
-                            parent_id,
+                            dependency,
+                            "recovery_region_removed_by_pd",
                         );
                         continue;
                     }
@@ -515,6 +526,7 @@ impl kvengine::MetaIterator for RecoverHandler {
             }
         }
 
+        let mut persisted_releases = Vec::new();
         for mut peer in peers_to_destroy {
             let mut has_dependent = false;
             self.rf_engine
@@ -551,19 +563,29 @@ impl kvengine::MetaIterator for RecoverHandler {
                 keyspace_id,
                 TRUNCATE_ALL_INDEX,
             );
-            if let Some(&parent_id) = peer.parent_id.as_ref() {
-                self.rf_engine.remove_dependent(parent_id, peer.region_id);
+            if let Some(release) = peer.release {
+                let (_, removed) = self
+                    .rf_engine
+                    .remove_dependent_with_status(release.edge.parent.id, peer.region_id);
+                if removed {
+                    persisted_releases.push(release);
+                }
             }
             info!(
                 "{}:{}:{} destroy stale/removed peer",
                 store_id, peer.region_id, peer.shard_ver;
                 "peer_id" => peer.peer_id,
-                "parent_id" => peer.parent_id,
+                "parent_id" => peer.release.map(|release| release.edge.parent.id),
             );
         }
 
         if !wb.is_empty() {
             self.rf_engine.write(wb).unwrap();
+            for release in persisted_releases {
+                release
+                    .edge
+                    .log(store_id, "release_persisted", release.cause);
+            }
         }
         Ok(())
     }

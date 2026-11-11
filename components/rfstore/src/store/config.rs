@@ -717,8 +717,15 @@ pub struct Config {
 
     /// The maximum batch size for raft worker in bytes.
     /// Controls how much data is processed in each raft worker batch for
-    /// efficiency.
+    /// efficiency, and is also the byte target of IO persistence batching.
+    /// The validated keyspace-fairness configuration sets this explicitly to
+    /// 512 KiB; the default stays at the historical 1 MiB value.
     pub raft_worker_max_batch_size: ReadableSize,
+
+    /// Schedule independently persistable Raft IO work fairly by keyspace.
+    /// This startup-only feature preserves the original FIFO path when off.
+    #[online_config(skip)]
+    pub io_worker_keyspace_fairness: bool,
 
     /// The minimum duration for IO worker to write data (ms).
     /// Used to avoid too frequent writes and reduce write amplification in
@@ -759,6 +766,11 @@ pub struct Config {
     /// MVCC.
     #[serde(alias = "update_safe_ts_interval")]
     pub update_gc_safe_point_interval: ReadableDuration,
+
+    /// Subscribe to incremental PD GC states. Disabled by default; Starter opts
+    /// in explicitly. Changing the synchronization source requires a restart.
+    #[online_config(skip)]
+    pub enable_watch_gc_states: bool,
 
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
@@ -934,6 +946,7 @@ impl Default for Config {
             // worker.
             aux_worker_max_util: 60,
             raft_worker_max_batch_size: ReadableSize::mb(1),
+            io_worker_keyspace_fairness: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,
@@ -944,6 +957,7 @@ impl Default for Config {
             maintenance_tick_interval: ReadableDuration::minutes(1),
             file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
+            enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
             raft_log_export_segment_size: ReadableSize::mb(200),
             raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
@@ -1481,6 +1495,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_io_worker_keyspace_fairness_is_startup_only_and_defaults_to_disabled() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.io_worker_keyspace_fairness);
+
+        let cfg: Config = toml::from_str("io-worker-keyspace-fairness = true").unwrap();
+        assert!(cfg.io_worker_keyspace_fairness);
+        let serialized = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert!(decoded.io_worker_keyspace_fairness);
+        assert_eq!(
+            cfg.typed().get("io_worker_keyspace_fairness"),
+            Some(&online_config::ConfigValue::Skip)
+        );
+        assert!(
+            !default_cfg
+                .diff(&cfg)
+                .contains_key("io_worker_keyspace_fairness")
+        );
+    }
+
+    #[test]
     fn test_removed_idle_worker_config_keys_are_ignored() {
         let cfg: Config =
             toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
@@ -1491,6 +1526,18 @@ mod tests {
         let serialized = toml::to_string(&cfg).unwrap();
         assert!(!serialized.contains("peer-idle-duration"));
         assert!(!serialized.contains("idle-worker-tick-slow"));
+    }
+
+    #[test]
+    fn test_watch_gc_states_is_disabled_by_default_and_accepts_startup_config() {
+        assert!(!Config::default().enable_watch_gc_states);
+        let configured: Config = toml::from_str("enable-watch-gc-states = true").unwrap();
+        assert!(configured.enable_watch_gc_states);
+        assert!(
+            !Config::default()
+                .diff(&configured)
+                .contains_key("enable_watch_gc_states")
+        );
     }
 
     #[test]
@@ -1523,6 +1570,7 @@ mod tests {
     fn test_raft_batch_size_limits() {
         let mut cfg = Config::new();
         assert_eq!(cfg.raft_entry_max_size, ReadableSize::mb(16));
+        assert_eq!(cfg.raft_worker_max_batch_size, ReadableSize::mb(1));
         cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
         cfg.validate(
             ReadableSize::mb(96),

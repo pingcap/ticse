@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{sync::Arc, time::Duration};
 
@@ -10,7 +22,10 @@ use crate::table::{
     file::{File, FileMmapGuard, InMemFile, MmapData},
     fts::{
         FtsCache, FtsIndexReader, FtsLevels,
-        dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
+        dedicated_file::{
+            DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile,
+            test::{assert_phrase_query_pks, multifield_dedicated_file},
+        },
         iter::{IntPk, PkReader, PkType},
         lp_key,
         test_util::new_ded,
@@ -28,6 +43,49 @@ impl FtsDedSnapVersionAllocator for TestSnapVersionAllocator {
         self.next += 1;
         Ok(self.next)
     }
+}
+
+#[tokio::test]
+async fn test_multifield_l2_merge_preserves_phrase_matches_and_sub_boundaries() -> Result<()> {
+    // Interleave PKs across inputs so merging must remap Tantivy document IDs.
+    let first = multifield_dedicated_file(
+        1,
+        &[
+            (1, "alpha beta", "beta alpha"),
+            (3, "alpha gap beta", "beta gap alpha"),
+        ],
+    )?;
+    let second = multifield_dedicated_file(
+        2,
+        &[
+            (2, "beta alpha", "alpha beta"),
+            (4, "alpha beta", ""),
+            (5, "beta alpha", ""),
+        ],
+    )?;
+    let files = [
+        DedicatedFile::from_buffer(&first)?,
+        DedicatedFile::from_buffer(&second)?,
+    ];
+
+    // Force term boundaries in the actual L2 merge output.
+    let mut options = DedicatedFileBuilderOptions::default();
+    options.tantivy_idx_pos_sub_size = 1;
+    let mut snap_alloc = TestSnapVersionAllocator { next: 2 };
+    let output = merge_fts_l2_files(&files, 0, options, false, &mut snap_alloc)
+        .await?
+        .expect("merging live documents must produce a file");
+    assert_eq!(output.summary.props.get_pk_total(), 5);
+    assert_eq!(output.summary.props.get_snap_version(), 3);
+
+    // Reopen the merged bytes and verify exact PKs and IA read boundaries.
+    assert_phrase_query_pks(output.data.clone(), "body", "alpha beta", &[1, 4]).await?;
+    assert_phrase_query_pks(output.data.clone(), "body", "beta alpha", &[2, 5]).await?;
+    assert_phrase_query_pks(output.data.clone(), "title", "alpha beta", &[2]).await?;
+    assert_phrase_query_pks(output.data.clone(), "title", "beta alpha", &[1]).await?;
+    assert_phrase_query_pks(output.data.clone(), "body", "alpha gap", &[3]).await?;
+    assert_phrase_query_pks(output.data, "title", "alpha gap", &[]).await?;
+    Ok(())
 }
 
 #[tokio::test]

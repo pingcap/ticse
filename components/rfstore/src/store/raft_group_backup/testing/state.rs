@@ -81,12 +81,12 @@ impl ExportPeer {
 
     /// Makes the current Raft batch durable before releasing its replies.
     pub fn persist_batch(&mut self) {
-        if !self.ctx.raft_wb.is_empty() {
+        if !self.ctx.persist.is_empty() {
             self.ctx
                 .global
                 .engines
                 .raft
-                .write(std::mem::take(&mut self.ctx.raft_wb))
+                .write(std::mem::take(self.ctx.persist.unclassified_writes()))
                 .unwrap();
         }
         self.ctx.export_batch.notify();
