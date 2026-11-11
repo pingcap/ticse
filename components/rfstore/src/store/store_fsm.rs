@@ -70,6 +70,7 @@ use tikv_util::{
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
 };
+use tokio_util::sync::{CancellationToken, DropGuard};
 use trace_event::types::TraceContext;
 
 use super::{
@@ -1774,7 +1775,7 @@ pub(crate) struct StoreFsm {
     pub(crate) export_requests: exporting::PublicationRequests,
     export_flushes: Vec<futures::channel::oneshot::Sender<Arc<exporting::FlushResults>>>,
     export_target_size: usize,
-    export_publication: Option<Arc<()>>,
+    export_publication: Option<DropGuard>,
 }
 
 impl StoreFsm {
@@ -1822,8 +1823,7 @@ impl StoreFsm {
                     region: peer.peer.get_preprocessed_region().clone(),
                     peer_id: peer.peer_id(),
                     meta: peer.peer.get_store().shard_meta.as_ref().unwrap().clone(),
-                    backupable_index: peer.peer.backupable_index(),
-                    truncated_index: peer.peer.get_store().truncated_index(),
+                    target_index: peer.peer.backupable_index(),
                     force_generate_initial_snapshot,
                 })
             })
@@ -1835,14 +1835,14 @@ impl StoreFsm {
             }
             return;
         }
-        let publication = Arc::new(());
+        let cancellation = CancellationToken::new();
         let task = exporting::worker::Task {
             regions,
-            publication: Arc::downgrade(&publication),
+            cancellation: cancellation.clone(),
             flushes,
         };
         match ctx.global.raft_log_export_scheduler.schedule_force(task) {
-            Ok(()) => self.export_publication = Some(publication),
+            Ok(()) => self.export_publication = Some(cancellation.drop_guard()),
             Err(err) => error!("failed to schedule raft log publication"; "err" => ?err),
         }
     }

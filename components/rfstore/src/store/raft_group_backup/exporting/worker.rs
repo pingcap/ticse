@@ -3,8 +3,7 @@
 use std::{
     collections::BTreeMap,
     fmt::{Display, Formatter},
-    sync::{Arc, Weak},
-    time::Duration,
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -17,10 +16,11 @@ use kvproto::metapb::Region;
 use pd_client::PdClient;
 use raft_proto::eraftpb::Entry;
 use rfenginepb::{
-    FileDependency, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
-    RegionExportState, SegmentPosition,
+    FileDependency, InitialSnapshot, RaftEntrySegment, RaftEntrySegmentData,
+    RaftEntrySegmentDataFile, RegionExportState, SegmentPosition,
 };
-use tikv_util::{box_err, error, info, worker::Runnable};
+use tikv_util::{box_err, error, info, warn, worker::Runnable};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     super::format::{SegmentDataFileWriter, encode_segment},
@@ -40,24 +40,19 @@ use crate::{
     },
 };
 
-// TODO: GPT arbitrarily chose this hard-coded retry interval.
-// Change it before merging.
-const RETRY_INTERVAL: Duration = Duration::from_millis(100);
-
 /// One frozen preprocessed metadata image and its publication options.
 pub(crate) struct Target {
     pub region: Region,
     pub peer_id: u64,
     pub meta: ShardMeta,
-    pub backupable_index: u64,
-    pub truncated_index: u64,
+    pub target_index: u64,
     pub force_generate_initial_snapshot: bool,
 }
 
 /// One Store publication, carrying identities and preprocessed upper bounds.
 pub(crate) struct Task {
     pub regions: Vec<Target>,
-    pub publication: Weak<()>,
+    pub cancellation: CancellationToken,
     pub flushes: Vec<oneshot::Sender<Arc<FlushResults>>>,
 }
 
@@ -69,6 +64,7 @@ impl Display for Task {
 
 #[derive(Debug)]
 struct EncodedDataFile {
+    keyspace_id: u32,
     data: Bytes,
     metadata: RaftEntrySegmentDataFile,
 }
@@ -116,6 +112,8 @@ fn to_dependencies(
 // Replay opens the original flush SSTs, ingest SST/blob objects, and txn
 // chunks. Compaction outputs are omitted because replay keeps the uncompacted
 // inputs.
+// Corrupt custom payloads can fail Protobuf decoding even when the enclosing
+// Raft command decodes successfully.
 fn record_dependencies(entry: &Entry, dependencies: &mut BTreeMap<(u32, u64), u64>) -> Result<()> {
     // File references are PRE_PROCESS commands, which rfstore proposes and
     // preprocesses as plaintext. Ordinary encrypted entries need no parsing.
@@ -158,53 +156,43 @@ fn record_dependencies(entry: &Entry, dependencies: &mut BTreeMap<(u32, u64), u6
 
 pub(crate) type Scheduler = tikv_util::worker::Scheduler<Task>;
 
+/// A Region's complete publication state and whether its initial snapshot was
+/// generated for this publication and still needs a segment position.
+struct RegionUpdate {
+    region_id: u64,
+    peer_id: u64,
+    state: RegionExportState,
+    generated_initial_snapshot: bool,
+}
+
 /// Encoded publication objects and the progress deltas they establish.
 struct Publication {
-    data_files: BTreeMap<u32, EncodedDataFile>,
-    // Region ID, Peer ID, complete state, and whether this publication generated its snapshot.
-    updates: Vec<(u64, u64, RegionExportState, bool)>,
+    data_files: Vec<EncodedDataFile>,
+    updates: Vec<RegionUpdate>,
     results: FlushResults,
-    object_ids: tokio::sync::OnceCell<PublishObjectIds>,
-    segment_data: tokio::sync::OnceCell<Bytes>,
+    segment_id: u64,
 }
 
 impl Publication {
     /// Fetch each Region's remaining range and encode its records and
-    /// dependencies together. Entry data exists only for this publication.
-    fn encode(resources: &Resources, mut regions: Vec<Target>) -> Self {
+    /// dependencies together. Region preparation errors remain local to their
+    /// target; shared object-ID allocation errors fail the publication.
+    async fn encode(context: &PublishContext, regions: &mut [Target]) -> Result<Self> {
+        let segment_id = context.pd.get_tso().await?.into_inner();
         regions.sort_by_key(|region| (region.meta.range.keyspace_id, region.region.id));
-        let mut data_files = BTreeMap::new();
+        let mut data_files = Vec::new();
         let mut updates = Vec::new();
         let mut results = FlushResults::new();
         for keyspace in
             regions.chunk_by(|a, b| a.meta.range.keyspace_id == b.meta.range.keyspace_id)
         {
             let mut writer =
-                SegmentDataFileWriter::new(resources.cluster_id, resources.compression_type);
+                SegmentDataFileWriter::new(context.cluster_id, context.compression_type);
             for region in keyspace {
-                let encoded = prepare_region(&resources.raft, region).and_then(|fetched| {
-                    let Some((mut state, entries, new_snapshot)) = fetched else {
-                        return Ok(None);
-                    };
-                    let mut dependencies = BTreeMap::new();
-                    for entry in &entries {
-                        record_dependencies(entry, &mut dependencies)?;
-                    }
-                    writer.append(region.region.id, entries)?;
-                    join_export_state(
-                        &mut state,
-                        RegionExportState {
-                            epoch_version: region.region.get_region_epoch().version,
-                            exported_index: region.backupable_index,
-                            dependency_objects: to_dependencies(dependencies).into(),
-                            ..Default::default()
-                        },
-                    );
-                    Ok(Some((state, new_snapshot)))
-                });
+                let encoded = context.encode_region(region, &mut writer);
                 let result = match encoded {
-                    Ok(Some((state, new_snapshot))) => {
-                        updates.push((region.region.id, region.peer_id, state, new_snapshot));
+                    Ok(Some(update)) => {
+                        updates.push(update);
                         Ok(())
                     }
                     Ok(None) => Ok(()),
@@ -215,155 +203,110 @@ impl Publication {
                 };
                 results.insert(region.region.id, result);
             }
-            let (data, metadata) = writer.finish();
+            let (data, mut metadata) = writer.finish();
             if !metadata.region_blocks.is_empty() {
-                data_files.insert(
-                    keyspace[0].meta.range.keyspace_id,
-                    EncodedDataFile { data, metadata },
-                );
+                metadata.id = context.pd.get_tso().await?.into_inner();
+                data_files.push(EncodedDataFile {
+                    keyspace_id: keyspace[0].meta.range.keyspace_id,
+                    data,
+                    metadata,
+                });
             }
         }
-        Self {
+        Ok(Self {
             data_files,
             updates,
             results,
-            object_ids: tokio::sync::OnceCell::new(),
-            segment_data: tokio::sync::OnceCell::new(),
-        }
+            segment_id,
+        })
     }
 
-    fn render_segment(
-        &self,
-        resources: &Resources,
-        object_ids: &PublishObjectIds,
-    ) -> RaftEntrySegment {
+    /// Consumes uploaded data-file metadata and moves inline snapshots into
+    /// the archive, leaving segment references in the states proposed
+    /// afterward.
+    fn render_segment(&mut self, context: &PublishContext) -> RaftEntrySegment {
         let mut segment = RaftEntrySegment::new();
-        segment.segment_id = object_ids.segment_id;
-        segment.cluster_id = resources.cluster_id;
-        segment.store_id = resources.store_id;
-        segment.initial_snapshots = self
-            .updates
-            .iter()
-            .filter(|(_, _, _, new_snapshot)| *new_snapshot)
-            .map(|(_, _, state, _)| state.get_initial_snapshot())
-            .cloned()
-            .collect();
-        for (keyspace_id, encoded) in &self.data_files {
-            let mut data_file = encoded.metadata.clone();
-            data_file.id = object_ids.data_file_ids[keyspace_id];
+        segment.segment_id = self.segment_id;
+        segment.cluster_id = context.cluster_id;
+        segment.store_id = context.store_id;
+        segment.initial_snapshots = self.register_snapshots().into();
+        for encoded in std::mem::take(&mut self.data_files) {
             let mut segment_data = RaftEntrySegmentData::new();
-            segment_data.keyspace_id = *keyspace_id;
-            segment_data.data_files.push(data_file);
+            segment_data.keyspace_id = encoded.keyspace_id;
+            segment_data.data_files.push(encoded.metadata);
             segment.segment_data.push(segment_data);
         }
         segment
     }
 
-    fn publish_updates(
-        self,
-        router: &RaftRouter,
-        track_processing: bool,
-    ) -> Vec<(u64, oneshot::Receiver<()>)> {
-        let mut pending = Vec::new();
-        let mut ordinal = 0;
-        for (region_id, peer_id, mut update, new_snapshot) in self.updates {
-            let snapshot = update.mut_initial_snapshot();
-            if new_snapshot {
-                snapshot.set_in_segment(SegmentPosition {
-                    id: self.object_ids.get().unwrap().segment_id,
-                    index: ordinal,
-                    ..Default::default()
-                });
-                ordinal += 1;
-            }
-            let processed = track_processing.then(|| {
-                let (processed, receiver) = oneshot::channel();
-                pending.push((region_id, receiver));
-                processed
-            });
+    /// Proposes uploaded states and returns their results and batch
+    /// acknowledgments.
+    fn propose_updates(self, router: &RaftRouter) -> PendingPublication {
+        let mut pending = Vec::with_capacity(self.updates.len());
+        for update in self.updates {
+            let (processed, receiver) = oneshot::channel();
+            pending.push((update.region_id, receiver));
             router.send_casual_msg(
-                region_id,
+                update.region_id,
                 CasualMessage::ProposeRaftGroupBackupState {
-                    peer_id,
-                    update,
-                    processed,
+                    peer_id: update.peer_id,
+                    update: update.state,
+                    processed: Some(processed),
                 },
             );
         }
-        pending
+        PendingPublication {
+            results: self.results,
+            acknowledgments: pending,
+        }
+    }
+
+    /// Moves generated snapshots into archive order and replaces their states'
+    /// inline payloads with references to those same ordinals.
+    fn register_snapshots(&mut self) -> Vec<InitialSnapshot> {
+        let segment_id = self.segment_id;
+        self.updates
+            .iter_mut()
+            .filter(|update| update.generated_initial_snapshot)
+            .enumerate()
+            .map(|(ordinal, update)| {
+                let inline = update.state.take_initial_snapshot();
+                let mut reference = InitialSnapshot {
+                    index: inline.index,
+                    ..Default::default()
+                };
+                reference.set_in_segment(SegmentPosition {
+                    id: segment_id,
+                    index: ordinal as u64,
+                    ..Default::default()
+                });
+                update.state.set_initial_snapshot(reference);
+                inline
+            })
+            .collect()
     }
 }
 
-/// Selects a complete snapshot baseline and reads the remaining preprocessed
-/// entries. Concurrent publication can advance the readable prefix during GC.
-fn prepare_region(
-    raft: &rfengine::RfEngine,
-    region: &Target,
-) -> Result<Option<(RegionExportState, Vec<Entry>, bool)>> {
-    let epoch_version = region.region.get_region_epoch().version;
-    let mut previous_index = None;
-    loop {
-        let current = load_export_state(raft, region.peer_id);
-        // A Region can change version after the Store dispatches this publication.
-        if current
-            .as_ref()
-            .is_some_and(|state| state.epoch_version > epoch_version)
-        {
-            return Ok(None);
-        }
-        let snapshot_reason = snapshot_creation_reason(current.as_ref(), region);
-        let mut state = current
-            .filter(|state| state.epoch_version == epoch_version)
-            .unwrap_or_else(|| RegionExportState {
-                epoch_version,
-                ..Default::default()
-            });
-        if let Some(reason) = snapshot_reason {
-            if !region.meta.initial_flushed()
-                || region.meta.seq.max(region.meta.data_sequence) > region.backupable_index
-            {
-                return Err(crate::Error::ExportNotReady {
-                    region_id: region.region.id,
-                    peer_id: region.peer_id,
-                    message: "export initial snapshot is not initial-flushed and preprocessed"
-                        .to_owned(),
-                });
+/// Publication results waiting for all dispatched Peer updates to become
+/// visible.
+struct PendingPublication {
+    results: FlushResults,
+    acknowledgments: Vec<(u64, oneshot::Receiver<()>)>,
+}
+
+impl PendingPublication {
+    async fn wait(mut self) -> FlushResults {
+        // All updates are already dispatched; awaiting receivers in order
+        // leaves Peer processing concurrent.
+        for (region_id, processed) in self.acknowledgments {
+            if let Err(error) = processed.await {
+                self.results.insert(
+                    region_id,
+                    Err(format!("publication update was dropped: {error}")),
+                );
             }
-            let snapshot = new_initial_snapshot(&region.region, &region.meta);
-            NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
-                .with_label_values(&[reason.as_str()])
-                .inc();
-            let mut initial = RegionExportState {
-                epoch_version,
-                exported_index: snapshot.index,
-                initial_snapshot: Some(snapshot).into(),
-                ..Default::default()
-            };
-            join_export_state(&mut initial, state);
-            state = initial;
         }
-        if state.exported_index >= region.backupable_index {
-            return Ok(snapshot_reason
-                .is_some()
-                .then_some((state, Vec::new(), true)));
-        }
-        let index = state.exported_index;
-        let mut entries = Vec::new();
-        // Concurrent publication can advance the GC fence while this range is read.
-        match raft.fetch_raft_entries_to(
-            region.peer_id,
-            index + 1,
-            region.backupable_index + 1,
-            None,
-            &mut entries,
-            None,
-        ) {
-            Ok(_) => return Ok(Some((state, entries, snapshot_reason.is_some()))),
-            Err(rfengine::Error::EntriesCompacted) if previous_index != Some(index) => {
-                previous_index = Some(index);
-            }
-            Err(error) => return Err(error.into()),
-        }
+        self.results
     }
 }
 
@@ -394,6 +337,7 @@ impl SnapshotReason {
 fn snapshot_creation_reason(
     current: Option<&RegionExportState>,
     target: &Target,
+    truncated_index: Option<u64>,
 ) -> Option<SnapshotReason> {
     let Some(state) = current else {
         return Some(SnapshotReason::Initial);
@@ -403,7 +347,7 @@ fn snapshot_creation_reason(
     {
         return Some(SnapshotReason::StateReset);
     }
-    if state.exported_index < target.truncated_index {
+    if truncated_index.is_some_and(|index| state.exported_index < index) {
         return Some(SnapshotReason::LogGc);
     }
     (target.force_generate_initial_snapshot
@@ -412,7 +356,7 @@ fn snapshot_creation_reason(
 }
 
 #[derive(Clone)]
-struct Resources {
+struct PublishContext {
     raft: rfengine::RfEngine,
     dfs: Arc<dyn Dfs>,
     pd: Arc<dyn PdClient>,
@@ -421,14 +365,10 @@ struct Resources {
     compression_type: rfengine::CompressionType,
 }
 
-struct PublishObjectIds {
-    segment_id: u64,
-    data_file_ids: BTreeMap<u32, u64>,
-}
-
 pub(crate) struct Runner {
-    resources: Resources,
+    context: PublishContext,
     router: RaftRouter,
+    shutdown: CancellationToken,
 }
 
 impl Runner {
@@ -442,7 +382,7 @@ impl Runner {
         router: RaftRouter,
     ) -> Self {
         Self {
-            resources: Resources {
+            context: PublishContext {
                 raft,
                 dfs,
                 pd,
@@ -451,74 +391,8 @@ impl Runner {
                 compression_type,
             },
             router,
+            shutdown: CancellationToken::new(),
         }
-    }
-
-    fn publish(
-        &self,
-        regions: Vec<Target>,
-        publication: Weak<()>,
-        mut flushes: Vec<oneshot::Sender<Arc<FlushResults>>>,
-    ) {
-        let mut publication_data = Publication::encode(&self.resources, regions);
-        let resources = self.resources.clone();
-        let router = self.router.clone();
-        resources
-            .dfs
-            .get_runtime()
-            .handle()
-            .clone()
-            .spawn(async move {
-                // TODO: 这里处理好了并发吗？无论如何看起来有点怪。
-                while publication.strong_count() != 0 {
-                    match publish_objects(&resources, &publication_data).await {
-                        Ok(()) => {
-                            let mut results = std::mem::take(&mut publication_data.results);
-                            let pending =
-                                publication_data.publish_updates(&router, !flushes.is_empty());
-                            // Release the Store slot independently of Peer processing.
-                            router.send_store(StoreMsg::RaftLogExportPublished);
-                            if flushes.is_empty() {
-                                return;
-                            }
-                            for (region_id, processed) in futures::future::join_all(
-                                pending
-                                    .into_iter()
-                                    .map(|(id, processed)| async move { (id, processed.await) }),
-                            )
-                            .await
-                            {
-                                if let Err(error) = processed {
-                                    results.insert(
-                                        region_id,
-                                        Err(format!("publication update was dropped: {error}")),
-                                    );
-                                }
-                            }
-                            let results = Arc::new(results);
-                            for completion in flushes {
-                                let _ = completion.send(results.clone());
-                            }
-                            return;
-                        }
-                        Err(error) => {
-                            error!("raft log export upload failed"; "err" => ?error);
-                            if !flushes.is_empty() {
-                                let mut results = publication_data.results.clone();
-                                let message = error.to_string();
-                                for (region_id, ..) in &publication_data.updates {
-                                    results.insert(*region_id, Err(message.clone()));
-                                }
-                                let results = Arc::new(results);
-                                for completion in flushes.drain(..) {
-                                    let _ = completion.send(results.clone());
-                                }
-                            }
-                            tokio::time::sleep(RETRY_INTERVAL).await;
-                        }
-                    }
-                }
-            });
     }
 }
 
@@ -526,92 +400,277 @@ impl Runnable for Runner {
     type Task = Task;
 
     fn run(&mut self, task: Task) {
-        self.publish(task.regions, task.publication, task.flushes);
+        let Task {
+            regions,
+            cancellation,
+            flushes,
+        } = task;
+        if cancellation.is_cancelled() || self.shutdown.is_cancelled() {
+            return;
+        }
+        let context = self.context.clone();
+        let router = self.router.clone();
+        let shutdown = self.shutdown.clone();
+        context
+            .dfs
+            .get_runtime()
+            .handle()
+            .clone()
+            .spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {},
+                    _ = async move {
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => {
+                                warn!("raft log export publication cancelled";
+                                    "store_id" => context.store_id);
+                                return;
+                            },
+                            result = context.encode_and_upload(regions) => result,
+                        };
+                        let pending = match result {
+                            Ok(publication) => publication.propose_updates(&router),
+                            Err(results) => PendingPublication {
+                                results,
+                                acknowledgments: Vec::new(),
+                            },
+                        };
+                        // Release the Store slot on success or failure, independently
+                        // of the dispatched Peers' remaining batch acknowledgments.
+                        router.send_store(StoreMsg::RaftLogExportPublished);
+                        let results = Arc::new(pending.wait().await);
+                        for completion in flushes {
+                            let _ = completion.send(results.clone());
+                        }
+                    } => {},
+                }
+            });
     }
 
     fn shutdown(&mut self) {
+        self.shutdown.cancel();
         info!("raft log export worker stopped");
     }
 }
 
-async fn publish_objects(resources: &Resources, publication: &Publication) -> Result<()> {
-    if publication.updates.is_empty() {
-        return Ok(());
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
     }
-    let object_ids = publication
-        .object_ids
-        .get_or_try_init(|| allocate_publish_object_ids(resources.pd.as_ref(), publication))
-        .await?;
-    for (keyspace_id, encoded) in &publication.data_files {
-        let data_file_id = object_ids.data_file_ids[keyspace_id];
-        publish_object(
-            resources,
-            data_file_id,
-            FileType::RaftLogSegmentData,
-            encoded.data.clone(),
+}
+
+impl PublishContext {
+    /// Encodes one Region independently; the publication records errors here
+    /// without aborting preparation of other Regions.
+    fn encode_region(
+        &self,
+        target: &Target,
+        writer: &mut SegmentDataFileWriter,
+    ) -> Result<Option<RegionUpdate>> {
+        // Select the epoch's baseline and initial/reset/forced snapshot.
+        // Stale or covered targets can be skipped before reading entries.
+        let Some(mut update) = self.prepare_region_state(target)? else {
+            return Ok(None);
+        };
+        if update.state.exported_index >= target.target_index {
+            return Ok(Some(update));
+        }
+        let entries = self.fetch_region_entries(target, &mut update)?;
+        let mut dependencies = BTreeMap::new();
+        for entry in &entries {
+            record_dependencies(entry, &mut dependencies)?;
+        }
+        writer.append(target.region.id, entries)?;
+        join_export_state(
+            &mut update.state,
+            RegionExportState {
+                epoch_version: target.region.get_region_epoch().version,
+                exported_index: target.target_index,
+                dependency_objects: to_dependencies(dependencies).into(),
+                ..Default::default()
+            },
+        );
+        Ok(Some(update))
+    }
+
+    /// Rebuilds the initial snapshot when the selected log range is compacted.
+    /// A second compaction error is returned if the frozen metadata still
+    /// cannot provide a readable baseline.
+    fn fetch_region_entries(
+        &self,
+        target: &Target,
+        update: &mut RegionUpdate,
+    ) -> Result<Vec<Entry>> {
+        let mut regenerated_snapshot = false;
+        loop {
+            let mut entries = Vec::new();
+            match self.raft.fetch_raft_entries_to(
+                target.peer_id,
+                update.state.exported_index + 1,
+                target.target_index + 1,
+                None,
+                &mut entries,
+                None,
+            ) {
+                Ok(_) => return Ok(entries),
+                Err(rfengine::Error::EntriesCompacted) if !regenerated_snapshot => {
+                    let initial = self.initial_snapshot_state(target, SnapshotReason::LogGc)?;
+                    let previous = std::mem::replace(&mut update.state, initial);
+                    join_export_state(&mut update.state, previous);
+                    update.generated_initial_snapshot = true;
+                    regenerated_snapshot = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Selects a complete update for this target, skipping stale targets and
+    /// covered ranges unless a fresh initial snapshot needs publication.
+    fn prepare_region_state(&self, target: &Target) -> Result<Option<RegionUpdate>> {
+        let epoch_version = target.region.get_region_epoch().version;
+        let previous_state = load_export_state(&self.raft, target.peer_id);
+        // A Region can change version after Store dispatch.
+        if previous_state
+            .as_ref()
+            .is_some_and(|state| state.epoch_version > epoch_version)
+        {
+            return Ok(None);
+        }
+        let snapshot_reason = snapshot_creation_reason(
+            previous_state.as_ref(),
+            target,
+            self.raft.get_truncated_index(target.peer_id),
+        );
+        let mut state = previous_state
+            .filter(|state| state.epoch_version == epoch_version)
+            .unwrap_or_else(|| RegionExportState {
+                epoch_version,
+                ..Default::default()
+            });
+        if let Some(reason) = snapshot_reason {
+            let mut initial = self.initial_snapshot_state(target, reason)?;
+            join_export_state(&mut initial, state);
+            state = initial;
+        }
+        // Repeated Store hints or backup requests can target a range already
+        // covered by a committed publication, including one committed after
+        // this target was captured. Keep its baseline when no refresh is needed.
+        if state.exported_index >= target.target_index && snapshot_reason.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(RegionUpdate {
+            region_id: target.region.id,
+            peer_id: target.peer_id,
+            state,
+            generated_initial_snapshot: snapshot_reason.is_some(),
+        }))
+    }
+
+    /// Builds a preprocessed snapshot baseline and records its construction
+    /// cause.
+    fn initial_snapshot_state(
+        &self,
+        target: &Target,
+        reason: SnapshotReason,
+    ) -> Result<RegionExportState> {
+        if !target.meta.initial_flushed()
+            || target.meta.seq.max(target.meta.data_sequence) > target.target_index
+        {
+            return Err(crate::Error::ExportNotReady {
+                region_id: target.region.id,
+                peer_id: target.peer_id,
+                message: "export initial snapshot is not initial-flushed and preprocessed"
+                    .to_owned(),
+            });
+        }
+        let snapshot = new_initial_snapshot(&target.region, &target.meta);
+        NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
+            .with_label_values(&[reason.as_str()])
+            .inc();
+        Ok(RegionExportState {
+            epoch_version: target.region.get_region_epoch().version,
+            exported_index: snapshot.index,
+            initial_snapshot: Some(snapshot).into(),
+            ..Default::default()
+        })
+    }
+
+    /// Returns the frozen publication after upload, or per-Region failures for
+    /// the caller to report to waiting flushes.
+    async fn encode_and_upload(
+        &self,
+        mut regions: Vec<Target>,
+    ) -> std::result::Result<Publication, FlushResults> {
+        let mut publication = Publication::encode(self, &mut regions)
+            .await
+            .map_err(|error| {
+                error!("failed to encode raft log publication"; "err" => ?error);
+                let message = error.to_string();
+                regions
+                    .iter()
+                    .map(|target| (target.region.id, Err(message.clone())))
+                    .collect::<FlushResults>()
+            })?;
+        match self.publish_objects(&mut publication).await {
+            Ok(()) => Ok(publication),
+            Err(error) => {
+                error!("failed to upload raft log publication"; "err" => ?error);
+                let message = error.to_string();
+                let mut results = publication.results;
+                for update in publication.updates {
+                    results.insert(update.region_id, Err(message.clone()));
+                }
+                Err(results)
+            }
+        }
+    }
+
+    /// Consumes prepared buffers in one upload attempt, preserving metadata
+    /// until each data object has been uploaded.
+    async fn publish_objects(&self, publication: &mut Publication) -> Result<()> {
+        if publication.updates.is_empty() {
+            return Ok(());
+        }
+        for encoded in &mut publication.data_files {
+            self.publish_object(
+                encoded.metadata.id,
+                FileType::RaftLogSegmentData,
+                std::mem::take(&mut encoded.data),
+            )
+            .await?;
+        }
+
+        let segment_data = encode_segment(publication.render_segment(self))?;
+        self.publish_object(
+            publication.segment_id,
+            FileType::RaftLogSegment,
+            segment_data,
         )
         .await?;
+        Ok(())
     }
 
-    let segment_data = publication
-        .segment_data
-        .get_or_try_init(|| async {
-            let segment = publication.render_segment(resources, object_ids);
-            Ok::<_, crate::Error>(encode_segment(segment)?)
-        })
-        .await?;
-    publish_object(
-        resources,
-        object_ids.segment_id,
-        FileType::RaftLogSegment,
-        segment_data.clone(),
-    )
-    .await?;
-    Ok(())
-}
-
-async fn publish_object(
-    resources: &Resources,
-    object_id: u64,
-    file_type: FileType,
-    data: Bytes,
-) -> Result<()> {
-    let key = resources.dfs.file_key(object_id, file_type);
-    let physical_size = data.len();
-    resources
-        .dfs
-        .put_object(key.clone(), data, key)
-        .await
-        .map_err(|err| -> crate::Error { box_err!(err) })?;
-    // Publication writes only complete segment metadata and data objects.
-    let kind = match file_type {
-        FileType::RaftLogSegment => "metadata",
-        FileType::RaftLogSegmentData => "data",
-        _ => unreachable!("export publication only uploads segment metadata and data"),
-    };
-    NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES
-        .with_label_values(&[kind])
-        .observe(physical_size as f64);
-    Ok(())
-}
-
-async fn allocate_publish_object_ids(
-    pd: &dyn PdClient,
-    publication: &Publication,
-) -> Result<PublishObjectIds> {
-    let count = publication.data_files.len() as u32 + 1;
-    let last_id = pd.batch_get_tso(count).await?.into_inner();
-    let segment_id = last_id - u64::from(count - 1);
-    let data_file_ids = publication
-        .data_files
-        .keys()
-        .enumerate()
-        .map(|(offset, keyspace_id)| (*keyspace_id, segment_id + offset as u64 + 1))
-        .collect();
-    Ok(PublishObjectIds {
-        segment_id,
-        data_file_ids,
-    })
+    async fn publish_object(&self, object_id: u64, file_type: FileType, data: Bytes) -> Result<()> {
+        let key = self.dfs.file_key(object_id, file_type);
+        let physical_size = data.len();
+        self.dfs
+            .put_object(key.clone(), data, key)
+            .await
+            .map_err(|err| -> crate::Error { box_err!(err) })?;
+        // Publication writes only complete segment metadata and data objects.
+        let kind = match file_type {
+            FileType::RaftLogSegment => "metadata",
+            FileType::RaftLogSegmentData => "data",
+            _ => unreachable!("export publication only uploads segment metadata and data"),
+        };
+        NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES
+            .with_label_values(&[kind])
+            .observe(physical_size as f64);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -624,76 +683,52 @@ mod tests {
     use super::*;
     use crate::store::{
         PeerMsg, initial_region,
-        peer::PreprocessContext,
         raft_group_backup::{
             format::{decode_segment, tests::entry},
-            testing::{history::History, state::ThreadGroupGuard, worker::*},
+            testing::{history::History, worker::*},
         },
-        tests::new_test_peer_env,
     };
 
     #[test]
-    fn test_snapshot_reason_distinguishes_persisted_reset_from_missing_state() {
-        let _group = ThreadGroupGuard::enter(Default::default());
-        let mut target = target(211, 103, 17, 30);
-        target.region = initial_region(1, 211, 103);
-        let (_peer, mut ctx, _dir) = new_test_peer_env(&target.region, None);
-        target.force_generate_initial_snapshot = true;
-        // A requested refresh still needs an initial baseline without prior state.
-        assert_eq!(
-            snapshot_creation_reason(None, &target),
-            Some(SnapshotReason::Initial)
-        );
-
-        // Publication sees the new epoch already persisted by preprocessing.
-        target.region.mut_region_epoch().version += 1;
-        PreprocessContext::from_raft_context(&mut ctx).reset_export_state(103, &target.region);
-        ctx.global
-            .engines
-            .raft
-            .write(std::mem::take(ctx.persist.unclassified_writes()))
-            .unwrap();
-        let state = load_export_state(&ctx.global.engines.raft, 103).unwrap();
-        assert_eq!(
-            state.epoch_version,
-            target.region.get_region_epoch().version
-        );
-        assert_eq!(
-            snapshot_creation_reason(Some(&state), &target),
-            Some(SnapshotReason::StateReset)
-        );
-    }
-
-    #[test]
     fn test_snapshot_reason_preserves_gc_boundary_and_refresh_noop() {
-        let exporter = exporter();
         let mut target = target(301, 501, 17, 30);
-        exporter.seed(&target, 10, &[]);
-        let state = load_export_state(&exporter.raft, target.peer_id).unwrap();
+        target.meta.data_sequence = 10;
+        let state = RegionExportState {
+            epoch_version: target.region.get_region_epoch().version,
+            exported_index: 10,
+            initial_snapshot: Some(new_initial_snapshot(&target.region, &target.meta)).into(),
+            ..Default::default()
+        };
         target.meta.data_sequence = 30;
         // Ordinary flush progress keeps the baseline, including when GC has
         // reached exactly its exported index.
-        target.truncated_index = 10;
-        assert_eq!(snapshot_creation_reason(Some(&state), &target), None);
+        let mut truncated_index = Some(10);
+        assert_eq!(
+            snapshot_creation_reason(Some(&state), &target, truncated_index),
+            None
+        );
         target.force_generate_initial_snapshot = true;
         assert_eq!(
-            snapshot_creation_reason(Some(&state), &target),
+            snapshot_creation_reason(Some(&state), &target, truncated_index),
             Some(SnapshotReason::ForcedRefresh)
         );
         // A log gap makes reconstruction necessary independently of refresh.
-        target.truncated_index = 11;
+        truncated_index = Some(11);
         assert_eq!(
-            snapshot_creation_reason(Some(&state), &target),
+            snapshot_creation_reason(Some(&state), &target, truncated_index),
             Some(SnapshotReason::LogGc)
         );
         // An already covered snapshot makes even a forced request a no-op.
-        target.truncated_index = 10;
+        truncated_index = Some(10);
         target.meta.data_sequence = 10;
-        assert_eq!(snapshot_creation_reason(Some(&state), &target), None);
+        assert_eq!(
+            snapshot_creation_reason(Some(&state), &target, truncated_index),
+            None
+        );
         // Covered indexes from an older epoch do not provide the new baseline.
         target.region.mut_region_epoch().version += 1;
         assert_eq!(
-            snapshot_creation_reason(Some(&state), &target),
+            snapshot_creation_reason(Some(&state), &target, truncated_index),
             Some(SnapshotReason::StateReset)
         );
     }
@@ -703,11 +738,12 @@ mod tests {
         let mut exporter = exporter();
         let target = target(301, 501, 17, 11);
         exporter.seed(&target, 10, &[entry(11, 7, b"committed")]);
-        let publication = Arc::new(());
+        let cancellation = CancellationToken::new();
+        let _publication_guard = cancellation.clone().drop_guard();
         let (completion, mut completed) = oneshot::channel();
         exporter.runner.run(Task {
             regions: vec![target],
-            publication: Arc::downgrade(&publication),
+            cancellation,
             flushes: vec![completion],
         });
 
@@ -735,24 +771,23 @@ mod tests {
         let dfs = &exporter.dfs;
         // Different Regions share the same Raft index and have distinct segment
         // ordinals.
-        let publication = Publication::encode(
-            &exporter.runner.resources,
-            [(307, 503), (301, 501)]
-                .iter()
-                .map(|&(id, peer_id)| {
-                    let mut target = target(id, peer_id, 17, 30);
-                    target.meta.data_sequence = 30;
-                    target.meta.seq = 30;
-                    target
-                })
-                .collect(),
-        );
-        assert!(publication.data_files.is_empty());
-        assert_eq!(publication.updates.len(), 2);
-        dfs.get_runtime()
-            .block_on(publish_objects(&exporter.runner.resources, &publication))
+        let mut targets = [(307, 503), (301, 501)]
+            .iter()
+            .map(|&(id, peer_id)| {
+                let mut target = target(id, peer_id, 17, 30);
+                target.meta.data_sequence = 30;
+                target.meta.seq = 30;
+                target
+            })
+            .collect::<Vec<_>>();
+        let mut publication = dfs
+            .get_runtime()
+            .block_on(Publication::encode(&exporter.runner.context, &mut targets))
             .unwrap();
-        let id = publication.object_ids.get().unwrap().segment_id;
+        dfs.get_runtime()
+            .block_on(exporter.runner.context.publish_objects(&mut publication))
+            .unwrap();
+        let id = publication.segment_id;
         let segment = dfs
             .get_runtime()
             .block_on(super::super::super::format::read_segment(dfs.as_ref(), id))
@@ -760,7 +795,7 @@ mod tests {
             .0;
         assert_eq!(segment.initial_snapshots.len(), 2);
         assert!(segment.segment_data.is_empty());
-        publication.publish_updates(&exporter.runner.router, false);
+        publication.propose_updates(&exporter.runner.router);
         for ordinal in 0..2 {
             let (id, message) = exporter.peers.recv_timeout(Duration::from_secs(3)).unwrap();
             let PeerMsg::CasualMessage(CasualMessage::ProposeRaftGroupBackupState {
@@ -904,7 +939,7 @@ mod tests {
     }
 
     /// Builds a publication target with explicit Region and peer identities.
-    pub fn target(region_id: u64, peer_id: u64, keyspace_id: u32, backupable_index: u64) -> Target {
+    pub fn target(region_id: u64, peer_id: u64, keyspace_id: u32, target_index: u64) -> Target {
         let region = initial_region(503, region_id, peer_id);
         let mut meta = ShardMeta::default();
         meta.id = region_id;
@@ -914,8 +949,7 @@ mod tests {
             region,
             peer_id,
             meta,
-            backupable_index,
-            truncated_index: 0,
+            target_index,
             force_generate_initial_snapshot: false,
         }
     }

@@ -13,6 +13,7 @@ use futures::channel::oneshot;
 use kvengine::dfs::{Dfs, FileType};
 use raft_proto::eraftpb::Entry;
 use tikv_util::{mpsc::Receiver, worker::Runnable};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     RaftRouterReceiver,
@@ -46,11 +47,12 @@ pub struct Exporter {
 impl Exporter {
     /// Emulates Peer processing after publication releases the Store slot.
     pub fn publish(&mut self, regions: Vec<Target>) -> Updates {
-        let publication = Arc::new(());
+        let cancellation = CancellationToken::new();
+        let _publication_guard = cancellation.clone().drop_guard();
         let (completion, completed) = oneshot::channel();
         self.runner.run(Task {
             regions,
-            publication: Arc::downgrade(&publication),
+            cancellation,
             flushes: vec![completion],
         });
         let StoreMsg::RaftLogExportPublished = self.store.recv_timeout(self.timeout).unwrap()

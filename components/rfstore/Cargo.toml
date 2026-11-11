@@ -79,6 +79,7 @@ tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 trace_event = { workspace = true }
 tracker ={ workspace = true }

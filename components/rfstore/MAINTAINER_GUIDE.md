@@ -596,9 +596,12 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
 - Data files precede segment metadata, including snapshot-only publications.
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
-  the snapshot's Raft index. Upload retries reuse encoded bytes and object IDs.
-  Upload completion releases the Store slot independently of Peer installation.
-  Flush results wait for publication updates to cross each Peer's batch boundary.
+  the snapshot's Raft index. Publication completion releases the Store slot
+  independently of Peer installation, including when preparation or upload fails.
+  Each publication collects Peer batch acknowledgments, including automatic exports.
+  Store cancellation ends preparation and uploads; worker shutdown also ends
+  pending Peer acknowledgments. Slot release preserves those acknowledgments.
+  Each publication makes one upload attempt; failed flushes return to the caller.
 - Every proposed export state is complete and independently recoverable from
   already published objects. Only leaders start publication or propose its
   result; a result received after leadership loss is abandoned. A committed
