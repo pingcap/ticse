@@ -833,7 +833,8 @@ def main():
         if args.region is None or args.pod is None:
             parser.error("recover-log requires --region and --pod")
         print(json.dumps(environment.recover_log(args.region, args.pod, args.pod_path,
-                                                 require_gap=args.require_gap)))
+                                                 require_gap=args.require_gap,
+                                                 warm_after_release=args.warm_after_release)))
     else:
         environment.restore()
 
