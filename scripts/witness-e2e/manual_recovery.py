@@ -511,7 +511,7 @@ class ManualEnvironment:
         return rows
 
     def recover_log(self, region_id, probe_pod, probe_path, require_gap=False,
-                    tidb_port=TIDB_PORT, wait_seconds=240):
+                    tidb_port=TIDB_PORT, wait_seconds=240, warm_after_release=False):
         """Stop the lagging Full, advance the log, fail PD down, then run the first 2PC."""
         identity = self.region_identity(region_id)
         lagging_pod = identity["pods"][identity["lagging"]["store"]]
@@ -592,27 +592,33 @@ class ManualEnvironment:
 
         # The transaction scheduler bumps a Region's max_ts through PD before it
         # serves a write whose start_ts is newer than anything it has seen; with
-        # PD stopped that call blocks for as long as the fault. Commit a warm
-        # transaction that ends past start_ts first, so the recovery write only
-        # needs the Region's own state.
+        # PD stopped that call blocks for as long as the fault. A warm
+        # transaction that ends past start_ts removes that dependency.
         warm_key = base64.b64encode(located_key + b"\x00warm").decode()
         warm_value = base64.b64encode(b"warm").decode()
-        self.probe(*route.argv, [route(
-            "prewrite", key=warm_key, start_ts=warm_start, lock_ttl_ms=60000,
-            value=warm_value, target="origin")])
-        warm = self.probe(*route.argv, [route(
-            "commit", key=warm_key, start_ts=warm_start, commit_ts=warm_commit,
-            target="origin")])[0]
-        if not warm.get("ok"):
-            raise RuntimeError("warm commit failed: %s" % json.dumps(warm)[:300])
-        self.journal.record("warmed_region_max_ts", warm_start=warm_start,
-                            warm_commit=warm_commit)
+
+        def warm_region(target):
+            self.probe(*route.argv, [route(
+                "prewrite", key=warm_key, start_ts=warm_start, lock_ttl_ms=60000,
+                value=warm_value, target=target)])
+            warm = self.probe(*route.argv, [route(
+                "commit", key=warm_key, start_ts=warm_start, commit_ts=warm_commit,
+                target=target)])[0]
+            if not warm.get("ok"):
+                raise RuntimeError("warm commit failed: %s" % json.dumps(warm)[:300])
+            self.journal.record("warmed_region_max_ts", warm_start=warm_start,
+                                warm_commit=warm_commit, target=target)
+
+        if not warm_after_release:
+            warm_region("origin")
 
         self.signal(origin_pod, pids[origin_pod], "STOP")
-        self.signal(pd_pod, pd_pid, "STOP")
-        self.journal.record("origin_full_and_pd_stopped",
+        if not warm_after_release:
+            self.signal(pd_pod, pd_pid, "STOP")
+        self.journal.record("origin_full_stopped",
                             origin_state=self.process_state(origin_pod, pids[origin_pod]),
-                            pd_state=self.process_state(pd_pod, pd_pid))
+                            pd_state=self.process_state(pd_pod, pd_pid),
+                            pd_stopped=not warm_after_release)
         self.signal(lagging_pod, pids[lagging_pod], "CONT")
 
         # The status server can block while the peer installs the snapshot, so
@@ -645,6 +651,12 @@ class ManualEnvironment:
             else:
                 self.journal.record("recovered_state", state=None,
                                     note="status endpoint stayed unavailable")
+
+            if warm_after_release:
+                warm_region("lagging")
+                self.signal(pd_pod, pd_pid, "STOP")
+                self.journal.record("pd_stopped_after_recovery",
+                                    pd_state=self.process_state(pd_pod, pd_pid))
 
             value = b"manual-recovery:" + str(time.time()).encode()
             prewrite = None
