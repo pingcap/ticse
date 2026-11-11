@@ -1202,6 +1202,9 @@ Recover handler overview.
   source layout, including compactions, while its restore target retains their
   inputs because compaction outputs are unavailable. Their mutable properties
   must be independent: source cleanup must leave target delete prefixes pending.
+  Ingest must also fit the retained target layout: overlapping inputs at the
+  same or a higher level can hide newer ingested values. A source-accepted
+  ingest that fails this target check aborts restore.
   This boundary requires careful review: hard-limit switches happen during writes,
   and a flush record can follow later writes in another batch. Replay loads the
   retained SST snapshot first, then passes entries above its data sequence to
@@ -1218,8 +1221,8 @@ Recover handler overview.
   ordinary payloads, including encrypted writes, remain opaque.
   Block publication ranges preserve continuity checks despite sparse entry
   indexes, while sanitized preprocessing tail entries must survive into apply.
-  Its scene suppresses asynchronous prepare messages; offline errors fail closed. Final
-  persistence uses the shared restore flush. Source Region identity stays in the
+  Its scene suppresses asynchronous prepare messages. Final persistence uses
+  the shared restore flush. Source Region identity stays in the
   checkpoint while apply uses synthetic peers. The native BR session owns each
   replayer exclusively, transferring it to a finite worker job and back.
   `raft_group_backup::replay::Pool` reuses one scratch `ApplyContext` per worker

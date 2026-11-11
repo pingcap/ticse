@@ -160,7 +160,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
     let raft_group_backup_keyspaces = if enable_raft_log_export {
-        let count = env_param("RAFT_GROUP_BACKUP_KEYSPACE_COUNT", 3);
+        let count = env_param("RAFT_GROUP_BACKUP_KEYSPACE_COUNT", 10);
         assert!(count > 0);
         keyspace_manager
             .get_all_keyspaces()

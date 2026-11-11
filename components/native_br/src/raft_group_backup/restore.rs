@@ -356,7 +356,7 @@ mod tests {
         archive.replay_to(&[(701, 9), (907, 5), (1203, 9)]);
         // Snapshot ordinals differ from both Region order and Raft indexes.
         archive.archive_snapshots(3003, &[1203, 907, 701]);
-        let output = archive.replay(concurrency);
+        let output = archive.replay(concurrency).unwrap();
         archive.verify(&output.snapshots, &expected);
         for id in [400, 500, 600, 440, 450, 470, 3001] {
             archive.assert_data_unread(id);
@@ -395,8 +395,8 @@ mod tests {
                 ..Default::default()
             });
         // The source layout rejects this ingest because it overlaps the
-        // compaction output. The retained-input layout contains only L0s and
-        // would accept it, so validation must use logical metadata. Neither
+        // compaction output. The retained-input layout contains only L0s, so
+        // checking it alone would lose the source's rejection. Neither
         // the compaction output nor the rejected ingest SST exists in DFS.
         let mut ingest = kvengine::new_change_set(701, 1);
         ingest
@@ -435,7 +435,7 @@ mod tests {
                 .change_set(&ingest)],
         );
         archive.replay_to(&[(701, 13)]);
-        let output = archive.replay(2);
+        let output = archive.replay(2).unwrap();
         // The first publications contain only writes covered by the flush.
         // Metadata still certifies coverage without their ordinary payloads.
         archive.assert_data_unread(1000);
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_reads_latest_ingest_after_major_compaction() {
+    fn test_replay_rejects_ingest_shadowed_by_retained_compaction_inputs() {
         use kvengine::{
             UserMeta, WRITE_CF,
             dfs::Options,
@@ -584,17 +584,17 @@ mod tests {
                 .change_set(&ingest)],
         );
         archive.replay_to(&[(701, 8)]);
-        let output = archive.replay(1);
 
-        // Replay currently retains the original compaction inputs but accepts
-        // the source's L2 ingest. The retained old L1 then shadows the newer L2
-        // in point get, which returns at the first visible level. Check the
-        // public read result without constraining the fix to a particular layout.
-        assert_latest(
-            &archive.env,
-            &output.snapshots,
-            &outer_key,
-            "restored-after-ingest",
+        // Source accepts L2 after major compaction. Replay retains the old L1
+        // input, which would shadow the newer value. Refuse this restore.
+        let Err(error) = archive.replay(1) else {
+            panic!("replay must reject ingest shadowed by retained compaction inputs");
+        };
+        assert!(
+            error.to_string().contains(
+                "cannot safely ingest file 900005 at level 2: target allows at most level 0, region 701, index 8"
+            ),
+            "unexpected replay error: {error}"
         );
     }
 

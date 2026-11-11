@@ -23,6 +23,7 @@ use rfstore::store::{
 };
 
 use crate::{
+    error::Result,
     raft_group_backup::{
         replay::validate_export,
         restore::replay_backup,
@@ -147,7 +148,7 @@ impl ReplayArchive {
 
     /// Replays and flushes every keyspace, closing all producing engines before
     /// returning.
-    pub fn replay(&self, concurrency: usize) -> ReplayResult {
+    pub fn replay(&self, concurrency: usize) -> Result<ReplayResult> {
         replay_snapshots(&self.env, self.input.clone(), concurrency)
     }
 
@@ -197,7 +198,7 @@ fn replay_snapshots(
     env: &SnapshotEnvironment,
     input: RaftGroupBackupMeta,
     concurrency: usize,
-) -> ReplayResult {
+) -> Result<ReplayResult> {
     let mut output = ReplayResult {
         snapshots: Vec::new(),
         before_flush: Vec::new(),
@@ -214,39 +215,34 @@ fn replay_snapshots(
         let blocks = env
             .dfs
             .get_runtime()
-            .block_on(downloader.discover(selected.mut_regions(), concurrency))
-            .unwrap();
+            .block_on(downloader.discover(selected.mut_regions(), concurrency))?;
         let snapshots = selected
             .regions
             .iter()
-            .map(|export| validate_export(export).unwrap().1.to_change_set())
-            .collect::<Vec<_>>();
+            .map(|export| validate_export(export).map(|(_, meta)| meta.to_change_set()))
+            .collect::<Result<Vec<_>>>()?;
         let mut cluster = env.cluster(
             keyspace,
             &snapshots,
             &format!("replay-{concurrency}-{keyspace}"),
         );
-        let metas = env
-            .dfs
-            .get_runtime()
-            .block_on(replay_backup(
-                selected,
-                cluster.get_kvengine(),
-                env.dfs.as_ref(),
-                concurrency,
-                blocks,
-            ))
-            .unwrap();
+        let metas = env.dfs.get_runtime().block_on(replay_backup(
+            selected,
+            cluster.get_kvengine(),
+            env.dfs.as_ref(),
+            concurrency,
+            blocks,
+        ))?;
         output.before_flush.extend(metas.iter().cloned());
         cluster.update_shard_metas_before_flush(metas);
-        cluster.flush_shards(env.flush_timeout).unwrap();
+        cluster.flush_shards(env.flush_timeout)?;
         output.snapshots.extend(
             snapshots
                 .iter()
                 .map(|cs| cluster.get_shard(cs.shard_id).unwrap().meta.to_change_set()),
         );
     }
-    output
+    Ok(output)
 }
 
 // Store real archive objects so the test exercises selection, ranged I/O,

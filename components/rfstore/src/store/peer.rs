@@ -24,7 +24,7 @@ use kvengine::{
     STORAGE_CLASS_KEY, ShardMeta, encryption_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
-    table::InnerKey,
+    table::{BoundedDataSet, InnerKey},
     util::{PropertiesHelper, estimated_entries_by_table_count},
 };
 use kvproto::{
@@ -2730,12 +2730,14 @@ pub enum PreprocessScene<'a> {
 impl PreprocessRef<'_> {
     /// Preprocesses one committed raft-group backup entry in `RaftGroupReplay`.
     /// Ignored commands retain their index/term as empty entries for normal
-    /// apply. Unsupported topology changes fail the offline restore.
+    /// apply. Unsupported topology changes and unsafe ingests fail the offline
+    /// restore.
     pub fn preprocess_raft_group_entry(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         entry: &mut Entry,
     ) -> Result<()> {
+        let mut target_ingest_check = Ok(());
         if entry.entry_type != eraftpb::EntryType::EntryNormal {
             clear_raft_group_entry(entry);
         } else if let Some(request) = get_preprocess_cmd(entry) {
@@ -2752,6 +2754,16 @@ impl PreprocessRef<'_> {
                     clear_raft_group_entry(entry);
                 } else if custom.get_type() == rlog::CustomRaftLogType::EngineMeta {
                     let cs = custom.get_change_set()?;
+                    // truncate_ts changes visible history, but its cutoff is
+                    // absent from the ChangeSet and cannot be replayed safely.
+                    if cs.has_truncate_ts() {
+                        return Err(box_err!(
+                            "raft-group backup replay does not support truncate_ts, region {}, index {}, term {}",
+                            self.region_id(),
+                            entry.index,
+                            entry.term
+                        ));
+                    }
                     if cs.has_snapshot()
                         || cs.has_split()
                         || cs.get_shard_delete()
@@ -2763,17 +2775,50 @@ impl PreprocessRef<'_> {
                             cs
                         ));
                     }
+                    if let PreprocessScene::RaftGroupReplay { target_meta } = &ctx.scene {
+                        // Check before shared preprocessing adds the incoming files.
+                        // Report a target conflict only if the source accepts ingest.
+                        target_ingest_check = cs
+                            .get_ingest_files()
+                            .get_table_creates()
+                            .iter()
+                            .filter(|file| !target_meta.all_files().contains_key(&file.id))
+                            .try_for_each(|file| {
+                                // Retained compaction inputs above the ingest level
+                                // can shadow its newer values during point get.
+                                let max_level = target_meta.get_ingest_level(file.data_bound());
+                                if file.level <= max_level {
+                                    return Ok(());
+                                }
+                                Err(box_err!(
+                                    "raft-group backup replay cannot safely ingest file {} at level {}: target allows at most level {}, region {}, index {}, term {}",
+                                    file.id,
+                                    file.level,
+                                    max_level,
+                                    self.region_id(),
+                                    entry.index,
+                                    entry.term
+                                ))
+                            });
+                    }
                 }
             }
         }
-        if let PreprocessResult::Rejected { reason, .. } =
+        let PreprocessResult::Rejected { reason, report_err } =
             self.preprocess_committed_entry(ctx, entry)
-        {
-            // A duplicated property still needs its unpersisted memtable side
-            // effects, as in recovery. Other rejected commands become no-ops.
-            if reason != RejectedReason::Duplicated {
-                clear_raft_group_entry(entry);
-            }
+        else {
+            return target_ingest_check;
+        };
+        // A duplicated property still needs its unpersisted memtable side
+        // effects, as in recovery. Other rejected commands become no-ops.
+        if reason != RejectedReason::Duplicated {
+            warn!("{} raft-group backup replay skipped rejected command", self.tag();
+                "log_index" => entry.index,
+                "log_term" => entry.term,
+                "reason" => ?reason,
+                "err" => ?report_err,
+            );
+            clear_raft_group_entry(entry);
         }
         Ok(())
     }
