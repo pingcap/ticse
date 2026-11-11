@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -109,14 +121,16 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             if key_str.contains("/keyspaces/meta/") {
                 let mut keyspace_meta = KeyspaceMeta::default();
                 let res = keyspace_meta.merge_from_bytes(v);
-                if res.is_ok()
-                    && keyspace_meta.state == KeyspaceState::Enabled
-                    && !skip_keyspace_ids.contains(&keyspace_meta.id)
-                    && params
-                        .starts_from_keyspace_id
-                        .is_none_or(|id| keyspace_meta.id >= id)
-                {
-                    all_keyspace_ids.push(keyspace_meta.id);
+                if res.is_ok() {
+                    let keyspace_id = keyspace_meta.get_id();
+                    if keyspace_meta.state == KeyspaceState::Enabled
+                        && !skip_keyspace_ids.contains(&keyspace_id)
+                        && params
+                            .starts_from_keyspace_id
+                            .is_none_or(|id| keyspace_id >= id)
+                    {
+                        all_keyspace_ids.push(keyspace_id);
+                    }
                 }
             }
         }
@@ -142,7 +156,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         false,
         None,
         true,
-        None,
         None,
     )
     .unwrap();
@@ -537,6 +550,7 @@ impl BackupReader {
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled(kv.transition_limiter()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),

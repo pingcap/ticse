@@ -55,6 +55,10 @@ pub use self::{
 pub type Key = Vec<u8>;
 pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
 
+/// Ordered GC changes. Dropping the stream cancels the subscription.
+pub type GcStatesStream =
+    futures::stream::BoxStream<'static, Result<Vec<txn_types::GcStateChange>>>;
+
 #[derive(Default, Clone)]
 pub struct RegionStat {
     pub down_peers: Vec<pdpb::PeerStats>,
@@ -596,6 +600,23 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Subscribes with initial loading. Errors may arrive on the first receive;
+    /// creating a stream does not establish remote capability support.
+    ///
+    /// Initial state may span multiple responses; a received batch must not be
+    /// treated as a complete snapshot.
+    ///
+    /// Keyspace and global GC barrier details are omitted. Empty barrier lists
+    /// do not mean protection is absent. Use the effective safe points returned
+    /// by PD, which enforces barrier constraints on their advancement.
+    fn watch_gc_states(&self) -> PdFuture<GcStatesStream> {
+        Box::pin(async { Err(Error::Incompatible) })
+    }
+
+    /// Gets all keyspaces' GC states, excluding keyspace and global GC barrier
+    /// details. Empty barrier lists do not mean protection is absent. Use the
+    /// effective safe points returned by PD, which enforces barrier constraints
+    /// on their advancement.
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
         unimplemented!();
     }
@@ -797,6 +818,10 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Load exactly one keyspace by name from PD.
+    ///
+    /// The returned keyspace meta must have the requested name. Mismatched
+    /// names are returned as errors.
     fn load_keyspace(&self, _keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
         unimplemented!();
     }

@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
@@ -83,6 +95,10 @@ const PD_STORES_PATH: &str = "pd/api/v1/stores";
 const PD_STORE_PATH: &str = "pd/api/v1/store";
 const PD_REGION_RULE_PATH: &str = "pd/api/v1/config/region-label/rule";
 const PD_REGION_RULE_ID_PATH: &str = "pd/api/v1/config/region-label/rules/ids";
+#[cfg(feature = "testexport")]
+const PD_TSO_KEYSPACE_GROUPS_PATH: &str = "pd/api/v2/tso/keyspace-groups";
+#[cfg(feature = "testexport")]
+const PD_ADMIN_RESET_TS_PATH: &str = "pd/api/v1/admin/reset-ts";
 
 const EVICT_LEADER_SCHEDULER: &str = "evict-leader-scheduler";
 
@@ -334,6 +350,27 @@ impl PdControl {
         Ok(msg.unwrap_or_default())
     }
 
+    /// Moves a Region to an explicit Store set with explicit peer roles.
+    ///
+    /// This is the typed form of PD's existing `transfer-region` operator API.
+    /// The caller waits for convergence through normal Region metadata or
+    /// [`PdControl::get_operators`]; this method never cancels another
+    /// component's operator.
+    pub async fn transfer_region(
+        &self,
+        region_id: u64,
+        peers: &[(u64, TransferRegionPeerRole)],
+    ) -> Result<String> {
+        let operator = TransferRegionOperator {
+            name: "transfer-region",
+            region_id,
+            to_store_ids: peers.iter().map(|(store_id, _)| *store_id).collect(),
+            peer_roles: peers.iter().map(|(_, role)| *role).collect(),
+        };
+        let msg: Option<String> = self.client.post(PD_OPERATORS_PATH, &operator).await?;
+        Ok(msg.unwrap_or_default())
+    }
+
     pub async fn get_stores(&self) -> Result<Vec<StoreInfo>> {
         let resp: StoresInfoResponse = self.client.get(PD_STORES_PATH).await?;
         Ok(resp.stores)
@@ -467,6 +504,83 @@ impl PdControl {
         );
         Err(Error::Timeout(msg))
     }
+
+    /// Creates TSO keyspace groups. Empty `members` are accepted; PD rejects
+    /// duplicate group IDs.
+    ///
+    /// Requires PD API-service (microservice) mode; the keyspace group manager
+    /// is only initialized there.
+    ///
+    /// Ref: pd-cse `server/apiv2/handlers/tso_keyspace_group.go`
+    /// `CreateKeyspaceGroups`.
+    pub async fn create_keyspace_groups(&self, groups: &[KeyspaceGroupParams]) -> Result<()> {
+        let params = CreateKeyspaceGroupsParams {
+            keyspace_groups: groups.to_vec(),
+        };
+        let body = Bytes::from(serde_json::to_vec(&params)?);
+        // PD replies with a JSON `null` body on success; ignore it.
+        let _ = self
+            .client
+            .request(PD_TSO_KEYSPACE_GROUPS_PATH, Method::POST, Some(body))
+            .await?;
+        Ok(())
+    }
+
+    /// Allocates `replica` existing TSO service nodes to the keyspace group.
+    /// `replica` must be in `[2, tso_node_count]`.
+    ///
+    /// Ref: pd-cse `server/apiv2/handlers/tso_keyspace_group.go`
+    /// `AllocNodesForKeyspaceGroup`.
+    pub async fn alloc_keyspace_group_nodes(&self, group_id: u32, replica: u32) -> Result<()> {
+        let path = format!("{PD_TSO_KEYSPACE_GROUPS_PATH}/{group_id}/alloc");
+        let body = Bytes::from(serde_json::to_vec(&AllocKeyspaceGroupNodesParams {
+            replica,
+        })?);
+        let _ = self.client.request(path, Method::POST, Some(body)).await?;
+        Ok(())
+    }
+
+    /// Updates a keyspace's config through PD's JSON-merge-patch style API and
+    /// returns the updated meta.
+    ///
+    /// Ref: pd-cse `server/apiv2/handlers/keyspace.go` `UpdateKeyspaceConfig`.
+    pub async fn update_keyspace_config(
+        &self,
+        keyspace_name: &str,
+        config: HashMap<String, String>,
+    ) -> Result<KeyspaceMeta> {
+        let path = format!("{PD_KEYSPACE_PATH}/{keyspace_name}/config");
+        let body = Bytes::from(serde_json::to_vec(&UpdateKeyspaceConfigParams { config })?);
+        let resp = self.client.request(path, Method::PATCH, Some(body)).await?;
+        Ok(serde_json::from_slice(&resp)?)
+    }
+
+    /// Like [`PdControl::get_keyspace_by_name`], but asks PD to refresh the
+    /// keyspace's TSO keyspace group assignment before replying.
+    pub async fn get_keyspace_by_name_fresh_group(
+        &self,
+        keyspace_name: &str,
+    ) -> Result<KeyspaceMeta> {
+        let query = format!("{PD_KEYSPACE_PATH}/{keyspace_name}?force_refresh_group_id=true");
+        self.client.get(query).await.map_err(Into::into)
+    }
+
+    /// Resets group 0's TSO to `tso`. When `force_use_larger` is set, PD skips
+    /// the upper-bound check and accepts a TSO far ahead of the current one.
+    ///
+    /// Ref: pd-cse `pkg/tso/admin.go` `ResetTS`.
+    pub async fn reset_tso(&self, tso: u64, force_use_larger: bool) -> Result<()> {
+        let body = Bytes::from(serde_json::to_vec(&ResetTsoParams {
+            // PD requires `tso` to be a JSON string, not a number.
+            tso: tso.to_string(),
+            force_use_larger,
+        })?);
+        let _ = self
+            .client
+            .request(PD_ADMIN_RESET_TS_PATH, Method::POST, Some(body))
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
@@ -582,6 +696,56 @@ pub const KEYSPACE_CONFIG_ENCRYPTION_KEY: &str = "encryption";
 #[serde(default)]
 pub struct KeyspaceConfigEncryption {
     pub enabled: bool,
+}
+
+/// Mirrors pd-cse `pkg/storage/endpoint/tso_keyspace_group.go`
+/// `KeyspaceGroup`; the JSON field names are kebab-case. `split-state` and
+/// `merge-state` from GET responses are ignored.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct KeyspaceGroupParams {
+    pub id: u32,
+    pub user_kind: String,
+    pub members: Vec<KeyspaceGroupMemberParams>,
+    pub keyspaces: Vec<u32>,
+}
+
+/// Mirrors pd-cse `pkg/storage/endpoint/tso_keyspace_group.go`
+/// `KeyspaceGroupMember`.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct KeyspaceGroupMemberParams {
+    pub address: String,
+    pub priority: i64,
+}
+
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default, rename_all = "kebab-case")]
+struct CreateKeyspaceGroupsParams {
+    keyspace_groups: Vec<KeyspaceGroupParams>,
+}
+
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Serialize)]
+struct AllocKeyspaceGroupNodesParams {
+    replica: u32,
+}
+
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Serialize)]
+struct UpdateKeyspaceConfigParams {
+    config: HashMap<String, String>,
+}
+
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct ResetTsoParams {
+    tso: String,
+    force_use_larger: bool,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -729,6 +893,22 @@ struct RegionMergeOperator {
     pub target_region_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferRegionPeerRole {
+    Leader,
+    Follower,
+    Learner,
+}
+
+#[derive(Debug, Serialize)]
+struct TransferRegionOperator {
+    name: &'static str,
+    region_id: u64,
+    to_store_ids: Vec<u64>,
+    peer_roles: Vec<TransferRegionPeerRole>,
+}
+
 impl RegionMergeOperator {
     pub fn new(source_region_id: u64, target_region_id: u64) -> Self {
         Self {
@@ -796,6 +976,109 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_transfer_region_operator_payload() {
+        let operator = TransferRegionOperator {
+            name: "transfer-region",
+            region_id: 100,
+            to_store_ids: vec![1, 2, 3],
+            peer_roles: vec![
+                TransferRegionPeerRole::Leader,
+                TransferRegionPeerRole::Follower,
+                TransferRegionPeerRole::Follower,
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(operator).unwrap(),
+            serde_json::json!({
+                "name": "transfer-region",
+                "region_id": 100,
+                "to_store_ids": [1, 2, 3],
+                "peer_roles": ["leader", "follower", "follower"],
+            })
+        );
+    }
+
+    #[test]
+    fn test_create_keyspace_groups_payload() {
+        let params = CreateKeyspaceGroupsParams {
+            keyspace_groups: vec![KeyspaceGroupParams {
+                id: 1,
+                user_kind: "basic".to_string(),
+                members: vec![],
+                keyspaces: vec![],
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(params).unwrap(),
+            serde_json::json!({
+                "keyspace-groups": [{
+                    "id": 1,
+                    "user-kind": "basic",
+                    "members": [],
+                    "keyspaces": [],
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn test_alloc_keyspace_group_nodes_payload() {
+        let params = AllocKeyspaceGroupNodesParams { replica: 2 };
+        assert_eq!(
+            serde_json::to_value(params).unwrap(),
+            serde_json::json!({"replica": 2})
+        );
+    }
+
+    #[test]
+    fn test_update_keyspace_config_payload() {
+        let params = UpdateKeyspaceConfigParams {
+            config: HashMap::from([("tso_keyspace_group_id".to_string(), "1".to_string())]),
+        };
+        assert_eq!(
+            serde_json::to_value(params).unwrap(),
+            serde_json::json!({"config": {"tso_keyspace_group_id": "1"}})
+        );
+    }
+
+    #[test]
+    fn test_reset_tso_payload() {
+        let params = ResetTsoParams {
+            tso: "468959260412215300".to_string(),
+            force_use_larger: true,
+        };
+        assert_eq!(
+            serde_json::to_value(params).unwrap(),
+            serde_json::json!({"tso": "468959260412215300", "force-use-larger": true})
+        );
+    }
+
+    #[test]
+    fn test_keyspace_group_params_deserialize() {
+        // A sample of PD's `GET /pd/api/v2/tso/keyspace-groups/{id}` response.
+        let resp = serde_json::json!({
+            "id": 1,
+            "user-kind": "basic",
+            "members": [{"address": "http://127.0.0.1:2391", "priority": 0}],
+            "keyspaces": [1, 2],
+            "split-state": null,
+        });
+        let group: KeyspaceGroupParams = serde_json::from_value(resp).unwrap();
+        assert_eq!(
+            group,
+            KeyspaceGroupParams {
+                id: 1,
+                user_kind: "basic".to_string(),
+                members: vec![KeyspaceGroupMemberParams {
+                    address: "http://127.0.0.1:2391".to_string(),
+                    priority: 0,
+                }],
+                keyspaces: vec![1, 2],
+            }
+        );
+    }
 
     #[test]
     fn test_op_kind() {

@@ -7,7 +7,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering, fence},
     },
 };
 
@@ -68,6 +68,20 @@ impl CfTable {
         self.core.implementation
     }
 
+    /// Permanently marks every column family in this generation immutable.
+    pub(crate) fn seal(&self) {
+        for table in &self.core.tbls {
+            table.seal();
+        }
+    }
+
+    /// Exposes the production sealing transition to benchmarks.
+    #[cfg(feature = "testexport")]
+    #[doc(hidden)]
+    pub fn seal_for_test(&self) {
+        self.seal();
+    }
+
     pub fn new_split(&self) -> Self {
         let tbls = self.core.tbls.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
@@ -78,6 +92,7 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 implementation: self.core.implementation,
+                write_state: self.core.write_state.clone(),
                 snap_ver,
                 force_switch,
                 props,
@@ -98,6 +113,7 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 implementation: self.core.implementation,
+                write_state: self.core.write_state.clone(),
                 snap_ver,
                 force_switch,
                 props,
@@ -110,10 +126,27 @@ impl CfTable {
 pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
     implementation: MemTableImplementation,
+    // Derived wrappers share skiplists, so they must also share write progress.
+    write_state: Arc<MemTableWriteState>,
     snap_ver: AtomicSnapVersion,
     force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
     unpersisted_props_size: AtomicUsize,
+}
+
+#[derive(Default)]
+struct MemTableWriteState {
+    started: AtomicSnapVersion,
+    completed: AtomicSnapVersion,
+}
+
+impl MemTableWriteState {
+    fn has_started_after(&self, version: SnapVersion) -> bool {
+        // Crossbeam can observe a lock removal through relaxed/consume loads.
+        // Acquire that publication before checking its preceding start marker.
+        fence(Ordering::Acquire);
+        self.started.load() > version
+    }
 }
 
 impl Default for CfTableCore {
@@ -137,6 +170,7 @@ impl CfTableCore {
                 SkipListExt::new(SkipList::with_implementation(implementation, arena)),
             ],
             implementation,
+            write_state: Arc::new(MemTableWriteState::default()),
             snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),
             props: Mutex::new(None),
@@ -146,6 +180,30 @@ impl CfTableCore {
 
     pub fn get_cf(&self, cf: usize) -> &SkipListExt {
         &self.tbls[cf]
+    }
+
+    /// Reports writes newer than `version`, acquiring prior skiplist
+    /// observations. Call after checking locks to account for writes that
+    /// removed those locks.
+    pub fn has_write_started_after(&self, version: SnapVersion) -> bool {
+        self.write_state.has_started_after(version)
+    }
+
+    /// Returns the latest fully applied write version of this generation.
+    /// Iterator checkpoints must sample this before seeking, never afterward.
+    pub fn get_write_completed_version(&self) -> SnapVersion {
+        self.write_state.completed.load()
+    }
+
+    /// Publishes a write before any shared skiplist is changed.
+    pub(crate) fn begin_write(&self, version: SnapVersion) {
+        self.write_state.started.store(version);
+    }
+
+    /// Publishes completion after all CF and property changes have been
+    /// applied.
+    pub(crate) fn finish_write(&self, version: SnapVersion) {
+        self.write_state.completed.store(version);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -249,10 +307,43 @@ impl CfTableCore {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use rstest::rstest;
 
     use super::*;
     use crate::table::{InnerKey, memtable::WriteBatch};
+
+    #[rstest]
+    #[case(MemTableImplementation::Arena)]
+    #[case(MemTableImplementation::Crossbeam)]
+    fn test_derived_memtables_share_write_progress(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
+        // Both operations create a new wrapper around the same skiplists.
+        let split = table.new_split();
+        let derived = split.add_write_cf_txn_files(&[]);
+        let version = SnapVersion::new(100, 7);
+        derived.begin_write(version);
+        assert!(table.has_write_started_after(SnapVersion::zero()));
+        assert!(!table.has_write_started_after(version));
+        assert_eq!(table.get_write_completed_version(), SnapVersion::zero());
+        let mut batch = WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 10, b"value");
+        derived
+            .get_cf(WRITE_CF)
+            .put_batch(&mut batch, None, WRITE_CF);
+        derived.finish_write(version);
+        assert_eq!(table.get_write_completed_version(), version);
+        let mut owner = Vec::new();
+        let value = table
+            .get_cf(WRITE_CF)
+            .get(InnerKey::from_inner_buf(b"key"), 10, &mut owner);
+        assert_eq!(value.get_value(), b"value");
+        // Switching generations starts fresh progress, independent of old aliases.
+        let next = table.new_empty_like();
+        assert!(!next.has_write_started_after(SnapVersion::zero()));
+        assert_eq!(next.get_write_completed_version(), SnapVersion::zero());
+    }
 
     #[test]
     fn test_memtable_implementation_selection_and_split() {
@@ -299,6 +390,47 @@ mod tests {
 
         // Test empty properties
         assert!(table.get_properties().is_none());
+    }
+
+    #[test]
+    fn test_crossbeam_seal_is_idempotent_and_covers_all_cfs() {
+        let table = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        table.seal();
+        table.seal();
+
+        for cf in 0..NUM_CFS {
+            let mut wb = WriteBatch::new();
+            wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| table
+                    .get_cf(cf)
+                    .put_batch(&mut wb, None, cf)))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_arena_seal_preserves_iterator_and_write_behavior() {
+        let table = CfTable::with_implementation(MemTableImplementation::Arena);
+        let mut wb = WriteBatch::new();
+        wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value-1");
+        table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        table.seal();
+
+        let mut regular = table.get_cf(WRITE_CF).new_iterator(false);
+        let mut flush = table.get_cf(WRITE_CF).new_flush_iterator();
+        regular.rewind();
+        flush.rewind();
+        assert_eq!(regular.key(), flush.key());
+        assert_eq!(regular.value().get_value(), flush.value().get_value());
+
+        let mut wb = WriteBatch::new();
+        wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 2, b"value-2");
+        table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        let mut iterator = table.get_cf(WRITE_CF).new_flush_iterator();
+        iterator.rewind();
+        assert_eq!(iterator.value().get_value(), b"value-2");
     }
 
     /// Test version management

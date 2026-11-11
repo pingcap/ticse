@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     fmt, mem, ops,
@@ -144,6 +156,14 @@ impl KeyspaceManagerCore {
 
     fn set_keyspace_meta(&self, keyspace_id: u32, mut meta: KeyspaceMetaCore) {
         let mut keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
+
+        // A branching restore copies the source schema into an existing target
+        // keyspace, but it must not overwrite the target's identity.
+        meta.keyspace_id = keyspace_id;
+        meta.name.clone_from(&keyspace.core.name);
+        for mut table in meta.tables.iter_mut() {
+            table.rewrite_keyspace_id(keyspace_id);
+        }
 
         // Rewrite the del_prefixes with new keyspace prefix.
         let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -922,5 +942,29 @@ mod tests {
         );
 
         assert_eq!(keyspace_manager.get_first_keyspace(), Some(1));
+    }
+
+    #[test]
+    fn test_branch_restore_preserves_target_keyspace_identity() {
+        let keyspace_manager = KeyspaceManager::default();
+        keyspace_manager.create_keyspaces(
+            &[1, 2],
+            vec!["source".into(), "target".into()],
+            &CreateKeyspaceOptions::default(),
+            None,
+        );
+        let source_table = keyspace_manager.get_keyspace_meta(1).unwrap().new_table(
+            true,
+            false,
+            StorageClassSpec::default(),
+        );
+
+        let backup = keyspace_manager.backup_keyspace(1, 42);
+        keyspace_manager.restore_keyspace("1->2", backup, 2);
+
+        let target = keyspace_manager.get_keyspace_meta(2).unwrap();
+        assert_eq!(target.keyspace_id, 2);
+        assert_eq!(target.name(), "target");
+        assert_eq!(target.get_table(source_table).unwrap().keyspace_id(), 2);
     }
 }

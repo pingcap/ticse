@@ -1,13 +1,29 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
+use futures::executor::block_on;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use kvproto::{metapb::Region, raft_serverpb::RegionLocalState};
 use protobuf::Message;
 use raft_proto::eraftpb::{Entry, EntryType};
 use rand::RngCore;
-use rfengine::{MAX_EPOCH_BACKWARD, WriteBatch, region_state_key};
+use rfengine::{
+    MAX_EPOCH_BACKWARD, MAX_EPOCH_ROTATE_LEN, MIN_EPOCH_ROTATE_LEN, WriteBatch,
+    parse_delayed_to_epoch_from_snapshot_key, region_state_key, snapshot_rlog_key_prefix,
+};
 use test_cloud_server::{must_wait, oss::prepare_dfs};
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
@@ -16,14 +32,15 @@ fn test_rfengine_dfs_worker() {
     let (temp_dir, mut oss, mut dfs_conf) = prepare_dfs("rfengine_dfs_worker");
     // By modifying the dispatch_timeout and write_timeout_per_mb, we can make
     // dfs_worker fail.
-    dfs_conf.conn_options.dispatch_timeout = ReadableDuration::millis(100);
-    dfs_conf.conn_options.write_timeout_per_mb = ReadableDuration::millis(100);
+    dfs_conf.conn_options.dispatch_timeout = ReadableDuration::millis(50);
+    dfs_conf.conn_options.write_timeout_per_mb = ReadableDuration::millis(50);
 
     dfs_conf.conn_options.max_retry_count = 1;
 
     let mut rf_cfg = rfengine::RfEngineConfig::default();
     rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
     rf_cfg.target_file_size = ReadableSize::kb(512);
+    rf_cfg.epoch_rotate_len = MAX_EPOCH_ROTATE_LEN;
     rf_cfg.lightweight_backup = true;
     rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
     fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
@@ -45,13 +62,13 @@ fn test_rfengine_dfs_worker() {
 
     // Restart the engine while the worker is unhealthy; it should remain unhealthy.
     raft = open_engine(dir.as_path(), &rf_cfg, dfs.clone());
-    std::thread::sleep(Duration::from_secs(1));
+    block_on(raft.upload_wal_chunk());
     assert!(!raft.is_dfs_worker_healthy());
 
     // Restore OSS so WAL uploads can succeed again, but the worker should
     // recover healthy after a snapshot is persisted.
     oss.set_fail_all(false);
-    oss.set_put_delay("snapshots", Duration::from_secs(1));
+    oss.set_put_delay("snapshots", Duration::from_millis(150));
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 9);
     assert!(
         !raft.is_dfs_worker_healthy(),
@@ -63,7 +80,7 @@ fn test_rfengine_dfs_worker() {
     raft.stop_worker(false);
 
     // Restart the engine while healthy; it should remain healthy after restart.
-    raft = open_engine(dir.as_path(), &rf_cfg, dfs);
+    raft = open_engine(dir.as_path(), &rf_cfg, dfs.clone());
     wait_health(&raft, true, "stay healthy after restart");
     oss.set_fail_all(true);
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 11);
@@ -73,29 +90,36 @@ fn test_rfengine_dfs_worker() {
     wait_health(&raft, true, "recover healthy after snapshot");
 
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 56);
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(raft.is_dfs_worker_healthy()); // snap 48 should be succeed.
+    let snapshot_prefix = snapshot_rlog_key_prefix(100);
+    let (snapshots, _) = dfs
+        .list_objects("", Some(&snapshot_prefix), Some(64))
+        .unwrap();
+    let snapshot_epoch = snapshots
+        .iter()
+        .filter_map(|o| parse_delayed_to_epoch_from_snapshot_key(Some(&o.key)))
+        .max()
+        .unwrap();
+    assert!(raft.is_dfs_worker_healthy());
     // tolerate snapshot fail, still healthy
-    oss.set_put_delay("snapshots", Duration::from_secs(1));
+    oss.set_put_delay("snapshots", Duration::from_millis(150));
 
-    // snap 144 fails, but still not lag too much.
+    // A failed snapshot within the lag limit keeps the worker healthy.
     write_wal_to_epoch(
         &raft,
         &mut entry_index,
         entry_size,
-        48 + MAX_EPOCH_BACKWARD - 1,
+        snapshot_epoch + MAX_EPOCH_BACKWARD - 1,
     );
-    std::thread::sleep(Duration::from_secs(1));
     assert!(raft.is_dfs_worker_healthy());
 
-    // if snapshot lag too much, it became unhealthy.
+    // Exceeding the snapshot lag limit makes the worker unhealthy.
     write_wal_to_epoch(
         &raft,
         &mut entry_index,
         entry_size,
-        48 + MAX_EPOCH_BACKWARD + 1,
+        snapshot_epoch + MAX_EPOCH_BACKWARD + 1,
     );
-    // snap 152 fail, lag too much
+    block_on(raft.upload_wal_chunk());
     wait_health(&raft, false, "wait snap lag too much");
 
     oss.set_put_delay("snapshots", Duration::from_secs(0));
@@ -103,7 +127,7 @@ fn test_rfengine_dfs_worker() {
         &raft,
         &mut entry_index,
         entry_size,
-        48 + MAX_EPOCH_BACKWARD + 10,
+        snapshot_epoch + MAX_EPOCH_BACKWARD + 10,
     );
     wait_health(&raft, true, "recover by snapshot");
 
@@ -134,9 +158,11 @@ fn write_wal_to_epoch(
         append_logs(engine, entry_index, payload, 1);
         let new_epoch = engine.get_epoch_offset().0;
         if new_epoch != current_epoch {
-            // avoid dfs worker fall behind and WAL be overwritten.
-            std::thread::sleep(Duration::from_millis(50));
             current_epoch = new_epoch;
+            // Avoid the DFS worker falling behind and its WAL being overwritten.
+            if current_epoch.is_multiple_of((MAX_EPOCH_ROTATE_LEN - MIN_EPOCH_ROTATE_LEN) as u32) {
+                block_on(engine.upload_wal_chunk());
+            }
         }
     }
 }

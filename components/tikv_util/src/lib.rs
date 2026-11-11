@@ -89,10 +89,10 @@ pub async fn cooperative_checkpoint() {
     if yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await {
         return;
     }
-    task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await;
+    task_reschedule::reschedule_if_time_slice_exhausted_with_now(&mut now).await;
 }
 
-/// Returns whether the current task can reach cooperative read safe points.
+/// Returns whether the current task can reach cooperative storage safe points.
 ///
 /// Callers use this helper to enable their checkpoint cadence and to select an
 /// async operation when its synchronous counterpart cannot reach the required

@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashMap,
@@ -143,7 +155,7 @@ async fn check_columnar(
     config: &CheckColumnarConfig,
     max_concurrency: usize,
 ) {
-    let (stores, _) = schema_manager.get_tikv_stores();
+    let stores = schema_manager.get_tikv_stores();
     if stores.is_empty() {
         panic!("no tikv stores found");
     }
@@ -445,6 +457,7 @@ async fn request_snapshot_from_shard(
         txn_chunk_manager,
         ia_ctx: IaCtx::Enabled(ia_mgr, Arc::new(vec![working_dir.to_path_buf()])),
         prepare_type,
+        prepare_on_caller: false,
         read_columnar: true,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
         encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),

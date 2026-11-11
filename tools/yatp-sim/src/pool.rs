@@ -67,6 +67,7 @@ impl SimulatorReadPool {
             "Internal YATP simulator running thread count",
         )?;
         let read_pool = ReadPool::Yatp {
+            pool_name: "yatp-sim".into(),
             pool,
             keyspace_fair_queue,
             fairness_use_wall_time: Arc::new(AtomicBool::new(
@@ -100,10 +101,6 @@ impl SimulatorReadPool {
 
     pub(crate) fn worker_cpu_time_source(&self) -> Arc<dyn WorkerCpuTimeSource> {
         self.worker_cpu_time.clone()
-    }
-
-    pub fn shutdown(self) {
-        self.read_pool.shutdown();
     }
 }
 
@@ -268,7 +265,6 @@ fn build_fair_global_cpu_admission_controller(
 
     let mut resource_config = resource_control::Config::default();
     resource_config.enabled = true;
-    resource_config.read_enabled = true;
     resource_config.cpu_throttle.enabled = true;
     resource_config.cpu_throttle.refill_interval = config.refill_interval;
     let read_limiter = ReadLimiter::new(resource_config);
@@ -298,7 +294,6 @@ mod tests {
         let metric_store = KeyspaceMetricStore::new().unwrap();
         let pool = SimulatorReadPool::new(&config, metric_store.keyspace_metrics()).unwrap();
         assert!(pool.handle().uses_fair_global_cpu_gate());
-        pool.shutdown();
     }
 
     #[test]
@@ -310,6 +305,5 @@ mod tests {
         let metric_store = KeyspaceMetricStore::new().unwrap();
         let pool = SimulatorReadPool::new(&config, metric_store.keyspace_metrics()).unwrap();
         assert!(!pool.handle().uses_fair_global_cpu_gate());
-        pool.shutdown();
     }
 }

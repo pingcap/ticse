@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{convert::TryInto, sync::Arc};
 
@@ -7,7 +19,9 @@ use bytes::{Buf, BufMut};
 use collections::HashMap;
 use kvenginepb::ColumnarCreate;
 use protobuf::Message;
-use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
+use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, codec::table::EXTRA_COMMIT_TS_COL_ID,
+};
 use tipb::ColumnInfo;
 
 use crate::{
@@ -36,6 +50,11 @@ pub(crate) const PROP_KEY_PACK_MVCC_STATS: &[u8] = b"pack_mvcc_stats_v1";
 pub(crate) const PACK_HAS_DELETE: u8 = 1 << 0;
 pub(crate) const PACK_HAS_MULTI_VERSION: u8 = 1 << 1;
 const PACK_MVCC_STATS_VERSION: u8 = 1;
+
+/// Recognizes version read requests without changing the persisted column ID.
+pub fn is_version_column(col_id: i64) -> bool {
+    col_id == VERSION_COL_ID as i64 || col_id == EXTRA_COMMIT_TS_COL_ID
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColumnBufferKind {
@@ -743,6 +762,22 @@ impl PackOffsets {
         }
         self.num_packs()
     }
+
+    /// Finds the pack containing an absolute physical row.
+    ///
+    /// This intentionally does not use the cursor-oriented `search_pack_idx`:
+    /// late materialization resolves rows independently for every column.
+    pub fn find_pack_idx(&self, row_idx: u32) -> Option<usize> {
+        let num_packs = self.num_packs();
+        if num_packs == 0 || row_idx >= self.row_offsets[num_packs] {
+            return None;
+        }
+
+        let upper_bound = self
+            .row_offsets
+            .partition_point(|&offset| offset <= row_idx);
+        Some(upper_bound - 1)
+    }
 }
 
 #[derive(Clone)]
@@ -1015,6 +1050,7 @@ struct ColumnarFileCore {
     estimated_kv_size: usize,
 }
 
+#[derive(Clone)]
 pub struct ColumnBuffer {
     pub(crate) col_id: i32,
     pub(crate) nullable: bool,
@@ -1174,16 +1210,6 @@ impl ColumnBuffer {
                     if self.nullable && is_null { 1 } else { 0 },
                 );
             }
-        }
-    }
-
-    pub(crate) fn has_null_in_range(&self, row_offset: usize, row_end_offset: usize) -> bool {
-        if !self.nullable || row_offset >= row_end_offset {
-            return false;
-        }
-        match self.kind {
-            ColumnBufferKind::Materialized => self.nulls[row_offset..row_end_offset].contains(&1),
-            ColumnBufferKind::Const { is_null, .. } => is_null,
         }
     }
 
@@ -2054,7 +2080,12 @@ impl Block {
         &self.columns
     }
 
+    /// Returns a column, accepting either version column ID for the MVCC
+    /// buffer.
     pub fn get_column(&self, col_id: i64) -> &ColumnBuffer {
+        if is_version_column(col_id) {
+            return &self.versions;
+        }
         for col in &self.columns {
             if col.col_id() == col_id as i32 {
                 return col;
@@ -2319,6 +2350,27 @@ impl ColumnarLevel {
             self.files
                 .sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()))
         }
+    }
+
+    /// L2 late materialization needs one stable physical-row namespace per
+    /// file. Sorting is insufficient proof that the selected files do not
+    /// overlap: an overlap would require merge/MVCC to choose between rows from
+    /// two files before a deferred reference can be resolved.
+    #[allow(dead_code)] // Consumed by the LM reader constructor added in the next phase.
+    pub(crate) fn has_strictly_non_overlapping_files_for_table(&self, table_id: i64) -> bool {
+        if self.level != 2 {
+            return false;
+        }
+        let mut previous_biggest = None;
+        for file in self.files.iter().filter(|file| file.has_table(table_id)) {
+            if let Some(previous_biggest) = previous_biggest {
+                if previous_biggest >= file.get_smallest() {
+                    return false;
+                }
+            }
+            previous_biggest = Some(file.get_biggest());
+        }
+        true
     }
 }
 
@@ -2616,7 +2668,7 @@ pub mod test_retain {
 mod test_serialize_for_tiflash {
     use tidb_query_datatype::FieldTypeTp;
 
-    use super::{ColumnBuffer, ColumnBufferKind, HANDLE_COL_ID, VERSION_COL_ID};
+    use super::{ColumnBuffer, ColumnBufferKind, HANDLE_COL_ID, PackOffsets, VERSION_COL_ID};
 
     #[test]
     fn test_append_const_value_for_int_handle_zero() {
@@ -2767,5 +2819,21 @@ mod test_serialize_for_tiflash {
         col.serialize_for_tiflash(&mut buf, FieldTypeTp::Tiny as i32, false, 0);
 
         assert_eq!(buf, vec![0, 0, 0, 5, 5, 5]);
+    }
+
+    #[test]
+    fn test_find_pack_idx_uses_column_local_physical_row_offsets() {
+        let mut offsets = PackOffsets::default();
+        offsets.push(100, 3);
+        offsets.push(200, 7);
+        offsets.push(300, 10);
+
+        assert_eq!(offsets.find_pack_idx(0), Some(0));
+        assert_eq!(offsets.find_pack_idx(2), Some(0));
+        assert_eq!(offsets.find_pack_idx(3), Some(1));
+        assert_eq!(offsets.find_pack_idx(6), Some(1));
+        assert_eq!(offsets.find_pack_idx(7), Some(2));
+        assert_eq!(offsets.find_pack_idx(9), Some(2));
+        assert_eq!(offsets.find_pack_idx(10), None);
     }
 }

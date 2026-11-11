@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{sync::Arc, time::Duration};
 
@@ -37,12 +49,12 @@ fn test_restore_keyspace_throughput_limit() {
     // The `native_br_restored_data_size` metric is based on estimated snapshot
     // file sizes (not raw user value bytes). But as values are random, the
     // compression ratio is low, so the estimated size should be close to raw size.
-    const BACKUP_KEYS: usize = 1024;
+    const BACKUP_KEYS: usize = 512;
     const TARGET_RESTORED_BYTES: u64 = (BACKUP_KEYS * VALUE_SIZE * REPLICAS_NUM) as u64;
     // This test validates restore-size accounting, not restore stress behavior.
     // Keep enough post-backup delta to force a real restore, but avoid pushing
     // the double-restore path over the CI nextest timeout.
-    const EXTRA_KEYS: usize = 2 * 1024; // ~2 MiB
+    const EXTRA_KEYS: usize = 256; // 256 KiB per request
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_throughput_limit_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
@@ -107,8 +119,8 @@ fn test_restore_keyspace_throughput_limit() {
     )
     .expect("backup::backup_cluster_with_ts");
 
-    // Write extra 2MiB x 2 data. Two batches keep each request comfortably
-    // below the raft entry limit while still forcing restore to rewrite data.
+    // Two post-backup batches force a real restore without turning this metric
+    // test into a large-data stress test.
     client.put_kv(0..EXTRA_KEYS, &gen_key, |_| crate::random_value(VALUE_SIZE));
     client.put_kv(EXTRA_KEYS..EXTRA_KEYS * 2, &gen_key, |_| {
         crate::random_value(VALUE_SIZE)
@@ -156,7 +168,6 @@ fn test_restore_keyspace_throughput_limit() {
             reporter.clone(),
             None,
             Some(limiter),
-            None,
         )
         .unwrap();
         NATIVE_BR_RESTORED_DATA_SIZE.get() - before

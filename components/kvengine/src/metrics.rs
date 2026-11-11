@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -9,108 +9,60 @@ use prometheus_static_metric::*;
 
 use crate::*;
 
-pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
-    let kv_all_shard_stats = kv_engine.get_all_shard_stats();
-    Engine::update_region_huge_table_bytes_metrics(
-        &kv_all_shard_stats,
-        kv_engine.opts.max_mem_table_size,
-    );
-    let EngineStats {
-        num_shards,
-        num_initial_flushed_shard,
-        num_active_shards,
-        num_compacting_shards,
-        num_pending_compaction_shards,
-        num_has_del_prefixes_shards,
-        num_inner_key_shards,
-        ready_destroy_range_shards,
-        mem_tables_count,
-        mem_tables_size: _, // Exported by PdRunner::handle_store_heartbeat
-        l0_tables_count,
-        l0_tables_size,
-        blob_tables_count,
-        in_use_blob_size,
-        total_blob_size,
-        partial_l0_count,
-        partial_blob_count,
-        partial_ln_count,
-        cf_level_files: cf_level_num_files,
-        cf_level_sizes: cf_level_total_sizes,
-        index_size,
-        filter_size,
-        open_files,
-        max_ts,
-        entries,
-        old_entries,
-        tombs,
-        kv_size,
-        total_data_size: _,
-        txn_file_locks,
-        columnar_levels,
-        vector_indexes,
-        fts_levels: _, // TODO: Export FTS levels if needed.
-        tops: _,       // TODO: Export to metrics.
-        ia:
-            StorageClassStats {
-                num_shards: ia_num_shards,
-                num_tables: ia_num_tables,
-                data_size: _, // Exported by PdRunner::handle_store_heartbeat
-                kv_size: _,   // Exported by PdRunner::handle_store_heartbeat
-            },
-    } = kv_engine.get_engine_stats(kv_all_shard_stats);
-
-    ENGINE_SHARDS.set(num_shards as i64);
-    ENGINE_INITIAL_FLUSHED_SHARDS.set(num_initial_flushed_shard as i64);
-    ENGINE_ACTIVE_SHARDS.set(num_active_shards as i64);
-    ENGINE_COMPACTING_SHARDS.set(num_compacting_shards as i64);
-    ENGINE_PENDING_COMPACTION_SHARDS.set(num_pending_compaction_shards as i64);
-    ENGINE_HAS_DEL_PREFIXES_SHARDS.set(num_has_del_prefixes_shards as i64);
-    ENGINE_INNER_KEY_SHARDS.set(num_inner_key_shards as i64);
-    ENGINE_READY_DESTROY_RANGE_SHARDS.set(ready_destroy_range_shards.len() as i64);
-    ENGINE_MEM_TABLES_COUNT.set(mem_tables_count as i64);
-    ENGINE_L0_TABLES_COUNT.set(l0_tables_count as i64);
-    ENGINE_L0_TABLES_SIZE.set(l0_tables_size as i64);
-    ENGINE_BLOB_TABLES_COUNT.set(blob_tables_count as i64);
-    ENGINE_IN_USE_BLOB_SIZE.set(in_use_blob_size as i64);
-    ENGINE_TOTAL_BLOB_SIZE.set(total_blob_size as i64);
-    ENGINE_PARTIAL_L0_COUNT.set(partial_l0_count as i64);
-    ENGINE_PARTIAL_BLOB_COUNT.set(partial_blob_count as i64);
-    ENGINE_PARTIAL_LN_COUNT.set(partial_ln_count as i64);
-    for (cf, level_files) in cf_level_num_files.iter().enumerate() {
-        for (level, num_files) in level_files.iter().enumerate() {
+pub(crate) fn flush_engine_metrics(stats: &StoreUsageStats) {
+    let engine = &stats.engine_metrics;
+    ENGINE_SHARDS.set(stats.num_shards as i64);
+    ENGINE_INITIAL_FLUSHED_SHARDS.set(stats.num_initial_flushed_shards as i64);
+    ENGINE_ACTIVE_SHARDS.set(stats.num_active_shards as i64);
+    ENGINE_COMPACTING_SHARDS.set(stats.num_compacting_shards as i64);
+    ENGINE_PENDING_COMPACTION_SHARDS.set(stats.num_pending_compaction_shards as i64);
+    ENGINE_HAS_DEL_PREFIXES_SHARDS.set(stats.num_has_del_prefixes_shards as i64);
+    ENGINE_INNER_KEY_SHARDS.set(stats.num_inner_key_shards as i64);
+    ENGINE_READY_DESTROY_RANGE_SHARDS.set(stats.ready_destroy_range_shards.len() as i64);
+    ENGINE_MEM_TABLES_COUNT.set(stats.mem_tables_count as i64);
+    ENGINE_L0_TABLES_COUNT.set(engine.l0_tables_count as i64);
+    ENGINE_L0_TABLES_SIZE.set(engine.l0_tables_size as i64);
+    ENGINE_BLOB_TABLES_COUNT.set(engine.blob_tables_count as i64);
+    ENGINE_IN_USE_BLOB_SIZE.set(engine.in_use_blob_size as i64);
+    ENGINE_TOTAL_BLOB_SIZE.set(engine.total_blob_size as i64);
+    ENGINE_PARTIAL_L0_COUNT.set(engine.partial_l0_count as i64);
+    ENGINE_PARTIAL_BLOB_COUNT.set(engine.partial_blob_count as i64);
+    ENGINE_PARTIAL_LN_COUNT.set(engine.partial_ln_count as i64);
+    for cf in 0..NUM_CFS {
+        for level in 0..CF_LEVELS[cf] {
             ENGINE_CF_LEVEL_NUM_FILES
                 .with_label_values(&[CF_NAMES[cf], &level.to_string()])
-                .set(*num_files as i64);
+                .set(engine.cf_level_files[cf][level] as i64);
         }
     }
-    for (cf, level_size) in cf_level_total_sizes.iter().enumerate() {
-        for (level, total_size) in level_size.iter().enumerate() {
+    for cf in 0..NUM_CFS {
+        for level in 0..CF_LEVELS[cf] {
             ENGINE_CF_LEVEL_TOTAL_SIZES
                 .with_label_values(&[CF_NAMES[cf], &level.to_string()])
-                .set(*total_size as i64);
+                .set(stats.cf_level_sizes[cf][level] as i64);
         }
     }
-    ENGINE_INDEX_SIZE.set(index_size as i64);
-    ENGINE_FILTER_SIZE.set(filter_size as i64);
-    ENGINE_OPEN_FILES.set(open_files);
-    ENGINE_MAX_TS.set(max_ts as i64);
-    ENGINE_ENTRIES.set(entries as i64);
-    ENGINE_OLD_ENTRIES.set(old_entries as i64);
-    ENGINE_TOMBSTONES.set(tombs as i64);
-    ENGINE_KV_SIZE.set(kv_size as i64);
-    ENGINE_TXN_FILE_LOCKS.set(txn_file_locks as i64);
-    for (level, stats) in columnar_levels.iter().enumerate() {
+    ENGINE_INDEX_SIZE.set(engine.index_size as i64);
+    ENGINE_FILTER_SIZE.set(engine.filter_size as i64);
+    ENGINE_OPEN_FILES.set(stats.open_files);
+    ENGINE_MAX_TS.set(engine.max_ts as i64);
+    ENGINE_ENTRIES.set(engine.entries as i64);
+    ENGINE_OLD_ENTRIES.set(engine.old_entries as i64);
+    ENGINE_TOMBSTONES.set(engine.tombstones as i64);
+    ENGINE_KV_SIZE.set(engine.kv_size as i64);
+    ENGINE_TXN_FILE_LOCKS.set(stats.txn_file_locks as i64);
+    for level in 0..COLUMNAR_LEVELS {
         ENGINE_COLUMNAR_FILES_COUNT
             .with_label_values(&[&level.to_string()])
-            .set(stats.num_files as i64);
+            .set(engine.columnar_level_files[level] as i64);
         ENGINE_COLUMNAR_DATA_SIZE
             .with_label_values(&[&level.to_string()])
-            .set(stats.data_size as i64);
+            .set(engine.columnar_level_sizes[level] as i64);
     }
-    ENGINE_VECTOR_INDEX_FILE_COUNT.set(vector_indexes.num_files as i64);
-    ENGINE_VECTOR_INDEX_DATA_SIZE.set(vector_indexes.data_size as i64);
-    ENGINE_IA_SHARDS.set(ia_num_shards as i64);
-    ENGINE_IA_SST_TABLES.set(ia_num_tables as i64);
+    ENGINE_VECTOR_INDEX_FILE_COUNT.set(engine.vector_index_files as i64);
+    ENGINE_VECTOR_INDEX_DATA_SIZE.set(engine.vector_index_size as i64);
+    ENGINE_IA_SHARDS.set(stats.ia.num_shards as i64);
+    ENGINE_IA_SST_TABLES.set(stats.ia.num_tables as i64);
 }
 
 make_static_metric! {
@@ -138,6 +90,27 @@ make_static_metric! {
 
     pub struct IaIoThroughputCapVec: IntGauge {
         "type" => IaIoType,
+    }
+
+    pub label_enum RemoteCompactMemoryLimitStage {
+        lower_bound,
+        measured,
+    }
+
+    pub struct RemoteCompactMemoryLimitCounterVec: IntCounter {
+        "stage" => RemoteCompactMemoryLimitStage,
+    }
+
+    pub label_enum StreamingDecision {
+        streamed,
+        streamed_clamped,
+        below_min_streamed_input_size,
+        no_streamable_input,
+        no_old_kv_size,
+    }
+
+    pub struct StreamingDecisionCounterVec: IntCounter {
+        "result" => StreamingDecision,
     }
 }
 
@@ -307,6 +280,12 @@ lazy_static! {
         "Number of transaction file locks",
     )
     .unwrap();
+    pub static ref ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER: IntCounter =
+        register_int_counter!(
+            "kv_engine_txn_file_extra_cf_unexpected_entries_total",
+            "Non-deleted EXTRA_CF entries skipped by txn-file conflict scans for a missing timestamp suffix, invalid user metadata, or mismatched start timestamp",
+        )
+        .unwrap();
     pub static ref ENGINE_COLUMNAR_FILES_COUNT: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_columnar_files_count",
         "Number of columnar files in the engine",
@@ -450,12 +429,30 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_USAGE: IntGauge = register_int_gauge!(
         "kv_engine_dfs_load_memory_usage_bytes",
-        "kv engine dfs load memory usage in bytes",
+        "Required DFS load memory reservations in bytes",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_memory_waiting_required_loads",
+        "Number of required DFS loads waiting for memory admission",
     )
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
         "kv_engine_dfs_load_memory_wait_duration_seconds",
         "Histogram of wait duration when acquiring DFS load memory",
+        exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
+    pub static ref ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_materialization_remote_logical_read_bytes_total",
+        "Total logical DFS payload bytes returned while materializing files by I/O type",
+        &["io_type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_MATERIALIZATION_REMOTE_READ_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_materialization_remote_read_duration_seconds",
+        "DFS read duration while materializing files by I/O type and transport result",
+        &["io_type", "result"],
         exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
     )
     .unwrap();
@@ -531,6 +528,11 @@ lazy_static! {
         "Counter of sync read IA segments",
     )
     .unwrap();
+    pub static ref ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_ia_cop_worker_sync_read_total",
+        "Synchronous IA reads entered on the cop-worker fair pool",
+    )
+    .unwrap();
     // `type`: reserved for more storage classes in the future.
     pub static ref ENGINE_STORAGE_CLASS_TRANSITION_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_sc_transition_counter",
@@ -556,9 +558,11 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER: IntCounter = register_int_counter!(
+    pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC: RemoteCompactMemoryLimitCounterVec = register_static_int_counter_vec!(
+        RemoteCompactMemoryLimitCounterVec,
         "kv_engine_remote_compact_exceed_memory_limit_counter",
-        "Total number of remote compaction requests that exceed memory limit",
+        "Total number of remote compaction requests that exceed memory limit, by admission stage",
+        &["stage"]
     ).unwrap();
     pub static ref ENGINE_VECTOR_INDEX_CACHE_HIT: IntCounter = register_int_counter!(
         "kv_engine_vector_index_cache_hit",
@@ -637,6 +641,27 @@ lazy_static! {
 
     pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
+}
+
+/// Records one high-level DFS read used to materialize a file locally.
+///
+/// `bytes` is the logical payload returned by DFS, not physical object-store
+/// traffic. A successful transport read is recorded as success even if later
+/// file validation fails.
+pub(crate) fn observe_materialization_remote_read(
+    io_type: file_system::IoType,
+    bytes: Option<usize>,
+    elapsed: Duration,
+) {
+    let result = if bytes.is_some() { "success" } else { "error" };
+    ENGINE_MATERIALIZATION_REMOTE_READ_DURATION
+        .with_label_values(&[io_type.as_str(), result])
+        .observe(elapsed.as_secs_f64());
+    if let Some(bytes) = bytes {
+        ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[io_type.as_str()])
+            .inc_by(bytes as u64);
+    }
 }
 
 // Keep compaction metrics in their own `lazy_static!` block to keep the
@@ -785,6 +810,7 @@ make_static_metric! {
     pub label_enum MetaPackActionMetric {
         pack,
         compact,
+        pending_count_drop,
     }
 
     pub struct MetaPackActionCounterVec: IntCounter {
@@ -811,6 +837,106 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_TABLES_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_half_split_tables",
+        "Number of overlapping non-empty loaded WRITE SSTables examined for a half split",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_INDEX_ERROR: IntCounter = register_int_counter!(
+        "kv_engine_half_split_index_error",
+        "Half-split checks that failed to load at least one WRITE SST current index. Replaces tikv_load_base_split_event{type=fallback_index_error} for this path. The check continues with other overlapping tables and may still return a key or Ok(None) for bucket fallback.",
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_INDEX_BUDGET_EXHAUSTED: IntCounter = register_int_counter!(
+        "kv_engine_half_split_index_budget_exhausted",
+        "Half-split checks that hit the per-check file-load or byte budget. The file cap counts attempted index loads (cached and failed), not skipped oversized tables. Distinct from index-load errors. The check returns no in-span key so last-resort bucket fallback can still run.",
+    )
+    .unwrap();
+}
+
+// Streamed compaction inputs, in their own block because the blocks above are
+// at the macro recursion limit. `wait_seconds` records every read that had to
+// block on a late prefetch: many short waits point at too little read-ahead,
+// long waits at slow S3.
+lazy_static! {
+    pub static ref ENGINE_COMPACTION_STREAMING_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_streaming_wait_seconds",
+        "Time a compaction read blocked because its segment's prefetch was late",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_streaming_inflight_segments",
+        "Segments held or being fetched across all compaction prefetch buffers",
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_DECISION_TOTAL: StreamingDecisionCounterVec =
+        register_static_int_counter_vec!(
+            StreamingDecisionCounterVec,
+            "kv_engine_compaction_streaming_decision_total",
+            "Admitted remote L0, L1Plus and Major compactions, by whether they have streamed inputs",
+            &["result"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_streaming_resident_bytes",
+        "Bytes fetched and resident in memory across all compaction prefetch buffers, \
+         excluding in-flight downloads",
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "kv_engine_compaction_streaming_wasted_bytes_total",
+            "Bytes fetched for compaction and then skipped past without being read",
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_streaming_backward_read_total",
+            "Compaction reads that went backwards over a streamed input. Should stay at zero; \
+             non-zero means the monotonic-read invariant is broken.",
+            &["file_type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_META_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_streaming_meta_seconds",
+        "Time to download every input file's meta tail before a streaming compaction starts",
+        exponential_buckets(0.001, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "kv_engine_compaction_streaming_fetched_bytes_total",
+            "Bytes fetched from DFS by streamed compaction inputs",
+        )
+        .unwrap();
+}
+
+lazy_static! {
+    pub static ref ENGINE_IA_MEMORY_STORE_BACKING_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_memory_store_backing_bytes",
+        "Live IA payload backing, including readers after eviction",
+        &["pool"]
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_ia_memory_store_read_reserved_bytes",
+        "Expected IA download bytes reserved until consumption or cancellation"
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_ADMISSION_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_ia_memory_store_admission_total",
+            "IA memory backend admission outcomes",
+            &["outcome"]
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_MAIN_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_ia_memory_store_main_bytes",
+        "Logical IA main queue bytes in the bounded memory backend"
     )
     .unwrap();
 }

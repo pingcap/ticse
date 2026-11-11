@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{error::Error, sync::Arc, time::Duration};
 
@@ -107,46 +119,12 @@ pub struct Config {
     pub debug: bool,
     pub window_size: ReadableDuration,
     pub stats_interval: ReadableDuration,
-    // Deprecated QPS/bytes read-limiter settings. Keep them parse-only so old
-    // configs remain accepted during rolling upgrades.
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub limiter_timeout: ReadableDuration,
     pub limiter_stats_interval: ReadableDuration,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub smoothing_factor: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub active_quota_ratio: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub min_quota_ratio: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub severity_stressed_factor: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub severity_critical_factor: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub severity_exhausted_factor: f64,
     pub severity_threshold_stressed: f64,
     pub severity_threshold_critical: f64,
     pub severity_threshold_exhausted: f64,
     pub whitelist_keyspace_ids: String,
     pub ignore_keyspace_ids: String,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub read_enabled: bool,
     /// Startup-only maximum CPU ratio for read operations.
     ///
     /// This sizes the global CPU token bucket and is therefore excluded from
@@ -155,22 +133,10 @@ pub struct Config {
     /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
     #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub max_read_bytes_factor: f64,
     pub max_read_bytes_per_core_per_second: ReadableSize,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub max_read_wait_time: ReadableDuration,
     // transfer leader
     pub transfer_leader_enabled: bool,
     pub max_transfer_leader_per_second: u64,
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub enable_qps_bytes_limiter: bool,
     #[online_config(submodule)]
     pub cpu_throttle: CpuThrottleSettings,
 }
@@ -184,27 +150,16 @@ impl Default for Config {
             debug: false,
             window_size: ReadableDuration::minutes(1),
             stats_interval: ReadableDuration::secs(1),
-            limiter_timeout: ReadableDuration::secs(2),
             limiter_stats_interval: ReadableDuration::secs(1),
-            smoothing_factor: 0.9,
-            active_quota_ratio: 0.8,
-            min_quota_ratio: 0.01,
-            severity_stressed_factor: 1.0,
-            severity_critical_factor: 1.0,
-            severity_exhausted_factor: 1.0,
             severity_threshold_stressed: severity_threshold.stressed,
             severity_threshold_critical: severity_threshold.critical,
             severity_threshold_exhausted: severity_threshold.exhausted,
             whitelist_keyspace_ids: "[]".to_string(),
             ignore_keyspace_ids: "[]".to_string(),
-            read_enabled: false,
             max_read_cpu_ratio: 0.6,
-            max_read_bytes_factor: 1.0,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
-            max_read_wait_time: ReadableDuration::millis(50),
             transfer_leader_enabled: false,
             max_transfer_leader_per_second: 64,
-            enable_qps_bytes_limiter: true,
             cpu_throttle: CpuThrottleSettings::default(),
         }
     }
@@ -502,46 +457,6 @@ mod tests {
             config.typed().get("max_read_cpu_ratio"),
             Some(&ConfigValue::Skip)
         );
-    }
-
-    #[test]
-    fn test_deprecated_read_limiter_config_is_parse_only() {
-        let config: Config = serde_json::from_value(serde_json::json!({
-            "limiter-timeout": "3s",
-            "smoothing-factor": 0.8,
-            "active-quota-ratio": 0.7,
-            "min-quota-ratio": 0.05,
-            "severity-stressed-factor": 1.1,
-            "severity-critical-factor": 0.9,
-            "severity-exhausted-factor": 0.5,
-            "read-enabled": true,
-            "max-read-bytes-factor": 2.0,
-            "max-read-wait-time": "10ms",
-            "enable-qps-bytes-limiter": true
-        }))
-        .unwrap();
-        assert!(config.read_enabled);
-        assert!(config.enable_qps_bytes_limiter);
-
-        let serialized = serde_json::to_value(config).unwrap();
-        for key in [
-            "limiter-timeout",
-            "smoothing-factor",
-            "active-quota-ratio",
-            "min-quota-ratio",
-            "severity-stressed-factor",
-            "severity-critical-factor",
-            "severity-exhausted-factor",
-            "read-enabled",
-            "max-read-bytes-factor",
-            "max-read-wait-time",
-            "enable-qps-bytes-limiter",
-        ] {
-            assert!(
-                serialized.get(key).is_none(),
-                "{key} should not be serialized"
-            );
-        }
     }
 
     #[test]

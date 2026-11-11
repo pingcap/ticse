@@ -199,17 +199,42 @@ impl MemoryLimiter {
     }
 
     pub fn acquire(&self, request: u64) -> Result<MemoryLimiterGuard, u64 /* exceeded size */> {
-        if request > self.cap {
-            return Err(request - self.cap);
+        self.acquire_with_limit(request, self.cap)
+    }
+
+    /// Charge output from already-admitted work without rejecting completion.
+    /// Usage can exceed capacity; subsequent `acquire` attempts include this
+    /// charge, even for zero-byte requests that only check admission.
+    pub fn charge(&self, bytes: u64) -> MemoryLimiterGuard {
+        if bytes > 0 {
+            let after = self.used.fetch_add(bytes, Ordering::AcqRel) + bytes;
+            self.set_metric(after);
+        }
+        MemoryLimiterGuard {
+            limiter: self.clone(),
+            request: bytes,
+        }
+    }
+
+    /// Charge the same usage counter under a lower admission limit, leaving
+    /// headroom for higher-priority callers. The hard capacity still applies.
+    pub fn acquire_with_limit(&self, request: u64, limit: u64) -> Result<MemoryLimiterGuard, u64> {
+        let limit = limit.min(self.cap);
+        if request > limit {
+            return Err(request - limit);
         }
 
+        // Failed admission must not temporarily inflate usage: even a
+        // zero-byte admission checks completed output charged above capacity.
+        let before = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let after = used.checked_add(request)?;
+                (after <= limit).then_some(after)
+            })
+            .map_err(|used| used.saturating_add(request).saturating_sub(limit))?;
         if request > 0 {
-            let after = self.used.fetch_add(request, Ordering::AcqRel) + request;
-            if after > self.cap {
-                self.release(request, false);
-                return Err(after - self.cap);
-            }
-            self.set_metric(after);
+            self.set_metric(before + request);
         }
         Ok(MemoryLimiterGuard {
             limiter: self.clone(),
@@ -217,15 +242,13 @@ impl MemoryLimiter {
         })
     }
 
-    fn release(&self, request: u64, set_metric: bool) {
+    fn release(&self, request: u64) {
         if request > 0 {
             let after = self
                 .used
                 .fetch_sub(request, Ordering::AcqRel)
                 .saturating_sub(request);
-            if set_metric {
-                self.set_metric(after);
-            }
+            self.set_metric(after);
         }
     }
 
@@ -254,9 +277,22 @@ pub struct MemoryLimiterGuard {
     request: u64,
 }
 
+impl MemoryLimiterGuard {
+    /// Transfer part of this reservation without releasing or reacquiring
+    /// quota.
+    pub fn split(&mut self, bytes: u64) -> Self {
+        assert!(bytes <= self.request);
+        self.request -= bytes;
+        Self {
+            limiter: self.limiter.clone(),
+            request: bytes,
+        }
+    }
+}
+
 impl Drop for MemoryLimiterGuard {
     fn drop(&mut self) {
-        self.limiter.release(self.request, true);
+        self.limiter.release(self.request);
     }
 }
 
@@ -407,21 +443,50 @@ mod tests {
     #[test]
     fn test_memory_limiter() {
         let cap = 1024;
-        let limiter = MemoryLimiter::new(cap, None);
+        let metric = prometheus::IntGauge::new("test_memory_limiter", "test memory usage").unwrap();
+        let limiter = MemoryLimiter::new(cap, Some(metric.clone()));
         assert_eq!(limiter.used(), 0);
         assert_eq!(limiter.cap, cap);
 
-        let guard = limiter.acquire(512).unwrap();
+        let mut guard = limiter.acquire(512).unwrap();
         assert_eq!(limiter.used(), 512);
+        // Lower-priority admission uses the same counter and leaves headroom.
+        assert!(matches!(limiter.acquire_with_limit(257, 768), Err(1)));
+        assert_eq!(limiter.used(), 512);
+        let retained = limiter.acquire_with_limit(256, 768).unwrap();
+        assert!(matches!(limiter.acquire_with_limit(1, 768), Err(1)));
+        let demand = limiter.acquire(256).unwrap();
+        assert!(matches!(limiter.acquire_with_limit(1, u64::MAX), Err(1)));
+        drop((retained, demand));
         let guard1 = limiter.acquire(512).unwrap();
         assert_eq!(limiter.used(), cap);
 
         assert!(matches!(limiter.acquire(1), Err(1)));
 
+        let backing = guard.split(256);
+        assert_eq!(limiter.used(), cap);
         drop(guard);
+        assert_eq!(limiter.used(), 768);
+        drop(backing);
         assert_eq!(limiter.used(), 512);
         drop(guard1);
         assert_eq!(limiter.used(), 0);
+
+        // Completed output is charged even above the admission limit.
+        let mut completed = limiter.charge(cap + 512);
+        drop(limiter.charge(0));
+        assert_eq!(limiter.used(), cap + 512);
+        assert_eq!(metric.get(), (cap + 512) as i64);
+        assert!(matches!(limiter.acquire(1), Err(513)));
+        assert!(matches!(limiter.acquire(0), Err(512)));
+        let tail = completed.split(512);
+        drop(completed);
+        assert_eq!(limiter.used(), 512);
+        assert_eq!(metric.get(), 512);
+        let admitted = limiter.acquire(512).unwrap();
+        drop((tail, admitted));
+        assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
 
         {
             let _guard = limiter.acquire(0).unwrap();

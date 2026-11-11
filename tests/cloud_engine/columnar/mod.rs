@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 mod copr;
 mod fts;
@@ -136,9 +148,86 @@ fn test_schema_file() {
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
     dfs.get_runtime()
-        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
+        .block_on(dfs.create(schema_file_id, schema_file_data.clone().into(), opts))
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
+
+    // A schema must not be dispatched into a different keyspace, including via
+    // truncation of an oversized numeric id. Rejections must leave every shard
+    // untouched before the legitimate notification below.
+    dfs.get_runtime().block_on(async {
+        let client = hyper::Client::new();
+        // Exercise the real upload handler as well as schema notification.
+        // Same-length uploads succeed and leave the cached schema unchanged.
+        let conflicting = build_schema_file(
+            keyspace_id + 1, schema_version,
+            build_schemas(vec![table_ids[1], table_ids[3]]), 0,
+        );
+        assert_eq!(conflicting.len(), schema_file_data.len());
+        // Preserve the checksum and magic while corrupting the format version,
+        // which previously reached an assert in SchemaFile::open.
+        let mut malformed = schema_file_data.clone();
+        let len = malformed.len();
+        malformed[len - 6..len - 4].copy_from_slice(&u16::MAX.to_le_bytes());
+        for (file_id, data, expected) in [
+            (schema_file_id, schema_file_data.clone(), StatusCode::OK),
+            (schema_file_id, conflicting, StatusCode::OK),
+            (schema_file_id + 10000, malformed, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let req = hyper::Request::post(format!(
+                "http://{status_addr}/dfs/{file_id}?file_type=schema"
+            )).body(Body::from(data)).unwrap();
+            assert_eq!(client.request(req).await.unwrap().status(), expected);
+        }
+        let engine = cluster.get_kvengine(node_id);
+        // Valid protobufs with unknown types must also be rejected before
+        // caching, for both ordinary columns and the handle column.
+        for (offset, invalid_handle) in [(10001, false), (10002, true)] {
+            let mut schema = build_columnar_schema_buf(table_ids[1]);
+            let inner = Arc::make_mut(&mut schema.inner);
+            let column = if invalid_handle {
+                &mut inner.handle_column
+            } else {
+                &mut inner.columns[0]
+            };
+            column.set_tp(9999);
+            let data = build_schema_file(keyspace_id, schema_version, vec![schema.into()], 0);
+            let file_id = schema_file_id + offset;
+            let req = hyper::Request::post(format!(
+                "http://{status_addr}/dfs/{file_id}?file_type=schema"
+            )).body(Body::from(data)).unwrap();
+            assert_eq!(client.request(req).await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+            engine.read_local_file(file_id, FileType::Schema, 0, None, true).unwrap_err();
+        }
+        assert_eq!(engine.read_local_file(schema_file_id, FileType::Schema, 0, None, false).unwrap().as_ref(), schema_file_data.as_slice());
+        engine.read_local_file(schema_file_id + 10000, FileType::Schema, 0, None, true).unwrap_err();
+        assert_eq!(client.get(format!("http://{status_addr}/status").parse().unwrap()).await.unwrap().status(), StatusCode::OK);
+        for requested_keyspace in [
+            u64::from(keyspace_id) + 1,
+            u64::from(keyspace_id) + (1 << 24),
+            u64::from(keyspace_id) + (1 << 32),
+            (1 << 24) - 1, // Reserved unknown keyspace; its range would wrap.
+            u64::MAX,
+        ] {
+            let req = hyper::Request::post(format!(
+                "http://{status_addr}/schema_file?keyspace_id={requested_keyspace}&file_id={schema_file_id}"
+            ))
+            .body(Body::empty())
+            .unwrap();
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+    });
+    let engine = cluster.get_kvengine(node_id);
+    for id_ver in engine.get_all_shard_id_vers() {
+        assert!(
+            engine
+                .get_shard(id_ver.id)
+                .unwrap()
+                .get_schema_file()
+                .is_none()
+        );
+    }
 
     let mut client = cluster.new_client();
     let ctx = Mutex::new(EvalContext::default());
@@ -208,7 +297,7 @@ fn test_schema_file() {
         keyspace_id,
         schema_file_id,
     ));
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(1));
     must_wait(
         || {
             for &id_ver in &all_ids_vers {
@@ -400,7 +489,7 @@ fn test_sst_and_columnar_with_ia() {
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
         conf.coprocessor.region_split_size = ReadableSize::kb(512);
         conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16));
+        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16).into());
         conf.dfs = dfs_config.clone();
         conf.kvengine.ia.segment_size = SEGMENT_SIZE;
         conf.kvengine.ia.freq_update_interval = ReadableDuration(FREQ_UPDATE_INTERVAL);
@@ -696,6 +785,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled(kvengine.transition_limiter()),
         prepare_type: PrepareType::All,
+        prepare_on_caller: false,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
@@ -1591,6 +1681,7 @@ fn test_columnar_ia_file() {
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,
         prepare_type: PrepareType::All,
+        prepare_on_caller: false,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
@@ -1753,6 +1844,62 @@ fn test_columnar_destroy_range() {
         },
         10,
         || "failed to clear unconverted l0".to_string(),
+    );
+}
+
+#[test]
+fn test_empty_whole_keyspace_clears_stale_schema_automatic() {
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(2);
+    });
+    let mut client = cluster.new_client();
+    let keyspace_id = 100;
+    let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    client.split(&start);
+    client.split(&end);
+    let shard_id = client.get_region_id(&start);
+    let engine = cluster.get_kvengine(node_id);
+    let dfs = cluster.get_dfs().unwrap();
+    let schema_file_id = 100;
+    let schema_data = build_schema_file(keyspace_id, 10, build_schemas(vec![1]), 0);
+    dfs.get_runtime()
+        .block_on(dfs.create(
+            schema_file_id,
+            schema_data.into(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+
+    // Install stale schema on an empty whole-keyspace shard without deleting data.
+    must_wait(
+        || engine.get_shard(shard_id).unwrap().get_initial_flushed(),
+        10,
+        || "whole-keyspace shard did not finish initial flush".to_string(),
+    );
+    dfs.get_runtime().block_on(send_schema_file_request(
+        &cluster.status_addr(node_id),
+        keyspace_id,
+        schema_file_id,
+    ));
+    must_wait(
+        || {
+            engine
+                .get_shard(shard_id)
+                .unwrap()
+                .get_schema_file()
+                .is_some()
+        },
+        1,
+        || "stale schema was not installed".to_string(),
+    );
+    must_wait(
+        || {
+            let shard = engine.get_shard(shard_id).unwrap();
+            shard.is_empty_whole_keyspace_range() && shard.get_schema_file().is_none()
+        },
+        10,
+        || "periodic cleanup did not clear an empty whole keyspace".to_string(),
     );
 }
 
@@ -2157,6 +2304,123 @@ fn test_columnar_scan_with_filter() {
         let str_val = gen_str_val(i);
         assert_eq!(columns[1].get_not_null_value(i), &str_val);
     }
+}
+
+#[test]
+fn test_columnar_scan_with_commit_ts_filter() {
+    let node_id = alloc_node_id();
+    let (cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let before_insert_ts = client.get_ts().into_inner();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..1000,
+        |i| gen_row_key(keyspace_id, schema.table_id, i),
+        |i| gen_row_val(&ctx, i),
+    );
+    let shard_id = wait_columnar_built(&kvengine, schema.table_id);
+    let shard = kvengine.get_shard(shard_id).unwrap();
+    let read_ts = client.get_ts().into_inner();
+
+    // Small inputs remain in L0/L1 until compaction is explicitly requested.
+    let query = format!("major_compact=true&columnar=true&region_id={}", shard_id);
+    let dfs = cluster.get_dfs().unwrap();
+    for store in cluster.get_pd_client().get_all_stores(true).unwrap() {
+        dfs.get_runtime()
+            .block_on(test_cloud_server::util::request_major_compact_on_store(
+                &store, &query, false,
+            ));
+    }
+
+    // Filter on the hidden version column while projecting regular columns.
+    let version_columns = vec![schema.version_column.clone()];
+    let expr = build_where_expr(
+        &version_columns,
+        schema.version_column.get_column_id(),
+        before_insert_ts as i64,
+    );
+    let mut table_scan = tipb::Executor::default();
+    table_scan
+        .mut_tbl_scan()
+        .set_columns(version_columns.into());
+    let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
+
+    // Wait for all written data to reach indexed L2 files, then verify that
+    // commit_ts pruning skips every pack without feeding rows into MVCC.
+    must_wait(
+        || {
+            let snap = shard.new_snap_access();
+            let mut reader = snap
+                .new_columnar_mvcc_reader_without_pack_clean_read(
+                    schema.table_id,
+                    &schema.columns,
+                    Some(&scan_ctx),
+                    read_ts,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            block_on(reader.set_unbounded_handle_range()).unwrap();
+            let mut block = columnar::Block::new(&schema);
+            let rows = block_on(reader.read_block(&mut block, usize::MAX)).unwrap();
+            let stats = reader.runtime_stats();
+            rows == 0
+                && stats.rough_check_total_packs > 0
+                && stats.rough_check_skipped_packs == stats.rough_check_total_packs
+                && stats.mvcc_input_rows == 0
+        },
+        10,
+        || "commit_ts filter did not skip all L2 packs".to_string(),
+    );
+
+    // An unfiltered scan of the same table still sees all committed rows.
+    let snap = shard.new_snap_access();
+    let mut reader = snap
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            read_ts,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    block_on(reader.set_unbounded_handle_range()).unwrap();
+    let mut block = columnar::Block::new(&schema);
+    assert_eq!(
+        block_on(reader.read_block(&mut block, usize::MAX)).unwrap(),
+        1000
+    );
+
+    // Signed negative bounds must not prune unsigned commit timestamps.
+    let version_columns = vec![schema.version_column.clone()];
+    let mut expr = build_where_expr(&version_columns, schema.version_column.get_column_id(), -1);
+    expr.set_sig(tipb::ScalarFuncSig::GtInt);
+    let mut table_scan = tipb::Executor::default();
+    table_scan
+        .mut_tbl_scan()
+        .set_columns(version_columns.into());
+    let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
+    let mut reader = snap
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            Some(&scan_ctx),
+            read_ts,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    block_on(reader.set_unbounded_handle_range()).unwrap();
+    block.reset();
+    assert_eq!(
+        block_on(reader.read_block(&mut block, usize::MAX)).unwrap(),
+        1000
+    );
+    let stats = reader.runtime_stats();
+    assert!(stats.rough_check_total_packs > 0);
+    assert_eq!(stats.rough_check_skipped_packs, 0);
 }
 
 fn build_where_expr(cols: &[ColumnInfo], col_id: i64, val: i64) -> tipb::Expr {

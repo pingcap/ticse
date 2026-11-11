@@ -1,4 +1,16 @@
 // Copyright 2022 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 #[macro_use]
 extern crate serde_derive;
@@ -16,6 +28,7 @@ mod http;
 mod materialize_config;
 mod mvcc;
 mod pack_backup;
+mod packed_backup_dumper;
 mod recovery;
 mod region;
 mod resolve_lock;
@@ -35,6 +48,7 @@ use backup::{ShowBackupListArgs, execute_show_backup_list};
 use clap::{Args, Parser, Subcommand};
 use encryption::{EncryptionCommand, execute_encryption_command};
 use native_br::common::step_to_stdout;
+use packed_backup_dumper::{PackedBackupDumperArgs, execute_packed_backup_dumper};
 use region::{RegionCommand, execute_region_command};
 use slog::Drain;
 
@@ -76,6 +90,12 @@ fn main() {
     match cli.command {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
+        }
+        PackedBackupDumper(args) => {
+            if let Err(err) = execute_packed_backup_dumper(args) {
+                eprintln!("cse-ctl packed-backup-dumper failed: {err}");
+                std::process::exit(1);
+            }
         }
         UnsafeRecover(unsafe_recover) => {
             execute_unsafe_recover(unsafe_recover);
@@ -222,6 +242,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Serve raw KV scans from one packed backup over an HTTP Unix socket.
+    PackedBackupDumper(PackedBackupDumperArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
     /// Unsafely recover the cluster by directly modifying the data on the raft
@@ -321,6 +343,7 @@ fn execute_show(args: ShowArgs) {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use native_br::packed_reader::PackedReaderConfig;
 
     use super::{Cli, Commands};
 
@@ -361,6 +384,30 @@ mod tests {
         assert_eq!(
             cli.tls_override_values().unwrap_err(),
             "--ca-path, --cert-path, and --key-path must be set together"
+        );
+    }
+
+    #[test]
+    fn test_cli_packed_backup_dumper_memory_defaults_match_reader_config() {
+        let cli = Cli::parse_from([
+            "cse-ctl",
+            "packed-backup-dumper",
+            "--metadata-url",
+            "bucket/backup.meta",
+            "--unix-socket",
+            "/tmp/packed.sock",
+        ]);
+        let Commands::PackedBackupDumper(args) = cli.command else {
+            panic!("expected packed-backup-dumper command");
+        };
+        let defaults = PackedReaderConfig::default();
+        assert_eq!(
+            args.strict_file_memory_quota,
+            defaults.strict_file_memory_quota
+        );
+        assert_eq!(
+            args.strict_file_memory_quota_wait_timeout,
+            defaults.strict_file_memory_quota_wait_timeout
         );
     }
 

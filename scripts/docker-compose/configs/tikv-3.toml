@@ -54,11 +54,6 @@ main-worker-max-util = 60
 raftdb-path = "/var/lib/raft"
 store-max-batch-size = 10240
 
-[readpool]
-
-[readpool.unified]
-use-tokio = false
-
 [rfengine]
 compaction-concurrency = 4
 enable-compact-rate-limiter = true

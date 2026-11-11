@@ -19,11 +19,10 @@ use kvengine::{
 };
 use kvenginepb::TxnFileRef;
 use kvproto::{
-    kvrpcpb::ExtraOp as TxnExtraOp,
+    kvrpcpb::{ExtraOp as TxnExtraOp, KeyRange},
     metapb, pdpb,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
-    raft_serverpb as rspb,
-    raft_serverpb::RaftMessage,
+    raft_serverpb::{self as rspb, RaftMessage},
 };
 use pd_client::{BucketMeta, BucketStat};
 use protobuf::Message;
@@ -38,7 +37,7 @@ use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 use uuid::Uuid;
 
-use super::{Peer, PeerInbox, RaftApplyState};
+use super::{Peer, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
     util::KeysInfoFormatter,
@@ -79,9 +78,6 @@ pub enum PeerMsg {
     ColdRegionTick(u64 /* sweep id */),
     ColdReadIndexTimeout,
     ColdLeaderProbeTimeout,
-    Idle(PeerInbox),
-    WakeUp(PeerInbox),
-    StoreMsgForWakeUp(StoreMsg),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,35 +118,7 @@ impl PeerMsg {
                 }
                 0
             }
-            PeerMsg::Idle(inbox) | PeerMsg::WakeUp(inbox) => {
-                inbox.msgs.iter().map(|msg| msg.size()).sum()
-            }
             _ => 0,
-        }
-    }
-
-    pub(crate) fn type_str(&self) -> &str {
-        match self {
-            PeerMsg::RaftMessage(_) => "RaftMessage",
-            PeerMsg::RaftCommand(_) => "RaftCommand",
-            PeerMsg::Tick => "Tick",
-            PeerMsg::Start => "Start",
-            PeerMsg::ApplyResult(_) => "ApplyResult",
-            PeerMsg::CasualMessage(_) => "CasualMessage",
-            PeerMsg::SignificantMsg(_) => "SignificantMsg",
-            PeerMsg::GenerateEngineChangeSet(..) => "GenerateEngineChangeSet",
-            PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
-            PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
-            PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
-            PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
-            PeerMsg::Persisted(_) => "Persisted",
-            PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
-            PeerMsg::ColdRegionTick(_) => "ColdRegionTick",
-            PeerMsg::ColdReadIndexTimeout => "ColdReadIndexTimeout",
-            PeerMsg::ColdLeaderProbeTimeout => "ColdLeaderProbeTimeout",
-            PeerMsg::Idle(_) => "Idle",
-            PeerMsg::WakeUp(_) => "WakeUp",
-            PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
         }
     }
 
@@ -173,9 +141,6 @@ impl PeerMsg {
             PeerMsg::ColdRegionTick(_) => 18,
             PeerMsg::ColdReadIndexTimeout => 19,
             PeerMsg::ColdLeaderProbeTimeout => 20,
-            PeerMsg::Idle(_) => 14,
-            PeerMsg::WakeUp(_) => 15,
-            PeerMsg::StoreMsgForWakeUp(_) => 16,
         }
     }
 }
@@ -315,6 +280,12 @@ pub enum StoreMsg {
         inspector: LatencyInspector,
     },
     Stop,
+    /// Exercises the committed-removal handler without a consensus fixture.
+    #[cfg(any(test, feature = "testexport"))]
+    DestroyPeerForTest {
+        region_id: u64,
+        callback: Box<dyn FnOnce() + Send>,
+    },
     #[cfg(any(test, feature = "testexport"))]
     QueryColdPeerStates {
         region_ids: Arc<HashSet<u64>>,
@@ -371,22 +342,14 @@ impl fmt::Debug for StoreMsg {
 pub struct PersistReady {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
+    pub(crate) keyspace_id: u32,
     pub(crate) ready_number: u64,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
 
-/// IOTask contains I/O tasks which need to be persisted to raft db.
-pub(crate) struct IoTask {
-    pub(crate) readies: Vec<PersistReady>,
-    pub(crate) raft_wb: rfengine::WriteBatch,
-    pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
-    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    pub(crate) send_time: Instant,
-}
-
 pub(crate) enum IoWorkerTask {
-    IoTask(IoTask),
+    PersistUnits(super::peer_worker::PersistUnits),
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
@@ -400,6 +363,7 @@ pub struct RaftCommand {
     pub trace_ctx: TraceContext,
     pub callback: Callback,
     request_size: usize,
+    inline_mvcc: bool,
 }
 
 impl RaftCommand {
@@ -412,7 +376,26 @@ impl RaftCommand {
             callback,
             send_time,
             request_size,
+            inline_mvcc: false,
         }
+    }
+
+    /// Submits an inline transaction encoded by RaftKv for one Region. Use
+    /// this only when the command changes that Region's MVCC records and has
+    /// no metadata, file, or cross-peer persistence dependency.
+    pub fn new_inline_mvcc(
+        request: RaftCmdRequest,
+        trace_ctx: TraceContext,
+        callback: Callback,
+    ) -> Self {
+        Self {
+            inline_mvcc: true,
+            ..Self::new(request, trace_ctx, callback)
+        }
+    }
+
+    pub(super) fn is_inline_mvcc(&self) -> bool {
+        self.inline_mvcc
     }
 }
 
@@ -753,6 +736,11 @@ pub enum CasualMessage {
         policy: pdpb::CheckPolicy,
         source: SplitSource,
     },
+    /// Half split the target region within the given key range.
+    HalfSplitKeyRange {
+        region_epoch: metapb::RegionEpoch,
+        key_range: KeyRange,
+    },
     DeletePrefix {
         region_version: u64,
         prefix: Vec<u8>,
@@ -766,6 +754,9 @@ pub enum CasualMessage {
     /// Restore from backup data.
     RestoreShard {
         cs: kvenginepb::ChangeSet,
+        /// Expected target membership captured when the RestoreShard payload
+        /// was generated. `None` preserves compatibility for offline restore.
+        expected_conf_ver: Option<u64>,
         callback: Callback,
     },
     TriggerTrimOverBound(TrimOverBoundParameter),
@@ -806,6 +797,7 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::HalfSplitRegion { source, .. } => {
                 write!(fmt, "Half Split from {}", source)
             }
+            CasualMessage::HalfSplitKeyRange { .. } => write!(fmt, "Half Split Key Range"),
             CasualMessage::DeletePrefix { prefix, .. } => {
                 write!(fmt, "delete prefix {:?}", prefix)
             }

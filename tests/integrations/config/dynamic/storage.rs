@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::sync::Arc;
 
@@ -10,7 +22,7 @@ use tikv::{
         lock_manager::MockLockManager,
     },
 };
-use tikv_util::config::ReadableDuration;
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
 #[test]
 fn test_storage_online_config() {
@@ -35,6 +47,10 @@ fn test_storage_online_config() {
     assert_eq!(options.range_scan_max_time_slice_us, 3000);
     assert_eq!(options.batch_get_fairness_checkpoint_keys, 32);
     assert_eq!(options.cloud_store_fair_cpu_checkpoint_entries, 512);
+    assert_eq!(
+        runtime_config.read_through_lock_cache_bytes(),
+        ReadableSize::mb(1).0 as usize
+    );
     assert_eq!(scheduler.get_max_txn_file_locks_per_region(), 1);
     assert_eq!(
         scheduler.get_async_resolve_lock_batch_interval(),
@@ -117,11 +133,18 @@ fn test_storage_online_config() {
     cfg_controller
         .update_config("storage.cloud-store-fair-cpu-checkpoint-entries", "1024")
         .unwrap();
+    cfg_controller
+        .update_config("storage.read-through-lock-cache-size", "2MB")
+        .unwrap();
     let options = read_reschedule_config.snapshot();
     assert_eq!(options.range_scan_reschedule_check_keys, 64);
     assert_eq!(options.range_scan_max_time_slice_us, 1000);
     assert_eq!(options.batch_get_fairness_checkpoint_keys, 96);
     assert_eq!(options.cloud_store_fair_cpu_checkpoint_entries, 1024);
+    assert_eq!(
+        runtime_config.read_through_lock_cache_bytes(),
+        ReadableSize::mb(2).0 as usize
+    );
     assert_eq!(
         options.range_scan().max_time_slice,
         std::time::Duration::from_micros(1000)

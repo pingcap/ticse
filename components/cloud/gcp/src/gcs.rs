@@ -1,7 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{convert::TryInto, fmt::Display, io, sync::Arc};
+use std::{fmt::Display, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use cloud::{
@@ -32,13 +32,25 @@ use crate::utils::retry;
 
 const GOOGLE_APIS: &str = "https://www.googleapis.com";
 const HARDCODED_ENDPOINTS_SUFFIX: &[&str] = &["upload/storage/v1/", "storage/v1/"];
+pub(crate) const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     bucket: BucketConf,
     predefined_acl: Option<PredefinedAcl>,
     storage_class: Option<StorageClass>,
     svc_info: Option<ServiceAccountInfo>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bucket", &self.bucket)
+            .field("predefined_acl", &self.predefined_acl)
+            .field("storage_class", &self.storage_class)
+            .field("svc_info", &"?")
+            .finish()
+    }
 }
 
 impl Config {
@@ -139,6 +151,29 @@ pub struct GcsStorage {
     client: Client<HttpsConnector<HttpConnector>, Body>,
 }
 
+/// Sends one request and reads the whole body, under a timeout.
+///
+/// Shared with `crate::oauth` so both credential paths time out the same way.
+pub(crate) async fn send_request(
+    client: &Client<HttpsConnector<HttpConnector>, Body>,
+    request: Request<Body>,
+    timeout: Duration,
+) -> Result<(http::response::Parts, hyper::body::Bytes), String> {
+    tokio::time::timeout(timeout, async {
+        let response = client
+            .request(request)
+            .await
+            .map_err(|e| format!("send GCP request: {e}"))?;
+        let (parts, body) = response.into_parts();
+        let body = hyper::body::to_bytes(body)
+            .await
+            .map_err(|e| format!("read GCP response: {e}"))?;
+        Ok((parts, body))
+    })
+    .await
+    .map_err(|_| "GCP request timed out".to_string())?
+}
+
 trait ResultExt {
     type Ok;
 
@@ -155,7 +190,7 @@ impl<T, E: Display> ResultExt for Result<T, E> {
 }
 
 #[derive(Debug)]
-enum RequestError {
+pub enum RequestError {
     Hyper(hyper::Error, String),
     Http(http::Error, String),
     OAuth(tame_oauth::Error, String),
@@ -200,7 +235,9 @@ fn to_oauth_version(version: Version) -> http1::Version {
     }
 }
 
-fn to_hyper_request(request: http1::Request<Vec<u8>>) -> Result<Request<Body>, RequestError> {
+pub(crate) fn to_hyper_request(
+    request: http1::Request<Vec<u8>>,
+) -> Result<Request<Body>, RequestError> {
     let (parts, body) = request.into_parts();
     let mut builder = Request::builder()
         .method(parts.method.as_str())
@@ -216,7 +253,7 @@ fn to_hyper_request(request: http1::Request<Vec<u8>>) -> Result<Request<Body>, R
         .map_err(|e| RequestError::Http(e, "build OAuth token request".to_string()))
 }
 
-fn to_oauth_response(
+pub(crate) fn to_oauth_response(
     parts: http::response::Parts,
     body: hyper::body::Bytes,
 ) -> Result<http1::Response<hyper::body::Bytes>, RequestError> {
@@ -606,6 +643,20 @@ mod tests {
         "https://www.googleapis.com/upload/storage/v1",
         "https://www.googleapis.com/storage/v1",
     ];
+
+    #[test]
+    fn test_config_debug_omits_service_account_key() {
+        let input = InputConfig {
+            bucket: "bucket".to_owned(),
+            credentials_blob: r#"{"private_key":"<private_key>","client_email":"<client_email>","token_uri":"https://oauth2.googleapis.com/token"}"#.to_owned(),
+            ..Default::default()
+        };
+        let config = Config::from_input(input).unwrap();
+        assert!(config.svc_info.is_some());
+
+        let debug_str = format!("{:?}", config);
+        assert!(!debug_str.contains("<private_key>"), "{}", debug_str);
+    }
 
     #[test]
     fn test_change_host() {

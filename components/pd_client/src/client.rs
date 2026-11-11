@@ -71,6 +71,61 @@ fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
     }
 }
 
+/// Owns cancellation as well as transport decoding. Dropping a pending
+/// capability probe or the store's task must cancel the underlying RPC
+/// immediately.
+struct GcStatesReceiver(ClientSStreamReceiver<pdpb::WatchGcStatesResponse>);
+
+impl Drop for GcStatesReceiver {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl futures::Stream for GcStatesReceiver {
+    type Item = Result<Vec<txn_types::GcStateChange>>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.0).poll_next(cx) {
+            Poll::Ready(Some(Ok(response))) => Poll::Ready(Some(decode_gc_states(response))),
+            Poll::Ready(Some(Err(error))) => {
+                Poll::Ready(Some(Err(map_get_all_keyspaces_gc_states_error(error))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn decode_gc_states(
+    response: pdpb::WatchGcStatesResponse,
+) -> Result<Vec<txn_types::GcStateChange>> {
+    check_resp_header(response.get_header())?;
+    let received_at = Instant::now();
+    response
+        .changes
+        .into_iter()
+        .map(|change| {
+            use kvproto::pdpb::GCStateChange_oneof_change;
+            match change.change {
+                Some(GCStateChange_oneof_change::Upsert(state)) => {
+                    Ok(txn_types::GcStateChange::Upsert(
+                        txn_types::GcState::from_pb(state, received_at),
+                    ))
+                }
+                Some(GCStateChange_oneof_change::Removed(scope)) => {
+                    Ok(txn_types::GcStateChange::Removed(scope.get_keyspace_id()))
+                }
+                None => Err(box_err!("GC state change has no operation")),
+            }
+        })
+        .collect()
+}
+
 fn map_load_keyspace_by_id_error(err: grpcio::Error) -> Error {
     match err {
         grpcio::Error::RpcFailure(status)
@@ -115,6 +170,19 @@ where
 
 fn keyspace_not_found(keyspace_id: u32) -> Error {
     Error::KeyspaceNotFound(keyspace_id)
+}
+
+fn ensure_exact_keyspace_name(
+    keyspace_name: &str,
+    meta: kvproto::keyspacepb::KeyspaceMeta,
+) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+    if meta.get_name() != keyspace_name {
+        return Err(Error::Other(box_err!(
+            "PD returned keyspace {} for requested keyspace {keyspace_name}",
+            meta.get_name()
+        )));
+    }
+    Ok(meta)
 }
 
 fn ensure_exact_keyspace(
@@ -537,11 +605,13 @@ impl RpcClient {
         match sync_resp {
             Ok(mut resp) => {
                 for gc_safe_point in resp.take_gc_safe_points().iter() {
+                    let keyspace_id = gc_safe_point.get_keyspace_id();
+                    let gc_safe_point_value = gc_safe_point.get_gc_safe_point();
                     self.ks_safepoint_v2
-                        .insert(gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point);
+                        .insert(keyspace_id, gc_safe_point_value);
                     debug!(
                         "load keyspace gc safe point v2, update cache keyspace id:{}, gc safe point:{}",
-                        gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point
+                        keyspace_id, gc_safe_point_value
                     );
                 }
                 self.ks_gc_sp_revision
@@ -565,6 +635,28 @@ impl fmt::Debug for RpcClient {
             .field("leader", &self.get_leader())
             .finish()
     }
+}
+
+fn set_region_heartbeat_stats(req: &mut pdpb::RegionHeartbeatRequest, region_stat: RegionStat) {
+    req.set_down_peers(region_stat.down_peers.into());
+    req.set_pending_peers(region_stat.pending_peers.into());
+    req.set_bytes_written(region_stat.written_bytes);
+    req.set_keys_written(region_stat.written_keys);
+    req.set_bytes_read(region_stat.read_bytes);
+    req.set_keys_read(region_stat.read_keys);
+    req.set_query_stats(region_stat.query_stats);
+    req.set_approximate_size(region_stat.approximate_size);
+    req.set_approximate_keys(region_stat.approximate_keys);
+    let approximate_kv_size = region_stat.approximate_kv_size;
+    req.set_approximate_kv_size(approximate_kv_size);
+    req.set_approximate_ia_kv_size(region_stat.approximate_ia_kv_size.min(approximate_kv_size));
+    req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
+    req.set_cpu_usage(region_stat.cpu_usage);
+    req.set_cpu_stats(region_stat.cpu_stats);
+    let mut interval = pdpb::TimeInterval::default();
+    interval.set_start_timestamp(region_stat.last_report_ts.into_inner());
+    interval.set_end_timestamp(UnixSecs::now().into_inner());
+    req.set_interval(interval);
 }
 
 #[async_trait]
@@ -925,30 +1017,13 @@ impl PdClient for RpcClient {
         req.set_header(self.header());
         req.set_region(region);
         req.set_leader(leader);
-        req.set_down_peers(region_stat.down_peers.into());
-        req.set_pending_peers(region_stat.pending_peers.into());
-        req.set_bytes_written(region_stat.written_bytes);
-        req.set_keys_written(region_stat.written_keys);
-        req.set_bytes_read(region_stat.read_bytes);
-        req.set_keys_read(region_stat.read_keys);
-        req.set_query_stats(region_stat.query_stats);
-        req.set_approximate_size(region_stat.approximate_size);
-        req.set_approximate_keys(region_stat.approximate_keys);
-        req.set_approximate_kv_size(region_stat.approximate_kv_size);
-        req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
-        req.set_cpu_usage(region_stat.cpu_usage);
-        req.set_cpu_stats(region_stat.cpu_stats);
+        set_region_heartbeat_stats(&mut req, region_stat);
         if let Some(s) = replication_status {
             req.set_replication_status(s);
         }
         if let Some(meta) = bucket_meta {
             req.set_bucket_meta(meta);
         }
-        let mut interval = pdpb::TimeInterval::default();
-        interval.set_start_timestamp(region_stat.last_report_ts.into_inner());
-        interval.set_end_timestamp(UnixSecs::now().into_inner());
-        req.set_interval(interval);
-
         let executor = |client: &Client, req: pdpb::RegionHeartbeatRequest| {
             let mut inner = client.inner.wl();
             if let Either::Left(ref mut left) = inner.hb_sender {
@@ -1242,11 +1317,38 @@ impl PdClient for RpcClient {
             .execute()
     }
 
+    fn watch_gc_states(&self) -> PdFuture<crate::GcStatesStream> {
+        let client = self.pd_client.clone();
+        let mut req = pdpb::WatchGcStatesRequest::default();
+        req.set_header(self.header());
+        req.set_skip_loading_initial(false);
+        Box::pin(async move {
+            // Refresh the leader on every subscription. The client rate-limits
+            // refreshes (including immediately after construction); still try
+            // its current channel, and let stream errors drive the next retry.
+            if let Err(error) = client.reconnect(true).await {
+                debug!("GC state watch leader refresh failed"; "error" => ?error);
+            }
+            let receiver = {
+                let inner = client.inner.rl();
+                // Unary call options include a short deadline; a healthy watch
+                // may remain silent indefinitely and must not inherit it.
+                inner
+                    .client_stub
+                    .watch_gc_states_opt(&req, inner.target_info().call_option())
+                    .map_err(map_get_all_keyspaces_gc_states_error)?
+            };
+            Ok(Box::pin(GcStatesReceiver(receiver)) as crate::GcStatesStream)
+        })
+    }
+
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
         let start_time = Instant::now();
 
         let mut req = pdpb::GetAllKeyspacesGcStatesRequest::default();
         req.set_header(self.header());
+        req.set_exclude_gc_barriers(true);
+        req.set_exclude_global_gc_barriers(true);
 
         let executor = move |client: &Client, req: pdpb::GetAllKeyspacesGcStatesRequest| {
             let handler = {
@@ -1728,7 +1830,7 @@ impl PdClient for RpcClient {
             keyspace_client.load_keyspace_opt(&req, option)
         })?;
         check_resp_header(resp.get_header())?;
-        Ok(resp.take_keyspace())
+        ensure_exact_keyspace_name(req.get_name(), resp.take_keyspace())
     }
 
     fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
@@ -1913,6 +2015,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_gc_watch_decodes_order_and_rejects_response_errors() {
+        let mut state = pdpb::GcState::default();
+        state.set_gc_safe_point(30);
+        let mut upsert = pdpb::GcStateChange::default();
+        upsert.set_upsert(state);
+        let mut removed = pdpb::GcStateChange::default();
+        let mut scope = pdpb::KeyspaceScope::default();
+        scope.set_keyspace_id(1);
+        removed.set_removed(scope);
+        let mut response = pdpb::WatchGcStatesResponse::default();
+        response.set_changes(vec![upsert, removed].into());
+        let changes = decode_gc_states(response.clone()).unwrap();
+        assert!(
+            matches!(&changes[0], txn_types::GcStateChange::Upsert(state) if state.keyspace_id == txn_types::NULL_KEYSPACE_ID && state.gc_safe_point.into_inner() == 30)
+        );
+        assert!(matches!(&changes[1], txn_types::GcStateChange::Removed(1)));
+        response
+            .mut_header()
+            .mut_error()
+            .set_type(ErrorType::IncompatibleVersion);
+        assert!(matches!(
+            decode_gc_states(response),
+            Err(Error::Incompatible)
+        ));
+        let mut malformed = pdpb::WatchGcStatesResponse::default();
+        malformed.set_changes(vec![pdpb::GcStateChange::default()].into());
+        decode_gc_states(malformed).unwrap_err();
+    }
+
+    #[test]
+    fn test_set_region_heartbeat_stats_reports_ia_kv_size() {
+        let mut req = pdpb::RegionHeartbeatRequest::default();
+        set_region_heartbeat_stats(
+            &mut req,
+            RegionStat {
+                approximate_kv_size: 100,
+                approximate_ia_kv_size: 40,
+                approximate_columnar_kv_size: 10,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(req.get_approximate_kv_size(), 100);
+        assert_eq!(req.get_approximate_ia_kv_size(), 40);
+        assert_eq!(req.get_approximate_columnar_kv_size(), 10);
+
+        set_region_heartbeat_stats(
+            &mut req,
+            RegionStat {
+                approximate_kv_size: 100,
+                approximate_ia_kv_size: 120,
+                ..Default::default()
+            },
+        );
+        assert_eq!(req.get_approximate_ia_kv_size(), 100);
+    }
+
+    #[test]
     fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
         let err = GrpcError::RpcFailure(RpcStatus::with_message(
             RpcStatusCode::UNIMPLEMENTED,
@@ -2045,6 +2205,25 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("keyspace not found: requested 10, got 11")
+        );
+    }
+
+    #[test]
+    fn test_ensure_exact_keyspace_name_rejects_mismatch() {
+        let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        meta.set_name("requested".to_owned());
+        assert_eq!(
+            ensure_exact_keyspace_name("requested", meta.clone())
+                .unwrap()
+                .get_name(),
+            "requested"
+        );
+
+        meta.set_name("returned".to_owned());
+        let err = ensure_exact_keyspace_name("requested", meta).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("PD returned keyspace returned for requested keyspace requested")
         );
     }
 }

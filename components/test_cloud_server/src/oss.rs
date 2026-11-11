@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     cmp,
@@ -52,7 +64,9 @@ struct MultipartUploadState {
     uploads: Arc<Mutex<HashMap<String, MultipartUpload>>>, // upload_id -> upload
 }
 
-const OSS_SERVER_THREADS: usize = 64; // It's large as we are using sync io.
+// Keep enough workers for the largest multi-store backup tests without
+// creating hundreds of mock-server threads across parallel test processes.
+const OSS_SERVER_THREADS: usize = 16;
 
 const READ_IO_TYPE: IoType = IoType::ForegroundRead;
 const WRITE_IO_TYPE: IoType = IoType::ForegroundWrite;
@@ -583,6 +597,8 @@ impl ObjectStorageService {
             return Ok(Self::bad_request("bad range".to_string()));
         };
         let res = if let Ok(mut file) = File::open(&file_path) {
+            // Allow cancellation tests to hold a real DFS response in flight.
+            fail::fail_point!("mock_s3_before_get_object");
             ctx.do_delay().await;
 
             let file_len = file.metadata().context("metadata")?.len();
@@ -1255,7 +1271,7 @@ impl ObjectStorageService {
 
         let start = Instant::now();
         while self.port() == 0 {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
             if start.saturating_elapsed() > Duration::from_secs(3) {
                 panic!("start_server failed");
             }

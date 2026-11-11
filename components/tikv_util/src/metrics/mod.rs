@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, io::Write};
 
-use kvproto::pdpb;
+use kvproto::{errorpb, pdpb};
 use lazy_static::lazy_static;
 use prometheus::{proto::MetricType, *};
 
@@ -47,6 +47,46 @@ pub use self::metrics_reader::HistogramReader;
 mod metrics_reader;
 
 pub type RecordPairVec = Vec<pdpb::RecordPair>;
+
+/// Bounded categories for `ServerIsBusy` responses constructed for clients.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServerIsBusyType {
+    Backup,
+    CdcIncrementalScan,
+    CoprocessorCpuThrottled,
+    CoprocessorMaxPendingTasks,
+    CoprocessorMemoryQuota,
+    Deadline,
+    GcWorker,
+    Raftstore,
+    RaftstoreIngest,
+    ReplicationWorker,
+    Scheduler,
+    SstImporter,
+    SstSnapshot,
+    TxnFile,
+}
+
+impl ServerIsBusyType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Backup => "backup",
+            Self::CdcIncrementalScan => "cdc_incremental_scan",
+            Self::CoprocessorCpuThrottled => "coprocessor_cpu_throttled",
+            Self::CoprocessorMaxPendingTasks => "coprocessor_max_pending_tasks",
+            Self::CoprocessorMemoryQuota => "coprocessor_memory_quota",
+            Self::Deadline => "deadline",
+            Self::GcWorker => "gc_worker",
+            Self::Raftstore => "raftstore",
+            Self::RaftstoreIngest => "raftstore_ingest",
+            Self::ReplicationWorker => "replication_worker",
+            Self::Scheduler => "scheduler",
+            Self::SstImporter => "sst_importer",
+            Self::SstSnapshot => "sst_snapshot",
+            Self::TxnFile => "txn_file",
+        }
+    }
+}
 
 pub fn dump(should_simplify: bool) -> String {
     let mut buffer = vec![];
@@ -97,8 +137,28 @@ lazy_static! {
             &["component", "operation", "category", "reason", "action"]
         )
         .unwrap();
+    static ref SERVER_IS_BUSY_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_server_is_busy_total",
+        "Total number of ServerIsBusy responses constructed for clients.",
+        &["type"]
+    )
+    .unwrap();
     pub static ref INSTANCE_BACKEND_CPU_QUOTA: IntGauge =
         register_int_gauge!("tikv_backend_cpu_quota", "cpu quota for backend request").unwrap();
+}
+
+/// Constructs a `ServerIsBusy` error and records it as a response intended for
+/// a client.
+pub fn new_server_is_busy(
+    type_: ServerIsBusyType,
+    reason: impl Into<String>,
+) -> errorpb::ServerIsBusy {
+    SERVER_IS_BUSY_COUNTER_VEC
+        .with_label_values(&[type_.as_str()])
+        .inc();
+    let mut error = errorpb::ServerIsBusy::default();
+    error.set_reason(reason.into());
+    error
 }
 
 pub fn convert_record_pairs(m: HashMap<String, u64>) -> RecordPairVec {
@@ -223,5 +283,16 @@ mod tests {
         check_duplicate(&new_filtered_metrics);
         assert!(new_filtered_metrics.len() > filtered_metrics.len());
         assert!(new_full_metrics.len() > new_filtered_metrics.len());
+    }
+
+    #[test]
+    fn test_new_server_is_busy() {
+        let counter = SERVER_IS_BUSY_COUNTER_VEC.with_label_values(&["scheduler"]);
+        let before = counter.get();
+
+        let error = new_server_is_busy(ServerIsBusyType::Scheduler, "scheduler is busy");
+
+        assert_eq!(counter.get(), before + 1);
+        assert_eq!(error.reason, "scheduler is busy");
     }
 }

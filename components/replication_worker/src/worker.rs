@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{HashMap as StdHashMap, hash_map::Entry},
@@ -54,6 +66,7 @@ use tikv_util::{
     AsyncSafeRuntime, box_err, box_try, codec, debug, error,
     future::paired_future_callback,
     info,
+    metrics::{ServerIsBusyType, new_server_is_busy},
     mpsc::{Receiver, SendError, Sender},
     thd_name,
     time::Instant,
@@ -1228,7 +1241,10 @@ impl ReplicationWorker {
 
     fn send_server_is_busy(&self, conn_id: ConnId, request: &ChangeDataRequest, reason: String) {
         let mut error = cdcpb::Error::new();
-        error.mut_server_is_busy().set_reason(reason);
+        error.set_server_is_busy(new_server_is_busy(
+            ServerIsBusyType::ReplicationWorker,
+            reason,
+        ));
         self.send_error_event(conn_id, request, error);
     }
 
@@ -1245,7 +1261,10 @@ impl ReplicationWorker {
                 err_event.mut_congested().set_region_id(region_id);
             }
             _ => {
-                err_event.mut_server_is_busy().set_reason(err.to_string());
+                err_event.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::ReplicationWorker,
+                    err.to_string(),
+                ));
             }
         }
         self.handle_deregister_region(conn_id, request_id, region_id, Some(err_event));

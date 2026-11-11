@@ -107,10 +107,21 @@ And for a deeper internal component view:
 - `components/rfengine/MAINTAINER_GUIDE.md`
 - `components/cloud_worker/MAINTAINER_GUIDE.md`
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development and pull request
+workflow.
+
+## Code of Conduct
+
+Participation in this project is governed by the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Licensing
 
-- The original top-level license text is now preserved in [`THIRD-PARTY-LICENSE`](THIRD-PARTY-LICENSE).
-- The current commercial notice is available in [`COMMERCIAL-LICENSE`](COMMERCIAL-LICENSE).
+- Cloud Storage Engine is licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE).
+- The original TiKV license text is preserved in [`THIRD-PARTY-LICENSE`](THIRD-PARTY-LICENSE).
+- Source code and other material incorporated from third-party projects are listed in the generated [`ThirdPartyNotices.txt`](ThirdPartyNotices.txt). See the [`third_party` maintenance guide](third_party/README.md) for its reviewed inputs and update workflow.
 
 ## Preserved Upstream Project Documents
 

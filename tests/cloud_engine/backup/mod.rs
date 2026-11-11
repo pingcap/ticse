@@ -84,9 +84,36 @@ fn assert_same_files(mut files1: Vec<kvproto::brpb::File>, mut files2: Vec<kvpro
 }
 
 #[test]
+fn test_backup_rpc_disabled_by_default() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, _| {}).build();
+    let client = cluster.new_client();
+    let store_id = client.get_stores().pop().unwrap();
+    let backup_client = BackupClient::new(client.get_client_channel(store_id));
+    let tmp = Builder::new().tempdir().unwrap();
+    let storage_path = tmp.path().join("backup");
+    let mut req = BackupRequest::default();
+    req.set_cf(CF_WRITE.to_string());
+    req.set_end_version(client.get_ts().into_inner());
+    req.set_storage_backend(make_local_backend(&storage_path));
+
+    let mut stream = backup_client.backup(&req).unwrap();
+    let err = block_on(stream.next()).unwrap().unwrap_err();
+    assert!(
+        matches!(err, grpcio::Error::RpcFailure(ref status)
+            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED),
+        "unexpected backup error: {:?}",
+        err
+    );
+    assert!(!storage_path.exists());
+    cluster.stop();
+}
+
+#[test]
 fn test_backup_and_import() {
     let node_id = alloc_node_id();
     let update_conf = |_, conf: &mut TikvConfig| {
+        conf.backup.enable = true;
         conf.backup.sst_max_size = ReadableSize::kb(32);
         conf.raft_store.local_file_gc_timeout = ReadableDuration::millis(500);
         conf.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(200);
@@ -206,6 +233,8 @@ fn test_backup_and_import() {
     // Wait split applied and PD notified. Otherwise the backup can race with the
     // split.
     cluster2.wait_pd_region_count(2);
+    cluster2.wait_region_replicated(&[], 1);
+    cluster2.wait_region_replicated(b"t_key", 1);
 
     // Backup file should have same contents.
     let resps2 = backup(

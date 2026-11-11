@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{iter::FromIterator, time::Duration};
 
@@ -54,6 +66,7 @@ fn test_write_sst() {
     let dfs = cluster.get_dfs().unwrap();
     let runtime = dfs.get_runtime();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    runtime.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
     cluster.wait_region_replicated(&[], NODES_SIZE);
     let mut tikv_client = cluster.new_client(); // Get client for later use if needed
     let pd_client = tikv_client.pd_client().clone();
@@ -69,6 +82,7 @@ fn test_write_sst() {
     };
     pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     tikv_client.split_keyspace(keyspace_id);
+    cluster.wait_region_replicated(&i_to_tidb_key(0), NODES_SIZE);
 
     // Generate data [0..DATA_SIZE)
     let kvs: Vec<_> = (0..DATA_SIZE)
@@ -243,6 +257,8 @@ fn test_write_sst() {
         .block_on(pd_client.split_regions(vec![split_key]))
         .unwrap();
     cluster.wait_pd_region_count(region_cnt_before + 1);
+    cluster.wait_region_replicated(&i_to_tidb_key(0), NODES_SIZE);
+    cluster.wait_region_replicated(&i_to_tidb_key(DATA_SIZE), NODES_SIZE);
 
     // Get the regions after split
     let key_in_left = encode_bytes(&i_to_tidb_key(0));

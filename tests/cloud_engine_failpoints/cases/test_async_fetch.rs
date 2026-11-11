@@ -1,98 +1,24 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::{
-    sync::{Mutex, mpsc},
-    time::Duration,
-};
-
-use rfstore::store::load_raft_truncated_state;
+use rfstore::store::{load_raft_truncated_state, metrics::RAFT_ENTRY_FETCHES_VEC};
 use test_cloud_server::{ServerCluster, must_wait};
 use test_pd_client::PdClientExt;
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
 
 use crate::cases::i_to_key;
-
-// Test the case that cache is compacted when one node down to check
-// if it goes well after the node is back online which triggers async fetch.
-// This test mirrors the failpoints/test_node_async_fetch test.
-#[test]
-fn test_node_async_fetch() {
-    let nodes = crate::cases::alloc_node_id_vec(3);
-    let stopped_node_id = nodes[0];
-
-    let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
-        conf.raft_store.raft_log_gc_count_limit = Some(100000);
-        conf.raft_store.raft_log_gc_threshold = 200;
-        conf.raft_store.raft_log_gc_size_limit = Some(ReadableSize::mb(20));
-        conf.rfengine.target_file_size = ReadableSize::kb(1);
-        conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(4);
-    });
-    cluster.wait_region_replicated(&[], nodes.len());
-    cluster.get_pd_client().disable_default_operator();
-    let node_store_ids: Vec<(u16, u64)> = nodes
-        .iter()
-        .map(|&node_id| (node_id, cluster.get_store_id(node_id)))
-        .collect();
-
-    let mut client = cluster.new_client();
-
-    // Initial data
-    client.put_kv(1..2, i_to_key, |i| format!("v{i}").into_bytes());
-
-    // Stop one node to cause log lag
-    cluster.stop_node(stopped_node_id);
-
-    // Generate more entries while node is down.
-    let large_value = vec![b'x'; 1024];
-    client.put_kv(2..1000, i_to_key, |_| large_value.clone());
-
-    // Ensure raft logs are already offloaded on the leader before restarting the
-    // lagging peer, so the catch-up path can trigger async fetch.
-    let region = client.get_region_by_key(&[]);
-    let leader_store_id = region.get_leader().get_store_id();
-    let leader_node_id = node_store_ids
-        .iter()
-        .find_map(|&(node_id, store_id)| (store_id == leader_store_id).then_some(node_id))
-        .unwrap();
-    let leader_peer_id = client.get_peer_id(&[], leader_store_id);
-    must_wait(
-        || {
-            cluster
-                .get_rfengine(leader_node_id)
-                .get_peer_stats(leader_peer_id)
-                .num_logs_offloaded
-                > 0
-        },
-        30,
-        || {
-            format!(
-                "wait for leader offload timeout, leader_node_id={}, leader_peer_id={}",
-                leader_node_id, leader_peer_id
-            )
-        },
-    );
-
-    // Set up callback to detect async fetch completion
-    let (sender, receiver) = mpsc::channel();
-    let sender = Mutex::new(sender);
-    fail::cfg_callback("on_async_fetch_return", move || {
-        let sender = sender.lock().unwrap();
-        let _ = sender.send(true);
-    })
-    .unwrap();
-
-    // Restart the stopped node.
-    cluster.start_node(stopped_node_id, |_, _| {});
-
-    // Wait for async fetch to complete
-    assert!(receiver.recv_timeout(Duration::from_secs(10)).unwrap());
-
-    fail::remove("on_async_fetch_return");
-
-    client.verify_data_with_ref_store();
-    cluster.stop();
-}
 
 #[test]
 fn test_persist_delay_block_log_compaction() {
@@ -103,6 +29,10 @@ fn test_persist_delay_block_log_compaction() {
         conf.raft_store.raft_log_gc_size_limit = Some(ReadableSize::mb(20));
         conf.rfengine.target_file_size = ReadableSize::kb(1);
         conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(4);
+        // The generic test fixture randomizes these values. Use the minimum
+        // valid epoch window so the writes below deterministically offload.
+        conf.rfengine.epoch_rotate_len = 4;
+        conf.rfengine.delay_compaction_epoches = 0;
     });
     cluster.wait_region_replicated(&[], nodes.len());
     cluster.get_pd_client().disable_default_operator();
@@ -165,17 +95,20 @@ fn test_persist_delay_block_log_compaction() {
         },
     );
 
-    let (sender, receiver) = mpsc::channel();
-    let sender = Mutex::new(sender);
-    fail::cfg_callback("on_async_fetch_return", move || {
-        let sender = sender.lock().unwrap();
-        let _ = sender.send(true);
-    })
-    .unwrap();
-
+    let async_fetch_count = RAFT_ENTRY_FETCHES_VEC
+        .with_label_values(&["async_fetch"])
+        .get();
     cluster.start_node(stopped_node_id, |_, _| {});
-    assert!(receiver.recv_timeout(Duration::from_secs(10)).unwrap());
-    fail::remove("on_async_fetch_return");
+    must_wait(
+        || {
+            RAFT_ENTRY_FETCHES_VEC
+                .with_label_values(&["async_fetch"])
+                .get()
+                > async_fetch_count
+        },
+        10,
+        || "wait for async fetch timeout".to_string(),
+    );
 
     client.verify_data_with_ref_store();
     cluster.stop();
@@ -190,6 +123,10 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         conf.raft_store.raft_log_gc_size_limit = Some(ReadableSize::mb(20));
         conf.rfengine.target_file_size = ReadableSize::kb(1);
         conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(4);
+        // Avoid the fixture's randomized epoch window so async-fetch
+        // readiness depends only on the writes made by this test.
+        conf.rfengine.epoch_rotate_len = 4;
+        conf.rfengine.delay_compaction_epoches = 0;
     });
     cluster.wait_region_replicated(&[], nodes.len());
     cluster.get_pd_client().disable_default_operator();
@@ -285,20 +222,20 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         },
     );
 
-    let (sender, receiver) = mpsc::channel();
-    let sender = Mutex::new(sender);
-    fail::cfg_callback("on_async_fetch_return", move || {
-        let sender = sender.lock().unwrap();
-        let _ = sender.send(true);
-    })
-    .unwrap();
+    let async_fetch_count = RAFT_ENTRY_FETCHES_VEC
+        .with_label_values(&["async_fetch"])
+        .get();
     cluster.start_node(stopped_node_id, |_, _| {});
-    assert!(
-        receiver
-            .recv_timeout(Duration::from_secs(30))
-            .expect("wait for on_async_fetch_return timeout")
+    must_wait(
+        || {
+            RAFT_ENTRY_FETCHES_VEC
+                .with_label_values(&["async_fetch"])
+                .get()
+                > async_fetch_count
+        },
+        10,
+        || "wait for async fetch timeout".to_string(),
     );
-    fail::remove("on_async_fetch_return");
 
     client.put_kv(1000..1100, i_to_key, |i| format!("v{i}").into_bytes());
     client.verify_data_with_ref_store();

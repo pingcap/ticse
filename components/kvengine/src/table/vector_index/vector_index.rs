@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 
@@ -622,17 +634,29 @@ impl VectorIndexFile {
         if self.is_loaded() {
             return Ok(());
         }
-        self.load_data_inner().await?;
+        // Coordinate async initializers so concurrent readers share one loaded index.
+        self.core
+            .index_data
+            .get_or_try_init(|| async {
+                let index_data = self.load_data_inner().await?;
+                if let Some(vector_index_cache) = &self.core.vector_index_cache {
+                    let ident = FileSegmentIdent {
+                        file_id: self.file_id(),
+                        start_off: 0,
+                        end_off: self.meta_offset() as u64,
+                    };
+                    vector_index_cache.insert(self.file_id(), index_data.clone(), ident);
+                }
+                Ok::<Arc<IndexData>, Error>(index_data)
+            })
+            .await?;
         Ok(())
     }
 
-    async fn load_data_inner(&self) -> Result<()> {
+    async fn load_data_inner(&self) -> Result<Arc<IndexData>> {
         if let Some(vector_index_cache) = &self.core.vector_index_cache {
             if let Some(index_data) = vector_index_cache.get(self.file_id()) {
-                self.core.index_data.set(index_data.clone()).map_err(|_| {
-                    Error::Other("Failed to set vector index loaded data to cache".to_string())
-                })?;
-                return Ok(());
+                return Ok(index_data.clone());
             }
         }
         let file_data = if self.file.is_sync() {
@@ -681,20 +705,7 @@ impl VectorIndexFile {
             nulls_end: nulls_end as u32,
         });
 
-        self.core
-            .index_data
-            .set(index_data.clone())
-            .map_err(|_| Error::Other("Failed to set loaded data".to_string()))?;
-        if let Some(vector_index_cache) = &self.core.vector_index_cache {
-            let ident = FileSegmentIdent {
-                file_id: self.file_id(),
-                start_off: 0,
-                end_off: self.meta_offset() as u64,
-            };
-            vector_index_cache.insert(self.file_id(), index_data, ident);
-        }
-
-        Ok(())
+        Ok(index_data)
     }
 
     fn get_versions(&self) -> &[u64] {

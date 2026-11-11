@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{marker::PhantomData, sync::Arc};
 
@@ -114,6 +126,24 @@ impl SkipList {
         match &self.inner {
             SkipListInner::Arena(list) => Box::new(list.new_iterator(reversed)),
             SkipListInner::Crossbeam(list) => Box::new(list.new_iterator(reversed)),
+        }
+    }
+
+    /// Creates a forward iterator optimized for flushing a sealed memtable.
+    ///
+    /// Arena already borrows from immutable arena storage, while Crossbeam uses
+    /// its dedicated refcount-free version-chain iterator.
+    pub fn new_flush_iterator(&self) -> Box<dyn crate::table::Iterator + '_> {
+        match &self.inner {
+            SkipListInner::Arena(list) => Box::new(list.new_iterator(false)),
+            SkipListInner::Crossbeam(list) => Box::new(list.new_flush_iterator()),
+        }
+    }
+
+    /// Permanently marks the backing map immutable. Arena needs no transition.
+    pub(crate) fn seal(&self) {
+        if let SkipListInner::Crossbeam(list) = &self.inner {
+            list.seal();
         }
     }
 

@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -116,8 +128,9 @@ async fn alter_storage_class(
 ) -> Result<()> {
     let pool = connect_tidb(tc, keyspace_manager, table.keyspace_id()).await;
     let mut conn = pool.acquire().await.context("acquire")?;
+    // An omitted storage_class preserves existing settings, so reset must specify
+    // STANDARD.
     let engine_attr_str = match sc_spec.to_tidb() {
-        (None, None) => "".to_string(),
         (tier, None) => serde_json::to_string(&TidbEngineAttrStr {
             storage_class: tier.unwrap_or_else(|| STORAGE_CLASS_TIER_STANDARD.to_string()),
         })

@@ -1,10 +1,22 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
 use clara_fts::index_for_test;
-use kvenginepb::fts::FullTextIndexDef;
+use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef};
 use tidb_query_datatype::{
     Collation, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -39,6 +51,76 @@ use crate::{
         sstable::{BlockCache, L0Builder, L0Table},
     },
 };
+
+pub fn make_exact_match_expr_query(
+    query: impl Into<serde_json::Value>,
+    column_id: i64,
+    index_id: i64,
+    index_fields: &[FullTextIndexFieldDef],
+    index_layout: &clara_fts::IndexLayout,
+) -> anyhow::Result<clara_fts::Query> {
+    let mut info = clara_fts::test_util::PlainFtsQueryInfo {
+        column_id,
+        index_id,
+        ..Default::default()
+    }
+    .as_query_info();
+    info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+
+    let mut expr = tipb::Expr::new();
+    expr.set_tp(tipb::ExprType::ScalarFunc);
+    expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
+    expr.set_val(serde_json::to_vec(&serde_json::json!({
+        "version": clara_fts::FTS_MATCH_EXPR_METADATA_VERSION,
+        "score_mode": "filter",
+        "query": query.into(),
+        "fields": [{
+            "col_id": column_id,
+            "index_field": "EXACT_VALUE_V1",
+        }],
+    }))?);
+    info.mut_match_expr().push(expr);
+
+    clara_fts::Query::new_with_index_layout(info, index_fields, index_layout)
+}
+
+pub fn make_standard_filter_match_expr_query(
+    query: impl Into<serde_json::Value>,
+    column_id: i64,
+    index_id: i64,
+) -> anyhow::Result<clara_fts::Query> {
+    let mut index_field = FullTextIndexFieldDef::new();
+    index_field.set_col_id(column_id);
+    let option = index_field.mut_index_field_option();
+    option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
+    option.set_enable_bm25(true);
+    let index_fields = [index_field];
+    let index_layout = clara_fts::IndexLayout::legacy_body();
+
+    let mut info = clara_fts::test_util::PlainFtsQueryInfo {
+        column_id,
+        index_id,
+        ..Default::default()
+    }
+    .as_query_info();
+    info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+
+    let mut expr = tipb::Expr::new();
+    expr.set_tp(tipb::ExprType::ScalarFunc);
+    expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
+    expr.set_val(serde_json::to_vec(&serde_json::json!({
+        "version": clara_fts::FTS_MATCH_EXPR_METADATA_VERSION,
+        "score_mode": "filter",
+        "query": query.into(),
+        "fields": [{
+            "col_id": column_id,
+            "index_field": "STANDARD_V1",
+        }],
+    }))?);
+    info.mut_match_expr().push(expr);
+
+    clara_fts::Query::new_with_index_layout(info, &index_fields, &index_layout)
+}
 
 /// Helper utility to build a table [`Schema`] for tests.
 ///

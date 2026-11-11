@@ -1,8 +1,20 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{sync::Arc, time::Duration};
 
-use tikv_util::{config::ReadableSize, time::Limiter};
+use tikv_util::{config::ReadableSize, retry::sleep_async, time::Limiter};
 
 use crate::metrics::{
     ENGINE_IA_IO_THROTTLE_DURATION, ENGINE_IA_IO_THROUGHPUT_BYTES, ENGINE_IA_IO_THROUGHPUT_CAP,
@@ -104,7 +116,7 @@ impl IaIoRateLimiter {
         let duration = limiter.consume_duration(bytes as usize);
         let charge = IaIoCharge::new(limiter, IaIoType::RemoteRead, bytes);
         if !duration.is_zero() {
-            tokio::time::sleep(duration).await;
+            sleep_async(duration).await;
             ENGINE_IA_IO_THROTTLE_DURATION
                 .remote_read
                 .observe(duration.as_secs_f64());
@@ -198,10 +210,6 @@ mod tests {
 
     #[test]
     fn test_ia_io_rate_limiter_records_metrics() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let limiter = IaIoRateLimiter::new(
             ReadableSize::gb(1),
             ReadableSize::gb(1),
@@ -227,9 +235,7 @@ mod tests {
             .local_write
             .get_sample_count();
 
-        runtime
-            .block_on(limiter.throttle_remote_read(bytes))
-            .commit();
+        futures::executor::block_on(limiter.throttle_remote_read(bytes)).commit();
         limiter.throttle_local_write(bytes).commit();
 
         assert_eq!(
@@ -264,10 +270,6 @@ mod tests {
 
     #[test]
     fn test_ia_io_rate_limiter_uncommitted_bytes_are_refunded() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let limiter = IaIoRateLimiter::new(
             ReadableSize::gb(1),
             ReadableSize::gb(1),
@@ -277,7 +279,7 @@ mod tests {
         let remote_read_bytes = ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.get();
         let local_write_bytes = ENGINE_IA_IO_THROUGHPUT_BYTES.local_write.get();
 
-        runtime.block_on(async {
+        futures::executor::block_on(async {
             let charge = limiter.throttle_remote_read(bytes).await;
             drop(charge);
         });
@@ -300,9 +302,9 @@ mod tests {
             ReadableSize::gb(1),
             Duration::from_millis(10),
         );
-        runtime.block_on(async {
-            let result = tokio::time::timeout(
-                Duration::from_millis(10),
+        futures::executor::block_on(async {
+            let result = tikv_util::deadline::timeout_at(
+                tikv_util::deadline::Deadline::from_now(Duration::from_millis(10)),
                 throttled_limiter.throttle_remote_read(1024),
             )
             .await;

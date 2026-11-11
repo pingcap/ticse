@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{intrinsics::likely, iter::Iterator as StdIterator, ops::Deref};
 
@@ -96,6 +108,25 @@ impl SkipListExt {
             iterators.push(skip_op_iter);
         }
         new_merge_iterator(iterators, reverse)
+    }
+
+    /// Creates the forward-only iterator used by memtable flush.
+    pub fn new_flush_iterator(&self) -> Box<dyn Iterator + '_> {
+        let skl_iter = self.skl.new_flush_iterator();
+        if self.txn_files.is_empty() {
+            return skl_iter;
+        }
+        let mut iterators: Vec<Box<dyn Iterator + '_>> = vec![skl_iter];
+        for txn_file in &self.txn_files {
+            let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+            let skip_op_iter = Box::new(SkipOpTxnFileIterator::new(txn_file_iter, true, true));
+            iterators.push(skip_op_iter);
+        }
+        new_merge_iterator(iterators, false)
+    }
+
+    pub(crate) fn seal(&self) {
+        self.skl.seal();
     }
 
     pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn Iterator> {
@@ -231,9 +262,10 @@ mod tests {
 
     use bytes::Bytes;
     use cloud_encryption::EncryptionState;
+    use rstest::rstest;
 
     use crate::{
-        GLOBAL_SHARD_END_KEY, UserMeta, WRITE_CF,
+        GLOBAL_SHARD_END_KEY, Iterator, UserMeta, WRITE_CF,
         table::{
             InnerKey, PessimisticAction, TXN_FILE_FORMAT_V2,
             file::InMemFile,
@@ -289,9 +321,15 @@ mod tests {
         data_buf.into()
     }
 
-    #[test]
-    fn test_skl_ext_write_cf() {
-        let skl = SkipList::new(None);
+    #[rstest]
+    #[case::arena(false)]
+    #[case::crossbeam(true)]
+    fn test_skl_ext_write_cf(#[case] use_crossbeam: bool) {
+        let skl = if use_crossbeam {
+            SkipList::default()
+        } else {
+            SkipList::new(None)
+        };
         let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
         write_skl_write_cf(&skl, vec![5, 10, 15, 20], 100, 101, &kb);
 
@@ -383,6 +421,26 @@ mod tests {
             iter.next_all_version();
         }
         assert_eq!(count, 9);
+
+        fn collect_entries(iterator: &mut dyn Iterator) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+            let mut entries = Vec::new();
+            iterator.rewind();
+            while iterator.valid() {
+                let value = iterator.value();
+                entries.push((
+                    iterator.key().to_vec(),
+                    value.version,
+                    value.get_value().to_vec(),
+                ));
+                iterator.next_all_version();
+            }
+            entries
+        }
+
+        skl_ext.seal();
+        let mut regular = skl_ext.new_iterator(false);
+        let mut flush = skl_ext.new_flush_iterator();
+        assert_eq!(collect_entries(&mut *regular), collect_entries(&mut *flush));
     }
 
     #[test]

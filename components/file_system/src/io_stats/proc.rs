@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::{
-        Arc, Once, Weak,
+        Arc, Once,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -28,7 +28,7 @@ lazy_static! {
     /// Total I/O bytes read/written by each I/O type.
     static ref GLOBAL_IO_STATS: [AtomicIoBytes; IoType::COUNT] = Default::default();
     /// Active threads whose incremental I/O stats are collected periodically.
-    static ref LOCAL_IO_STATS: Mutex<Vec<Weak<CachePadded<Mutex<LocalIoStats>>>>> =
+    static ref LOCAL_IO_STATS: Mutex<Vec<Arc<CachePadded<Mutex<LocalIoStats>>>>> =
         Mutex::new(Vec::new());
 }
 
@@ -122,7 +122,7 @@ struct ThreadIoStats {
 impl ThreadIoStats {
     fn current() -> Self {
         let stats = Arc::new(CachePadded::new(Mutex::new(LocalIoStats::current())));
-        LOCAL_IO_STATS.lock().push(Arc::downgrade(&stats));
+        LOCAL_IO_STATS.lock().push(Arc::clone(&stats));
         ThreadIoStats { stats }
     }
 }
@@ -134,13 +134,10 @@ impl Drop for ThreadIoStats {
         // thread-owned sentinel disappears.
         flush_thread_io(&mut self.stats.lock());
 
-        // Periodic proc collection may be disabled after initialization falls
-        // back to rate-limiter counters. Remove this registration eagerly so
-        // exited threads cannot accumulate as dead weak entries in that mode.
-        let stats = Arc::downgrade(&self.stats);
+        // The TLS owner removes its registration even without periodic fetches.
         LOCAL_IO_STATS
             .lock()
-            .retain(|registered| !registered.ptr_eq(&stats));
+            .retain(|registered| !Arc::ptr_eq(registered, &self.stats));
     }
 }
 
@@ -216,19 +213,9 @@ pub fn get_io_type() -> IoType {
 
 pub fn fetch_io_bytes() -> [IoBytes; IoType::COUNT] {
     let mut bytes: [IoBytes; IoType::COUNT] = Default::default();
-    let sentinels = {
-        let mut registered = LOCAL_IO_STATS.lock();
-        let mut active = Vec::with_capacity(registered.len());
-        registered.retain(|sentinel| {
-            if let Some(sentinel) = sentinel.upgrade() {
-                active.push(sentinel);
-                true
-            } else {
-                false
-            }
-        });
-        active
-    };
+    // Keep proc reads outside the registry lock so collection does not block
+    // thread registration or cleanup while accessing procfs.
+    let sentinels = LOCAL_IO_STATS.lock().clone();
     for sentinel in sentinels {
         flush_thread_io(&mut sentinel.lock());
     }
@@ -254,7 +241,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{OpenOptions, WithIoType};
+    use crate::{BytesFetcher, MetricsManager, OpenOptions, WithIoType, metrics::IO_BYTES_VEC};
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -296,50 +283,50 @@ mod tests {
     }
 
     #[test]
-    fn test_default_io_type_is_registered_and_accounted() {
+    fn test_default_io_type_reads_and_writes_are_accounted_and_exported() {
         let _guard = TEST_LOCK.lock().unwrap();
         let (_tmp, file_path) = prepare_direct_read_file();
         init().unwrap();
-        let before = global_read_bytes(IoType::Other);
+        let read_before = global_read_bytes(IoType::Other);
+
+        let mut metrics = MetricsManager::new(BytesFetcher::FromIoStatsCollector());
+        let counter = IO_BYTES_VEC.with_label_values(&["other", "write"]);
+        metrics.flush(tikv_util::time::Instant::now());
+        let before = counter.get();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(0);
 
+        // Match the untagged raft-io worker's thread-start path and perform a
+        // physical write without changing the default I/O classification.
         let handle = std::thread::Builder::new()
             .spawn_wrapper(move || {
                 assert_eq!(get_io_type(), IoType::Other);
                 read_direct(&file_path, 10);
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(O_DIRECT)
+                    .open(file_path)
+                    .unwrap();
+                file.write_all(vec![A512::default(); 8].as_bytes()).unwrap();
+                file.sync_all().unwrap();
                 ready_tx.send(()).unwrap();
                 finish_rx.recv().unwrap();
             })
             .unwrap();
 
+        // Collection while the worker is alive must export its write bytes.
         ready_rx.recv().unwrap();
-        assert_eq!(global_read_bytes(IoType::Other) - before, 10 * 512);
-        assert_eq!(global_read_bytes(IoType::Other) - before, 10 * 512);
+        metrics.flush(tikv_util::time::Instant::now());
+        assert_eq!(counter.get() - before, 4096);
+        assert_eq!(global_read_bytes(IoType::Other) - read_before, 5120);
+
+        // Thread-exit accounting and repeated collection must not count them
+        // again.
         finish_tx.send(()).unwrap();
         handle.join().unwrap();
-        assert_eq!(global_read_bytes(IoType::Other) - before, 10 * 512);
-    }
-
-    #[test]
-    fn test_tagged_io_type_is_accounted() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let (_tmp, file_path) = prepare_direct_read_file();
-        let before = global_read_bytes(IoType::ForegroundRead);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
-        let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(0);
-
-        let handle = std::thread::spawn(move || {
-            set_io_type(IoType::ForegroundRead);
-            read_direct(&file_path, 10);
-            ready_tx.send(()).unwrap();
-            finish_rx.recv().unwrap();
-        });
-
-        ready_rx.recv().unwrap();
-        assert_eq!(global_read_bytes(IoType::ForegroundRead) - before, 10 * 512);
-        finish_tx.send(()).unwrap();
-        handle.join().unwrap();
+        metrics.flush(tikv_util::time::Instant::now());
+        assert_eq!(counter.get() - before, 4096);
+        assert_eq!(global_read_bytes(IoType::Other) - read_before, 5120);
     }
 
     #[test]
@@ -372,86 +359,25 @@ mod tests {
     }
 
     #[test]
-    fn test_pre_registration_io_is_accounted_as_other() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let (_tmp, file_path) = prepare_direct_read_file();
-        let other_before = global_read_bytes(IoType::Other);
-        let foreground_before = global_read_bytes(IoType::ForegroundRead);
-
-        std::thread::spawn(move || {
-            read_direct(&file_path, 1);
-            set_io_type(IoType::ForegroundRead);
-            read_direct(&file_path, 1);
-        })
-        .join()
-        .unwrap();
-
-        assert_eq!(global_read_bytes(IoType::Other) - other_before, 512);
-        assert_eq!(
-            global_read_bytes(IoType::ForegroundRead) - foreground_before,
-            512
-        );
-    }
-
-    #[test]
-    fn test_thread_exit_flushes_without_periodic_fetch() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let (_tmp, file_path) = prepare_direct_read_file();
-        let before = global_read_bytes(IoType::Export);
-
-        std::thread::spawn(move || {
-            set_io_type(IoType::Export);
-            read_direct(&file_path, 10);
-        })
-        .join()
-        .unwrap();
-
-        // Do not call `fetch_io_bytes` here. The bytes must already be global
-        // after join, which proves the thread-exit flush accounted the tail.
-        assert_eq!(accumulated_read_bytes(IoType::Export) - before, 10 * 512);
-    }
-
-    #[test]
-    fn test_thread_exit_removes_registration_without_fetch() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        fetch_io_bytes();
-        let registered_before = LOCAL_IO_STATS.lock().len();
-
-        for _ in 0..32 {
-            std::thread::spawn(register_io_stats_for_current_thread)
-                .join()
-                .unwrap();
-        }
-
-        assert_eq!(LOCAL_IO_STATS.lock().len(), registered_before);
-    }
-
-    #[test]
     fn test_get_io_type_does_not_register_thread() {
         let _guard = TEST_LOCK.lock().unwrap();
-        fetch_io_bytes();
-        let registered_before = LOCAL_IO_STATS.lock().len();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
-        let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(0);
-
-        let handle = std::thread::spawn(move || {
+        std::thread::spawn(|| {
+            let before = LOCAL_IO_STATS.lock().len();
             assert_eq!(get_io_type(), IoType::Other);
-            ready_tx.send(()).unwrap();
-            finish_rx.recv().unwrap();
-        });
-        ready_rx.recv().unwrap();
-        assert_eq!(LOCAL_IO_STATS.lock().len(), registered_before);
-        finish_tx.send(()).unwrap();
-        handle.join().unwrap();
+            assert_eq!(LOCAL_IO_STATS.lock().len(), before);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
-    fn test_fetch_racing_with_thread_exit_counts_once() {
+    fn test_thread_exit_flushes_and_unregisters_with_concurrent_fetch() {
         let _guard = TEST_LOCK.lock().unwrap();
         let (_tmp, file_path) = prepare_direct_read_file();
         let before = global_read_bytes(IoType::Gc);
+        let registered_before = LOCAL_IO_STATS.lock().len();
 
-        for _ in 0..32 {
+        for i in 0..32 {
             let file_path = file_path.clone();
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
             let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(0);
@@ -464,11 +390,14 @@ mod tests {
 
             ready_rx.recv().unwrap();
             finish_tx.send(()).unwrap();
-            fetch_io_bytes();
+            if i % 2 == 0 {
+                fetch_io_bytes();
+            }
             handle.join().unwrap();
+            // Check before another fetch: exit must flush and unregister by itself.
+            assert_eq!(accumulated_read_bytes(IoType::Gc) - before, (i + 1) * 512);
+            assert_eq!(LOCAL_IO_STATS.lock().len(), registered_before);
         }
-
-        assert_eq!(global_read_bytes(IoType::Gc) - before, 32 * 512);
     }
 
     #[test]
@@ -480,7 +409,8 @@ mod tests {
         let other_before = global_read_bytes(IoType::Other);
 
         std::thread::spawn(move || {
-            register_io_stats_for_current_thread();
+            // I/O before the first type transition must remain in Other.
+            read_direct(&file_path, 1);
             {
                 let _replication = WithIoType::new(IoType::Replication);
                 read_direct(&file_path, 1);
@@ -505,7 +435,7 @@ mod tests {
             global_read_bytes(IoType::LoadBalance) - load_balance_before,
             512
         );
-        assert_eq!(global_read_bytes(IoType::Other) - other_before, 512);
+        assert_eq!(global_read_bytes(IoType::Other) - other_before, 2 * 512);
     }
 
     #[test]

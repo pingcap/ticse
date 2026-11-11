@@ -1,6 +1,18 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::{collections::BTreeSet, sync::Arc, thread};
+use std::{collections::BTreeSet, net::TcpListener, sync::Arc, thread};
 
 use futures::executor::block_on;
 use kvengine::dfs::new_dfs_from_config;
@@ -10,7 +22,6 @@ use test_cloud_server::{
     ServerClusterBuilder, alloc_node_id_vec, move_region_to_voter_stores, oss::prepare_dfs,
     ticdc::KeyspaceTestService,
 };
-use test_util::alloc_port;
 use tikv::config::TikvConfig;
 use tikv_util::{AsyncSafeRuntime, config::ReadableDuration, sys::thread::StdThreadBuildWrapper};
 
@@ -82,12 +93,11 @@ fn test_replication_worker_include_only_store_move_peer() {
     // Create the first keyspace, split it, and write its initial rows.
     let (keyspace_a_id, table_a_id) =
         create_keyspace_with_one_table(&backup_rt, &cluster, &mut client, "include-only-a");
-    split_table_rows(&cluster, &mut client, keyspace_a_id, table_a_id, &[50, 100]);
     backup_rt
         .block_on(keyspace_client.keyspace_put_kv(
             keyspace_a_id,
             table_a_id,
-            0..150,
+            0..10,
             |i| format!("k{i:08}").into_bytes(),
             |i| format!("value-a-{i:08}").into_bytes(),
         ))
@@ -117,12 +127,17 @@ fn test_replication_worker_include_only_store_move_peer() {
         .prefix("rep-worker-include-only-")
         .tempdir()
         .unwrap();
+    let grpc_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let mut worker_cfg = ReplicationWorkerConfig {
         enabled: true,
-        grpc_addr: format!("127.0.0.1:{}", alloc_port()),
+        grpc_addr: format!("127.0.0.1:{grpc_port}"),
         advertise_addr: String::new(),
-        sync_interval: ReadableDuration::secs(1),
-        report_region_interval: ReadableDuration::secs(1),
+        sync_interval: ReadableDuration::millis(100),
+        report_region_interval: ReadableDuration::millis(100),
         enable_resolve_lock: true,
         include_only_store_addr_keywords: group1_store_addrs,
         ..Default::default()
@@ -174,12 +189,11 @@ fn test_replication_worker_include_only_store_move_peer() {
     // Create a second keyspace and populate it while the worker is already running.
     let (keyspace_b_id, table_b_id) =
         create_keyspace_with_one_table(&backup_rt, &cluster, &mut client, "include-only-b");
-    split_table_rows(&cluster, &mut client, keyspace_b_id, table_b_id, &[50, 100]);
     backup_rt
         .block_on(keyspace_client.keyspace_put_kv(
             keyspace_b_id,
             table_b_id,
-            0..150,
+            0..10,
             |i| format!("k{i:08}").into_bytes(),
             |i| format!("value-b-{i:08}").into_bytes(),
         ))

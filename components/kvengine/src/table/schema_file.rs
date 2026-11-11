@@ -1,7 +1,20 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{BTreeMap, btree_map::Range},
+    convert::TryFrom,
     ops::Deref,
     sync::Arc,
 };
@@ -9,26 +22,34 @@ use std::{
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
 use collections::HashSet;
-use kvenginepb::{SchemaMeta, fts::FullTextIndexDef};
+use kvenginepb::{
+    SchemaMeta,
+    fts::{
+        FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
+        FullTextIndexFieldOption, NgramOption, PathHierarchyOption,
+    },
+};
 use protobuf::Message;
 use schema::schema::{
-    ColumnInfo as TiDbColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
+    ColumnInfo as TiDbColumnInfo, FullTextIndexFieldInfo,
+    FullTextIndexFieldOption as TiDbFullTextIndexFieldOption, FullTextIndexInfo,
+    FullTextNgramOption, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
     convert_column_infos_to_tipb,
 };
 use tidb_query_datatype::{
-    VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
+    FieldTypeTp, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
     codec::table::{
         INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN, decode_table_id,
     },
 };
-use tikv_util::Either;
+use tikv_util::{Either, box_err};
 use tipb::ColumnInfo;
 
 use crate::{
     table::{
         self, ChecksumType, DataBound, InnerKey, NO_COMPRESSION, OwnedInnerKey,
         columnar::{
-            VectorIndexDef, get_fixed_size, new_common_handle_column_info,
+            VectorIndexDef, get_fixed_size, is_version_column, new_common_handle_column_info,
             new_int_handle_column_info, new_version_column_info,
         },
         file::File,
@@ -38,6 +59,16 @@ use crate::{
 
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
 pub const SCHEMA_FILE_FORMAT_VER: u16 = 1;
+
+const FULLTEXT_EXACT_VALUE_ANALYZER_TYPE: &str = "EXACT_VALUE_V1";
+const FULLTEXT_STANDARD_ANALYZER_TYPE: &str = "STANDARD_V1";
+const FULLTEXT_MULTILINGUAL_ANALYZER_TYPE: &str = "MULTILINGUAL_V1";
+const FULLTEXT_NGRAM_ANALYZER_TYPE: &str = "NGRAM_V1";
+const FULLTEXT_PATH_HIERARCHY_ANALYZER_TYPE: &str = "PATH_HIERARCHY_V1";
+const FULLTEXT_NGRAM_MIN_GRAM_LIMIT: u64 = 2;
+const FULLTEXT_NGRAM_MAX_GRAM_LIMIT: u64 = 5;
+const FULLTEXT_NGRAM_GRANULARITY_WORD: &str = "WORD";
+const FULLTEXT_NGRAM_GRANULARITY_CHAR: &str = "CHAR";
 
 #[derive(Clone)]
 pub struct SchemaFile {
@@ -110,9 +141,19 @@ impl SchemaFile {
         if footer.magic != SCHEMA_FILE_MAGIC {
             return Err(table::Error::InvalidMagicNumber);
         }
-        assert_eq!(footer.format_version, SCHEMA_FILE_FORMAT_VER);
-        assert_eq!(footer.compression_type, NO_COMPRESSION);
-        let checksum_type = ChecksumType::from(footer.checksum_type);
+        if footer.format_version != SCHEMA_FILE_FORMAT_VER {
+            return Err(table::Error::Other(format!(
+                "unsupported schema format version {}",
+                footer.format_version
+            )));
+        }
+        if footer.compression_type != NO_COMPRESSION {
+            return Err(table::Error::Other(format!(
+                "unsupported schema compression type {}",
+                footer.compression_type
+            )));
+        }
+        let checksum_type = ChecksumType::try_from(footer.checksum_type)?;
         let got_checksum = checksum_type.checksum(data);
         if got_checksum != footer.checksum {
             return Err(table::Error::InvalidChecksum(format!(
@@ -120,23 +161,35 @@ impl SchemaFile {
                 footer.checksum, got_checksum
             )));
         }
+        // Header: keyspace id, schema version and restore version.
+        if data.len() < 4 + 8 + 8 {
+            return Err(table::Error::InvalidFileSize);
+        }
         let keyspace_id = data.get_u32_le();
         let schema_version = data.get_i64_le();
         let restore_version = data.get_u64_le();
         let mut tables = BTreeMap::default();
         while !data.is_empty() {
+            if data.len() < 4 {
+                return Err(table::Error::InvalidFileSize);
+            }
             let schema_pb_len = data.get_u32_le() as usize;
+            let schema_bytes = data
+                .get(..schema_pb_len)
+                .ok_or(table::Error::InvalidFileSize)?;
             let mut schema_pb = kvenginepb::Schema::new();
-            schema_pb.merge_from_bytes(&data[..schema_pb_len]).unwrap();
+            schema_pb
+                .merge_from_bytes(schema_bytes)
+                .map_err(|e| table::Error::Other(format!("invalid schema protobuf: {e}")))?;
             data.advance(schema_pb_len);
             let table_id = schema_pb.get_table_id();
-            let sc_spec = StorageClassSpec::from_schema_pb(&schema_pb);
+            let sc_spec = StorageClassSpec::from_schema_pb(&schema_pb)?;
             let partitions = if !schema_pb.partitions.is_empty() {
                 let mut partition_sc_spec = Vec::with_capacity(schema_pb.partitions.len());
                 for partition in &schema_pb.partitions {
                     partition_sc_spec.push((
                         partition.get_id(),
-                        StorageClassSpec::from_partition_pb(partition),
+                        StorageClassSpec::from_partition_pb(partition)?,
                     ));
                 }
                 Some(partition_sc_spec)
@@ -148,25 +201,53 @@ impl SchemaFile {
             builder.storage_class_spec(sc_spec);
             builder.partitions(partitions.clone());
 
+            if schema_pb.columns.is_empty() && !schema_pb.vector_indexes.is_empty() {
+                return Err(table::Error::Other(
+                    "vector index schema has no columns".to_owned(),
+                ));
+            }
             if !schema_pb.columns.is_empty() {
                 let mut columns = Vec::with_capacity(schema_pb.columns.len());
                 for col_data in &schema_pb.columns {
                     let mut column_info = tipb::ColumnInfo::new();
-                    column_info.merge_from_bytes(col_data).unwrap();
+                    column_info.merge_from_bytes(col_data).map_err(|e| {
+                        table::Error::Other(format!("invalid schema column protobuf: {e}"))
+                    })?;
+                    // Validate every column, including the final handle column,
+                    // before downstream columnar code uses its type.
+                    if FieldTypeTp::from_i32(column_info.get_tp()).is_none() {
+                        return Err(table::Error::Other(format!(
+                            "unknown schema column type {} for column {}",
+                            column_info.get_tp(),
+                            column_info.get_column_id()
+                        )));
+                    }
                     columns.push(column_info);
                 }
-                let handle_column = columns.pop().unwrap();
-                let vector_indexes = schema_pb
-                    .vector_indexes
-                    .iter()
-                    .map(|vec_idx| {
-                        let vec_col = columns
-                            .iter()
-                            .find(|c| c.get_column_id() == vec_idx.col_id)
-                            .unwrap();
-                        VectorIndexDef::from_pb(vec_col.get_column_len() as usize, vec_idx)
-                    })
-                    .collect();
+                let handle_column = columns.pop().ok_or_else(|| {
+                    table::Error::Other("schema is missing the handle column".to_owned())
+                })?;
+                let mut vector_indexes = Vec::with_capacity(schema_pb.vector_indexes.len());
+                for vec_idx in &schema_pb.vector_indexes {
+                    let vec_col = columns
+                        .iter()
+                        .find(|c| c.get_column_id() == vec_idx.col_id)
+                        .ok_or_else(|| {
+                            table::Error::Other(format!(
+                                "vector index {} references missing column {}",
+                                vec_idx.index_id, vec_idx.col_id
+                            ))
+                        })?;
+                    if vec_idx.spec_keys.len() != vec_idx.spec_values.len() {
+                        return Err(table::Error::Other(
+                            "vector index spec keys and values differ in length".to_owned(),
+                        ));
+                    }
+                    let dimension = usize::try_from(vec_col.get_column_len()).map_err(|_| {
+                        table::Error::Other("invalid vector column dimension".to_owned())
+                    })?;
+                    vector_indexes.push(VectorIndexDef::from_pb(dimension, vec_idx));
+                }
 
                 let fulltext_indexes = schema_pb.fulltext_indexes.iter().cloned().collect();
 
@@ -595,7 +676,7 @@ pub fn schema_from_table_info(table_info: &TableInfo) -> schema::schema::Result<
             primary_key_column_ids,
             table_info.max_col_id,
             vector_indexes_from_table_info(table_columns, table_info.index_info.as_ref()),
-            fulltext_indexes_from_table_info(table_columns, table_info.index_info.as_ref()),
+            fulltext_indexes_from_table_info(table_columns, table_info.index_info.as_ref())?,
         );
     }
 
@@ -639,7 +720,7 @@ fn vector_indexes_from_table_info(
 fn fulltext_indexes_from_table_info(
     columns: &[TiDbColumnInfo],
     indexes: Option<&Vec<IndexInfo>>,
-) -> Vec<FullTextIndexDef> {
+) -> schema::schema::Result<Vec<FullTextIndexDef>> {
     let mut fulltext_indexes = Vec::new();
     if let Some(indexes) = indexes {
         for index in indexes {
@@ -647,23 +728,258 @@ fn fulltext_indexes_from_table_info(
                 if index.idx_cols.is_empty() {
                     continue;
                 }
-                let mut column_ids = index
+                let column_ids = index
                     .idx_cols
                     .iter()
                     .map(|index_column| columns[index_column.offset as usize].id)
                     .collect::<Vec<_>>();
-                column_ids.sort_unstable();
-                fulltext_indexes.push(FullTextIndexDef {
+                let initial_field_layout = if fulltext_index.index_fields.is_empty() {
+                    FtsFieldLayout::FtsFieldLayoutLegacyBody
+                } else {
+                    FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+                };
+                let index_fields = if fulltext_index.index_fields.is_empty() {
+                    build_legacy_fulltext_index_fields(index, fulltext_index, &column_ids)?
+                } else {
+                    build_fulltext_index_fields(index, fulltext_index)?
+                };
+                let (legacy_column_id, legacy_parser_type) =
+                    fulltext_legacy_fields(fulltext_index, column_ids[0]);
+                let mut definition = FullTextIndexDef {
                     index_id: index.id,
-                    col_id: column_ids[0],
-                    col_ids: column_ids,
-                    parser_type: fulltext_index.parser_type.clone(),
+                    col_id: legacy_column_id,
+                    parser_type: legacy_parser_type,
                     ..Default::default()
-                });
+                };
+                definition.set_initial_field_layout(initial_field_layout);
+                for index_field in index_fields {
+                    definition.mut_index_fields().push(index_field);
+                }
+                fulltext_indexes.push(definition);
             }
         }
     }
-    fulltext_indexes
+    Ok(fulltext_indexes)
+}
+
+#[derive(Debug)]
+struct FullTextNgramMetadata {
+    min_gram: u64,
+    max_gram: u64,
+    granularity: String,
+    lower_case: bool,
+}
+
+fn fulltext_legacy_fields(
+    fulltext_index: &FullTextIndexInfo,
+    fallback_column_id: i64,
+) -> (i64, String) {
+    if let Some(first_field) = fulltext_index.index_fields.first() {
+        return (
+            first_field.column_id,
+            first_field.index_field_option.analyzer_type().to_owned(),
+        );
+    }
+    (fallback_column_id, fulltext_index.parser_type.clone())
+}
+
+fn build_fulltext_index_fields(
+    index: &IndexInfo,
+    fulltext_index: &FullTextIndexInfo,
+) -> schema::schema::Result<Vec<FullTextIndexFieldDef>> {
+    fulltext_index
+        .index_fields
+        .iter()
+        .map(|field| build_fulltext_index_field_def(index, field))
+        .collect()
+}
+
+fn build_legacy_fulltext_index_fields(
+    index: &IndexInfo,
+    fulltext_index: &FullTextIndexInfo,
+    column_ids: &[i64],
+) -> schema::schema::Result<Vec<FullTextIndexFieldDef>> {
+    if column_ids.len() != 1 {
+        return Err(box_err!(
+            "legacy fulltext index id={}, name={} must have exactly one column, got {}",
+            index.id,
+            index.idx_name.o,
+            column_ids.len()
+        ));
+    }
+    let field_option = match fulltext_index.parser_type.as_str() {
+        FULLTEXT_EXACT_VALUE_ANALYZER_TYPE => {
+            TiDbFullTextIndexFieldOption::ExactValueV1 { enable_bm25: true }
+        }
+        FULLTEXT_STANDARD_ANALYZER_TYPE => {
+            TiDbFullTextIndexFieldOption::StandardV1 { enable_bm25: true }
+        }
+        FULLTEXT_MULTILINGUAL_ANALYZER_TYPE => {
+            TiDbFullTextIndexFieldOption::MultilingualV1 { enable_bm25: true }
+        }
+        FULLTEXT_NGRAM_ANALYZER_TYPE => {
+            return Err(box_err!(
+                "fulltext index id={}, name={}, analyzer_type={} must set ngram parameters",
+                index.id,
+                index.idx_name.o,
+                fulltext_index.parser_type
+            ));
+        }
+        FULLTEXT_PATH_HIERARCHY_ANALYZER_TYPE => {
+            return Err(box_err!(
+                "fulltext index id={}, name={}, analyzer_type={} must set path_hierarchy option",
+                index.id,
+                index.idx_name.o,
+                fulltext_index.parser_type
+            ));
+        }
+        analyzer_type => {
+            return Err(box_err!(
+                "fulltext index id={}, name={} has unsupported analyzer_type={}",
+                index.id,
+                index.idx_name.o,
+                analyzer_type
+            ));
+        }
+    };
+    column_ids
+        .iter()
+        .map(|column_id| {
+            build_fulltext_index_field_def(
+                index,
+                &FullTextIndexFieldInfo {
+                    column_id: *column_id,
+                    index_field_option: field_option.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn build_fulltext_index_field_def(
+    index: &IndexInfo,
+    field: &FullTextIndexFieldInfo,
+) -> schema::schema::Result<FullTextIndexFieldDef> {
+    let mut definition = FullTextIndexFieldDef::new();
+    definition.set_col_id(field.column_id);
+    definition.set_index_field_option(build_fulltext_index_field_option(
+        index,
+        &field.index_field_option,
+    )?);
+    Ok(definition)
+}
+
+fn build_fulltext_index_field_option(
+    index: &IndexInfo,
+    field_option: &TiDbFullTextIndexFieldOption,
+) -> schema::schema::Result<FullTextIndexFieldOption> {
+    let analyzer_type = match field_option {
+        TiDbFullTextIndexFieldOption::ExactValueV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1
+        }
+        TiDbFullTextIndexFieldOption::StandardV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerStandardV1
+        }
+        TiDbFullTextIndexFieldOption::MultilingualV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerMultilingualV1
+        }
+        TiDbFullTextIndexFieldOption::NgramV1 { .. } => FullTextAnalyzerType::FtsAnalyzerNgramV1,
+        TiDbFullTextIndexFieldOption::PathHierarchyV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+        }
+    };
+    let mut definition = FullTextIndexFieldOption::new();
+    definition.set_analyzer_type(analyzer_type);
+    definition.set_enable_bm25(field_option.enable_bm25());
+    match field_option {
+        TiDbFullTextIndexFieldOption::NgramV1 { ngram, .. } => {
+            let metadata =
+                normalize_fulltext_ngram_option(index, field_option.analyzer_type(), ngram)?;
+            definition.set_ngram(NgramOption {
+                min_gram: metadata.min_gram,
+                max_gram: metadata.max_gram,
+                granularity: metadata.granularity,
+                lower_case: metadata.lower_case,
+                ..Default::default()
+            });
+        }
+        TiDbFullTextIndexFieldOption::PathHierarchyV1 { path_hierarchy, .. } => {
+            if path_hierarchy.delimiter.is_empty() {
+                return Err(box_err!(
+                    "fulltext index id={}, name={}, analyzer_type={} requires a non-empty delimiter",
+                    index.id,
+                    index.idx_name.o,
+                    field_option.analyzer_type()
+                ));
+            }
+            definition.set_path_hierarchy(PathHierarchyOption {
+                delimiter: path_hierarchy.delimiter.clone(),
+                ..Default::default()
+            });
+        }
+        _ => {}
+    }
+    Ok(definition)
+}
+
+fn normalize_fulltext_ngram_option(
+    index: &IndexInfo,
+    analyzer_type: &str,
+    ngram: &FullTextNgramOption,
+) -> schema::schema::Result<FullTextNgramMetadata> {
+    let index_description = format!(
+        "fulltext index id={}, name={}, analyzer_type={}",
+        index.id, index.idx_name.o, analyzer_type
+    );
+    if ngram.min_gram < FULLTEXT_NGRAM_MIN_GRAM_LIMIT {
+        return Err(box_err!(
+            "{} has invalid min_gram={}; min_gram must be at least {}",
+            index_description,
+            ngram.min_gram,
+            FULLTEXT_NGRAM_MIN_GRAM_LIMIT
+        ));
+    }
+    if ngram.min_gram > ngram.max_gram {
+        return Err(box_err!(
+            "{} has invalid gram range: min_gram={}, max_gram={}; min_gram must be <= max_gram",
+            index_description,
+            ngram.min_gram,
+            ngram.max_gram
+        ));
+    }
+    if ngram.max_gram > FULLTEXT_NGRAM_MAX_GRAM_LIMIT {
+        return Err(box_err!(
+            "{} has invalid max_gram={}; max_gram must be <= {}",
+            index_description,
+            ngram.max_gram,
+            FULLTEXT_NGRAM_MAX_GRAM_LIMIT
+        ));
+    }
+
+    let granularity = if ngram
+        .granularity
+        .eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_WORD)
+    {
+        FULLTEXT_NGRAM_GRANULARITY_WORD.to_owned()
+    } else if ngram
+        .granularity
+        .eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_CHAR)
+    {
+        FULLTEXT_NGRAM_GRANULARITY_CHAR.to_owned()
+    } else {
+        return Err(box_err!(
+            "{} has invalid granularity={}; granularity must be WORD or CHAR",
+            index_description,
+            ngram.granularity
+        ));
+    };
+
+    Ok(FullTextNgramMetadata {
+        min_gram: ngram.min_gram,
+        max_gram: ngram.max_gram,
+        granularity,
+        lower_case: ngram.lower_case,
+    })
 }
 
 fn new_vector_index_def(
@@ -722,7 +1038,11 @@ impl Schema {
             || !self.vector_indexes.is_empty()
     }
 
+    /// Resolves a read column ID, including both aliases of the MVCC version.
     pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
+        if is_version_column(id) {
+            return Some(&self.version_column);
+        }
         if let Some(c) = self.columns.iter().find(|c| c.get_column_id() == id) {
             return Some(c);
         }
@@ -970,10 +1290,11 @@ mod tests {
 
     use api_version::{ApiV2, api_v2::TIDB_META_KEY_PREFIX};
     use bytes::Bytes;
-    use schema::schema::{StorageClass, StorageClassSpec};
-    use tidb_query_datatype::{
-        Collation::Utf8Mb4GeneralCi, FieldTypeTp, codec::table::RECORD_PREFIX_SEP,
+    use schema::schema::{
+        CiStr, FieldType, FullTextPathHierarchyOption, IndexColumn, STATE_PUBLIC, StorageClass,
+        StorageClassSpec, TiFlashReplica,
     };
+    use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, codec::table::RECORD_PREFIX_SEP};
     use tikv_util::codec::number::NumberEncoder;
 
     use super::*;
@@ -982,6 +1303,165 @@ mod tests {
         file::InMemFile,
         schema_file::SchemaBuf,
     };
+
+    fn open_schema_bytes(data: Vec<u8>) -> table::Result<SchemaFile> {
+        SchemaFile::open(Arc::new(InMemFile::new(100, data.into())))
+    }
+
+    fn open_schema_payload(mut payload: Vec<u8>) -> table::Result<SchemaFile> {
+        let mut footer = SchemaFileFooter::new();
+        footer.checksum = ChecksumType::Crc32.checksum(&payload);
+        footer.write_to(&mut payload);
+        open_schema_bytes(payload)
+    }
+
+    fn open_schema_pb(schema: &kvenginepb::Schema) -> table::Result<SchemaFile> {
+        let mut payload = Vec::new();
+        payload.put_u32_le(1);
+        payload.put_i64_le(10);
+        payload.put_u64_le(0);
+        let pb = schema.write_to_bytes().unwrap();
+        payload.put_u32_le(pb.len() as u32);
+        payload.extend_from_slice(&pb);
+        open_schema_payload(payload)
+    }
+
+    #[test]
+    fn test_schema_file_rejects_malformed_framing() {
+        // Recompute checksums so these cases reach the parser past its footer.
+        for len in (0..20).chain(21..24) {
+            assert!(
+                open_schema_payload(vec![0; len]).is_err(),
+                "payload length {}",
+                len
+            );
+        }
+        open_schema_payload(vec![0; 20]).unwrap();
+        for suffix in [u32::MAX.to_le_bytes().to_vec(), vec![1, 0, 0, 0, 0xff]] {
+            // Oversized protobuf length or a truncated protobuf tag.
+            let mut payload = vec![0; 20];
+            payload.extend(suffix);
+            assert!(open_schema_payload(payload).is_err());
+        }
+
+        let valid = build_schema_file(1, 10, vec![], 0);
+        for len in 0..SchemaFileFooter::footer_size() {
+            assert!(open_schema_bytes(valid[..len].to_vec()).is_err());
+        }
+        let footer_offset = valid.len() - SchemaFileFooter::footer_size();
+        for offset in [4, 5, 6, 8] {
+            // Checksum type, compression, version, magic.
+            let mut data = valid.clone();
+            data[footer_offset + offset] = 0xff;
+            assert!(open_schema_bytes(data).is_err());
+        }
+        let mut data = valid;
+        data[0] ^= 1;
+        assert!(matches!(
+            open_schema_bytes(data),
+            Err(table::Error::InvalidChecksum(_))
+        ));
+    }
+
+    #[test]
+    fn test_schema_file_rejects_malformed_schema_metadata() {
+        let mut schema = kvenginepb::Schema::new();
+        schema.set_table_id(10);
+        // Storage-class-only tables with no columns remain valid.
+        open_schema_pb(&schema).unwrap();
+        schema.mut_columns().push(vec![0xff]);
+        assert!(open_schema_pb(&schema).is_err());
+        // Run the same property cases at table and partition scope.
+        let check_properties = |keys: Vec<String>, values: Vec<Vec<u8>>, valid| {
+            let mut schema = kvenginepb::Schema::new();
+            schema.set_keys(keys.clone().into());
+            schema.set_values(values.clone().into());
+            assert_eq!(open_schema_pb(&schema).is_ok(), valid, "table properties");
+            let mut partition = kvenginepb::Partition::new();
+            partition.set_keys(keys.into());
+            partition.set_values(values.into());
+            schema = kvenginepb::Schema::new();
+            schema.mut_partitions().push(partition);
+            assert_eq!(
+                open_schema_pb(&schema).is_ok(),
+                valid,
+                "partition properties"
+            );
+        };
+        check_properties(vec!["unknown".to_owned()], vec![], false);
+        check_properties(vec!["unknown".to_owned()], vec![vec![]], true);
+        check_properties(vec![], vec![vec![]], false);
+
+        let mut properties = kvenginepb::Schema::new();
+        StorageClassSpec::default().apply_to_schema_pb(&mut properties);
+        for value in [
+            vec![0xff],
+            vec![0, 0xff],
+            vec![0, 1],
+            vec![0, 1, 1, 0, 0, 0],
+            vec![0, 1, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            check_properties(properties.get_keys().to_vec(), vec![value], false);
+        }
+    }
+
+    #[test]
+    fn test_schema_file_rejects_unknown_column_types() {
+        let columns = [new_column_info(3, true), new_int_handle_column_info()];
+        let mut schema = kvenginepb::Schema::new();
+        schema.set_table_id(10);
+        for column in &columns {
+            schema.mut_columns().push(column.write_to_bytes().unwrap());
+        }
+        open_schema_pb(&schema).unwrap();
+        // Protobuf encoding and file checksums remain valid. Reject unknown
+        // types in both ordinary columns and the final handle column.
+        for (index, column) in columns.iter().enumerate() {
+            for tp in [-1, 9999, i32::MAX] {
+                let mut schema = schema.clone();
+                let mut invalid_column = column.clone();
+                invalid_column.set_tp(tp);
+                schema.mut_columns()[index] = invalid_column.write_to_bytes().unwrap();
+                assert!(matches!(
+                    open_schema_pb(&schema),
+                    Err(table::Error::Other(message))
+                        if message.contains("unknown schema column type")
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn test_schema_file_rejects_malformed_vector_index() {
+        let mut schema = kvenginepb::Schema::new();
+        schema.set_table_id(10);
+        let mut index = kvenginepb::VectorIndexDef::new();
+        index.set_col_id(3);
+        schema.mut_vector_indexes().push(index);
+        assert!(open_schema_pb(&schema).is_err());
+        schema
+            .mut_columns()
+            .push(new_int_handle_column_info().write_to_bytes().unwrap());
+        assert!(open_schema_pb(&schema).is_err());
+
+        let mut column = new_column_info(3, false);
+        column.set_column_len(3);
+        schema
+            .mut_columns()
+            .insert(0, column.write_to_bytes().unwrap());
+        open_schema_pb(&schema).unwrap();
+        schema.mut_vector_indexes()[0]
+            .mut_spec_keys()
+            .push("distance".to_owned());
+        assert!(open_schema_pb(&schema).is_err());
+        schema.mut_vector_indexes()[0]
+            .mut_spec_values()
+            .push(vec![]);
+        open_schema_pb(&schema).unwrap();
+        column.set_column_len(-1);
+        schema.mut_columns()[0] = column.write_to_bytes().unwrap();
+        assert!(open_schema_pb(&schema).is_err());
+    }
 
     fn new_column_info(id: i64, is_int: bool) -> tipb::ColumnInfo {
         let mut column_info = tipb::ColumnInfo::new();
@@ -993,6 +1473,316 @@ mod tests {
             column_info.set_collation(Utf8Mb4GeneralCi as i32);
         }
         column_info
+    }
+
+    fn columnar_table_info(id: i64) -> TableInfo {
+        TableInfo {
+            id,
+            charset: "utf8mb4".to_owned(),
+            collate: "utf8mb4_bin".to_owned(),
+            cols: Some(vec![TiDbColumnInfo {
+                id: 1,
+                offset: 0,
+                state: STATE_PUBLIC,
+                field_type: FieldType {
+                    tp: 3,
+                    charset: "binary".to_owned(),
+                    collate: "binary".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }]),
+            tiflash_replica: Some(TiFlashReplica {
+                count: 1,
+                location_labels: None,
+                available: false,
+                available_partition_ids: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn fulltext_index_info() -> IndexInfo {
+        IndexInfo {
+            id: 1,
+            idx_name: CiStr {
+                o: "idx_title".to_owned(),
+                l: "idx_title".to_owned(),
+            },
+            tbl_name: CiStr::default(),
+            idx_cols: Vec::new(),
+            state: STATE_PUBLIC,
+            is_unique: false,
+            is_primary: false,
+            is_invisible: false,
+            is_global: false,
+            mv_index: Some(false),
+            vector_index: None,
+            full_text_index: None,
+        }
+    }
+
+    #[test]
+    fn test_fulltext_indexes_skip_empty_index_columns() {
+        let table_info = columnar_table_info(1);
+        let mut index = fulltext_index_info();
+        index.full_text_index = Some(FullTextIndexInfo {
+            parser_type: FULLTEXT_NGRAM_ANALYZER_TYPE.to_owned(),
+            index_fields: Vec::new(),
+        });
+
+        let definitions =
+            fulltext_indexes_from_table_info(table_info.cols.as_ref().unwrap(), Some(&vec![index]))
+                .unwrap();
+
+        assert!(definitions.is_empty());
+    }
+
+    #[test]
+    fn test_fulltext_indexes_normalize_legacy_fields_and_mark_legacy_layout() {
+        let table_info = columnar_table_info(1);
+        let mut index = fulltext_index_info();
+        index.idx_cols = vec![IndexColumn {
+            name: CiStr {
+                o: "title".to_owned(),
+                l: "title".to_owned(),
+            },
+            offset: 0,
+            length: -1,
+        }];
+        index.full_text_index = Some(FullTextIndexInfo {
+            parser_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_owned(),
+            index_fields: Vec::new(),
+        });
+
+        let definitions =
+            fulltext_indexes_from_table_info(table_info.cols.as_ref().unwrap(), Some(&vec![index]))
+                .unwrap();
+
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].get_index_fields().len(), 1);
+        assert_eq!(definitions[0].get_index_fields()[0].get_col_id(), 1);
+        assert_eq!(
+            definitions[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
+
+    #[test]
+    fn test_fulltext_indexes_mark_new_single_field_as_ordinal_layout() {
+        let table_info = columnar_table_info(1);
+        let mut index = fulltext_index_info();
+        index.idx_cols = vec![IndexColumn {
+            name: CiStr {
+                o: "title".to_owned(),
+                l: "title".to_owned(),
+            },
+            offset: 0,
+            length: -1,
+        }];
+        index.full_text_index = Some(FullTextIndexInfo {
+            parser_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_owned(),
+            index_fields: vec![FullTextIndexFieldInfo {
+                column_id: 1,
+                index_field_option: TiDbFullTextIndexFieldOption::StandardV1 { enable_bm25: true },
+            }],
+        });
+
+        let definitions =
+            fulltext_indexes_from_table_info(table_info.cols.as_ref().unwrap(), Some(&vec![index]))
+                .unwrap();
+
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].get_index_fields().len(), 1);
+        assert_eq!(
+            definitions[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        );
+    }
+
+    // Schema files written before `initial_field_layout` omit protobuf field 21.
+    // Opening those bytes must keep UNSPECIFIED so later tracking can default
+    // them to legacy; the file must not invent a layout on parse.
+    #[test]
+    fn test_schema_file_roundtrip_keeps_unspecified_fts_layout() {
+        let mut index = FullTextIndexDef::new();
+        index.set_index_id(7);
+        index.set_col_id(101);
+        index.set_parser_type(FULLTEXT_STANDARD_ANALYZER_TYPE.to_owned());
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(101);
+        index.mut_index_fields().push(field);
+        assert_eq!(
+            index.get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
+
+        let unspecified_bytes = index.write_to_bytes().unwrap();
+        let mut with_legacy = index.clone();
+        with_legacy.set_initial_field_layout(FtsFieldLayout::FtsFieldLayoutLegacyBody);
+        assert!(
+            unspecified_bytes.len() < with_legacy.write_to_bytes().unwrap().len(),
+            "proto3 must omit unspecified initial_field_layout, matching old schema files"
+        );
+
+        let schema = Schema::new(SchemaBuf::new(
+            11,
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![new_column_info(101, false)],
+            vec![],
+            101,
+            vec![],
+            vec![index],
+            StorageClassSpec::default(),
+            None,
+        ));
+        let data = build_schema_file(1, 10, vec![schema], 0);
+        let schema_file = SchemaFile::open(Arc::new(InMemFile::new(100, data.into()))).unwrap();
+        let loaded = &schema_file.get_table(11).unwrap().fulltext_indexes;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].get_index_id(), 7);
+        assert_eq!(loaded[0].get_col_id(), 101);
+        assert_eq!(loaded[0].get_index_fields()[0].get_col_id(), 101);
+        assert_eq!(
+            loaded[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
+    }
+
+    #[test]
+    fn test_fulltext_legacy_fields_prefer_first_index_field() {
+        let fulltext_index = FullTextIndexInfo {
+            parser_type: FULLTEXT_NGRAM_ANALYZER_TYPE.to_owned(),
+            index_fields: vec![FullTextIndexFieldInfo {
+                column_id: 2,
+                index_field_option: TiDbFullTextIndexFieldOption::StandardV1 { enable_bm25: true },
+            }],
+        };
+
+        assert_eq!(
+            fulltext_legacy_fields(&fulltext_index, 1),
+            (2, FULLTEXT_STANDARD_ANALYZER_TYPE.to_owned())
+        );
+    }
+
+    #[test]
+    fn test_fulltext_indexes_preserve_order_duplicates_and_options() {
+        let table_info = columnar_table_info(1);
+        let mut index = fulltext_index_info();
+        index.idx_cols = vec![IndexColumn {
+            name: CiStr {
+                o: "title".to_owned(),
+                l: "title".to_owned(),
+            },
+            offset: 0,
+            length: -1,
+        }];
+        index.full_text_index = Some(FullTextIndexInfo {
+            parser_type: String::new(),
+            index_fields: vec![
+                FullTextIndexFieldInfo {
+                    column_id: 1,
+                    index_field_option: TiDbFullTextIndexFieldOption::StandardV1 {
+                        enable_bm25: true,
+                    },
+                },
+                FullTextIndexFieldInfo {
+                    column_id: 1,
+                    index_field_option: TiDbFullTextIndexFieldOption::NgramV1 {
+                        enable_bm25: false,
+                        ngram: FullTextNgramOption {
+                            min_gram: 2,
+                            max_gram: 3,
+                            granularity: FULLTEXT_NGRAM_GRANULARITY_CHAR.to_owned(),
+                            lower_case: true,
+                        },
+                    },
+                },
+                FullTextIndexFieldInfo {
+                    column_id: 2,
+                    index_field_option: TiDbFullTextIndexFieldOption::PathHierarchyV1 {
+                        enable_bm25: false,
+                        path_hierarchy: FullTextPathHierarchyOption {
+                            delimiter: "/".to_owned(),
+                        },
+                    },
+                },
+            ],
+        });
+
+        let definitions =
+            fulltext_indexes_from_table_info(table_info.cols.as_ref().unwrap(), Some(&vec![index]))
+                .unwrap();
+
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            definitions[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        );
+        let fields = &definitions[0].index_fields;
+        assert_eq!(
+            fields.iter().map(|field| field.col_id).collect::<Vec<_>>(),
+            vec![1, 1, 2]
+        );
+        assert_eq!(
+            fields[0].get_index_field_option().analyzer_type,
+            FullTextAnalyzerType::FtsAnalyzerStandardV1
+        );
+        assert!(fields[0].get_index_field_option().enable_bm25);
+        assert_eq!(
+            fields[1].get_index_field_option().analyzer_type,
+            FullTextAnalyzerType::FtsAnalyzerNgramV1
+        );
+        assert!(!fields[1].get_index_field_option().enable_bm25);
+        assert_eq!(fields[1].get_index_field_option().get_ngram().min_gram, 2);
+        assert_eq!(fields[1].get_index_field_option().get_ngram().max_gram, 3);
+        assert!(fields[1].get_index_field_option().get_ngram().lower_case);
+        assert_eq!(
+            fields[2].get_index_field_option().analyzer_type,
+            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+        );
+        assert_eq!(
+            fields[2]
+                .get_index_field_option()
+                .get_path_hierarchy()
+                .delimiter,
+            "/"
+        );
+    }
+
+    #[test]
+    fn test_fulltext_ngram_preserves_lower_case_and_enforces_limit() {
+        let index = fulltext_index_info();
+        let mut ngram = FullTextNgramOption {
+            min_gram: 2,
+            max_gram: FULLTEXT_NGRAM_MAX_GRAM_LIMIT,
+            granularity: FULLTEXT_NGRAM_GRANULARITY_WORD.to_owned(),
+            lower_case: false,
+        };
+
+        let metadata =
+            normalize_fulltext_ngram_option(&index, FULLTEXT_NGRAM_ANALYZER_TYPE, &ngram).unwrap();
+        assert!(!metadata.lower_case);
+
+        ngram.max_gram += 1;
+        let error = normalize_fulltext_ngram_option(&index, FULLTEXT_NGRAM_ANALYZER_TYPE, &ngram)
+            .unwrap_err();
+        assert!(error.to_string().contains("max_gram must be <= 5"));
+    }
+
+    #[test]
+    fn test_fulltext_path_hierarchy_rejects_empty_delimiter() {
+        let index = fulltext_index_info();
+        let field_option = TiDbFullTextIndexFieldOption::PathHierarchyV1 {
+            enable_bm25: false,
+            path_hierarchy: FullTextPathHierarchyOption {
+                delimiter: String::new(),
+            },
+        };
+
+        let error = build_fulltext_index_field_option(&index, &field_option).unwrap_err();
+        assert!(error.to_string().contains("requires a non-empty delimiter"));
     }
 
     #[test]

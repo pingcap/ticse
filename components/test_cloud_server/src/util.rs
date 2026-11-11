@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{fmt, mem, net::TcpListener, str::FromStr, sync::Arc, time::Duration};
 
@@ -374,7 +386,7 @@ pub async fn broadcast_schema_file_request(
                         warn!("broadcast schema file failed"; "uri" => &uri, "error" => ?e);
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             panic!("broadcast schema file timeout, uri {}", uri);
         };
@@ -427,12 +439,12 @@ pub async fn broadcast_schema_file_request_and_check(
     while start_time.saturating_elapsed() < timeout {
         broadcast_schema_file_request(stores, keyspace_id, schema_file.get_file_id(), timeout)
             .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
         if check_schema_file_applied(stores, keyspace_id, schema_file, timeout).await {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     panic!("broadcast_schema_file_request_and_check timeout");

@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{
@@ -14,7 +26,9 @@ use cloud_server::status_server::SstMeta;
 use http::{Method, Request, StatusCode};
 use hyper::{Body, Client};
 use kvengine::{Engine, WRITE_CF, WRITE_CF_BOTTOM_LEVEL, dfs::DFSConfig};
+use kvproto::errorpb;
 use pd_client::PdClient;
+use protobuf::Message;
 use serde_json::{Value as JsonValue, json};
 use tempfile::TempDir;
 use test_cloud_server::{
@@ -227,18 +241,32 @@ fn ingest_sst(
         epoch.get_version()
     );
 
-    let req_body = json!(sst_meta).to_string();
     let http_client = Client::new();
+    for attempt in 0..100 {
+        let ingest_req = Request::builder()
+            .method(Method::POST)
+            .uri(&ingest_url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!(sst_meta).to_string()))
+            .unwrap();
 
-    let ingest_req = Request::builder()
-        .method(Method::POST)
-        .uri(&ingest_url)
-        .header("Content-Type", "application/json")
-        .body(Body::from(req_body))
-        .unwrap();
+        let ingest_resp = runtime.block_on(http_client.request(ingest_req)).unwrap();
+        let status = ingest_resp.status();
+        let bytes = runtime
+            .block_on(hyper::body::to_bytes(ingest_resp.into_body()))
+            .unwrap();
+        if status == StatusCode::OK {
+            return;
+        }
 
-    let ingest_resp = runtime.block_on(http_client.request(ingest_req)).unwrap();
-    assert_eq!(ingest_resp.status(), StatusCode::OK);
+        let mut error = errorpb::Error::default();
+        error.merge_from_bytes(&bytes).unwrap();
+        if (error.has_region_not_initialized() || error.has_not_leader()) && attempt < 99 {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        panic!("ingest failed with status {:?}: {:?}", status, error);
+    }
 }
 
 /// Send concurrent ingest requests and return responses.

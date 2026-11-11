@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::sync::Arc;
 
@@ -24,14 +36,17 @@ fn test_rfstore_async_io_commit_without_leader_persist() {
     let raft_before_save_on_store_1_fp = "rfstore_before_save_on_store_1";
     fail::cfg(raft_before_save_on_store_1_fp, "pause").unwrap();
 
-    for i in 2..10 {
-        let _ = tikv_util::future::block_on_timeout(
+    let pending_writes = (2..10)
+        .map(|i| {
             cluster
                 .async_put(format!("k{}", i).as_bytes(), b"v1")
-                .unwrap(),
-            std::time::Duration::from_secs(5),
-        );
-    }
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let _ = tikv_util::future::block_on_timeout(
+        futures::future::join_all(pending_writes),
+        std::time::Duration::from_secs(5),
+    );
 
     // Although leader cannot persist entries, followers can still commit them.
     must_get_equal(&cluster.get_engine(2), region.id, b"k9", b"v1");

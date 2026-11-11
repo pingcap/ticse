@@ -4,6 +4,7 @@
 use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use tidb_query_common::{
     Result,
     storage::{
@@ -36,6 +37,7 @@ pub trait ScanExecutorImpl: Send {
         key: &[u8],
         value: &[u8],
         columns: &mut LazyBatchColumnVec,
+        commit_ts: Option<u64>,
     ) -> Result<()>;
 }
 
@@ -56,6 +58,19 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
 
     /// The columnar scanner that scans over column storage.
     columnar_scanner: Option<ColumnarScanner>,
+
+    /// The row sampler of an Analyze request. It is `None` unless the
+    /// request samples rows for NDV. Without it, no row is skipped.
+    ///
+    /// With it, `fill_column_vec` skips a visible row with probability
+    /// `1 - keep_rate` before `process_kv_pair` fills the column vectors.
+    row_sampler: Option<RowSampler>,
+}
+
+struct RowSampler {
+    /// The probability that a visible row is kept.
+    keep_rate: f64,
+    rng: StdRng,
 }
 
 pub struct ScanExecutorOptions<S, I> {
@@ -65,6 +80,7 @@ pub struct ScanExecutorOptions<S, I> {
     pub is_backward: bool,
     pub is_key_only: bool,
     pub accept_prefix_next_point: bool,
+    pub load_commit_ts: bool,
     pub reschedule: ScanRescheduleOptions,
 }
 
@@ -77,6 +93,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             is_backward,
             is_key_only,
             accept_prefix_next_point,
+            load_commit_ts,
             reschedule,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
@@ -95,11 +112,20 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     .collect(),
                 scan_backward_in_range: is_backward,
                 is_key_only,
+                load_commit_ts,
                 reschedule,
             }),
             columnar_scanner,
             is_ended: false,
+            row_sampler: None,
         })
+    }
+
+    pub fn sample_rows(&mut self, keep_rate: f64) {
+        self.row_sampler = Some(RowSampler {
+            keep_rate,
+            rng: StdRng::from_entropy(),
+        });
     }
 
     /// Fills a column vector and returns whether or not all ranges are drained.
@@ -117,7 +143,16 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             let some_row = self.scanner.next_opt(i == scan_rows - 1).await?;
             if let Some(row) = some_row {
                 // Retrieved one row from point range or non-point range.
-                if let Err(e) = self.imp.process_kv_pair(row.key(), row.value(), columns) {
+                if let Some(sampler) = &mut self.row_sampler {
+                    if sampler.rng.gen_range(0.0..1.0) >= sampler.keep_rate {
+                        continue;
+                    }
+                }
+
+                if let Err(e) =
+                    self.imp
+                        .process_kv_pair(row.key(), row.value(), columns, row.commit_ts())
+                {
                     // When there are errors in `process_kv_pair`, columns' length may not be
                     // identical. For example, the filling process may be partially done so that
                     // first several columns have N rows while the rest have N-1 rows. Since we do
@@ -263,6 +298,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
 
     #[inline]
     fn can_be_cached(&self) -> bool {
-        self.scanner.can_be_cached()
+        // Columnar scans do not track uncacheable locks or newer MVCC versions.
+        // The unused row scanner cannot provide that evidence for them.
+        self.columnar_scanner.is_none() && self.scanner.can_be_cached()
     }
 }

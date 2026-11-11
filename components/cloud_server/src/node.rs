@@ -108,6 +108,7 @@ impl Node {
             store.set_status_address(cfg.advertise_status_addr.clone())
         }
         store.set_version(version.to_string());
+        store.set_txn_protocol_version_range(tikv::storage::txn_protocol::store_range());
 
         if let Ok(path) = std::env::current_exe() {
             if let Some(path) = path.parent() {
@@ -165,7 +166,6 @@ impl Node {
         &mut self,
         engines: Engines,
         trans: Box<dyn Transport>,
-        trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         store_meta: Arc<Mutex<StoreMeta>>,
@@ -201,7 +201,6 @@ impl Node {
         self.start_store(
             engines,
             trans,
-            trans_idle,
             pd_worker,
             txn_file_lock_resolve_scheduler,
             store_meta,
@@ -379,7 +378,6 @@ impl Node {
         &mut self,
         engines: Engines,
         trans: Box<dyn Transport>,
-        trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         store_meta: Arc<Mutex<StoreMeta>>,
@@ -405,7 +403,6 @@ impl Node {
             store,
             engines,
             trans,
-            trans_idle,
             pd_client,
             pd_worker,
             txn_file_lock_resolve_scheduler,

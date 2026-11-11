@@ -245,9 +245,13 @@ pub async fn rollback_shared_lock(
         }
         _ => {
             return if shared_locks.is_empty() {
-                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+                Ok(txn.delete_shared_lock_wrapper(key, TimeStamp::zero()))
             } else {
-                txn.put_shared_locks(key.clone(), &shared_locks, false);
+                txn.put_shared_locks(
+                    key.clone(),
+                    shared_locks,
+                    crate::storage::mvcc::SharedLockMutation::HolderRemoved,
+                );
                 Ok(None)
             };
         }
@@ -273,9 +277,13 @@ pub async fn rollback_shared_lock(
     }
 
     if shared_locks.is_empty() {
-        Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+        Ok(txn.delete_shared_lock_wrapper(key, TimeStamp::zero()))
     } else {
-        txn.put_shared_locks(key.clone(), &shared_locks, false);
+        txn.put_shared_locks(
+            key.clone(),
+            shared_locks,
+            crate::storage::mvcc::SharedLockMutation::HolderRemoved,
+        );
         Ok(None)
     }
 }
@@ -360,7 +368,11 @@ impl MissingLockAction {
 
 #[cfg(test)]
 mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
+    use concurrency_manager::ConcurrencyManager;
+
     use super::*;
+    use crate::storage::Engine;
 
     #[test]
     fn test_reject_duplicated_keyspace_prefix_for_missing_lock_rollback() {
@@ -378,5 +390,44 @@ mod tests {
             .unwrap();
         reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(b"table-key"))
             .unwrap();
+    }
+
+    #[test]
+    fn test_check_txn_status_shared_lock_rollback_emits_upgrade_hint_for_remaining_holder() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let key = Key::from_raw(b"check-txn-status-upgrade-hint");
+        let mut shared_locks = SharedLocks::new();
+        for start_ts in [10, 20] {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Pessimistic,
+                    b"primary".to_vec(),
+                    start_ts.into(),
+                    1000,
+                    None,
+                    start_ts.into(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(20.into(), snapshot, true);
+        let mut txn = MvccTxn::new(20.into(), ConcurrencyManager::new(TimeStamp::zero()));
+
+        rollback_shared_lock(
+            &mut txn,
+            &mut reader,
+            key.clone(),
+            shared_locks,
+            20.into(),
+            false,
+        )
+        .unwrap();
+
+        let hints = txn.take_shared_lock_upgrade_hints();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].key, key);
+        assert_eq!(hints[0].sole_holder_start_ts, 10.into());
     }
 }

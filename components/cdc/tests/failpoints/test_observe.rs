@@ -88,18 +88,33 @@ fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
 
     // Receive Commit response
     block_on(commit_resp).unwrap();
-    let mut events = receive_event_3(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 2, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+    let mut committed = false;
+    let mut initialized = false;
+    while !committed || !initialized {
+        let events = receive_event_3(false).events.to_vec();
+        assert!(!events.is_empty());
+        for event in events {
+            assert_eq!(event.get_request_id(), 3, "{:?}", event);
+            match event.event.unwrap() {
+                Event_oneof_event::Entries(es) => {
+                    for entry in &es.entries {
+                        match entry.get_type() {
+                            EventLogType::Committed => {
+                                assert!(!committed, "duplicate committed event: {:?}", entry);
+                                committed = true;
+                            }
+                            EventLogType::Initialized => {
+                                assert!(!initialized, "duplicate initialized event: {:?}", entry);
+                                initialized = true;
+                            }
+                            other => panic!("unexpected event type {:?}: {:?}", other, entry),
+                        }
+                    }
+                }
+                Event_oneof_event::Error(e) => panic!("{:?}", e),
+                other => panic!("unknown event {:?}", other),
+            }
         }
-        Event_oneof_event::Error(e) => panic!("{:?}", e),
-        other => panic!("unknown event {:?}", other),
     }
 
     // Make sure resolved ts can be advanced normally even with few tso failures.

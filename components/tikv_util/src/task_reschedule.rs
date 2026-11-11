@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Cooperative rescheduling for fairness-enabled read paths.
+//! Cooperative rescheduling for fairness-enabled storage tasks.
 
 use std::{
     cell::RefCell,
@@ -38,7 +38,7 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Installs cooperative-rescheduling state for one read-pool future poll.
+/// Installs cooperative-rescheduling state for one future poll.
 ///
 /// The guard must cover only the synchronous invocation of [`Future::poll`].
 /// Dropping it restores an outer context, if any, so the state cannot follow a
@@ -83,24 +83,34 @@ impl Drop for PollRescheduleContextGuard {
     }
 }
 
-/// Returns whether the current read-pool poll supports cooperative
+/// Returns whether the current poll supports cooperative
 /// rescheduling.
 #[inline]
 pub fn is_reschedule_context_active() -> bool {
     RESCHEDULE_CONTEXT.with(|slot| slot.borrow().is_some())
 }
 
-/// Reschedules the current read-pool future when its poll exceeds the wall-time
+/// Reschedules the current future when its poll exceeds the wall-time
 /// slice.
 ///
 /// This function is a no-op outside a poll with an active reschedule context.
 /// Callers own the cadence at which they invoke this check.
 ///
+/// Returns whether rescheduling was requested.
+#[inline]
+pub async fn reschedule_if_time_slice_exhausted() -> bool {
+    reschedule_if_time_slice_exhausted_with_now(&mut LazyInstant::default()).await
+}
+
+/// Checks the wall-time slice using a lazily sampled instant shared with other
+/// scheduling checks. Like [`reschedule_if_time_slice_exhausted`], this is a
+/// no-op without an active reschedule context.
+///
 /// Returns whether rescheduling was requested. Callers must not reuse `now`
 /// after this function returns `true`, because the await may resume in a new
 /// poll.
 #[inline]
-pub async fn reschedule_if_time_slice_exhausted(now: &mut LazyInstant) -> bool {
+pub async fn reschedule_if_time_slice_exhausted_with_now(now: &mut LazyInstant) -> bool {
     if is_time_slice_exhausted_with_now(|| now.now()) {
         yatp::task::future::reschedule().await;
         true

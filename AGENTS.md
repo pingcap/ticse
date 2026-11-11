@@ -27,13 +27,31 @@
 - Update it only when existing guidance becomes inaccurate or a lasting architectural concept is introduced. Consolidate or replace content instead of appending history, prefer source links over duplication, and keep its size flat unless architectural complexity genuinely grows.
 - When creating issues or pull requests, prefer the templates under `.github/` (for example, `.github/ISSUE_TEMPLATE/` and `.github/pull_request_template.md`).
 - When creating git commits, always use `--signoff` (or `-s`).
+- For newly written CSE source files, use the full PingCAP and Apache-2.0 header below. Replace `2026` with the file's creation year.
+  ```rust
+  // Copyright 2026 PingCAP, Inc.
+  //
+  // Licensed under the Apache License, Version 2.0 (the "License");
+  // you may not use this file except in compliance with the License.
+  // You may obtain a copy of the License at
+  //
+  //     http://www.apache.org/licenses/LICENSE-2.0
+  //
+  // Unless required by applicable law or agreed to in writing, software
+  // distributed under the License is distributed on an "AS IS" BASIS,
+  // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  // See the License for the specific language governing permissions and
+  // limitations under the License.
+  ```
+  Use `//` for Rust/Go/C-style files and `#` for shell/Python scripts. Put the header before code, immediately after the shebang (`#!...`) when present.
+- Preserve applicable upstream copyright and license notices in inherited or third-party files; do not replace them with a PingCAP-only header. Change generated files through their generators.
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
 - Add failpoint-based tests to `tests/cloud_engine_failpoints/` instead of ordinary unit or integration suites, because failpoints are global and standard Rust tests run concurrently.
 - Do not run multiple `cargo` commands concurrently; they contend on package cache locks and will block with `Blocking waiting for file lock on package cache`.
 - Always ensure format is ok (`make format`) before you finish your work.
 - Run `make clippy` before you finish your work when the change touches Rust-related files such as `*.rs`, `Cargo.toml`, or other Cargo/workspace project files. If there are no Rust-related file changes, skip `make clippy`.
 - Treat `make clippy` warnings as failures when `make clippy` is required for the submitted changes; fix warnings, do not leave them as "pass with warnings".
-- When changing Grafana dashboard sources (`metrics/grafana/*.dashboard.py`), regenerate the generated dashboards with `./scripts/gen-tikv-details-dashboard` and commit the resulting `.json` and `.json.sha256` files. Do not hand-edit generated dashboard JSON unless explicitly instructed.
+- When changing Grafana dashboard sources (`metrics/grafana/*.dashboard.py`), regenerate all dashboards with `./scripts/gen-tikv-details-dashboard` and commit only the resulting tracked `.json` and `.json.sha256` files. Serverless JSON and checksums are ignored local artifacts; `scripts/check-dashboards` validates their checksums when they are present locally. Do not hand-edit generated dashboard JSON unless explicitly instructed.
 - **NEVER** use git to discard or revert any changes not made by you - they are proposely changed by user and you should live with that.
 
 ## Engineering Rules

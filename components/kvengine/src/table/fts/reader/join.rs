@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -31,7 +43,7 @@ use crate::{
     next_version_async,
     table::{
         self, Error, InnerKey, Iterator as TableIterator, Result,
-        blobtable::blobtable::BlobTable,
+        blobtable::BlobTables,
         columnar::{
             Block, ColumnBuffer, ColumnarFilterReader, decode_decimal_as_int, parse_default_val,
         },
@@ -39,39 +51,45 @@ use crate::{
     },
 };
 
-/// A join reader that fills missing / NULL columns from row-based iterators.
+/// A join reader that materializes the final TableScan projection from row
+/// storage after FTS filtering.
 ///
-/// It outputs blocks following `output_schema`. For non-score columns:
-/// - If the column exists in inner reader, keep inner values unless they are
-///   NULL (then fill from row).
-/// - If missing in inner reader, always fill from row.
+/// Query source columns are consumed by the conditional fallback reader and
+/// never reused here. Every projected physical column is loaded by exact
+/// handle/version lookup, except common-handle primary-key columns that can be
+/// reconstructed directly from the handle. A projected virtual score is moved
+/// transparently from the inner result reader.
 ///
-/// Score column is special: if output schema contains the virtual score column,
-/// inner reader must also contain it and it will be transparently moved from
-/// inner output.
+/// The inner reader must expose no physical columns. Its data-column schema is
+/// empty when score is not projected, or contains exactly one non-null virtual
+/// score column when score is projected.
 pub struct FtsJoinReader<R: ColumnarFilterReader> {
     inner: R,
     iters: Vec<Box<dyn TableIterator>>,
     output_schema: Schema,
     inner_block: Block,
 
-    blob_tbls: Arc<HashMap<u64, BlobTable>>,
+    blob_tbls: Arc<BlobTables>,
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
 
     is_int_handle: bool,
     default_vals: Vec<Option<Vec<u8>>>,
 
-    /// Per-output column (Block::columns index) mapping to inner Block::columns
-    /// index.
-    out_to_inner: Vec<Option<usize>>,
-
     out_score_idx: Option<usize>,
     inner_score_idx: Option<usize>,
-    has_missing_cols: bool,
-
-    // Reused per-block flags to mark columns that were fully copied from inner.
-    prefilled: Vec<bool>,
+    /// Whether any projected physical column must be loaded from row storage.
+    ///
+    /// Set at construction time by scanning `output_schema`. It becomes true
+    /// when the projection contains a column other than the virtual score that
+    /// cannot be reconstructed from the common handle alone (for example int-
+    /// handle tables, non-PK columns, or PK columns that need restored data).
+    ///
+    /// When false, join skips `load_row_value` entirely: score is moved from
+    /// inner, and common-handle PK columns are filled directly from the handle.
+    /// Query source columns are never read here; inner carries only handle,
+    /// version, and optional score after conditional filtering.
+    requires_row_lookup: bool,
 
     row_key_buf: Vec<u8>,
     row_value_buf: Vec<u8>,
@@ -88,7 +106,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         inner: R,
         iters: Vec<Box<dyn TableIterator>>,
         output_schema: Schema,
-        blob_tbls: Arc<HashMap<u64, BlobTable>>,
+        blob_tbls: Arc<BlobTables>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let inner_schema = inner.get_schema();
@@ -107,24 +125,42 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         }
         let is_int_handle = !output_schema.is_common_handle();
 
-        // Map inner column id -> inner Block::columns index.
-        let mut inner_map: HashMap<i64, usize> = HashMap::with_capacity(inner_schema.columns.len());
-        for (inner_idx, col) in inner_schema.columns.iter().enumerate() {
-            inner_map.insert(col.get_column_id(), inner_idx);
-        }
+        let inner_score_idx = match inner_schema.columns.as_slice() {
+            [] => None,
+            [col] if col.get_column_id() == VIRTUAL_SCORE_COLUMN_ID => {
+                super::check_score_col(col, false).map_err(|error| {
+                    Error::Other(format!("FtsJoinReader invalid inner score column: {error}"))
+                })?;
+                Some(0)
+            }
+            columns => {
+                let column_ids: Vec<_> = columns.iter().map(|col| col.get_column_id()).collect();
+                return Err(Error::Other(format!(
+                    "FtsJoinReader inner schema must contain no data columns or exactly one virtual score column, got column_ids={column_ids:?}",
+                )));
+            }
+        };
 
-        let mut out_to_inner = Vec::new();
         let mut default_vals = Vec::new();
         let mut out_score_idx = None;
-        let mut inner_score_idx = None;
-        let mut has_missing_cols = false;
+        let mut requires_row_lookup = false;
 
         for (out_idx, col) in output_schema.columns.iter().enumerate() {
             default_vals.push(parse_default_val(col)?);
             let col_id = col.get_column_id();
             if col_id == VIRTUAL_SCORE_COLUMN_ID {
+                if out_score_idx.is_some() {
+                    return Err(Error::Other(
+                        "FtsJoinReader output schema contains duplicate score columns".to_string(),
+                    ));
+                }
+                super::check_score_col(col, false).map_err(|error| {
+                    Error::Other(format!(
+                        "FtsJoinReader invalid output score column: {error}"
+                    ))
+                })?;
                 out_score_idx = Some(out_idx);
-                if let Some(&inner_idx) = inner_map.get(&col_id) {
+                if let Some(inner_idx) = inner_score_idx {
                     let inner_col = &inner_schema.columns[inner_idx];
                     let out_nullable = !col.flag().contains(FieldTypeFlag::NOT_NULL);
                     let inner_nullable = !inner_col.flag().contains(FieldTypeFlag::NOT_NULL);
@@ -137,37 +173,27 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
                             out_nullable,
                         )));
                     }
-                    inner_score_idx = Some(inner_idx);
-                    out_to_inner.push(Some(inner_idx));
                 } else {
                     return Err(Error::Other(
                         "FtsJoinReader requires score column in inner reader".to_string(),
                     ));
                 }
-            } else if let Some(&inner_idx) = inner_map.get(&col_id) {
-                let inner_col = &inner_schema.columns[inner_idx];
-                // Defensive: ensure raw bytes from inner can be reused as-is.
-                if inner_col.get_tp() != col.get_tp() {
-                    return Err(Error::Other(format!(
-                        "FtsJoinReader column mismatch (col_id={}): inner tp={} vs output tp={}",
-                        col_id,
-                        inner_col.get_tp(),
-                        col.get_tp(),
-                    )));
-                }
-                out_to_inner.push(Some(inner_idx));
             } else {
-                out_to_inner.push(None);
-                // Missing PK columns can be filled from the common handle without reading row
-                // value, except when the PK needs restored data (e.g. new collations).
+                // Common-handle PK columns can be reconstructed without a row
+                // lookup unless restored data is required (for example, new
+                // collations). All other physical projections come from row
+                // storage.
                 if !Self::pk_can_be_filled_from_common_handle(col, is_int_handle) {
-                    has_missing_cols = true;
+                    requires_row_lookup = true;
                 }
             }
         }
 
-        debug_assert_eq!(out_to_inner.len(), default_vals.len());
-        let out_cols = out_to_inner.len();
+        if out_score_idx.is_none() && inner_score_idx.is_some() {
+            return Err(Error::Other(
+                "FtsJoinReader inner score column is not present in output schema".to_string(),
+            ));
+        }
 
         Ok(Self {
             inner_block: Block::new(inner_schema),
@@ -179,11 +205,9 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             decryption_buf: Vec::new(),
             is_int_handle,
             default_vals,
-            out_to_inner,
             out_score_idx,
             inner_score_idx,
-            has_missing_cols,
-            prefilled: vec![false; out_cols],
+            requires_row_lookup,
             row_key_buf: Vec::new(),
             row_value_buf: Vec::new(),
         })
@@ -255,7 +279,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             }
             if val.is_blob_ref() {
                 let blob_ref = val.get_blob_ref();
-                let blob_tbl = self.blob_tbls.get(&blob_ref.fid).ok_or_else(|| {
+                let blob_tbl = self.blob_tbls.get_by_ref(&blob_ref).ok_or_else(|| {
                     Error::Other(format!(
                         "FtsJoinReader blob table not found (fid={})",
                         blob_ref.fid
@@ -565,7 +589,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
         ia_mgr: &crate::ia::manager::IaManager,
         keyspace_id: u32,
         timeout: std::time::Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> crate::table::columnar::ColumnarPrefetchResult {
         self.inner
             .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
             .await
@@ -602,87 +626,16 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
             );
         }
 
-        let has_deleted_rows = block.versions.has_null_in_range(0, read_rows);
-
-        // Fast path: pre-fill columns that can be copied wholesale from inner (no NULLs
-        // and not common-handle PK columns).
-        debug_assert_eq!(self.prefilled.len(), block.columns.len());
-        for v in self.prefilled.iter_mut() {
-            *v = false;
-        }
-        if !has_deleted_rows {
-            for out_idx in 0..block.columns.len() {
-                if Some(out_idx) == self.out_score_idx {
-                    continue;
-                }
-                let col_info = &self.output_schema.columns[out_idx];
-                if col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY) && !self.is_int_handle {
-                    continue;
-                }
-                let Some(inner_idx) = self.out_to_inner[out_idx] else {
-                    continue;
-                };
-                if Some(inner_idx) == self.inner_score_idx {
-                    continue;
-                }
-                let inner_col = &self.inner_block.columns[inner_idx];
-                if inner_col.has_null_in_range(0, read_rows) {
-                    continue;
-                }
-                block.columns[out_idx].append(inner_col, 0, read_rows);
-                self.prefilled[out_idx] = true;
-            }
-        }
-
-        // Fill other columns row by row.
+        // Query source columns have already been consumed by the conditional
+        // reader. Materialize every projected physical column from row storage
+        // so indexed and fallback hits follow the same path.
         for row in 0..read_rows {
             let handle = block.handles.get_not_null_value(row);
             let version = block.versions.get_version(row);
 
             let mut is_deleted = block.versions.is_nullable() && block.versions.is_null(row);
-            if is_deleted {
-                for out_idx in 0..block.columns.len() {
-                    if Some(out_idx) == self.out_score_idx {
-                        continue;
-                    }
-                    if self.prefilled[out_idx] {
-                        continue;
-                    }
-                    let col_buf = &mut block.columns[out_idx];
-                    if col_buf.nullable {
-                        col_buf.push_null();
-                    } else {
-                        col_buf.push_zero();
-                    }
-                }
-                continue;
-            }
-
-            // Determine if we need to read row data.
-            let mut need_row = self.has_missing_cols;
-            if !need_row {
-                for (out_idx, inner_idx_opt) in self.out_to_inner.iter().enumerate() {
-                    if Some(out_idx) == self.out_score_idx {
-                        continue;
-                    }
-                    let col_info = &self.output_schema.columns[out_idx];
-                    let pk_from_handle =
-                        Self::pk_can_be_filled_from_common_handle(col_info, self.is_int_handle);
-                    if let Some(inner_idx) = inner_idx_opt {
-                        let inner_col = &self.inner_block.columns[*inner_idx];
-                        if inner_col.is_nullable() && inner_col.is_null(row) && !pk_from_handle {
-                            need_row = true;
-                            break;
-                        }
-                    } else if !pk_from_handle {
-                        need_row = true;
-                        break;
-                    }
-                }
-            }
-
             let mut row_lookup = RowLookup::NotFound;
-            if need_row {
+            if !is_deleted && self.requires_row_lookup {
                 row_lookup = self.load_row_value(handle, version).await?;
                 if matches!(row_lookup, RowLookup::Deleted) && block.versions.is_nullable() {
                     block.versions.set_null(row, true);
@@ -718,9 +671,6 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
             if is_deleted {
                 for out_idx in 0..block.columns.len() {
                     if Some(out_idx) == self.out_score_idx {
-                        continue;
-                    }
-                    if self.prefilled[out_idx] {
                         continue;
                     }
                     let col_buf = &mut block.columns[out_idx];
@@ -795,24 +745,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
                 if Some(out_idx) == self.out_score_idx {
                     continue;
                 }
-                if self.prefilled[out_idx] {
-                    continue;
-                }
                 let col_info = &self.output_schema.columns[out_idx];
                 let col_buf = &mut block.columns[out_idx];
 
-                if let Some(inner_idx) = self.out_to_inner[out_idx] {
-                    if Some(inner_idx) == self.inner_score_idx {
-                        continue;
-                    }
-                    let inner_col = &self.inner_block.columns[inner_idx];
-                    if !inner_col.is_nullable() || !inner_col.is_null(row) {
-                        col_buf.push_value(inner_col.get_not_null_value(row));
-                        continue;
-                    }
-                }
-
-                if !need_row || !has_row || self.row_value_buf.is_empty() {
+                if !self.requires_row_lookup || !has_row || self.row_value_buf.is_empty() {
                     // Common-handle PK columns that do not need restored data can still be filled
                     // from the handle when row value is unavailable.
                     if self.push_pk_from_common_handle(col_buf, col_info, common_handle)? {
@@ -869,7 +805,7 @@ mod tests {
         expr::EvalContext,
     };
 
-    use super::FtsJoinReader;
+    use super::{BlobTables, FtsJoinReader};
     use crate::table::{
         InnerKey, Iterator as TableIterator, NO_COMPRESSION,
         blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
@@ -946,18 +882,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn joins_missing_cols_and_fills_null_text_from_row_v1() {
+    async fn loads_projected_columns_from_row_v1() {
         let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(17, FieldTypeTp::VarString)
             .fts_score_column(false)
             .schema();
         let inner_block = new_block::<IntPk>(&inner_schema, |row| {
             row(1, 10, false, |datum| {
-                datum.null();
                 datum(0.8); // Score
             });
             row(2, 10, false, |datum| {
-                datum("inner2");
                 datum(0.5); // Score
             });
         });
@@ -993,7 +926,7 @@ mod tests {
                 .column(23, FieldTypeTp::LongLong)
                 .fts_score_column(false)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1004,7 +937,6 @@ mod tests {
         assert_eq!(read, 2);
 
         let expected = new_block::<IntPk>(reader.get_schema(), |row| {
-            // Foo and Bar filled from row, Text from row only for row1.
             row(1, 10, false, |datum| {
                 datum(7);
                 datum("row1");
@@ -1013,7 +945,7 @@ mod tests {
             });
             row(2, 10, false, |datum| {
                 datum(8);
-                datum("inner2");
+                datum("row2");
                 datum(10);
                 datum(0.5);
             });
@@ -1022,20 +954,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn joins_from_row_v2() {
-        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(17, FieldTypeTp::VarString)
-            .fts_score_column(false)
-            .schema();
+    async fn loads_projected_columns_from_row_v2() {
+        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
         let inner_block = new_block::<IntPk>(&inner_schema, |row| {
-            row(1, 10, false, |datum| {
-                datum.null();
-                datum(0.8);
-            });
-            row(2, 10, false, |datum| {
-                datum("inner2");
-                datum(0.5);
-            });
+            row(1, 10, false, |_| {});
+            row(2, 10, false, |_| {});
         });
         let iter = new_write_batch()
             .table::<IntPk>(
@@ -1068,7 +991,7 @@ mod tests {
                 .column(17, FieldTypeTp::VarString)
                 .column(23, FieldTypeTp::LongLong)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1086,87 +1009,108 @@ mod tests {
             });
             row(2, 10, false, |datum| {
                 datum(8);
-                datum("inner2");
+                datum("row2");
                 datum(10);
             });
         });
         assert!(out.eq(&expected));
     }
 
-    #[tokio::test]
-    async fn does_not_read_row_when_all_output_columns_present() {
-        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+    #[test]
+    fn rejects_inner_physical_columns() {
+        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column_not_null(17, FieldTypeTp::VarString)
+            .fts_score_column(false)
+            .schema();
+        let inner_block = Block::new(&inner_schema);
+        let output_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
             .column(17, FieldTypeTp::VarString)
             .fts_score_column(false)
             .schema();
-        let inner_block = new_block::<IntPk>(&schema, |row| {
-            row(1, 10, false, |datum| {
-                datum("inner1");
-                datum(0.8); // Score
-            });
-            row(2, 10, false, |datum| {
-                datum("inner2");
-                datum(0.5); // Score
-            });
-        });
-
-        let row_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(17, FieldTypeTp::VarString)
-            .schema();
-        let iter = new_write_batch()
-            .table::<IntPk>(&row_schema, |row| {
-                row.v2(1, 10, |datum| {
-                    datum("row1");
-                });
-                row.v2(2, 10, |datum| {
-                    datum("row2");
-                });
-            })
-            .finish();
-
-        let seek_count = Arc::new(AtomicUsize::new(0));
-        let iter = Box::new(CountingRowIter::new(iter, Arc::clone(&seek_count)));
-
-        let inner = MockColumnarFilterReader::new(schema.clone(), inner_block);
-        let mut reader =
-            FtsJoinReader::new(inner, vec![iter], schema, Arc::new(HashMap::new()), None).unwrap();
-
-        let mut out = Block::new(reader.get_schema());
-        let (read, drained) = reader.try_read_block(&mut out, 32).await.unwrap();
-        assert!(drained);
-        assert_eq!(read, 2);
-        assert_eq!(
-            seek_count.load(Ordering::Relaxed),
-            0,
-            "expected join to not seek row iterator"
+        let inner = MockColumnarFilterReader::new(inner_schema, inner_block);
+        let error = match FtsJoinReader::new(
+            inner,
+            vec![],
+            output_schema,
+            Arc::new(BlobTables::default()),
+            None,
+        ) {
+            Ok(_) => panic!("inner physical column unexpectedly accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains(
+                "inner schema must contain no data columns or exactly one virtual score column"
+            ),
+            "unexpected error: {}",
+            error,
         );
+    }
 
-        let expected = new_block::<IntPk>(reader.get_schema(), |row| {
-            row(1, 10, false, |datum| {
-                datum("inner1");
-                datum(0.8);
-            });
-            row(2, 10, false, |datum| {
-                datum("inner2");
-                datum(0.5);
-            });
-        });
-        assert!(out.eq(&expected));
+    #[test]
+    fn rejects_unprojected_inner_score() {
+        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .fts_score_column(false)
+            .schema();
+        let inner_block = Block::new(&inner_schema);
+        let inner = MockColumnarFilterReader::new(inner_schema, inner_block);
+        let error = match FtsJoinReader::new(
+            inner,
+            vec![],
+            SchemaBuilder::<IntPk>::new(TABLE_ID).schema(),
+            Arc::new(BlobTables::default()),
+            None,
+        ) {
+            Ok(_) => panic!("unprojected inner score unexpectedly accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("inner score column is not present in output schema"),
+            "unexpected error: {}",
+            error,
+        );
+    }
+
+    #[test]
+    fn rejects_nullable_inner_score() {
+        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .fts_score_column(true)
+            .schema();
+        let inner_block = Block::new(&inner_schema);
+        let inner = MockColumnarFilterReader::new(inner_schema, inner_block);
+        let error = match FtsJoinReader::new(
+            inner,
+            vec![],
+            SchemaBuilder::<IntPk>::new(TABLE_ID)
+                .fts_score_column(true)
+                .schema(),
+            Arc::new(BlobTables::default()),
+            None,
+        ) {
+            Ok(_) => panic!("nullable inner score unexpectedly accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("invalid inner score column: score column nullable=true"),
+            "unexpected error: {}",
+            error,
+        );
     }
 
     #[tokio::test]
     async fn score_only_is_transparent() {
         let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(17, FieldTypeTp::VarString)
             .fts_score_column(false)
             .schema();
         let inner_block = new_block::<IntPk>(&inner_schema, |row| {
             row(1, 10, false, |datum| {
-                datum.null();
                 datum(0.8);
             });
             row(2, 10, false, |datum| {
-                datum("inner2");
                 datum(0.5);
             });
         });
@@ -1178,7 +1122,7 @@ mod tests {
             SchemaBuilder::<IntPk>::new(TABLE_ID)
                 .fts_score_column(false)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1198,18 +1142,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_and_score_only_reads_row_conditionally() {
+    async fn text_and_score_reads_every_row_from_row_storage() {
         let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(17, FieldTypeTp::VarString)
             .fts_score_column(false)
             .schema();
         let inner_block = new_block::<IntPk>(&inner_schema, |row| {
             row(1, 10, false, |datum| {
-                datum.null();
                 datum(0.8);
             });
             row(2, 10, false, |datum| {
-                datum("inner2");
                 datum(0.5);
             });
         });
@@ -1246,7 +1187,7 @@ mod tests {
                 .column(17, FieldTypeTp::VarString)
                 .fts_score_column(false)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1262,13 +1203,13 @@ mod tests {
                 datum(0.8);
             });
             row(2, 10, false, |datum| {
-                datum("inner2");
+                datum("row2");
                 datum(0.5);
             });
         });
         assert!(out.eq(&expected));
 
-        assert_eq!(seek_count.load(Ordering::Relaxed), 1);
+        assert_eq!(seek_count.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
@@ -1298,7 +1239,7 @@ mod tests {
                 .pk_column(PK2_COL_ID, FieldTypeTp::LongLong)
                 .column(VAL_COL_ID, FieldTypeTp::LongLong)
                 .schema(),
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1322,7 +1263,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn common_handle_restored_pk_reads_row_when_text_prefilled() {
+    async fn common_handle_restored_pk_and_text_are_loaded_from_row() {
         use tidb_query_datatype::Collation;
 
         const PK_COL_ID: i64 = 10;
@@ -1337,12 +1278,10 @@ mod tests {
             datum::encode_key(&mut ctx, &[Datum::Bytes(COLLATION_KEY.to_vec())]).unwrap();
 
         let inner_schema = SchemaBuilder::<CommonPk>::new(TABLE_ID)
-            .column(BODY_COL_ID, FieldTypeTp::VarString)
             .fts_score_column(false)
             .schema();
         let inner_block = new_block::<CommonPk>(&inner_schema, |row| {
             row(&handle_bytes, 10, false, |datum| {
-                datum("Note");
                 datum(0.8);
             });
         });
@@ -1380,7 +1319,7 @@ mod tests {
             inner,
             vec![iter],
             out_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1406,7 +1345,7 @@ mod tests {
 
         const PK_COL_ID: i64 = 10;
         const BODY_COL_ID: i64 = 17;
-        // Same handle bytes as common_handle_restored_pk_reads_row_when_text_prefilled.
+        // Same handle bytes as common_handle_restored_pk_and_text_are_loaded_from_row.
         const COLLATION_KEY: &[u8] = b"\x1D321C8F\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3E";
 
         let mut ctx = EvalContext::default();
@@ -1414,12 +1353,10 @@ mod tests {
             datum::encode_key(&mut ctx, &[Datum::Bytes(COLLATION_KEY.to_vec())]).unwrap();
 
         let inner_schema = SchemaBuilder::<CommonPk>::new(TABLE_ID)
-            .column(BODY_COL_ID, FieldTypeTp::VarString)
             .fts_score_column(false)
             .schema();
         let inner_block = new_block::<CommonPk>(&inner_schema, |row| {
             row(&handle_bytes, 10, false, |datum| {
-                datum("Note");
                 datum(0.8);
             });
         });
@@ -1439,7 +1376,7 @@ mod tests {
             inner,
             vec![], // row missing: restored PK must not be filled from handle bytes
             out_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1452,7 +1389,7 @@ mod tests {
         let expected = new_block::<CommonPk>(reader.get_schema(), |row| {
             row(&handle_bytes, 10, false, |datum| {
                 datum.null();
-                datum("Note");
+                datum.null();
                 datum(0.8);
             });
         });
@@ -1465,13 +1402,9 @@ mod tests {
 
     #[tokio::test]
     async fn fills_default_value_when_column_absent_in_row_v1() {
-        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(17, FieldTypeTp::VarString)
-            .schema();
+        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
         let inner_block = new_block::<IntPk>(&inner_schema, |row| {
-            row(1, 10, false, |datum| {
-                datum.null();
-            });
+            row(1, 10, false, |_| {});
         });
 
         let row_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
@@ -1495,7 +1428,7 @@ mod tests {
             inner,
             vec![iter],
             out_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1522,13 +1455,9 @@ mod tests {
             .schema();
         let out_schema = row_schema.clone();
 
-        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(17, FieldTypeTp::VarString)
-            .schema();
+        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
         let inner_block = new_block::<IntPk>(&inner_schema, |row| {
-            row(1, 10, false, |datum| {
-                datum.null();
-            });
+            row(1, 10, false, |_| {});
         });
 
         // Row v2 contains only text.
@@ -1546,7 +1475,7 @@ mod tests {
             inner,
             vec![iter],
             out_schema,
-            Arc::new(HashMap::new()),
+            Arc::new(BlobTables::default()),
             None,
         )
         .unwrap();
@@ -1567,19 +1496,16 @@ mod tests {
 
     #[tokio::test]
     async fn reads_row_value_from_blob_table() {
-        // Use the same schemas as joins_missing_cols_and_fills_null_text_from_row_v1,
+        // Use the same schemas as loads_projected_columns_from_row_v1,
         // but store row values in a blob table.
         let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(17, FieldTypeTp::VarString)
             .fts_score_column(false)
             .schema();
         let inner_block = new_block::<IntPk>(&inner_schema, |row| {
             row(1, 10, false, |datum| {
-                datum.null();
                 datum(0.8);
             });
             row(2, 10, false, |datum| {
-                datum("inner2");
                 datum(0.5);
             });
         });
@@ -1616,7 +1542,7 @@ mod tests {
         let blob_bytes: Bytes = blob_builder.finish();
         let blob_file = InMemFile::new(blob_fid, blob_bytes);
         let blob_tbl = BlobTable::new(Arc::new(blob_file)).unwrap();
-        let blob_tbls = Arc::new(HashMap::from([(blob_fid, blob_tbl)]));
+        let blob_tbls = Arc::new(HashMap::from([(blob_fid, blob_tbl)]).into());
 
         let inner = MockColumnarFilterReader::new(inner_schema.clone(), inner_block);
         let iter = new_write_batch()
@@ -1654,7 +1580,7 @@ mod tests {
             });
             row(2, 10, false, |datum| {
                 datum(8);
-                datum("inner2");
+                datum("row2");
                 datum(10);
                 datum(0.5);
             });

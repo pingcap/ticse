@@ -1,13 +1,28 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::ops::{BitAnd, BitOr, Not};
+use std::{
+    convert::TryFrom,
+    ops::{BitAnd, BitOr, Not},
+};
 
 use codec::number::NumberDecoder;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use super::TableMeta;
-use crate::table::columnar::is_unsigned;
+use crate::table::columnar::{is_unsigned, is_version_column};
 
 #[derive(Debug, Default, Copy, Clone)]
 pub enum FilterType {
@@ -178,6 +193,12 @@ fn parse_compare_expr(
     let is_timestamp_column = expr.get_children().iter().any(|child| {
         is_column_expr(child) && child.get_field_type().tp() == FieldTypeTp::Timestamp
     });
+    let is_unsigned_column = expr.get_children().iter().any(|child| {
+        if !is_column_expr(child) {
+            return false;
+        }
+        get_column_info(child, ctx).is_some_and(is_unsigned)
+    });
     let mut col_id = None;
     let mut values = vec![];
     let children_size = expr.get_children().len();
@@ -191,13 +212,26 @@ fn parse_compare_expr(
             if i != 0 && children_size != 2 {
                 return FilterOperator::default();
             }
-            col_id = Some(get_column_id(child, ctx));
+            let Some(column) = get_column_info(child, ctx) else {
+                return FilterOperator::default();
+            };
+            col_id = Some(column.get_column_id());
             if i == 0 {
                 left_type = OperandType::Column;
             } else if i == 1 {
                 right_type = OperandType::Column;
             }
         } else if is_not_null_literal_expr(child) {
+            // Min-max comparisons use the column's signedness. A signed negative
+            // literal would become a large unsigned value, so retain the packs.
+            if is_unsigned_column && child.get_tp() == tipb::ExprType::Int64 {
+                let Ok(value) = child.get_val().read_i64() else {
+                    return FilterOperator::default();
+                };
+                if value < 0 {
+                    return FilterOperator::default();
+                }
+            }
             if let Some(val) = decode_literal_value(child) {
                 if i == 0 {
                     left_type = OperandType::Literal;
@@ -214,6 +248,9 @@ fn parse_compare_expr(
                     // TODO: convert with timezone
                 }
                 values.push(val);
+            } else {
+                // Dropping an undecodable IN member could incorrectly prune a pack.
+                return FilterOperator::default();
             }
         } else {
             return FilterOperator::default();
@@ -309,7 +346,10 @@ fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
             if !is_filter_support_type(child.get_field_type().tp()) {
                 return op_unsupported;
             }
-            let compare = CompareOperator::new(get_column_id(child, ctx), vec![]);
+            let Some(column) = get_column_info(child, ctx) else {
+                return op_unsupported;
+            };
+            let compare = CompareOperator::new(column.get_column_id(), vec![]);
             FilterOperator::new_compare(FilterType::IsNull, compare)
         }
         FilterType::Like | FilterType::NotLike | FilterType::Unsupported => op_unsupported,
@@ -402,21 +442,23 @@ fn is_not_null_literal_expr(expr: &tipb::Expr) -> bool {
     )
 }
 
-fn get_column_id(expr: &tipb::Expr, ctx: &ParseCtx) -> i64 {
-    let col_offset = expr.get_val().read_i64().unwrap() as usize;
-    ctx.columns[col_offset].get_column_id()
+// ColumnRef offsets come from the request, not a validated schema index.
+fn get_column_info<'a>(expr: &tipb::Expr, ctx: &'a ParseCtx) -> Option<&'a ColumnInfo> {
+    let col_offset = usize::try_from(expr.get_val().read_i64().ok()?).ok()?;
+    ctx.columns.get(col_offset)
 }
 
 fn decode_literal_value(expr: &tipb::Expr) -> Option<Vec<u8>> {
     let mut val = expr.get_val();
     let res = match expr.get_tp() {
-        tipb::ExprType::Int64 => val.read_i64().unwrap().to_le_bytes().to_vec(),
-        tipb::ExprType::Uint64 => val.read_u64().unwrap().to_le_bytes().to_vec(),
-        tipb::ExprType::Float32 => (val.read_f64().unwrap()).to_le_bytes().to_vec(),
-        tipb::ExprType::Float64 => val.read_f64().unwrap().to_le_bytes().to_vec(),
-        tipb::ExprType::String | tipb::ExprType::Bytes => val.to_vec(),
-        tipb::ExprType::MysqlTime => val.read_u64().unwrap().to_le_bytes().to_vec(),
-        tipb::ExprType::MysqlDuration => val.read_i64().unwrap().to_le_bytes().to_vec(),
+        tipb::ExprType::Int64 => val.read_i64().ok()?.to_le_bytes().to_vec(),
+        tipb::ExprType::Uint64 => val.read_u64().ok()?.to_le_bytes().to_vec(),
+        tipb::ExprType::Float32 => (val.read_f64().ok()?).to_le_bytes().to_vec(),
+        tipb::ExprType::Float64 => val.read_f64().ok()?.to_le_bytes().to_vec(),
+        tipb::ExprType::MysqlTime => val.read_u64().ok()?.to_le_bytes().to_vec(),
+        tipb::ExprType::MysqlDuration => val.read_i64().ok()?.to_le_bytes().to_vec(),
+        // String columns are unsupported. Raw strings cannot safely be compared
+        // against the fixed-width numeric/temporal min-max values either.
         _ => return None,
     };
     Some(res)
@@ -630,9 +672,14 @@ impl FilterOperator {
             .compare
             .as_ref()
             .expect("operator must have compare data");
-        let Some(col_meta) = table_meta.columns.get(&(compare.col_id as i32)) else {
-            // If the column is not exists in the table, we treat it as no min-max index.
-            return FilterOpResult::Some;
+        let col_meta = if is_version_column(compare.col_id) {
+            &table_meta.version_column
+        } else {
+            let Some(col_meta) = table_meta.columns.get(&(compare.col_id as i32)) else {
+                // If the column is not exists in the table, we treat it as no min-max index.
+                return FilterOpResult::Some;
+            };
+            col_meta
         };
 
         if let Some(min_max) = &col_meta.min_max {
@@ -765,5 +812,202 @@ impl TableScanCtx {
         }
         debug!("to_filter_operator children: {:?}", children);
         FilterOperator::new(FilterType::And, children)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use codec::number::NumberEncoder;
+    use tidb_query_datatype::FieldTypeFlag;
+    use tipb::{Expr, ExprType, ScalarFuncSig};
+
+    use super::*;
+    use crate::table::columnar::{
+        ColumnBuffer, ColumnMeta, HandleIndex, new_int_handle_column_info, new_version_column_info,
+    };
+
+    fn encode_i64(value: i64) -> Vec<u8> {
+        let mut bytes = vec![];
+        bytes.write_i64(value).unwrap();
+        bytes
+    }
+
+    fn column_info(unsigned: bool) -> ColumnInfo {
+        let mut column = ColumnInfo::default();
+        column.set_column_id(42);
+        column.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+        if unsigned {
+            column.as_mut_accessor().set_flag(FieldTypeFlag::UNSIGNED);
+        }
+        column
+    }
+
+    fn column_expr(payload: Vec<u8>) -> Expr {
+        let mut column = literal(ExprType::ColumnRef, payload);
+        column
+            .mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+        column
+    }
+
+    fn literal(tp: ExprType, payload: Vec<u8>) -> Expr {
+        let mut expr = Expr::default();
+        expr.set_tp(tp);
+        expr.set_val(payload);
+        expr
+    }
+
+    fn function(sig: ScalarFuncSig, children: Vec<Expr>) -> Expr {
+        let mut expr = Expr::default();
+        expr.set_tp(ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        expr.set_children(children.into());
+        expr
+    }
+
+    fn parse_scan(expr: Expr, column: ColumnInfo) -> FilterOperator {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeTableScan);
+        executor.mut_tbl_scan().mut_columns().push(column);
+        executor
+            .mut_tbl_scan()
+            .mut_pushed_down_filter_conditions()
+            .push(expr);
+        TableScanCtx::new(executor, vec![]).to_filter_operator()
+    }
+
+    // One indexed pack with values [10, 20] and no NULLs. This makes accidental
+    // pruning observable, including an IN list whose undecodable tail was skipped.
+    fn indexed_table(column: ColumnInfo) -> TableMeta {
+        let mut column_meta = ColumnMeta::new(column, true);
+        let min_max = column_meta.min_max.as_mut().unwrap();
+        min_max.push_value(&10_i64.to_le_bytes());
+        min_max.push_value(&20_i64.to_le_bytes());
+        min_max.push_has_null(false);
+        min_max.push_has_value(true);
+        let mut handle_column = ColumnMeta::new(new_int_handle_column_info(), false);
+        handle_column.pack_offsets.push(16, 2);
+        TableMeta {
+            table_id: 1,
+            size: 0,
+            handle_index: HandleIndex {
+                buf: ColumnBuffer::new(0, 8, false),
+            },
+            handle_column: Arc::new(handle_column),
+            version_column: Arc::new(ColumnMeta::new(new_version_column_info(), false)),
+            columns: std::iter::once((42, Arc::new(column_meta))).collect(),
+            max_version: None,
+            pack_mvcc_stats: None,
+        }
+    }
+
+    fn assert_unsupported_scan(expr: Expr, column: &ColumnInfo, meta: &TableMeta) {
+        let operator = parse_scan(expr, column.clone());
+        assert!(matches!(operator.children[0].op, FilterType::Unsupported));
+        assert_ne!(operator.rough_check_pack(0, meta), FilterOpResult::None);
+    }
+
+    #[test]
+    fn test_invalid_column_references_keep_packs() {
+        let column = column_info(false);
+        let meta = indexed_table(column.clone());
+        let mut payloads: Vec<_> = (0..8).map(|len| vec![0; len]).collect();
+        for offset in [-1, i64::MIN, 1, i64::MAX] {
+            payloads.push(encode_i64(offset));
+        }
+        for payload in payloads {
+            let col = column_expr(payload);
+            for expr in [
+                function(
+                    ScalarFuncSig::EqInt,
+                    vec![col.clone(), literal(ExprType::Int64, encode_i64(100))],
+                ),
+                function(ScalarFuncSig::IntIsNull, vec![col]),
+            ] {
+                assert_unsupported_scan(expr, &column, &meta);
+            }
+        }
+    }
+
+    #[test]
+    fn test_invalid_literals_disable_comparison_pruning() {
+        for unsigned in [false, true] {
+            let column = column_info(unsigned);
+            let meta = indexed_table(column.clone());
+            for tp in [
+                ExprType::Int64,
+                ExprType::Uint64,
+                ExprType::Float32,
+                ExprType::Float64,
+                ExprType::MysqlTime,
+                ExprType::MysqlDuration,
+                ExprType::String,
+                ExprType::Bytes,
+                ExprType::MysqlDecimal,
+            ] {
+                for len in 0..8 {
+                    let invalid = literal(tp, vec![0; len]);
+                    let col = column_expr(encode_i64(0));
+                    for expr in [
+                        function(ScalarFuncSig::EqInt, vec![col.clone(), invalid.clone()]),
+                        // Keeping only 100 would incorrectly discard the [10, 20] pack.
+                        function(
+                            ScalarFuncSig::InInt,
+                            vec![col, literal(ExprType::Int64, encode_i64(100)), invalid],
+                        ),
+                    ] {
+                        assert_unsupported_scan(expr, &column, &meta);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_valid_filters_preserve_pruning() {
+        let column = column_info(false);
+        let meta = indexed_table(column.clone());
+        let col = column_expr(encode_i64(0));
+        let outside = literal(ExprType::Int64, encode_i64(100));
+        for (sig, children, expected) in [
+            (
+                ScalarFuncSig::EqInt,
+                vec![col.clone(), outside.clone()],
+                FilterOpResult::None,
+            ),
+            (
+                ScalarFuncSig::LtInt,
+                vec![outside.clone(), col.clone()],
+                FilterOpResult::None,
+            ),
+            (
+                ScalarFuncSig::IntIsNull,
+                vec![col.clone()],
+                FilterOpResult::None,
+            ),
+            (
+                ScalarFuncSig::InInt,
+                vec![col, outside, literal(ExprType::Int64, encode_i64(10))],
+                FilterOpResult::Some,
+            ),
+        ] {
+            let operator = parse_scan(function(sig, children), column.clone());
+            assert_eq!(operator.rough_check_pack(0, &meta), expected);
+        }
+        let unsigned = column_info(true);
+        assert_unsupported_scan(
+            function(
+                ScalarFuncSig::GtInt,
+                vec![
+                    column_expr(encode_i64(0)),
+                    literal(ExprType::Int64, encode_i64(-1)),
+                ],
+            ),
+            &unsigned,
+            &indexed_table(unsigned.clone()),
+        );
     }
 }

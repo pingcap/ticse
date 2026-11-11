@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 //! Utilities for handling TiDB (not SST) table IDs.
 
 use std::{collections::HashSet, ops::Deref};
@@ -280,6 +292,66 @@ mod tests {
             bound_1_2,
             bound_1_2,
         ));
+    }
+
+    // Adjacent regions may carry incompatible metadata after an interrupted
+    // upgrade or restore. They must not be treated as merge-compatible.
+    #[test]
+    fn test_has_consistent_tracked_fts_indexes_rejects_mixed_field_layout() {
+        use kvenginepb::fts::{FtsFieldLayout, FullTextIndexFieldDef};
+
+        use crate::table::fts::new_tracked_index_meta;
+
+        let t1 = hex::decode("748000000000000001").unwrap();
+        let t3 = hex::decode("748000000000000003").unwrap();
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(&t1),
+            InnerKey::from_inner_buf(&t3),
+            true,
+        );
+
+        let legacy = new_legacy_tracked_index_meta(1, 7);
+        // Same index id, only the layout flag differs (single-column STANDARD).
+        let mut legacy_flag_only = legacy.clone();
+        legacy_flag_only.set_field_layout(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString);
+
+        let mut source: TrackedFtsIndexMap = HashMap::new();
+        source.entry(1).or_default().insert(7, legacy.clone());
+        let mut target_flag_only: TrackedFtsIndexMap = HashMap::new();
+        target_flag_only
+            .entry(1)
+            .or_default()
+            .insert(7, legacy_flag_only);
+        assert!(
+            !has_consistent_tracked_fts_indexes(&source, &target_flag_only, bound, bound),
+            "same index_id with LegacyBody vs ordinal-string must block merge"
+        );
+
+        // Multi-column: legacy tracking truncates to the first field; ordinal keeps
+        // all.
+        let mut field_a = FullTextIndexFieldDef::new();
+        field_a.set_col_id(101);
+        let mut field_b = FullTextIndexFieldDef::new();
+        field_b.set_col_id(202);
+        let ordinal_multi = new_tracked_index_meta(
+            1,
+            7,
+            vec![field_a, field_b],
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        let mut target_multi: TrackedFtsIndexMap = HashMap::new();
+        target_multi.entry(1).or_default().insert(7, ordinal_multi);
+        assert!(
+            !has_consistent_tracked_fts_indexes(&source, &target_multi, bound, bound),
+            "legacy single-field vs ordinal multi-field meta must block merge"
+        );
+
+        let mut aligned: TrackedFtsIndexMap = HashMap::new();
+        aligned.entry(1).or_default().insert(7, legacy);
+        assert!(
+            has_consistent_tracked_fts_indexes(&aligned, &aligned, bound, bound),
+            "identical layout on both sides remains merge-compatible"
+        );
     }
 
     #[test]

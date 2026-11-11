@@ -19,11 +19,22 @@ pub use txn_types::{
     Value, Write, WriteRef, WriteType,
 };
 
+pub(crate) use self::txn::SharedLockMutation;
 pub use self::{
     metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM},
     reader::*,
-    txn::{GcInfo, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock},
+    txn::{GcInfo, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock, SharedLockUpgradeHint},
 };
+
+/// Identifies why a shared-lock wrapper must enter shrink-only mode.
+#[derive(Clone, Copy, Debug)]
+pub enum SharedLocksShrinkReason {
+    /// An exclusive requester that doesn't hold a lock in this wrapper.
+    NonHolderExclusive,
+
+    /// A shared-lock holder upgrading while other holders remain.
+    MultiHolderUpgrade,
+}
 
 #[derive(Debug, Error)]
 pub enum ErrorInner {
@@ -108,6 +119,23 @@ pub enum ErrorInner {
         wait_chain: Vec<kvproto::deadlock::WaitForEntry>,
     },
 
+    #[error(
+        "lock upgrade conflict, start_ts:{}, owner_start_ts:{}, key:{}, reason:{:?}",
+        .start_ts, .owner_start_ts, log_wrappers::Value::key(.key), .reason
+    )]
+    LockUpgradeConflict {
+        start_ts: TimeStamp,
+        owner_start_ts: TimeStamp,
+        key: Vec<u8>,
+        reason: kvrpcpb::LockUpgradeConflictReason,
+    },
+
+    #[error(
+        "shared lock lost during upgrade, start_ts:{}, key:{}",
+        .start_ts, log_wrappers::Value::key(.key)
+    )]
+    SharedLockLost { start_ts: TimeStamp, key: Vec<u8> },
+
     #[error("key {} already exists", log_wrappers::Value::key(.key))]
     AlreadyExist { key: Vec<u8> },
 
@@ -167,10 +195,18 @@ pub enum ErrorInner {
 
     #[error("{0}")]
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
-    #[error("key is locked by shared locks without shrink-only flag: {0:?}")]
-    NotInShrinkMode(SharedLocks),
+    #[error(
+        "shared locks need to enter shrink-only mode, reason: {reason:?}, \
+         locks: {shared_locks:?}"
+    )]
+    SharedLocksNeedShrink {
+        shared_locks: SharedLocks,
+        reason: SharedLocksShrinkReason,
+    },
     #[error("check_txn_status sent to secondary lock, current lock: {0:?}")]
     PrimaryMismatch(kvproto::kvrpcpb::LockInfo),
+    #[error("{0:?}")]
+    IncompatibleRequest(crate::storage::txn_protocol::IncompatibleRequest),
     #[error("{0:?}")]
     Other(#[from] Box<dyn error::Error + Sync + Send>),
 }
@@ -233,6 +269,21 @@ impl ErrorInner {
                 lock_key: lock_key.to_owned(),
                 deadlock_key_hash: *deadlock_key_hash,
                 wait_chain: wait_chain.clone(),
+            }),
+            ErrorInner::LockUpgradeConflict {
+                start_ts,
+                owner_start_ts,
+                key,
+                reason,
+            } => Some(ErrorInner::LockUpgradeConflict {
+                start_ts: *start_ts,
+                owner_start_ts: *owner_start_ts,
+                key: key.to_owned(),
+                reason: reason.to_owned(),
+            }),
+            ErrorInner::SharedLockLost { start_ts, key } => Some(ErrorInner::SharedLockLost {
+                start_ts: *start_ts,
+                key: key.to_owned(),
             }),
             ErrorInner::AlreadyExist { key } => Some(ErrorInner::AlreadyExist { key: key.clone() }),
             ErrorInner::DefaultNotFound { key } => Some(ErrorInner::DefaultNotFound {
@@ -300,10 +351,17 @@ impl ErrorInner {
                 })
             }
             ErrorInner::InvalidMaxTsUpdate(e) => Some(ErrorInner::InvalidMaxTsUpdate(e.clone())),
-            ErrorInner::NotInShrinkMode(shared_locks) => {
-                Some(ErrorInner::NotInShrinkMode(shared_locks.clone()))
-            }
+            ErrorInner::SharedLocksNeedShrink {
+                shared_locks,
+                reason,
+            } => Some(ErrorInner::SharedLocksNeedShrink {
+                shared_locks: shared_locks.clone(),
+                reason: *reason,
+            }),
             ErrorInner::PrimaryMismatch(l) => Some(ErrorInner::PrimaryMismatch(l.clone())),
+            ErrorInner::IncompatibleRequest(err) => {
+                Some(ErrorInner::IncompatibleRequest(err.clone()))
+            }
             ErrorInner::Io(_) | ErrorInner::Other(_) => None,
         }
     }
@@ -405,6 +463,8 @@ impl ErrorCodeExt for Error {
             ErrorInner::LockTypeNotMatch { .. } => error_code::storage::LOCK_TYPE_NOT_MATCH,
             ErrorInner::WriteConflict { .. } => error_code::storage::WRITE_CONFLICT,
             ErrorInner::Deadlock { .. } => error_code::storage::DEADLOCK,
+            ErrorInner::LockUpgradeConflict { .. } => error_code::storage::LOCK_UPGRADE_CONFLICT,
+            ErrorInner::SharedLockLost { .. } => error_code::storage::SHARED_LOCK_LOST,
             ErrorInner::AlreadyExist { .. } => error_code::storage::ALREADY_EXIST,
             ErrorInner::DefaultNotFound { .. } => error_code::storage::DEFAULT_NOT_FOUND,
             ErrorInner::CommitTsExpired { .. } => error_code::storage::COMMIT_TS_EXPIRED,
@@ -416,8 +476,9 @@ impl ErrorCodeExt for Error {
             ErrorInner::AssertionFailed { .. } => error_code::storage::ASSERTION_FAILED,
             ErrorInner::LockIfExistsFailed { .. } => error_code::storage::LOCK_IF_EXISTS_FAILED,
             ErrorInner::InvalidMaxTsUpdate(_) => error_code::storage::INVALID_MAX_TS_UPDATE,
-            ErrorInner::NotInShrinkMode(_) => error_code::storage::UNKNOWN,
+            ErrorInner::SharedLocksNeedShrink { .. } => error_code::storage::UNKNOWN,
             ErrorInner::PrimaryMismatch(_) => error_code::storage::PRIMARY_MISMATCH,
+            ErrorInner::IncompatibleRequest(_) => error_code::storage::TXN_PROTOCOL_INCOMPATIBLE,
             ErrorInner::Other(_) => error_code::storage::UNKNOWN,
         }
     }
@@ -447,8 +508,6 @@ pub fn default_not_found_error(key: Vec<u8>, hint: &str) -> Error {
 }
 
 pub mod tests {
-    use std::borrow::Cow;
-
     use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::Context;
     use txn_types::Key;
@@ -530,11 +589,13 @@ pub mod tests {
         ts: TimeStamp,
     ) -> Result<()> {
         if let Some(lock) = reader.load_lock(key)? {
-            if let Err(e) = txn_types::check_ts_conflict(
-                Cow::Owned(lock),
+            if let Err(e) = txn_types::check_lock_for_read(
+                lock.into(),
                 key,
                 ts,
                 &Default::default(),
+                &Default::default(),
+                false,
                 IsolationLevel::Si,
             ) {
                 return Err(e.into());

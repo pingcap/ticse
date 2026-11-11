@@ -15,7 +15,7 @@ use fail::fail_point;
 use futures::channel::oneshot::{self, Canceled};
 use prometheus::{IntCounter, IntGauge};
 use tracker::TrackedFuture;
-use yatp::task::future;
+use yatp::{queue::Extras, task::future};
 
 pub type ThreadPool = yatp::ThreadPool<future::TaskCell>;
 
@@ -82,7 +82,16 @@ impl FuturePool {
     where
         F: Future + Send + 'static,
     {
-        self.inner.spawn(TrackedFuture::new(future))
+        self.inner.spawn(TrackedFuture::new(future), None)
+    }
+
+    /// Spawns a task with explicit queue metadata, preserving the pool's task
+    /// tracking, admission and task-local initialization.
+    pub fn spawn_with_extras<F>(&self, future: F, extras: Extras) -> Result<(), Full>
+    where
+        F: Future + Send + 'static,
+    {
+        self.inner.spawn(TrackedFuture::new(future), Some(extras))
     }
 
     pub fn spawn_untracked<F>(&self, future: F) -> Result<(), Full>
@@ -90,6 +99,16 @@ impl FuturePool {
         F: Future<Output = ()> + Send + 'static,
     {
         self.inner.spawn_untracked(future)
+    }
+
+    /// Spawns a future with the same admission gating and task metrics as
+    /// [`FuturePool::spawn`], but without capturing the current request
+    /// tracker.
+    pub fn spawn_gated_untracked<F>(&self, future: F) -> Result<(), Full>
+    where
+        F: Future + Send + 'static,
+    {
+        self.inner.spawn(TrackedFuture::new_untracked(future), None)
     }
 
     /// Spawns a future in the pool and returns a handle to the result of the
@@ -160,7 +179,7 @@ impl PoolInner {
         }
     }
 
-    fn spawn<F>(&self, future: F) -> Result<(), Full>
+    fn spawn<F>(&self, future: F, extras: Option<Extras>) -> Result<(), Full>
     where
         F: Future + Send + 'static,
     {
@@ -171,11 +190,15 @@ impl PoolInner {
 
         metrics_running_task_count.inc();
 
-        self.pool.spawn(async move {
+        let future = async move {
             let _ = crate::init_task_local(future).await;
             metrics_handled_task_count.inc();
             metrics_running_task_count.dec();
-        });
+        };
+        match extras {
+            Some(extras) => self.pool.spawn(future::TaskCell::new(future, extras)),
+            None => self.pool.spawn(future),
+        }
         Ok(())
     }
 
@@ -243,6 +266,11 @@ mod tests {
     };
 
     use futures::executor::block_on;
+    use trace_event::types::TraceContext;
+    use tracker::{
+        GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN, RequestInfo, Tracker, get_tls_trace_ctx,
+        get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
+    };
 
     use super::{
         super::{DefaultTicker, PoolTicker, TICK_INTERVAL, YatpPoolBuilder as Builder},
@@ -311,6 +339,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second_region, 0);
+    }
+
+    #[test]
+    fn test_gated_untracked_scopes_tls_between_tasks() {
+        let pool = Builder::new(DefaultTicker)
+            .thread_count(1, 1, 1)
+            .build_future_pool();
+        let inner_tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::default()));
+        let inner_trace_ctx = TraceContext::from_proto(b"inner", 1);
+        let default_trace_ctx = TraceContext::default();
+        assert_ne!(inner_trace_ctx.trace_id, default_trace_ctx.trace_id);
+
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let task_default_trace_ctx = default_trace_ctx.clone();
+        pool.spawn_gated_untracked(async move {
+            assert_eq!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
+            let trace_ctx = get_tls_trace_ctx();
+            assert_eq!(trace_ctx.trace_id, task_default_trace_ctx.trace_id);
+            set_tls_tracker_token(inner_tracker);
+            set_tls_trace_ctx(inner_trace_ctx);
+            finished_tx.send(()).unwrap();
+        })
+        .unwrap();
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first untracked task did not finish");
+
+        let (observed_tx, observed_rx) = mpsc::channel();
+        pool.spawn_gated_untracked(async move {
+            observed_tx
+                .send((get_tls_tracker_token(), get_tls_trace_ctx()))
+                .unwrap();
+        })
+        .unwrap();
+        let (observed_tracker, observed_trace_ctx) = observed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second untracked task did not finish");
+        assert_eq!(observed_tracker, INVALID_TRACKER_TOKEN);
+        assert_eq!(observed_trace_ctx.trace_id, default_trace_ctx.trace_id);
+        assert_eq!(
+            observed_trace_ctx.control_flags(),
+            default_trace_ctx.control_flags()
+        );
+
+        GLOBAL_TRACKERS.remove(inner_tracker);
     }
 
     #[test]

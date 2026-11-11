@@ -40,6 +40,22 @@ pub enum ConfigError {
     FileSystem(String),
 }
 
+const SIDECAR_RESERVED_CPU_CORES: f64 = 1.0;
+
+/// Maps TiKV's sidecar-reduced CPU quota to a nominal CPU sizing tier.
+///
+/// TiDB X reserves one CPU core for sidecars. Configuration defaults use the
+/// original machine-size tiers, so this restores that core before applying
+/// floor division. This helper is for sizing defaults, not CPU accounting.
+///
+/// # Panics
+///
+/// Panics if `cores_per_tier` is zero.
+pub fn cpu_tier_for_default_config(cpu_quota: f64, cores_per_tier: usize) -> usize {
+    assert!(cores_per_tier > 0);
+    ((cpu_quota + SIDECAR_RESERVED_CPU_CORES) / cores_per_tier as f64).floor() as usize
+}
+
 const UNIT: u64 = 1;
 
 const BINARY_DATA_MAGNITUDE: u64 = 1024;
@@ -427,7 +443,7 @@ impl From<f64> for AbsoluteOrPercentSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Default)]
 pub struct ReadableDuration(pub Duration);
 
 impl Add for ReadableDuration {
@@ -1353,7 +1369,7 @@ use crate::sys::disk::{get_capacity, get_disks_stats};
 /// TomlLine use to parse one line content of a toml file
 #[derive(Debug)]
 enum TomlLine {
-    // the `Keys` from "[`Keys`]"
+    // the `Keys` from "[`Keys`]" or "[[`Keys`]]"
     Table(String),
     // the `Keys` from "`Keys` = value"
     KvPair(String),
@@ -1377,8 +1393,13 @@ impl TomlLine {
 
     fn parse(s: &str) -> TomlLine {
         let s = s.trim();
-        // try to parse table from format of "[`Keys`]"
-        if let Some(k) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        // Table and array-of-tables headers both establish section boundaries.
+        let header = s.split('#').next().unwrap().trim_end();
+        let key = header
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+            .or_else(|| header.strip_prefix('[').and_then(|s| s.strip_suffix(']')));
+        if let Some(k) = key {
             return match TomlLine::parse_key(k) {
                 Some(k) => TomlLine::Table(k),
                 None => TomlLine::Unknown,
@@ -1771,6 +1792,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_cpu_tier_for_default_config() {
+        assert_eq!(cpu_tier_for_default_config(3.0, 4), 1);
+        assert_eq!(cpu_tier_for_default_config(7.0, 8), 1);
+        assert_eq!(cpu_tier_for_default_config(15.0, 8), 2);
+        assert_eq!(cpu_tier_for_default_config(31.0, 8), 4);
+
+        // Fractional quotas do not advance to the next nominal tier.
+        assert_eq!(cpu_tier_for_default_config(8.1, 8), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cores_per_tier > 0")]
+    fn test_cpu_tier_for_default_config_rejects_zero_tier_size() {
+        cpu_tier_for_default_config(7.0, 0);
+    }
+
+    #[test]
     fn test_readable_size() {
         let s = ReadableSize::kb(2);
         assert_eq!(s.0, 2048);
@@ -2011,7 +2049,7 @@ mod tests {
             .prefix("test-canonicalize")
             .tempdir()
             .unwrap();
-        let tmp_dir = tmp.path();
+        let tmp_dir = tmp.path().canonicalize().unwrap();
 
         let res_path1 = canonicalize_sub_path(tmp_dir.to_str().unwrap(), "test1.dump").unwrap();
         assert!(!Path::new(&res_path1).exists());
@@ -2292,6 +2330,36 @@ yyy = 100
 
 "#;
         assert_eq!(expect.as_bytes(), t.finish().as_slice());
+    }
+
+    #[test]
+    fn test_toml_writer_preserves_array_of_tables_boundaries() {
+        for header in [
+            "[[security.trusted-kms-endpoints]]",
+            "[[ security . trusted-kms-endpoints ]] # local targets",
+        ] {
+            let src = format!(
+                "[server] # server settings\n{header}\nendpoint = \"first\"\n\
+                 [[security.trusted-kms-endpoints]]\nendpoint = \"second\"\n[storage]\n"
+            );
+            let change = HashMap::from([
+                ("server.limit".to_owned(), "16".to_owned()),
+                ("storage.limit".to_owned(), "8".to_owned()),
+            ]);
+            let mut writer = TomlWriter::new();
+            writer.write_change(src, change);
+            let output = String::from_utf8(writer.finish()).unwrap();
+            assert!(output.contains(header));
+            let parsed: toml::Value = toml::from_str(&output).unwrap();
+            assert_eq!(parsed["server"]["limit"].as_integer(), Some(16));
+            assert_eq!(parsed["storage"]["limit"].as_integer(), Some(8));
+            let targets = parsed["security"]["trusted-kms-endpoints"]
+                .as_array()
+                .unwrap();
+            assert_eq!(targets.len(), 2);
+            assert_eq!(targets[0]["endpoint"].as_str(), Some("first"));
+            assert_eq!(targets[1]["endpoint"].as_str(), Some("second"));
+        }
     }
 
     #[test]

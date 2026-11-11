@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{HashMap, hash_map::Entry::Vacant},
@@ -8,6 +20,7 @@ use std::{
 
 use cloud_server::modifies_to_requests;
 use dashmap::DashMap;
+use file_system::IoType;
 use kvengine::{Shard, UserMeta};
 use kvproto::kvrpcpb;
 use tikv::storage::{
@@ -681,8 +694,12 @@ impl TxnStatus {
             let mut snap = shard.try_new_snap_access()?;
             if snap.has_unloaded_tables() {
                 let guard = self.apply_locks.lock(shard_id).await;
-                self.en
-                    .load_unloaded_tables(snap.get_id(), snap.get_version(), false)?;
+                self.en.load_unloaded_tables(
+                    snap.get_id(),
+                    snap.get_version(),
+                    false,
+                    IoType::Import,
+                )?;
                 drop(guard);
                 shard = self
                     .en

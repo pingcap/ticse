@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{any::Any, fmt, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
@@ -451,6 +463,11 @@ fn convert_lock_info(mut lock: kvrpcpb::LockInfo) -> ProtoLockInfo {
         min_commit_ts: lock.get_min_commit_ts(),
         secondaries: lock.take_secondaries().into_iter().collect(),
         duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
+        shared_lock_infos: lock
+            .take_shared_lock_infos()
+            .into_iter()
+            .map(convert_lock_info)
+            .collect(),
         is_txn_file: lock.get_is_txn_file(),
     }
 }
@@ -529,6 +546,23 @@ mod tests {
             region_id,
             locks: vec![lock],
         }
+    }
+
+    #[test]
+    fn test_convert_lock_info_preserves_shared_lock_holders() {
+        let mut holder = kvrpcpb::LockInfo::default();
+        holder.set_primary_lock(b"primary".to_vec());
+        holder.set_key(b"key".to_vec());
+        holder.set_lock_version(42);
+
+        let mut wrapper = kvrpcpb::LockInfo::default();
+        wrapper.mut_shared_lock_infos().push(holder);
+
+        let converted = convert_lock_info(wrapper);
+        assert_eq!(converted.shared_lock_infos.len(), 1);
+        assert_eq!(converted.shared_lock_infos[0].primary_lock, b"primary");
+        assert_eq!(converted.shared_lock_infos[0].key, b"key");
+        assert_eq!(converted.shared_lock_infos[0].lock_version, 42);
     }
 
     fn build_runner(

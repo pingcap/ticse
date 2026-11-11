@@ -77,13 +77,15 @@ impl RaftLogOp {
     }
 }
 
-// VecDeque is a ringbuffer which leaves one space empty, so that the capacity
-// is (n + 1).next_power_of_two() - 1 which means 256 corresponds to 511.
 pub(crate) const RAFT_LOG_BLOCK_CAP: usize = 255;
 
-/// `RaftLogBlock` contains fixed count raft logs.
+/// `RaftLogBlock` contains at most `RAFT_LOG_BLOCK_CAP` raft logs.
 /// It's the building block of `RaftLogs`. Caller should make sure index is in
 /// the range.
+///
+/// The capacity grows on demand instead of being preallocated, because most
+/// peers of a store with many small keyspaces only keep a few logs, and a
+/// preallocated block costs about 12KiB per peer.
 #[derive(Clone, Debug)]
 pub struct RaftLogBlock {
     logs: VecDeque<RaftLogOp>,
@@ -99,9 +101,13 @@ impl Default for RaftLogBlock {
 impl RaftLogBlock {
     fn new() -> Self {
         Self {
-            logs: VecDeque::with_capacity(RAFT_LOG_BLOCK_CAP),
+            logs: VecDeque::new(),
             size: 0,
         }
+    }
+
+    fn is_full(&self) -> bool {
+        self.logs.len() >= RAFT_LOG_BLOCK_CAP
     }
 
     pub(crate) fn first_index(&self) -> u64 {
@@ -126,6 +132,11 @@ impl RaftLogBlock {
             truncated_block.append(self.logs.pop_front().unwrap());
         }
         self.size -= truncated_block.size;
+        // The remaining block can be the only block of an idle peer for a long
+        // time, so release the capacity of the truncated logs.
+        if self.logs.len() * 4 <= self.logs.capacity() {
+            self.logs.shrink_to_fit();
+        }
         truncated_block
     }
 
@@ -224,7 +235,7 @@ impl RaftLogs {
                 self.blocks.push_back(RaftLogBlock::new());
             }
             Some(back) => {
-                if back.logs.len() == back.logs.capacity() {
+                if back.is_full() {
                     self.blocks.push_back(RaftLogBlock::new());
                 }
             }
@@ -388,7 +399,7 @@ mod tests {
     #[test]
     fn test_raft_log_block() {
         let mut block = RaftLogBlock::new();
-        assert_eq!(block.logs.capacity(), 255);
+        assert_eq!(block.logs.capacity(), 0);
 
         let mut logs = vec![];
         for i in 1..=5 {
@@ -403,8 +414,11 @@ mod tests {
         for log in &logs {
             assert_eq!(block.get(log.index), log);
         }
+        let capacity = block.logs.capacity();
 
         let truncated = block.truncate_left(3);
+        // The capacity of truncated logs is released.
+        assert!(block.logs.capacity() < capacity);
         assert_eq!(truncated.first_index(), 1);
         assert_eq!(truncated.last_index(), 3);
         assert_eq!(truncated.size, 12);

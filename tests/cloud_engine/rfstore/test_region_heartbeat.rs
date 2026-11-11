@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{Arc, mpsc},
@@ -140,10 +152,22 @@ fn test_region_heartbeat_timestamp() {
     let mut cluster = new_node_cluster(0, 3);
     cluster.run();
 
+    // Wait for the initial heartbeat so leader election and the raft workers
+    // are ready before leader-status requests start.
+    let mut reported_ts = PdInstant::zero();
+    for _ in 0..100 {
+        if let Some(ts) = cluster.pd_client.get_region_last_report_ts(1) {
+            if ts != PdInstant::zero() {
+                reported_ts = ts;
+                break;
+            }
+        }
+        sleep_ms(100);
+    }
+    assert_ne!(reported_ts, PdInstant::zero());
+
     // transfer leader to (2, 2) first to make address resolve happen early.
     cluster.must_transfer_leader(1, new_peer(2, 2));
-    let reported_ts = cluster.pd_client.get_region_last_report_ts(1).unwrap();
-    assert_ne!(reported_ts, PdInstant::zero());
 
     sleep(Duration::from_millis(1000));
     cluster.must_transfer_leader(1, new_peer(1, 1));

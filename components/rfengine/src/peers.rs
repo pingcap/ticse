@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -531,24 +543,6 @@ impl RaftPeers {
         let mut region_state = raft_serverpb::RegionLocalState::new();
         region_state.merge_from_bytes(&region_state_val).unwrap();
         Some(region_state)
-    }
-
-    pub fn clone_keyspace(&self, keyspace_id: u32) -> RaftPeers {
-        // This clone_keyspace is invoked by the native br rfengine cache. Since
-        // rfengine compaction is disabled and rlog files do not change, multiple cloned
-        // keyspace rfengines can safely share the same rlog file files.
-        let new_peers = RaftPeers::new(self.dir.clone(), self.peer_rlog_files.clone());
-        let new_peers_guard = new_peers.peers.pin();
-        let peers = self.peers.pin();
-        for (&peer_id, peer_data) in peers.iter() {
-            let peer_data = peer_data.read().unwrap();
-            if peer_data.keyspace_id != keyspace_id {
-                continue;
-            }
-            new_peers_guard.insert(peer_id, RwLock::new(peer_data.clone()));
-        }
-        drop(new_peers_guard);
-        new_peers
     }
 }
 

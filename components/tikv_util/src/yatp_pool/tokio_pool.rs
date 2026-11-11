@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     future::Future,
@@ -19,10 +31,7 @@ type BeforePause = Arc<dyn Fn() + Send + Sync>;
 struct ThreadPauser(Arc<(Mutex<bool>, Condvar)>);
 
 impl ThreadPauser {
-    fn pause(
-        &self,
-        before_pause: Option<BeforePause>,
-    ) -> impl Future<Output = ()> + Send + Sync + 'static {
+    fn pause(&self, before_pause: BeforePause) -> impl Future<Output = ()> + Send + Sync + 'static {
         {
             let mut paused = self.0.0.lock().unwrap();
             assert_eq!(*paused, false);
@@ -31,9 +40,7 @@ impl ThreadPauser {
 
         let pair = self.0.clone();
         async move {
-            if let Some(before_pause) = before_pause {
-                before_pause();
-            }
+            before_pause();
             let (lock, cvar) = &*pair;
             let mut is_paused = lock.lock().unwrap();
             while *is_paused {
@@ -56,17 +63,13 @@ pub struct ScalableTokioRuntime {
     // we use Mutex to ensure the thread pool scaling is always running sequentially.
     active_thread_count: Arc<Mutex<usize>>,
     thread_pausers: Arc<[ThreadPauser]>,
-    before_pause: Option<BeforePause>,
+    before_pause: BeforePause,
 }
 
 impl ScalableTokioRuntime {
-    pub fn new(runtime: Runtime, max_thread_count: usize, active_thread_count: usize) -> Self {
-        Self::new_inner(runtime, max_thread_count, active_thread_count, None)
-    }
-
     /// Builds a scalable Tokio runtime with a hook invoked by a worker thread
     /// before a scale-down pauser blocks that worker.
-    pub fn new_with_before_pause<F>(
+    pub fn new<F>(
         runtime: Runtime,
         max_thread_count: usize,
         active_thread_count: usize,
@@ -75,20 +78,7 @@ impl ScalableTokioRuntime {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        Self::new_inner(
-            runtime,
-            max_thread_count,
-            active_thread_count,
-            Some(Arc::new(before_pause)),
-        )
-    }
-
-    fn new_inner(
-        runtime: Runtime,
-        max_thread_count: usize,
-        active_thread_count: usize,
-        before_pause: Option<BeforePause>,
-    ) -> Self {
+        let before_pause: BeforePause = Arc::new(before_pause);
         assert!(active_thread_count > 0 && active_thread_count <= max_thread_count);
         let mut thread_pausers = Vec::with_capacity(max_thread_count);
         for _i in 0..max_thread_count {
@@ -140,7 +130,7 @@ pub struct ScalableTokioHandle {
     handle: Handle,
     active_thread_count: Arc<Mutex<usize>>,
     thread_pausers: Arc<[ThreadPauser]>,
-    before_pause: Option<BeforePause>,
+    before_pause: BeforePause,
 }
 
 impl ScalableTokioHandle {
@@ -202,25 +192,34 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let runtime = ScalableTokioRuntime::new(raw_runtime, TEST_THREAD_COUNT, 2);
+        let (paused_tx, paused_rx) = crate::mpsc::unbounded();
+        let runtime = ScalableTokioRuntime::new(raw_runtime, TEST_THREAD_COUNT, 2, move || {
+            paused_tx.send(()).unwrap()
+        });
         let handle = runtime.handle().unwrap();
+        for _ in 2..TEST_THREAD_COUNT {
+            paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
 
         fn check_pool_size(handle: &ScalableTokioHandle, pool_size: usize) {
-            // first spawn a simple task to ensure the thread pool can handle tasks.
-            let (tx, rx) = crate::mpsc::bounded(1);
-            handle.spawn(async move {
-                tx.send(()).unwrap();
-            });
-            rx.recv_timeout(Duration::from_millis(500)).unwrap();
-
-            // spawn N-1 blocking tasks to hold all running threads
+            // Wait for every blocking task to occupy a worker before submitting
+            // the probe; Tokio does not guarantee execution in submission order.
+            let (started_tx, started_rx) = crate::mpsc::bounded(pool_size);
+            let (finished_tx, finished_rx) = crate::mpsc::bounded(pool_size);
             let mut senders = vec![];
             for _i in 0..pool_size {
                 let (tx, rx) = crate::mpsc::bounded(1);
+                let started_tx = started_tx.clone();
+                let finished_tx = finished_tx.clone();
                 handle.spawn(async move {
-                    rx.recv().unwrap();
+                    started_tx.send(()).unwrap();
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    finished_tx.send(()).unwrap();
                 });
                 senders.push(tx);
+            }
+            for _ in 0..pool_size {
+                started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             }
 
             // spawn another task, it should be block due to no available running threads.
@@ -228,22 +227,32 @@ mod tests {
             handle.spawn(async move {
                 tx.send(()).unwrap();
             });
-            rx.recv_timeout(Duration::from_millis(500)).unwrap_err();
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(500)),
+                Err(crossbeam::channel::RecvTimeoutError::Timeout)
+            );
             // release a blocking tasks.
             senders[0].send(()).unwrap();
             // the test task should execute now.
-            rx.recv_timeout(Duration::from_millis(500)).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
             // clean up.
             for i in 1..pool_size {
                 senders[i].send(()).unwrap();
+            }
+            for _ in 0..pool_size {
+                finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             }
         }
 
         check_pool_size(&handle, 2);
 
         for size in [4, 1, 2, 3, 4, 2, 1] {
+            let previous_size = handle.get_pool_size();
             handle.scale_pool_size(size);
+            for _ in size..previous_size {
+                paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
             check_pool_size(&handle, size);
         }
     }
@@ -257,17 +266,13 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let runtime = ScalableTokioRuntime::new_with_before_pause(
-            raw_runtime,
-            TEST_THREAD_COUNT,
-            TEST_THREAD_COUNT,
-            {
+        let runtime =
+            ScalableTokioRuntime::new(raw_runtime, TEST_THREAD_COUNT, TEST_THREAD_COUNT, {
                 let before_pause_count = before_pause_count.clone();
                 move || {
                     before_pause_count.fetch_add(1, Ordering::SeqCst);
                 }
-            },
-        );
+            });
         let handle = runtime.handle().unwrap();
 
         handle.scale_pool_size(1);

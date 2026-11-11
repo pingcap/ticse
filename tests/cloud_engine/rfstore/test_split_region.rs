@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{Arc, mpsc::channel},
@@ -93,23 +105,22 @@ fn test_server_split_region_twice() {
     let region2 = pd_client.get_region(right_key).unwrap();
     assert_eq!(region.get_id(), region2.get_id());
 
-    let key = split_key.clone();
-    let (tx, rx) = channel();
-    let c = Box::new(move |write_resp: WriteResponse| {
-        let mut resp = write_resp.response;
-        let admin_resp = resp.mut_admin_response();
-        let split_resp = admin_resp.mut_splits();
-        let mut regions: Vec<_> = split_resp.take_regions().into();
-        let mut d = regions.drain(..);
-        let (left, right) = (d.next().unwrap(), d.next().unwrap());
-        assert_eq!(left.get_end_key(), key.as_slice());
-        assert_eq!(region2.get_start_key(), left.get_start_key());
-        assert_eq!(left.get_end_key(), right.get_start_key());
-        assert_eq!(region2.get_end_key(), right.get_end_key());
-        tx.send(right).unwrap();
-    });
-    cluster.split_region(&region, &split_key, Callback::write(c));
-    let region3 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The server rejects a split until the cloud shard's initial flush finishes.
+    let leader = cluster.leader_of_region(region.get_id()).unwrap();
+    must_get_equal(
+        &cluster.get_engine(leader.get_store_id()),
+        region.id,
+        left_key,
+        b"v1",
+    );
+
+    cluster.must_split(&region, &split_key);
+    let left = pd_client.get_region(left_key).unwrap();
+    let region3 = pd_client.get_region(right_key).unwrap();
+    assert_eq!(left.get_end_key(), split_key.as_slice());
+    assert_eq!(region2.get_start_key(), left.get_start_key());
+    assert_eq!(left.get_end_key(), region3.get_start_key());
+    assert_eq!(region2.get_end_key(), region3.get_end_key());
 
     cluster.must_put(&split_key, b"v2");
 
@@ -392,7 +403,6 @@ fn test_apply_new_version_snapshot() {
 
     cluster.clear_send_filters();
 
-    sleep_ms(3000);
     // node 3 must have k1, k2.
     let left = pd_client.get_region(b"k1").unwrap();
     must_get_equal(&engine3, left.id, b"k1", b"v1");

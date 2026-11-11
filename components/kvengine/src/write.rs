@@ -6,6 +6,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
 use cloud_encryption::encryption_state_from_meta_bytes;
+use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -16,6 +17,15 @@ use crate::{
     util::TxnFileRefPropertyHelper,
     *,
 };
+
+/// The order in which `Engine::write` applies a batch's CFs to the writable
+/// memtable, which snapshots share with apply.
+///
+/// A commit or rollback writes its WRITE_CF or EXTRA_CF record and removes the
+/// lock in the same batch. Removing the lock last guarantees that a reader that
+/// no longer sees the lock sees the record that resolved it.
+const MEM_TABLE_APPLY_CF_ORDER: [usize; NUM_CFS] = [WRITE_CF, EXTRA_CF, LOCK_CF];
+const _: () = assert!(MEM_TABLE_APPLY_CF_ORDER[NUM_CFS - 1] == LOCK_CF);
 
 // IMPORTANT: All fields MUST be reset.
 pub struct WriteBatch {
@@ -180,6 +190,11 @@ impl Engine {
             mem_table.set_force_switch();
         }
 
+        // This is the single transition from writable to immutable. Crossbeam
+        // flush iterators rely on the permanent seal to borrow version nodes;
+        // Arena treats it as a no-op.
+        mem_table.seal();
+
         #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {
             debug::trace_switch_mem_table(&shard, &mem_table, write_sequence);
@@ -246,7 +261,11 @@ impl Engine {
         let mut data = shard.get_data();
         let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
-        for cf in 0..NUM_CFS {
+        // Publish before modifying any CF. A reader that observes a removed
+        // lock must reject an older cached snapshot or cursor even while
+        // write_sequence still describes the preceding batch.
+        mem_tbl.begin_write(snap_version);
+        for cf in MEM_TABLE_APPLY_CF_ORDER {
             mem_tbl
                 .get_cf(cf)
                 .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
@@ -351,7 +370,9 @@ impl Engine {
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }
+        fail::fail_point!("kvengine_before_publish_write_sequence");
         store_u64(&shard.write_sequence, wb.sequence);
+        mem_tbl.finish_write(snap_version);
         let mut size = mem_tbl.size();
         let skip_list_entries = mem_tbl.skip_list_entries();
         if data.prepend_keyspace_id().is_some() {
@@ -391,7 +412,14 @@ impl Engine {
 
         let txn_file = wb.take_prepared_txn_file().unwrap_or_else(|| {
             self.txn_chunk_mgr
-                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_state)
+                .load_txn_file_from_ref(
+                    shard.id,
+                    shard.ver,
+                    &txn_file_ref,
+                    true,
+                    encryption_state,
+                    IoType::ForegroundWrite,
+                )
                 .unwrap()
         });
 
@@ -490,7 +518,7 @@ impl Engine {
         );
 
         if !shard.get_initial_flushed() {
-            self.load_unloaded_tables(shard.id, shard.ver, false)?;
+            self.load_unloaded_tables(shard.id, shard.ver, false, IoType::Import)?;
         }
         self.switch_mem_table(shard, snap_ver, false, write_seq);
         self.set_shard_active(shard.id, true);

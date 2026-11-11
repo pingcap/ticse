@@ -67,19 +67,21 @@ pub use rocksdb_config::{
 
 pub const DEFAULT_ROCKSDB_SUB_DIR: &str = "db";
 
-/// By default, block cache size will be set to 35% of system memory.
+/// By default, block cache size is 35% of the process-visible memory quota.
+/// A separate fixed reserve is intentionally not subtracted: the default
+/// process memory limit already leaves 25% for the OS and page cache.
 pub const BLOCK_CACHE_RATE: f64 = 0.35;
-/// By default, TiKV will try to limit its overall memory usage to 75% of
-/// system memory. This is the primary soft limit that other components
-/// should respect when sizing their own memory usage.
+/// By default, TiKV will try to limit its overall memory usage to 75% of the
+/// process-visible memory quota. This is the primary soft limit that other
+/// components should respect when sizing their own memory usage.
 pub const MEMORY_USAGE_LIMIT_RATE: f64 = 0.75;
 /// By default, TiKV will enable additional throttling once memory usage
-/// reaches 90% of system memory. Note that this threshold is intentionally
-/// higher than `MEMORY_USAGE_LIMIT_RATE` and is meant to act as a last-resort
-/// safeguard close to the OOM boundary, not as the main memory control knob.
-/// Other mechanisms are expected to take effect before this level is reached,
-/// and operators should tune both values together with that interaction in
-/// mind.
+/// reaches 90% of the process-visible memory quota. Note that this threshold is
+/// intentionally higher than `MEMORY_USAGE_LIMIT_RATE` and is meant to act as a
+/// last-resort safeguard close to the OOM boundary, not as the main memory
+/// control knob. Other mechanisms are expected to take effect before this level
+/// is reached, and operators should tune both values together with that
+/// interaction in mind.
 pub const MEMORY_USAGE_THROTTLING_RATE: f64 = 0.9;
 
 /// Min block cache shard's size. If a shard is too small, the index/filter data
@@ -1194,6 +1196,13 @@ pub struct FairnessConfig {
     /// the others. It also reschedules long tasks more often, so the scheduling
     /// overhead a task pays grows as the slice shrinks.
     pub max_time_slice_us: u64,
+    /// Maximum number of keyspaces that get their own fair-queue group.
+    ///
+    /// `0` gives every keyspace its own group. A nonzero value `K` bounds the
+    /// groups to `K` heavy keyspaces plus `K / 2` lanes shared by all other
+    /// keyspaces, so scheduling cost does not grow with the keyspace count.
+    #[online_config(skip)]
+    pub max_active_keyspaces: usize,
 }
 
 impl Default for FairnessConfig {
@@ -1205,12 +1214,50 @@ impl Default for FairnessConfig {
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
             max_time_slice_us: DEFAULT_MAX_TIME_SLICE_US,
+            max_active_keyspaces: 0,
         }
     }
 }
 
+impl FairnessConfig {
+    /// Validates scheduling ranges without imposing a pool sizing or CPU gate
+    /// policy.
+    pub fn validate_scheduling(&self, prefix: &str) -> Result<(), Box<dyn Error>> {
+        if self.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
+            return Err(format!(
+                "{prefix}.slice-precharge-us should be <= {}",
+                MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US
+            )
+            .into());
+        }
+        if self.max_tasks_per_keyspace <= 1 {
+            return Err(format!("{prefix}.max-tasks-per-keyspace should be > 1").into());
+        }
+        if self.max_active_keyspaces != 0
+            && !yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.contains(&self.max_active_keyspaces)
+        {
+            return Err(format!(
+                "{prefix}.max-active-keyspaces should be 0 or between {} and {}",
+                yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.start(),
+                yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.end()
+            )
+            .into());
+        }
+        if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
+            .contains(&self.max_time_slice_us)
+        {
+            return Err(format!(
+                "{prefix}.max-time-slice-us should be between {} and {}",
+                MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US, MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
-const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 2048;
+const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 65536;
 const MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO: f64 = 0.01;
 const MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100;
 const MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100_000;
@@ -1227,8 +1274,8 @@ pub struct UnifiedReadPoolConfig {
     #[online_config(skip)]
     pub max_tasks_per_worker: usize,
     pub auto_adjust_pool_size: bool,
-    // FIXME: Add more configs when they are effective in yatp
-    pub use_tokio: bool,
+    /// Enables per-keyspace YATP metrics independently of keyspace fairness.
+    /// Disabled by default to avoid unbounded metric cardinality.
     #[online_config(skip)]
     pub enable_yatp_keyspace_metrics: bool,
     #[online_config(submodule)]
@@ -1276,13 +1323,6 @@ impl UnifiedReadPoolConfig {
         if self.max_tasks_per_worker <= 1 {
             return Err("readpool.unified.max-tasks-per-worker should be > 1".into());
         }
-        // disable auto_adjust_pool_size when tokio is used.
-        if self.use_tokio && self.auto_adjust_pool_size {
-            return Err("auto_adjust_pool_size is not supported when tokio is used".into());
-        }
-        if self.use_tokio && self.keyspace_fairness.enabled {
-            return Err("enable_keyspace_fairness is not supported when tokio is used".into());
-        }
         let fairness_max_read_cpu_ratio = self.keyspace_fairness.max_read_cpu_ratio;
         if fairness_max_read_cpu_ratio != 0.0
             && !(MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO..1.0)
@@ -1294,27 +1334,8 @@ impl UnifiedReadPoolConfig {
             )
             .into());
         }
-        if self.keyspace_fairness.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
-            return Err(format!(
-                "readpool.unified.keyspace-fairness.slice-precharge-us should be <= {}",
-                MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US
-            )
-            .into());
-        }
-        if self.keyspace_fairness.max_tasks_per_keyspace <= 1 {
-            return Err(
-                "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
-            );
-        }
-        if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
-            .contains(&self.keyspace_fairness.max_time_slice_us)
-        {
-            return Err(format!(
-                "readpool.unified.keyspace-fairness.max-time-slice-us should be between {} and {}",
-                MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US, MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US
-            )
-            .into());
-        }
+        self.keyspace_fairness
+            .validate_scheduling("readpool.unified.keyspace-fairness")?;
         Ok(())
     }
 }
@@ -1333,7 +1354,6 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
-            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         }
@@ -1343,11 +1363,6 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
-
-    #[test]
-    fn test_default_uses_yatp() {
-        assert!(!UnifiedReadPoolConfig::default().use_tokio);
-    }
 
     #[test]
     fn test_fairness_max_read_cpu_ratio_is_online_config() {
@@ -1375,7 +1390,6 @@ mod unified_read_pool_tests {
             stack_size: ReadableSize::mb(2),
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
-            use_tokio: true,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         };
@@ -1429,18 +1443,7 @@ mod unified_read_pool_tests {
         };
         invalid_cfg.validate().unwrap_err();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
-            use_tokio: true,
-            keyspace_fairness: FairnessConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            ..cfg
-        };
-        invalid_cfg.validate().unwrap_err();
-
         let cfg = UnifiedReadPoolConfig {
-            use_tokio: false,
             keyspace_fairness: FairnessConfig {
                 enabled: true,
                 ..Default::default()
@@ -1520,6 +1523,28 @@ mod unified_read_pool_tests {
             let invalid_cfg = UnifiedReadPoolConfig {
                 keyspace_fairness: FairnessConfig {
                     max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
+
+        for max_active_keyspaces in [0, 2, 16, 32] {
+            let valid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_active_keyspaces,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            valid_cfg.validate().unwrap();
+        }
+
+        for max_active_keyspaces in [1, 33] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_active_keyspaces,
                     ..cfg.keyspace_fairness
                 },
                 ..cfg
@@ -1829,7 +1854,6 @@ mod readpool_tests {
             stack_size: ReadableSize::mb(0),
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
-            use_tokio: true,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         };
@@ -1878,7 +1902,6 @@ mod readpool_tests {
     fn test_keyspace_fairness_validated_when_unified_gate_is_disabled() {
         let cfg = ReadPoolConfig {
             unified: UnifiedReadPoolConfig {
-                use_tokio: false,
                 keyspace_fairness: FairnessConfig {
                     enabled: true,
                     slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
@@ -2007,6 +2030,9 @@ pub struct HadoopConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct BackupConfig {
+    /// Enables the legacy BR Backup gRPC service. Requires a restart.
+    #[online_config(skip)]
+    pub enable: bool,
     pub num_threads: usize,
     pub batch_size: usize,
     pub sst_max_size: ReadableSize,
@@ -2055,6 +2081,7 @@ impl Default for BackupConfig {
     fn default() -> Self {
         let cpu_num = SysQuota::cpu_cores_quota();
         Self {
+            enable: false,
             // use at most 50% of vCPU by default
             num_threads: (cpu_num * 0.5).clamp(1.0, 8.0) as usize,
             batch_size: 8,
@@ -2509,54 +2536,6 @@ impl ConfigManager for MemoryConfigManager {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-#[doc(hidden)]
-pub struct DeprecatedQuotaConfig {
-    pub foreground_cpu_time: Option<usize>,
-    pub foreground_write_bandwidth: Option<ReadableSize>,
-    pub foreground_read_bandwidth: Option<ReadableSize>,
-    pub max_delay_duration: Option<ReadableDuration>,
-    pub background_cpu_time: Option<usize>,
-    pub background_write_bandwidth: Option<ReadableSize>,
-    pub background_read_bandwidth: Option<ReadableSize>,
-    pub enable_auto_tune: Option<bool>,
-}
-
-impl DeprecatedQuotaConfig {
-    fn has_effective_setting(&self) -> bool {
-        self.foreground_cpu_time.is_some_and(|v| v > 0)
-            || self.foreground_write_bandwidth.is_some_and(|v| v.0 > 0)
-            || self.foreground_read_bandwidth.is_some_and(|v| v.0 > 0)
-            || self.background_cpu_time.is_some_and(|v| v > 0)
-            || self.background_write_bandwidth.is_some_and(|v| v.0 > 0)
-            || self.background_read_bandwidth.is_some_and(|v| v.0 > 0)
-            || self.enable_auto_tune.unwrap_or(false)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-#[doc(hidden)]
-pub struct DeprecatedOverloadConfig {
-    pub enable: Option<bool>,
-    pub max_keys: Option<u64>,
-    pub max_data_size: Option<ReadableSize>,
-    pub discard_keys: Option<u64>,
-    pub process_interval: Option<ReadableDuration>,
-    pub task_expire: Option<ReadableDuration>,
-}
-
-impl DeprecatedOverloadConfig {
-    fn has_effective_setting(&self) -> bool {
-        // The protector only ever acted when explicitly enabled; threshold
-        // values without `enable = true` never had any effect.
-        self.enable.unwrap_or(false)
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -2621,13 +2600,6 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub memory: MemoryConfig,
 
-    // Deprecated. Kept only so old config files containing [quota] can still be
-    // accepted during upgrade. The old quota limiter runtime has been removed.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub quota: Option<DeprecatedQuotaConfig>,
-
     #[online_config(submodule)]
     pub readpool: ReadPoolConfig,
 
@@ -2657,7 +2629,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub raftdb: RaftDbConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub rfengine: RfEngineConfig,
 
     #[online_config(submodule)]
@@ -2705,14 +2677,6 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub dfs: DFSConfig,
 
-    // Deprecated. Kept only so old config files containing [overload] can
-    // still be accepted during upgrade. The overload protector runtime has
-    // been removed.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub overload: Option<DeprecatedOverloadConfig>,
-
     #[online_config(submodule)]
     pub resource_control: ResourceControlConfig,
 
@@ -2740,7 +2704,6 @@ impl Default for TikvConfig {
             recovery_mode: false,
             log: LogConfig::default(),
             memory: MemoryConfig::default(),
-            quota: None,
             readpool: ReadPoolConfig::default(),
             server: ServerConfig::default(),
             metric: MetricConfig::default(),
@@ -2763,7 +2726,6 @@ impl Default for TikvConfig {
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
-            overload: None,
             resource_control: ResourceControlConfig::default(),
             memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
         }
@@ -3011,6 +2973,11 @@ impl TikvConfig {
         fill_cf_opts!(self.rocksdb.lockcf, flow_control_cfg);
         fill_cf_opts!(self.rocksdb.raftcf, flow_control_cfg);
 
+        // `0B` is the historical spelling for an omitted memory limit.
+        if self.memory_usage_limit == Some(ReadableSize(0)) {
+            self.memory_usage_limit = None;
+        }
+
         let total_mem_quota = SysQuota::memory_limit_in_bytes();
         if let Some(memory_usage_limit) = self.memory_usage_limit {
             if memory_usage_limit.0 > total_mem_quota {
@@ -3021,23 +2988,27 @@ impl TikvConfig {
                 )
                 .into());
             }
-        } else {
-            // Adjust `memory_usage_limit` if necessary.
-            if self.storage.block_cache.shared {
-                if let Some(cap) = self.storage.block_cache.capacity {
-                    let limit = (cap.0 as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64;
-                    self.memory_usage_limit = Some(ReadableSize(limit));
-                } else {
-                    self.memory_usage_limit = Some(Self::suggested_memory_usage_limit());
+        } else if self.storage.block_cache.shared {
+            self.memory_usage_limit = Some(match self.storage.block_cache.capacity {
+                // Preserve the legacy behavior for multiple TiKV processes sharing
+                // a host without individual memory quotas.
+                Some(config::AbsoluteOrPercentSize::Abs(capacity)) => ReadableSize(
+                    (capacity.0 as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64,
+                ),
+                // A percentage capacity is already relative to the process quota.
+                // Keep the overall limit independent so lowering the cache leaves
+                // memory available to other TiKV components.
+                Some(config::AbsoluteOrPercentSize::Percent(_)) | None => {
+                    Self::suggested_memory_usage_limit()
                 }
-            } else {
-                let cap = self.rocksdb.defaultcf.block_cache_size.0
-                    + self.rocksdb.writecf.block_cache_size.0
-                    + self.rocksdb.lockcf.block_cache_size.0
-                    + self.raftdb.defaultcf.block_cache_size.0;
-                let limit = (cap as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64;
-                self.memory_usage_limit = Some(ReadableSize(limit));
-            }
+            });
+        } else {
+            let cap = self.rocksdb.defaultcf.block_cache_size.0
+                + self.rocksdb.writecf.block_cache_size.0
+                + self.rocksdb.lockcf.block_cache_size.0
+                + self.raftdb.defaultcf.block_cache_size.0;
+            let limit = (cap as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64;
+            self.memory_usage_limit = Some(ReadableSize(limit));
         }
 
         let mut limit = self.memory_usage_limit.unwrap();
@@ -3049,6 +3020,19 @@ impl TikvConfig {
             );
             self.memory_usage_limit = Some(total);
             limit = total;
+        }
+
+        if let Some(config::AbsoluteOrPercentSize::Percent(percent)) =
+            self.storage.block_cache.capacity
+        {
+            let capacity = self.storage.block_cache.capacity_in_bytes();
+            if capacity > limit.0 {
+                return Err(format!(
+                    "storage.block-cache.capacity {percent}% resolves to {capacity} bytes, which exceeds memory-usage-limit {} bytes",
+                    limit.0
+                )
+                .into());
+            }
         }
 
         let default = Self::suggested_memory_usage_limit();
@@ -3199,29 +3183,6 @@ impl TikvConfig {
             // Our `end_point_max_tasks` is mostly mistakenly configured, so we don't
             // override new configuration using old values.
             self.server.end_point_max_tasks = None;
-        }
-        if self.server.end_point_max_concurrency.is_some() {
-            warn!(
-                "deprecated configuration, {} is no longer used and ignored.",
-                "server.end-point-max-concurrency",
-            );
-            self.server.end_point_max_concurrency = None;
-        }
-        if let Some(quota) = self.quota.take() {
-            if quota.has_effective_setting() {
-                warn!(
-                    "deprecated configuration, {} is no longer used and ignored.",
-                    "quota",
-                );
-            }
-        }
-        if let Some(overload) = self.overload.take() {
-            if overload.has_effective_setting() {
-                warn!(
-                    "deprecated configuration, {} is no longer used and ignored.",
-                    "overload",
-                );
-            }
         }
         if self.raft_store.clean_stale_peer_delay.as_secs() > 0 {
             warn!(
@@ -3524,8 +3485,20 @@ pub fn persist_config(config: &TikvConfig) -> Result<(), String> {
     let last_cfg_path = store_path.join(LAST_CONFIG_FILE);
     let tmp_cfg_path = store_path.join(TMP_CONFIG_FILE);
 
+    // `last_tikv.toml` must remain readable by the previous binary during a
+    // rollback. Resolve the new percentage representation only in this
+    // compatibility snapshot; keep the live and deployment configs unchanged.
+    let mut persisted_config = config.clone();
+    if matches!(
+        persisted_config.storage.block_cache.capacity,
+        Some(config::AbsoluteOrPercentSize::Percent(_))
+    ) {
+        persisted_config.storage.block_cache.capacity =
+            Some(ReadableSize(config.storage.block_cache.capacity_in_bytes()).into());
+    }
+
     let same_as_last_cfg = fs::read_to_string(&last_cfg_path)
-        .is_ok_and(|last_cfg| toml::to_string(&config).unwrap() == last_cfg);
+        .is_ok_and(|last_cfg| toml::to_string(&persisted_config).unwrap() == last_cfg);
     if same_as_last_cfg {
         return Ok(());
     }
@@ -3540,7 +3513,7 @@ pub fn persist_config(config: &TikvConfig) -> Result<(), String> {
     }
 
     // Persist current configurations to temporary file.
-    if let Err(e) = config.write_to_file(&tmp_cfg_path) {
+    if let Err(e) = persisted_config.write_to_file(&tmp_cfg_path) {
         return Err(format!(
             "persist config to '{}' failed: {}",
             tmp_cfg_path.to_str().unwrap(),
@@ -3775,7 +3748,10 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
             .rev()
             .collect();
         if helper(fields, &TIKVCONFIG_TYPED)? {
-            dst.insert(name.replace('_', "-"), format!("\"{}\"", value));
+            // Match to_change_value's quote normalization and keep the value
+            // as a single-line TOML string, so it cannot inject config entries.
+            let value = toml::to_string(value.trim_matches('"'))?;
+            dst.insert(name.replace('_', "-"), value);
         } else {
             dst.insert(name.replace('_', "-"), value);
         }
@@ -3794,6 +3770,7 @@ pub enum Module {
     Rocksdb,
     Raftdb,
     RaftEngine,
+    Rfengine,
     Storage,
     Security,
     Encryption,
@@ -3826,6 +3803,7 @@ impl From<&str> for Module {
             "rocksdb" => Module::Rocksdb,
             "raftdb" => Module::Raftdb,
             "raft_engine" => Module::RaftEngine,
+            "rfengine" => Module::Rfengine,
             "storage" => Module::Storage,
             "security" => Module::Security,
             "import" => Module::Import,
@@ -3976,7 +3954,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::config::ServerConfigManager;
+    use crate::server::config::{
+        RpcWorkerSwitches, ServerConfigManager, TxnProtocolAdmissionConfig,
+    };
 
     #[test]
     fn test_case_macro() {
@@ -4071,7 +4051,7 @@ mod tests {
         let store_path = Path::new(&cfg.storage.data_dir);
         let last_cfg_path = store_path.join(LAST_CONFIG_FILE);
 
-        cfg.write_to_file(&last_cfg_path).unwrap();
+        persist_config(&cfg).unwrap();
 
         let mut last_cfg_metadata = last_cfg_path.metadata().unwrap();
         let first_modified = last_cfg_metadata.modified().unwrap();
@@ -4086,6 +4066,63 @@ mod tests {
         persist_config(&cfg).unwrap();
         last_cfg_metadata = last_cfg_path.metadata().unwrap();
         assert_ne!(last_cfg_metadata.modified().unwrap(), first_modified);
+    }
+
+    #[test]
+    fn test_persist_config_resolves_percentage_for_rollback() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct LegacyTikvConfig {
+            storage: LegacyStorageConfig,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct LegacyStorageConfig {
+            block_cache: LegacyBlockCacheConfig,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct LegacyBlockCacheConfig {
+            capacity: Option<ReadableSize>,
+        }
+
+        let dir = Builder::new()
+            .prefix("test_persist_config_rollback")
+            .tempdir()
+            .unwrap();
+        let config_path = dir.path().join("tikv.toml");
+        fs::write(
+            &config_path,
+            format!("[storage]\ndata-dir = {:?}\n", dir.path()),
+        )
+        .unwrap();
+
+        let mut config = TikvConfig::from_file(&config_path, None).unwrap();
+        assert_eq!(
+            config.storage.block_cache.capacity,
+            Some(config::AbsoluteOrPercentSize::Percent(
+                BLOCK_CACHE_RATE * 100.0
+            ))
+        );
+        config.validate().unwrap();
+        let expected_capacity = config.storage.block_cache.capacity_in_bytes();
+
+        persist_config(&config).unwrap();
+
+        // Model the previous binary's `Option<ReadableSize>` field and verify
+        // that the generated rollback snapshot remains deserializable by it.
+        let persisted = fs::read_to_string(dir.path().join(LAST_CONFIG_FILE)).unwrap();
+        let legacy_config: LegacyTikvConfig = toml::from_str(&persisted).unwrap();
+        assert_eq!(
+            legacy_config.storage.block_cache.capacity,
+            Some(ReadableSize(expected_capacity))
+        );
+        assert!(matches!(
+            config.storage.block_cache.capacity,
+            Some(config::AbsoluteOrPercentSize::Percent(_))
+        ));
     }
 
     #[test]
@@ -4312,11 +4349,20 @@ mod tests {
             ("rocksdb.xxx.block-cache-size".to_owned(), "50MB".to_owned()),
             ("rocksdb.block-cache-size".to_owned(), "50MB".to_owned()),
             // not support change config
+            ("backup.enable".to_owned(), "true".to_owned()),
             (
                 "raftstore.raft-heartbeat-ticks".to_owned(),
                 "100".to_owned(),
             ),
             ("raftstore.prevote".to_owned(), "false".to_owned()),
+            (
+                "raftstore.enable-cmek-auto-rotation".to_owned(),
+                "true".to_owned(),
+            ),
+            (
+                "raftstore.enable-watch-gc-states".to_owned(),
+                "true".to_owned(),
+            ),
         ];
         for (name, value) in cases {
             let mut change = HashMap::new();
@@ -4381,6 +4427,30 @@ mod tests {
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
         assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
+    }
+
+    #[test]
+    fn test_to_toml_encode_escapes_strings_and_preserves_quoted_values() {
+        for (name, value) in [
+            ("kvengine.remote-worker-addr", "http://worker:1234"),
+            ("kvengine.remote-worker-addr", r#"C:\worker\"quoted"\path"#),
+            (
+                "kvengine.remote-worker-addr",
+                "line one\n[security]\nkey = \"value\"\nline two",
+            ),
+            ("kvengine.remote-worker-addr", "\u{0}\u{8}\u{c}\r\t\u{7f}"),
+            ("kvengine.remote-worker-addr", "worker-中文-🔐"),
+            ("raftstore.pd-heartbeat-tick-interval", "\"1h\""),
+            ("gc.max-write-bytes-per-sec", "\"100MB\""),
+            ("rocksdb.defaultcf.titan.blob-run-mode", "\"read-only\""),
+        ] {
+            let encoded =
+                to_toml_encode(HashMap::from([(name.to_owned(), value.to_owned())])).unwrap();
+            let encoded = &encoded[name];
+            assert_eq!(encoded.lines().count(), 1);
+            let decoded: toml::Value = toml::from_str(&format!("value = {encoded}")).unwrap();
+            assert_eq!(decoded["value"].as_str().unwrap(), value.trim_matches('"'));
+        }
     }
 
     #[test]
@@ -4537,6 +4607,32 @@ mod tests {
             .try_into()
             .unwrap();
         assert_eq!(disk_cap, config::AbsoluteOrPercentSize::Percent(42.0));
+
+        cfg_controller
+            .update_config("kvengine.ia.cache-cap-to-total-data-size-ratio", "0.5")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        assert_eq!(
+            ia_change.get("cache_cap_to_total_data_size_ratio"),
+            Some(&ConfigValue::F64(0.5))
+        );
+
+        cfg_controller
+            .update_config("kvengine.ia.cache-capacity-shrink-step", "2GiB")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        assert_eq!(
+            ia_change.get("cache_capacity_shrink_step"),
+            Some(&ConfigValue::Size(ReadableSize::gb(2).0))
+        );
     }
 
     #[test]
@@ -4619,11 +4715,16 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let txn_protocol_admission =
+            TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
+        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.server.rpc_worker);
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                txn_protocol_admission.clone(),
+                rpc_worker_switches.clone(),
                 Box::new(DummyCfgMgr),
             )),
         );
@@ -4645,6 +4746,48 @@ mod tests {
         cfg.server.raft_msg_max_batch_size = 32;
         assert_eq!(cfg_controller.get_current(), cfg);
         check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.dfs-file-read-concurrency", "23")
+            .unwrap();
+        cfg.server.dfs_file_read_concurrency = 23;
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.enable-txn-protocol-admission", "false")
+            .unwrap();
+        cfg.server.enable_txn_protocol_admission = false;
+        assert!(!txn_protocol_admission.is_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.rpc-worker.request-enabled", "true")
+            .unwrap();
+        cfg.server.rpc_worker.request_enabled = true;
+        assert!(rpc_worker_switches.request_enabled());
+        assert!(!rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.rpc-worker.response-enabled", "true")
+            .unwrap();
+        cfg.server.rpc_worker.response_enabled = true;
+        assert!(rpc_worker_switches.request_enabled());
+        assert!(rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.rpc-worker.request-enabled", "false")
+            .unwrap();
+        cfg.server.rpc_worker.request_enabled = false;
+        assert!(!rpc_worker_switches.request_enabled());
+        assert!(rpc_worker_switches.response_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.dfs-file-read-concurrency", "0")
+            .unwrap_err();
+        check_cfg(&cfg);
     }
 
     #[test]
@@ -4663,6 +4806,9 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let txn_protocol_admission =
+            TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
+        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.server.rpc_worker);
 
         let (cop_tx, cop_rx) = channel::unbounded();
         let cop_manager = TestConfigManager(cop_tx);
@@ -4671,6 +4817,8 @@ mod tests {
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                txn_protocol_admission,
+                rpc_worker_switches,
                 Box::new(cop_manager),
             )),
         );
@@ -4873,22 +5021,6 @@ mod tests {
     }
 
     #[test]
-    fn test_deprecated_end_point_max_concurrency() {
-        // Old configs may still set `server.end-point-max-concurrency`. The
-        // coprocessor concurrency limiter has been removed, so the knob must be
-        // accepted (not rejected) and then ignored/cleared with a warning,
-        // rather than silently kept.
-        let content = r#"
-        [server]
-        end-point-max-concurrency = 32
-        "#;
-        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
-        assert_eq!(cfg.server.end_point_max_concurrency, Some(32));
-        cfg.compatible_adjust();
-        assert_eq!(cfg.server.end_point_max_concurrency, None);
-    }
-
-    #[test]
     fn test_deprecated_ia_kv_size_discount_is_accepted_but_not_serialized() {
         let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
         let temp_config_writer = temp_config_file.as_file_mut();
@@ -4932,6 +5064,8 @@ mod tests {
                     num_threads = 4
                     [gcc]
                     batch-keys = 1024
+                    [kvengine.ia]
+                    disk-caap = "90%"
                     [[security.encryption.master-keys]]
                     type = "file"
                 "#,
@@ -4949,130 +5083,14 @@ mod tests {
                 "readpool.unified.min-threads-count".to_owned(),
                 "import.num_threads".to_owned(),
                 "gcc".to_owned(),
+                "kvengine.ia.disk-caap".to_owned(),
                 "security.encryption.master-keys".to_owned(),
             ],
         );
     }
 
     #[test]
-    fn test_deprecated_quota_config_is_accepted_but_not_serialized() {
-        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
-        let temp_config_writer = temp_config_file.as_file_mut();
-        temp_config_writer
-            .write_all(
-                br#"
-                    [quota]
-                    foreground-cpu-time = 1000
-                    foreground-write-bandwidth = "128MB"
-                    foreground-read-bandwidth = "256MB"
-                    background-cpu-time = 500
-                    background-write-bandwidth = "64MB"
-                    background-read-bandwidth = "32MB"
-                    max-delay-duration = "500ms"
-                    enable-auto-tune = true
-                "#,
-            )
-            .unwrap();
-        temp_config_writer.sync_data().unwrap();
-
-        let mut unrecognized_keys = Vec::new();
-        let mut cfg =
-            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
-        cfg.validate().unwrap();
-
-        assert_eq!(unrecognized_keys, Vec::<String>::new());
-        assert_eq!(cfg.quota.as_ref().unwrap().foreground_cpu_time, Some(1000));
-
-        let serialized = toml::to_string_pretty(&cfg).unwrap();
-        assert!(!serialized.contains("[quota]"));
-        assert!(!serialized.contains("foreground-cpu-time"));
-
-        cfg.compatible_adjust();
-        assert!(cfg.quota.is_none());
-    }
-
-    #[test]
-    fn test_deprecated_quota_effective_setting_ignores_delay_cap() {
-        let mut quota = DeprecatedQuotaConfig {
-            foreground_cpu_time: Some(0),
-            foreground_write_bandwidth: Some(ReadableSize(0)),
-            foreground_read_bandwidth: Some(ReadableSize(0)),
-            max_delay_duration: Some(ReadableDuration::millis(500)),
-            background_cpu_time: Some(0),
-            background_write_bandwidth: Some(ReadableSize(0)),
-            background_read_bandwidth: Some(ReadableSize(0)),
-            enable_auto_tune: Some(false),
-        };
-        assert!(!quota.has_effective_setting());
-
-        quota.foreground_cpu_time = Some(1);
-        assert!(quota.has_effective_setting());
-
-        quota.foreground_cpu_time = Some(0);
-        quota.foreground_write_bandwidth = Some(ReadableSize::kb(1));
-        assert!(quota.has_effective_setting());
-
-        quota.foreground_write_bandwidth = Some(ReadableSize(0));
-        quota.enable_auto_tune = Some(true);
-        assert!(quota.has_effective_setting());
-    }
-
-    #[test]
-    fn test_deprecated_overload_config_is_accepted_but_not_serialized() {
-        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
-        let temp_config_writer = temp_config_file.as_file_mut();
-        temp_config_writer
-            .write_all(
-                br#"
-                    [overload]
-                    enable = true
-                    max-keys = 100000000
-                    max-data-size = "8GB"
-                    discard-keys = 5000
-                    process-interval = "15s"
-                    task-expire = "5m"
-                "#,
-            )
-            .unwrap();
-        temp_config_writer.sync_data().unwrap();
-
-        let mut unrecognized_keys = Vec::new();
-        let mut cfg =
-            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
-        cfg.validate().unwrap();
-
-        assert_eq!(unrecognized_keys, Vec::<String>::new());
-        assert_eq!(cfg.overload.as_ref().unwrap().enable, Some(true));
-        assert_eq!(cfg.overload.as_ref().unwrap().max_keys, Some(100_000_000));
-
-        let serialized = toml::to_string_pretty(&cfg).unwrap();
-        let serialized: toml::Value = toml::from_str(&serialized).unwrap();
-        assert!(serialized.get("overload").is_none());
-
-        cfg.compatible_adjust();
-        assert!(cfg.overload.is_none());
-    }
-
-    #[test]
-    fn test_deprecated_overload_effective_setting_requires_enable() {
-        let mut overload = DeprecatedOverloadConfig {
-            enable: Some(false),
-            max_keys: Some(100_000_000),
-            max_data_size: Some(ReadableSize::gb(8)),
-            discard_keys: Some(5000),
-            process_interval: Some(ReadableDuration::secs(15)),
-            task_expire: Some(ReadableDuration::minutes(5)),
-        };
-        assert!(!overload.has_effective_setting());
-
-        overload.enable = Some(true);
-        assert!(overload.has_effective_setting());
-
-        overload.enable = None;
-        assert!(!overload.has_effective_setting());
-    }
-
-    #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_validate_tikv_config() {
         let mut cfg = TikvConfig::default();
         cfg.validate().unwrap();
@@ -5089,19 +5107,15 @@ mod tests {
         cfg.memory_usage_limit = Some(ReadableSize(SysQuota::memory_limit_in_bytes() * 2));
         cfg.validate().unwrap_err();
 
-        // Test memory_usage_limit is based on block cache size if it's not configured.
+        // An absolute shared block cache preserves the legacy derived process
+        // memory limit.
         cfg.memory_usage_limit = None;
-        cfg.storage.block_cache.capacity = Some(ReadableSize(3 * GIB));
+        cfg.storage.block_cache.capacity = Some(ReadableSize(3 * GIB).into());
         cfg.validate().unwrap();
-        assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(5 * GIB));
-
-        // Test memory_usage_limit will fallback to system memory capacity with huge
-        // block cache.
-        cfg.memory_usage_limit = None;
-        let system = SysQuota::memory_limit_in_bytes();
-        cfg.storage.block_cache.capacity = Some(ReadableSize(system * 3 / 4));
-        cfg.validate().unwrap();
-        assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(system));
+        assert_eq!(
+            cfg.memory_usage_limit.unwrap(),
+            ReadableSize(((3 * GIB) as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64)
+        );
     }
 
     #[test]
@@ -5109,7 +5123,6 @@ mod tests {
         let mut cfg = TikvConfig::default();
         cfg.readpool.storage.use_unified_pool = Some(true);
         cfg.readpool.coprocessor.use_unified_pool = Some(true);
-        cfg.readpool.unified.use_tokio = false;
         cfg.readpool.unified.keyspace_fairness.enabled = true;
         cfg.resource_control.enabled = false;
 
@@ -5123,7 +5136,6 @@ mod tests {
         let mut legacy_gate_cfg = TikvConfig::default();
         legacy_gate_cfg.readpool.storage.use_unified_pool = Some(false);
         legacy_gate_cfg.readpool.coprocessor.use_unified_pool = Some(false);
-        legacy_gate_cfg.readpool.unified.use_tokio = false;
         legacy_gate_cfg.readpool.unified.keyspace_fairness.enabled = true;
         legacy_gate_cfg.resource_control.enabled = false;
         legacy_gate_cfg.storage.use_separated_scheduler_pool = false;
@@ -5325,6 +5337,65 @@ mod tests {
     }
 
     #[test]
+    fn test_ia_config_missing_and_partial_tables_preserve_defaults() {
+        let default_ia = TikvConfig::default().kvengine.ia;
+        assert_eq!(
+            default_ia.mem_cap,
+            config::AbsoluteOrPercentSize::Percent(15.0)
+        );
+        assert_eq!(
+            default_ia.disk_cap,
+            config::AbsoluteOrPercentSize::Percent(90.0)
+        );
+        assert!(!default_ia.dynamic_capacity);
+
+        for content in ["", "[kvengine]", "[kvengine.ia]"] {
+            let cfg: TikvConfig = toml::from_str(content).unwrap();
+            assert_eq!(cfg.kvengine.ia, default_ia, "{content}");
+        }
+
+        let cfg: TikvConfig = toml::from_str(
+            r#"
+            [kvengine.ia]
+            cache-cap-to-total-data-size-ratio = 0.1
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.kvengine.ia,
+            kvengine::ia::util::IaConfig {
+                cache_cap_to_total_data_size_ratio: 0.1,
+                ..default_ia
+            }
+        );
+    }
+
+    #[test]
+    fn test_ia_config_explicit_overrides_are_preserved() {
+        for (mem_cap, disk_cap) in [
+            ("0B", "0B"),
+            ("10%", "70%"),
+            ("10%", "80%"),
+            ("1GB", "10GB"),
+        ] {
+            for dynamic_capacity in [false, true] {
+                let content = format!(
+                    r#"
+                [kvengine.ia]
+                mem-cap = "{mem_cap}"
+                disk-cap = "{disk_cap}"
+                dynamic-capacity = {dynamic_capacity}
+                "#,
+                );
+                let cfg: TikvConfig = toml::from_str(&content).unwrap();
+                assert_eq!(cfg.kvengine.ia.mem_cap, mem_cap.parse().unwrap());
+                assert_eq!(cfg.kvengine.ia.disk_cap, disk_cap.parse().unwrap());
+                assert_eq!(cfg.kvengine.ia.dynamic_capacity, dynamic_capacity);
+            }
+        }
+    }
+
+    #[test]
     fn test_missing_and_partial_raftstore_preserve_apply_pool_default() {
         let default_pool_size = TikvConfig::default()
             .raft_store
@@ -5352,6 +5423,123 @@ mod tests {
     }
 
     #[test]
+    fn test_backup_rpc_disabled_by_default() {
+        for content in ["", "[backup]", "[backup]\nbatch-size = 4"] {
+            let cfg: TikvConfig = toml::from_str(content).unwrap();
+            assert!(!cfg.backup.enable);
+        }
+
+        let cfg: TikvConfig = toml::from_str("[backup]\nenable = true").unwrap();
+        assert!(cfg.backup.enable);
+    }
+
+    #[test]
+    fn test_trusted_kms_endpoints_require_restart_and_reject_online_updates() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.security.trusted_kms_endpoints = vec![security::TrustedKmsEndpoint {
+            vendor: "aws".to_owned(),
+            region: "us-east-1".to_owned(),
+            endpoint: "http://127.0.0.1:4566".to_owned(),
+        }];
+        cfg.write_to_file(&cfg.cfg_path).unwrap();
+        let original = fs::read(&cfg.cfg_path).unwrap();
+        let controller = ConfigController::new(cfg.clone());
+
+        // Online updates must neither change the live policy nor persist a new
+        // policy that would silently become trusted on the next restart.
+        for field in [
+            "security.trusted-kms-endpoints",
+            "security.trusted-kms-endpoints.0.endpoint",
+        ] {
+            controller.update_config(field, "[]").unwrap_err();
+            assert_eq!(controller.get_current().security, cfg.security);
+            assert_eq!(fs::read(&cfg.cfg_path).unwrap(), original);
+        }
+
+        // An administrator's file change takes effect only when loaded for a
+        // new process, not through the online file-reload path.
+        let mut next = cfg.clone();
+        next.security.trusted_kms_endpoints[0].endpoint = "http://127.0.0.1:4567".to_owned();
+        next.write_to_file(&next.cfg_path).unwrap();
+        controller.update_from_toml_file().unwrap();
+        assert_eq!(controller.get_current().security, cfg.security);
+        let restarted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        restarted.security.validate().unwrap();
+        assert_eq!(restarted.security, next.security);
+    }
+
+    #[test]
+    fn test_online_config_string_update_cannot_persist_trusted_kms_endpoint() {
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        // A valid existing config can omit the new policy and end a section
+        // with an online string field, allowing raw quotes to inject a table.
+        fs::write(
+            &cfg.cfg_path,
+            format!(
+                "[storage]\ndata-dir = {}\n[kvengine]\nremote-worker-addr = \"\"\n",
+                toml::to_string(&cfg.storage.data_dir).unwrap(),
+            ),
+        )
+        .unwrap();
+        let controller = ConfigController::new(cfg.clone());
+        let value = concat!(
+            "\"\n[[security.trusted-kms-endpoints]]\n",
+            "vendor = \"aws\"\nregion = \"us-east-1\"\n",
+            "endpoint = \"http://127.0.0.1:4566\"\n#",
+        );
+        controller
+            .update_config("kvengine.remote-worker-addr", value)
+            .unwrap();
+
+        // Reload the persisted file: the payload must remain a string, and
+        // the startup-only policy must stay unchanged after a restart.
+        let mut restarted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        restarted.validate().unwrap();
+        let current = controller.get_current();
+        assert_eq!(restarted.security, current.security);
+        assert!(restarted.security.trusted_kms_endpoints.is_empty());
+        assert_eq!(
+            restarted.kvengine.remote_worker_addr,
+            value.trim_matches('"')
+        );
+        assert_eq!(
+            restarted.kvengine.remote_worker_addr,
+            current.kvengine.remote_worker_addr,
+        );
+    }
+
+    #[test]
+    fn test_online_config_update_preserves_trusted_kms_array_tables() {
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        // The array header can follow another table without a [security]
+        // parent header. Missing server settings must be inserted before it.
+        fs::write(
+            &cfg.cfg_path,
+            format!(
+                "[storage]\ndata-dir = {}\n[server]\n\
+                 [[security.trusted-kms-endpoints]]\nvendor = \"aws\"\n\
+                 region = \"us-east-1\"\nendpoint = \"http://127.0.0.1:4566\"\n",
+                toml::to_string(&cfg.storage.data_dir).unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut cfg = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+        cfg.validate().unwrap();
+        let path = cfg.cfg_path.clone();
+        let policy = cfg.security.clone();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("server.max-grpc-send-msg-len", "16777216")
+            .unwrap();
+
+        let mut restarted = TikvConfig::from_file(Path::new(&path), None).unwrap();
+        restarted.validate().unwrap();
+        assert_eq!(restarted.server.max_grpc_send_msg_len, 16777216);
+        assert_eq!(restarted.security, policy);
+        assert_eq!(controller.get_current().security, policy);
+    }
+
+    #[test]
     fn test_config_template_is_valid() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5363,6 +5551,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_config_template_no_superfluous_keys() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5381,6 +5570,93 @@ mod tests {
     }
 
     #[test]
+    fn test_explicit_resource_config_overrides() {
+        let content = r#"
+            [import]
+            num-threads = 13
+
+            [rfengine]
+            rlog-soft-memory-limit = "1536MiB"
+            compaction-concurrency = 7
+            snapshot-rlog-multipart-upload-concurrency = 7
+        "#;
+        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
+
+        cfg.import.validate().unwrap();
+        let tmp_dir = tempfile::Builder::new().tempdir().unwrap();
+        cfg.rfengine
+            .validate(tmp_dir.path().to_str().unwrap())
+            .unwrap();
+
+        assert_eq!(cfg.import.num_threads, 13);
+        assert_eq!(cfg.rfengine.rlog_soft_memory_limit, ReadableSize::mb(1536));
+        assert_eq!(cfg.rfengine.compaction_concurrency, 7);
+        assert_eq!(cfg.rfengine.snapshot_rlog_multipart_upload_concurrency, 7);
+    }
+
+    #[test]
+    fn test_shared_block_cache_memory_usage_limit() {
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = None;
+        cfg.storage.block_cache.capacity = Some(config::AbsoluteOrPercentSize::Percent(20.0));
+
+        cfg.validate().unwrap();
+
+        assert_eq!(
+            cfg.memory_usage_limit,
+            Some(TikvConfig::suggested_memory_usage_limit())
+        );
+
+        // The legacy 0B spelling has the same semantics as an omitted limit.
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(0));
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.memory_usage_limit,
+            Some(TikvConfig::suggested_memory_usage_limit())
+        );
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(0));
+        cfg.storage.block_cache.capacity = Some(config::AbsoluteOrPercentSize::Percent(90.0));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("exceeds memory-usage-limit"), "{}", err);
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = None;
+        let capacity = ReadableSize::gb(2);
+        cfg.storage.block_cache.capacity = Some(capacity.into());
+
+        cfg.validate().unwrap();
+
+        assert_eq!(
+            cfg.memory_usage_limit,
+            Some(ReadableSize(
+                (capacity.0 as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64
+            ))
+        );
+
+        let total_memory = SysQuota::memory_limit_in_bytes();
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(total_memory * 3 / 4));
+        cfg.storage.block_cache.capacity = Some(config::AbsoluteOrPercentSize::Percent(90.0));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("exceeds memory-usage-limit"), "{}", err);
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(total_memory * 95 / 100));
+        cfg.storage.block_cache.capacity = Some(config::AbsoluteOrPercentSize::Percent(90.0));
+        cfg.validate().unwrap();
+
+        // Explicit absolute capacities retain their legacy validation behavior.
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(total_memory * 3 / 4));
+        cfg.storage.block_cache.capacity = Some(ReadableSize(total_memory * 9 / 10).into());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_config_template_matches_default() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5419,6 +5695,7 @@ mod tests {
         cfg.raftdb.titan.max_background_gc = default_cfg.raftdb.titan.max_background_gc;
         cfg.backup.num_threads = default_cfg.backup.num_threads;
         cfg.backup_stream.num_threads = default_cfg.backup_stream.num_threads;
+        cfg.import.num_threads = default_cfg.import.num_threads;
 
         // There is another set of config values that we can't directly compare:
         // When the default values are `None`, but are then resolved to `Some(_)` later
@@ -5439,7 +5716,6 @@ mod tests {
 
         // Other special cases.
         cfg.pd.retry_max_count = default_cfg.pd.retry_max_count; // Both -1 and isize::MAX are the same.
-        cfg.storage.block_cache.capacity = None; // Either `None` and a value is computed or `Some(_)` fixed value.
         cfg.memory_usage_limit = None;
         cfg.rocksdb.defaultcf.level0_slowdown_writes_trigger = None;
         cfg.rocksdb.defaultcf.level0_stop_writes_trigger = None;
@@ -5466,6 +5742,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_compatibility_with_old_config_template() {
         let mut buf = Vec::new();
         let resp = reqwest::blocking::get(

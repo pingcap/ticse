@@ -7,12 +7,15 @@ mod formatter;
 use std::{
     env, fmt,
     io::{self, BufWriter},
+    mem::ManuallyDrop,
     path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::channel,
     },
     thread,
+    time::Duration,
 };
 
 use log::{self, SetLoggerError};
@@ -23,7 +26,10 @@ use slog_term::{Decorator, PlainDecorator, RecordDecorator};
 
 use self::file_log::{RotateBySize, RotatingFileLogger, RotatingFileLoggerBuilder};
 pub use crate::branch_hint::{likely, unlikely};
-use crate::config::{ReadableDuration, ReadableSize};
+use crate::{
+    config::{ReadableDuration, ReadableSize},
+    sys::thread::StdThreadBuildWrapper,
+};
 
 // Default is 128.
 // Extended since blocking is set, and we don't want to block very often.
@@ -143,6 +149,29 @@ pub fn exit_process_gracefully(code: i32) -> ! {
     // force async logger to flush by dropping its guard.
     *ASYNC_LOGGER_GUARD.lock().unwrap() = None;
     std::process::exit(code);
+}
+
+/// Best-effort flushes the async logger, but never waits forever.
+///
+/// This is intended for crash paths such as fail-fast. It gives the async
+/// logger a brief window to drain outstanding messages and then panics so the
+/// normal panic hook can emit a fatal log before the process aborts.
+pub fn panic_after_best_effort_flush(timeout: Duration, message: &str) -> ! {
+    let guard = ASYNC_LOGGER_GUARD.lock().unwrap().take();
+    if let Some(guard) = guard {
+        // If spawning fails, dropping the closure must not synchronously join
+        // the async logger worker on this crash path.
+        let guard = ManuallyDrop::new(guard);
+        let (done_tx, done_rx) = channel();
+        let _ = thread::Builder::new()
+            .name("async-log-flush".to_owned())
+            .spawn_wrapper(move || {
+                drop(ManuallyDrop::into_inner(guard));
+                let _ = done_tx.send(());
+            });
+        let _ = done_rx.recv_timeout(timeout);
+    }
+    panic!("{}", message);
 }
 
 /// Constructs a new file writer which outputs log to a file at the specified
@@ -293,6 +322,17 @@ pub fn convert_log_level_to_slog_level(lv: log::Level) -> Level {
 
 pub fn get_log_level() -> Option<Level> {
     Level::from_usize(LOG_LEVEL.load(Ordering::Relaxed))
+}
+
+/// Returns whether records of `level` can pass the global log level filter.
+///
+/// slog evaluates the key-value arguments of a logging macro before the record
+/// reaches the drains that filter by level, so callers with expensive
+/// arguments can check this first to skip building them.
+pub fn is_level_enabled(level: Level) -> bool {
+    // With `env-logger`, `RUST_LOG` decides which records pass; stay
+    // conservative and let the drains filter.
+    cfg!(feature = "env-logger") || level.as_usize() <= LOG_LEVEL.load(Ordering::Relaxed)
 }
 
 pub fn set_log_level(new_level: Level) {

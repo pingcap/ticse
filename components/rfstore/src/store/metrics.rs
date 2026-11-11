@@ -84,8 +84,6 @@ lazy_static! {
         "Counter of rfstore propose switch mem table",
     )
     .unwrap();
-    pub static ref IDLE_PEER_COUNT: IntGauge =
-        register_int_gauge!("rfstore_idle_peers_count", "The number of idle peers").unwrap();
     pub static ref COLD_REGION_COUNT: IntGauge = register_int_gauge!(
         "rfstore_cold_regions_count",
         "The number of local regions whose peer is in the Cold state."
@@ -102,6 +100,41 @@ lazy_static! {
     pub static ref COLD_LEADER_PROBE_PENDING_COUNT: IntGauge = register_int_gauge!(
         "rfstore_cold_leader_probe_pending_count",
         "The number of cold-region leader probes waiting for their timeout."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_ENABLED: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_enabled",
+        "Whether the running Raft IO worker uses keyspace fairness (1) or FIFO (0)."
+    )
+    .unwrap();
+    pub static ref IO_CHANNEL_PENDING_TASKS: IntGauge = register_int_gauge!(
+        "rfstore_io_channel_pending_tasks",
+        "Raft IO channel messages at worker batch boundaries, excluding selected and in-flight work."
+    )
+    .unwrap();
+    pub static ref IO_PERSIST_BATCH_TARGET_BYTES: IntGauge = register_int_gauge!(
+        "rfstore_io_persist_batch_target_bytes",
+        "The running Raft IO worker's batch size target; indivisible units may exceed it."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_PENDING_UNITS: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_pending_units",
+        "The number of Raft persistence units pending in the keyspace-fair IO queue."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_ACTIVE_KEYSPACES: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_active_keyspaces",
+        "The number of keyspaces with pending Raft persistence units."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_CHARGED_BYTES: IntCounter = register_int_counter!(
+        "rfstore_io_fair_charged_bytes_total",
+        "Bytes charged by the keyspace throughput-fair Raft IO scheduler."
+    )
+    .unwrap();
+    pub static ref IO_FAIR_BARRIERS: IntCounter = register_int_counter!(
+        "rfstore_io_fair_barriers_total",
+        "The number of ordering barriers selected by the keyspace-fair Raft IO scheduler."
     )
     .unwrap();
     pub static ref COLD_CAMPAIGN_EVENT_COUNTER_VEC: ColdCampaignEventCounterVec =
@@ -288,6 +321,13 @@ lazy_static! {
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
 
+    pub static ref APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_apply_cdc_deferred_callback_duration_seconds",
+            "Time a matched apply callback spends deferred within an active-CDC committed-entry pass.",
+            exponential_buckets(0.00001, 2.0, 26).unwrap()
+        ).unwrap();
+
     pub static ref INGEST_TRIGGER_COMPACTION_COUNTER: IntCounter = register_int_counter!(
         "tikv_ingest_trigger_compaction_total",
         "Counter for how many times ingest triggered a new major compaction due to L0 overlap"
@@ -362,6 +402,13 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref CHANNEL_FULL_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_channel_full_total",
+        "Total number of channel full errors.",
+        &["type"]
+    )
+    .unwrap();
+
     pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
         register_static_int_counter_vec!(
             RaftRouterDroppedCounterVec,
@@ -369,6 +416,13 @@ lazy_static! {
             "Total raft messages dropped by the bounded raft router peer channel",
             &["type"]
         ).unwrap();
+
+    pub static ref DISK_PROBE_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_rfstore_disk_probe_duration_seconds",
+        "Bucketed histogram of rfstore fail-fast disk probe duration.",
+        &["disk", "outcome"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    ).unwrap();
 
 }
 

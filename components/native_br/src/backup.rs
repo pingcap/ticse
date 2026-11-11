@@ -1,4 +1,16 @@
 // Copyright 2022 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     path::Path,
@@ -42,7 +54,6 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BackupType {
     Full,
@@ -189,19 +200,19 @@ pub fn execute_lightweight_backup(
 }
 
 pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
-    if let Err(e) = block_on(pd_client.update_service_safe_point(
+    block_on(pd_client.update_service_safe_point(
         BACKUP_GC_SERVICE_NAME.to_string(),
         TimeStamp::from(safepoint),
         BACKUP_SERVICE_SAFEPOINT_TTL,
-    )) {
-        error!(
-            "fail to update gc service safepoint {safepoint}, err {:?}",
-            e
-        );
-        return Err(Error::PdError(e));
-    }
-    info!("update backup gc service safe point"; "safepoint" => safepoint);
-    Ok(())
+    ))
+    .map_err(|err| {
+        let err = Error::PdError(err);
+        error!("fail to update gc service safepoint";
+            "service_id" => BACKUP_GC_SERVICE_NAME,
+            "safepoint" => safepoint,
+            "err" => ?err);
+        err
+    })
 }
 
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {

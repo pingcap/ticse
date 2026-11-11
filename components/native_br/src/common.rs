@@ -1,4 +1,16 @@
 // Copyright 2022 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     borrow::Cow,
@@ -54,6 +66,11 @@ use crate::{
 };
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
+/// Minimum production start-time safety interval for DFS GC.
+///
+/// This must remain larger than online snapshot restore's recent-file retain
+/// skip interval so clock drift cannot make both sides skip the same file.
+pub const DFS_GC_MIN_START_TIME_SAFE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 pub const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
 pub const PACKED_META_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
@@ -1278,6 +1295,12 @@ pub struct StorePeer {
 pub struct RegionMetaGetter {
     pub shard_store_map: Arc<HashMap<u64 /* shard_id */, StorePeer>>,
     pub raft_engines: Arc<HashMap<u64 /* store_id */, rfengine::RfEngine>>,
+    /// Region metadata captured together with an online leader snapshot.
+    ///
+    /// Online snapshot restore has no local rfengine reconstruction, so lock
+    /// resolution uses this immutable metadata instead.
+    pub static_regions:
+        Arc<HashMap<u64 /* shard_id */, (metapb::Region, metapb::Peer /* leader */)>>,
 }
 
 impl fmt::Debug for RegionMetaGetter {
@@ -1287,6 +1310,10 @@ impl fmt::Debug for RegionMetaGetter {
             .field(
                 "raft_engines",
                 &self.raft_engines.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "static_regions",
+                &self.static_regions.keys().collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -1299,6 +1326,16 @@ impl RegionMetaGetter {
         shard_ver: u64,
         kvengine_store_id: u64,
     ) -> Option<metapb::Region> {
+        if let Some((region, leader)) = self.static_regions.get(&shard_id) {
+            if region.get_region_epoch().get_version() != shard_ver {
+                return None;
+            }
+            let mut region = region.clone();
+            let mut leader = leader.clone();
+            leader.set_store_id(kvengine_store_id);
+            region.set_peers(vec![leader].into());
+            return Some(region);
+        }
         self.shard_store_map.get(&shard_id).and_then(|sp| {
             self.raft_engines.get(&sp.store_id).map(|rf| {
                 let mut region_state =

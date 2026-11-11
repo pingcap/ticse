@@ -7,7 +7,7 @@ use std::{
     fs::File,
     io::{self, BufReader, Read},
     ops::Bound,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -187,12 +187,35 @@ impl SstImporter {
         }
     }
 
+    /// Removes a nonempty relative directory beneath the import root.
+    ///
+    /// Traversal and symlink escapes are rejected. Missing directories are a
+    /// successful no-op, and the import root itself is always preserved.
     pub fn remove_dir(&self, prefix: &str) -> Result<()> {
-        let path = self.dir.get_root_dir().join(prefix);
-        if path.exists() {
-            file_system::remove_dir_all(&path)?;
-            info!("directory {:?} has been removed", path);
+        let prefix = Path::new(prefix);
+        if prefix.as_os_str().is_empty()
+            || prefix
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(Error::InvalidSstPath(prefix.to_owned()));
         }
+
+        // A relative prefix can traverse a symlink to an unrelated directory or
+        // back to the import root. Check the resolved target before deletion.
+        let root = self.dir.get_root_dir().canonicalize()?;
+        let path = root.join(prefix);
+        let resolved = match path.canonicalize() {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        if resolved == root || !resolved.starts_with(&root) {
+            return Err(Error::InvalidSstPath(path));
+        }
+
+        file_system::remove_dir_all(&path)?;
+        info!("directory {:?} has been removed", path);
         Ok(())
     }
 
@@ -1354,6 +1377,120 @@ mod tests {
 
         let (_tmp_dir, key_manager) = new_key_manager_for_test();
         do_test_import_dir(Some(key_manager));
+    }
+
+    #[test]
+    fn test_remove_dir_rejects_absolute_and_traversal_prefixes() {
+        let sandbox = tempfile::tempdir().unwrap();
+        // Keep even the traversal targets inside the temporary sandbox if this
+        // test is run against a vulnerable implementation.
+        let root = sandbox.path().join("data/store/import");
+        let outside = sandbox.path().join("data/store/outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("canary"), b"outside").unwrap();
+        let importer = SstImporter::new(&Config::default(), &root, None, ApiVersion::V2).unwrap();
+        fs::write(root.join("canary"), b"inside").unwrap();
+        fs::create_dir(root.join("existing")).unwrap();
+
+        let prefixes = [
+            "",
+            ".",
+            "./",
+            "..",
+            "../outside",
+            "../../..",
+            "existing/../../outside",
+            root.to_str().unwrap(),
+            outside.to_str().unwrap(),
+        ];
+        for prefix in prefixes {
+            let err = importer.remove_dir(prefix).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidSstPath(_)),
+                "{:?}: {}",
+                prefix,
+                err
+            );
+            assert!(root.join("canary").exists(), "{:?}", prefix);
+            assert!(outside.join("canary").exists(), "{:?}", prefix);
+        }
+    }
+
+    #[test]
+    fn test_remove_dir_removes_only_requested_nested_directory() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("import");
+        let importer = SstImporter::new(&Config::default(), &root, None, ApiVersion::V2).unwrap();
+        fs::create_dir_all(root.join("restore/job/chunks")).unwrap();
+        fs::write(root.join("restore/job/chunks/value"), b"remove").unwrap();
+        fs::write(root.join("restore/keep"), b"keep").unwrap();
+
+        importer.remove_dir("restore/job").unwrap();
+        assert!(!root.join("restore/job").exists());
+        assert_eq!(fs::read(root.join("restore/keep")).unwrap(), b"keep");
+        assert!(root.join(".temp").is_dir());
+        assert!(root.join(".clone").is_dir());
+
+        // Retried cleanup and an absent nested prefix both remain successful.
+        importer.remove_dir("restore/job").unwrap();
+        importer.remove_dir("missing/child").unwrap();
+        assert!(root.join("restore/keep").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_dir_rejects_symlink_escapes_and_preserves_external_contents() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("import");
+        // This sibling also detects a mistaken string-prefix containment check.
+        let outside = sandbox.path().join("import-other");
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::write(outside.join("nested/canary"), b"outside").unwrap();
+        let importer = SstImporter::new(&Config::default(), &root, None, ApiVersion::V2).unwrap();
+        fs::write(root.join("canary"), b"inside").unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
+        symlink(&root, root.join("loop")).unwrap();
+        fs::create_dir(root.join("job")).unwrap();
+        symlink(&outside, root.join("job/escape")).unwrap();
+
+        for prefix in ["escape", "escape/nested", "loop", "job/escape/nested"] {
+            let err = importer.remove_dir(prefix).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidSstPath(_)),
+                "{:?}: {}",
+                prefix,
+                err
+            );
+            assert!(root.join("canary").exists());
+            assert!(outside.join("nested/canary").exists());
+        }
+
+        // Recursive cleanup unlinks child symlinks and preserves their targets.
+        importer.remove_dir("job").unwrap();
+        assert!(!root.join("job").exists());
+        assert!(outside.join("nested/canary").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_dir_supports_symlinked_import_root() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("real-import");
+        fs::create_dir(&root).unwrap();
+        let alias = sandbox.path().join("import");
+        symlink(&root, &alias).unwrap();
+        let importer = SstImporter::new(&Config::default(), &alias, None, ApiVersion::V2).unwrap();
+        fs::create_dir_all(root.join("job/nested")).unwrap();
+        fs::write(root.join("job/nested/value"), b"remove").unwrap();
+
+        importer.remove_dir("job").unwrap();
+        assert!(!root.join("job").exists());
+        assert!(alias.is_dir());
+        assert!(root.join(".temp").is_dir());
     }
 
     fn do_test_import_file(data_key_manager: Option<Arc<DataKeyManager>>) {

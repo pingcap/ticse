@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -11,10 +23,14 @@ use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     compaction::CURRENT_COMPACTOR_VERSION,
-    ia::util::IaConfig,
+    ia::{
+        manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
+        util::IaConfig,
+    },
     table::{
-        ChecksumType, blobtable::builder::BlobTableBuildOptions,
-        columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
+        ChecksumType, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
+        blobtable::builder::BlobTableBuildOptions, columnar::ColumnarTableBuildOptions,
+        fts::FtsBuildOptions, sstable::BlockCacheType, tiny_meta::MetaPackConfig,
         vector_index::VectorIndexBuildOptions,
     },
 };
@@ -53,6 +69,10 @@ pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
 pub const DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS: u64 = 50_000;
 
 pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
+
+/// The largest `blob-table-build-options.max-blob-table-size`, a quarter of
+/// the addressable blob table size.
+const MAX_BLOB_TABLE_SIZE: usize = 1 << 30;
 
 // If the number of panic regions of a table exceeds this threshold, the table
 // will be auto blacklisted.
@@ -198,12 +218,6 @@ pub struct Config {
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
-    /// Controls the field layout recorded for newly tracked FTS indexes.
-    /// When enabled, new tracked indexes keep the legacy single-field
-    /// `"body"` layout for rolling-upgrade compatibility. When disabled, new
-    /// tracked indexes use sorted `col_id.to_string()` Tantivy field names.
-    /// Existing tracked indexes keep the layout stored in metadata.
-    pub fts_new_index_use_legacy_field_layout: bool,
     /// Enable columnar table read. Default is false.
     #[online_config(skip)]
     pub read_columnar: bool,
@@ -244,8 +258,10 @@ pub struct Config {
     #[online_config(skip)]
     pub keyspace_auto_blacklist_threshold: u64,
 
-    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
-    /// memory limit for file loading based on system memory.
+    /// Memory ratio for required DFS file loading (0.0-1.0), used to
+    /// calculate its memory limit from system memory. Best-effort cache reads
+    /// use spare process-memory headroom, with their burst ceiling and bounded
+    /// unreserved allowance derived from this value.
     #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 
@@ -273,7 +289,12 @@ pub struct Config {
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
-    /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    /// Local SST metadata cache for TiKV startup. Changes require a restart.
+    #[online_config(skip)]
+    pub meta_pack: MetaPackConfig,
+
+    /// Enable IA by setting `ia.disk_cap > 0`. Set `ia.mem_cap` to 0 to disable
+    /// the small queue while keeping the disk cache enabled.
     #[online_config(submodule)]
     pub ia: IaConfig,
 
@@ -338,12 +359,8 @@ impl Default for Config {
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
-            ia: IaConfig {
-                mem_cap: AbsoluteOrPercentSize::Percent(15.0),
-                disk_cap: AbsoluteOrPercentSize::Percent(70.0),
-                dynamic_capacity: true,
-                ..Default::default()
-            },
+            meta_pack: MetaPackConfig::default(),
+            ia: IaConfig::default(),
             extra_dirs: vec![],
             columnar_table_build_options: Default::default(),
             vector_index_build_options: Default::default(),
@@ -351,7 +368,6 @@ impl Default for Config {
             ignore_columnar_table_load: false,
             build_columnar: false,
             build_fts_index: false,
-            fts_new_index_use_legacy_field_layout: true,
             read_columnar: false,
             gc_lock_extra_cf: true,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
@@ -360,6 +376,33 @@ impl Default for Config {
 }
 
 impl Config {
+    fn validate_blob_table_build_options(&self) -> Result<(), Box<dyn Error>> {
+        let opts = &self.blob_table_build_options;
+        if ![NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION].contains(&opts.compression_type) {
+            return Err(format!(
+                "invalid blob-table-build-options.compression-type {}",
+                opts.compression_type
+            )
+            .into());
+        }
+        // A zero threshold would also move empty values and tombstones into
+        // blob tables.
+        if opts.min_blob_size == 0 {
+            return Err("blob-table-build-options.min-blob-size must be positive".into());
+        }
+        // Blob offsets are `BlobOffset`s, and a table grows beyond this size by
+        // its record headers, the last key's versions and its meta, so keep
+        // plenty of headroom.
+        if opts.max_blob_table_size == 0 || opts.max_blob_table_size > MAX_BLOB_TABLE_SIZE {
+            return Err(format!(
+                "blob-table-build-options.max-blob-table-size {} must be in (0, {}]",
+                opts.max_blob_table_size, MAX_BLOB_TABLE_SIZE
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
@@ -402,6 +445,7 @@ impl Config {
                     .into(),
             );
         }
+        self.validate_blob_table_build_options()?;
         let mut keyspace_set = HashSet::new();
         for cfg in &self.per_keyspace_configs {
             if cfg.split_size_factor > 10.0 || cfg.split_size_factor < 0.1 {
@@ -423,6 +467,13 @@ impl Config {
         }
         if self.ia.ia_to_standard_transition_wait_timeout.0.is_zero() {
             return Err("kvengine.ia.ia-to-standard-transition-wait-timeout should be > 0".into());
+        }
+        if let Err(err) = validate_cache_capacity_ratio(self.ia.cache_cap_to_total_data_size_ratio)
+        {
+            return Err(err.to_string().into());
+        }
+        if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
+            return Err(err.to_string().into());
         }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
@@ -503,12 +554,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fts_new_index_field_layout_defaults_to_legacy_body() {
-        let cfg = Config::default();
-        assert!(cfg.fts_new_index_use_legacy_field_layout);
-    }
-
-    #[test]
     fn test_crossbeam_memtable_is_enabled_and_startup_only() {
         let cfg = Config::default();
         assert!(cfg.enable_crossbeam_memtable);
@@ -532,7 +577,6 @@ mod tests {
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
             cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
-        new_cfg.fts_new_index_use_legacy_field_layout = false;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
@@ -545,7 +589,6 @@ mod tests {
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
-            "fts_new_index_use_legacy_field_layout",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
@@ -568,6 +611,67 @@ mod tests {
         cfg.ia.ia_to_standard_transition_wait_timeout = ReadableDuration::secs(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_ia_cache_capacity_ratio() {
+        for invalid_ratio in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cfg = Config::default();
+            cfg.ia.cache_cap_to_total_data_size_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("cache-cap-to-total-data-size-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [-0.0, 0.0, f64::MIN_POSITIVE, 0.75, f64::MAX] {
+            let mut cfg = Config::default();
+            cfg.ia.cache_cap_to_total_data_size_ratio = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_ia_cache_capacity_shrink_step() {
+        let mut cfg = Config::default();
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("cache-capacity-shrink-step"));
+
+        cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_blob_table_build_options() {
+        // An unknown compression type panics the compactor on the first blob.
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.compression_type = 9;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("blob-table-build-options.compression-type"));
+
+        // A zero threshold would move empty values and tombstones into blobs.
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.min_blob_size = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("blob-table-build-options.min-blob-size"));
+
+        // A zero size divides by zero when estimating compaction output files,
+        // and blob offsets are u32 while a table overshoots its target size.
+        for max_blob_table_size in [0, (1 << 30) + 1] {
+            let mut cfg = Config::default();
+            cfg.blob_table_build_options.max_blob_table_size = max_blob_table_size;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("blob-table-build-options.max-blob-table-size"));
+        }
+
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.max_blob_table_size = 1 << 30;
+        cfg.validate().unwrap();
+        Config::default().validate().unwrap();
     }
 
     #[test]

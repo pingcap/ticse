@@ -1,6 +1,6 @@
 [package]
 name = "tikv"
-version = "8.5.4"
+version = "26.3.99"
 authors = ["The TiKV Authors"]
 description = "A distributed transactional key-value database powered by Rust and Raft"
 license = "Apache-2.0"
@@ -50,6 +50,7 @@ name = "tikv"
 [dependencies]
 anyhow = { workspace = true }
 api_version = { workspace = true }
+arc-swap = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 backtrace = { workspace = true }
@@ -58,7 +59,6 @@ bincode = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 case_macros = { workspace = true }
-causal_ts = { workspace = true }
 chrono = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
@@ -228,7 +228,7 @@ sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 # NOTE: LINDERA_CACHE is used in CI. If dictionary is updated, please update the cache in CI as well.
 # See https://github.com/pingyu/gha-runner-docker/blob/main/warm-lindera-cache.sh.
 lindera = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24" }
-tantivy = { git = "https://github.com/breezewish/tikv-tantivy.git", branch = "patch-0.22.1" }
+tantivy = { git = "https://github.com/pingcap/tantivy.git", branch = "cse-0.22.1" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229b2c1fcc44118bef7eff127128" }
@@ -342,7 +342,6 @@ backup = { path = "components/backup", default-features = false }
 batch-system = { path = "components/batch-system" }
 builtin_dfs = { path = "components/builtin_dfs" }
 case_macros = { path = "components/case_macros" }
-causal_ts = { path = "components/causal_ts" }
 check_table = { path = "components/check_table" }
 cdc = { path = "components/cdc", default-features = false }
 cloud = { path = "components/cloud" }
@@ -395,10 +394,10 @@ resource_metering = { path = "components/resource_metering" }
 rfengine = { path = "components/rfengine", default-features = true }
 rfenginepb = { path = "components/rfenginepb" }
 rfstore = { path = "components/rfstore", default-features = true }
-rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
 rusoto_credential = { git = "https://github.com/tikv/rusoto", branch = "cse" }
-rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse" }
-rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
+rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
 schema = { path = "components/schema" }
 security = { path = "components/security", default-features = false }
 sst_importer = { path = "components/sst_importer" }
@@ -442,8 +441,8 @@ slog = { version = "2.3", features = [
 ], default-features = true }
 slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
-tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "dda06dbf58f34e9c7633b8a55dc7a1141683cafe", default-features = false }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "683dad8fa3689deb243f2ff8ab5847c97af53e38" }
+tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "ab4be1c2cdd58d4e593202991fb520221c83bdfd", default-features = false }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "d80b6c5e7821b55f78092caead501ab0f00102da" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
 aligned-vec = { version = "0.6.1", default-features = true }
@@ -467,6 +466,9 @@ aws-credential-types = { version = "1", features = [
     "hardcoded-credentials",
 ], default-features = true }
 aws-sdk-kms = { version = "=1.40.0", default-features = false }
+aws-sdk-ec2 = { version = "=1.96.0", default-features = false, features = [
+    "rt-tokio",
+] }
 aws-sdk-s3 = { version = "=1.40.0", features = [
     "rt-tokio",
 ], default-features = false }
@@ -502,7 +504,7 @@ boolinator = { version = "2.4.0", default-features = true }
 bstr = { version = "0.2.17", default-features = true }
 bytemuck = { version = "1.14.3", default-features = true }
 byteorder = { version = "1.5.0", default-features = true }
-bytes = { version = "1.11.1", default-features = true }
+bytes = { version = "1.11.1", default-features = true, features = ["serde"] }
 cargo_metadata = { version = "0.9", default-features = true }
 cc = { version = "1.0", default-features = true }
 charabia = { version = "0.9.6", features = [
@@ -535,7 +537,6 @@ derivative = { version = "2", default-features = true }
 derive_more = { version = "0.99.3", default-features = true }
 dyn-clone = { version = "1.0", default-features = true }
 encoding_rs = { git = "https://github.com/xiongjiwei/encoding_rs.git", rev = "68e0bc5a72a37a78228d80cd98047326559cf43c", default-features = true }
-enum_dispatch = { version = "0.3.8", default-features = true }
 etcd-client = { git = "https://github.com/pingcap/etcd-client", rev = "14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e", features = [
     "pub-response-field",
     "tls-openssl-vendored",
@@ -667,6 +668,7 @@ raft-proto = { version = "0.7.0", default-features = false }
 rand = { version = "0.8", default-features = true }
 rand_isaac = { version = "0.3", default-features = true }
 rand_xorshift = { version = "0.3", default-features = true }
+rcgen = { version = "0.13", features = ["crypto", "pem", "ring"], default-features = false }
 regex = { version = "1.9.5", default-features = true }
 reqwest = { version = "0.11", features = [
     "blocking",
@@ -748,7 +750,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
 time = { version = "0.2.23", default-features = true }
-tokio = { version = "=1.41.1", features = [
+tokio = { version = "=1.43.1", features = [
     "fs",
     "full",
     "macros",
@@ -784,6 +786,7 @@ uuid = { version = "0.8.1", features = [
 ], default-features = true }
 vlog = { version = "0.1.4", default-features = true }
 walkdir = { version = "2", default-features = true }
+x509-parser = { version = "0.18", default-features = false }
 xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = [
     "serde",
 ], default-features = true }

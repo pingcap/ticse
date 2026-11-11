@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 #![feature(test)]
 
@@ -12,8 +24,9 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, black_box};
 use kvengine::{
     LOCK_CF, WRITE_CF,
     table::{
-        BIT_DELETE, InnerKey,
+        BIT_DELETE, ChecksumType, InnerKey, SnapVersion,
         memtable::{CfTable, WriteBatch},
+        sstable::L0Builder,
     },
 };
 
@@ -25,6 +38,21 @@ const MEMORY_PROFILE_ROUNDS: usize = 10;
 enum Backend {
     Arena,
     Crossbeam,
+}
+
+#[derive(Clone, Copy)]
+enum FlushIteratorKind {
+    Regular,
+    Flush,
+}
+
+impl FlushIteratorKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Flush => "flush",
+        }
+    }
 }
 
 impl Backend {
@@ -120,6 +148,28 @@ fn versioned_table(
     let mut batch = versioned_batch(keys, value_size, versions_per_key);
     table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
     table
+}
+
+fn build_l0(table: &CfTable, iterator_kind: FlushIteratorKind) -> bytes::Bytes {
+    let mut builder = L0Builder::new(
+        1,
+        16 * 1024,
+        SnapVersion::new(1, 1),
+        ChecksumType::Crc32c,
+        None,
+    );
+    let mut iterator = match iterator_kind {
+        FlushIteratorKind::Regular => table.get_cf(WRITE_CF).new_iterator(false),
+        FlushIteratorKind::Flush => table.get_cf(WRITE_CF).new_flush_iterator(),
+    };
+    iterator.rewind();
+    while iterator.valid() {
+        let key = iterator.key();
+        let value = iterator.value();
+        builder.add(WRITE_CF, key, &value, None).unwrap();
+        iterator.next_all_version();
+    }
+    builder.finish().unwrap().1
 }
 
 #[derive(Clone, Copy)]
@@ -441,7 +491,58 @@ fn run_deep_chain_profile(backend: Backend) {
     }
 }
 
+fn run_flush_build_profile(backend: Backend, iterator_kind: FlushIteratorKind) {
+    let entry_count = env_usize("MEMTABLE_PROFILE_ENTRIES", 250_000);
+    let key_size = env_usize("MEMTABLE_PROFILE_KEY_SIZE", 32);
+    let value_size = env_usize("MEMTABLE_PROFILE_VALUE_SIZE", 256);
+    let batch_entries = env_usize("MEMTABLE_PROFILE_BATCH_ENTRIES", 1_024);
+    let versions_per_key = env_usize("MEMTABLE_PROFILE_VERSIONS_PER_KEY", 1);
+    let repeats = env_usize("MEMTABLE_PROFILE_REPEATS", 5);
+    assert!(batch_entries > 0);
+    assert!(versions_per_key > 0);
+    let iterator = iterator_kind.name();
+    println!(
+        "CONFIG,mode=flush-build,backend={},iterator={iterator},keys={entry_count},key_size={key_size},value_size={value_size},versions_per_key={versions_per_key},batch_entries={batch_entries},repeats={repeats}",
+        backend.name(),
+    );
+
+    for repeat in 1..=repeats {
+        let table = backend.new_table();
+        let mut write_ns = 0;
+        for version in 1..=versions_per_key as u64 {
+            for first_id in (0..entry_count).step_by(batch_entries) {
+                let chunk_entries = batch_entries.min(entry_count - first_id);
+                let mut batch =
+                    memory_overhead_batch(first_id, chunk_entries, key_size, value_size, version);
+                let start = Instant::now();
+                table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
+                write_ns += elapsed_ns(start);
+            }
+        }
+        table.seal_for_test();
+
+        let start = Instant::now();
+        let l0 = build_l0(&table, iterator_kind);
+        let build_ns = elapsed_ns(start);
+        println!(
+            "FLUSH_BUILD,repeat={repeat},write_ns={write_ns},build_ns={build_ns},output_bytes={}",
+            l0.len(),
+        );
+    }
+}
+
 fn main() {
+    let flush_mode = std::env::args().find_map(|argument| match argument.as_str() {
+        "flush-build-arena" => Some((Backend::Arena, FlushIteratorKind::Flush)),
+        "flush-build-crossbeam-regular" => Some((Backend::Crossbeam, FlushIteratorKind::Regular)),
+        "flush-build-crossbeam" => Some((Backend::Crossbeam, FlushIteratorKind::Flush)),
+        _ => None,
+    });
+    if let Some((backend, iterator_kind)) = flush_mode {
+        run_flush_build_profile(backend, iterator_kind);
+        return;
+    }
+
     let mode = std::env::args().find_map(|argument| match argument.as_str() {
         "memory-profile-arena" => Some(("memory-profile", Backend::Arena)),
         "memory-profile-crossbeam" => Some(("memory-profile", Backend::Crossbeam)),

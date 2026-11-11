@@ -45,9 +45,6 @@ services:
       MINIO_ROOT_PASSWORD: minioadmin
       MINIO_REGION: us-west-2
       MINIO_REGION_NAME: us-west-2
-    ports:
-      - "9000:9000"
-      - "9001:9001"
     volumes:
       - minio-data:/data
     healthcheck:
@@ -81,9 +78,6 @@ services:
     image: hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:release-nextgen-202603
     entrypoint: ["/bin/sh"]
     command: ["-ec", "mkdir -p /var/log/pd && exec /pd-server --config /etc/pd/pd.toml"]
-    ports:
-      - "2379:2379"
-      - "2380:2380"
     volumes:
       - pd-data:/var/lib/pd
       - ./configs/pd.toml:/etc/pd/pd.toml:ro
@@ -120,8 +114,6 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
-    ports:
-      - "20181:20180"
     volumes:
       - tikv-1-data:/var/lib/tikv
       - tikv-1-raft:/var/lib/raft
@@ -143,8 +135,6 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
-    ports:
-      - "20182:20180"
     volumes:
       - tikv-2-data:/var/lib/tikv
       - tikv-2-raft:/var/lib/raft
@@ -166,8 +156,6 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
-    ports:
-      - "20183:20180"
     volumes:
       - tikv-3-data:/var/lib/tikv
       - tikv-3-raft:/var/lib/raft
@@ -237,9 +225,6 @@ services:
         condition: service_healthy
       copr-worker:
         condition: service_healthy
-    ports:
-      - "4000:4000"
-      - "10080:10080"
     volumes:
       - ./configs/tidb-system.toml:/etc/tidb/tidb.toml:ro
       - ./bootstrap/bootstrap-system.sql:/etc/tidb-bootstrap/bootstrap.sql:ro
@@ -270,9 +255,6 @@ services:
         condition: service_healthy
       copr-worker:
         condition: service_healthy
-    ports:
-      - "4001:4000"
-      - "10081:10080"
     volumes:
       - ./configs/tidb-normal.toml:/etc/tidb/tidb.toml:ro
       - ./bootstrap/bootstrap-normal.sql:/etc/tidb-bootstrap/bootstrap.sql:ro

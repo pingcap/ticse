@@ -3,13 +3,13 @@
 use std::{
     collections::VecDeque,
     fs::File,
-    io::Write,
+    io::{self, Write},
     path::Path,
     sync::{Arc, RwLock, mpsc as std_mpsc},
 };
 
 use bytes::BufMut;
-use file_system::IoRateLimiter;
+use file_system::{IoOp, IoRateLimiter, IoType};
 use rfenginepb::{PeerMeta, RaftLogFile};
 use tikv_util::{
     sys::SysQuota,
@@ -204,6 +204,31 @@ fn compact_peer_batches(
     })
 }
 
+/// Writes the rlog with optional rate limiting and syncs it before publication.
+pub(crate) fn write_rlog_data(
+    filename: &Path,
+    data: &[u8],
+    rate_limiter: Option<&IoRateLimiter>,
+) -> io::Result<()> {
+    let mut file = File::create(filename)?;
+    if let Some(rate_limiter) = rate_limiter {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let allowed = rate_limiter.request(
+                IoType::Compaction,
+                IoOp::Write,
+                remaining.len().min(WRITE_RLOG_BATCH_SIZE),
+            );
+            let (chunk, tail) = remaining.split_at(allowed);
+            file.write_all(chunk)?;
+            remaining = tail;
+        }
+    } else {
+        file.write_all(data)?;
+    }
+    file.sync_data()
+}
+
 fn write_raft_log_file(
     dir: &Path,
     rate_limiter: Option<Arc<IoRateLimiter>>,
@@ -240,26 +265,7 @@ fn write_raft_log_file(
         let checksum = crc32c::crc32c(&buf[origin_len..]);
         buf.put_u32_le(checksum);
     }
-    let mut file = File::create(filename)?;
-    if let Some(rate_limiter) = &rate_limiter {
-        let synced_size = file_system::write_all_with_rate_limiter(
-            &mut file,
-            &buf,
-            rate_limiter,
-            WRITE_RLOG_BATCH_SIZE,
-        )?;
-        let remained_size = buf.len() - synced_size;
-        if remained_size > 0 {
-            // `write_all_with_rate_limiter(...)` has already persisted every
-            // full `WRITE_RLOG_BATCH_SIZE` chunk. Only the final short tail may
-            // remain unsynced, so finish durability here and let the caller
-            // keep a simple "write file -> return durable metadata" contract.
-            file.sync_data()?;
-        }
-    } else {
-        file.write_all(&buf)?;
-        file.sync_data()?;
-    }
+    write_rlog_data(&filename, &buf, rate_limiter.as_deref())?;
 
     let meta = RaftLogFile {
         first_index: first,
@@ -338,7 +344,7 @@ mod tests {
     fn test_compact_epoch_with_empty_batches() {
         let dir = tempdir().unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(1);
 
         let result = pool
@@ -362,7 +368,7 @@ mod tests {
         init_logger();
         let dir = tempdir().unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
         let mut pb1 = PeerBatch::new(1, 11, 1);
@@ -395,7 +401,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing_dir = dir.path().join("missing");
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::new(0, 0)));
         let pool = SubCompactionPool::new(2);
 
         let mut pb1 = PeerBatch::new(1, 11, 1);

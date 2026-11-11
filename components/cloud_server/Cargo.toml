@@ -23,16 +23,18 @@ testexport = [
 nortcheck = []
 
 [dependencies]
+aliyun = { workspace = true }
 api_version = { workspace = true }
 async-stream = { workspace = true }
+aws = { workspace = true, features = ["io-capacity"] }
 backtrace = { workspace = true }
 backup = { workspace = true }
 builtin_dfs = { workspace = true }
 bytes = { workspace = true }
-causal_ts = { workspace = true }
 cdc = { workspace = true }
 chrono = { workspace = true }
 clap = "2.32"
+cloud = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
@@ -90,6 +92,7 @@ rev_lines = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+schema = { workspace = true }
 seahash = { workspace = true }
 security = { workspace = true }
 serde = { workspace = true }
@@ -126,3 +129,9 @@ yatp = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+
+[dev-dependencies]
+cloud_encryption = { workspace = true, features = ["testexport"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }

@@ -4,12 +4,12 @@
 use std::{cell::RefCell, mem, sync::Arc};
 
 use collections::HashMap;
-use kvproto::{metapb, pdpb::QueryKind};
+use kvproto::pdpb::QueryKind;
 use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, util::build_key_range};
+use raftstore::store::{ReadStats, is_load_based_split_enabled, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -58,6 +58,9 @@ make_auto_flush_static_metric! {
         seek_tombstone,
         seek_for_prev_tombstone,
         raw_value_tombstone,
+        bypass_resolved,
+        readthrough,
+        readthrough_used,
     }
 
     pub label_enum WaitType {
@@ -94,6 +97,13 @@ make_auto_flush_static_metric! {
     pub struct MemLockCheckHistogramVec: LocalHistogram {
         "result" => MemLockCheckResult,
     }
+}
+
+pub(crate) fn is_user_read_req(req_tag: ReqTag) -> bool {
+    matches!(
+        req_tag,
+        ReqTag::select | ReqTag::index | ReqTag::db9_select | ReqTag::db9_index
+    )
 }
 
 lazy_static! {
@@ -182,7 +192,7 @@ lazy_static! {
     ).unwrap();
     pub static ref COPR_REMOTE_DECISION_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_remote_decision_total",
-        "Total number of remote coprocessor offload decisions",
+        "Total number of remote coprocessor routing decisions by result and reason",
         &["result", "reason"],
     )
     .unwrap();
@@ -190,6 +200,12 @@ lazy_static! {
         "tikv_coprocessor_remote_fallback_total",
         "Total number of remote coprocessor requests that fall back to local execution",
         &["reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_ANALYZE_BATCH_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_analyze_batch_total",
+        "Total number of remote Analyze batches by result and V1 fallback reason",
+        &["result", "reason"],
     )
     .unwrap();
     pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
@@ -273,6 +289,9 @@ impl From<GcKeysDetail> for ScanKind {
             GcKeysDetail::seek_tombstone => ScanKind::seek_tombstone,
             GcKeysDetail::seek_for_prev_tombstone => ScanKind::seek_for_prev_tombstone,
             GcKeysDetail::raw_value_tombstone => ScanKind::raw_value_tombstone,
+            GcKeysDetail::bypass_resolved => ScanKind::bypass_resolved,
+            GcKeysDetail::readthrough => ScanKind::readthrough,
+            GcKeysDetail::readthrough_used => ScanKind::readthrough_used,
         }
     }
 }
@@ -336,18 +355,17 @@ pub fn tls_collect_read_flow(
     });
 }
 
-pub fn tls_collect_query(
-    region_id: u64,
-    peer: &metapb::Peer,
-    start_key: &[u8],
-    end_key: &[u8],
-    reverse_scan: bool,
-) {
+pub fn tls_collect_query(region_id: u64, start_key: &[u8], end_key: &[u8], reverse_scan: bool) {
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
-        let key_range = build_key_range(start_key, end_key, reverse_scan);
-        m.local_read_stats
-            .add_query_num(region_id, peer, key_range, QueryKind::Coprocessor);
+        if is_load_based_split_enabled() {
+            let key_range = build_key_range(start_key, end_key, reverse_scan);
+            m.local_read_stats
+                .add_query_num(region_id, key_range, QueryKind::Coprocessor);
+        } else {
+            m.local_read_stats
+                .add_query_count(region_id, QueryKind::Coprocessor, 1);
+        }
     });
 }
 

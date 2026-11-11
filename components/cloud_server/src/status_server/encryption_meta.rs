@@ -32,6 +32,16 @@ pub enum EncryptionMetaGenMode {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         encryption_context: BTreeMap<String, String>,
     },
+    SwitchCmek {
+        cmek_id: String,
+        vendor: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
+    },
 }
 
 impl Default for EncryptionMetaGenMode {
@@ -39,6 +49,55 @@ impl Default for EncryptionMetaGenMode {
         EncryptionMetaGenMode::RotateDataKey {
             max_data_key_age: None,
         }
+    }
+}
+
+impl EncryptionMetaGenMode {
+    /// Checks request-supplied KMS targets before accessing key material.
+    /// Empty endpoints use the vendor's normal deployment configuration.
+    pub fn validate_kms_target(
+        &self,
+        security_config: &security::SecurityConfig,
+    ) -> Result<(), DeriveError> {
+        let (vendor, region, endpoint) = match self {
+            Self::RotateDataKey { .. } => return Ok(()),
+            Self::EnableCmek {
+                vendor,
+                region,
+                endpoint,
+                ..
+            }
+            | Self::SwitchCmek {
+                vendor,
+                region,
+                endpoint,
+                ..
+            } => (vendor, region, endpoint),
+        };
+        if vendor.parse::<cloud_encryption::KmsVendor>().ok()
+            == Some(cloud_encryption::KmsVendor::Test)
+        {
+            return Ok(());
+        }
+        let region = region.as_deref().unwrap_or_default();
+        // Regions can be interpolated into vendor endpoint URLs. Reject URL
+        // delimiters even when the caller leaves endpoint selection to the SDK.
+        if !region.is_empty() && !cloud::kms::is_valid_region(region) {
+            return Err(DeriveError::BadRequest("invalid KMS region".to_owned()));
+        }
+        let endpoint = endpoint.as_deref().unwrap_or_default();
+        if !endpoint.is_empty()
+            && !security_config.trusted_kms_endpoints.iter().any(|target| {
+                target.vendor.eq_ignore_ascii_case(vendor)
+                    && target.region == region
+                    && target.endpoint == endpoint
+            })
+        {
+            return Err(DeriveError::BadRequest(
+                "KMS target is not listed in security.trusted-kms-endpoints".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -65,6 +124,9 @@ pub enum DeriveResult {
 /// Error during meta derivation, with HTTP status code.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DeriveError {
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -78,6 +140,7 @@ pub enum DeriveError {
 impl DeriveError {
     pub fn status_code(&self) -> StatusCode {
         match self {
+            DeriveError::BadRequest(_) => StatusCode::BAD_REQUEST,
             DeriveError::NotFound(_) => StatusCode::NOT_FOUND,
             DeriveError::Conflict(_) => StatusCode::CONFLICT,
             DeriveError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -230,6 +293,81 @@ pub async fn derive_enable_cmek(
         meta,
         file_id,
         data_key_id,
+        new_data_key_generated: None,
+    })
+}
+
+pub async fn derive_switch_cmek(
+    existing_meta: Option<kvenginepb::EncryptionMeta>,
+    keyspace_id: u32,
+    cmek_id: String,
+    vendor: String,
+    region: Option<String>,
+    endpoint: Option<String>,
+    encryption_context: BTreeMap<String, String>,
+    encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
+    pd_client: &Arc<dyn PdClient>,
+) -> Result<DeriveResult, DeriveError> {
+    let mut meta = existing_meta
+        .ok_or_else(|| DeriveError::NotFound("encryption meta not found in shard".into()))?;
+    // The shard range has already been validated against the request keyspace,
+    // so the generated meta should always follow the request keyspace_id.
+    meta.keyspace_id = keyspace_id;
+    if !meta.has_master_key() {
+        return Err(DeriveError::Internal(
+            "existing encryption meta missing master_key".into(),
+        ));
+    }
+
+    let old_master_key = encryption_key_manager
+        .get_or_decrypt_master_key(&meta)
+        .map_err(|e| DeriveError::Internal(format!("failed to decrypt master key: {}", e)))?;
+
+    let new_master_key_cfg = cloud_encryption::MasterKeyConfig {
+        key_id: cmek_id.clone(),
+        vendor: vendor.clone(),
+        region: region.clone().unwrap_or_default(),
+        endpoint: endpoint.clone().unwrap_or_default(),
+        cipher_text: String::new(),
+        encryption_context: encryption_context.clone(),
+    };
+    let encrypted_master_key = new_master_key_cfg
+        .rewrap_master_key(&old_master_key)
+        .await
+        .map_err(|e| {
+            DeriveError::Internal(format!("failed to encrypt master key with new CMEK: {}", e))
+        })?;
+
+    let old_epoch = meta.get_current().clone();
+    meta.mut_history().push(old_epoch.clone());
+
+    let file_id = pd_client
+        .batch_get_tso(1)
+        .await
+        .map_err(|e| DeriveError::Internal(format!("failed to get tso: {}", e)))?
+        .into_inner();
+
+    let mut current = old_epoch;
+    current.set_file_id(file_id);
+    meta.set_current(current);
+
+    let mut master_key = kvenginepb::MasterKey::default();
+    master_key.set_cmek_id(cmek_id);
+    master_key.set_vendor(vendor);
+    if let Some(region) = region {
+        master_key.set_region(region);
+    }
+    if let Some(endpoint) = endpoint {
+        master_key.set_endpoint(endpoint);
+    }
+    master_key.set_ciphertext(encrypted_master_key.to_vec());
+    cloud_encryption::set_master_key_encryption_context(&mut master_key, &encryption_context);
+    meta.set_master_key(master_key);
+
+    Ok(DeriveResult::NewMeta {
+        file_id,
+        data_key_id: meta.get_current().get_data_key_id(),
+        meta,
         new_data_key_generated: None,
     })
 }

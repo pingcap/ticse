@@ -3,6 +3,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt,
     future::Future,
     ops::Deref,
@@ -296,6 +297,7 @@ impl SsTable {
 
         let mut footer = Footer::default();
         footer.unmarshal(footer_data);
+        footer.validate_offsets(data_len)?;
 
         let meta_off = footer.meta_offset() as usize;
         if data_len < meta_off {
@@ -327,6 +329,9 @@ pub struct SsTableCore {
     pub tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
+    /// The bytes of inline values at least `min_blob_size` long, or `None` for
+    /// tables whose builder did not record it.
+    pub blob_eligible_inline_size: Option<u64>,
     encryption_state: EncryptionState,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
@@ -348,7 +353,12 @@ impl SsTableCore {
         encryption_state: EncryptionState,
         ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
-        let size = end_off - start_off;
+        if end_off > file.size() {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let size = end_off
+            .checked_sub(start_off)
+            .ok_or(table::Error::InvalidFileSize)?;
 
         let (footer, props_data) = match ctx.take_footer_and_properties() {
             Some(x) => x,
@@ -366,8 +376,12 @@ impl SsTableCore {
                 (footer, props_data)
             }
         };
+        footer.validate_offsets(size as usize)?;
 
-        let mut prop_slice = &props_data.chunk()[4..]; // Trim checksum.
+        let mut prop_slice = props_data
+            .chunk()
+            .get(4..)
+            .ok_or(table::Error::InvalidFileSize)?; // Trim checksum.
         let mut smallest_buf = Bytes::new();
         let mut biggest_buf = Bytes::new();
         let mut max_ts = 0;
@@ -377,33 +391,36 @@ impl SsTableCore {
         let mut tombs = 0;
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
+        let mut blob_eligible_inline_size = None;
         let mut encryption_ver = 0;
         let mut snap_version = SnapVersion::default();
         while !prop_slice.is_empty() {
-            let (key, val, remain) = parse_prop_data(prop_slice);
+            let (key, val, remain) = parse_prop_data(prop_slice)?;
             prop_slice = remain;
             if key == PROP_KEY_SMALLEST {
                 smallest_buf = Bytes::copy_from_slice(val);
             } else if key == PROP_KEY_BIGGEST {
                 biggest_buf = Bytes::copy_from_slice(val);
             } else if key == PROP_KEY_MAX_TS {
-                max_ts = LittleEndian::read_u64(val);
+                max_ts = parse_u64_property(val)?;
             } else if key == PROP_KEY_MAX_LOCK_TS {
-                max_lock_ts = LittleEndian::read_u64(val);
+                max_lock_ts = parse_u64_property(val)?;
             } else if key == PROP_KEY_ENTRIES {
-                entries = LittleEndian::read_u32(val);
+                entries = parse_u32_property(val)?;
             } else if key == PROP_KEY_OLD_ENTRIES {
-                old_entries = LittleEndian::read_u32(val);
+                old_entries = parse_u32_property(val)?;
             } else if key == PROP_KEY_TOMBS {
-                tombs = LittleEndian::read_u32(val);
+                tombs = parse_u32_property(val)?;
             } else if key == PROP_KEY_KV_SIZE {
-                kv_size = Some(LittleEndian::read_u64(val));
+                kv_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
-                in_use_total_blob_size = LittleEndian::read_u64(val);
+                in_use_total_blob_size = parse_u64_property(val)?;
+            } else if key == PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE {
+                blob_eligible_inline_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ENCRYPTION_VER {
-                encryption_ver = LittleEndian::read_u32(val);
+                encryption_ver = parse_u32_property(val)?;
             } else if key == PROP_KEY_SNAP_VERSION {
-                snap_version = LittleEndian::read_u64(val).into();
+                snap_version = parse_u64_property(val)?.into();
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
@@ -422,6 +439,7 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
+            blob_eligible_inline_size,
             encryption_ver,
             encryption_state,
             snap_version,
@@ -452,6 +470,7 @@ impl SsTableCore {
         if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
+        footer.validate_offsets(size as usize)?;
         let props_data = file.read_table_meta(
             start_off + footer.properties_offset as u64,
             footer.properties_len(size as usize),
@@ -477,12 +496,17 @@ impl SsTableCore {
 
         let meta_size = table_meta_file.size();
         let table_meta_off = footer.meta_offset() as u64;
-        let table_size = table_meta_off + meta_size;
+        let table_size = table_meta_off
+            .checked_add(meta_size)
+            .and_then(|size| usize::try_from(size).ok())
+            .ok_or(table::Error::InvalidFileSize)?;
+        footer.validate_offsets(table_size)?;
+        let properties_off = u64::from(footer.properties_offset)
+            .checked_sub(table_meta_off)
+            .ok_or(table::Error::InvalidFileSize)?;
 
-        let props_data = table_meta_file.read_table_meta(
-            footer.properties_offset as u64 - table_meta_off,
-            footer.properties_len(table_size as usize),
-        )?;
+        let props_data =
+            table_meta_file.read_table_meta(properties_off, footer.properties_len(table_size))?;
         let mut prop_slice = props_data.chunk();
         validate_checksum_with_fix(
             prop_slice,
@@ -490,13 +514,13 @@ impl SsTableCore {
             table_meta_file,
             &EncryptionState::Disabled,
         )?;
-        prop_slice = &prop_slice[4..];
+        prop_slice = prop_slice.get(4..).ok_or(table::Error::InvalidFileSize)?;
         while !prop_slice.is_empty() {
-            let (key, val, remain) = parse_prop_data(prop_slice);
+            let (key, val, remain) = parse_prop_data(prop_slice)?;
             prop_slice = remain;
             if key == prop_key {
                 let v = match key {
-                    PROP_KEY_MAX_TS => SsTableProperty::MaxTs(LittleEndian::read_u64(val)),
+                    PROP_KEY_MAX_TS => SsTableProperty::MaxTs(parse_u64_property(val)?),
                     _ => {
                         return Err(table::Error::Other(format!(
                             "property not supported: {:?}",
@@ -548,19 +572,32 @@ impl SsTableCore {
         Index::new(idx_data)
     }
 
-    pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
+    /// Loads the current-version block index.
+    ///
+    /// When `fill_cache` is false, an existing cached index is reused, but a
+    /// cache miss is loaded without inserting the result into the shared block
+    /// cache.
+    pub fn try_load_index(&self, fill_cache: bool) -> Result<Arc<Index>> {
+        let offset = self.footer.index_offset;
+        let length = self
+            .footer
+            .old_index_offset
+            .checked_sub(offset)
+            .ok_or(table::Error::InvalidFileSize)? as usize;
         let key = self.index_cache_key();
-        let (offset, length) = (self.footer.index_offset, self.footer.index_len());
         if fill_cache {
             self.cache
                 .try_get_index_with(key, || self.init_index(offset, length))
-                .expect("load index")
         } else if let Some(index) = self.cache.get_cached_index(&key) {
-            index
+            Ok(index)
         } else {
             self.cache.report_cache_miss();
-            Arc::new(self.init_index(offset, length).expect("load index"))
+            self.init_index(offset, length).map(Arc::new)
         }
+    }
+
+    pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
+        self.try_load_index(fill_cache).expect("load index")
     }
 
     pub fn load_old_index(&self, fill_cache: bool) -> Arc<Index> {
@@ -629,6 +666,12 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
+        // A sync-backed table must never reach `File::read_async`. Routing it
+        // here lets one async iterator walk mixed inputs — a streamed L1
+        // beside a whole-file L0 — which async seek and rewind need.
+        if self.file.is_sync() {
+            return self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache);
+        }
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache
             .try_get_with_ext_async(
@@ -831,6 +874,11 @@ impl SsTableCore {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }
 
+    /// Encoded current-version index bytes, excluding the old-version index.
+    pub fn current_index_size(&self) -> u64 {
+        self.footer.index_len() as u64
+    }
+
     fn data_end_offset(&self) -> u32 {
         self.start_off as u32 + self.footer.data_len() as u32
     }
@@ -921,7 +969,9 @@ pub struct Index {
 
 impl Index {
     pub(crate) fn new(data: Bytes) -> Result<Self> {
-        Self::new_with_opts(data, BLOCK_ADDR_SIZE)
+        let index = Self::new_with_opts(data, BLOCK_ADDR_SIZE)?;
+        index.validate_block_key_order()?;
+        Ok(index)
     }
 
     pub(crate) fn new_for_blob(data: Bytes) -> Result<Self> {
@@ -930,18 +980,56 @@ impl Index {
 
     fn new_with_opts(mut data: Bytes, block_addr_size: usize) -> Result<Self> {
         let encoded_len = data.len();
-        let _checksum = data.get_u32_le();
-        assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
+        if data.len() < 12 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        data.advance(4); // The checksum is validated before parsing the index.
+        let format = data.get_u32_le();
+        if format != INDEX_FORMAT_V1 {
+            return Err(table::Error::Other(format!(
+                "unsupported index format {}",
+                format
+            )));
+        }
         let num_blocks = data.get_u32_le() as usize;
-        let block_key_offs = data.slice(..num_blocks * 4);
+        let block_key_offs_len = num_blocks
+            .checked_mul(4)
+            .ok_or(table::Error::InvalidFileSize)?;
+        let block_addrs_len = num_blocks
+            .checked_mul(block_addr_size)
+            .ok_or(table::Error::InvalidFileSize)?;
+        let fixed_fields_len = block_key_offs_len
+            .checked_add(block_addrs_len)
+            .and_then(|len| len.checked_add(2))
+            .ok_or(table::Error::InvalidFileSize)?;
+        if data.len() < fixed_fields_len {
+            return Err(table::Error::InvalidFileSize);
+        }
+
+        let block_key_offs = data.slice(..block_key_offs_len);
         data.advance(block_key_offs.len());
-        let block_addrs = data.slice(..num_blocks * block_addr_size);
+        let block_addrs = data.slice(..block_addrs_len);
         data.advance(block_addrs.len());
         let common_prefix_len = data.get_u16_le() as usize;
+        if data.len() < common_prefix_len + 4 {
+            return Err(table::Error::InvalidFileSize);
+        }
         let common_prefix = data.slice(..common_prefix_len);
         data.advance(common_prefix.len());
         let block_key_len = data.get_u32_le() as usize;
+        if data.len() != block_key_len {
+            return Err(table::Error::InvalidFileSize);
+        }
         let block_keys = data.slice(..block_key_len);
+
+        let mut previous_off = 0;
+        for (index, offset) in block_key_offs.chunks_exact(4).enumerate() {
+            let offset = LittleEndian::read_u32(offset) as usize;
+            if (index == 0 && offset != 0) || offset < previous_off || offset > block_key_len {
+                return Err(table::Error::InvalidFileSize);
+            }
+            previous_off = offset;
+        }
         Ok(Self {
             common_prefix,
             block_key_offs,
@@ -949,6 +1037,15 @@ impl Index {
             block_keys,
             encoded_len,
         })
+    }
+
+    fn validate_block_key_order(&self) -> Result<()> {
+        for i in 1..self.num_blocks() {
+            if self.block_diff_key(i - 1) >= self.block_diff_key(i) {
+                return Err(table::Error::InvalidFileSize);
+            }
+        }
+        Ok(())
     }
 
     fn get_common_prefix(&self) -> InnerKey<'_> {
@@ -1342,11 +1439,9 @@ impl BlockCache {
         match self {
             Self::Quick(_) => {
                 crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-                tracker::with_tls_tracker(|t| {
-                    t.metrics.kv_engine_cache_miss += 1;
-                });
+                tracker::record_kv_engine_cache_miss();
             }
-            Self::None => {}
+            Self::None => tracker::record_kv_engine_block_read(),
         }
     }
 }
@@ -1366,7 +1461,7 @@ pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> R
             "data is too short",
         )));
     }
-    let checksum_type: ChecksumType = footer.checksum_type.into();
+    let checksum_type = ChecksumType::try_from(footer.checksum_type)?;
     let checksum = LittleEndian::read_u32(data);
     let content = &data[4..];
     let got_checksum = checksum_type.checksum(content);
@@ -1426,16 +1521,113 @@ pub fn parse_file_id(path: &Path) -> Result<u64> {
     Err(table::Error::InvalidFileName)
 }
 
-fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
-    let key_len = LittleEndian::read_u16(prop_data) as usize;
-    prop_data = &prop_data[2..];
-    let key = &prop_data[..key_len];
-    prop_data = &prop_data[key_len..];
-    let val_len = LittleEndian::read_u32(prop_data) as usize;
-    prop_data = &prop_data[4..];
-    let val = &prop_data[..val_len];
-    let remained = &prop_data[val_len..];
-    (key, val, remained)
+/// What a compaction's memory reservation reads out of an input SST's
+/// properties, from a meta tail that is already downloaded.
+#[derive(Default)]
+pub struct SizingProperties {
+    /// `key + user_meta + value` summed over the main-region entries, so the
+    /// bytes the builder held before it compressed them. Every file that has
+    /// `old_kv_size` also has it.
+    pub kv_size: u64,
+    /// The same for the old-version entries. `None` on a file written before
+    /// the property existed.
+    pub old_kv_size: Option<u64>,
+    /// The blob lengths `old_kv_size` counts for old blob refs. Present
+    /// whenever `old_kv_size` is.
+    pub old_blob_size: u64,
+    /// Old-version entries, each of which a kept blob ref costs one ref.
+    pub old_entries: u32,
+    /// Main-region entries, which is what sizes the output's key filter.
+    pub entries: u32,
+    /// Non-zero when values sit in blob tables, which makes `kv_size`
+    /// unusable as a ratio: it counts the blob, the block holds a 20-byte ref.
+    pub in_use_total_blob_size: u64,
+}
+
+/// Reads the sizing properties out of `table_meta_file`, which starts at
+/// `table_meta_off` in the actual file. The caller must have checked that
+/// `table_meta_off` is `footer.meta_offset()`, which is what puts the
+/// properties section inside the tail; `table_size` is the whole file's size.
+pub fn read_sizing_properties(
+    table_meta_file: &dyn File,
+    table_meta_off: u64,
+    footer: &Footer,
+    table_size: usize,
+) -> Result<SizingProperties> {
+    let properties_off = u64::from(footer.properties_offset)
+        .checked_sub(table_meta_off)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let props_data =
+        table_meta_file.read_table_meta(properties_off, footer.properties_len(table_size))?;
+    let prop_slice = props_data.chunk();
+    validate_checksum_with_fix(
+        prop_slice,
+        footer,
+        table_meta_file,
+        &EncryptionState::Disabled,
+    )?;
+    let mut prop_slice = prop_slice.get(4..).ok_or(table::Error::InvalidFileSize)?; // Trim checksum.
+    let mut props = SizingProperties::default();
+    while !prop_slice.is_empty() {
+        let (key, val, remain) = parse_prop_data(prop_slice)?;
+        prop_slice = remain;
+        if key == PROP_KEY_KV_SIZE {
+            props.kv_size = parse_u64_property(val)?;
+        } else if key == PROP_KEY_OLD_KV_SIZE {
+            props.old_kv_size = Some(parse_u64_property(val)?);
+        } else if key == PROP_KEY_OLD_BLOB_SIZE {
+            props.old_blob_size = parse_u64_property(val)?;
+        } else if key == PROP_KEY_OLD_ENTRIES {
+            props.old_entries = parse_u32_property(val)?;
+        } else if key == PROP_KEY_ENTRIES {
+            props.entries = parse_u32_property(val)?;
+        } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
+            props.in_use_total_blob_size = parse_u64_property(val)?;
+        }
+    }
+    Ok(props)
+}
+
+/// Parses one `(key, value)` property from the front of `prop_data` and returns
+/// it with the remaining bytes. Fails if the lengths overrun `prop_data`.
+pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
+    let key_len = prop_data
+        .get(..2)
+        .map(LittleEndian::read_u16)
+        .ok_or(table::Error::InvalidFileSize)? as usize;
+    let prop_data = prop_data.get(2..).ok_or(table::Error::InvalidFileSize)?;
+    let key = prop_data
+        .get(..key_len)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let prop_data = prop_data
+        .get(key_len..)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let val_len = prop_data
+        .get(..4)
+        .map(LittleEndian::read_u32)
+        .ok_or(table::Error::InvalidFileSize)? as usize;
+    let prop_data = prop_data.get(4..).ok_or(table::Error::InvalidFileSize)?;
+    let val = prop_data
+        .get(..val_len)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let remained = prop_data
+        .get(val_len..)
+        .ok_or(table::Error::InvalidFileSize)?;
+    Ok((key, val, remained))
+}
+
+fn parse_u32_property(val: &[u8]) -> Result<u32> {
+    if val.len() != std::mem::size_of::<u32>() {
+        return Err(table::Error::InvalidFileSize);
+    }
+    Ok(LittleEndian::read_u32(val))
+}
+
+fn parse_u64_property(val: &[u8]) -> Result<u64> {
+    if val.len() != std::mem::size_of::<u64>() {
+        return Err(table::Error::InvalidFileSize);
+    }
+    Ok(LittleEndian::read_u64(val))
 }
 
 pub fn id_to_filename(id: u64) -> String {
@@ -1627,6 +1819,309 @@ mod tests {
             block_addrs: Bytes::from(vec![0; BLOCK_ADDR_SIZE]),
             block_keys: Bytes::from_static(b"k"),
             encoded_len,
+        }
+    }
+
+    fn encode_test_property(key: &[u8], val: &[u8]) -> Vec<u8> {
+        let mut encoded = Vec::with_capacity(2 + key.len() + 4 + val.len());
+        encoded.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        encoded.extend_from_slice(key);
+        encoded.extend_from_slice(&(val.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(val);
+        encoded
+    }
+
+    fn rewrite_test_checksum(data: &mut [u8], start: usize, end: usize, checksum_type: u8) {
+        let checksum = ChecksumType::try_from(checksum_type)
+            .unwrap()
+            .checksum(&data[start + 4..end]);
+        LittleEndian::write_u32(&mut data[start..start + 4], checksum);
+    }
+
+    #[test]
+    fn test_total_blob_size_counts_new_and_passed_through_versions() {
+        use crate::table::blobtable::BlobRef;
+
+        let mut builder = new_table_builder_for_test(1);
+        // Two versions of key `a` are separated into blob file 7 by this build.
+        for (version, offset) in [(20, 0), (10, 100)] {
+            let mut val = Value::new_with_meta_version(0, version, 0, &[]);
+            val.set_blob_ref();
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"a"),
+                    &val,
+                    Some(BlobRef::new(7, offset, 100, 200)),
+                )
+                .unwrap();
+        }
+        // Two versions of key `b` are `BlobRef`s to blob file 3 passed through.
+        for (version, offset) in [(20, 0), (10, 50)] {
+            let mut val = Value::new_with_meta_version(0, version, 0, &[]);
+            val.set_blob_ref();
+            let mut buf = vec![0; val.encoded_size_with_blob_ref()];
+            val.encode_with_blob_ref(&mut buf, BlobRef::new(3, offset, 50, 50));
+            builder
+                .add(InnerKey::from_inner_buf(b"b"), &Value::decode(&buf), None)
+                .unwrap();
+        }
+        // An inline value references no blob file.
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"c"),
+                &Value::new_with_meta_version(0, 20, 0, b"inline"),
+                None,
+            )
+            .unwrap();
+        let mut buf = vec![];
+        builder.finish(0, &mut buf).unwrap();
+
+        // SSTs written by the earlier branch may still contain per-file
+        // accounting. Ignore it while reading the aggregate property.
+        let mut legacy_refs = vec![];
+        for (fid, ref_bytes) in [(3u64, 100u32), (7, 200)] {
+            legacy_refs.extend_from_slice(&fid.to_le_bytes());
+            legacy_refs.extend_from_slice(&2u32.to_le_bytes());
+            legacy_refs.extend_from_slice(&ref_bytes.to_le_bytes());
+        }
+        let footer_off = buf.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&buf[footer_off..]);
+        let legacy_property = encode_test_property(b"blob_refs", &legacy_refs);
+        buf.splice(footer_off..footer_off, legacy_property);
+        let footer_off = buf.len() - FOOTER_SIZE;
+        rewrite_test_checksum(
+            &mut buf,
+            footer.properties_offset as usize,
+            footer_off,
+            footer.checksum_type,
+        );
+
+        let sst = SsTable::new(
+            Arc::new(crate::table::file::InMemFile::new(1, buf.into())),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+
+        assert_eq!(sst.total_blob_size(), 300);
+        assert_eq!(sst.kv_size, 259);
+        assert_eq!(sst.entries, 3);
+        assert_eq!(sst.old_entries, 2);
+    }
+
+    #[test]
+    fn test_blob_eligible_inline_size_counts_large_inline_values() {
+        use crate::table::blobtable::BlobRef;
+
+        let build = |min_blob_size: Option<u32>| {
+            let mut builder = new_table_builder_for_test(1);
+            if let Some(min_blob_size) = min_blob_size {
+                builder.set_min_blob_size(min_blob_size);
+            }
+            // Both versions of key `a` are inline and at least the threshold.
+            for (version, len) in [(20, 150), (10, 120)] {
+                let val_buf = vec![b'a'; len];
+                let val = Value::new_with_meta_version(0, version, 0, &val_buf);
+                builder
+                    .add(InnerKey::from_inner_buf(b"a"), &val, None)
+                    .unwrap();
+            }
+            // A small inline value stays below the threshold.
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"b"),
+                    &Value::new_with_meta_version(0, 20, 0, &[b'b'; 50]),
+                    None,
+                )
+                .unwrap();
+            // A value in a blob table is already separated.
+            let mut val = Value::new_with_meta_version(0, 20, 0, &[]);
+            val.set_blob_ref();
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"c"),
+                    &val,
+                    Some(BlobRef::new(7, 0, 300, 300)),
+                )
+                .unwrap();
+            let mut buf = vec![];
+            builder.finish(0, &mut buf).unwrap();
+            SsTable::new(
+                Arc::new(crate::table::file::InMemFile::new(1, buf.into())),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(build(Some(100)).blob_eligible_inline_size, Some(270));
+        // Without the threshold the size is unknown rather than zero.
+        assert_eq!(build(None).blob_eligible_inline_size, None);
+    }
+
+    #[test]
+    fn test_index_rejects_malformed_encoding() {
+        assert!(matches!(
+            Index::new(Bytes::new()),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
+
+        let mut data = vec![0; 12];
+        LittleEndian::write_u32(&mut data[4..8], INDEX_FORMAT_V1);
+        LittleEndian::write_u32(&mut data[8..12], 1);
+        assert!(matches!(
+            Index::new(data.into()),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
+
+        let mut data = vec![0; 12];
+        LittleEndian::write_u32(&mut data[4..8], INDEX_FORMAT_V1 + 1);
+        assert!(matches!(
+            Index::new(data.into()),
+            Err(crate::table::Error::Other(_))
+        ));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_rejects_malformed_properties_with_valid_checksum() {
+        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = new_table_builder_for_test(file_id);
+        let value_buf = Value::encode_buf(0, &[0], 1, b"value");
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key"),
+                &Value::decode(&value_buf),
+                None,
+            )
+            .unwrap();
+        let mut valid_data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut valid_data).unwrap();
+
+        let valid_footer_offset = valid_data.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&valid_data[valid_footer_offset..]);
+        let properties_offset = footer.properties_offset as usize;
+
+        let build_sst_with_properties = |properties: &[u8]| {
+            let mut data = valid_data[..properties_offset].to_vec();
+            data.extend_from_slice(&[0; 4]);
+            data.extend_from_slice(properties);
+            footer.marshal(&mut data);
+            let footer_offset = data.len() - FOOTER_SIZE;
+            rewrite_test_checksum(
+                &mut data,
+                properties_offset,
+                footer_offset,
+                footer.checksum_type,
+            );
+            validate_checksum(file_id, &data[properties_offset..footer_offset], &footer).unwrap();
+            data
+        };
+
+        let malformed_for_both_readers = [
+            vec![0],
+            vec![1, 0],
+            vec![1, 0, b'k'],
+            vec![1, 0, b'k', 1, 0, 0],
+            vec![1, 0, b'k', 2, 0, 0, 0, b'v'],
+            encode_test_property(PROP_KEY_MAX_TS, &[0; 7]),
+        ];
+
+        for malformed in malformed_for_both_readers {
+            let data = build_sst_with_properties(&malformed);
+            let file = Arc::new(file::InMemFile::new(file_id, data.clone().into()).await);
+            assert!(matches!(
+                SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+
+            let table_meta = SsTable::get_meta_data(&data).unwrap();
+            let meta_file = file::InMemFile::new(file_id, table_meta).await;
+            assert!(matches!(
+                SsTableCore::extract_property_from_table_meta_file(&meta_file, PROP_KEY_MAX_TS),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+        }
+
+        // The MAX_TS extractor validates property framing and MAX_TS itself.
+        // Fixed-width values of unrelated properties are owned by the full
+        // SST parser.
+        let malformed_entries = encode_test_property(PROP_KEY_ENTRIES, &[0; 3]);
+        let data = build_sst_with_properties(&malformed_entries);
+        let file = Arc::new(file::InMemFile::new(file_id, data.into()).await);
+        assert!(matches!(
+            SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_index_requires_strictly_increasing_block_keys() {
+        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder =
+            Builder::new(file_id, 1, NO_COMPRESSION, 0, ChecksumType::default(), None);
+        for key in [b"a".as_slice(), b"ab", b"ac"] {
+            let value_buf = Value::encode_buf(0, &[0], 1, b"value");
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key),
+                    &Value::decode(&value_buf),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut valid_data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut valid_data).unwrap();
+
+        let footer_offset = valid_data.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&valid_data[footer_offset..]);
+        let index_start = footer.index_offset as usize;
+        let index_end = footer.old_index_offset as usize;
+        let num_blocks = LittleEndian::read_u32(&valid_data[index_start + 8..]) as usize;
+        assert_eq!(num_blocks, 3);
+
+        let key_offsets_start = index_start + 12;
+        let block_addrs_start = key_offsets_start + num_blocks * 4;
+        let common_prefix_len_offset = block_addrs_start + num_blocks * BLOCK_ADDR_SIZE;
+        let common_prefix_len =
+            LittleEndian::read_u16(&valid_data[common_prefix_len_offset..]) as usize;
+        let block_keys_len_offset = common_prefix_len_offset + 2 + common_prefix_len;
+        let block_keys_len = LittleEndian::read_u32(&valid_data[block_keys_len_offset..]) as usize;
+        let block_keys_start = block_keys_len_offset + 4;
+        assert_eq!(common_prefix_len, 1);
+        assert_eq!(block_keys_len, 2);
+        assert_eq!(
+            [
+                LittleEndian::read_u32(&valid_data[key_offsets_start..]),
+                LittleEndian::read_u32(&valid_data[key_offsets_start + 4..]),
+                LittleEndian::read_u32(&valid_data[key_offsets_start + 8..]),
+            ],
+            [0, 0, 1]
+        );
+
+        let valid_file = Arc::new(file::InMemFile::new(file_id, valid_data.clone().into()).await);
+        let valid_table =
+            SsTable::new(valid_file, BlockCache::None, EncryptionState::Disabled).unwrap();
+        assert_eq!(valid_table.try_load_index(false).unwrap().num_blocks(), 3);
+
+        let mut duplicate = valid_data.clone();
+        LittleEndian::write_u32(&mut duplicate[key_offsets_start + 8..], 0);
+
+        let mut reversed = valid_data.clone();
+        reversed.swap(block_keys_start, block_keys_start + 1);
+
+        for mut data in [duplicate, reversed] {
+            rewrite_test_checksum(&mut data, index_start, index_end, footer.checksum_type);
+            validate_checksum(file_id, &data[index_start..index_end], &footer).unwrap();
+
+            let file = Arc::new(file::InMemFile::new(file_id, data.into()).await);
+            let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+            assert!(matches!(
+                table.try_load_index(false),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
         }
     }
 
@@ -1898,16 +2393,126 @@ mod tests {
 
         // A cache-neutral load (fill_cache=false) must not retain the index in
         // the shared block cache: each call returns a fresh transient index.
-        let first = table.load_index(false);
-        let second = table.load_index(false);
+        let first = table.try_load_index(false).unwrap();
+        let second = table.try_load_index(false).unwrap();
         assert!(first.num_blocks() > 0);
         assert!(!Arc::ptr_eq(&first, &second));
 
         // fill_cache=true caches it; a later fill_cache=false reuses the cached
         // entry instead of inserting a new one.
         let cached = table.load_index(true);
-        let reused = table.load_index(false);
+        let reused = table.try_load_index(false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
+    }
+
+    #[maybe_async::test]
+    async fn test_try_load_index_returns_checksum_error() {
+        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = new_table_builder_for_test(file_id);
+        for (key, value) in generate_key_values("key", 200) {
+            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &Value::decode(&value_buf),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut file_data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut file_data).unwrap();
+
+        let clean_file = Arc::new(file::InMemFile::new(file_id, file_data.clone().into()).await);
+        let clean_table =
+            SsTable::new(clean_file, BlockCache::None, EncryptionState::Disabled).unwrap();
+        file_data[clean_table.index_offset() as usize] ^= 1;
+
+        let corrupted_file = Arc::new(file::InMemFile::new(file_id, file_data.into()).await);
+        let corrupted_table =
+            SsTable::new(corrupted_file, BlockCache::None, EncryptionState::Disabled).unwrap();
+        assert!(matches!(
+            corrupted_table.try_load_index(false),
+            Err(crate::table::Error::InvalidChecksum(_))
+        ));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_rejects_reversed_index_offsets() {
+        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = new_table_builder_for_test(file_id);
+        for (key, value) in generate_key_values("key", 200) {
+            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &Value::decode(&value_buf),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut file_data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut file_data).unwrap();
+
+        let footer_offset = file_data.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&file_data[footer_offset..]);
+        assert!(footer.index_offset > 0);
+        footer.old_index_offset = footer.index_offset - 1;
+        let mut footer_data = Vec::with_capacity(FOOTER_SIZE);
+        footer.marshal(&mut footer_data);
+        file_data[footer_offset..].copy_from_slice(&footer_data);
+
+        let file = Arc::new(file::InMemFile::new(file_id, file_data.into()).await);
+        assert!(matches!(
+            SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
+    }
+
+    #[maybe_async::test]
+    async fn test_extract_property_rejects_invalid_footer_offsets() {
+        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = new_table_builder_for_test(file_id);
+        for (key, value) in generate_key_values("key", 200) {
+            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &Value::decode(&value_buf),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut file_data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut file_data).unwrap();
+
+        let table_meta = SsTable::get_meta_data(&file_data).unwrap();
+        let footer_offset = table_meta.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&table_meta[footer_offset..]);
+
+        let mut reversed = footer;
+        assert!(reversed.index_offset > 0);
+        reversed.properties_offset = reversed.index_offset - 1;
+
+        let table_size = footer.index_offset as usize + table_meta.len();
+        let max_offset = table_size - FOOTER_SIZE;
+        let mut out_of_bounds = footer;
+        out_of_bounds.properties_offset = u32::try_from(max_offset + 1).unwrap();
+        assert!(out_of_bounds.aux_index_offset <= out_of_bounds.properties_offset);
+
+        for invalid_footer in [reversed, out_of_bounds] {
+            let mut corrupted_meta = table_meta.to_vec();
+            let mut footer_data = Vec::with_capacity(FOOTER_SIZE);
+            invalid_footer.marshal(&mut footer_data);
+            corrupted_meta[footer_offset..].copy_from_slice(&footer_data);
+            let file = file::InMemFile::new(file_id, corrupted_meta.into()).await;
+
+            assert!(matches!(
+                SsTableCore::extract_property_from_table_meta_file(&file, PROP_KEY_MAX_TS),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+        }
     }
 
     #[maybe_async::test]
@@ -2500,5 +3105,45 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    #[test]
+    fn test_block_read_collection_includes_disabled_cache_loads() {
+        let quick_cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
+        let key = BlockCacheKey::new(1, 1);
+        tracker::begin_kv_engine_block_read_collection();
+        quick_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        quick_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"unused")))
+            .unwrap();
+        assert_eq!(tracker::finish_kv_engine_block_read_collection(), 1);
+
+        let token = tracker::GLOBAL_TRACKERS.insert(tracker::Tracker::new(Default::default()));
+        let prev_token = tracker::get_tls_tracker_token();
+        tracker::set_tls_tracker_token(token);
+        tikv_util::defer! {{
+            tracker::finish_kv_engine_block_read_collection();
+            tracker::set_tls_tracker_token(prev_token);
+            tracker::GLOBAL_TRACKERS.remove(token);
+        }};
+
+        // Uncached loads count as backing reads without charging cache misses to RU.
+        let disabled_cache = BlockCache::None;
+        tracker::begin_kv_engine_block_read_collection();
+        disabled_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        disabled_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        assert_eq!(tracker::finish_kv_engine_block_read_collection(), 2);
+        assert_eq!(
+            tracker::GLOBAL_TRACKERS
+                .with_tracker(token, |tracker| tracker.metrics.kv_engine_cache_miss)
+                .unwrap(),
+            0
+        );
     }
 }

@@ -1,14 +1,30 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     marker::PhantomData,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use prometheus::{IntCounter, IntGauge};
 use tikv_util::{
     memory::{MemoryLimiter, MemoryLimiterGuard},
+    sys::memory_usage_would_reach_throttling_level,
     time::{Instant, Limiter},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -16,14 +32,20 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     KvEngineConfig, Options, ShardTag,
     metrics::{
-        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_LIMITER_THROTTLE_ACTION_COUNTER,
-        ENGINE_LIMITER_THROTTLE_COUNTER,
+        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS,
+        ENGINE_LIMITER_THROTTLE_ACTION_COUNTER, ENGINE_LIMITER_THROTTLE_COUNTER,
     },
 };
 
 /// Default ratio applied to `hard_limit` to define the bursting threshold
 /// (i.e. `hard_limit * (1.0 + DEFAULT_BURST_RATIO)`).
 const DEFAULT_BURST_RATIO: f64 = 0.1;
+
+// Cache reservations up to T/16 use current required reservations in the
+// process-memory projection instead of reserving the complete future required
+// quota T. This bounded unreserved allowance is a safety tradeoff, not a
+// derived optimal value.
+const DFS_CACHE_MEMORY_UNRESERVED_ALLOWANCE_DIVISOR: u64 = 16;
 
 /// All members are in bytes.
 #[derive(Clone, Default, Debug)]
@@ -470,27 +492,80 @@ impl RegionLimiter {
     }
 }
 
-/// DfsLimiter is used to limit the memory used for dfs loading files.
+/// Bounds memory used by required DFS loads and best-effort cache reads.
 #[derive(Clone)]
 pub(crate) struct DfsLoadLimiter {
     semaphore: Arc<Semaphore>,
-    memory_limiter: MemoryLimiter,
+    required_memory_limiter: MemoryLimiter,
+    cache_memory_limiter: MemoryLimiter,
+    // Mirrors the RAII metric for deterministic waiter lifecycle tests. Cache
+    // admission must remain independent from this state.
+    waiting_required_loads: Arc<AtomicUsize>,
 }
 
 pub(crate) type DfsLoadLimiterPermit = OwnedSemaphorePermit;
+
+/// Reason a DFS cache-read memory reservation was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DfsCacheMemoryRejection {
+    /// One file is larger than the complete cache burst quota.
+    Oversized,
+    /// The cache burst quota is currently exhausted.
+    QuotaExhausted,
+    /// Process memory would reach the existing global throttling level.
+    MemoryPressure,
+}
+
+impl DfsCacheMemoryRejection {
+    /// Stable low-cardinality label for DFS admission metrics.
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::Oversized => "oversized",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::MemoryPressure => "memory_pressure",
+        }
+    }
+}
+
+struct RequiredDfsLoadWaitGuard {
+    waiting_required_loads: Arc<AtomicUsize>,
+}
+
+impl RequiredDfsLoadWaitGuard {
+    fn new(waiting_required_loads: Arc<AtomicUsize>) -> Self {
+        waiting_required_loads.fetch_add(1, Ordering::AcqRel);
+        ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS.inc();
+        Self {
+            waiting_required_loads,
+        }
+    }
+}
+
+impl Drop for RequiredDfsLoadWaitGuard {
+    fn drop(&mut self) {
+        self.waiting_required_loads.fetch_sub(1, Ordering::AcqRel);
+        ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS.dec();
+    }
+}
 
 impl DfsLoadLimiter {
     pub(crate) fn new(cfg: &KvEngineConfig, opts: &Options) -> DfsLoadLimiter {
         let num_cores = tikv_util::sys::SysQuota::cpu_cores_quota();
         let global_concurrency = (num_cores.max(1.0) as usize) * cfg.dfs_load_concurrency_per_core;
         let semaphore = Arc::new(Semaphore::new(global_concurrency));
-        let memory_limiter = MemoryLimiter::new(
+        let required_memory_limiter = MemoryLimiter::new(
             opts.dfs_load_memory_limit,
             Some(crate::metrics::ENGINE_DFS_LOAD_MEMORY_USAGE.clone()),
         );
+        // Reuse the required-load quota as the cache burst ceiling. This keeps
+        // burst memory bounded without another configuration value; the
+        // process-wide throttling level below can reduce the usable amount.
+        let cache_memory_limiter = MemoryLimiter::new(opts.dfs_load_memory_limit, None);
         Self {
             semaphore,
-            memory_limiter,
+            required_memory_limiter,
+            cache_memory_limiter,
+            waiting_required_loads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -504,6 +579,57 @@ impl DfsLoadLimiter {
         self.semaphore.available_permits()
     }
 
+    /// Tries to reserve memory for a best-effort cache read.
+    ///
+    /// Unlike [`Self::acquire_memory_blocking`], this never waits and never
+    /// bypasses accounting for an oversized file. Cache reads use
+    /// process-memory headroom under a burst ceiling equal to the
+    /// required-load quota. Small reservations use current required memory;
+    /// larger reservations reserve the complete future required quota in
+    /// the headroom check.
+    pub(crate) fn try_acquire_cache_memory(
+        &self,
+        file_size: u64,
+    ) -> Result<MemoryLimiterGuard, DfsCacheMemoryRejection> {
+        if file_size > self.cache_memory_limiter.capacity() {
+            return Err(DfsCacheMemoryRejection::Oversized);
+        }
+        if file_size == 0 {
+            return Ok(self
+                .cache_memory_limiter
+                .acquire(0)
+                .expect("acquiring 0 bytes should always succeed"));
+        }
+
+        let guard = match self.cache_memory_limiter.acquire(file_size) {
+            Ok(guard) => guard,
+            Err(_) => return Err(DfsCacheMemoryRejection::QuotaExhausted),
+        };
+
+        let cache_bytes = self.cache_memory_limiter.used();
+        let unreserved_allowance =
+            self.required_memory_limiter.capacity() / DFS_CACHE_MEMORY_UNRESERVED_ALLOWANCE_DIVISOR;
+
+        // Reserve before checking RSS so concurrent cache admissions cannot
+        // all pass using the same stale snapshot. RSS is refreshed
+        // periodically, so include cache reservations it may not reflect yet.
+        // The bounded unreserved allowance uses current required reservations;
+        // burst cache admission reserves the complete required quota so later
+        // required growth cannot consume the same apparent headroom. Existing
+        // reservations already reflected in RSS can be counted twice; that is
+        // intentionally conservative for optional burst work.
+        let required_bytes = if cache_bytes > unreserved_allowance {
+            self.required_memory_limiter.capacity()
+        } else {
+            self.required_memory_limiter.used()
+        };
+        let projected_dfs_bytes = required_bytes.saturating_add(cache_bytes);
+        if memory_usage_would_reach_throttling_level(projected_dfs_bytes) {
+            return Err(DfsCacheMemoryRejection::MemoryPressure);
+        }
+        Ok(guard)
+    }
+
     /// Acquires memory for loading one DFS file.
     ///
     /// For large file loading we cannot proceed without memory budget; this
@@ -511,7 +637,7 @@ impl DfsLoadLimiter {
     /// than total capacity, it skips memory accounting for that file to avoid
     /// deadlock.
     pub(crate) async fn acquire_memory_blocking(&self, file_size: u64) -> MemoryLimiterGuard {
-        let capacity = self.memory_limiter.capacity();
+        let capacity = self.required_memory_limiter.capacity();
         if file_size > capacity {
             warn!(
                 "file size exceeds dfs load memory capacity, skipping memory limit for this file";
@@ -521,24 +647,23 @@ impl DfsLoadLimiter {
                 "capacity_mb" => capacity / (1024 * 1024),
             );
             return self
-                .memory_limiter
+                .required_memory_limiter
                 .acquire(0)
                 .expect("acquiring 0 bytes should always succeed");
         }
 
         let start = Instant::now();
-        let mut waited = false;
+        if let Ok(guard) = self.required_memory_limiter.acquire(file_size) {
+            return guard;
+        }
+        let _waiter = RequiredDfsLoadWaitGuard::new(self.waiting_required_loads.clone());
         loop {
-            match self.memory_limiter.acquire(file_size) {
+            match self.required_memory_limiter.acquire(file_size) {
                 Ok(guard) => {
-                    if waited {
-                        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION
-                            .observe(start.saturating_elapsed_secs());
-                    }
+                    ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION.observe(start.saturating_elapsed_secs());
                     return guard;
                 }
                 Err(_) => {
-                    waited = true;
                     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
                 }
             }
@@ -549,6 +674,8 @@ impl DfsLoadLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static GLOBAL_MEMORY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn no_global_memory_pressure() -> Option<(u64, u64)> {
         None
@@ -831,6 +958,8 @@ mod tests {
     async fn test_acquire_memory_blocking() {
         use crate::Options;
 
+        let _memory_lock = GLOBAL_MEMORY_TEST_LOCK.lock().await;
+
         // Test case 1: file_size within capacity - should acquire memory successfully
         {
             let config = KvEngineConfig {
@@ -848,11 +977,11 @@ mod tests {
             let guard = limiter.acquire_memory_blocking(file_size).await;
 
             // Should succeed and track the memory
-            assert_eq!(limiter.memory_limiter.used(), file_size);
+            assert_eq!(limiter.required_memory_limiter.used(), file_size);
 
             // Drop the guard to release memory
             drop(guard);
-            assert_eq!(limiter.memory_limiter.used(), 0);
+            assert_eq!(limiter.required_memory_limiter.used(), 0);
         }
 
         // Test case 2: file_size exceeds capacity - should skip memory limiting
@@ -873,11 +1002,11 @@ mod tests {
 
             // Should succeed but not track the memory (returns 0-size guard)
             // Memory usage should be 0 because we skipped memory limiting
-            assert_eq!(limiter.memory_limiter.used(), 0);
+            assert_eq!(limiter.required_memory_limiter.used(), 0);
 
             // Drop the guard - should still be 0
             drop(guard);
-            assert_eq!(limiter.memory_limiter.used(), 0);
+            assert_eq!(limiter.required_memory_limiter.used(), 0);
         }
 
         // Test case 3: Multiple concurrent acquisitions within capacity
@@ -896,22 +1025,22 @@ mod tests {
             let file_size = 400 * 1024;
 
             let guard1 = limiter.acquire_memory_blocking(file_size).await;
-            assert_eq!(limiter.memory_limiter.used(), file_size);
+            assert_eq!(limiter.required_memory_limiter.used(), file_size);
 
             let guard2 = limiter.acquire_memory_blocking(file_size).await;
-            assert_eq!(limiter.memory_limiter.used(), file_size * 2);
+            assert_eq!(limiter.required_memory_limiter.used(), file_size * 2);
 
             // Release first guard
             drop(guard1);
-            assert_eq!(limiter.memory_limiter.used(), file_size);
+            assert_eq!(limiter.required_memory_limiter.used(), file_size);
 
             // Now we can acquire another one
             let guard3 = limiter.acquire_memory_blocking(file_size).await;
-            assert_eq!(limiter.memory_limiter.used(), file_size * 2);
+            assert_eq!(limiter.required_memory_limiter.used(), file_size * 2);
 
             drop(guard2);
             drop(guard3);
-            assert_eq!(limiter.memory_limiter.used(), 0);
+            assert_eq!(limiter.required_memory_limiter.used(), 0);
         }
 
         // Test case 4: Verify wait duration metric is recorded when blocking occurs
@@ -932,7 +1061,7 @@ mod tests {
 
             // Acquire 400 KB - should succeed immediately (no wait)
             let guard1 = limiter.acquire_memory_blocking(400 * 1024).await;
-            assert_eq!(limiter.memory_limiter.used(), 400 * 1024);
+            assert_eq!(limiter.required_memory_limiter.used(), 400 * 1024);
 
             // Spawn a task that will try to acquire 300 KB (total would be 700 KB > 500 KB)
             // This should block and wait
@@ -950,7 +1079,7 @@ mod tests {
 
             // Wait for the second task to complete
             let guard2 = handle.await.unwrap();
-            assert_eq!(limiter.memory_limiter.used(), 300 * 1024);
+            assert_eq!(limiter.required_memory_limiter.used(), 300 * 1024);
 
             // Verify the wait duration metric was recorded
             let final_count =
@@ -963,7 +1092,132 @@ mod tests {
             );
 
             drop(guard2);
-            assert_eq!(limiter.memory_limiter.used(), 0);
+            assert_eq!(limiter.required_memory_limiter.used(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn test_cache_memory_admission_is_independent_from_required_waiting() {
+        use tikv_util::sys::{
+            get_global_memory_usage, memory_usage_throttling_level,
+            register_memory_usage_throttling_level, set_memory_usage_for_test,
+        };
+
+        use crate::Options;
+
+        let _memory_lock = GLOBAL_MEMORY_TEST_LOCK.lock().await;
+        let previous_usage = get_global_memory_usage();
+        let previous_throttling_level = memory_usage_throttling_level();
+        set_memory_usage_for_test(0);
+        register_memory_usage_throttling_level(3 * 1024 * 1024);
+
+        let config = KvEngineConfig {
+            dfs_load_concurrency_per_core: 64,
+            dfs_load_memory_ratio: 0.25,
+            ..Default::default()
+        };
+        let mut opts = Options::default();
+        opts.dfs_load_memory_limit = 1024 * 1024;
+        let limiter = DfsLoadLimiter::new(&config, &opts);
+
+        let blocking_guard = limiter.acquire_memory_blocking(1024 * 1024).await;
+        let waiting_limiter = limiter.clone();
+        let waiting_task =
+            tokio::spawn(async move { waiting_limiter.acquire_memory_blocking(400 * 1024).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while limiter.waiting_required_loads.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(limiter.waiting_required_loads.load(Ordering::Acquire), 1);
+
+        // Required and cache memory have independent quotas. A required waiter
+        // does not reject cache work that passes the full-T headroom check.
+        assert_eq!(limiter.required_memory_limiter.used(), 1024 * 1024);
+        let full_cache_guard = limiter.try_acquire_cache_memory(1024 * 1024).unwrap();
+        assert_eq!(limiter.cache_memory_limiter.used(), 1024 * 1024);
+        assert!(matches!(
+            limiter.try_acquire_cache_memory(1),
+            Err(DfsCacheMemoryRejection::QuotaExhausted)
+        ));
+        drop(full_cache_guard);
+        set_memory_usage_for_test(2 * 1024 * 1024);
+        assert!(matches!(
+            limiter.try_acquire_cache_memory(1),
+            Err(DfsCacheMemoryRejection::MemoryPressure)
+        ));
+        set_memory_usage_for_test(0);
+
+        // Canceling a required waiter must release both its internal count and
+        // the externally visible gauge through the same RAII guard.
+        waiting_task.abort();
+        match waiting_task.await {
+            Err(join_err) => assert!(join_err.is_cancelled()),
+            Ok(_) => panic!("required DFS load waiter was not cancelled"),
+        }
+        assert_eq!(limiter.waiting_required_loads.load(Ordering::Acquire), 0);
+        drop(blocking_guard);
+        assert_eq!(limiter.cache_memory_limiter.used(), 0);
+
+        assert!(matches!(
+            limiter.try_acquire_cache_memory(1024 * 1024 + 1),
+            Err(DfsCacheMemoryRejection::Oversized)
+        ));
+
+        set_memory_usage_for_test(previous_usage);
+        register_memory_usage_throttling_level(previous_throttling_level);
+    }
+
+    #[tokio::test]
+    async fn test_cache_memory_admission_checks_throttling_level() {
+        use tikv_util::sys::{
+            get_global_memory_usage, memory_usage_throttling_level,
+            register_memory_usage_throttling_level, set_memory_usage_for_test,
+        };
+
+        use crate::Options;
+
+        let _memory_lock = GLOBAL_MEMORY_TEST_LOCK.lock().await;
+        let previous_usage = get_global_memory_usage();
+        let previous_throttling_level = memory_usage_throttling_level();
+        set_memory_usage_for_test(600 * 1024);
+        register_memory_usage_throttling_level(1024 * 1024);
+
+        let config = KvEngineConfig {
+            dfs_load_concurrency_per_core: 64,
+            dfs_load_memory_ratio: 0.25,
+            ..Default::default()
+        };
+        let mut opts = Options::default();
+        opts.dfs_load_memory_limit = 256 * 1024;
+        let limiter = DfsLoadLimiter::new(&config, &opts);
+
+        // Burst admission reserves the complete 256 KiB required quota even
+        // though required usage is currently zero.
+        assert!(matches!(
+            limiter.try_acquire_cache_memory(168 * 1024),
+            Err(DfsCacheMemoryRejection::MemoryPressure)
+        ));
+        let guard = limiter.try_acquire_cache_memory(167 * 1024).unwrap();
+        // The stale RSS snapshot does not include the first reservation. The
+        // next admission must still account for it.
+        assert!(matches!(
+            limiter.try_acquire_cache_memory(1024),
+            Err(DfsCacheMemoryRejection::MemoryPressure)
+        ));
+        drop(guard);
+
+        // The unreserved allowance never overrides the global memory
+        // throttling level.
+        set_memory_usage_for_test(1008 * 1024);
+        assert!(matches!(
+            limiter.try_acquire_cache_memory(16 * 1024),
+            Err(DfsCacheMemoryRejection::MemoryPressure)
+        ));
+
+        set_memory_usage_for_test(previous_usage);
+        register_memory_usage_throttling_level(previous_throttling_level);
     }
 }

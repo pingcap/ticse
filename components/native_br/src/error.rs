@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::sync::Arc;
 
@@ -76,6 +88,12 @@ pub enum Error {
     RfEngine(rfengine::Error),
     #[error("Region version not match expected:{} actual:{}", .expected, .actual)]
     RegionVerNotMatch { expected: u64, actual: u64 },
+    #[error("Region conf version not match expected:{} actual:{}", .expected, .actual)]
+    RegionConfVerNotMatch { expected: u64, actual: u64 },
+    #[error("Region {0} has an unapplied conf change before RestoreShard")]
+    RegionConfChangePending(u64),
+    #[error("source Region {0} epoch changed during online snapshot observation")]
+    SourceRegionEpochChanged(u64),
     #[error("Region {0} not found or no leader")]
     RegionNotFoundOrNoLeader(u64 /* region id */),
     #[error("TiKV store disk full {0:?}")]
@@ -114,6 +132,8 @@ pub enum Error {
     NoSnapshotAvailableError(String),
     #[error("WAL chunk integrity error {0}")]
     WalChunkIntegrityError(String),
+    #[error("Shard range integrity error {0}")]
+    ShardRangeIntegrityError(String),
     #[error("Fetch RfEngine WAL chunk HTTP request error {0}")]
     RfengineHttpRequestError(HttpRequestError),
     #[error("Fetch RfEngine WAL chunk service error {0}")]

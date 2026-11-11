@@ -8,7 +8,7 @@ use paste::paste;
 use tikv_util::{cooperative_checkpoint, cooperative_safe_points_active, time::Instant};
 use yatp::task::future::reschedule;
 
-use super::{OwnedKvPair, Storage, range::*, ranges_iter::*};
+use super::{OwnedKvPair, OwnedKvPairEntry, Storage, range::*, ranges_iter::*};
 use crate::error::StorageError;
 
 const KEY_BUFFER_CAPACITY: usize = 64;
@@ -54,6 +54,7 @@ pub struct RangesScanner<T, F> {
 
     scan_backward_in_range: bool,
     is_key_only: bool,
+    load_commit_ts: bool,
 
     scanned_rows_per_range: Vec<usize>,
 
@@ -109,6 +110,7 @@ pub struct RangesScannerOptions<T> {
     pub ranges: Vec<Range>,
     pub scan_backward_in_range: bool, // TODO: This can be const generics
     pub is_key_only: bool,            // TODO: This can be const generics
+    pub load_commit_ts: bool,
     /// Rescheduling policy this scan uses, snapshotted by the caller.
     pub reschedule: ScanRescheduleOptions,
 }
@@ -118,19 +120,29 @@ pub struct IndexedKvPair {
     value: Vec<u8>,
     keyspace: Option<u32>,
     offset: usize,
+    commit_ts: Option<u64>,
 }
 
 impl IndexedKvPair {
     pub fn from_kv_pair<F: KvFormat>((k, v): OwnedKvPair) -> Result<Self, StorageError> {
-        let (keyspace, user_key) =
-            F::strip_keyspace(&k).map_err(|e| StorageError(anyhow::Error::new(e)))?;
-        let offset = k.len() - user_key.len();
-
-        Ok(IndexedKvPair {
+        Self::from_kv_pair_entry::<F>(OwnedKvPairEntry {
             key: k,
             value: v,
+            commit_ts: None,
+        })
+    }
+
+    pub fn from_kv_pair_entry<F: KvFormat>(entry: OwnedKvPairEntry) -> Result<Self, StorageError> {
+        let (keyspace, user_key) =
+            F::strip_keyspace(&entry.key).map_err(|e| StorageError(anyhow::Error::new(e)))?;
+        let offset = entry.key.len() - user_key.len();
+
+        Ok(IndexedKvPair {
+            key: entry.key,
+            value: entry.value,
             keyspace,
             offset,
+            commit_ts: entry.commit_ts,
         })
     }
 
@@ -148,6 +160,10 @@ impl IndexedKvPair {
 
     pub fn keyspace(&self) -> Option<u32> {
         self.keyspace
+    }
+
+    pub fn commit_ts(&self) -> Option<u64> {
+        self.commit_ts
     }
 }
 
@@ -169,6 +185,7 @@ impl Debug for IndexedKvPair {
             .field("key", &log_wrappers::Value(self.key()))
             .field("value", &log_wrappers::Value(self.value()))
             .field("keyspace", &self.keyspace)
+            .field("commit_ts", &self.commit_ts)
             .finish()
     }
 }
@@ -209,19 +226,19 @@ macro_rules! begin_scan {
     }};
 }
 
-macro_rules! scan_next {
+macro_rules! scan_next_entry {
     ($expr:expr) => {{
         if $expr.is_snapshot_sync() && !cooperative_safe_points_active() {
-            $expr.scan_next()
+            $expr.scan_next_entry()
         } else {
-            $expr.scan_next_async().await
+            $expr.scan_next_entry_async().await
         }
     }};
 }
 
-macro_rules! get {
+macro_rules! get_entry {
     ($expr:expr, ($($args:expr),*)) => {{
-        try_sync!($expr, get, ($($args),*))
+        try_sync!($expr, get_entry, ($($args),*))
     }};
 }
 
@@ -232,6 +249,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             ranges,
             scan_backward_in_range,
             is_key_only,
+            load_commit_ts,
             reschedule,
         }: RangesScannerOptions<T>,
     ) -> RangesScanner<T, F> {
@@ -242,6 +260,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             ranges_iter,
             scan_backward_in_range,
             is_key_only,
+            load_commit_ts,
             scanned_rows_per_range: Vec::with_capacity(ranges_len),
             current_range: IntervalRange {
                 lower_inclusive: Vec::with_capacity(KEY_BUFFER_CAPACITY),
@@ -291,20 +310,25 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     self.update_scanned_range_from_new_point(&r);
                     self.ranges_iter.notify_drained();
                     self.scanned_rows_per_range.push(0);
-                    get!(self.storage, (self.is_key_only, r))?
+                    get_entry!(self.storage, (self.is_key_only, self.load_commit_ts, r))?
                 }
                 IterStatus::NewRange(Range::Interval(r)) => {
                     self.update_scanned_range_from_new_range(&r);
                     self.scanned_rows_per_range.push(0);
                     begin_scan!(
                         self.storage,
-                        (self.scan_backward_in_range, self.is_key_only, r)
+                        (
+                            self.scan_backward_in_range,
+                            self.is_key_only,
+                            self.load_commit_ts,
+                            r
+                        )
                     )?;
-                    scan_next!(self.storage)?
+                    scan_next_entry!(self.storage)?
                 }
                 IterStatus::Continue => {
                     force_check = false;
-                    scan_next!(self.storage)?
+                    scan_next_entry!(self.storage)?
                 }
                 IterStatus::Drained => {
                     self.update_working_range_end_key();
@@ -324,11 +348,10 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                 // inspect their own context, so either capability can be
                 // active independently.
                 self.check_read_budget_after_storage_op().await;
-            } else if some_row.is_some() {
-                // Keep the legacy coroutine behavior for Tokio, remote
-                // coprocessor, fairness-disabled, and other callers without a
-                // poll-scoped context. In particular, a new range still
-                // forces the old wall-time check.
+            } else {
+                // Keep the legacy checker for callers without a poll-scoped
+                // context. Empty ranges consume the budget too, and a new
+                // range still forces the wall-time check.
                 self.rescheduler.check_reschedule(force_check).await;
             }
 
@@ -338,7 +361,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     *r += 1;
                 }
 
-                let row = IndexedKvPair::from_kv_pair::<F>(row)?;
+                let row = IndexedKvPair::from_kv_pair_entry::<F>(row)?;
                 return Ok(Some(row));
             } else {
                 // No more row in the range.
@@ -449,8 +472,8 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
         }
     }
 
-    fn update_scanned_range_from_scanned_row(&mut self, some_row: &Option<OwnedKvPair>) {
-        if let Some((key, _)) = some_row {
+    fn update_scanned_range_from_scanned_row(&mut self, some_row: &Option<OwnedKvPairEntry>) {
+        if let Some(OwnedKvPairEntry { key, .. }) = some_row {
             self.working_range_end_key.clear();
             self.working_range_end_key.extend(key);
             if !self.scan_backward_in_range {
@@ -483,6 +506,71 @@ mod tests {
     }
 
     #[test]
+    fn test_empty_ranges_yield() {
+        use std::{future::Future, task::Context};
+
+        use futures::{pin_mut, task::noop_waker};
+
+        // Cover both legacy and poll-scoped scheduling, point and interval
+        // ranges, and both scan directions without relying on slow storage.
+        for cooperative in [false, true] {
+            for ranges in [
+                vec![PointRange::from("a").into(), PointRange::from("c").into()],
+                vec![
+                    IntervalRange::from(("a", "b")).into(),
+                    IntervalRange::from(("c", "d")).into(),
+                ],
+            ] {
+                for scan_backward_in_range in [false, true] {
+                    let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+                        storage: FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+                        ranges: ranges.clone(),
+                        scan_backward_in_range,
+                        is_key_only: false,
+                        load_commit_ts: false,
+                        reschedule: ScanRescheduleOptions {
+                            check_keys: 1,
+                            ..Default::default()
+                        },
+                    });
+                    scanner.rescheduler.prev_start =
+                        Instant::now_coarse() - Duration::from_millis(10);
+                    {
+                        let next = scanner.next();
+                        pin_mut!(next);
+                        let waker = noop_waker();
+                        let mut cx = Context::from_waker(&waker);
+                        {
+                            let _guard = cooperative.then(|| {
+                                PollRescheduleContextGuard::new(
+                                    StdInstant::now() - Duration::from_millis(10),
+                                    Duration::from_millis(1),
+                                )
+                            });
+                            assert!(next.as_mut().poll(&mut cx).is_pending());
+                        }
+                        // A resumed poll receives a fresh cooperative budget.
+                        let _guard = cooperative.then(|| {
+                            PollRescheduleContextGuard::new(
+                                StdInstant::now(),
+                                Duration::from_secs(60),
+                            )
+                        });
+                        assert!(block_on(next).unwrap().is_none());
+                    }
+                    let mut scanned_rows = Vec::new();
+                    scanner.collect_scanned_rows_per_range(&mut scanned_rows);
+                    assert_eq!(scanned_rows, vec![0, 0]);
+                    if cooperative {
+                        assert_eq!(scanner.rescheduler.prev_key_count, 0);
+                    }
+                    assert!(block_on(scanner.next()).unwrap().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_reschedule_uses_local_context_cadence_or_legacy_fallback() {
         let ranges = vec![IntervalRange::from(("foo", "foo_3a")).into()];
         let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
@@ -490,6 +578,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions {
                 check_keys: 2,
                 ..Default::default()
@@ -519,6 +608,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions {
                 max_time_slice: Duration::from_micros(1_500),
                 ..Default::default()
@@ -536,6 +626,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
         assert_eq!(scanner.rescheduler.max_time_slice, Duration::from_millis(3));
@@ -557,6 +648,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
         assert_eq!(
@@ -593,6 +685,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
         assert_eq!(
@@ -624,6 +717,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: true,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
         assert_eq!(
@@ -664,6 +758,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
         let mut scanned_rows_per_range = Vec::new();
@@ -721,6 +816,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -753,6 +849,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -773,6 +870,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -789,6 +887,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -805,6 +904,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -843,6 +943,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -888,6 +989,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -908,6 +1010,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -924,6 +1027,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -940,6 +1044,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -976,6 +1081,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -1015,6 +1121,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -1067,6 +1174,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -1122,6 +1230,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 
@@ -1172,6 +1281,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
             reschedule: ScanRescheduleOptions::default(),
         });
 

@@ -13,7 +13,7 @@ use std::{
 
 use api_version::{
     ApiV2, KeyMode, KvFormat,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
+    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
@@ -23,7 +23,10 @@ use slog_global::info;
 
 use crate::{
     table::{
-        BoundedDataSet, DataBound, InnerKey, SnapVersion, columnar::ColumnarLevels, fts::FtsLevels,
+        BoundedDataSet, DataBound, InnerKey, SnapVersion,
+        blobtable::{BlobTables, check_blob_id_map_merge, merge_blob_id_maps},
+        columnar::ColumnarLevels,
+        fts::FtsLevels,
         vector_index::VectorIndexes,
     },
     table_id::{
@@ -147,11 +150,11 @@ impl Engine {
             .map(|l0| l0.id())
             .collect();
         for new_shard in &new_shards {
-            if is_whole_keyspace_range(
+            if is_one_or_multi_whole_keyspace_range(
                 new_shard.range.outer_start.chunk(),
                 new_shard.range.outer_end.chunk(),
             ) {
-                // The newly split keyspace should be empty.
+                // Children spanning one or more whole keyspaces must start empty.
                 continue;
             }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());
@@ -172,10 +175,15 @@ impl Engine {
                     }
                 }
             }
-            let mut new_blob_tbl_map = HashMap::new();
-            for blob_tbl in old_data.blob_tbl_map.values() {
+            let mut new_blob_tbl_map = BlobTables {
+                files: HashMap::new(),
+                id_map: old_data.blob_tbl_map.id_map.clone(),
+            };
+            for blob_tbl in old_data.blob_tbl_map.files.values() {
                 if new_shard.overlap_bound(blob_tbl.data_bound()) {
-                    new_blob_tbl_map.insert(blob_tbl.id(), blob_tbl.clone());
+                    new_blob_tbl_map
+                        .files
+                        .insert(blob_tbl.id(), blob_tbl.clone());
                 }
             }
             let mut new_cfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
@@ -241,6 +249,7 @@ impl Engine {
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
+            new_blob_tbl_map.retain_id_map();
             builder.set_blob_tbls(new_blob_tbl_map);
             builder.set_cfs(new_cfs);
             builder.set_unloaded_tbls(old_data.unloaded_tbls.clone());
@@ -323,15 +332,31 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        if !has_consistent_tracked_fts_indexes(
-            source_shard.get_data().fts_levels.tracked_indexes_ref(),
-            target_shard.get_data().fts_levels.tracked_indexes_ref(),
-            source_shard.data_bound(),
-            target_shard.data_bound(),
-        ) {
+        let (clear_source, clear_target) =
+            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
+        if !clear_source
+            && !clear_target
+            && !has_consistent_tracked_fts_indexes(
+                source_shard.get_data().fts_levels.tracked_indexes_ref(),
+                target_shard.get_data().fts_levels.tracked_indexes_ref(),
+                source_shard.data_bound(),
+                target_shard.data_bound(),
+            )
+        {
             return Err(Error::CheckMerge(
                 "source and target have inconsistent FTS indexes".to_string(),
             ));
+        }
+        if !clear_source && !clear_target {
+            let source_data = source_shard.get_data();
+            let target_data = target_shard.get_data();
+            check_blob_id_map_merge(
+                &target_data.blob_tbl_map.id_map,
+                target_data.blob_tbl_map.files.keys().copied(),
+                &source_data.blob_tbl_map.id_map,
+                source_data.blob_tbl_map.files.keys().copied(),
+            )
+            .map_err(|err| Error::CheckMerge(err.to_string()))?;
         }
         let target_sc_spec =
             StorageClassSpec::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
@@ -381,8 +406,6 @@ impl Engine {
             source_sc_spec.is_specified() || target_sc_spec.is_specified()
         };
 
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
         let shard_is_empty = |shard: &Shard| -> bool {
             shard.is_empty()
                 || shard.get_del_prefixes().cover_full_keyspace(
@@ -502,13 +525,17 @@ impl Engine {
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
         // TODO: Do we need to merge pending operations here?
-        new_shard.range.outer_start = min(
-            old_shard.outer_start.clone(),
-            source_snap.outer_start.clone().into(),
-        );
-        new_shard.range.outer_end = max(
-            old_shard.outer_end.clone(),
-            source_snap.outer_end.clone().into(),
+        // Rebuild the range instead of updating bounds in place, so the cached
+        // `keyspace_id` follows the merged `outer_start`.
+        new_shard.range = ShardRange::from_bytes(
+            min(
+                old_shard.outer_start.clone(),
+                source_snap.outer_start.clone().into(),
+            ),
+            max(
+                old_shard.outer_end.clone(),
+                source_snap.outer_end.clone().into(),
+            ),
         );
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
@@ -556,8 +583,9 @@ impl Engine {
             let new_snap_version = max(old_data.persisted_version, source_snap_version);
             let mem_tbls = old_data.mem_tbls.clone();
             let mut blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
+            merge_blob_id_maps(&mut blob_tbl_map.id_map, &source_snap.blob_id_map)?;
             for v in source.blob_tables.values() {
-                blob_tbl_map.insert(v.id(), v.clone());
+                blob_tbl_map.files.insert(v.id(), v.clone());
             }
             let mut l0_tbls = old_data.l0_tbls.clone();
             for l0 in source.l0_tables.values() {
@@ -1214,5 +1242,99 @@ mod tests {
 
         let res = engine.check_merge(2, 1, 3, 1).unwrap();
         assert!(res.inconsistent_encryption_key);
+    }
+
+    // Two adjacent, flushed regions of the same table may carry incompatible
+    // FTS metadata after an interrupted upgrade or restore. `check_merge` must
+    // refuse so PD does not merge their physical index formats.
+    #[test]
+    fn test_check_merge_rejects_mixed_fts_field_layout() {
+        use kvenginepb::fts::FtsFieldLayout;
+
+        use crate::table::fts::new_legacy_tracked_index_meta;
+
+        ::test_util::init_log_for_test();
+
+        let (engine, _apply_tx) = crate::test_engine::new_test_engine_api_v2();
+        let key_builder = engine.key_builder().clone();
+        let inner_key_off = engine.get_shard(1).unwrap().get_data().inner_key_off;
+        let master_key = engine.get_master_key();
+        let encryption_key_manager = engine.get_encryption_key_manager();
+
+        let make_shard = |id: u64, start: Vec<u8>, end: Vec<u8>| -> Arc<Shard> {
+            let mut props = pb::Properties::new();
+            props.shard_id = id;
+            let shard = Shard::new(
+                engine.get_engine_id(),
+                &props,
+                1,
+                ShardRange::new(&start, &end),
+                inner_key_off,
+                engine.core.opts.clone(),
+                &master_key,
+                encryption_key_manager.clone(),
+            );
+            store_bool(&shard.active, true);
+            store_bool(&shard.initial_flushed, true);
+            Arc::new(shard)
+        };
+
+        let attach_tracked_fts = |shard: &Shard, field_layout: FtsFieldLayout| {
+            let mut meta = new_legacy_tracked_index_meta(11, 7);
+            meta.set_field_layout(field_layout);
+            let mut levels = FtsLevels::default();
+            levels.track_index_meta(11, 7, meta);
+            let mut builder = ShardDataBuilder::new(shard.get_data());
+            builder.set_fts_levels(levels);
+            shard.set_data(builder.build());
+        };
+
+        // Same table, adjacent regions. Bounds must decode as table keys so
+        // `has_consistent_tracked_fts_indexes` actually compares this table
+        // (synthetic `i_to_outer_key` ranges fall below `t` and skip FTS).
+        let source = make_shard(
+            2,
+            key_builder.gen_row_outer_key(11, 0),
+            key_builder.gen_row_outer_key(11, 50),
+        );
+        let target = make_shard(
+            3,
+            key_builder.gen_row_outer_key(11, 50),
+            key_builder.gen_row_outer_key(12, 0),
+        );
+        attach_tracked_fts(&source, FtsFieldLayout::FtsFieldLayoutLegacyBody);
+        attach_tracked_fts(
+            &target,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        engine.insert_shard(source);
+        engine.insert_shard(target);
+
+        match engine.check_merge(2, 1, 3, 1) {
+            Err(Error::CheckMerge(msg)) => {
+                assert!(
+                    msg.contains("inconsistent FTS indexes"),
+                    "unexpected check_merge error: {}",
+                    msg
+                );
+            }
+            other => panic!(
+                "mixed FTS field layouts should fail check_merge, got {:?}",
+                other
+            ),
+        }
+
+        // Control: once both sides persist the same layout, merge is allowed again.
+        attach_tracked_fts(
+            &engine.get_shard(2).unwrap(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+        );
+        attach_tracked_fts(
+            &engine.get_shard(3).unwrap(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+        );
+        engine
+            .check_merge(2, 1, 3, 1)
+            .expect("aligned FTS layouts must be merge-compatible");
     }
 }

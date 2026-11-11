@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{
@@ -144,9 +156,32 @@ impl Default for RateLimitConfig {
 }
 
 pub struct ThroughputLimiter {
-    bytes: ByteLimiter,
+    bytes: Arc<ByteLimiter>,
     calibrate_threshold: u64,
     stores_files: StoresFiles,
+}
+
+/// Refunds a restore-size limiter charge unless the restore succeeds.
+#[must_use]
+pub struct RestoreSizeCharge {
+    bytes: Arc<ByteLimiter>,
+    restore_size: u64,
+    committed: bool,
+}
+
+impl RestoreSizeCharge {
+    /// Marks the charged restore as completed.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RestoreSizeCharge {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.bytes.unconsume(self.restore_size);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -188,7 +223,7 @@ impl ThroughputLimiter {
             runtime,
         ));
         Ok(Self {
-            bytes,
+            bytes: Arc::new(bytes),
             calibrate_threshold: config.calibrate_restore_size_threshold.0,
             stores_files,
         })
@@ -280,12 +315,15 @@ impl ThroughputLimiter {
         estimated_size
     }
 
-    pub async fn consume_restore_size(&self, restore_size: u64) {
+    /// Charges restore throughput until the returned charge is committed.
+    pub async fn consume_restore_size(&self, restore_size: u64) -> RestoreSizeCharge {
+        let charge = RestoreSizeCharge {
+            bytes: self.bytes.clone(),
+            restore_size,
+            committed: false,
+        };
         self.bytes.consume(restore_size).await;
-    }
-
-    pub fn unconsume(&self, restore_size: u64) {
-        self.bytes.unconsume(restore_size);
+        charge
     }
 }
 
@@ -333,7 +371,25 @@ impl From<&pb::BlobCreate> for FileWithSize {
 mod tests {
     use std::sync::Arc;
 
+    use security::GetSecurityManager;
+
     use super::*;
+
+    struct MockPdClient;
+
+    impl PdClient for MockPdClient {}
+
+    impl GetSecurityManager for MockPdClient {}
+
+    fn new_test_throughput_limiter() -> ThroughputLimiter {
+        ThroughputLimiter::with_byte_limiter(
+            ByteLimiter::new(100 * 1024 * 1024, "test", 0),
+            &RateLimitConfig::default(),
+            Arc::new(MockPdClient),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap()
+    }
 
     #[tokio::test]
     async fn test_byte_limiter_concurrent_consume() {
@@ -366,6 +422,33 @@ mod tests {
         // total_consumed still reflects consumed amount (unconsume only returns
         // tokens).
         assert_eq!(limiter.total_consumed.load(Ordering::Relaxed), 1000);
+    }
+
+    #[tokio::test]
+    async fn test_restore_size_charge_refunds_when_dropped() {
+        // Given a limiter with a pending restore-size charge.
+        let limiter = new_test_throughput_limiter();
+        let charge = limiter.consume_restore_size(1000).await;
+        assert_eq!(limiter.bytes.limiter.total_bytes_consumed(), 1000);
+
+        // When the restore attempt ends without committing the charge.
+        drop(charge);
+
+        // Then the limiter tokens are refunded for a retry.
+        assert_eq!(limiter.bytes.limiter.total_bytes_consumed(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_restore_size_charge_keeps_charge_when_committed() {
+        // Given a limiter with a pending restore-size charge.
+        let limiter = new_test_throughput_limiter();
+        let charge = limiter.consume_restore_size(1000).await;
+
+        // When the successful restore commits the charge.
+        charge.commit();
+
+        // Then the limiter keeps the consumed tokens.
+        assert_eq!(limiter.bytes.limiter.total_bytes_consumed(), 1000);
     }
 
     #[test]

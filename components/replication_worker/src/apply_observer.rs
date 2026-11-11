@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashMap, fmt};
 
@@ -6,8 +18,8 @@ use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::ToEncryptionState;
 use kvengine::{
-    IdVer, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta, WRITE_CF,
-    WriteBatch,
+    IdVer, IoType, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta,
+    WRITE_CF, WriteBatch,
     table::{
         memtable::WriteBatchEntry,
         txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
@@ -440,6 +452,7 @@ impl CdcApplyObserver {
                     &txn_file_ref,
                     is_prepared,
                     encryption_state,
+                    IoType::Export,
                 )
             });
             let txn_file = prepare_task

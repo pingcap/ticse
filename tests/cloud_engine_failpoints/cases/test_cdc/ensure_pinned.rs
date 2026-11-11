@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{str::FromStr, sync::Arc, thread::sleep, time::Duration};
 
@@ -83,14 +95,14 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
+        backup_delay: ReadableDuration::millis(1),
         ..Default::default()
     };
     let backup_worker = backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
+        Duration::ZERO,
+        Duration::from_secs(1),
     );
     rt.block_on(backup_worker.instant_backup())
         .expect("instant_backup");
@@ -104,6 +116,7 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
         .unwrap();
 
     let mut worker_conf = cloud_worker::Config::default();
+    worker_conf.io_capacity.enabled = false;
     worker_conf.addr = format!("127.0.0.1:{worker_port}");
     worker_conf.pd = PdConfig::new(cluster.pd_endpoints().to_vec());
     worker_conf.dfs = dfs_config.clone();

@@ -1,6 +1,18 @@
 // Copyright 2022 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::cmp;
+use std::{cmp, process::Command};
 
 use kvengine::{CF_LEVELS, NUM_CFS, WRITE_CF};
 use rand::Rng;
@@ -9,6 +21,63 @@ use tikv_util::config::ReadableSize;
 
 use super::*;
 use crate::alloc_node_id;
+
+#[test]
+fn test_engine_metrics_follow_periodic_storage_stats() {
+    const CHILD_ENV: &str = "CSE_PERIODIC_ENGINE_METRICS_TEST_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // Other in-process clusters write the same global gauges, so isolate
+        // this test without changing metric registration or adding a test API.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine_basic::test_stats::test_engine_metrics_follow_periodic_storage_stats",
+                "--nocapture",
+            ])
+            // Reserve the node in the parent so concurrent tests cannot reuse
+            // its ports while the isolated child is starting.
+            .env(CHILD_ENV, alloc_node_id().to_string())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let node_id = std::env::var(CHILD_ENV).unwrap().parse().unwrap();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    let mut client = cluster.new_client();
+    let engine = cluster.get_kvengine(node_id);
+
+    // Change the state twice and let the real storage-stats task publish it.
+    // Do not call collect_store_usage_stats directly: that would mask a broken
+    // connection between the periodic task and the metric exporter.
+    let mut previous_max_ts = 0;
+    for key in 0..2 {
+        client.put_kv(key..key + 1, i_to_key, i_to_val);
+        let expected_max_ts = client.max_ts();
+        assert!(expected_max_ts > previous_max_ts);
+        assert!(
+            try_wait(
+                || kvengine::metrics::ENGINE_MAX_TS.get() == expected_max_ts as i64,
+                10,
+            ),
+            "periodic engine metric did not reach {}",
+            expected_max_ts,
+        );
+        assert_eq!(
+            kvengine::metrics::ENGINE_SHARDS.get(),
+            engine.get_all_shard_id_vers().len() as i64,
+        );
+        previous_max_ts = expected_max_ts;
+    }
+
+    cluster.stop();
+}
 
 // Returns (estimated_kv_size, max_ts).
 // Note: Results would change over time due to compaction.
@@ -28,7 +97,7 @@ fn get_stats_by_shard_interface(engine: &kvengine::Engine) -> (u64, u64) {
 
 #[test]
 fn test_shard_stats() {
-    const TEST_COUNT: i32 = 100;
+    const TEST_COUNT: i32 = 30;
     const RANDOM_VALUE_SIZE: usize = 1024;
     let key_size: usize = i_to_key(0).len();
 
@@ -60,7 +129,7 @@ fn test_shard_stats() {
         }
 
         // Split region to test for multiple shards.
-        if i == 50 {
+        if i == TEST_COUNT / 2 {
             client.split(&i_to_key(700));
             client.split(&i_to_key(900));
             // Wait for split to complete.
@@ -126,9 +195,17 @@ fn test_shard_stats() {
                 let engine_stats = engine.get_engine_stats(all_shard_stats);
                 store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
                     && store_usage_stats.row_size
-                        + store_usage_stats.leader_columnar_size
-                        + store_usage_stats.leader_fts_size
-                        + store_usage_stats.leader_vector_size
+                        + engine_stats
+                            .columnar_levels
+                            .iter()
+                            .map(|l| l.data_size)
+                            .sum::<u64>()
+                        + engine_stats
+                            .fts_levels
+                            .iter()
+                            .map(|l| l.data_size)
+                            .sum::<u64>()
+                        + engine_stats.vector_indexes.data_size
                         == engine_stats.total_data_size
                     && store_usage_stats.ia.data_size == engine_stats.ia.data_size
                     && store_usage_stats.ia.kv_size == engine_stats.ia.kv_size

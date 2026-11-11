@@ -1,7 +1,18 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
-    borrow::Cow,
     convert::{TryFrom, TryInto},
     sync::Arc,
 };
@@ -12,9 +23,8 @@ use bytes::{Bytes, buf::Buf};
 use kvengine::{
     LOCK_CF,
     read::Iterator,
-    table::{
-        columnar::{Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx},
-        fts,
+    table::columnar::{
+        Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx, is_version_column,
     },
 };
 use kvproto::{coprocessor::KeyRange, kvrpcpb::IsolationLevel};
@@ -38,6 +48,10 @@ use tidb_query_datatype::{
 use tikv_util::{buffer_vec::BufferVec, info};
 use tipb::{AnnQueryInfo, FtsQueryInfo, TableScan};
 use txn_types::{Key, TsSet};
+
+// Dedicated buffers do not occupy offsets in Schema::columns.
+const HANDLE_OUTPUT_OFFSET: i32 = -1;
+const VERSION_OUTPUT_OFFSET: i32 = -2;
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -64,10 +78,10 @@ impl ColumnarScanner {
         let schema = reader.get_schema();
         let mut eval_types = vec![];
         for &offset in &output_offsets {
-            let col_tp = if offset == -1 {
-                schema.handle_column.get_tp()
-            } else {
-                schema.columns[offset as usize].get_tp()
+            let col_tp = match offset {
+                HANDLE_OUTPUT_OFFSET => schema.handle_column.get_tp(),
+                VERSION_OUTPUT_OFFSET => schema.version_column.get_tp(),
+                _ => schema.columns[offset as usize].get_tp(),
             };
             let tp = FieldTypeTp::from_i32(col_tp).unwrap();
             let eval_type = EvalType::try_from(tp).unwrap();
@@ -144,13 +158,13 @@ impl ColumnarScanner {
             let end = col_buf.get_value(read_size - 1);
             self.working_end_handle = end.map(|v| v.to_vec());
             for (i, &output_off) in self.output_offsets.iter().enumerate() {
-                let (column_buf, column_info) = if output_off < 0 {
-                    (self.block.get_handle_buf(), &schema.handle_column)
-                } else {
-                    (
+                let (column_buf, column_info) = match output_off {
+                    HANDLE_OUTPUT_OFFSET => (self.block.get_handle_buf(), &schema.handle_column),
+                    VERSION_OUTPUT_OFFSET => (self.block.get_version_buf(), &schema.version_column),
+                    _ => (
                         &self.block.get_columns()[output_off as usize],
                         &schema.columns[output_off as usize],
-                    )
+                    ),
                 };
                 match column_vec[i].mut_decoded() {
                     VectorValue::Int(cv) => {
@@ -221,7 +235,7 @@ impl ColumnarScanner {
                         }
                     }
                     VectorValue::Enum(cv) => {
-                        let elems = self.reader.get_schema().columns[i].get_elems();
+                        let elems = column_info.get_elems();
                         for row_idx in 0..read_size {
                             cv.push(column_buf.get_value(row_idx).map(|mut v| {
                                 let value = v.get_u64_le();
@@ -273,8 +287,10 @@ fn get_output_offsets(table_scan: &TableScan) -> Vec<i32> {
     let mut output_offsets = vec![];
     let mut col_offset = 0;
     for col in table_scan.get_columns() {
-        if col.get_column_id() == HANDLE_COL_ID as i64 || col.get_pk_handle() {
-            output_offsets.push(-1);
+        if is_version_column(col.get_column_id()) {
+            output_offsets.push(VERSION_OUTPUT_OFFSET);
+        } else if col.get_column_id() == HANDLE_COL_ID as i64 || col.get_pk_handle() {
+            output_offsets.push(HANDLE_OUTPUT_OFFSET);
         } else {
             output_offsets.push(col_offset);
             col_offset += 1;
@@ -337,7 +353,13 @@ fn build_columnar_scanner_internal(
 
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
-    let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
+    // Only the start key's API V2 prefix was validated above. Reject a short
+    // end key instead of panicking or treating it as an unbounded handle range.
+    let end_table_key = key_range.end.get(KEYSPACE_PREFIX_LEN..).ok_or_else(|| {
+        StorageError(anyhow!(
+            "columnar scan range end is shorter than the keyspace prefix"
+        ))
+    })?;
     let (start_handle, end_handle) = if schema.is_common_handle() {
         let start_handle = table::decode_common_handle(start_table_key)?;
         let end_handle = table::decode_common_handle(end_table_key)?;
@@ -374,10 +396,6 @@ fn build_columnar_scanner_internal(
             Ok(rt) => rt,
             Err(_) => return Ok(None),
         };
-        let query = fts::wrap_fts_pb(fts_query.clone())
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        fts::validate_schema(&schema, &query)
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         // For `SnapAccessCore::new_fts_reader` bounds:
         // - int handles are taken from the *row key* bytes (memcomparable i64)
         // - common handles are taken from the *row key* bytes (raw handle)
@@ -392,7 +410,7 @@ fn build_columnar_scanner_internal(
         let reader = snap.new_fts_reader(
             &runtime,
             table_id,
-            query,
+            fts_query,
             schema.clone(),
             start_ts,
             fts_start_handle,
@@ -523,18 +541,28 @@ pub fn build_columnar_scanner(
     Ok(scanner)
 }
 
+/// Returns whether a table scan contains query semantics that are only
+/// interpreted by the CSE columnar execution path.
+pub(crate) fn table_scan_uses_cse_columnar_features(table_scan: &TableScan) -> bool {
+    table_scan.has_deprecated_ann_query()
+        || !table_scan.get_used_columnar_indexes().is_empty()
+        || !table_scan.get_pushed_down_filter_conditions().is_empty()
+}
+
 fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
     while lock_iter.valid() {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
         let val = lock_iter.val();
-        let lock = txn_types::parse_lock(val)
+        let lock = txn_types::LockWithValueRef::parse(val)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        txn_types::check_ts_conflict(
-            Cow::Owned(lock),
+        txn_types::check_lock_for_read(
+            lock,
             &key,
             read_ts.into(),
             &TsSet::default(),
+            &TsSet::default(),
+            false,
             IsolationLevel::Si,
         )
         .map_err(|e| match *e.0 {
@@ -546,4 +574,152 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
         lock_iter.next();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::executor::block_on;
+    use kvengine::{
+        WRITE_CF,
+        table::{
+            InnerKey,
+            columnar::{
+                ColumnarMvccReader, ColumnarRowTableReader, is_version_column,
+                new_int_handle_column_info, new_version_column_info,
+            },
+            memtable::{CfTable, WriteBatch},
+            schema_file::{Schema, SchemaBufBuilder},
+        },
+    };
+    use tidb_query_datatype::{
+        FieldTypeAccessor,
+        codec::{Datum, data_type::ScalarValue, datum},
+    };
+    use tipb::ColumnInfo;
+
+    use super::*;
+
+    #[test]
+    fn test_version_projection_uses_dedicated_buffer_and_preserves_column_offsets() {
+        let versions = [100, i64::MAX as u64 + 1, u64::MAX];
+        for ids in [
+            vec![-1024],
+            vec![-5],
+            vec![-1024, 1],
+            vec![2, -1024, 1],
+            vec![-1024, 2, -5, 1],
+            vec![-5, -1024],
+            vec![HANDLE_COL_ID as i64, -5, 1],
+            vec![-1024, 3, 1, -5],
+        ] {
+            let mut scan = TableScan::default();
+            let columns = ids
+                .iter()
+                .map(|&id| {
+                    let mut column = if is_version_column(id) {
+                        new_version_column_info()
+                    } else if id == HANDLE_COL_ID as i64 {
+                        new_int_handle_column_info()
+                    } else {
+                        let mut column = ColumnInfo::default();
+                        column.as_mut_accessor().set_tp(match id {
+                            1 => FieldTypeTp::LongLong,
+                            2 => FieldTypeTp::VarChar,
+                            _ => FieldTypeTp::Enum,
+                        });
+                        if id == 3 {
+                            column.set_elems(vec!["first".to_string()].into());
+                        }
+                        column
+                    };
+                    column.set_column_id(id);
+                    column
+                })
+                .collect::<Vec<_>>();
+            scan.set_columns(columns.clone().into());
+            let ordinary_columns = columns
+                .into_iter()
+                .filter(|column| {
+                    !is_version_column(column.get_column_id())
+                        && column.get_column_id() != HANDLE_COL_ID as i64
+                })
+                .collect();
+            let mut builder = SchemaBufBuilder::new(42);
+            builder.columns(
+                new_int_handle_column_info(),
+                new_version_column_info(),
+                ordinary_columns,
+                vec![],
+                3,
+                vec![],
+                vec![],
+            );
+            let schema = Schema::new(builder.build());
+            // Read actual row data through MVCC so no test-only buffer API can
+            // disguise a mismatch between schema columns and dedicated slots.
+            let table = CfTable::new();
+            let mut writes = WriteBatch::new();
+            for (row, &version) in versions.iter().enumerate() {
+                let key = encode_row_key(schema.table_id, row as i64);
+                let value = datum::encode_value(
+                    &mut EvalContext::default(),
+                    &[
+                        Datum::I64(1),
+                        Datum::I64(row as i64 + 10),
+                        Datum::I64(2),
+                        Datum::Bytes(b"value".to_vec()),
+                        Datum::I64(3),
+                        Datum::U64(1),
+                    ],
+                )
+                .unwrap();
+                writes.put(InnerKey::from_inner_buf(&key), 0, &[], version, &value);
+            }
+            table
+                .get_cf(WRITE_CF)
+                .put_batch(&mut writes, None, WRITE_CF);
+            let row_reader = ColumnarRowTableReader::new(
+                schema.clone(),
+                table.get_cf(WRITE_CF).new_iterator(false),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+            let reader = ColumnarMvccReader::new(Box::new(row_reader), &schema, u64::MAX);
+            let mut scanner = ColumnarScanner::new(
+                Box::new(reader),
+                get_output_offsets(&scan),
+                0,
+                vec![],
+                (i64::MIN.to_le_bytes().to_vec(), None),
+            );
+            let (batch, drained) = block_on(scanner.scan(8));
+            assert!(!drained.unwrap());
+            assert_eq!(batch.rows_len(), versions.len());
+            assert_eq!(batch.columns_len(), ids.len());
+            for (index, &id) in ids.iter().enumerate() {
+                for (row, &version) in versions.iter().enumerate() {
+                    let expected = if is_version_column(id) {
+                        ScalarValue::Int(Some(version as i64))
+                    } else if id == HANDLE_COL_ID as i64 {
+                        ScalarValue::Int(Some(row as i64))
+                    } else if id == 1 {
+                        ScalarValue::Int(Some(row as i64 + 10))
+                    } else if id == 3 {
+                        ScalarValue::Enum(Some(Enum::new(b"first".to_vec(), 1)))
+                    } else {
+                        ScalarValue::Bytes(Some(b"value".to_vec()))
+                    };
+                    assert_eq!(
+                        batch[index].decoded().get_scalar_ref(row).to_owned(),
+                        expected
+                    );
+                }
+            }
+            let (batch, drained) = block_on(scanner.scan(8));
+            assert!(drained.unwrap());
+            assert_eq!(batch.rows_len(), 0);
+        }
+    }
 }

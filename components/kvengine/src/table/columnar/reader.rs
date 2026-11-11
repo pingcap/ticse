@@ -1,8 +1,21 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     cmp::{Ordering, min},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
+    convert::TryFrom,
     mem,
     ops::Deref,
     sync::Arc,
@@ -15,7 +28,6 @@ use arrow_buffer::i256;
 use async_trait::async_trait;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
-use futures::future::try_join_all;
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -39,7 +51,7 @@ use tikv_util::{
         bytes::{decode_bytes, decode_compact_bytes},
         number::{decode_f64, decode_i64, decode_u64, decode_var_i64, decode_var_u64},
     },
-    deadline::Deadline,
+    deadline::{Deadline, timeout_at},
 };
 use tipb::ColumnInfo;
 
@@ -47,11 +59,14 @@ use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
     WRITE_CF,
     dfs::FileType,
-    ia::{manager::IaManager, types::FileSegmentIdent},
+    ia::{
+        manager::{IaManager, PrefetchedSegment},
+        types::FileSegmentIdent,
+    },
     next_async, next_version_async,
     table::{
         self, InnerKey,
-        blobtable::blobtable::BlobTable,
+        blobtable::BlobTables,
         columnar::{
             columnar::{
                 Block, ColumnBuffer, ColumnMeta, ColumnarFile, TableMeta, decompress_pack,
@@ -68,6 +83,8 @@ use crate::{
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
 
+pub type ColumnarPrefetchResult = crate::table::Result<(Option<f64>, Vec<PrefetchedSegment>)>;
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnarRuntimeStats {
     pub mvcc_input_rows: u64,
@@ -83,6 +100,10 @@ pub struct ColumnarRuntimeStats {
     pub rough_check_unknown_packs: u64,
     pub remote_segments: u64,
     pub total_segments: u64,
+    /// Late packs actually loaded while gathering selected L2 rows.
+    pub lm_late_packs_loaded: u64,
+    /// Selected L2 rows gathered from late packs (excludes eager sidecar rows).
+    pub lm_late_rows_gathered: u64,
 }
 
 impl ColumnarRuntimeStats {
@@ -108,6 +129,12 @@ impl ColumnarRuntimeStats {
             .saturating_add(other.rough_check_unknown_packs);
         self.remote_segments = self.remote_segments.saturating_add(other.remote_segments);
         self.total_segments = self.total_segments.saturating_add(other.total_segments);
+        self.lm_late_packs_loaded = self
+            .lm_late_packs_loaded
+            .saturating_add(other.lm_late_packs_loaded);
+        self.lm_late_rows_gathered = self
+            .lm_late_rows_gathered
+            .saturating_add(other.lm_late_rows_gathered);
     }
 
     fn clear_rough_check(&mut self) {
@@ -266,6 +293,142 @@ impl ColumnarTableReader {
             .length()
             .saturating_sub(self.version_reader.row_idx_in_pack)
     }
+
+    /// Reads normal early columns and returns a physical row reference for each
+    /// appended row. The references are derived from the version reader, whose
+    /// pack boundaries define the row namespace shared by every column.
+    #[allow(dead_code)] // Consumed by the hybrid merge reader.
+    pub(crate) async fn read_with_physical_rows(
+        &mut self,
+        block: &mut Block,
+        physical_rows: &mut Vec<u32>,
+        limit: usize,
+    ) -> crate::table::Result<usize> {
+        self.read_impl(block, Some(physical_rows), limit).await
+    }
+
+    async fn read_impl(
+        &mut self,
+        block: &mut Block,
+        mut physical_rows: Option<&mut Vec<u32>>,
+        limit: usize,
+    ) -> crate::table::Result<usize> {
+        // Read version column first to check if the pack is marked as skipped. If this
+        // pack is marked as skipped, we should set_row_idx to other column readers,
+        // including handle column if it is common handle.
+        let mut total_read_row = 0;
+        while total_read_row < limit {
+            if !self.version_reader.valid() {
+                break;
+            }
+            let physical_row_start =
+                self.version_reader.pack_row_start + self.version_reader.row_idx_in_pack;
+            // If the pack is skipped, the read will return ASAP, in this case we should
+            // continue to read if total_read_row is less than limit.
+            let (read_row, is_skipped, row_idx) = self
+                .version_reader
+                .read(&mut block.versions, limit - total_read_row)
+                .await?;
+            if is_skipped {
+                let (handle_read_row, handle_is_skipped, ..) = self
+                    .handle_reader
+                    .read(&mut block.handles, read_row)
+                    .await?;
+                assert_eq!(
+                    read_row,
+                    handle_read_row,
+                    "read_row: {}, handle_read_row: {}, version_pack_idx: {}, pack_idx: {}, version_num_packs: {}, num_packs: {}, handle_is_skipped: {}",
+                    read_row,
+                    handle_read_row,
+                    self.version_reader.pack_idx(),
+                    self.handle_reader.pack_idx(),
+                    self.version_reader.num_packs(),
+                    self.handle_reader.num_packs(),
+                    handle_is_skipped
+                );
+                self.handle_reader.set_row_idx(row_idx).await?;
+                for (i, col) in self.columns_readers.iter_mut().enumerate() {
+                    let (col_read_row, col_is_skipped, ..) =
+                        col.read(&mut block.columns[i], read_row).await?;
+                    assert_eq!(
+                        read_row,
+                        col_read_row,
+                        "read_row: {}, col_read_row: {}, col_pack_idx: {}, pack_idx: {}, col_num_packs: {}, num_packs: {}, col_is_skipped: {}",
+                        read_row,
+                        col_read_row,
+                        col.pack_idx(),
+                        self.version_reader.pack_idx(),
+                        col.num_packs(),
+                        self.version_reader.num_packs(),
+                        col_is_skipped
+                    );
+                    col.set_row_idx(row_idx).await?;
+                }
+                if let Some(physical_rows) = physical_rows.as_deref_mut() {
+                    Self::append_physical_rows(physical_rows, physical_row_start, read_row)?;
+                }
+                total_read_row += read_row;
+            } else {
+                let (handle_read_row, handle_is_skipped, _) = self
+                    .handle_reader
+                    .read(&mut block.handles, read_row)
+                    .await?;
+                assert_eq!(
+                    read_row,
+                    handle_read_row,
+                    "read_row: {}, handle_read_row: {}, version_pack_idx: {}, pack_idx: {}, version_num_packs: {}, num_packs: {}, handle_is_skipped: {}",
+                    read_row,
+                    handle_read_row,
+                    self.version_reader.pack_idx(),
+                    self.handle_reader.pack_idx(),
+                    self.version_reader.num_packs(),
+                    self.handle_reader.num_packs(),
+                    handle_is_skipped
+                );
+                assert!(!handle_is_skipped);
+                for (i, col) in self.columns_readers.iter_mut().enumerate() {
+                    let (col_read_row, col_is_skipped, _) =
+                        col.read(&mut block.columns[i], read_row).await?;
+                    assert_eq!(
+                        read_row,
+                        col_read_row,
+                        "read_row: {}, col_read_row: {}, col_pack_idx: {}, pack_idx: {}, col_num_packs: {}, num_packs: {}, col_is_skipped: {}",
+                        read_row,
+                        col_read_row,
+                        col.pack_idx(),
+                        self.version_reader.pack_idx(),
+                        col.num_packs(),
+                        self.version_reader.num_packs(),
+                        col_is_skipped
+                    );
+                    assert!(!col_is_skipped);
+                }
+                if let Some(physical_rows) = physical_rows.as_deref_mut() {
+                    Self::append_physical_rows(physical_rows, physical_row_start, read_row)?;
+                }
+                total_read_row += read_row;
+                return Ok(total_read_row);
+            }
+        }
+        Ok(total_read_row)
+    }
+
+    fn append_physical_rows(
+        physical_rows: &mut Vec<u32>,
+        physical_row_start: usize,
+        read_row: usize,
+    ) -> crate::table::Result<()> {
+        let start = u32::try_from(physical_row_start).map_err(|_| {
+            table::Error::Other("columnar physical row position overflow".to_string())
+        })?;
+        let count = u32::try_from(read_row)
+            .map_err(|_| table::Error::Other("columnar physical row count overflow".to_string()))?;
+        let end = start.checked_add(count).ok_or_else(|| {
+            table::Error::Other("columnar physical row position overflow".to_string())
+        })?;
+        physical_rows.extend(start..end);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -307,94 +470,7 @@ impl ColumnarReader for ColumnarTableReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        // Read version column first to check if the pack is marked as skipped. If this
-        // pack is marked as skipped, we should set_row_idx to other column readers,
-        // including handle column if it is common handle.
-        let mut total_read_row = 0;
-        while total_read_row < limit {
-            if !self.version_reader.valid() {
-                break;
-            }
-            // If the pack is skipped, the read will return ASAP, in this case we should
-            // continue to read if total_read_row is less than limit.
-            let (read_row, is_skipped, row_idx) =
-                self.version_reader.read(&mut block.versions, limit).await?;
-            if is_skipped {
-                let (handle_read_row, handle_is_skipped, ..) = self
-                    .handle_reader
-                    .read(&mut block.handles, read_row)
-                    .await?;
-                assert_eq!(
-                    read_row,
-                    handle_read_row,
-                    "read_row: {}, handle_read_row: {}, version_pack_idx: {}, pack_idx: {}, version_num_packs: {}, num_packs: {}, handle_is_skipped: {}",
-                    read_row,
-                    handle_read_row,
-                    self.version_reader.pack_idx(),
-                    self.handle_reader.pack_idx(),
-                    self.version_reader.num_packs(),
-                    self.handle_reader.num_packs(),
-                    handle_is_skipped
-                );
-                self.handle_reader.set_row_idx(row_idx).await?;
-                for (i, col) in self.columns_readers.iter_mut().enumerate() {
-                    let (col_read_row, col_is_skipped, ..) =
-                        col.read(&mut block.columns[i], read_row).await?;
-                    assert_eq!(
-                        read_row,
-                        col_read_row,
-                        "read_row: {}, col_read_row: {}, col_pack_idx: {}, pack_idx: {}, col_num_packs: {}, num_packs: {}, col_is_skipped: {}",
-                        read_row,
-                        col_read_row,
-                        col.pack_idx(),
-                        self.version_reader.pack_idx(),
-                        col.num_packs(),
-                        self.version_reader.num_packs(),
-                        col_is_skipped
-                    );
-                    col.set_row_idx(row_idx).await?;
-                }
-                total_read_row += read_row;
-            } else {
-                let (handle_read_row, handle_is_skipped, _) = self
-                    .handle_reader
-                    .read(&mut block.handles, read_row)
-                    .await?;
-                assert_eq!(
-                    read_row,
-                    handle_read_row,
-                    "read_row: {}, handle_read_row: {}, version_pack_idx: {}, pack_idx: {}, version_num_packs: {}, num_packs: {}, handle_is_skipped: {}",
-                    read_row,
-                    handle_read_row,
-                    self.version_reader.pack_idx(),
-                    self.handle_reader.pack_idx(),
-                    self.version_reader.num_packs(),
-                    self.handle_reader.num_packs(),
-                    handle_is_skipped
-                );
-                assert!(!handle_is_skipped);
-                for (i, col) in self.columns_readers.iter_mut().enumerate() {
-                    let (col_read_row, col_is_skipped, _) =
-                        col.read(&mut block.columns[i], read_row).await?;
-                    assert_eq!(
-                        read_row,
-                        col_read_row,
-                        "read_row: {}, col_read_row: {}, col_pack_idx: {}, pack_idx: {}, col_num_packs: {}, num_packs: {}, col_is_skipped: {}",
-                        read_row,
-                        col_read_row,
-                        col.pack_idx(),
-                        self.version_reader.pack_idx(),
-                        col.num_packs(),
-                        self.version_reader.num_packs(),
-                        col_is_skipped
-                    );
-                    assert!(!col_is_skipped);
-                }
-                total_read_row += read_row;
-                return Ok(total_read_row);
-            }
-        }
-        Ok(total_read_row)
+        self.read_impl(block, None, limit).await
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -432,6 +508,7 @@ pub(crate) struct ColumnarColumnReader {
     decryption_buf: Vec<u8>,
     packs_filter: Option<Arc<FilterOpResults>>,
     tag: String,
+    loaded_packs: u64,
 }
 
 impl ColumnarColumnReader {
@@ -475,6 +552,7 @@ impl ColumnarColumnReader {
             decryption_buf: vec![],
             packs_filter,
             tag,
+            loaded_packs: 0,
         })
     }
 
@@ -533,6 +611,7 @@ impl ColumnarColumnReader {
             return Ok((read_row, false, 0));
         }
         let mut read_row = 0;
+        let mut first_row_idx = None;
         let num_packs = self.col_meta.pack_offsets.num_packs();
         while read_row < limit {
             let remain = self.pack_buffer.length() - self.row_idx_in_pack;
@@ -549,6 +628,9 @@ impl ColumnarColumnReader {
                 continue;
             }
             let batch_size = min(remain, limit - read_row);
+            if first_row_idx.is_none() {
+                first_row_idx = Some(self.pack_row_start + self.row_idx_in_pack);
+            }
             to.append(
                 &self.pack_buffer,
                 self.row_idx_in_pack,
@@ -557,7 +639,11 @@ impl ColumnarColumnReader {
             self.row_idx_in_pack += batch_size;
             read_row += batch_size;
         }
-        Ok((read_row, false, 0))
+        Ok((
+            read_row,
+            false,
+            first_row_idx.unwrap_or(self.pack_row_start + self.row_idx_in_pack),
+        ))
     }
 
     fn read_default(&mut self, to: &mut ColumnBuffer, limit: usize) -> crate::table::Result<usize> {
@@ -609,11 +695,457 @@ impl ColumnarColumnReader {
                 &mut self.decryption_buf,
             )
             .await?;
+        // Count only successful physical loads; cache hits and filtered packs
+        // do not contribute to late-materialization read statistics.
+        self.loaded_packs = self.loaded_packs.saturating_add(1);
         debug!("{}: load_pack: {}", self.tag(), pack_idx);
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
         self.pack_row_end = pack_row_end as usize;
         Ok(false)
+    }
+}
+
+/// One late value requested from a snapshot-pinned L2 file.
+/// `selected_output_idx` is in merged/MVCC order, while `physical_row_idx` is
+/// in the file's row space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LateReadSlot {
+    pub physical_row_idx: u32,
+    pub selected_output_idx: usize,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LateColumnReadStats {
+    pub packs_loaded: u64,
+    pub rows_gathered: u64,
+}
+
+impl LateColumnReadStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.packs_loaded = self.packs_loaded.saturating_add(other.packs_loaded);
+        self.rows_gathered = self.rows_gathered.saturating_add(other.rows_gathered);
+    }
+}
+
+/// Stable identity for an L2 row. `file_index` indexes the concat reader's
+/// snapshot-pinned file list, not its mutable current cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L2PhysicalRowRef {
+    pub file_index: u32,
+    pub physical_row_idx: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterializationRef {
+    Eager {
+        eager_row_idx: u32,
+    },
+    L2Deferred {
+        l2_reader_id: u32,
+        file_index: u32,
+        physical_row_idx: u32,
+    },
+}
+
+/// The transient row space between global merge/MVCC and TiFlash's exact
+/// predicate. `eager_late` contains only late columns, indexed by the stable
+/// `Eager::eager_row_idx` values; source buffers are never referenced here.
+pub struct HybridBatch {
+    pub early: Block,
+    pub refs: Vec<MaterializationRef>,
+    pub eager_late: Vec<ColumnBuffer>,
+}
+
+/// Selection-dependent row mapping shared by every late output column in one
+/// batch. Building it once avoids rescanning the full hybrid row space for
+/// each late column.
+#[derive(Clone, Debug)]
+pub struct HybridMaterializationPlan {
+    pub selected_rows: usize,
+    pub eager_row_indexes: Vec<Option<u32>>,
+    pub deferred: BTreeMap<(u32, u32), Vec<LateReadSlot>>,
+}
+
+impl HybridBatch {
+    pub fn new(early: Block, eager_late: Vec<ColumnBuffer>) -> Self {
+        Self {
+            early,
+            refs: vec![],
+            eager_late,
+        }
+    }
+
+    pub fn validate(&self) -> crate::table::Result<()> {
+        if self.early.length() != self.refs.len() {
+            return Err(table::Error::Other(format!(
+                "hybrid early rows {} do not match materialization refs {}",
+                self.early.length(),
+                self.refs.len()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn build_materialization_plan(
+        &self,
+        selection: &[u8],
+    ) -> crate::table::Result<HybridMaterializationPlan> {
+        self.validate()?;
+        if selection.len() != self.refs.len() {
+            return Err(table::Error::Other(
+                "late materialization selection does not match hybrid row space".to_string(),
+            ));
+        }
+
+        let selected_rows = selection.iter().filter(|&&selected| selected != 0).count();
+        let mut eager_row_indexes = Vec::with_capacity(selected_rows);
+        let mut deferred = BTreeMap::<(u32, u32), Vec<LateReadSlot>>::new();
+        let mut selected_output_idx = 0;
+        for (row_idx, materialization_ref) in self.refs.iter().enumerate() {
+            let selected = selection[row_idx] != 0;
+            match *materialization_ref {
+                MaterializationRef::Eager { eager_row_idx } if selected => {
+                    eager_row_indexes.push(Some(eager_row_idx));
+                }
+                MaterializationRef::L2Deferred {
+                    l2_reader_id,
+                    file_index,
+                    physical_row_idx,
+                } => {
+                    if selected {
+                        deferred
+                            .entry((l2_reader_id, file_index))
+                            .or_default()
+                            .push(LateReadSlot {
+                                physical_row_idx,
+                                selected_output_idx,
+                            });
+                        eager_row_indexes.push(None);
+                    }
+                }
+                MaterializationRef::Eager { .. } => {}
+            }
+            if selected {
+                selected_output_idx += 1;
+            }
+        }
+        debug_assert_eq!(selected_output_idx, selected_rows);
+        Ok(HybridMaterializationPlan {
+            selected_rows,
+            eager_row_indexes,
+            deferred,
+        })
+    }
+
+    pub fn append_eager(
+        &mut self,
+        early: &Block,
+        late: &[ColumnBuffer],
+        start: usize,
+        end: usize,
+    ) -> crate::table::Result<()> {
+        if start > end || end > early.length() || late.len() != self.eager_late.len() {
+            return Err(table::Error::Other(
+                "invalid eager hybrid append".to_string(),
+            ));
+        }
+        if late.iter().any(|column| column.length() < end) {
+            return Err(table::Error::Other(
+                "eager late sidecar is shorter than its early block".to_string(),
+            ));
+        }
+        let eager_row_start = self
+            .eager_late
+            .first()
+            .map(ColumnBuffer::length)
+            .unwrap_or_else(|| {
+                self.refs
+                    .iter()
+                    .filter(|r| matches!(r, MaterializationRef::Eager { .. }))
+                    .count()
+            });
+        self.early.append(early, start, end);
+        for (target, source) in self.eager_late.iter_mut().zip(late) {
+            target.append(source, start, end);
+        }
+        self.refs
+            .extend((0..end - start).map(|offset| MaterializationRef::Eager {
+                eager_row_idx: (eager_row_start + offset) as u32,
+            }));
+        self.validate()
+    }
+
+    pub fn append_deferred(
+        &mut self,
+        early: &Block,
+        refs: &[MaterializationRef],
+        start: usize,
+        end: usize,
+    ) -> crate::table::Result<()> {
+        if start > end || end > early.length() || refs.len() < end {
+            return Err(table::Error::Other(
+                "invalid deferred hybrid append".to_string(),
+            ));
+        }
+        if refs[start..end]
+            .iter()
+            .any(|reference| !matches!(reference, MaterializationRef::L2Deferred { .. }))
+        {
+            return Err(table::Error::Other(
+                "deferred hybrid append contains an eager reference".to_string(),
+            ));
+        }
+        self.early.append(early, start, end);
+        self.refs.extend_from_slice(&refs[start..end]);
+        self.validate()
+    }
+
+    /// Applies the MVCC-visible ranges without changing eager-sidecar indexes.
+    /// The sidecar remains batch-owned until TiFlash provides exact selection.
+    pub fn retain_ranges(&mut self, ranges: &[(usize, usize)]) -> crate::table::Result<()> {
+        self.validate()?;
+        let original_len = self.early.length();
+        let mut keep = vec![false; original_len];
+        for &(start, end) in ranges {
+            if start > end || end > original_len {
+                return Err(table::Error::Other("invalid hybrid MVCC range".to_string()));
+            }
+            keep[start..end].fill(true);
+        }
+        self.early.retain_rows(|row_idx| keep[row_idx]);
+        self.refs = self
+            .refs
+            .iter()
+            .enumerate()
+            .filter_map(|(row_idx, materialization_ref)| {
+                keep[row_idx].then_some(*materialization_ref)
+            })
+            .collect();
+        self.validate()
+    }
+
+    /// Materializes one late output column after TiFlash has evaluated the
+    /// exact predicate over `early`. `l2_files` is indexed by stable
+    /// `l2_reader_id`, then by the concat reader's stable `file_index`.
+    ///
+    /// Returned stats cover L2 deferred gathers only (eager sidecar rows are
+    /// not counted in `rows_gathered`).
+    pub async fn materialize_selected_late_column(
+        &self,
+        plan: &HybridMaterializationPlan,
+        late_column_idx: usize,
+        late_column_id: i64,
+        schema: &Schema,
+        l2_files: &[Vec<ColumnarFile>],
+        encryption_key: Option<EncryptionKey>,
+    ) -> crate::table::Result<(ColumnBuffer, LateColumnReadStats)> {
+        self.validate()?;
+        let col_info = schema.find_column_by_id(late_column_id).ok_or_else(|| {
+            table::Error::Other(format!(
+                "late column {} is absent from the schema",
+                late_column_id
+            ))
+        })?;
+        let mut values = vec![None; plan.selected_rows];
+        for (selected_output_idx, eager_row_idx) in plan.eager_row_indexes.iter().enumerate() {
+            let Some(eager_row_idx) = eager_row_idx else {
+                continue;
+            };
+            let eager_column = self
+                .eager_late
+                .get(late_column_idx)
+                .ok_or_else(|| table::Error::Other("missing eager late column".to_string()))?;
+            let eager_row_idx = *eager_row_idx as usize;
+            if eager_row_idx >= eager_column.length() {
+                return Err(table::Error::Other(
+                    "eager late row is outside sidecar".to_string(),
+                ));
+            }
+            let mut value = ColumnBuffer::new_from_col_info(col_info);
+            value.append(eager_column, eager_row_idx, eager_row_idx + 1);
+            values[selected_output_idx] = Some(value);
+        }
+
+        let mut late_stats = LateColumnReadStats::default();
+        for ((l2_reader_id, file_index), selected_slots) in &plan.deferred {
+            let files = l2_files.get(*l2_reader_id as usize).ok_or_else(|| {
+                table::Error::Other("unknown L2 reader ID in materialization ref".to_string())
+            })?;
+            let file = files.get(*file_index as usize).ok_or_else(|| {
+                table::Error::Other("unknown L2 file index in materialization ref".to_string())
+            })?;
+            let mut accessor =
+                LateColumnAccessor::new(file, schema, late_column_id, encryption_key.clone())?;
+            let file_stats = accessor
+                .read_slots_into(selected_slots, &mut values)
+                .await?;
+            late_stats.merge(&file_stats);
+        }
+
+        let mut output = ColumnBuffer::new_from_col_info(col_info);
+        for value in values {
+            let value = value.ok_or_else(|| {
+                table::Error::Other(
+                    "late materialization did not produce every selected row".to_string(),
+                )
+            })?;
+            output.append(&value, 0, 1);
+        }
+        Ok((output, late_stats))
+    }
+}
+
+/// Reads selected rows from one column without using the cursor-oriented
+/// `set_row_idx` API. A caller owns one accessor per snapshot-pinned
+/// `(file, column)` and supplies physical row IDs from the L2 early reader.
+pub struct LateColumnAccessor {
+    reader: ColumnarColumnReader,
+}
+
+impl LateColumnAccessor {
+    pub fn new(
+        columnar_file: &ColumnarFile,
+        schema: &Schema,
+        col_id: i64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> crate::table::Result<Self> {
+        let table_meta = columnar_file.get_table(schema.table_id);
+        let col_info = schema.find_column_by_id(col_id).ok_or_else(|| {
+            table::Error::Other(format!("late column {} is absent from the schema", col_id))
+        })?;
+        let (col_meta, is_default_val) = if col_id == schema.handle_column.get_column_id() {
+            (table_meta.handle_column.clone(), false)
+        } else if col_id == schema.version_column.get_column_id() {
+            (table_meta.version_column.clone(), false)
+        } else if let Some(col_meta) = table_meta.columns.get(&(col_id as i32)) {
+            (col_meta.clone(), false)
+        } else {
+            (Arc::new(ColumnMeta::new(col_info.clone(), false)), true)
+        };
+        let reader = ColumnarColumnReader::new(
+            columnar_file.get_file(),
+            col_meta,
+            is_default_val,
+            encryption_key,
+            columnar_file.get_encryption_ver(),
+            columnar_file.encryption_fid(),
+            None,
+        )?;
+        Ok(Self { reader })
+    }
+
+    /// Materializes all requested rows in `selected_output_idx` order. Every
+    /// complete touched pack is loaded once, and no untouched pack is loaded.
+    pub async fn read_selected(
+        &mut self,
+        slots: &[LateReadSlot],
+        to: &mut ColumnBuffer,
+    ) -> crate::table::Result<LateColumnReadStats> {
+        if slots.is_empty() {
+            return Ok(LateColumnReadStats::default());
+        }
+
+        let mut values = vec![None; slots.len()];
+        let stats = self.read_slots_into(slots, &mut values).await?;
+        for value in values {
+            let value = value.ok_or_else(|| {
+                table::Error::Other("late read did not produce every selected row".to_string())
+            })?;
+            to.append(&value, 0, 1);
+        }
+        Ok(stats)
+    }
+
+    /// Fills globally indexed output fragments. This is used when one late
+    /// column has selected rows from multiple snapshot-pinned L2 files.
+    async fn read_slots_into(
+        &mut self,
+        slots: &[LateReadSlot],
+        values: &mut [Option<ColumnBuffer>],
+    ) -> crate::table::Result<LateColumnReadStats> {
+        let mut seen_output_indexes = HashSet::<usize>::new();
+        for slot in slots {
+            if slot.selected_output_idx >= values.len() {
+                return Err(table::Error::Other(
+                    "late read output index is outside the selected row space".to_string(),
+                ));
+            }
+            // Duplicate checks are local to one file. The caller owns global
+            // duplicate detection across eager and deferred sources.
+            if !seen_output_indexes.insert(slot.selected_output_idx) {
+                return Err(table::Error::Other(
+                    "late read slots must have unique contiguous output indexes".to_string(),
+                ));
+            }
+        }
+
+        let loaded_packs_before = self.reader.loaded_packs;
+        let mut stats = LateColumnReadStats::default();
+        if self.reader.is_default_val {
+            for slot in slots {
+                let mut value = ColumnBuffer::new_from_col_info(&self.reader.col_meta.col_info);
+                self.reader.read_default(&mut value, 1)?;
+                values[slot.selected_output_idx] = Some(value);
+                stats.rows_gathered = stats.rows_gathered.saturating_add(1);
+            }
+        } else {
+            let mut packs = BTreeMap::<usize, Vec<LateReadSlot>>::new();
+            for &slot in slots {
+                let pack_idx = self
+                    .reader
+                    .col_meta
+                    .pack_offsets
+                    .find_pack_idx(slot.physical_row_idx)
+                    .ok_or_else(|| {
+                        table::Error::Other(format!(
+                            "physical row {} is outside late column {}",
+                            slot.physical_row_idx,
+                            self.reader.col_meta.col_info.get_column_id()
+                        ))
+                    })?;
+                packs.entry(pack_idx).or_default().push(slot);
+            }
+
+            for (pack_idx, pack_slots) in packs {
+                // The accessor has no rough-filter bitmap: each planned pack has
+                // at least one selected row and must be read completely.
+                if self.reader.load_pack(pack_idx).await? {
+                    return Err(table::Error::Other(
+                        "late column accessor unexpectedly skipped a requested pack".to_string(),
+                    ));
+                }
+                for slot in pack_slots {
+                    let row_idx = slot.physical_row_idx as usize;
+                    let pack_row_idx =
+                        row_idx
+                            .checked_sub(self.reader.pack_row_start)
+                            .ok_or_else(|| {
+                                table::Error::Other("late read row precedes its pack".to_string())
+                            })?;
+                    if row_idx >= self.reader.pack_row_end
+                        || pack_row_idx >= self.reader.pack_buffer.length()
+                    {
+                        return Err(table::Error::Other(
+                            "late read row is outside its pack".to_string(),
+                        ));
+                    }
+                    let mut value = ColumnBuffer::new_from_col_info(&self.reader.col_meta.col_info);
+                    value.append(&self.reader.pack_buffer, pack_row_idx, pack_row_idx + 1);
+                    if values[slot.selected_output_idx].is_some() {
+                        return Err(table::Error::Other(
+                            "duplicate late materialization output row".to_string(),
+                        ));
+                    }
+                    values[slot.selected_output_idx] = Some(value);
+                    stats.rows_gathered = stats.rows_gathered.saturating_add(1);
+                }
+            }
+        }
+
+        stats.packs_loaded = self.reader.loaded_packs.saturating_sub(loaded_packs_before);
+
+        Ok(stats)
     }
 }
 
@@ -788,8 +1320,8 @@ pub trait ColumnarFilterReader: Send {
         _ia_mgr: &IaManager,
         _keyspace_id: u32,
         _timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
-        Ok(None)
+    ) -> ColumnarPrefetchResult {
+        Ok((None, Vec::new()))
     }
 
     // Try read block, return the number of rows read and whether the reader is
@@ -916,8 +1448,7 @@ impl ColumnarFilter {
     }
 }
 
-pub struct ColumnarMvccReader {
-    src: Box<dyn ColumnarReader>,
+struct ColumnarMvccState {
     read_ts: u64,
     filter: ColumnarFilter,
     end_handle: Vec<u8>,
@@ -928,6 +1459,11 @@ pub struct ColumnarMvccReader {
     runtime_stats: ColumnarRuntimeStats,
 }
 
+pub struct ColumnarMvccReader {
+    src: Box<dyn ColumnarReader>,
+    state: ColumnarMvccState,
+}
+
 async fn prefetch_ia_remote_segments_by_idents(
     tag: &str,
     ia_mgr: &IaManager,
@@ -935,37 +1471,62 @@ async fn prefetch_ia_remote_segments_by_idents(
     timeout: Duration,
     idents: Vec<FileSegmentIdent>,
     total_segments: usize,
-) -> crate::table::Result<Option<f64>> {
+) -> ColumnarPrefetchResult {
     if idents.is_empty() || total_segments == 0 {
         // No need to prefetch, return 1.0 cache hit.
-        return Ok(Some(1.0));
+        return Ok((Some(1.0), Vec::new()));
     }
 
-    let _enter = ia_mgr.enter_runtime();
-    let mut tasks = vec![];
     let deadline = Deadline::from_now(timeout);
-    let prefetch_segments = idents.len();
-    for ident in idents {
+    let mut segments = idents
+        .into_iter()
+        .map(|ident| (ident, FileType::Columnar))
+        .collect::<Vec<_>>();
+    segments.sort_unstable();
+    segments.dedup();
+    let Some(reservations) = timeout_at(deadline, ia_mgr.reserve_prefetch(&segments))
+        .await
+        .map_err(|_| {
+            crate::table::Error::DeadlineExceeded(format!("{} reserve prefetch timeout", tag))
+        })?
+        .map_err(|err| crate::table::Error::Other(format!("reserve prefetch failed: {err:?}")))?
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let mut reservations = reservations.into_iter();
+    let _enter = ia_mgr.enter_runtime();
+    let mut tasks = tokio::task::JoinSet::new();
+    let prefetch_segments = segments.len();
+    for (ident, ftype) in segments {
         let mgr = ia_mgr.clone();
+        let reservation = reservations.next();
         let task = async move {
-            mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None, true)
+            mgr.prefetch_segment(ident, ftype, keyspace_id, deadline, None, true, reservation)
                 .await
         };
-        tasks.push(tokio::spawn(task));
+        tasks.spawn(task);
     }
     drop(_enter);
 
-    match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
-        Ok(res) => {
-            let res = res.map_err(|err| -> crate::table::Error {
-                crate::table::Error::Other(format!("{} prefetch segment failed: {:?}", tag, err))
+    let collect = async move {
+        let mut results = Vec::with_capacity(tasks.len());
+        while let Some(result) = tasks.join_next().await {
+            let result = result.map_err(|err| {
+                crate::table::Error::Other(format!("prefetch task failed: {err:?}"))
             })?;
-            res.into_iter().collect::<crate::table::Result<()>>()?;
+            results.push(result?);
+        }
+        Ok::<_, crate::table::Error>(results)
+    };
+
+    match timeout_at(deadline, collect).await {
+        Ok(res) => {
+            let retained = res?.into_iter().flatten().collect();
             let cache_hit =
                 total_segments.saturating_sub(prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
                 "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
-            Ok(Some(cache_hit))
+            Ok((Some(cache_hit), retained))
         }
         Err(_) => Err(crate::table::Error::DeadlineExceeded(format!(
             "{} prefetch ia remote segments timeout",
@@ -974,10 +1535,9 @@ async fn prefetch_ia_remote_segments_by_idents(
     }
 }
 
-impl ColumnarMvccReader {
-    pub fn new(src: Box<dyn ColumnarReader>, schema: &Schema, read_ts: u64) -> ColumnarMvccReader {
-        ColumnarMvccReader {
-            src,
+impl ColumnarMvccState {
+    fn new(schema: &Schema, read_ts: u64) -> Self {
+        Self {
             filter: ColumnarFilter::new(schema),
             read_ts,
             end_handle: vec![],
@@ -988,96 +1548,12 @@ impl ColumnarMvccReader {
             runtime_stats: ColumnarRuntimeStats::default(),
         }
     }
-}
 
-#[async_trait]
-impl ColumnarFilterReader for ColumnarMvccReader {
-    async fn set_handle_range(
-        &mut self,
-        start_handle: &[u8],
-        end_handle: &[u8],
-    ) -> crate::table::Result<()> {
-        self.end_handle = end_handle.to_vec();
-        self.src.seek(start_handle).await?;
+    /// Computes the visible ranges in the merged row space. Keep this separate
+    /// from `ColumnarFilter::do_filter`: hybrid batches must apply the exact
+    /// same ranges to early rows, deferred references and eager sidecars.
+    fn compute_visible_ranges(&mut self, block: &Block) {
         self.filter.clear();
-        self.prev_int_handle = None;
-        self.prev_common_handle.clear();
-        self.range_exhausted = false;
-        Ok(())
-    }
-
-    async fn set_int_handle_range(
-        &mut self,
-        start_handle: i64,
-        end_handle: Option<i64>,
-    ) -> crate::table::Result<()> {
-        self.end_int_handle = end_handle;
-        self.src.seek(&start_handle.to_le_bytes()).await?;
-        self.filter.clear();
-        self.prev_int_handle = None;
-        self.prev_common_handle.clear();
-        self.range_exhausted = false;
-        Ok(())
-    }
-
-    fn get_schema(&self) -> &Schema {
-        self.src.schema()
-    }
-
-    fn reset(&mut self) {
-        self.src.reset().unwrap();
-        self.prev_int_handle = None;
-        self.prev_common_handle.clear();
-        self.range_exhausted = false;
-    }
-
-    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
-        let (idents, total_segments) = self.src.get_remote_segments()?;
-        Ok((idents.len(), total_segments))
-    }
-
-    async fn prefetch_ia_remote_segments(
-        &mut self,
-        tag: &str,
-        ia_mgr: &IaManager,
-        keyspace_id: u32,
-        timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
-        let (idents, total_segments) = self.src.get_remote_segments()?;
-        prefetch_ia_remote_segments_by_idents(
-            tag,
-            ia_mgr,
-            keyspace_id,
-            timeout,
-            idents,
-            total_segments,
-        )
-        .await
-    }
-
-    async fn try_read_block(
-        &mut self,
-        block: &mut Block,
-        limit: usize,
-    ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
-        self.filter.clear();
-        block.reset();
-        if self.range_exhausted {
-            return Ok((0, true));
-        }
-        let read_row = self.src.read(block, limit).await?;
-        if read_row == 0 {
-            // Return 0 rows means the reader is drained.
-            return Ok((0, true));
-        }
-        self.runtime_stats.mvcc_input_rows = self
-            .runtime_stats
-            .mvcc_input_rows
-            .saturating_add(read_row as u64);
-        self.runtime_stats.mvcc_input_bytes = self
-            .runtime_stats
-            .mvcc_input_bytes
-            .saturating_add(block.total_byte_size());
         if block.handles.fixed_size > 0 {
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
@@ -1126,9 +1602,129 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                 self.prev_common_handle = handle.to_vec();
             }
         }
-        self.filter.finish_range(read_row);
-        let filtered_rows = self.filter.do_filter(read_row, block);
-        self.runtime_stats.mvcc_output_rows = self
+        self.filter.finish_range(block.handles.length());
+    }
+
+    /// Applies the same visibility decision used by the normal full-block path
+    /// to an LM batch. Callers must supply rows already ordered by the existing
+    /// global merge reader.
+    fn apply_hybrid_visibility(&mut self, batch: &mut HybridBatch) -> crate::table::Result<()> {
+        batch.validate()?;
+        self.compute_visible_ranges(&batch.early);
+        batch.retain_ranges(&self.filter.ranges)
+    }
+}
+
+impl ColumnarMvccReader {
+    pub fn new(src: Box<dyn ColumnarReader>, schema: &Schema, read_ts: u64) -> ColumnarMvccReader {
+        ColumnarMvccReader {
+            src,
+            state: ColumnarMvccState::new(schema, read_ts),
+        }
+    }
+
+    #[allow(dead_code)] // Consumed by the hybrid reader.
+    pub(crate) fn apply_hybrid_visibility(
+        &mut self,
+        batch: &mut HybridBatch,
+    ) -> crate::table::Result<()> {
+        self.state.apply_hybrid_visibility(batch)
+    }
+}
+
+#[async_trait]
+impl ColumnarFilterReader for ColumnarMvccReader {
+    async fn set_handle_range(
+        &mut self,
+        start_handle: &[u8],
+        end_handle: &[u8],
+    ) -> crate::table::Result<()> {
+        self.state.end_handle = end_handle.to_vec();
+        self.src.seek(start_handle).await?;
+        self.state.filter.clear();
+        self.state.prev_int_handle = None;
+        self.state.prev_common_handle.clear();
+        self.state.range_exhausted = false;
+        Ok(())
+    }
+
+    async fn set_int_handle_range(
+        &mut self,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> crate::table::Result<()> {
+        self.state.end_int_handle = end_handle;
+        self.src.seek(&start_handle.to_le_bytes()).await?;
+        self.state.filter.clear();
+        self.state.prev_int_handle = None;
+        self.state.prev_common_handle.clear();
+        self.state.range_exhausted = false;
+        Ok(())
+    }
+
+    fn get_schema(&self) -> &Schema {
+        self.src.schema()
+    }
+
+    fn reset(&mut self) {
+        self.src.reset().unwrap();
+        self.state.prev_int_handle = None;
+        self.state.prev_common_handle.clear();
+        self.state.range_exhausted = false;
+    }
+
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        let (idents, total_segments) = self.src.get_remote_segments()?;
+        Ok((idents.len(), total_segments))
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &IaManager,
+        keyspace_id: u32,
+        timeout: Duration,
+    ) -> ColumnarPrefetchResult {
+        let (idents, total_segments) = self.src.get_remote_segments()?;
+        prefetch_ia_remote_segments_by_idents(
+            tag,
+            ia_mgr,
+            keyspace_id,
+            timeout,
+            idents,
+            total_segments,
+        )
+        .await
+    }
+
+    async fn try_read_block(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+        block.reset();
+        if self.state.range_exhausted {
+            return Ok((0, true));
+        }
+        let read_row = self.src.read(block, limit).await?;
+        if read_row == 0 {
+            // Return 0 rows means the reader is drained.
+            return Ok((0, true));
+        }
+        self.state.runtime_stats.mvcc_input_rows = self
+            .state
+            .runtime_stats
+            .mvcc_input_rows
+            .saturating_add(read_row as u64);
+        self.state.runtime_stats.mvcc_input_bytes = self
+            .state
+            .runtime_stats
+            .mvcc_input_bytes
+            .saturating_add(block.total_byte_size());
+        self.state.compute_visible_ranges(block);
+        let filtered_rows = self.state.filter.do_filter(read_row, block);
+        self.state.runtime_stats.mvcc_output_rows = self
+            .state
             .runtime_stats
             .mvcc_output_rows
             .saturating_add(filtered_rows as u64);
@@ -1136,7 +1732,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
     }
 
     fn runtime_stats(&self) -> ColumnarRuntimeStats {
-        let mut stats = self.runtime_stats;
+        let mut stats = self.state.runtime_stats;
         let inner_stats = self.src.runtime_stats();
         stats.merge(&inner_stats);
         stats
@@ -1659,6 +2255,484 @@ impl ColumnarReader for ColumnarMergeReader {
     }
 }
 
+/// A source used by the late-materialization merge. Eager sources still read
+/// their full projection; L2 sources only read `early_schema` and retain a
+/// stable physical row identity for the deferred projection.
+pub(crate) enum HybridSourceReader {
+    Eager(Box<dyn ColumnarReader>),
+    L2 {
+        reader: ColumnarConcatReader,
+        l2_reader_id: u32,
+    },
+}
+
+struct HybridReaderBuffer {
+    source: HybridSourceReader,
+    early: Block,
+    eager_late: Vec<ColumnBuffer>,
+    deferred_refs: Vec<MaterializationRef>,
+    row_idx: usize,
+}
+
+impl HybridReaderBuffer {
+    fn is_eager(&self) -> bool {
+        matches!(self.source, HybridSourceReader::Eager(_))
+    }
+
+    fn handle(&self) -> &[u8] {
+        self.early.handles.get_not_null_value(self.row_idx)
+    }
+
+    fn int_handle(&self) -> i64 {
+        self.early.handles.get_int_handle_value(self.row_idx)
+    }
+
+    fn version(&self) -> u64 {
+        self.early.versions.get_version(self.row_idx)
+    }
+
+    fn valid(&self) -> bool {
+        self.row_idx < self.early.length()
+    }
+
+    fn reset(&mut self) -> crate::table::Result<()> {
+        self.row_idx = 0;
+        self.early.reset();
+        self.eager_late.iter_mut().for_each(ColumnBuffer::reset);
+        self.deferred_refs.clear();
+        match &mut self.source {
+            HybridSourceReader::Eager(reader) => reader.reset(),
+            HybridSourceReader::L2 { reader, .. } => reader.reset(),
+        }
+    }
+
+    async fn seek(&mut self, handle: &[u8], full_schema: &Schema) -> crate::table::Result<()> {
+        self.row_idx = 0;
+        self.early.reset();
+        self.eager_late.iter_mut().for_each(ColumnBuffer::reset);
+        self.deferred_refs.clear();
+        match &mut self.source {
+            HybridSourceReader::Eager(reader) => reader.seek(handle).await,
+            HybridSourceReader::L2 { reader, .. } => reader.seek(handle).await,
+        }?;
+        self.read_block(full_schema).await
+    }
+
+    async fn read_block(&mut self, full_schema: &Schema) -> crate::table::Result<()> {
+        self.row_idx = 0;
+        self.early.reset();
+        self.eager_late.iter_mut().for_each(ColumnBuffer::reset);
+        self.deferred_refs.clear();
+        match &mut self.source {
+            HybridSourceReader::Eager(reader) => {
+                let mut full = Block::new(full_schema);
+                reader.read(&mut full, 1024).await?;
+                self.early.handles.append(&full.handles, 0, full.length());
+                self.early.versions.append(&full.versions, 0, full.length());
+                for early_column in &mut self.early.columns {
+                    early_column.append(
+                        full.get_column(early_column.col_id() as i64),
+                        0,
+                        full.length(),
+                    );
+                }
+                for late_column in &mut self.eager_late {
+                    late_column.append(
+                        full.get_column(late_column.col_id() as i64),
+                        0,
+                        full.length(),
+                    );
+                }
+            }
+            HybridSourceReader::L2 {
+                reader,
+                l2_reader_id,
+            } => {
+                let mut refs = vec![];
+                reader
+                    .read_with_physical_rows(&mut self.early, &mut refs, 1024)
+                    .await?;
+                self.deferred_refs.extend(refs.into_iter().map(|reference| {
+                    MaterializationRef::L2Deferred {
+                        l2_reader_id: *l2_reader_id,
+                        file_index: reference.file_index,
+                        physical_row_idx: reference.physical_row_idx,
+                    }
+                }));
+                debug_assert_eq!(self.early.length(), self.deferred_refs.len());
+            }
+        }
+        Ok(())
+    }
+
+    fn remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+        match &self.source {
+            HybridSourceReader::Eager(reader) => reader.get_remote_segments(),
+            HybridSourceReader::L2 { reader, .. } => reader.get_remote_segments(),
+        }
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        match &self.source {
+            HybridSourceReader::Eager(reader) => reader.runtime_stats(),
+            HybridSourceReader::L2 { reader, .. } => reader.runtime_stats(),
+        }
+    }
+}
+
+/// Mirrors `ColumnarMergeReader`'s heap ordering, but moves rows into a
+/// `HybridBatch` rather than a full block. This keeps L2 filtering strictly
+/// after global merge and MVCC.
+pub(crate) struct HybridMergeReader {
+    schema: Schema,
+    full_schema: Schema,
+    late_columns: Vec<ColumnInfo>,
+    #[allow(clippy::vec_box)] // Mirrors ColumnarMergeReader's movable source buffers.
+    heap: Vec<Box<HybridReaderBuffer>>,
+    #[allow(clippy::vec_box)] // Keep exhausted buffers for reset without rebuilding readers.
+    origin_heap: Vec<Box<HybridReaderBuffer>>,
+    is_int_handle: bool,
+    first_batch_end_row_idx: usize,
+}
+
+impl HybridMergeReader {
+    pub(crate) fn new(
+        schema: Schema,
+        full_schema: Schema,
+        late_columns: Vec<ColumnInfo>,
+        sources: Vec<HybridSourceReader>,
+    ) -> Self {
+        let heap = sources
+            .into_iter()
+            .map(|source| {
+                Box::new(HybridReaderBuffer {
+                    source,
+                    early: Block::new(&schema),
+                    eager_late: late_columns
+                        .iter()
+                        .map(ColumnBuffer::new_from_col_info)
+                        .collect(),
+                    deferred_refs: vec![],
+                    row_idx: 0,
+                })
+            })
+            .collect();
+        Self {
+            is_int_handle: !schema.is_common_handle(),
+            schema,
+            full_schema,
+            late_columns,
+            heap,
+            origin_heap: vec![],
+            first_batch_end_row_idx: 0,
+        }
+    }
+
+    fn less(&self, a: usize, b: usize) -> bool {
+        if self.is_int_handle {
+            let a_handle = self.heap[a].int_handle();
+            let b_handle = self.heap[b].int_handle();
+            a_handle < b_handle
+                || (a_handle == b_handle && self.heap[a].version() > self.heap[b].version())
+        } else {
+            match self.heap[a].handle().cmp(self.heap[b].handle()) {
+                Ordering::Less => true,
+                Ordering::Equal => self.heap[a].version() > self.heap[b].version(),
+                Ordering::Greater => false,
+            }
+        }
+    }
+
+    fn down(&mut self, i0: usize) {
+        let mut i = i0;
+        loop {
+            let left = i * 2 + 1;
+            if left >= self.heap.len() {
+                return;
+            }
+            let right = left + 1;
+            let child = if right < self.heap.len() && self.less(right, left) {
+                right
+            } else {
+                left
+            };
+            if !self.less(child, i) {
+                return;
+            }
+            self.heap.swap(i, child);
+            i = child;
+        }
+    }
+
+    fn update_first_block_end_row_idx(&mut self) {
+        let first = &self.heap[0];
+        if self.heap.len() == 1 {
+            self.first_batch_end_row_idx = first.early.length();
+            return;
+        }
+        let second_handle = if self.heap.len() >= 3 {
+            if self.is_int_handle {
+                if self.heap[1].int_handle() < self.heap[2].int_handle() {
+                    self.heap[1].handle()
+                } else {
+                    self.heap[2].handle()
+                }
+            } else if self.heap[1].handle() < self.heap[2].handle() {
+                self.heap[1].handle()
+            } else {
+                self.heap[2].handle()
+            }
+        } else {
+            self.heap[1].handle()
+        };
+        if self.is_int_handle {
+            let mut second_handle = second_handle;
+            let second_handle = second_handle.get_i64_le();
+            for row_idx in first.row_idx + 1..first.early.length() {
+                if first.early.handles.get_int_handle_value(row_idx) >= second_handle {
+                    self.first_batch_end_row_idx = row_idx;
+                    return;
+                }
+            }
+        } else {
+            for row_idx in first.row_idx + 1..first.early.length() {
+                if first.early.handles.get_not_null_value(row_idx) >= second_handle {
+                    self.first_batch_end_row_idx = row_idx;
+                    return;
+                }
+            }
+        }
+        self.first_batch_end_row_idx = first.early.length();
+    }
+
+    fn init_heap(&mut self) {
+        for idx in (0..self.heap.len() / 2).rev() {
+            self.down(idx);
+        }
+        if !self.heap.is_empty() {
+            self.update_first_block_end_row_idx();
+        }
+    }
+
+    pub(crate) async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        for buffer in &mut self.heap {
+            buffer.seek(handle, &self.full_schema).await?;
+        }
+        let (invalid, valid) = self.heap.drain(..).partition(|buffer| !buffer.valid());
+        self.origin_heap = invalid;
+        self.heap = valid;
+        self.init_heap();
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self) -> crate::table::Result<()> {
+        while let Some(buffer) = self.origin_heap.pop() {
+            self.heap.push(buffer);
+        }
+        for buffer in &mut self.heap {
+            buffer.reset()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read(
+        &mut self,
+        batch: &mut HybridBatch,
+        limit: usize,
+    ) -> crate::table::Result<usize> {
+        batch.early.reset();
+        batch.refs.clear();
+        batch.eager_late.iter_mut().for_each(ColumnBuffer::reset);
+        let mut rows = 0;
+        while rows < limit && !self.heap.is_empty() {
+            let first = &mut self.heap[0];
+            let remain = min(limit - rows, self.first_batch_end_row_idx - first.row_idx);
+            if first.is_eager() {
+                batch.append_eager(
+                    &first.early,
+                    &first.eager_late,
+                    first.row_idx,
+                    first.row_idx + remain,
+                )?;
+            } else {
+                batch.append_deferred(
+                    &first.early,
+                    &first.deferred_refs,
+                    first.row_idx,
+                    first.row_idx + remain,
+                )?;
+            }
+            first.row_idx += remain;
+            rows += remain;
+            if first.row_idx == first.early.length() {
+                first.read_block(&self.full_schema).await?;
+                if !first.valid() {
+                    self.origin_heap.push(self.heap.swap_remove(0));
+                    if self.heap.is_empty() {
+                        break;
+                    }
+                }
+                self.down(0);
+                self.update_first_block_end_row_idx();
+            } else if first.row_idx == self.first_batch_end_row_idx {
+                self.down(0);
+                self.update_first_block_end_row_idx();
+            }
+        }
+        batch.validate()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+        let mut idents = vec![];
+        let mut count = 0;
+        for buffer in self.heap.iter().chain(self.origin_heap.iter()) {
+            let (source_idents, source_count) = buffer.remote_segments()?;
+            idents.extend(source_idents);
+            count += source_count;
+        }
+        Ok((idents, count))
+    }
+
+    pub(crate) fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = ColumnarRuntimeStats::default();
+        for buffer in self.heap.iter().chain(self.origin_heap.iter()) {
+            stats.merge(&buffer.runtime_stats());
+        }
+        stats
+    }
+
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    pub(crate) fn late_columns(&self) -> &[ColumnInfo] {
+        &self.late_columns
+    }
+}
+
+/// MVCC wrapper for `HybridMergeReader`. It shares the same visibility state
+/// implementation as the legacy reader, but preserves row references and
+/// eager sidecars when rows are removed.
+pub(crate) struct HybridMvccReader {
+    src: HybridMergeReader,
+    state: ColumnarMvccState,
+    l2_files: Vec<Vec<ColumnarFile>>,
+}
+
+impl HybridMvccReader {
+    pub(crate) fn new(
+        src: HybridMergeReader,
+        read_ts: u64,
+        l2_files: Vec<Vec<ColumnarFile>>,
+    ) -> Self {
+        let state = ColumnarMvccState::new(src.schema(), read_ts);
+        Self {
+            src,
+            state,
+            l2_files,
+        }
+    }
+
+    pub(crate) fn schema(&self) -> &Schema {
+        self.src.schema()
+    }
+
+    pub(crate) fn late_columns(&self) -> &[ColumnInfo] {
+        self.src.late_columns()
+    }
+
+    pub(crate) fn l2_files(&self) -> &[Vec<ColumnarFile>] {
+        &self.l2_files
+    }
+
+    pub(crate) async fn set_handle_range(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> crate::table::Result<()> {
+        self.state.end_handle = end.to_vec();
+        self.state.filter.clear();
+        self.state.prev_int_handle = None;
+        self.state.prev_common_handle.clear();
+        self.state.range_exhausted = false;
+        self.src.seek(start).await
+    }
+
+    pub(crate) async fn set_int_handle_range(
+        &mut self,
+        start: i64,
+        end: Option<i64>,
+    ) -> crate::table::Result<()> {
+        self.state.end_int_handle = end;
+        self.state.filter.clear();
+        self.state.prev_int_handle = None;
+        self.state.prev_common_handle.clear();
+        self.state.range_exhausted = false;
+        self.src.seek(&start.to_le_bytes()).await
+    }
+
+    pub(crate) fn reset(&mut self) -> crate::table::Result<()> {
+        self.state.prev_int_handle = None;
+        self.state.prev_common_handle.clear();
+        self.state.range_exhausted = false;
+        self.src.reset()
+    }
+
+    pub(crate) async fn read(
+        &mut self,
+        batch: &mut HybridBatch,
+        limit: usize,
+    ) -> crate::table::Result<usize> {
+        if self.state.range_exhausted {
+            batch.early.reset();
+            batch.refs.clear();
+            batch.eager_late.iter_mut().for_each(ColumnBuffer::reset);
+            return Ok(0);
+        }
+        loop {
+            let rows = self.src.read(batch, limit).await?;
+            if rows == 0 {
+                return Ok(0);
+            }
+            self.state.runtime_stats.mvcc_input_rows = self
+                .state
+                .runtime_stats
+                .mvcc_input_rows
+                .saturating_add(rows as u64);
+            self.state.runtime_stats.mvcc_input_bytes = self
+                .state
+                .runtime_stats
+                .mvcc_input_bytes
+                .saturating_add(batch.early.total_byte_size());
+            self.state.apply_hybrid_visibility(batch)?;
+            let visible_rows = batch.early.length();
+            self.state.runtime_stats.mvcc_output_rows = self
+                .state
+                .runtime_stats
+                .mvcc_output_rows
+                .saturating_add(visible_rows as u64);
+            if visible_rows > 0 {
+                return Ok(visible_rows);
+            }
+            if self.state.range_exhausted {
+                return Ok(0);
+            }
+        }
+    }
+
+    pub(crate) fn remote_segments(&self) -> crate::table::Result<(usize, usize)> {
+        let (idents, count) = self.src.remote_segments()?;
+        Ok((idents.len(), count))
+    }
+
+    pub(crate) fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.state.runtime_stats;
+        stats.merge(&self.src.runtime_stats());
+        stats
+    }
+}
+
 pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<Vec<u8>>> {
     let mut default_val = col_info.get_default_val();
     if default_val.is_empty() {
@@ -1720,7 +2794,7 @@ pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<V
 pub struct ColumnarRowTableReader {
     schema: Schema,
     iter: Box<dyn table::Iterator>,
-    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    blob_tbls: Option<Arc<BlobTables>>,
     prefix: Vec<u8>,
     default_vals: Vec<Option<Vec<u8>>>,
     is_int_handle: bool,
@@ -1735,7 +2809,7 @@ impl ColumnarRowTableReader {
     pub fn new(
         schema: Schema,
         iter: Box<dyn table::Iterator>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> table::Result<ColumnarRowTableReader> {
@@ -1745,7 +2819,7 @@ impl ColumnarRowTableReader {
     pub fn new_with_schema_version(
         schema: Schema,
         iter: Box<dyn table::Iterator>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         schema_version: i64,
@@ -1836,7 +2910,7 @@ impl ColumnarRowTableReader {
             let blob_tbl = self
                 .blob_tbls
                 .as_ref()
-                .and_then(|tbls| tbls.get(&blob_ref.fid))
+                .and_then(|tbls| tbls.get_by_ref(&blob_ref))
                 .ok_or_else(|| {
                     table::Error::Other(format!(
                         "{ctx} blob table not found (fid={})",
@@ -2362,7 +3436,7 @@ impl RowMvccReader {
     pub fn new(
         schema: Schema,
         iters: Vec<Box<dyn table::Iterator>>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         read_ts: u64,
@@ -2470,7 +3544,7 @@ impl RowToColumnarReader {
     pub fn new(
         schema: Schema,
         iters: Vec<Box<dyn table::Iterator>>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         schema_version: i64,
@@ -2656,6 +3730,54 @@ impl ColumnarConcatReader {
         if let Some(reader) = self.reader.take() {
             self.merge_reader_runtime_stats(&reader);
         }
+    }
+
+    #[allow(dead_code)] // Consumed by the hybrid merge reader.
+    pub(crate) async fn read_with_physical_rows(
+        &mut self,
+        block: &mut Block,
+        refs: &mut Vec<L2PhysicalRowRef>,
+        limit: usize,
+    ) -> table::Result<usize> {
+        let mut read_rows = 0;
+        while self.idx < self.files.len() && read_rows < limit {
+            let mut physical_rows = vec![];
+            let cnt = {
+                let reader = self.reader.as_mut().ok_or_else(|| {
+                    table::Error::Other("L2 concat reader has no current file reader".to_string())
+                })?;
+                reader
+                    .read_with_physical_rows(block, &mut physical_rows, limit - read_rows)
+                    .await?
+            };
+            if cnt == 0 {
+                self.take_current_reader_runtime_stats();
+                self.idx += 1;
+                if self.idx < self.files.len() {
+                    let file = &self.files[self.idx];
+                    let mut reader = ColumnarTableReader::new(
+                        file,
+                        self.schema.clone(),
+                        self.filter_op.clone(),
+                        self.encryption_key.clone(),
+                    )?;
+                    reader.seek(&[]).await?;
+                    self.reader = Some(reader);
+                }
+                continue;
+            }
+            debug_assert_eq!(cnt, physical_rows.len());
+            refs.extend(
+                physical_rows
+                    .into_iter()
+                    .map(|physical_row_idx| L2PhysicalRowRef {
+                        file_index: self.idx as u32,
+                        physical_row_idx,
+                    }),
+            );
+            read_rows += cnt;
+        }
+        Ok(read_rows)
     }
 }
 
@@ -3213,7 +4335,7 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
         ia_mgr: &IaManager,
         keyspace_id: u32,
         timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> ColumnarPrefetchResult {
         let (idents, total_segments) = self.get_remote_segments()?;
         prefetch_ia_remote_segments_by_idents(
             tag,
@@ -4315,6 +5437,27 @@ pub mod tests {
         Arc::new(InMemFile::new(file_id, file_data.into()))
     }
 
+    fn build_columnar_file_from_block_with_options(
+        file_id: u64,
+        schema: &Schema,
+        block: &Block,
+        opts: ColumnarTableBuildOptions,
+        level: u32,
+    ) -> Arc<dyn File> {
+        let mut file_builder = ColumnarFileBuilder::new(file_id, Some(100.into()), None);
+        let mut table_builder =
+            ColumnarTableBuilder::new(schema.clone(), opts, None, file_id, level);
+        let mut offset = 0;
+        while offset < block.length() {
+            let next_offset = table_builder.append_block(block, offset);
+            assert!(next_offset > offset);
+            offset = next_offset;
+        }
+        file_builder.add_table(table_builder);
+        let (file_data, _) = file_builder.build();
+        Arc::new(InMemFile::new(file_id, file_data.into()))
+    }
+
     fn build_clean_block(schema: &Schema, start: i32, end: i32, version: u64) -> Block {
         let mut block = Block::new(schema);
         for i in start..end {
@@ -4397,6 +5540,197 @@ pub mod tests {
             .mut_tbl_scan()
             .set_columns(schema.columns.clone().into());
         TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+    }
+
+    fn build_commit_ts_filter(
+        schema: &Schema,
+        sig: tipb::ScalarFuncSig,
+        value: u64,
+        version_col_id: i64,
+    ) -> FilterOperator {
+        let mut col = tipb::Expr::default();
+        col.set_tp(tipb::ExprType::ColumnRef);
+        col.mut_val().write_i64(0).unwrap();
+        col.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong)
+            .set_flag(FieldTypeFlag::UNSIGNED);
+
+        let mut literal = tipb::Expr::default();
+        literal.set_tp(tipb::ExprType::Uint64);
+        literal.mut_val().write_u64(value).unwrap();
+        literal
+            .mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong)
+            .set_flag(FieldTypeFlag::UNSIGNED);
+
+        let mut cond = tipb::Expr::default();
+        cond.set_tp(tipb::ExprType::ScalarFunc);
+        cond.set_sig(sig);
+        cond.mut_children().push(col);
+        cond.mut_children().push(literal);
+
+        let mut table_scan = tipb::Executor::default();
+        let mut version_column = schema.version_column.clone();
+        version_column.set_column_id(version_col_id);
+        table_scan.mut_tbl_scan().mut_columns().push(version_column);
+        TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+    }
+
+    #[rstest]
+    #[case(crate::table::columnar::VERSION_COL_ID as i64)]
+    #[case(tidb_query_datatype::codec::table::EXTRA_COMMIT_TS_COL_ID)]
+    fn test_commit_ts_min_max_prunes_packs(#[case] version_col_id: i64) {
+        init_log_for_test();
+        for common_handle in [false, true] {
+            let schema = new_schema(1, common_handle);
+            let mut block = Block::new(&schema);
+            // Keep multiple versions of a handle together, and include mixed,
+            // all-deleted and partial final packs.
+            for (handle, version, deleted) in [
+                (0, 10, false),
+                (0, 5, false),
+                (1, 100, true),
+                (2, 20, false),
+                (3, 200, true),
+                (4, u64::MAX, false),
+                (5, 300, true),
+                (6, 400, true),
+                (7, i64::MAX as u64 + 1, false),
+            ] {
+                if common_handle {
+                    block.handles.push_value(&i_to_common_handle(handle));
+                } else {
+                    block.handles.push_value(&(handle as i64).to_le_bytes());
+                }
+                block.versions.push_version(version, deleted);
+                block.columns[0].push_value(&(handle as i64).to_le_bytes());
+                block.columns[1].push_value(b"value");
+            }
+            let file = build_columnar_file_from_block(45, &schema, &block, 2, 2);
+            let counting_file = CountingFile::new(file);
+            let columnar_file = ColumnarFile::open(
+                Arc::new(counting_file.clone()),
+                None,
+                ColumnarMetaCache::default(),
+            )
+            .unwrap();
+            let table_meta = columnar_file.get_table(schema.table_id);
+            let min_max = table_meta.version_column.min_max.as_ref().unwrap();
+            assert_eq!(min_max.min_max.length(), 10);
+            for (pack, min, max) in [(0, 5, 10), (1, 20, 20), (2, u64::MAX, u64::MAX)] {
+                assert_eq!(
+                    min_max.min_max.get_not_null_value(pack * 2).get_u64_le(),
+                    min
+                );
+                assert_eq!(
+                    min_max
+                        .min_max
+                        .get_not_null_value(pack * 2 + 1)
+                        .get_u64_le(),
+                    max
+                );
+            }
+
+            for (sig, value, selected) in [
+                (
+                    tipb::ScalarFuncSig::LeInt,
+                    10,
+                    vec![true, false, false, false, false],
+                ),
+                (
+                    tipb::ScalarFuncSig::EqInt,
+                    20,
+                    vec![false, true, false, false, false],
+                ),
+                (
+                    tipb::ScalarFuncSig::GtInt,
+                    20,
+                    vec![false, false, true, false, true],
+                ),
+                (
+                    tipb::ScalarFuncSig::GeInt,
+                    u64::MAX,
+                    vec![false, false, true, false, false],
+                ),
+                (tipb::ScalarFuncSig::LtInt, 1, vec![false; 5]),
+            ] {
+                let filter = build_commit_ts_filter(&schema, sig, value, version_col_id);
+                let expected = selected
+                    .iter()
+                    .map(|&keep| {
+                        if keep {
+                            FilterOpResult::Some
+                        } else {
+                            FilterOpResult::None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(filter.rough_check(&table_meta), expected);
+
+                let reader =
+                    ColumnarTableReader::new(&columnar_file, schema.clone(), Some(filter), None)
+                        .unwrap();
+                let mut reader = ColumnarMvccReader::new(Box::new(reader), &schema, u64::MAX);
+                counting_file.clear_reads();
+                block_on(reader.set_unbounded_handle_range()).unwrap();
+                let out = block_on(reader.read_all());
+                let expected_versions = [10, 20, u64::MAX, 0, i64::MAX as u64 + 1]
+                    .iter()
+                    .copied()
+                    .zip(&selected)
+                    .filter_map(|(version, &keep)| keep.then_some(version))
+                    .collect::<Vec<_>>();
+                assert_eq!(out.length(), expected_versions.len());
+                for (row, version) in expected_versions.into_iter().enumerate() {
+                    assert_eq!(out.versions.get_version(row), version);
+                }
+                for (pack, &keep) in selected.iter().enumerate() {
+                    let version_range = column_pack_ranges(&table_meta.version_column)[pack];
+                    assert_eq!(
+                        counting_file
+                            .reads()
+                            .iter()
+                            .any(|&read| read_overlaps(read, &[version_range])),
+                        keep
+                    );
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    #[case(crate::table::columnar::VERSION_COL_ID as i64)]
+    #[case(tidb_query_datatype::codec::table::EXTRA_COMMIT_TS_COL_ID)]
+    fn test_commit_ts_filter_without_min_max_keeps_packs(#[case] version_col_id: i64) {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 6, 100);
+        // Missing version indexes use the same fallback for L0/L1 and legacy L2 files.
+        for level in [0, 1] {
+            let file = build_columnar_file_from_block(46, &schema, &block, 2, level);
+            let columnar_file =
+                ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+            let table_meta = columnar_file.get_table(schema.table_id);
+            assert!(table_meta.version_column.min_max.is_none());
+            let filter =
+                build_commit_ts_filter(&schema, tipb::ScalarFuncSig::LtInt, 1, version_col_id);
+            assert_eq!(
+                filter.rough_check(&table_meta),
+                vec![
+                    FilterOpResult::Some,
+                    FilterOpResult::Some,
+                    FilterOpResult::Some,
+                ]
+            );
+            let reader =
+                ColumnarTableReader::new(&columnar_file, schema.clone(), Some(filter), None)
+                    .unwrap();
+            let mut reader = ColumnarMvccReader::new(Box::new(reader), &schema, 100);
+            block_on(reader.set_unbounded_handle_range()).unwrap();
+            assert_eq!(block_on(reader.read_all()).length(), 6);
+        }
     }
 
     #[test]
@@ -5379,6 +6713,442 @@ pub mod tests {
         for i in 0..block.handles.length() {
             assert_eq!(column.get_value(i).unwrap(), 666_u64.to_le_bytes());
         }
+    }
+
+    #[rstest]
+    #[case::int_handle(false)]
+    #[case::common_handle(true)]
+    fn test_late_column_accessor_uses_variable_width_offsets(#[case] common_handle: bool) {
+        init_log_for_test();
+        let schema = new_schema(1, common_handle);
+        let mut block = Block::new(&schema);
+        let mut expected_values = Vec::new();
+        for i in 0..24 {
+            let handle = if common_handle {
+                i_to_common_handle(i)
+            } else {
+                (i as i64).to_le_bytes().to_vec()
+            };
+            block.handles.push_value(&handle);
+            block.versions.push_version(100, false);
+            block.columns[0].push_value(&(i as i64).to_le_bytes());
+            let value = vec![b'x'; 1 + (i as usize % 6) * 17];
+            block.columns[1].push_value(&value);
+            expected_values.push(value);
+        }
+
+        let mut opts = ColumnarTableBuildOptions::default();
+        opts.pack_max_row_count = 8;
+        opts.pack_max_size = 32;
+        let file = build_columnar_file_from_block_with_options(45, &schema, &block, opts, 2);
+        let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        assert!(table_meta.columns[&2].pack_offsets.num_packs() > 3);
+
+        let mut accessor = LateColumnAccessor::new(&columnar_file, &schema, 2, None).unwrap();
+        let slots = [
+            LateReadSlot {
+                physical_row_idx: 17,
+                selected_output_idx: 0,
+            },
+            LateReadSlot {
+                physical_row_idx: 1,
+                selected_output_idx: 1,
+            },
+            LateReadSlot {
+                physical_row_idx: 22,
+                selected_output_idx: 2,
+            },
+        ];
+        let mut out = ColumnBuffer::new_from_col_info(schema.find_column_by_id(2).unwrap());
+        block_on(accessor.read_selected(&slots, &mut out)).unwrap();
+
+        assert_eq!(out.length(), slots.len());
+        for (output_idx, slot) in slots.iter().enumerate() {
+            assert_eq!(
+                out.get_value(output_idx),
+                Some(expected_values[slot.physical_row_idx as usize].as_slice())
+            );
+        }
+
+        let duplicate_slots = [
+            LateReadSlot {
+                physical_row_idx: 3,
+                selected_output_idx: 0,
+            },
+            LateReadSlot {
+                physical_row_idx: 4,
+                selected_output_idx: 0,
+            },
+        ];
+        let mut rejected = ColumnBuffer::new_from_col_info(schema.find_column_by_id(2).unwrap());
+        block_on(accessor.read_selected(&duplicate_slots, &mut rejected)).unwrap_err();
+    }
+
+    #[test]
+    fn test_hybrid_common_handle_merge_materializes_late_values_and_ranges() {
+        init_log_for_test();
+        let full_schema = new_schema(1, true);
+        let handle_id = full_schema.handle_column.get_column_id();
+        let version_id = full_schema.version_column.get_column_id();
+        let early_schema = Schema::new(full_schema.to_schema_buf().retain_columns(|column| {
+            let column_id = column.get_column_id();
+            column_id == handle_id || column_id == version_id || column_id == 1
+        }));
+        let late_column = full_schema.find_column_by_id(2).unwrap().clone();
+
+        let first_block = build_clean_block(&full_schema, 0, 4, 100);
+        let second_block = build_clean_block(&full_schema, 4, 8, 100);
+        let first_file = ColumnarFile::open(
+            build_columnar_file_from_block(46, &full_schema, &first_block, 2, 2),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+        let second_file = ColumnarFile::open(
+            build_columnar_file_from_block(47, &full_schema, &second_block, 2, 2),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+
+        let make_reader = || {
+            let sources = vec![
+                HybridSourceReader::L2 {
+                    reader: ColumnarConcatReader::new(
+                        std::slice::from_ref(&second_file),
+                        early_schema.clone(),
+                        None,
+                        None,
+                    ),
+                    l2_reader_id: 1,
+                },
+                HybridSourceReader::L2 {
+                    reader: ColumnarConcatReader::new(
+                        std::slice::from_ref(&first_file),
+                        early_schema.clone(),
+                        None,
+                        None,
+                    ),
+                    l2_reader_id: 0,
+                },
+            ];
+            HybridMvccReader::new(
+                HybridMergeReader::new(
+                    early_schema.clone(),
+                    full_schema.clone(),
+                    vec![late_column.clone()],
+                    sources,
+                ),
+                100,
+                vec![vec![first_file.clone()], vec![second_file.clone()]],
+            )
+        };
+
+        let mut reader = make_reader();
+        block_on(reader.set_handle_range(&[], GLOBAL_COMMON_HANDLE_END)).unwrap();
+        let mut batch = HybridBatch::new(
+            Block::new(&early_schema),
+            vec![ColumnBuffer::new_from_col_info(&late_column)],
+        );
+        assert_eq!(block_on(reader.read(&mut batch, 64)).unwrap(), 8);
+        assert_eq!(
+            (0..8).map(i_to_common_handle).collect::<Vec<_>>(),
+            (0..batch.early.length())
+                .map(|row_idx| batch.early.handles.get_not_null_value(row_idx).to_vec())
+                .collect::<Vec<_>>()
+        );
+
+        let plan = batch.build_materialization_plan(&[1; 8]).unwrap();
+        let (late, late_stats) = block_on(batch.materialize_selected_late_column(
+            &plan,
+            0,
+            2,
+            &full_schema,
+            reader.l2_files(),
+            None,
+        ))
+        .unwrap();
+        assert!(late_stats.packs_loaded > 0);
+        assert_eq!(late_stats.rows_gathered, 8);
+        for i in 0..8 {
+            assert_eq!(late.get_value(i), Some(format!("v{i}").as_bytes()));
+        }
+
+        let mut reader = make_reader();
+        block_on(reader.set_handle_range(&i_to_common_handle(2), &i_to_common_handle(6))).unwrap();
+        let mut bounded = HybridBatch::new(
+            Block::new(&early_schema),
+            vec![ColumnBuffer::new_from_col_info(&late_column)],
+        );
+        assert_eq!(block_on(reader.read(&mut bounded, 64)).unwrap(), 4);
+        for (row_idx, expected_handle) in (2..6).enumerate() {
+            assert_eq!(
+                bounded.early.handles.get_not_null_value(row_idx),
+                i_to_common_handle(expected_handle)
+            );
+        }
+
+        let mut reader = make_reader();
+        let same_handle = i_to_common_handle(4);
+        block_on(reader.set_handle_range(&same_handle, &same_handle)).unwrap();
+        let mut empty = HybridBatch::new(
+            Block::new(&early_schema),
+            vec![ColumnBuffer::new_from_col_info(&late_column)],
+        );
+        assert_eq!(block_on(reader.read(&mut empty, 64)).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_table_reader_reports_version_column_physical_rows() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let expected = build_clean_block(&schema, 0, 20, 100);
+        let file = build_columnar_file_from_block(43, &schema, &expected, 8, 2);
+        let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        let mut reader =
+            ColumnarTableReader::new(&columnar_file, schema.clone(), None, None).unwrap();
+        block_on(reader.seek(&[])).unwrap();
+
+        let mut block = Block::new(&schema);
+        let mut physical_rows = vec![];
+        assert_eq!(
+            block_on(reader.read_with_physical_rows(&mut block, &mut physical_rows, 15)).unwrap(),
+            15
+        );
+        assert_eq!(physical_rows, (0..15).collect::<Vec<_>>());
+        assert_eq!(block.handles.length(), physical_rows.len());
+    }
+
+    #[test]
+    fn test_table_reader_keeps_physical_rows_across_rough_filter_gap() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let mut expected = build_clean_block(&schema, 0, 12, 100);
+        expected.columns[0].reset();
+        for value in [0_i64, 1, 2, 3, 10, 11, 12, 13, 0, 1, 2, 3] {
+            expected.columns[0].push_value(&value.to_le_bytes());
+        }
+
+        let file = build_columnar_file_from_block(44, &schema, &expected, 4, 2);
+        let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        let filter = build_less_than_filter(&schema, 1, 4);
+        let mut reader =
+            ColumnarTableReader::new(&columnar_file, schema.clone(), Some(filter), None).unwrap();
+        block_on(reader.seek(&[])).unwrap();
+
+        let mut early = Block::new(&schema);
+        let mut physical_rows = vec![];
+        assert_eq!(
+            block_on(reader.read_with_physical_rows(&mut early, &mut physical_rows, 12)).unwrap(),
+            8
+        );
+        assert_eq!(
+            block_on(reader.read_with_physical_rows(&mut early, &mut physical_rows, 12)).unwrap(),
+            0
+        );
+
+        assert_eq!(physical_rows, vec![0, 1, 2, 3, 8, 9, 10, 11]);
+        assert_eq!(early.length(), physical_rows.len());
+        for (output_idx, physical_row_idx) in physical_rows.iter().enumerate() {
+            assert_eq!(
+                early.handles.get_int_handle_value(output_idx),
+                *physical_row_idx as i64
+            );
+        }
+
+        let mut late_reader = LateColumnAccessor::new(&columnar_file, &schema, 2, None).unwrap();
+        let slots = physical_rows
+            .iter()
+            .enumerate()
+            .map(|(selected_output_idx, &physical_row_idx)| LateReadSlot {
+                physical_row_idx,
+                selected_output_idx,
+            })
+            .collect::<Vec<_>>();
+        let mut late = ColumnBuffer::new_from_col_info(schema.find_column_by_id(2).unwrap());
+        block_on(late_reader.read_selected(&slots, &mut late)).unwrap();
+        for (output_idx, physical_row_idx) in physical_rows.iter().enumerate() {
+            assert_eq!(
+                late.get_value(output_idx).unwrap(),
+                format!("v{physical_row_idx}").as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn test_hybrid_batch_retains_early_rows_and_refs_together() {
+        let schema = new_schema(1, false);
+        let mut early = build_clean_block(&schema, 0, 4, 100);
+        early.columns.truncate(1);
+        let mut batch = HybridBatch::new(
+            early,
+            vec![ColumnBuffer::new_from_col_info(
+                schema.find_column_by_id(2).unwrap(),
+            )],
+        );
+        batch.refs = vec![
+            MaterializationRef::Eager { eager_row_idx: 0 },
+            MaterializationRef::L2Deferred {
+                l2_reader_id: 0,
+                file_index: 3,
+                physical_row_idx: 11,
+            },
+            MaterializationRef::Eager { eager_row_idx: 1 },
+            MaterializationRef::L2Deferred {
+                l2_reader_id: 0,
+                file_index: 4,
+                physical_row_idx: 12,
+            },
+        ];
+
+        batch.retain_ranges(&[(1, 2), (3, 4)]).unwrap();
+
+        assert_eq!(batch.early.length(), 2);
+        assert_eq!(batch.refs.len(), 2);
+        assert_eq!(batch.early.handles.get_int_handle_value(0), 1);
+        assert_eq!(batch.early.handles.get_int_handle_value(1), 3);
+        assert!(matches!(
+            batch.refs[0],
+            MaterializationRef::L2Deferred { file_index: 3, .. }
+        ));
+        assert!(matches!(
+            batch.refs[1],
+            MaterializationRef::L2Deferred { file_index: 4, .. }
+        ));
+    }
+
+    #[test]
+    fn test_hybrid_batch_append_keeps_eager_sidecar_indexes_stable() {
+        let schema = new_schema(1, false);
+        let source = build_clean_block(&schema, 0, 4, 100);
+        let mut batch = HybridBatch::new(
+            Block::new(&schema),
+            vec![ColumnBuffer::new_from_col_info(
+                schema.find_column_by_id(2).unwrap(),
+            )],
+        );
+        batch
+            .append_eager(&source, &[source.columns[1].clone()], 1, 3)
+            .unwrap();
+        assert_eq!(batch.refs.len(), 2);
+        assert!(matches!(
+            batch.refs[0],
+            MaterializationRef::Eager { eager_row_idx: 0 }
+        ));
+        assert!(matches!(
+            batch.refs[1],
+            MaterializationRef::Eager { eager_row_idx: 1 }
+        ));
+        assert_eq!(
+            batch.eager_late[0].get_value(0),
+            source.columns[1].get_value(1)
+        );
+        assert_eq!(
+            batch.eager_late[0].get_value(1),
+            source.columns[1].get_value(2)
+        );
+    }
+
+    #[test]
+    fn test_hybrid_batch_materializes_selected_l2_late_values() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let full = build_clean_block(&schema, 0, 16, 100);
+        let file = build_columnar_file_from_block(44, &schema, &full, 8, 2);
+        let file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        let early = build_clean_block(&schema, 0, 2, 100);
+        let mut batch = HybridBatch::new(
+            early,
+            vec![ColumnBuffer::new_from_col_info(
+                schema.find_column_by_id(2).unwrap(),
+            )],
+        );
+        batch.refs = vec![
+            MaterializationRef::L2Deferred {
+                l2_reader_id: 0,
+                file_index: 0,
+                physical_row_idx: 1,
+            },
+            MaterializationRef::L2Deferred {
+                l2_reader_id: 0,
+                file_index: 0,
+                physical_row_idx: 9,
+            },
+        ];
+
+        let plan = batch.build_materialization_plan(&[1, 1]).unwrap();
+        let (output, late_stats) = block_on(batch.materialize_selected_late_column(
+            &plan,
+            0,
+            2,
+            &schema,
+            &[vec![file.clone()]],
+            None,
+        ))
+        .unwrap();
+        assert!(late_stats.packs_loaded > 0);
+        assert_eq!(late_stats.rows_gathered, 2);
+        assert_eq!(output.get_value(0), full.columns[1].get_value(1));
+        assert_eq!(output.get_value(1), full.columns[1].get_value(9));
+
+        let plan = batch.build_materialization_plan(&[1, 0]).unwrap();
+        let (output, late_stats) = block_on(batch.materialize_selected_late_column(
+            &plan,
+            0,
+            2,
+            &schema,
+            &[vec![file]],
+            None,
+        ))
+        .unwrap();
+        assert!(late_stats.packs_loaded > 0);
+        assert_eq!(late_stats.rows_gathered, 1);
+        assert_eq!(output.get_value(0), full.columns[1].get_value(1));
+    }
+
+    #[test]
+    fn test_l2_late_materialization_requires_strict_file_non_overlap() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let first = build_columnar_file_from_block(
+            50,
+            &schema,
+            &build_clean_block(&schema, 0, 8, 100),
+            8,
+            2,
+        );
+        let second = build_columnar_file_from_block(
+            51,
+            &schema,
+            &build_clean_block(&schema, 8, 16, 100),
+            8,
+            2,
+        );
+        let overlapping = build_columnar_file_from_block(
+            52,
+            &schema,
+            &build_clean_block(&schema, 7, 15, 100),
+            8,
+            2,
+        );
+        let open = |file| ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+
+        let mut level = crate::table::columnar::columnar::ColumnarLevel::new(2);
+        level.files = vec![open(first), open(second)];
+        assert!(level.has_strictly_non_overlapping_files_for_table(schema.table_id));
+
+        level.files = vec![
+            open(build_columnar_file_from_block(
+                53,
+                &schema,
+                &build_clean_block(&schema, 0, 8, 100),
+                8,
+                2,
+            )),
+            open(overlapping),
+        ];
+        assert!(!level.has_strictly_non_overlapping_files_for_table(schema.table_id));
     }
 
     #[test]

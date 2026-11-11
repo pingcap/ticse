@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::VecDeque,
@@ -15,45 +27,51 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use codec::number::NumberDecoder;
 use http::{StatusCode, header};
 use kvengine::{KvEngineConfig, LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_HEADER};
 use kvproto::{
-    coprocessor::{KeyRange, Response},
+    coprocessor::{KeyRange, Request, Response},
     db9_coprocessor::{Db9DagRequest, Db9ScanKind},
     kvrpcpb::ExecDetailsV2,
     metapb,
 };
 use protobuf::Message;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
+use resource_metering::{FutureExt, ResourceTagFactory};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
-use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
     deadline::Deadline,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
-    memory::HeapSize,
+    memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
+    time::Instant,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
 use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext, RequestHandler, Result,
-        metrics::*,
+        Error, HandlerOutput, MEMTRACE_ANALYZE, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
+        ReqContext, RequestHandler, Result, TracedResponse, decode_query_digest, metrics::*,
     },
-    storage::txn::check_locks,
+    storage::{Snapshot, mvcc::NewerTsCheckState, txn::check_locks},
 };
 
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 
 pub const REMOTE_COP_FORMAT_V1: u32 = 1;
+const REMOTE_COP_HEADER_LEN: usize = 4 * mem::size_of::<u32>();
+/// Leading `u32` of a V2 body: one Analyze batch envelope wrapping several
+/// opaque V1 bodies. Each decoder rejects the other marker, so a V2 body can
+/// never be mistaken for a V1 request.
+pub const REMOTE_COP_FORMAT_V2: u32 = 2;
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
@@ -295,11 +313,36 @@ enum RemoteDecision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteDecisionReason {
+    BlocksSize,
+    NumRanges,
+    LongQueryBlocksSize,
+    LazyPatternBlocksSize,
+    LazyPatternDuration,
     CpuIdle,
     CpuBusy,
-    ForceOffload,
+    ForceBlocksSize,
+    ForceNumRanges,
     NoCpuSignal,
-    LegacyRule,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RemoteBlocksSize {
+    Estimated(usize),
+    RangeCountFallback(usize),
+}
+
+impl RemoteBlocksSize {
+    fn value(self) -> usize {
+        match self {
+            Self::Estimated(value) | Self::RangeCountFallback(value) => value,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RemoteDagCandidate<'a> {
+    lazy_remote_pattern: &'a str,
+    eligibility_reason: Option<RemoteDecisionReason>,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -393,34 +436,78 @@ impl RemoteContext {
         min_blocks_size: usize,
         min_process_duration: Duration,
     ) -> bool {
+        self.lazy_pattern_offload_reason(pattern, min_blocks_size, min_process_duration)
+            .is_some()
+    }
+
+    fn lazy_pattern_offload_reason(
+        &self,
+        pattern: &str,
+        min_blocks_size: usize,
+        min_process_duration: Duration,
+    ) -> Option<RemoteDecisionReason> {
         if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
-            stats.should_offload(min_blocks_size, min_process_duration)
+            stats.offload_reason(min_blocks_size, min_process_duration)
         } else {
-            false
+            None
         }
     }
 
-    fn should_force_offload(&self, blocks_size: usize, num_ranges: usize) -> bool {
-        self.load_aware_config.enabled
-            && (blocks_size >= self.load_aware_config.force_offload_blocks_size
-                || num_ranges >= self.load_aware_config.force_offload_num_ranges)
+    fn force_offload_reason(
+        &self,
+        blocks_size: RemoteBlocksSize,
+        num_ranges: usize,
+        eligibility_reason: RemoteDecisionReason,
+    ) -> Option<RemoteDecisionReason> {
+        if !self.load_aware_config.enabled {
+            return None;
+        }
+        // Check ranges first because large-range requests use a synthetic block size.
+        if num_ranges >= self.load_aware_config.force_offload_num_ranges {
+            Some(RemoteDecisionReason::ForceNumRanges)
+        } else {
+            match blocks_size {
+                RemoteBlocksSize::Estimated(size)
+                    if size >= self.load_aware_config.force_offload_blocks_size =>
+                {
+                    Some(RemoteDecisionReason::ForceBlocksSize)
+                }
+                // Preserve the existing force-offload behavior for large-range
+                // requests, but do not attribute it to a size that was not estimated.
+                RemoteBlocksSize::RangeCountFallback(size)
+                    if size >= self.load_aware_config.force_offload_blocks_size =>
+                {
+                    Some(eligibility_reason)
+                }
+                _ => None,
+            }
+        }
     }
 
-    fn should_remote_based_on_load(&self, blocks_size: usize, num_ranges: usize) -> bool {
+    fn should_remote_based_on_load(
+        &self,
+        blocks_size: RemoteBlocksSize,
+        num_ranges: usize,
+        eligibility_reason: RemoteDecisionReason,
+    ) -> bool {
         matches!(
-            self.remote_decision_for_request(blocks_size, num_ranges),
+            self.remote_decision_for_request(blocks_size, num_ranges, eligibility_reason),
             RemoteDecision::Remote(_)
         )
     }
 
-    fn remote_decision_for_request(&self, blocks_size: usize, num_ranges: usize) -> RemoteDecision {
-        let force_offload = self.should_force_offload(blocks_size, num_ranges);
-        if !self.load_aware_config.enabled || force_offload {
-            let reason = if force_offload {
-                RemoteDecisionReason::ForceOffload
-            } else {
-                RemoteDecisionReason::LegacyRule
-            };
+    fn remote_decision_for_request(
+        &self,
+        blocks_size: RemoteBlocksSize,
+        num_ranges: usize,
+        eligibility_reason: RemoteDecisionReason,
+    ) -> RemoteDecision {
+        if !self.load_aware_config.enabled {
+            record_remote_decision(eligibility_reason, true, None);
+            return RemoteDecision::Remote(eligibility_reason);
+        }
+        if let Some(reason) = self.force_offload_reason(blocks_size, num_ranges, eligibility_reason)
+        {
             record_remote_decision(reason, true, None);
             return RemoteDecision::Remote(reason);
         }
@@ -487,12 +574,36 @@ fn record_remote_decision(reason: RemoteDecisionReason, is_remote: bool, cpu_rat
 impl RemoteDecisionReason {
     fn as_str(self) -> &'static str {
         match self {
+            RemoteDecisionReason::BlocksSize => "blocks_size",
+            RemoteDecisionReason::NumRanges => "num_ranges",
+            RemoteDecisionReason::LongQueryBlocksSize => "long_query_blocks_size",
+            RemoteDecisionReason::LazyPatternBlocksSize => "lazy_pattern_blocks_size",
+            RemoteDecisionReason::LazyPatternDuration => "lazy_pattern_duration",
             RemoteDecisionReason::CpuIdle => "cpu_idle",
             RemoteDecisionReason::CpuBusy => "cpu_busy",
-            RemoteDecisionReason::ForceOffload => "load_aware_force_offload",
+            RemoteDecisionReason::ForceBlocksSize => "load_aware_force_blocks_size",
+            RemoteDecisionReason::ForceNumRanges => "load_aware_force_num_ranges",
             RemoteDecisionReason::NoCpuSignal => "no_cpu_signal",
-            RemoteDecisionReason::LegacyRule => "legacy_rule",
         }
+    }
+}
+
+fn remote_eligibility_reason(
+    lazy_pattern_reason: Option<RemoteDecisionReason>,
+    blocks_size: RemoteBlocksSize,
+    configured_min_blocks_size: usize,
+) -> RemoteDecisionReason {
+    if let Some(reason) = lazy_pattern_reason {
+        return reason;
+    }
+    match blocks_size {
+        RemoteBlocksSize::RangeCountFallback(_) => RemoteDecisionReason::NumRanges,
+        RemoteBlocksSize::Estimated(size) if size < configured_min_blocks_size => {
+            // The caller has already checked the age-adjusted minimum, so an
+            // estimate below the configured minimum is eligible only as a long query.
+            RemoteDecisionReason::LongQueryBlocksSize
+        }
+        RemoteBlocksSize::Estimated(_) => RemoteDecisionReason::BlocksSize,
     }
 }
 
@@ -504,8 +615,7 @@ pub(crate) fn try_remote_dag_handler(
     paging_size: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
-    let lazy_remote_pattern =
-        evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
+    let candidate = evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
@@ -519,32 +629,39 @@ pub(crate) fn try_remote_dag_handler(
         ranges.push((start, end))
     }
     let blocks_size = if ranges.len() < kv_cfg.remote_coprocessor_num_ranges {
-        snap.estimated_range_blocks_size(&ranges)
+        RemoteBlocksSize::Estimated(snap.estimated_range_blocks_size(&ranges))
     } else {
         // skip calculate blocks size if the number of ranges is too large.
-        kv_cfg.remote_coprocessor_min_blocks_size
+        RemoteBlocksSize::RangeCountFallback(kv_cfg.remote_coprocessor_min_blocks_size)
     };
-    let min_blocks_size = calc_min_blocks_size(
-        req_ctx.txn_start_ts,
-        kv_cfg.remote_coprocessor_min_blocks_size,
+    let blocks_size_value = blocks_size.value();
+    let configured_min_blocks_size = kv_cfg.remote_coprocessor_min_blocks_size;
+    let min_blocks_size = calc_min_blocks_size(req_ctx.txn_start_ts, configured_min_blocks_size);
+    let eligibility_reason = remote_eligibility_reason(
+        candidate.eligibility_reason,
+        blocks_size,
+        configured_min_blocks_size,
     );
     let topn_max_pushdown_rows = kv_cfg.remote_coprocessor_topn_max_pushdown_rows;
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
-    if blocks_size < min_blocks_size {
+    if blocks_size_value < min_blocks_size {
         return None;
     }
-    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
+    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len(), eligibility_reason) {
         return None;
     }
-    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
+    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size_value as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
+    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
-        lazy_remote_pattern,
-        blocks_size,
+        candidate.lazy_remote_pattern,
+        blocks_size_value,
         ranges.len(),
+        ;
+        "query_digest" => &query_digest,
     );
     let cop_req = build_remote_dag_request(dag, req_ctx, topn_max_pushdown_rows);
     if cop_req.get_paging_size() != u32::MAX as u64 {
@@ -588,30 +705,34 @@ pub(crate) fn try_remote_db9_handler(
     }
     let kv_cfg = remote_ctx.kvengine_config.value();
     let blocks_size = if ranges.len() < kv_cfg.remote_coprocessor_num_ranges {
-        snap.estimated_range_blocks_size(&ranges)
+        RemoteBlocksSize::Estimated(snap.estimated_range_blocks_size(&ranges))
     } else {
         // skip calculate blocks size if the number of ranges is too large.
-        kv_cfg.remote_coprocessor_min_blocks_size
+        RemoteBlocksSize::RangeCountFallback(kv_cfg.remote_coprocessor_min_blocks_size)
     };
-    let min_blocks_size = calc_min_blocks_size(
-        req_ctx.txn_start_ts,
-        kv_cfg.remote_coprocessor_min_blocks_size,
-    );
+    let blocks_size_value = blocks_size.value();
+    let configured_min_blocks_size = kv_cfg.remote_coprocessor_min_blocks_size;
+    let min_blocks_size = calc_min_blocks_size(req_ctx.txn_start_ts, configured_min_blocks_size);
+    let eligibility_reason =
+        remote_eligibility_reason(None, blocks_size, configured_min_blocks_size);
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
-    if blocks_size < min_blocks_size {
+    if blocks_size_value < min_blocks_size {
         return None;
     }
-    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
+    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len(), eligibility_reason) {
         return None;
     }
-    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
+    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size_value as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
+    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} send remote db9 coprocessor blocks_size:{} ranges:{}",
         tag,
-        blocks_size,
+        blocks_size_value,
         ranges.len(),
+        ;
+        "query_digest" => &query_digest,
     );
     let cop_req = build_remote_db9_request(db9, req_ctx);
     Some(
@@ -667,6 +788,10 @@ fn build_remote_dag_request(
     cop_req.ranges = req_ctx.ranges.clone().into();
     cop_req.paging_size =
         large_topn_paging_size(dag, topn_max_pushdown_rows).unwrap_or(u32::MAX as u64);
+    // Preserve only cache admission for the remote execution. The local
+    // endpoint has already handled cache-hit validation, so forwarding the
+    // client's if-match version would let the worker return an empty response.
+    cop_req.is_cache_enabled = req_ctx.cache_match_version.is_some();
     cop_req
 }
 
@@ -728,7 +853,7 @@ fn evaluate_remote_dag_static_candidate<'a>(
     req_ctx: &'a ReqContext,
     remote_ctx: &'a RemoteContext,
     paging_size: Option<u64>,
-) -> Option<&'a str> {
+) -> Option<RemoteDagCandidate<'a>> {
     if let Some(paging_size) = paging_size {
         if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
             // Do not offload index full scan with small paging size because the upper layer
@@ -740,14 +865,15 @@ fn evaluate_remote_dag_static_candidate<'a>(
         // Dag that extracts lazy remote pattern should be offloaded to remote
         // coprocessor based on actual execution cost.
         let kv_cfg = remote_ctx.kvengine_config.value();
-        if !remote_ctx.should_offload(
+        let reason = remote_ctx.lazy_pattern_offload_reason(
             lazy_remote_pattern,
             kv_cfg.remote_coprocessor_min_blocks_size,
             kv_cfg.remote_coprocessor_min_process_duration.0,
-        ) {
-            return None;
-        }
-        Some(lazy_remote_pattern)
+        )?;
+        Some(RemoteDagCandidate {
+            lazy_remote_pattern,
+            eligibility_reason: Some(reason),
+        })
     } else {
         let last_executor = dag.get_executors().last().unwrap();
         if last_executor.has_limit() {
@@ -755,7 +881,10 @@ fn evaluate_remote_dag_static_candidate<'a>(
             // smaller.
             return None;
         }
-        Some("")
+        Some(RemoteDagCandidate {
+            lazy_remote_pattern: "",
+            eligibility_reason: None,
+        })
     }
 }
 
@@ -776,7 +905,7 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
         .cop_worker_provider
-        .get(req_ctx.context.keyspace_id, 0)
+        .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
         return 0;
@@ -799,7 +928,7 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
         .cop_worker_provider
-        .get(req_ctx.context.keyspace_id, 0)
+        .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
         return 0;
@@ -871,7 +1000,7 @@ impl RemoteThenLocalFallbackDagHandler {
         admission: Option<FallbackLocalAdmission>,
         cpu_token_observer: Option<FallbackCpuTokenObserver>,
         local: &mut dyn RequestHandler,
-    ) -> Result<MemoryTraceGuard<Response>> {
+    ) -> Result<HandlerOutput> {
         let Some(admission) = admission else {
             return local.handle_request().await;
         };
@@ -920,7 +1049,7 @@ impl RemoteThenLocalFallbackDagHandler {
 
 #[async_trait]
 impl RequestHandler for RemoteThenLocalFallbackDagHandler {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         match self.remote.handle_request().await {
             Ok(resp) => Ok(resp),
             Err(err) if should_fallback_to_local(&err) => {
@@ -1000,6 +1129,20 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
 }
 
+fn set_remote_cache_metadata(
+    resp: &mut Response,
+    is_cache_enabled: bool,
+    snapshot_write_sequence: u64,
+    origin_met_uncacheable_data: bool,
+) {
+    if is_cache_enabled {
+        if origin_met_uncacheable_data {
+            resp.set_can_be_cached(false);
+        }
+        resp.set_cache_last_version(snapshot_write_sequence);
+    }
+}
+
 pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
@@ -1036,24 +1179,33 @@ impl RemoteDagDispatcher {
         }
     }
 
-    fn check_locks(&self) -> Result<()> {
+    fn check_locks(&self) -> Result<bool> {
         let mut stats = Statistics::default();
         let mut lock_iter = self.snap.new_iterator(LOCK_CF, false, false, None, true);
+        let mut met_uncacheable_lock = if self.req.get_is_cache_enabled() {
+            NewerTsCheckState::NotMetYet
+        } else {
+            NewerTsCheckState::Unknown
+        };
         for (start, end) in &self.ranges {
             lock_iter.set_range(start.clone(), end.clone());
             check_locks(
                 &mut lock_iter,
                 &self.bypass_locks,
+                // Remote coprocessor does not read through committed lock hints yet.
+                &TsSet::Empty,
+                false,
                 self.req.start_ts,
                 &mut stats,
+                &mut met_uncacheable_lock,
             )?;
         }
-        Ok(())
+        Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<Vec<u8>> {
+    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body) = encode_remote_request_body(
+        let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
             &self.ranges,
             self.req.start_ts,
@@ -1082,7 +1234,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok(data),
+                Ok(data) => return Ok((data, met_newer_ts)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1095,7 +1247,7 @@ impl RemoteDagDispatcher {
                         retry_state.retryable_errors,
                         retry_state.consecutive_remote_network_errors,
                         COP_WORKER_FAILSAFE_MAX_ATTEMPTS,
-                        dur_left,
+                        dur_left
                     );
                     if retry_state.should_fallback_to_local() {
                         return Err(err);
@@ -1124,25 +1276,38 @@ impl RemoteDagDispatcher {
 
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
-        self.check_locks()?;
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
+        let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok(data) => {
+            Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
+                // The worker snapshot message does not carry the origin
+                // shard's write sequence. Veto worker-side cache admission if
+                // the origin observed newer data omitted from the serialized
+                // request, then stamp the cache token from the exact snapshot
+                // used to build this request.
+                set_remote_cache_metadata(
+                    &mut resp,
+                    self.req.get_is_cache_enabled(),
+                    self.snap.get_write_sequence(),
+                    met_uncacheable_lock || met_newer_ts,
+                );
                 let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
-                Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
+                Ok(HandlerOutput::ready_traced(
+                    MEMTRACE_ROOT.trace_guard(resp, memory_size),
+                ))
             }
             Err(Error::Other(e)) => {
                 error!("{} remote coprocessor failed, error {}", self.tag, e);
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.set_other_error(e);
-                Ok(resp.into())
+                Ok(HandlerOutput::ready(resp))
             }
             Err(e) => {
                 error!("{} remote coprocessor failed, error {:?}", self.tag, e);
@@ -1305,15 +1470,25 @@ impl RemotePatternStats {
         }
     }
 
-    fn should_offload(&self, threshold_size: usize, threshold_dur: Duration) -> bool {
+    fn offload_reason(
+        &self,
+        threshold_size: usize,
+        threshold_dur: Duration,
+    ) -> Option<RemoteDecisionReason> {
         if self.process_stats.len() < 2 {
-            return false;
+            return None;
         }
         let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
         let avg_size = sum_size / self.process_stats.len();
         let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
         let avg_duration = sum_duration / self.process_stats.len() as u32;
-        avg_size > threshold_size || avg_duration > threshold_dur
+        if avg_size > threshold_size {
+            Some(RemoteDecisionReason::LazyPatternBlocksSize)
+        } else if avg_duration > threshold_dur {
+            Some(RemoteDecisionReason::LazyPatternDuration)
+        } else {
+            None
+        }
     }
 }
 
@@ -1343,15 +1518,563 @@ pub fn encode_remote_request_body(
     start_ts: u64,
     snap: &SnapAccess,
     cache_key: bool,
-) -> (String, Vec<u8>) {
-    let mem_data = snap.build_mem_data(ranges, start_ts);
+) -> (String, Vec<u8>, bool) {
+    let (mem_data, met_newer_ts) = snap.build_mem_data(ranges, start_ts);
     let (key, snap_data) = snap.marshal(ranges, true, cache_key);
     let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
-    (key, req_body)
+    (key, req_body, met_newer_ts)
+}
+
+/// V2 `version`, `serial`, and `top-len`; see `decode_remote_analyze_batch`.
+const REMOTE_ANALYZE_BATCH_HEADER_LEN: usize = 3 * mem::size_of::<u32>();
+/// V2 child `task-id` and `body-len`; see `decode_remote_analyze_batch`.
+const REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN: usize = mem::size_of::<u64>() + mem::size_of::<u32>();
+
+/// A V2 envelope after strict validation.
+pub struct DecodedRemoteAnalyzeBatch<'a> {
+    /// Whether worker items execute one at a time in envelope order.
+    pub execute_serially: bool,
+    /// The top request's opaque V1 remote-coprocessor body.
+    pub top: &'a [u8],
+    /// Child task IDs and their opaque V1 bodies, in envelope order.
+    pub children: Vec<(u64, &'a [u8])>,
+}
+
+/// Decodes a V2 batch envelope. Integers are little-endian.
+///
+/// ```text
+/// +---------+--------+---------+-----+-------------+---------+-----+---------+
+/// | version | serial | top-len | top | child-count | child 1 | ... | child N |
+/// |   u32   |  u32   |   u32   |     |     u32     |         |     |         |
+/// +---------+--------+---------+-----+-------------+---------+-----+---------+
+///
+/// child:
+/// +---------+----------+------+
+/// | task-id | body-len | body |
+/// |   u64   |   u32    |      |
+/// +---------+----------+------+
+/// ```
+pub fn decode_remote_analyze_batch(body: &[u8]) -> Result<DecodedRemoteAnalyzeBatch<'_>> {
+    // A child body is never empty.
+    const MIN_CHILD_LEN: usize = REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN + 1;
+    let mut input = body;
+    let invalid = || Error::Other("failed to decode remote Analyze batch".to_owned());
+    if input.remaining() < REMOTE_ANALYZE_BATCH_HEADER_LEN
+        || input.get_u32_le() != REMOTE_COP_FORMAT_V2
+    {
+        return Err(invalid());
+    }
+    let execute_serially = match input.get_u32_le() {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid()),
+    };
+    let top_len = input.get_u32_le() as usize;
+    let top_and_child_count_len = top_len
+        .checked_add(mem::size_of::<u32>())
+        .ok_or_else(|| invalid())?;
+    if top_len == 0 || input.remaining() < top_and_child_count_len {
+        return Err(invalid());
+    }
+    let top = &input[..top_len];
+    input.advance(top_len);
+    let child_count = input.get_u32_le() as usize;
+    // `child_count` comes from the sender, so reject a count that the remaining
+    // bytes cannot hold before `with_capacity` allocates for it.
+    if child_count == 0 || child_count > input.remaining() / MIN_CHILD_LEN {
+        return Err(invalid());
+    }
+    let mut children = Vec::with_capacity(child_count);
+    for _ in 0..child_count {
+        if input.remaining() < REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN {
+            return Err(invalid());
+        }
+        let task_id = input.get_u64_le();
+        let body_len = input.get_u32_le() as usize;
+        if body_len == 0 || input.remaining() < body_len {
+            return Err(invalid());
+        }
+        children.push((task_id, &input[..body_len]));
+        input.advance(body_len);
+    }
+    if input.has_remaining() {
+        return Err(invalid());
+    }
+    Ok(DecodedRemoteAnalyzeBatch {
+        execute_serially,
+        top,
+        children,
+    })
+}
+
+/// Runs a remote Analyze request as a request handler, and keeps the worker's
+/// execution details for `collect_scan_statistics`.
+pub(super) struct RemoteAnalyzeHandler<Snap> {
+    /// The request, which a V2 batch can send in place of this handler.
+    pub(super) request: Arc<RemoteAnalyzeRequest<Snap>>,
+    exec_details: Option<ExecDetailsV2>,
+}
+
+impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
+    pub(super) fn new(
+        snapshot: Snap,
+        request: Request,
+        req_ctx: &ReqContext,
+        remote_ctx: RemoteContext,
+        memory_quota: Arc<MemoryQuota>,
+        resource_tag_factory: ResourceTagFactory,
+    ) -> Result<Self> {
+        let ranges = req_ctx
+            .ranges
+            .iter()
+            .map(|range| {
+                (
+                    Bytes::copy_from_slice(&range.start),
+                    Bytes::copy_from_slice(&range.end),
+                )
+            })
+            .collect::<Vec<_>>();
+        let snap_access = snapshot
+            .get_kvengine_snap()
+            .ok_or_else(|| Error::Other("remote Analyze requires a cloud snapshot".to_owned()))?;
+        let start_ts = req_ctx.txn_start_ts.into_inner();
+        let (mem_data, _) = snap_access.build_mem_data(&ranges, start_ts);
+        let (key, data) = snap_access.marshal(&ranges, false, true);
+        let mut quota = OwnedAllocated::new(Arc::clone(&memory_quota));
+        quota.alloc(mem_data.len() + data.len())?;
+        Ok(Self {
+            request: Arc::new(RemoteAnalyzeRequest {
+                request,
+                key: format!("analyze:{}:{}", key, start_ts),
+                mem_data,
+                snapshot: data,
+                _quota: quota,
+                _snapshot_lease: snapshot,
+                remote_ctx,
+                memory_quota,
+                deadline: req_ctx.deadline,
+                resource_tag_factory,
+            }),
+            exec_details: None,
+        })
+    }
+
+    /// Takes the worker's response to `request` as this handler's output.
+    pub(super) fn handle_remote_response(&mut self, mut response: TracedResponse) -> HandlerOutput {
+        self.exec_details = response.exec_details_v2.take();
+        HandlerOutput::ready_traced(response)
+    }
+}
+
+#[async_trait]
+impl<Snap: Snapshot + 'static> RequestHandler for RemoteAnalyzeHandler<Snap> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
+        let response = self.request.send().await?;
+        Ok(self.handle_remote_response(response))
+    }
+
+    fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+        if let Some(details) = self.exec_details.take() {
+            let scan = details.get_scan_detail_v2();
+            dest.processed_size += scan.processed_versions_size as usize;
+            dest.write.processed_keys += scan.processed_versions as usize;
+            dest.write.next += scan.total_versions as usize;
+            dest.total_size += scan.total_versions_size as usize;
+        }
+    }
+}
+
+/// A remote Analyze request prepared over its snapshot. Each attempt to send
+/// it encodes a new body from these parts.
+pub(super) struct RemoteAnalyzeRequest<Snap> {
+    request: Request,
+    /// Names the request in log lines (`analyze:<snapshot>:<start_ts>`).
+    key: String,
+    /// The memtable rows in the request ranges. `snapshot` lists only the
+    /// shard's files, so without these rows the worker misses every write
+    /// that is not flushed yet.
+    mem_data: Vec<u8>,
+    snapshot: Vec<u8>,
+    /// Charges `mem_data` and `snapshot` to `memory_quota`.
+    _quota: OwnedAllocated,
+    _snapshot_lease: Snap,
+    remote_ctx: RemoteContext,
+    memory_quota: Arc<MemoryQuota>,
+    deadline: Deadline,
+    resource_tag_factory: ResourceTagFactory,
+}
+
+impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
+    /// Sends the request alone over the V1 route.
+    pub(super) async fn send(self: &Arc<Self>) -> Result<TracedResponse> {
+        let request = Arc::clone(self);
+        run_on_remote_runtime(
+            &self.remote_ctx,
+            "remote Analyze",
+            async move {
+                let remote_ctx = &request.remote_ctx;
+                let worker_url = remote_ctx.active_worker_addr().ok_or_else(|| {
+                    Error::Other("remote Analyze worker is unavailable".to_owned())
+                })?;
+                let tag = format!("is remote true url [{worker_url}] [{}]", request.key);
+                let (request, worker_url, tag) = (&*request, worker_url.as_str(), tag.as_str());
+                let memory_quota = &request.memory_quota;
+                let start_time = Instant::now_coarse();
+                let result = retry_remote_analyze(tag, request.deadline, move || async move {
+                    info!("handle analyze request, {}", tag);
+                    let body = request.encode()?;
+                    let response = post_remote_analyze(remote_ctx, worker_url, tag, &body).await?;
+                    let status = response.status();
+                    // The worker reports its own errors as a coprocessor
+                    // response with status 500, which goes back to TiDB.
+                    if status.is_success() || response.headers().is_content_type_protobuf() {
+                        read_remote_analyze_response(response.into_body(), Arc::clone(memory_quota))
+                            .await
+                    } else {
+                        Err(remote_analyze_error(
+                            status,
+                            response.into_body(),
+                            Arc::clone(memory_quota),
+                        )
+                        .await)
+                    }
+                })
+                .await
+                .and_then(|body| decode_analyze_response(&body, tag));
+                match &result {
+                    Ok(response) => info!(
+                        "analyze response data size {}, takes {:?}, {}",
+                        response.get_data().len(),
+                        start_time.saturating_elapsed(),
+                        tag,
+                    ),
+                    Err(Error::Other(error)) => {
+                        error!("analyze other failed, {} error {}", tag, error)
+                    }
+                    Err(error) => error!("analyze failed, {} error {:?}", tag, error),
+                }
+                result
+            }
+            .in_resource_metering_tag(
+                self.resource_tag_factory
+                    .new_tag(self.request.get_context()),
+            ),
+        )
+        .await
+    }
+
+    /// Encodes the V1 body for one attempt. The body carries the time left
+    /// before the deadline, so the worker gets the remaining budget.
+    pub(super) fn encode(&self) -> Result<Bytes> {
+        let remaining = self.deadline.check()?;
+        let mut request = self.request.clone();
+        request
+            .mut_context()
+            .set_max_execution_duration_ms((remaining.as_millis() as u64).max(1));
+        let cop_req = request
+            .write_to_bytes()
+            .map_err(|error| Error::Other(error.to_string()))?;
+        let (mem_data, snapshot) = (&self.mem_data, &self.snapshot);
+        let mut quota = OwnedAllocated::new(Arc::clone(&self.memory_quota));
+        quota.alloc(REMOTE_COP_HEADER_LEN + cop_req.len() + mem_data.len() + snapshot.len())?;
+        let body = encode_remote_cop_request(&cop_req, mem_data, snapshot);
+        Ok(Bytes::from_owner(QuotaBytesOwner {
+            data: Bytes::from(body),
+            _quota: quota,
+        }))
+    }
+}
+
+/// Tries the worker's V2 Analyze route and decodes its combined response.
+///
+/// An inner `Err` tells the caller to use V1, and why. Network or service
+/// failures, response quota exhaustion, and undecodable responses remain
+/// request errors.
+pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
+    execute_serially: bool,
+    top: &RemoteAnalyzeRequest<Snap>,
+    children: &[(u64, Arc<RemoteAnalyzeRequest<Snap>>)],
+) -> Result<std::result::Result<TracedResponse, AnalyzeBatchFallback>> {
+    let (remote_ctx, memory_quota) = (&top.remote_ctx, &top.memory_quota);
+    // Like the unary route, read the worker address when sending. The batch
+    // route is the sibling of the worker's `/coprocessor` route; for another
+    // address the batch route is unknown, so the batch uses V1.
+    let Some(worker_url) = remote_ctx.active_worker_addr().and_then(|url| {
+        url.strip_suffix("/coprocessor")
+            .map(|base| format!("{base}/coprocessor/batch"))
+    }) else {
+        return Ok(Err(AnalyzeBatchFallback::Unsupported));
+    };
+    let encode = || {
+        let top = top.encode()?;
+        let children = children
+            .iter()
+            .map(|(id, request)| request.encode().map(|body| (*id, body)))
+            .collect::<Result<Vec<_>>>()?;
+        try_encode_remote_analyze_batch(execute_serially, &top, &children, Arc::clone(memory_quota))
+    };
+    let tag = format!("remote Analyze batch [{worker_url}]");
+    let (worker_url, tag) = (worker_url.as_str(), tag.as_str());
+    let mut dispatched = false;
+    let body = retry_remote_analyze(tag, top.deadline, || {
+        // Rebuild only the envelope, not the snapshots, so the worker gets the
+        // remaining budget after each backoff. If the quota cannot hold the
+        // first envelope, the caller falls back to V1.
+        let envelope = encode();
+        let first_attempt = !mem::replace(&mut dispatched, true);
+        async move {
+            let envelope = match envelope {
+                Ok(envelope) => envelope,
+                Err(Error::MemoryQuotaExceeded) if first_attempt => {
+                    return Ok(Err(AnalyzeBatchFallback::MemoryQuota));
+                }
+                Err(error) => return Err(error),
+            };
+            let response = post_remote_analyze(remote_ctx, worker_url, tag, &envelope).await?;
+            match response.status() {
+                StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
+                    Ok(Err(AnalyzeBatchFallback::Unsupported))
+                }
+                status if status.is_success() => {
+                    read_remote_analyze_response(response.into_body(), Arc::clone(memory_quota))
+                        .await
+                        .map(Ok)
+                }
+                status => Err(remote_analyze_error(
+                    status,
+                    response.into_body(),
+                    Arc::clone(memory_quota),
+                )
+                .await),
+            }
+        }
+    })
+    .await?;
+    let body = match body {
+        Ok(body) => body,
+        Err(fallback) => return Ok(Err(fallback)),
+    };
+    decode_analyze_response(&body, tag).map(Ok)
+}
+
+/// Why a remote Analyze batch uses V1. `as_str` gives its metric label.
+#[derive(Clone, Copy)]
+pub(super) enum AnalyzeBatchFallback {
+    /// A task cannot be prepared, so it has no request to send.
+    TaskNotPrepared,
+    /// The request memory quota cannot hold the first envelope.
+    MemoryQuota,
+    /// V2 is not available for this worker: its address does not name the
+    /// `/coprocessor` route, so no request is sent, or the worker returned 404
+    /// (no batch route) or 422 (it does not batch this request type).
+    Unsupported,
+}
+
+impl AnalyzeBatchFallback {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskNotPrepared => "task_not_prepared",
+            Self::MemoryQuota => "memory_quota",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Runs `future` on the remote runtime. Dropping the returned future aborts
+/// it.
+pub(super) async fn run_on_remote_runtime<T: Send + 'static>(
+    remote_ctx: &RemoteContext,
+    name: &str,
+    future: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn_on(future, &remote_ctx.runtime);
+    tasks
+        .join_next()
+        .await
+        .expect("one task was spawned")
+        .map_err(|error| Error::Other(format!("{name} task failed: {error:?}")))?
+}
+
+/// Retries `attempt` after network failures and 503 responses with the V1
+/// backoff, until `deadline`.
+async fn retry_remote_analyze<T, F, Fut>(tag: &str, deadline: Deadline, mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    tokio::time::timeout_at(deadline.to_tokio_instant(), async move {
+        let mut backoff =
+            ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
+        loop {
+            match attempt().await {
+                Err(error @ Error::RemoteNetwork(_))
+                | Err(error @ Error::RemoteServiceUnavailable(_)) => match backoff.next_delay() {
+                    Ok(delay) => sleep_async(delay).await,
+                    Err(_) => {
+                        warn!("{}: retry limit exceeded", tag; "backoff" => ?backoff);
+                        return Err(error);
+                    }
+                },
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        warn!("{}: deadline is exceeded", tag);
+        Error::DeadlineExceeded
+    })?
+}
+
+async fn post_remote_analyze(
+    remote_ctx: &RemoteContext,
+    worker_url: &str,
+    tag: &str,
+    body: &Bytes,
+) -> Result<hyper::Response<hyper::Body>> {
+    let request = hyper::Request::builder()
+        .method(hyper::Method::POST)
+        .uri(worker_url)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
+        .header(DFS_REMOTE_CACHE_ADDR_HEADER, remote_ctx.status_addr.clone())
+        .body(hyper::Body::from(body.clone()))
+        .map_err(|error| Error::Other(format!("{tag}: {error}")))?;
+    remote_ctx
+        .client
+        .request(request)
+        .await
+        .map_err(|error| Error::RemoteNetwork(error.to_string()))
+}
+
+async fn read_remote_analyze_response(
+    mut body: hyper::Body,
+    memory_quota: Arc<MemoryQuota>,
+) -> Result<Bytes> {
+    use hyper::body::HttpBody;
+    let initial = body.size_hint().exact().unwrap_or(0) as usize;
+    let mut quota = OwnedAllocated::new(memory_quota);
+    quota.alloc(initial)?;
+    let mut buffer = BytesMut::with_capacity(initial);
+    quota.alloc(buffer.capacity().saturating_sub(initial))?;
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|error| Error::RemoteNetwork(error.to_string()))?;
+        let required = buffer.len() + chunk.len();
+        if required > buffer.capacity() {
+            let old_capacity = buffer.capacity();
+            let capacity = required.max(old_capacity.saturating_mul(2));
+            // Reserve before growing: both allocations can coexist during a copy.
+            quota.alloc(capacity)?;
+            buffer.reserve(capacity - buffer.len());
+            quota.alloc(buffer.capacity().saturating_sub(capacity))?;
+            quota.free(old_capacity);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from_owner(QuotaBytesOwner {
+        data: buffer.freeze(),
+        _quota: quota,
+    }))
+}
+
+/// Reads a failed response into the error that it reports. A 503 becomes
+/// `RemoteServiceUnavailable`, which `retry_remote_analyze` retries.
+async fn remote_analyze_error(
+    status: StatusCode,
+    body: hyper::Body,
+    memory_quota: Arc<MemoryQuota>,
+) -> Error {
+    let body = match read_remote_analyze_response(body, memory_quota).await {
+        Ok(body) => body,
+        Err(error) => return error,
+    };
+    let message = String::from_utf8_lossy(&body).into_owned();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        Error::RemoteServiceUnavailable(message)
+    } else {
+        Error::Other(message)
+    }
+}
+
+fn decode_analyze_response(body: &[u8], tag: &str) -> Result<TracedResponse> {
+    let mut response = Response::default();
+    response
+        .merge_from_bytes(body)
+        .map_err(|error| Error::Other(format!("{tag}: decode response failed: {error:?}")))?;
+    let capacity = response
+        .get_batch_responses()
+        .iter()
+        .fold(response.data.capacity(), |sum, item| {
+            sum.saturating_add(item.data.capacity())
+        });
+    Ok(MEMTRACE_ANALYZE.trace_guard(response, capacity))
+}
+
+/// Bytes with the memory charge for them. Hyper can retain a `Bytes` clone
+/// after the request future has ended, so the charge goes with the backing
+/// owner, not with that future.
+struct QuotaBytesOwner {
+    data: Bytes,
+    _quota: OwnedAllocated,
+}
+
+impl AsRef<[u8]> for QuotaBytesOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Encodes one envelope after charging its exact length to `memory_quota`.
+fn try_encode_remote_analyze_batch(
+    execute_serially: bool,
+    top: &[u8],
+    children: &[(u64, Bytes)],
+    memory_quota: Arc<MemoryQuota>,
+) -> Result<Bytes> {
+    // The header, the top body, the child count, and each child's header and
+    // body.
+    let encoded_len = REMOTE_ANALYZE_BATCH_HEADER_LEN
+        + top.len()
+        + mem::size_of::<u32>()
+        + children
+            .iter()
+            .map(|(_, body)| REMOTE_ANALYZE_BATCH_CHILD_HEADER_LEN + body.len())
+            .sum::<usize>();
+    let mut quota = OwnedAllocated::new(memory_quota);
+    quota.alloc(encoded_len)?;
+    let encoded = encode_remote_analyze_batch(execute_serially, top, children, encoded_len);
+    Ok(Bytes::from_owner(QuotaBytesOwner {
+        data: Bytes::from(encoded),
+        _quota: quota,
+    }))
+}
+
+/// Encodes a V2 Analyze envelope of `encoded_len` bytes. Every length fits a
+/// `u32`: a batch has at most nine bodies, each one Region's request.
+fn encode_remote_analyze_batch(
+    execute_serially: bool,
+    top: &[u8],
+    children: &[(u64, Bytes)],
+    encoded_len: usize,
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(encoded_len);
+    output.put_u32_le(REMOTE_COP_FORMAT_V2);
+    output.put_u32_le(u32::from(execute_serially));
+    output.put_u32_le(top.len() as u32);
+    output.extend_from_slice(top);
+    output.put_u32_le(children.len() as u32);
+    for (task_id, body) in children {
+        output.put_u64_le(*task_id);
+        output.put_u32_le(body.len() as u32);
+        output.extend_from_slice(body);
+    }
+    debug_assert_eq!(output.len(), encoded_len);
+    output
 }
 
 pub fn encode_remote_cop_request(cop_req: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
-    let extra_len = 4 * 4;
+    let extra_len = REMOTE_COP_HEADER_LEN;
     let mut req_body: Vec<u8> =
         Vec::with_capacity(extra_len + cop_req.len() + mem_data.len() + snap_data.len());
     req_body.put_u32_le(REMOTE_COP_FORMAT_V1);
@@ -1421,7 +2144,7 @@ mod tests {
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tidb_query_executors::interface::CoprRuntimeBudget;
     use tikv_util::config::ReadableDuration;
-    use tipb::{Expr, ScalarFuncSig};
+    use tipb::{Expr, ResourceGroupTag, ScalarFuncSig};
 
     use super::*;
 
@@ -1431,9 +2154,11 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for OkRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+            Ok(HandlerOutput::ready_traced(
+                MEMTRACE_ROOT.trace_guard(Response::default(), 0),
+            ))
         }
 
         async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
@@ -1449,9 +2174,11 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for RuntimeBudgetAwareRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+            Ok(HandlerOutput::ready_traced(
+                MEMTRACE_ROOT.trace_guard(Response::default(), 0),
+            ))
         }
 
         fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
@@ -1468,7 +2195,7 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for ErrRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(self.err.clone())
         }
@@ -1672,7 +2399,7 @@ mod tests {
             None,
             "ks1:1:1:1".to_owned(),
         );
-        let err = handler.handle_request().await.unwrap_err();
+        let err = handler.handle_request().await.err().unwrap();
         assert!(matches!(err, Error::RemoteServiceUnavailable(_)));
 
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
@@ -1792,6 +2519,111 @@ mod tests {
         assert_eq!(snap_data, "snap_data".as_bytes());
     }
 
+    fn encoded_remote_analyze_batch(
+        serial: bool,
+        top: &[u8],
+        children: &[(u64, &[u8])],
+    ) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        encoded.put_u32_le(REMOTE_COP_FORMAT_V2);
+        encoded.put_u32_le(u32::from(serial));
+        encoded.put_u32_le(top.len() as u32);
+        encoded.extend_from_slice(top);
+        encoded.put_u32_le(children.len() as u32);
+        for (task_id, body) in children {
+            encoded.put_u64_le(*task_id);
+            encoded.put_u32_le(body.len() as u32);
+            encoded.extend_from_slice(body);
+        }
+        encoded
+    }
+
+    fn valid_remote_analyze_batch() -> Vec<u8> {
+        encoded_remote_analyze_batch(
+            true,
+            b"top",
+            &[(7, b"first".as_slice()), (8, b"second".as_slice())],
+        )
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_decode_preserves_flags_ids_and_order() {
+        let children = [(7, b"first".as_slice()), (8, b"second".as_slice())];
+        for serial in [false, true] {
+            let encoded = encoded_remote_analyze_batch(serial, b"top", &children);
+            let decoded = decode_remote_analyze_batch(&encoded).unwrap();
+            assert_eq!(decoded.execute_serially, serial);
+            assert_eq!(decoded.top, b"top");
+            assert_eq!(decoded.children, children);
+        }
+    }
+
+    fn corrupt_remote_analyze_batch(range: std::ops::Range<usize>, value: u32) -> Vec<u8> {
+        let mut encoded = valid_remote_analyze_batch();
+        encoded[range].copy_from_slice(&value.to_le_bytes());
+        encoded
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_envelope_charges_its_length() {
+        let children = [(7, Bytes::from_static(b"child"))];
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let envelope =
+            try_encode_remote_analyze_batch(false, b"top", &children, Arc::clone(&quota)).unwrap();
+        assert_eq!(quota.in_use(), envelope.len());
+
+        assert!(matches!(
+            try_encode_remote_analyze_batch(
+                false,
+                b"top",
+                &children,
+                Arc::new(MemoryQuota::new(envelope.len() - 1)),
+            ),
+            Err(Error::MemoryQuotaExceeded)
+        ));
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_decode_rejects_malformed_inputs() {
+        let mut trailing = valid_remote_analyze_batch();
+        trailing.push(0);
+        let malformed = [
+            corrupt_remote_analyze_batch(0..4, REMOTE_COP_FORMAT_V1),
+            corrupt_remote_analyze_batch(4..8, 2),
+            encoded_remote_analyze_batch(true, b"", &[(7, b"first".as_slice())]),
+            encoded_remote_analyze_batch(true, b"top", &[]),
+            // The second child makes the body long enough for the child count,
+            // so only the empty-body check can reject the first child.
+            encoded_remote_analyze_batch(
+                true,
+                b"top",
+                &[(7, b"".as_slice()), (8, b"second".as_slice())],
+            ),
+            trailing,
+        ];
+        for encoded in malformed {
+            assert!(decode_remote_analyze_batch(&encoded).is_err());
+        }
+
+        let encoded = valid_remote_analyze_batch();
+        for truncated_len in 0..encoded.len() {
+            assert!(decode_remote_analyze_batch(&encoded[..truncated_len]).is_err());
+        }
+    }
+
+    #[test]
+    fn test_decode_query_digest() {
+        let mut resource_group_tag = ResourceGroupTag::new();
+        resource_group_tag.set_sql_digest(vec![0x12, 0xab, 0x00]);
+
+        assert_eq!(
+            decode_query_digest(&resource_group_tag.write_to_bytes().unwrap()),
+            "12ab00"
+        );
+        assert_eq!(decode_query_digest(&[]), "");
+        assert_eq!(decode_query_digest(&[0x0a, 0x02, 0x01]), "");
+    }
+
     #[test]
     fn test_calc_min_blocks() {
         let conf_min_blocks_size = 512usize;
@@ -1811,6 +2643,65 @@ mod tests {
         assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
         let ts = TimeStamp::compose(phys_now + 20 * 1000, 1);
         assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
+    }
+
+    #[test]
+    fn test_remote_eligibility_reason() {
+        assert_eq!(
+            remote_eligibility_reason(None, RemoteBlocksSize::Estimated(100), 100),
+            RemoteDecisionReason::BlocksSize
+        );
+        assert_eq!(
+            remote_eligibility_reason(None, RemoteBlocksSize::RangeCountFallback(100), 100),
+            RemoteDecisionReason::NumRanges
+        );
+        assert_eq!(
+            remote_eligibility_reason(None, RemoteBlocksSize::Estimated(50), 100),
+            RemoteDecisionReason::LongQueryBlocksSize
+        );
+        assert_eq!(
+            remote_eligibility_reason(
+                Some(RemoteDecisionReason::LazyPatternDuration),
+                RemoteBlocksSize::RangeCountFallback(100),
+                100,
+            ),
+            RemoteDecisionReason::LazyPatternDuration
+        );
+    }
+
+    #[test]
+    fn test_remote_decision_reason_labels() {
+        let cases = [
+            (RemoteDecisionReason::BlocksSize, "blocks_size"),
+            (RemoteDecisionReason::NumRanges, "num_ranges"),
+            (
+                RemoteDecisionReason::LongQueryBlocksSize,
+                "long_query_blocks_size",
+            ),
+            (
+                RemoteDecisionReason::LazyPatternBlocksSize,
+                "lazy_pattern_blocks_size",
+            ),
+            (
+                RemoteDecisionReason::LazyPatternDuration,
+                "lazy_pattern_duration",
+            ),
+            (RemoteDecisionReason::CpuIdle, "cpu_idle"),
+            (RemoteDecisionReason::CpuBusy, "cpu_busy"),
+            (
+                RemoteDecisionReason::ForceBlocksSize,
+                "load_aware_force_blocks_size",
+            ),
+            (
+                RemoteDecisionReason::ForceNumRanges,
+                "load_aware_force_num_ranges",
+            ),
+            (RemoteDecisionReason::NoCpuSignal, "no_cpu_signal"),
+        ];
+
+        for (reason, label) in cases {
+            assert_eq!(reason.as_str(), label);
+        }
     }
 
     #[test]
@@ -1870,34 +2761,42 @@ mod tests {
         let cfg_min_dur = Duration::from_millis(10);
         remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101, long_process_dur);
         assert!(!remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur));
+        assert_eq!(
+            remote_ctx.lazy_pattern_offload_reason(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
+            None
+        );
         remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101, long_process_dur);
         assert!(remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur));
+        assert_eq!(
+            remote_ctx.lazy_pattern_offload_reason(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
+            Some(RemoteDecisionReason::LazyPatternBlocksSize)
+        );
         #[derive(Debug)]
         struct Case {
             processed_size: usize,
             process_duration: Duration,
-            should_offload: bool,
+            expected_reason: Option<RemoteDecisionReason>,
         }
         let cases = vec![
             Case {
                 processed_size: 50,
                 process_duration: short_process_dur,
-                should_offload: false,
+                expected_reason: None,
             },
             Case {
                 processed_size: 50,
                 process_duration: long_process_dur,
-                should_offload: true,
+                expected_reason: Some(RemoteDecisionReason::LazyPatternDuration),
             },
             Case {
                 processed_size: 101,
                 process_duration: short_process_dur,
-                should_offload: true,
+                expected_reason: Some(RemoteDecisionReason::LazyPatternBlocksSize),
             },
             Case {
                 processed_size: 101,
                 process_duration: long_process_dur,
-                should_offload: true,
+                expected_reason: Some(RemoteDecisionReason::LazyPatternBlocksSize),
             },
         ];
         for case in cases {
@@ -1909,8 +2808,8 @@ mod tests {
                 );
             }
             assert_eq!(
-                remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
-                case.should_offload,
+                remote_ctx.lazy_pattern_offload_reason(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
+                case.expected_reason,
                 "case: {:?}",
                 case
             );
@@ -1939,6 +2838,42 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_offload_without_load_aware_reports_eligibility_reason() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                false,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+
+        for reason in [
+            RemoteDecisionReason::BlocksSize,
+            RemoteDecisionReason::NumRanges,
+            RemoteDecisionReason::LongQueryBlocksSize,
+            RemoteDecisionReason::LazyPatternBlocksSize,
+            RemoteDecisionReason::LazyPatternDuration,
+        ] {
+            assert_eq!(
+                remote_ctx.remote_decision_for_request(RemoteBlocksSize::Estimated(200), 1, reason),
+                RemoteDecision::Remote(reason)
+            );
+        }
+    }
+
+    #[test]
     fn test_load_aware_remote_offload_uses_cpu_hysteresis() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let remote_ctx = RemoteContext::new(
@@ -1962,7 +2897,11 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -1972,7 +2911,11 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.40);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -1982,7 +2925,11 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.80);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
@@ -1992,7 +2939,11 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.40);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
@@ -2025,21 +2976,37 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.remote_decision_for_request(400, 1),
-            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(400),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceBlocksSize)
         );
         assert_eq!(
-            remote_ctx.remote_decision_for_request(800, 1),
-            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(800),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceBlocksSize)
         );
 
         remote_ctx.set_total_cpu_ratio_unavailable_for_test();
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
         assert_eq!(remote_ctx.refresh_load_state(), RemoteLoadState::Undecided);
@@ -2064,7 +3031,11 @@ mod tests {
         );
         no_signal_ctx.set_total_cpu_ratio_unavailable_for_test();
         assert_eq!(
-            no_signal_ctx.remote_decision_for_request(200, 1),
+            no_signal_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
         assert_eq!(
@@ -2097,8 +3068,45 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 4),
-            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::RangeCountFallback(200),
+                4,
+                RemoteDecisionReason::NumRanges,
+            ),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceNumRanges)
+        );
+    }
+
+    #[test]
+    fn test_load_aware_remote_offload_does_not_report_unmeasured_blocks_size() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                100,
+                4,
+            ),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.20);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::RangeCountFallback(100),
+                2,
+                RemoteDecisionReason::NumRanges,
+            ),
+            RemoteDecision::Remote(RemoteDecisionReason::NumRanges)
         );
     }
 
@@ -2159,7 +3167,11 @@ mod tests {
         sleep(Duration::from_millis(100));
 
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -2176,7 +3188,11 @@ mod tests {
         sleep(Duration::from_millis(100));
 
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
@@ -2210,6 +3226,43 @@ mod tests {
         assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
         assert_eq!(req.get_paging_size_bytes(), 0);
+    }
+
+    #[test]
+    fn test_build_remote_dag_request_preserves_cache_enablement() {
+        let req_ctx = ReqContext::new(
+            Default::default(),
+            Vec::new(),
+            Duration::from_secs(100),
+            None,
+            None,
+            TimeStamp::max(),
+            Some(42),
+            None,
+        );
+        let dag = DagRequest::default();
+        let req = build_remote_dag_request(&dag, &req_ctx, 50_000);
+
+        assert!(req.get_is_cache_enabled());
+        assert_eq!(req.get_cache_if_match_version(), 0);
+    }
+
+    #[test]
+    fn test_set_remote_cache_metadata_uses_origin_evidence() {
+        let mut resp = Response::default();
+        resp.set_can_be_cached(true);
+        resp.set_cache_last_version(7);
+
+        set_remote_cache_metadata(&mut resp, true, 89, false);
+        assert!(resp.get_can_be_cached());
+        assert_eq!(resp.get_cache_last_version(), 89);
+
+        set_remote_cache_metadata(&mut resp, true, 144, true);
+        assert!(!resp.get_can_be_cached());
+        assert_eq!(resp.get_cache_last_version(), 144);
+
+        set_remote_cache_metadata(&mut resp, false, 233, false);
+        assert_eq!(resp.get_cache_last_version(), 144);
     }
 
     #[test]
