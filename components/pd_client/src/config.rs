@@ -58,7 +58,8 @@ pub struct Config {
     /// of keyspaces in the cluster. Components that depend on keyspace config,
     /// such as IA keyspace isolation, start the watch even when this is false.
     /// When nothing starts it, components that read keyspace config use their
-    /// defaults. Startup-only.
+    /// defaults. TiKV panics if PD does not support `WatchKeyspaces`.
+    /// Startup-only.
     ///
     /// Default is false.
     pub watch_keyspace_config: bool,
