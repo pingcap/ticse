@@ -76,8 +76,12 @@ impl KeyspaceConfigProvider {
     }
 
     /// Watch keyspace metadata from PD, reconnecting after a failed or ended
-    /// stream. Returns if PD does not support the watch; the config then
-    /// never becomes synced. Drop the future to stop watching.
+    /// stream. Drop the future to stop watching.
+    ///
+    /// # Panics
+    ///
+    /// Panics if PD does not support the watch. The config could never become
+    /// synced, and components that read it must not silently run without it.
     pub async fn run(self: Arc<Self>, pd_client: Arc<dyn PdClient>) {
         let mut failures = 0;
         loop {
@@ -89,8 +93,7 @@ impl KeyspaceConfigProvider {
             match result {
                 Ok(()) => info!("watch keyspaces stream ended"),
                 Err(Error::Incompatible) => {
-                    warn!("PD does not support watching keyspaces");
-                    return;
+                    panic!("PD does not support WatchKeyspaces, which keyspace config needs")
                 }
                 Err(err) => warn!("watch keyspaces failed"; "err" => ?err),
             }
@@ -138,7 +141,10 @@ fn retry_delay(failures: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::Mutex,
+    };
 
     use futures::{executor::block_on, stream};
     use grpcio::{RpcStatus, RpcStatusCode};
@@ -227,21 +233,18 @@ mod tests {
             vec![Ok(vec![meta(1, &[]), meta(2, &[("ratio", "0.2")])])],
         ]));
         let provider = Arc::new(KeyspaceConfigProvider::default());
-        // `run` returns once the mock reports that the watch is unsupported.
-        block_on(provider.clone().run(Arc::new(pd)));
+        // `run` panics once the mock reports that the watch is unsupported.
+        let run = provider.clone().run(Arc::new(pd));
+        catch_unwind(AssertUnwindSafe(|| block_on(run))).unwrap_err();
         assert!(provider.is_synced());
         assert_eq!(provider.get(1, "ratio"), None);
         assert_eq!(provider.get(2, "ratio").as_deref(), Some("0.2"));
     }
 
     #[test]
-    fn test_keyspace_config_never_syncs_without_pd_support() {
+    #[should_panic(expected = "PD does not support WatchKeyspaces")]
+    fn test_keyspace_config_panics_without_pd_support() {
         let provider = Arc::new(KeyspaceConfigProvider::default());
-        block_on(
-            provider
-                .clone()
-                .run(Arc::new(MockPd(Mutex::new(Vec::new())))),
-        );
-        assert!(!provider.is_synced());
+        block_on(provider.run(Arc::new(MockPd(Mutex::new(Vec::new())))));
     }
 }

@@ -56,7 +56,8 @@ pub struct Config {
     /// Each subscription makes PD load all keyspace metadata, and PD then
     /// pushes every keyspace metadata change, so the cost grows with the number
     /// of keyspaces in the cluster. When false, nothing is watched and
-    /// components that read keyspace config use their defaults. Startup-only.
+    /// components that read keyspace config use their defaults. TiKV panics if
+    /// PD does not support `WatchKeyspaces`. Startup-only.
     ///
     /// Default is false.
     pub watch_keyspace_config: bool,
