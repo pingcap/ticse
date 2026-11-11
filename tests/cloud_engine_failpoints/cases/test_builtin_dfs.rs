@@ -12,7 +12,87 @@ use tikv::config::TikvConfig;
 use tikv_util::sys::SysQuota;
 use tokio::runtime::Runtime;
 
-use super::cfg_notify_once;
+use super::{FailpointGuard, cfg_notify_once};
+
+#[test]
+fn test_builtin_dfs_create_requires_durable_publish_on_single_store() {
+    let nodes = alloc_node_id_vec(1);
+    let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {
+        conf.dfs.s3_endpoint = "local".to_string();
+    })
+    .pd_server_cnt(1)
+    .build();
+    cluster.wait_region_replicated(&[], 1);
+
+    let pd_client = cluster.get_pd_client();
+    let builtin_dfs = BuiltinDfs::new(pd_client.clone());
+    let region = pd_client.get_region(b"").unwrap();
+    let opts =
+        Options::default().with_shard(region.get_id(), region.get_region_epoch().get_version());
+    let runtime = Runtime::new().unwrap();
+    let data = Bytes::from(vec![7; 256 * 1024 + 13]);
+
+    // Failures before rename must not publish a final file. A one-store
+    // BuiltinDfs still has a quorum of one, so every non-success response must
+    // be returned to the caller.
+    for (file_id, failpoint) in [
+        (12340, "kvengine::write_local_file_write_error"),
+        (12341, "kvengine::write_local_file_sync_error"),
+        (12342, "kvengine::write_local_file_rename_error"),
+    ] {
+        let failure = FailpointGuard::new().cfg(failpoint, "return");
+        assert!(
+            runtime
+                .block_on(builtin_dfs.create(file_id, data.clone(), opts))
+                .is_err(),
+            "{} must fail a single-store create",
+            failpoint
+        );
+        assert!(!runtime.block_on(builtin_dfs.exists(file_id, opts)).unwrap());
+        drop(failure);
+
+        runtime
+            .block_on(builtin_dfs.create(file_id, data.clone(), opts))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .block_on(builtin_dfs.read_file(file_id, opts))
+                .unwrap(),
+            data
+        );
+    }
+
+    // A directory-sync failure happens after rename, so the final path is
+    // visible but not yet acknowledged as durable. Retrying the same file must
+    // re-run the parent-directory sync instead of accepting a size match.
+    let file_id = 12343;
+    let sync_failure =
+        FailpointGuard::new().cfg("kvengine::write_local_file_sync_dir_error", "return");
+    assert!(
+        runtime
+            .block_on(builtin_dfs.create(file_id, data.clone(), opts))
+            .is_err()
+    );
+    assert!(runtime.block_on(builtin_dfs.exists(file_id, opts)).unwrap());
+    assert!(
+        runtime
+            .block_on(builtin_dfs.create(file_id, data.clone(), opts))
+            .is_err(),
+        "an idempotent retry must not skip the failed directory sync"
+    );
+    drop(sync_failure);
+
+    runtime
+        .block_on(builtin_dfs.create(file_id, data.clone(), opts))
+        .unwrap();
+    assert_eq!(
+        runtime
+            .block_on(builtin_dfs.read_file(file_id, opts))
+            .unwrap(),
+        data
+    );
+    cluster.stop();
+}
 
 #[test]
 fn test_builtin_dfs_byte_admission_rejects_while_body_is_active() {

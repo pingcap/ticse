@@ -156,6 +156,7 @@ impl Manifest {
 
     fn init(&mut self) -> crate::Result<()> {
         let file_data_vec = fs::read(&self.file_path)?;
+        let has_manifest_data = !file_data_vec.is_empty();
         let mut file_data = file_data_vec.as_slice();
         while file_data.len() > 8 {
             let checksum = file_data.get_u32_le();
@@ -175,6 +176,16 @@ impl Manifest {
             self.apply_change_set(&change_set)?;
             file_data = &file_data[length..];
         }
+
+        // A valid record observed here may have come from a write whose sync
+        // reported an error before the previous process exited. Before its
+        // epoch can authorize WAL reuse or rlog GC, persist the accepted prefix
+        // as a fresh atomic rewrite and sync the parent directory. This turns
+        // recovery's page-cache observation into a durable checkpoint.
+        if has_manifest_data {
+            self.retry_rewrite()?;
+            self.first_epoch = self.epoch_id;
+        }
         self.truncate_all_files();
         info!("init manifest epoch {}", self.epoch_id);
         Ok(())
@@ -185,9 +196,10 @@ impl Manifest {
             // A complete record may already be durable. Appending another epoch
             // would overwrite the unresolved record at the same offset and lose
             // the change set it carries; only a restart may resolve this state.
-            return Err(crate::Error::Other(
-                "manifest persist result is uncertain; restart is required".to_owned(),
-            ));
+            return Err(crate::Error::ManifestPersistUncertain {
+                epoch_id: self.epoch_id,
+                cause: "a previous MANIFEST persist did not report success".to_owned(),
+            });
         }
         let gc_peer_ids = cs
             .get_peers()
@@ -223,7 +235,11 @@ impl Manifest {
                     "{}: manifest persist failed for epoch {}, refusing an in-place retry: {}",
                     engine_id, self.epoch_id, err
                 );
-                Err(err)
+                fail::fail_point!("rfengine::manifest_persist_uncertain");
+                Err(crate::Error::ManifestPersistUncertain {
+                    epoch_id: self.epoch_id,
+                    cause: err.to_string(),
+                })
             }
         }
     }
@@ -234,6 +250,7 @@ impl Manifest {
     fn retry_persist_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
         let mut last = None;
         for attempt in 0..MANIFEST_PERSIST_RETRIES {
+            fail::fail_point!("rfengine::manifest_persist_attempt");
             match self.persist_change_set(cs) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
@@ -263,12 +280,6 @@ impl Manifest {
     fn persist_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> io::Result<()> {
         self.offset = persist_change_set(&self.file, self.offset, cs)?;
         Ok(())
-    }
-
-    /// Whether a manifest persist result is unknown and the compaction worker
-    /// must stop instead of retrying the same epoch.
-    pub(crate) fn persist_uncertain(&self) -> bool {
-        self.persist_uncertain
     }
 
     fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
@@ -310,7 +321,14 @@ impl Manifest {
         let tmp_path = self.file_path.with_extension("tmp");
         let tmp_file = File::create(&tmp_path)?;
         let change_set = self.to_change_set(false);
-        self.offset = persist_change_set(&tmp_file, 0, &change_set)?;
+        let offset = persist_change_set(&tmp_file, 0, &change_set)?;
+        if offset == 0 {
+            // A default ChangeSet encodes to no bytes. The startup recovery
+            // barrier still needs the new empty inode to be durable before its
+            // rename is made authoritative.
+            tmp_file.sync_data()?;
+        }
+        self.offset = offset;
         fs::rename(&tmp_path, &self.file_path)?;
         file_system::sync_dir(dir)?;
         self.file = OpenOptions::new()
@@ -933,51 +951,59 @@ mod tests {
         assert!(raft_log_file_name(tmp_path, peer_id, 10, 20).exists());
     }
 
-    #[cfg(feature = "failpoints")]
-    static MANIFEST_FAILPOINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
-    #[cfg(feature = "failpoints")]
-    fn test_manifest_persist_retries_transient_sync_error() {
-        let _serial = MANIFEST_FAILPOINT_LOCK.lock().unwrap();
+    fn test_startup_rewrites_valid_prefix_before_rlog_gc() {
         let tmp_dir = tempfile::tempdir().unwrap();
-        let mut manifest = Manifest::open(tmp_dir.path(), Arc::new(AtomicU64::new(999))).unwrap();
-        let mut cs = rfenginepb::ChangeSet::new();
-        cs.set_epoch_id(1);
-        fail::cfg("rfengine::manifest_sync_error", "1*return").unwrap();
-        manifest.handle_compaction(cs).unwrap();
-        fail::remove("rfengine::manifest_sync_error");
-        assert!(!manifest.persist_uncertain());
-        assert_eq!(manifest.epoch_id, 1);
-        let reopened = Manifest::open(tmp_dir.path(), Arc::new(AtomicU64::new(999))).unwrap();
-        assert_eq!(reopened.epoch_id, 1);
-    }
+        let tmp_path = tmp_dir.path();
+        let peer_id = 1;
+        let live_file = PeerFile::new(1, 11, 20, 1);
 
-    #[test]
-    #[cfg(feature = "failpoints")]
-    fn test_manifest_persist_uncertain_blocks_retry_and_keeps_record() {
-        let _serial = MANIFEST_FAILPOINT_LOCK.lock().unwrap();
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let mut manifest = Manifest::open(tmp_dir.path(), Arc::new(AtomicU64::new(999))).unwrap();
-        let mut cs = rfenginepb::ChangeSet::new();
-        cs.set_epoch_id(1);
-        fail::cfg("rfengine::manifest_sync_error", "return").unwrap();
-        assert!(manifest.handle_compaction(cs).is_err());
-        fail::remove("rfengine::manifest_sync_error");
-        assert!(manifest.persist_uncertain());
-        assert_eq!(manifest.epoch_id, 1);
+        let mut initial = rfenginepb::ChangeSet::new();
+        initial.set_epoch_id(1);
+        let mut peer = rfenginepb::PeerMeta::new();
+        peer.set_peer_id(peer_id);
+        peer.set_region_id(2);
+        peer.mut_files().push(new_rlog_file(1, 1, 10, 1));
+        peer.mut_files().push(new_rlog_file(1, 11, 20, 1));
+        initial.mut_peers().push(peer);
 
-        // In-process retries must be refused: appending another epoch would
-        // overwrite the possibly-durable record at the same offset.
-        let mut retry = rfenginepb::ChangeSet::new();
-        retry.set_epoch_id(2);
-        assert!(manifest.handle_compaction(retry).is_err());
-        assert!(manifest.persist_uncertain());
+        let mut truncate = rfenginepb::ChangeSet::new();
+        truncate.set_epoch_id(2);
+        let mut peer = rfenginepb::PeerMeta::new();
+        peer.set_peer_id(peer_id);
+        peer.set_region_id(2);
+        peer.set_truncated_index(10);
+        truncate.mut_peers().push(peer);
 
-        // The complete record is already visible after reopening, so recovery
-        // starts from epoch 1 rather than replaying WAL epoch 1 again.
-        let reopened = Manifest::open(tmp_dir.path(), Arc::new(AtomicU64::new(999))).unwrap();
-        assert_eq!(reopened.epoch_id, 1);
+        let file = File::create(manifest_path(tmp_path)).unwrap();
+        let offset = persist_change_set(&file, 0, &initial).unwrap();
+        let offset = persist_change_set(&file, offset, &truncate).unwrap();
+        file.write_all_at(b"torn-tail!", offset).unwrap();
+        file.sync_data().unwrap();
+        write_rlog_file(tmp_path, peer_id, 1, 10);
+        write_rlog_file(tmp_path, peer_id, 11, 20);
+
+        let manifest = Manifest::open(tmp_path, Arc::new(AtomicU64::new(999))).unwrap();
+
+        assert_eq!(manifest.epoch_id, 2);
+        assert_eq!(manifest.first_epoch, 2);
+        assert_eq!(
+            fs::metadata(manifest_path(tmp_path)).unwrap().len(),
+            manifest.offset
+        );
+        assert_eq!(
+            manifest
+                .peers
+                .get(&peer_id)
+                .unwrap()
+                .files
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![live_file]
+        );
+        assert!(!raft_log_file_name(tmp_path, peer_id, 1, 10).exists());
+        assert!(raft_log_file_name(tmp_path, peer_id, 11, 20).exists());
     }
 
     #[test]

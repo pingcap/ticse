@@ -14,6 +14,7 @@
 
 use std::{
     fs, io,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
         Arc,
@@ -137,26 +138,6 @@ fn test_rfengine_recover_from_unhealthy() {
 // - In this codebase, `sync_dir` is that parent-directory fsync helper
 //   (`components/file_system/src/lib.rs::sync_dir`).
 //
-fn snapshot_rlog_files(
-    dir: &std::path::Path,
-) -> std::collections::HashMap<String, (u64, std::time::SystemTime)> {
-    let mut files = std::collections::HashMap::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return files,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".rlog") {
-            continue;
-        }
-        if let Ok(metadata) = entry.metadata() {
-            files.insert(name, (metadata.len(), metadata.modified().unwrap()));
-        }
-    }
-    files
-}
-
 /// A manifest persist may fail after the complete record has been written but
 /// before `sync_data` reports success. The record can therefore be durable even
 /// though the worker saw an error. Retrying the compaction in place rewrites
@@ -164,74 +145,85 @@ fn snapshot_rlog_files(
 /// crash during that retry can leave recovery at epoch N with an incomplete
 /// rlog while WAL epoch N is skipped.
 ///
-/// The fix retries only the idempotent manifest append and stops the compaction
-/// worker when the result remains unknown. This test asserts the observable
-/// consequences: no panic / epoch assertion, rlog files are not rewritten after
-/// the failure, and a restart still verifies the data from the durable
-/// manifest.
+/// The fix retries only the idempotent manifest append. Once those bounded
+/// retries are exhausted, the typed terminal error must fail the worker instead
+/// of entering the whole-epoch retry loop. Recovery then establishes a durable
+/// MANIFEST checkpoint before accepting that epoch.
 #[test]
-fn test_manifest_persist_uncertain_stops_retry_and_recovers() {
+fn test_manifest_persist_uncertain_does_not_recompact_epoch() {
+    const COMPACT_ATTEMPT_FP: &str = "rfengine::compact_attempt";
+    const MANIFEST_PERSIST_ATTEMPT_FP: &str = "rfengine::manifest_persist_attempt";
+    const MANIFEST_PERSIST_UNCERTAIN_FP: &str = "rfengine::manifest_persist_uncertain";
     const MANIFEST_SYNC_ERROR_FP: &str = "rfengine::manifest_sync_error";
 
-    let nodes = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
-        conf.raft_store.raft_log_gc_count_limit = Some(1_000_000);
-        conf.raft_store.raft_log_gc_threshold = 100_000;
-        conf.raft_store.raft_log_reserve_max_ticks = 1_000_000;
-        conf.rfengine.target_file_size = ReadableSize::kb(2);
-        conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(8);
-    });
-    cluster.wait_region_replicated(&[], nodes.len());
-    cluster.get_pd_client().disable_default_operator();
+    test_util::init_log_for_test();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut cfg = RfEngineConfig::default();
+    cfg.target_file_size = ReadableSize::kb(1);
+    cfg.compaction_concurrency = 1;
+    cfg.compaction_batch_size = 1;
+    let engine = RfEngine::open(temp_dir.path(), &cfg, None, None).unwrap();
 
-    let mut client = cluster.new_client();
-    client.put_kv(0..1, crate::cases::i_to_key, |_| b"v0000".to_vec());
-    let region = client.get_region_by_key(&[]);
-    let leader_store_id = region.get_leader().get_store_id();
-    let leader_node_id = nodes
-        .iter()
-        .copied()
-        .find(|&node_id| cluster.get_store_id(node_id) == leader_store_id)
-        .unwrap();
-    let rfengine_dir = cluster
-        .get_rfengine(leader_node_id)
-        .db_dir()
-        .unwrap()
-        .to_path_buf();
-    let manifest_path = rfengine_dir.join("MANIFEST");
+    let compact_attempts = Arc::new(AtomicUsize::new(0));
+    let persist_attempts = Arc::new(AtomicUsize::new(0));
+    let uncertain_results = Arc::new(AtomicUsize::new(0));
+    let failpoints = FailpointGuard::new()
+        .cfg_callback(COMPACT_ATTEMPT_FP, {
+            let compact_attempts = compact_attempts.clone();
+            move || {
+                compact_attempts.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg_callback(MANIFEST_PERSIST_ATTEMPT_FP, {
+            let persist_attempts = persist_attempts.clone();
+            move || {
+                persist_attempts.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg_callback(MANIFEST_PERSIST_UNCERTAIN_FP, {
+            let uncertain_results = uncertain_results.clone();
+            move || {
+                uncertain_results.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg(MANIFEST_SYNC_ERROR_FP, "return");
 
-    // The engine opens the manifest eagerly; the record written by the failing
-    // compaction grows the file even when its sync is reported as failed.
-    let manifest_before = fs::metadata(&manifest_path).map(|m| m.len()).unwrap_or(0);
+    // The first oversized batch rotates the initial WAL epoch and schedules
+    // exactly one compaction attempt.
+    let mut entry = Entry::new();
+    entry.set_index(1);
+    entry.set_term(1);
+    entry.set_data(vec![b'x'; 4 * 1024].into());
+    let mut batch = WriteBatch::new();
+    batch.append_raft_log(1, 2, 0, &entry);
+    batch.set_state(1, 2, 0, b"state", b"value");
+    engine.write(batch).unwrap();
 
-    fail::cfg(MANIFEST_SYNC_ERROR_FP, "return").unwrap();
-    let large_value = vec![b'x'; 1024];
-    client.put_kv(1..2000, crate::cases::i_to_key, |_| large_value.clone());
     must_wait(
-        || fs::metadata(&manifest_path).map(|m| m.len()).unwrap_or(0) > manifest_before,
-        60,
-        || "timed out waiting for the manifest record to be written".to_string(),
+        || uncertain_results.load(Ordering::SeqCst) == 1,
+        10,
+        || "timed out waiting for bounded MANIFEST retries to exhaust".to_string(),
     );
-    // Let the bounded manifest retries exhaust and the worker stop.
-    thread::sleep(Duration::from_secs(2));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(persist_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(compact_attempts.load(Ordering::SeqCst), 1);
 
-    let after_failure = snapshot_rlog_files(&rfengine_dir);
-    thread::sleep(Duration::from_secs(2));
-    let later = snapshot_rlog_files(&rfengine_dir);
-    for (name, fingerprint) in &after_failure {
-        if let Some(later_fingerprint) = later.get(name) {
-            assert_eq!(
-                fingerprint, later_fingerprint,
-                "rlog {name} was rewritten after an uncertain manifest persist"
-            );
-        }
-    }
+    drop(failpoints);
+    let stop_result = catch_unwind(AssertUnwindSafe(|| drop(engine)));
+    assert!(
+        stop_result.is_err(),
+        "an uncertain MANIFEST persist must fail the worker"
+    );
 
-    fail::remove(MANIFEST_SYNC_ERROR_FP);
-    cluster.stop_node(leader_node_id);
-    cluster.start_node(leader_node_id, |_, _| {});
-    client.verify_data_with_ref_store();
-    cluster.stop();
+    // The complete record written before the injected sync errors is visible.
+    // Opening the engine must durably rewrite that accepted prefix before it
+    // initializes the compacted epoch and replays the next WAL.
+    let reopened = RfEngine::open(temp_dir.path(), &cfg, None, None).unwrap();
+    assert_eq!(
+        reopened.get_state(1, b"state").as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.stop_worker(true);
 }
 
 // Bug window under test:

@@ -285,10 +285,6 @@ pub(crate) struct CompactWorker {
     peer_rlog_files: Option<Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>>,
     sub_compaction_pool: SubCompactionPool,
     compaction_batch_size: usize,
-    /// Stop the worker instead of retrying an epoch whose manifest persist
-    /// result is unknown; a retry could truncate rlog files that a durable
-    /// manifest record may already reference.
-    stop_after_manifest_error: bool,
 
     // cache write batches used for compaction, each write belongs to exact 1 epoch.
     cached_write_batches: VecDeque<CachedWriteBatch>,
@@ -356,7 +352,6 @@ impl CompactWorker {
             peer_rlog_files: cfg.rlog_offloading_enabled().then_some(peer_rlog_files),
             sub_compaction_pool: SubCompactionPool::new(cfg.compaction_concurrency),
             compaction_batch_size: cfg.compaction_batch_size,
-            stop_after_manifest_error: false,
             cached_write_batches: VecDeque::new(),
             current_batch: CachedWriteBatch::default(),
         }
@@ -376,17 +371,10 @@ impl CompactWorker {
                 }
                 CompactTask::Close => return,
             }
-            if self.stop_after_manifest_error {
-                error!(
-                    "{}: compaction worker stops after an uncertain manifest persist",
-                    self.manifest.get_engine_id()
-                );
-                return;
-            }
         }
     }
 
-    fn handle_compact_with_backoff(&mut self, epoch_id: u32, delayed_epoches: u32) {
+    fn handle_compact_with_backoff(&mut self, epoch_id: u32, delayed_epoches: u32) -> bool {
         let mut back_off = backoff::ExponentialBackoff::new(
             Duration::from_secs(5),
             Duration::from_secs(60),
@@ -399,17 +387,15 @@ impl CompactWorker {
                 panic!("compact epoch {} retry times exceeded", epoch_id);
             }
             match self.compact(epoch_id, delayed_epoches) {
-                Ok(_) => break,
-                Err(Error::CompactWorkerForceStop) => return,
+                Ok(_) => return true,
+                Err(Error::CompactWorkerForceStop) => return false,
+                Err(err @ Error::ManifestPersistUncertain { .. }) => {
+                    panic!(
+                        "{}: refusing to continue after an uncertain MANIFEST persist for compact epoch {}: {}",
+                        engine_id, epoch_id, err
+                    );
+                }
                 Err(err) => {
-                    if self.manifest.persist_uncertain() {
-                        error!(
-                            "{}: manifest persist for epoch {} is uncertain; refusing to retry the compaction: {:?}",
-                            engine_id, epoch_id, err
-                        );
-                        self.stop_after_manifest_error = true;
-                        return;
-                    }
                     error!(
                         "{}: failed to compact epoch {} retry_times: {}, {:?}",
                         engine_id,
@@ -479,21 +465,29 @@ impl CompactWorker {
             "{}: handle rotate {}, compact {}",
             engine_id, epoch_id, compact_epoch
         );
-        if let Err(err) = self.compact(compact_epoch, delay_epoches) {
-            if let Error::CompactWorkerForceStop = err {
-                return;
+        match self.compact(compact_epoch, delay_epoches) {
+            Ok(()) | Err(Error::CompactWorkerForceStop) => {}
+            Err(err @ Error::ManifestPersistUncertain { .. }) => {
+                panic!(
+                    "{}: refusing to continue after an uncertain MANIFEST persist for compact epoch {}: {}",
+                    engine_id, compact_epoch, err
+                );
             }
-            error!(
-                "{}: failed to compact epoch {} {:?}",
-                engine_id, compact_epoch, err
-            );
-            self.handle_compact_with_backoff(compact_epoch, delay_epoches);
-            info!("handle compact {} success after retry", compact_epoch);
+            Err(err) => {
+                error!(
+                    "{}: failed to compact epoch {} {:?}",
+                    engine_id, compact_epoch, err
+                );
+                if self.handle_compact_with_backoff(compact_epoch, delay_epoches) {
+                    info!("handle compact {} success after retry", compact_epoch);
+                }
+            }
         }
     }
 
     fn compact(&mut self, epoch_id: u32, delayed_epoches: u32) -> Result<()> {
         try_force_stop_err!(self);
+        fail::fail_point!("rfengine::compact_attempt");
         let timer = Instant::now_coarse();
         let cached_wb = match self.cached_write_batches.front().map(|wb| wb.epoch_id) {
             Some(cached_epoch_id) if cached_epoch_id <= epoch_id => {

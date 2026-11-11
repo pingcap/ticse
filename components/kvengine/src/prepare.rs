@@ -948,6 +948,19 @@ impl EngineCore {
         self.write_local_file_with_file_path(id, data, use_direct_io, io_type, &local_file_name)
     }
 
+    fn sync_local_file_parent(id: u64, file_path: &Path) -> Result<()> {
+        let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
+        fail::fail_point!("kvengine::write_local_file_sync_dir_error", |_| {
+            Err(Error::Io {
+                err: std::io::Error::other("injected: write_local_file sync dir error"),
+                ctx: "write_local_file.sync_dir".to_owned(),
+            })
+        });
+        file_system::sync_dir(parent).table_ctx(id, "write_local_file.sync_dir")?;
+        record_local_dir_sync_success(parent);
+        Ok(())
+    }
+
     fn write_local_file_with_file_path(
         &self,
         id: u64,
@@ -1007,12 +1020,8 @@ impl EngineCore {
         // is not. Persist it so a crash after this call cannot lose a published
         // file; this matters for the built-in DFS path, which has no object
         // storage copy to fall back to.
-        file_system::sync_dir(file_path.parent().unwrap_or_else(|| Path::new(".")))
-            .table_ctx(id, "write_local_file.sync_dir")?;
+        Self::sync_local_file_parent(id, file_path)?;
         let end_time = Instant::now_coarse();
-        if let Some(local_dir) = file_path.parent() {
-            record_local_dir_sync_success(local_dir);
-        }
         let takes_msg = format!(
             "{:?}(w:{:?},r:{:?})", // total(write,sync,rename)
             end_time.saturating_duration_since(start_time),
@@ -1047,6 +1056,11 @@ impl EngineCore {
             if meta.size() != data.len() as u64 {
                 return Err(table::Error::InvalidFileSize.into());
             }
+            // A previous attempt may have completed the rename but failed to
+            // sync the directory. Seeing the final path is not enough to
+            // declare that publish durable; retry the directory sync before
+            // acknowledging this idempotent create.
+            Self::sync_local_file_parent(id, &file_path)?;
         }
         Ok(())
     }
@@ -1898,53 +1912,6 @@ mod tests {
             u64::from_str(segs[1]).unwrap();
             assert_eq!(segs[2], "tmp");
         }
-    }
-
-    #[test]
-    #[cfg(feature = "failpoints")]
-    fn test_buffered_write_local_file_failures_do_not_publish() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let mut opts = Options::default();
-        opts.local_dirs = vec![temp_dir.path().to_path_buf()];
-        opts.dfs_load_memory_limit = 1024 * 1024;
-        let opts = Arc::new(opts);
-        let mock_fs = Arc::new(MockDfs::new(2048));
-        let config = KvEngineConfig::default();
-        let limiter = DfsLoadLimiter::new(&config, &opts);
-        let engine = EngineCore::new_for_test(mock_fs, limiter, opts);
-
-        let file_path = temp_dir.path().join("100.sst");
-        let data = Bytes::from(vec![7u8; 256 * 1024 + 13]);
-        let write = |id: u64| {
-            engine.write_local_file_with_file_path(
-                id,
-                data.clone(),
-                false,
-                IoType::Compaction,
-                &file_path,
-            )
-        };
-
-        fail::cfg("kvengine::write_local_file_write_error", "return").unwrap();
-        assert!(write(1).is_err());
-        fail::remove("kvengine::write_local_file_write_error");
-        assert!(!file_path.exists(), "a write error must not publish a file");
-
-        fail::cfg("kvengine::write_local_file_sync_error", "return").unwrap();
-        assert!(write(2).is_err());
-        fail::remove("kvengine::write_local_file_sync_error");
-        assert!(!file_path.exists(), "a sync error must not publish a file");
-
-        fail::cfg("kvengine::write_local_file_rename_error", "return").unwrap();
-        assert!(write(3).is_err());
-        fail::remove("kvengine::write_local_file_rename_error");
-        assert!(
-            !file_path.exists(),
-            "a rename error must not publish a file"
-        );
-
-        write(4).unwrap();
-        assert_eq!(std::fs::read(&file_path).unwrap(), data.to_vec());
     }
 
     /// Test load_tables_by_ids with memory limiter using 2 concurrent threads

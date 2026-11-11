@@ -126,6 +126,8 @@ pub enum Error {
     MaxBatchSizeExceeded,
     #[error("compact worker force stopped")]
     CompactWorkerForceStop,
+    #[error("MANIFEST persist for epoch {epoch_id} is uncertain: {cause}")]
+    ManifestPersistUncertain { epoch_id: u32, cause: String },
     #[error("Async fetch required: {0}")]
     AsyncFetch(AsyncFetchInfo),
     #[error("The entries of region is unavailable")]
