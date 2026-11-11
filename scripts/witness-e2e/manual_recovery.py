@@ -805,6 +805,9 @@ def main():
     parser.add_argument("--region", type=int)
     parser.add_argument("--require-gap", action="store_true",
                         help="with recover-log, require F.last < W.truncated before continuing")
+    parser.add_argument("--warm-after-release", action="store_true",
+                        help="with recover-log, warm the Region max_ts on the recovered leader "
+                             "before stopping PD (needed when a snapshot restore drops max_ts)")
     args = parser.parse_args()
 
     environment = ManualEnvironment(args.namespace, args.kubeconfig, args.evidence)
