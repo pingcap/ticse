@@ -22,12 +22,70 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kvengine::cache_warmup::WarmupMode;
-use test_cloud_server::{alloc_node_id, must_wait};
+use kvengine::cache_warmup::{WarmupBudget, WarmupMode};
+use test_cloud_server::{alloc_node_id, alloc_node_id_vec, must_wait};
 
 use super::FailpointGuard;
 #[path = "../../cache_warmup_support/mod.rs"]
 mod support;
+
+fn replay_budget() -> WarmupBudget {
+    WarmupBudget {
+        read_bytes: 16 << 20,
+        read_operations: 4096,
+        memory_bytes: 16 << 20,
+        cache_bytes: 16 << 20,
+        bytes_per_second: 64 << 20,
+        timeout: Duration::from_secs(2),
+    }
+}
+
+#[test]
+fn test_cache_warmup_startup_timeout_allows_leader_return_during_blocked_read() {
+    let (mut cluster, node, region, _) = support::setup(alloc_node_id_vec(3));
+    let target = cluster.leader_of_region(region).unwrap();
+    let source = cluster.get_other_peer(region).unwrap();
+    cluster.transfer_leader(region, source.clone());
+    cluster.stop_node(node);
+
+    // Hold the real startup worker in IO, with a shortened five-minute deadline.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let release = Arc::new(Barrier::new(2));
+    let worker_release = release.clone();
+    let guard = FailpointGuard::new()
+        .cfg("cache_warmup_startup_timeout", "return(3000)")
+        .cfg_callback("cache_warmup_before_read", move || {
+            entered_tx.send(()).unwrap();
+            worker_release.wait();
+        });
+    cluster.start_node(node, |_, _| {});
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let engine = cluster.get_kvengine(node);
+    assert!(!engine.cache_warmup_ready());
+    cluster
+        .get_pd_client_ext()
+        .transfer_leader(region, target.clone(), vec![]);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(cluster.leader_of_region(region).unwrap(), source);
+
+    // The current leader still serves writes; timeout releases transfers even
+    // though the warmup read has not returned.
+    let mut client = cluster.new_client();
+    client.put_kv(64..65, support::key, |_| vec![42; 1024]);
+    must_wait(
+        || engine.cache_warmup_ready(),
+        5,
+        || "warmup gate did not expire".to_owned(),
+    );
+    cluster.transfer_leader(region, target);
+    assert_eq!(
+        client.get_key_version(&support::key(64), u64::MAX).unwrap(),
+        Some(vec![42; 1024])
+    );
+    release.wait();
+    drop(guard);
+    cluster.stop();
+}
 
 #[test]
 fn test_cache_warmup_timeout_keeps_slot_until_blocked_read_exits() {
@@ -47,7 +105,7 @@ fn test_cache_warmup_timeout_keeps_slot_until_blocked_read_exits() {
             entered_tx.send(()).unwrap();
             worker_release.wait();
         });
-        let mut budget = support::budget();
+        let mut budget = replay_budget();
         if !shutdown {
             budget.timeout = Duration::from_millis(100);
         }
@@ -72,7 +130,7 @@ fn test_cache_warmup_timeout_keeps_slot_until_blocked_read_exits() {
             assert!(started.elapsed() < Duration::from_secs(1));
             assert!(report.timed_out && report.worker_running);
             engine
-                .replay_cache_warmup(manifest.clone(), WarmupMode::QuickCache, support::budget())
+                .replay_cache_warmup(manifest.clone(), WarmupMode::QuickCache, replay_budget())
                 .unwrap_err();
             // Only actual worker exit may release admission for another replay.
             release.wait();
@@ -82,11 +140,7 @@ fn test_cache_warmup_timeout_keeps_slot_until_blocked_read_exits() {
             must_wait(
                 || {
                     engine
-                        .replay_cache_warmup(
-                            manifest.clone(),
-                            WarmupMode::OsOnly,
-                            support::budget(),
-                        )
+                        .replay_cache_warmup(manifest.clone(), WarmupMode::OsOnly, replay_budget())
                         .is_ok()
                 },
                 5,

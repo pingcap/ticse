@@ -93,6 +93,30 @@ fn populate(table: &SsTable) {
 }
 
 #[test]
+fn test_startup_warmup_admits_majority_completion_and_deadline() {
+    let report = Arc::new(Mutex::new(WarmupReport {
+        worker_running: true,
+        planned_weight: 1000,
+        warmed_weight: 899,
+        ..Default::default()
+    }));
+    let mut state = StartupWarmup {
+        started: Instant::now(),
+        timeout: STARTUP_TIMEOUT,
+        report: report.clone(),
+    };
+    assert!(!state.ready());
+    report.lock().warmed_weight = 900;
+    assert!(state.ready()); // A remaining blocked read does not hold admission.
+    report.lock().warmed_weight = 0;
+    report.lock().worker_running = false;
+    assert!(state.ready()); // Exhausted/failed work does not wait out the timer.
+    report.lock().worker_running = true;
+    state.started -= STARTUP_TIMEOUT;
+    assert!(state.ready()); // Deadline is independent of worker completion.
+}
+
+#[test]
 fn test_capture_replays_local_blocks_after_engine_recreation() {
     let master = MasterKey::new(&[7; 32]);
     for compression in [NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION] {

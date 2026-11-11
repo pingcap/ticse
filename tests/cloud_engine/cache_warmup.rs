@@ -14,52 +14,67 @@
 
 use std::time::Duration;
 
-use kvengine::cache_warmup::{CacheWarmupManifest, WarmupMode};
-use test_cloud_server::alloc_node_id_vec;
+use kvengine::cache_warmup::CaptureLimits;
+use test_cloud_server::{alloc_node_id_vec, must_wait};
 
 #[path = "../cache_warmup_support/mod.rs"]
 mod support;
 
 #[test]
-fn test_cache_warmup_restart_and_explicit_leader_return() {
+fn test_cache_warmup_restart_and_automatic_leader_return() {
     let (mut cluster, node, region, manifest) = support::setup(alloc_node_id_vec(3));
     let target = cluster.leader_of_region(region).unwrap();
     let source = cluster.get_other_peer(region).unwrap();
-    let encoded = serde_json::to_vec(&manifest).unwrap();
-    let mut reports = Vec::new();
-    for mode in [WarmupMode::OsOnly, WarmupMode::QuickCache] {
-        // Reopen the same files with a fresh cache while another peer serves.
-        cluster.transfer_leader(region, source.clone());
-        cluster.restart_node(node, Duration::ZERO, false, |_, _| {});
-        let restored: CacheWarmupManifest = serde_json::from_slice(&encoded).unwrap();
-        let report = cluster
-            .get_kvengine(node)
-            .replay_cache_warmup(restored, mode, support::budget())
-            .unwrap();
-        assert_eq!(report.failed_blocks, 0);
-        assert_eq!(
-            report.completed_blocks as usize,
-            manifest.capture.selected_blocks
-        );
-        reports.push(report);
+    let path = cluster.get_kvengine(node).opts.local_dirs[0].join("cache-warmup.json");
 
-        // Verify actual leader return and readable data after replay.
-        cluster.transfer_leader(region, target.clone());
-        assert!(cluster.wait_leader(region, target.clone(), Duration::from_secs(10)));
-        let mut client = cluster.new_client();
-        for i in 0..64 {
-            assert_eq!(
-                client.get_key_version(&support::key(i), u64::MAX).unwrap(),
-                Some(vec![42; 1024])
-            );
-        }
+    // Shutdown captures resident blocks; startup consumes and replays the file.
+    cluster.transfer_leader(region, source.clone());
+    cluster.stop_node(node);
+    assert!(path.exists());
+    cluster.start_node(node, |_, _| {});
+    let engine = cluster.get_kvengine(node);
+    must_wait(
+        || engine.cache_warmup_ready(),
+        10,
+        || "startup warmup did not finish".to_owned(),
+    );
+    assert!(!path.exists());
+    let restored = engine
+        .capture_cache_warmup(
+            &[region],
+            &CaptureLimits {
+                shards: 1,
+                tables: 128,
+                index_entries: 4096,
+                manifest_bytes: 1 << 20,
+                timeout: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+    assert!(
+        restored.capture.selected_cache_bytes * 10 >= manifest.capture.selected_cache_bytes * 9
+    );
+
+    // No explicit replay call is needed before returning traffic to this node.
+    cluster.transfer_leader(region, target.clone());
+    let mut client = cluster.new_client();
+    for i in 0..64 {
+        assert_eq!(
+            client.get_key_version(&support::key(i), u64::MAX).unwrap(),
+            Some(vec![42; 1024])
+        );
     }
-    let [os, quick] = reports.as_slice() else {
-        unreachable!()
-    };
-    assert_eq!(os.inserted_items, 0);
-    assert!(quick.inserted_items > 0);
-    assert_eq!(os.read_bytes, quick.read_bytes);
-    assert_eq!(os.read_operations, quick.read_operations);
+    // A damaged hint must not hold up restart or voluntary leader return.
+    cluster.transfer_leader(region, source);
+    cluster.stop_node(node);
+    std::fs::write(&path, b"{").unwrap();
+    cluster.start_node(node, |_, _| {});
+    let engine = cluster.get_kvengine(node);
+    must_wait(
+        || engine.cache_warmup_ready(),
+        5,
+        || "invalid hint held admission".to_owned(),
+    );
+    cluster.transfer_leader(region, target);
     cluster.stop();
 }

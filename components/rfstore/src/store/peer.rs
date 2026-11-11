@@ -4868,7 +4868,7 @@ impl Peer {
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
     pub(crate) fn execute_transfer_leader(
         &mut self,
-        _ctx: &mut RaftContext,
+        ctx: &mut RaftContext,
         msg: &eraftpb::Message,
     ) {
         let pending_snapshot =
@@ -4881,6 +4881,12 @@ impl Peer {
                 "from" => msg.get_from(),
                 "pending_snapshot" => pending_snapshot,
             );
+            return;
+        }
+
+        // Only delay the initial pre-transfer ACK. In particular, the applied
+        // pessimistic-lock fence ACK and normal Raft elections must still run.
+        if !ctx.global.engines.kv.cache_warmup_ready() {
             return;
         }
 

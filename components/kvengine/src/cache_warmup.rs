@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Explicit, local-only cache capture/replay for restart experiments. No
-//! startup hook or foreground sampling is installed. The experiment driver owns
-//! manifest persistence and leader transfers; normal Raft service never waits
-//! for replay.
+//! Local cache capture/replay across orderly store restarts. Startup replay
+//! delays only voluntary leader transfers, never Raft replication or elections.
 
 use std::{
     collections::HashSet,
+    fs,
+    io::Read,
     mem::size_of,
     sync::{Arc, atomic::Ordering, mpsc},
     thread,
@@ -40,6 +40,9 @@ use crate::{
 
 const MANIFEST_VERSION: u32 = 1;
 const MAX_RECORDS: usize = 16_384;
+const MANIFEST_FILE: &str = "cache-warmup.json";
+const MAX_MANIFEST_BYTES: u64 = 8 << 20;
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 // Includes capture's bounded hash sets and spare Vec capacity, not just the
 // serialized record. Capture never retains cached data payloads in the
 // manifest.
@@ -57,7 +60,7 @@ pub struct CaptureLimits {
     pub timeout: Duration,
 }
 
-/// Explicit resource bounds for one replay. No work is scheduled by default.
+/// Resource bounds for one replay.
 #[derive(Clone, Debug)]
 pub struct WarmupBudget {
     pub read_bytes: u64,
@@ -107,8 +110,8 @@ struct Record {
     decoded_len: usize,
 }
 
-/// Versioned, identity-only resident snapshot. Drivers must bound serialized
-/// input before deserialization (at most 8 MiB for this experimental format).
+/// Versioned, identity-only resident snapshot. Callers must bound serialized
+/// input before deserialization (at most 8 MiB).
 /// Replay independently validates record count, memory and all physical ranges.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CacheWarmupManifest {
@@ -133,6 +136,33 @@ pub struct WarmupReport {
     pub budget_exhausted: bool,
     pub timed_out: bool,
     pub worker_running: bool,
+    /// Expected data-block cache weight after filtering obsolete references.
+    pub planned_weight: u64,
+    /// Successfully published or already resident data-block cache weight.
+    pub warmed_weight: u64,
+}
+
+impl WarmupReport {
+    fn mostly_warmed(&self) -> bool {
+        self.planned_weight > 0
+            && self.warmed_weight >= self.planned_weight - self.planned_weight / 10
+    }
+}
+
+pub(crate) struct StartupWarmup {
+    started: Instant,
+    timeout: Duration,
+    report: Arc<Mutex<WarmupReport>>,
+}
+
+impl StartupWarmup {
+    fn ready(&self) -> bool {
+        if self.started.elapsed() >= self.timeout {
+            return true;
+        }
+        let report = self.report.lock();
+        !report.worker_running || report.mostly_warmed()
+    }
 }
 
 fn invalid(message: &str) -> table::Error {
@@ -140,6 +170,124 @@ fn invalid(message: &str) -> table::Error {
 }
 
 impl Engine {
+    /// Starts one background replay after store recovery. Missing or invalid
+    /// cache hints simply release leader-transfer admission.
+    pub fn start_cache_warmup(&self) {
+        if self.opts.for_restore || self.cache.warmup_capacity() == 0 {
+            return;
+        }
+        let state = StartupWarmup {
+            started: Instant::now(),
+            timeout: startup_timeout(),
+            report: Arc::new(Mutex::new(WarmupReport {
+                worker_running: true,
+                ..Default::default()
+            })),
+        };
+        if self.startup_cache_warmup.set(state).is_err() {
+            return;
+        }
+        let engine = self.clone();
+        let result = thread::Builder::new()
+            .name("cache-warmup".to_owned())
+            .spawn_wrapper(move || {
+                let result = engine.restore_cache_warmup();
+                if let Err(err) = result {
+                    engine.startup_cache_warmup.get().unwrap().report.lock().worker_running = false;
+                    warn!("skip startup cache warmup"; "engine" => engine.get_engine_id(), "error" => %err);
+                }
+            });
+        if let Err(err) = result {
+            self.startup_cache_warmup
+                .get()
+                .unwrap()
+                .report
+                .lock()
+                .worker_running = false;
+            warn!("start cache warmup failed"; "error" => %err);
+        }
+    }
+
+    /// Whether startup replay permits voluntary leader transfer. This check
+    /// never waits for disk IO, including an outstanding timed-out read.
+    pub fn cache_warmup_ready(&self) -> bool {
+        self.startup_cache_warmup
+            .get()
+            .is_none_or(StartupWarmup::ready)
+    }
+
+    fn restore_cache_warmup(&self) -> anyhow::Result<()> {
+        let path = self.opts.local_dirs[0].join(MANIFEST_FILE);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.startup_cache_warmup
+                    .get()
+                    .unwrap()
+                    .report
+                    .lock()
+                    .worker_running = false;
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        // Consume the hint once; a crash during this startup must not replay an
+        // old working set on every later restart.
+        fs::remove_file(&path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+            "oversized warmup manifest"
+        );
+        let manifest = serde_json::from_slice(&bytes)?;
+        drop(bytes);
+        let report = self.replay_cache_warmup_inner(
+            manifest,
+            WarmupMode::QuickCache,
+            WarmupBudget {
+                read_bytes: 256 << 20,
+                read_operations: 1_000_000,
+                memory_bytes: 64 << 20,
+                cache_bytes: self.cache.warmup_capacity().min(256 << 20),
+                bytes_per_second: 32 << 20,
+                timeout: self.startup_cache_warmup.get().unwrap().timeout,
+            },
+            true,
+        )?;
+        info!("startup cache warmup finished"; "engine" => self.get_engine_id(), "report" => ?report);
+        Ok(())
+    }
+
+    pub(crate) fn save_cache_warmup(&self) -> anyhow::Result<()> {
+        // Only running stores persist hints, not restore/compaction engines.
+        if self.startup_cache_warmup.get().is_none() {
+            return Ok(());
+        }
+        let shards: Vec<_> = self.shards.pin().keys().take(1024).copied().collect();
+        let manifest = self.capture_cache_warmup(
+            &shards,
+            &CaptureLimits {
+                shards: 1024,
+                tables: 65_536,
+                index_entries: 1_000_000,
+                manifest_bytes: MAX_RECORDS * CAPTURE_BYTES_PER_RECORD,
+                timeout: Duration::from_secs(1),
+            },
+        )?;
+        let bytes = serde_json::to_vec(&manifest)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+            "oversized warmup manifest"
+        );
+        let path = self.opts.local_dirs[0].join(MANIFEST_FILE);
+        let temporary = path.with_extension("tmp");
+        fs::write(&temporary, bytes)?;
+        fs::rename(temporary, path)?;
+        info!("saved restart cache warmup"; "engine" => self.get_engine_id(), "capture" => ?manifest.capture);
+        Ok(())
+    }
+
     /// Captures resident current-version WRITE_CF L1+ blocks from an explicit
     /// bounded cohort, without disk reads or foreground cache-access
     /// accounting.
@@ -258,6 +406,16 @@ impl Engine {
         mode: WarmupMode,
         budget: WarmupBudget,
     ) -> table::Result<WarmupReport> {
+        self.replay_cache_warmup_inner(manifest, mode, budget, false)
+    }
+
+    fn replay_cache_warmup_inner(
+        &self,
+        mut manifest: CacheWarmupManifest,
+        mode: WarmupMode,
+        budget: WarmupBudget,
+        startup: bool,
+    ) -> table::Result<WarmupReport> {
         let manifest_memory =
             manifest.records.capacity() * size_of::<Record>() + size_of::<CacheWarmupManifest>();
         if manifest.version != MANIFEST_VERSION
@@ -274,7 +432,7 @@ impl Engine {
             || budget.bytes_per_second == 0
             || budget.bytes_per_second > 256 << 20
             || budget.timeout.is_zero()
-            || budget.timeout > Duration::from_secs(60)
+            || budget.timeout > STARTUP_TIMEOUT
         {
             return Err(invalid("invalid warmup manifest or budget"));
         }
@@ -288,11 +446,18 @@ impl Engine {
         }
         let slot = WorkerSlot(self.core.clone());
         let timeout = budget.timeout;
-        let started = Instant::now();
-        let report = Arc::new(Mutex::new(WarmupReport {
-            worker_running: true,
-            ..Default::default()
-        }));
+        let (started, report) = if startup {
+            let state = self.startup_cache_warmup.get().unwrap();
+            (state.started, state.report.clone())
+        } else {
+            (
+                Instant::now(),
+                Arc::new(Mutex::new(WarmupReport {
+                    worker_running: true,
+                    ..Default::default()
+                })),
+            )
+        };
         let mut replay = Replay {
             engine: self.clone(),
             budget,
@@ -301,28 +466,54 @@ impl Engine {
             report: report.clone(),
             manifest_memory,
             selected_weight: 0,
+            stop_at_majority: startup,
         };
         let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("cache-warmup".to_owned())
-            .spawn_wrapper(move || {
-                replay.run(&manifest);
-                // Release the plan before making another worker admissible.
-                drop(manifest);
-                drop(slot);
-                replay.report.lock().worker_running = false;
-                let _ = tx.send(());
-            })
-            .map_err(|err| invalid(&err.to_string()))?;
-        if rx
-            .recv_timeout(timeout.saturating_sub(started.elapsed()))
-            .is_err()
-        {
-            report.lock().timed_out = true;
+        let worker = move || {
+            if startup {
+                // Compute the denominator from live references, without IO.
+                manifest
+                    .records
+                    .retain(|record| replay.resolve(&record.source).is_some());
+                replay.report.lock().planned_weight = manifest
+                    .records
+                    .iter()
+                    .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
+                    .fold(0, u64::saturating_add);
+            }
+            replay.run(&manifest);
+            // Release the plan before making another worker admissible.
+            drop(manifest);
+            drop(slot);
+            replay.report.lock().worker_running = false;
+            let _ = tx.send(());
+        };
+        if startup {
+            // Already on the startup worker. Transfer admission observes the
+            // shared progress/deadline without waiting for this call to return.
+            worker();
+        } else {
+            thread::Builder::new()
+                .name("cache-warmup".to_owned())
+                .spawn_wrapper(worker)
+                .map_err(|err| invalid(&err.to_string()))?;
+            if rx
+                .recv_timeout(timeout.saturating_sub(started.elapsed()))
+                .is_err()
+            {
+                report.lock().timed_out = true;
+            }
         }
         let result = report.lock().clone();
         Ok(result)
     }
+}
+
+fn startup_timeout() -> Duration {
+    fail::fail_point!("cache_warmup_startup_timeout", |ms| {
+        Duration::from_millis(ms.unwrap().parse().unwrap())
+    });
+    STARTUP_TIMEOUT
 }
 
 struct WorkerSlot(Arc<EngineCore>);
@@ -340,12 +531,14 @@ struct Replay {
     report: Arc<Mutex<WarmupReport>>,
     manifest_memory: usize,
     selected_weight: u64,
+    stop_at_majority: bool,
 }
 
 impl Replay {
     fn stopped(&self) -> bool {
         self.engine.shutting_down.load(Ordering::Acquire)
             || self.started.elapsed() >= self.budget.timeout
+            || (self.stop_at_majority && self.report.lock().mostly_warmed())
     }
 
     fn resolve(&self, source: &Source) -> Option<SsTable> {
@@ -548,6 +741,9 @@ impl Replay {
         if matches!(self.mode, WarmupMode::QuickCache) {
             let block = table.warmup_decode_block(raw, key, offset, record.decoded_len)?;
             self.publish(&record.source, key, CacheItem::Block(block));
+            if self.engine.cache.peek_warmup(&key).is_some() {
+                self.report.lock().warmed_weight += weight;
+            }
         }
         self.report.lock().completed_blocks += 1;
         Ok(())

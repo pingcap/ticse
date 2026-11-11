@@ -15,24 +15,13 @@
 use std::time::Duration;
 
 use api_version::ApiV2;
-use kvengine::cache_warmup::{CacheWarmupManifest, CaptureLimits, WarmupBudget};
+use kvengine::cache_warmup::{CacheWarmupManifest, CaptureLimits};
 use test_cloud_server::{MajorCompactionTarget, ServerCluster, must_wait};
 
 pub fn key(i: usize) -> Vec<u8> {
     let mut key = ApiV2::get_keyspace_prefix_by_id(42);
     key.extend_from_slice(format!("key{i:06}").as_bytes());
     key
-}
-
-pub fn budget() -> WarmupBudget {
-    WarmupBudget {
-        read_bytes: 16 << 20,
-        read_operations: 4096,
-        memory_bytes: 16 << 20,
-        cache_bytes: 16 << 20,
-        bytes_per_second: 64 << 20,
-        timeout: Duration::from_secs(2),
-    }
 }
 
 pub fn setup(nodes: Vec<u16>) -> (ServerCluster, u16, u64, CacheWarmupManifest) {

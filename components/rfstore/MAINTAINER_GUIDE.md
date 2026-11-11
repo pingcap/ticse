@@ -363,6 +363,12 @@ Store initialization.
 - `RaftBatchSystem::spawn` wires workers, PD scheduler, and transports.
 - It loads existing peers by scanning rfengine region states.
 - Tombstone peers are cleared on restart to avoid resurrecting stale peers.
+- After peer recovery, kvengine starts background cache warmup from the previous
+  orderly shutdown's local manifest. Only the initial target-side pre-transfer
+  ACK waits: it is admitted at 90% warmed cache weight, replay completion or a
+  five-minute deadline. Existing transfer retries resume the operation. This
+  does not delay elections, replication, or the applied pessimistic-lock fence
+  ACK; missing/invalid manifests immediately release admission.
 
 `StoreMeta` is the shared metadata cache.
 - `RegionMap` indexes regions by id and by end key.
