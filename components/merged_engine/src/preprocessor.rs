@@ -294,8 +294,10 @@ impl<'a> RecoverTxnFileLocksContext<'a> {
         PreprocessContext {
             store_id: self.store_id,
             raft: self.raft,
-            raft_wb: &mut self.raft_wb,
-            remove_dependents: &mut self.remove_dependents,
+            writes: rfstore::store::PreprocessWrites::offline(
+                &mut self.raft_wb,
+                &mut self.remove_dependents,
+            ),
             apply_msgs: &mut self.apply_msgs,
             cfg: &self.cfg,
             destroying: &mut self.destroying,

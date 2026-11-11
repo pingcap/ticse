@@ -661,7 +661,8 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    self.propose_raft_command(cmd.request, cmd.callback, None);
+                    let inline_mvcc = cmd.is_inline_mvcc();
+                    self.propose_raft_command_impl(cmd.request, cmd.callback, None, inline_mvcc);
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),
@@ -2104,6 +2105,16 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
+        self.propose_raft_command_impl(msg, cb, store_meta, false);
+    }
+
+    fn propose_raft_command_impl(
+        &mut self,
+        msg: RaftCmdRequest,
+        cb: Callback,
+        store_meta: Option<&mut StoreMeta>,
+        inline_mvcc: bool,
+    ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
             return;
@@ -2168,7 +2179,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, cb, msg, resp);
+        self.fsm.peer.propose(self.ctx, cb, msg, resp, inline_mvcc);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
@@ -3465,14 +3476,18 @@ impl<'a> PeerMsgHandler<'a> {
                     if self.ctx.cfg.enable_kv_engine_meta_diff {
                         write_engine_meta_diff(
                             &self.ctx.global.engines.raft,
-                            &mut self.ctx.raft_wb,
+                            self.ctx.persist.unclassified_writes(),
                             peer_id,
                             &shard_meta,
                             None,
                             self.ctx.cfg.kv_engine_meta_diff_rewrite_percent,
                         );
                     } else {
-                        write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
+                        write_engine_meta(
+                            self.ctx.persist.unclassified_writes(),
+                            peer_id,
+                            &shard_meta,
+                        );
                     }
                     self.peer.mut_store().shard_meta = Some(shard_meta);
                     persisted_log_idx = to_truncate_idx;
@@ -3498,13 +3513,13 @@ impl<'a> PeerMsgHandler<'a> {
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
-            let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
+            let mut raft_wb = std::mem::take(self.ctx.persist.unclassified_writes());
             self.peer.mut_store().truncate_raft_log(
                 &mut raft_wb,
                 to_truncate_idx,
                 to_truncate_term,
             );
-            let _ = std::mem::replace(&mut self.ctx.raft_wb, raft_wb);
+            let _ = std::mem::replace(self.ctx.persist.unclassified_writes(), raft_wb);
             info!(
                 "{} truncate raft logs to {}, term {}",
                 self.peer.tag(),
@@ -3635,7 +3650,7 @@ impl<'a> PeerMsgHandler<'a> {
                 rfengine::raft_state_key(version),
                 rfengine::region_state_key(version),
             ] {
-                self.ctx.raft_wb.set_state_bytes(
+                self.ctx.persist.unclassified_writes().set_state_bytes(
                     peer_id,
                     region_id,
                     keyspace_id,

@@ -3077,6 +3077,17 @@ impl TikvConfig {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        if self
+            .storage
+            .flow_control
+            .tenant_aware_raft_io_rate_control_enabled
+            && !self.raft_store.io_worker_batch_shadow
+        {
+            return Err(
+                "storage.flow-control.tenant-aware-raft-io-rate-control-enabled requires raftstore.io-worker-batch-shadow"
+                    .into(),
+            );
+        }
         if self.readpool.unified.keyspace_fairness.enabled
             && !self.storage.use_separated_scheduler_pool
         {
@@ -5282,6 +5293,24 @@ mod tests {
         cfg.storage.block_cache.capacity = Some(ReadableSize(system * 3 / 4));
         cfg.validate().unwrap();
         assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(system));
+    }
+
+    #[test]
+    fn test_tenant_raft_io_feedback_requires_batch_observer() {
+        let mut cfg = TikvConfig::default();
+        cfg.storage
+            .flow_control
+            .tenant_aware_raft_io_rate_control_enabled = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("requires raftstore.io-worker-batch-shadow"),
+            "{}",
+            err
+        );
+
+        cfg.raft_store.io_worker_batch_shadow = true;
+        cfg.raft_store.io_worker_keyspace_fairness = true;
+        cfg.validate().unwrap();
     }
 
     #[test]

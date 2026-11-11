@@ -506,6 +506,11 @@ Key design points.
 - The min speed is clamped to `CLOUD_MIN_THROTTLE_SPEED`.
 - Flow control is enabled via storage config.
 
+Tenant-aware Store control binds a lightweight local WAL observer after Storage
+creation and before serving requests. It retains no engine resources and cannot
+be replaced online. Its feedback affects managed or shadow policy only; legacy
+StoreLimiter rates and the WAL writer's safety checks retain their own authority.
+
 ### Resource controller
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.
@@ -610,6 +615,8 @@ Key stages.
 2. Convert `WriteData` into a custom raft log request.
 3. Build request header and set flags (one_pc, stale read, etc).
 4. Send to rfstore with a callback that completes the WriteRes stream.
+   Only ordinary inline MVCC encoding grants Raft IO reorder permission.
+   The generic command path, file-backed transactions, and flashback stay ordered.
 5. Update metrics based on result and duration.
 
 Why a stream.

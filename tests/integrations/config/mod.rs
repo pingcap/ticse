@@ -270,7 +270,7 @@ fn test_serde_custom_tikv_config() {
         ia_kv_size_discount: 0.5,
         enable_kv_engine_meta_diff: false,
         kv_engine_meta_diff_rewrite_percent: 20,
-        raft_worker_max_batch_size: ReadableSize::mb(1),
+        raft_worker_max_batch_size: ReadableSize::kb(512),
         io_worker_min_write_duration: ReadableDuration::millis(1),
         skip_storage_size_metrics_threshold: ReadableSize::mb(50),
         ..Default::default()
@@ -692,6 +692,13 @@ fn test_serde_custom_tikv_config() {
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,
+            tenant_aware_mode: "legacy".to_owned(),
+            tenant_aware_burst_window: ReadableDuration::millis(20),
+            tenant_aware_wal_rate_control_enabled: false,
+            tenant_aware_raft_io_rate_control_enabled: false,
+            tenant_aware_raft_io_high_jitter_multiplier: 3.0,
+            tenant_aware_raft_io_min_anchor_rate_ratio: 0.70,
+            tenant_aware_metrics_keyspaces: Vec::new(),
             l0_files_threshold: 10,
             memtables_threshold: 10,
             soft_pending_compaction_bytes_limit: ReadableSize(1),

@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryFrom, path::Path, time::Duration};
+use std::{collections::HashSet, convert::TryFrom, path::Path, time::Duration};
 
 use batch_system::Config as BatchSystemConfig;
 use fail::fail_point;
@@ -700,6 +700,20 @@ pub struct Config {
     /// efficiency.
     pub raft_worker_max_batch_size: ReadableSize,
 
+    /// Schedule independently persistable Raft IO work fairly by keyspace.
+    /// This startup-only feature preserves the original FIFO path when off.
+    #[online_config(skip)]
+    pub io_worker_keyspace_fairness: bool,
+
+    /// Keyspaces for Raft IO unit latency metrics on the fair IO path.
+    /// An empty startup-only allowlist disables these metrics.
+    #[online_config(skip)]
+    pub io_worker_metrics_keyspaces: Vec<u32>,
+
+    /// Observe physical Raft IO batches and evaluate local pressure in shadow.
+    #[online_config(skip)]
+    pub io_worker_batch_shadow: bool,
+
     /// The minimum duration for IO worker to write data (ms).
     /// Used to avoid too frequent writes and reduce write amplification in
     /// next-gen engine.
@@ -899,7 +913,10 @@ impl Default for Config {
             // The aux worker's max CPU utilization is lower because it must sync with main
             // worker.
             aux_worker_max_util: 60,
-            raft_worker_max_batch_size: ReadableSize::mb(1),
+            raft_worker_max_batch_size: ReadableSize::kb(512),
+            io_worker_keyspace_fairness: false,
+            io_worker_metrics_keyspaces: Vec::new(),
+            io_worker_batch_shadow: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,
@@ -1180,6 +1197,30 @@ impl Config {
                 max_leader_missing,
                 abnormal_leader_missing
             ));
+        }
+
+        if self.io_worker_batch_shadow && !self.io_worker_keyspace_fairness {
+            return Err(box_err!(
+                "io-worker-batch-shadow requires io-worker-keyspace-fairness"
+            ));
+        }
+        if !self.io_worker_metrics_keyspaces.is_empty() {
+            if !self.io_worker_keyspace_fairness {
+                return Err(box_err!(
+                    "io-worker-metrics-keyspaces requires io-worker-keyspace-fairness"
+                ));
+            }
+            let mut keyspaces = HashSet::new();
+            if self.io_worker_metrics_keyspaces.len() > 128
+                || !self
+                    .io_worker_metrics_keyspaces
+                    .iter()
+                    .all(|id| keyspaces.insert(*id))
+            {
+                return Err(box_err!(
+                    "io-worker-metrics-keyspaces must contain at most 128 unique IDs"
+                ));
+            }
         }
 
         if self.io_worker_min_write_duration.as_millis() > 1000 {
@@ -1465,6 +1506,74 @@ mod tests {
     }
 
     #[test]
+    fn test_io_worker_keyspace_fairness_is_startup_only_and_defaults_to_disabled() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.io_worker_keyspace_fairness);
+
+        let cfg: Config = toml::from_str("io-worker-keyspace-fairness = true").unwrap();
+        assert!(cfg.io_worker_keyspace_fairness);
+        let serialized = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert!(decoded.io_worker_keyspace_fairness);
+        assert_eq!(
+            cfg.typed().get("io_worker_keyspace_fairness"),
+            Some(&online_config::ConfigValue::Skip)
+        );
+        assert!(
+            !default_cfg
+                .diff(&cfg)
+                .contains_key("io_worker_keyspace_fairness")
+        );
+    }
+
+    #[test]
+    fn test_io_worker_metrics_keyspaces_bound_startup_labels() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.io_worker_metrics_keyspaces.is_empty());
+        let mut cfg: Config = toml::from_str(
+            "io-worker-keyspace-fairness = true\nio-worker-metrics-keyspaces = [0, 4294967295]",
+        )
+        .unwrap();
+        assert_eq!(cfg.io_worker_metrics_keyspaces, [0, u32::MAX]);
+        assert_eq!(
+            cfg.typed().get("io_worker_metrics_keyspaces"),
+            Some(&online_config::ConfigValue::Skip)
+        );
+        assert!(
+            !default_cfg
+                .diff(&cfg)
+                .contains_key("io_worker_metrics_keyspaces")
+        );
+        let validate = |cfg: &mut Config| {
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+        };
+        validate(&mut cfg).unwrap();
+
+        cfg.io_worker_keyspace_fairness = false;
+        assert!(
+            validate(&mut cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("requires io-worker-keyspace-fairness")
+        );
+        cfg.io_worker_keyspace_fairness = true;
+        for keyspaces in [vec![1, 1], (0..129).collect()] {
+            cfg.io_worker_metrics_keyspaces = keyspaces;
+            assert!(
+                validate(&mut cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("at most 128 unique IDs")
+            );
+        }
+    }
+
+    #[test]
     fn test_removed_idle_worker_config_keys_are_ignored() {
         let cfg: Config =
             toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
@@ -1494,6 +1603,7 @@ mod tests {
     fn test_raft_batch_size_limits() {
         let mut cfg = Config::new();
         assert_eq!(cfg.raft_entry_max_size, ReadableSize::mb(16));
+        assert_eq!(cfg.raft_worker_max_batch_size, ReadableSize::kb(512));
         cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
         cfg.validate(
             ReadableSize::mb(96),

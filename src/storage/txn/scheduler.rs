@@ -107,7 +107,10 @@ use crate::{
                 WriteResult, WriteResultLockInfo, txn_file,
                 txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
-            flow_controller::{FlowControlHelper, FlowController},
+            flow_controller::{
+                FlowControlHelper, FlowController,
+                tenant::{RaftIoControlUpdate, TenantStoreLimiter, TenantWaitError},
+            },
             latch::Lock,
             region_latch::{GlobalLatches, WakeupTask},
             sched_pool::{SchedPool, tls_collect_query, tls_collect_scan_details},
@@ -245,9 +248,9 @@ struct TaskContext {
     write_bytes: usize,
     keyspace_id: u32,
     tag: CommandKind,
-    // How long it waits on latches.
-    // latch_timer: Option<Instant>,
+    // End the request's latch wait at acquisition or the first early error.
     latch_timer: Instant,
+    latch_wait_recorded: bool,
     // Total duration of a command.
     _cmd_timer: CmdTimer,
 }
@@ -286,6 +289,7 @@ impl TaskContext {
             keyspace_id,
             tag,
             latch_timer: Instant::now(),
+            latch_wait_recorded: false,
             _cmd_timer: CmdTimer {
                 tag,
                 begin: Instant::now(),
@@ -294,9 +298,28 @@ impl TaskContext {
     }
 
     fn on_schedule(&mut self) {
+        let elapsed = self.latch_timer.saturating_elapsed();
         SCHED_LATCH_HISTOGRAM_VEC
             .get(self.tag)
-            .observe(self.latch_timer.saturating_elapsed_secs());
+            .observe(duration_to_sec(elapsed));
+        self.record_latch_wait(elapsed);
+    }
+
+    // An early response can leave this context queued until the latch is
+    // released. Do not charge that post-response wait again on wakeup.
+    fn record_latch_wait(&mut self, elapsed: Duration) {
+        if self.latch_wait_recorded {
+            return;
+        }
+        self.latch_wait_recorded = true;
+        if let Some(task) = &self.task {
+            GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
+                tracker.metrics.latch_wait_nanos = tracker
+                    .metrics
+                    .latch_wait_nanos
+                    .saturating_add(elapsed.as_nanos() as u64);
+            });
+        }
     }
 
     // Try to own this TaskContext by setting `owned` from false to true.
@@ -376,6 +399,7 @@ struct SchedulerInner<L: LockManager> {
     running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
 
     flow_controller: Arc<FlowController>,
+    tenant_store_limiter: Option<Arc<TenantStoreLimiter>>,
 
     lock_mgr: L,
 
@@ -510,9 +534,13 @@ impl<L: LockManager> SchedulerInner<L> {
     /// If it has been finished, then it is not in the slot.
     /// In both cases, cb should be None. Otherwise, cb should be some.
     fn try_own_and_take_cb(&self, cid: u64) -> Option<SchedulerTaskCallback> {
-        self.get_task_slot(cid)
-            .get_mut(&cid)
-            .and_then(|tctx| if tctx.try_own() { tctx.cb.take() } else { None })
+        self.get_task_slot(cid).get_mut(&cid).and_then(|tctx| {
+            if !tctx.try_own() {
+                return None;
+            }
+            tctx.record_latch_wait(tctx.latch_timer.saturating_elapsed());
+            tctx.cb.take()
+        })
     }
 
     fn take_task_cb(&self, cid: u64) -> Option<SchedulerTaskCallback> {
@@ -669,6 +697,48 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let sched_pending_write_threshold = config.scheduler_pending_write_threshold.0 as usize;
         let sched_pending_write_threshold_per_keyspace =
             per_keyspace_pending_write_threshold(sched_pending_write_threshold);
+        let concrete_engine = engine.get_kvengine();
+        let tenant_store_limiter = match flow_controller.as_ref() {
+            FlowController::Cloud(store) if store.enabled() => {
+                let controller = TenantStoreLimiter::new(
+                    store.clone(),
+                    &config.flow_control.tenant_aware_mode,
+                    config.flow_control.tenant_aware_burst_window.0,
+                    sched_pending_write_threshold,
+                    &config.flow_control.tenant_aware_metrics_keyspaces,
+                );
+                controller
+                    .update_config(
+                        None,
+                        None,
+                        Some(RaftIoControlUpdate {
+                            enabled: Some(
+                                config
+                                    .flow_control
+                                    .tenant_aware_raft_io_rate_control_enabled,
+                            ),
+                            high_jitter_multiplier: Some(
+                                config
+                                    .flow_control
+                                    .tenant_aware_raft_io_high_jitter_multiplier,
+                            ),
+                            min_anchor_rate_ratio: Some(
+                                config
+                                    .flow_control
+                                    .tenant_aware_raft_io_min_anchor_rate_ratio,
+                            ),
+                        }),
+                    )
+                    .expect("validated tenant policy configuration");
+                if controller.needs_pressure_refresh() {
+                    if let Some(engine) = concrete_engine.as_ref() {
+                        engine.refresh_store_memtable_pressure();
+                    }
+                }
+                Some(controller)
+            }
+            _ => None,
+        };
         let async_resolve_lock_batch_interval_us = Arc::new(AtomicU64::new(duration_to_micros(
             config.scheduler_async_resolve_lock_batch_interval.0,
         )));
@@ -677,7 +747,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let inner = Arc::new(SchedulerInner {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
-            engine: engine.get_kvengine(),
+            engine: concrete_engine,
             running_write_bytes: AtomicUsize::new(0).into(),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
@@ -697,6 +767,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             in_memory_peer_size_limit: dynamic_configs.in_memory_peer_size_limit,
             in_memory_instance_size_limit: dynamic_configs.in_memory_instance_size_limit,
             flow_controller,
+            tenant_store_limiter,
             resource_tag_factory,
             lock_wait_queues,
             quota_limiter,
@@ -716,7 +787,107 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             _engine: PhantomData,
         };
         scheduler.spawn_async_batch_resolve_loop(batch_resolve_worker);
+        scheduler.spawn_tenant_store_limiter_loop();
         scheduler
+    }
+
+    fn spawn_tenant_store_limiter_loop(&self) {
+        let Some(controller) = self.inner.tenant_store_limiter.as_ref() else {
+            return;
+        };
+        let controller = Arc::downgrade(controller);
+        let engine = self.inner.engine.clone();
+        self.inner.spawn_background(async move {
+            let mut next_refresh = std::time::Instant::now();
+            while let Some(controller) = controller.upgrade() {
+                if controller.needs_pressure_refresh() && std::time::Instant::now() >= next_refresh
+                {
+                    if let Some(engine) = engine.as_ref() {
+                        engine.refresh_store_memtable_pressure();
+                    }
+                    next_refresh = std::time::Instant::now() + Duration::from_secs(1);
+                }
+                controller.tick();
+                // Debt repayment needs finer wakeups than the 100 ms policy
+                // interval; the controller also wakes on newly queued work.
+                controller.wait_for_tick().await;
+            }
+        });
+    }
+
+    /// Returns the requested Store-limiter mode for this scheduler instance.
+    pub fn tenant_store_limiter_mode(&self) -> &'static str {
+        self.inner
+            .tenant_store_limiter
+            .as_ref()
+            .map_or("legacy", |controller| controller.mode())
+    }
+
+    /// Binds the local Store's WAL observation before serving requests.
+    /// Rebinding is rejected. Schedulers without an enabled StoreLimiter keep
+    /// no source and preserve their existing flow-control behavior.
+    pub fn bind_store_wal_pressure_source(
+        &self,
+        source: rfengine::WalPressureObserver,
+    ) -> Result<(), String> {
+        match self.inner.tenant_store_limiter.as_ref() {
+            Some(controller) => controller.bind_wal_pressure_source(source),
+            None => Ok(()),
+        }
+    }
+
+    /// Binds the local Raft IO observer before the IO worker starts.
+    pub fn bind_store_raft_io_batch_source(&self, source: Arc<rfengine::RaftIoBatchObserver>) {
+        if let Some(controller) = self.inner.tenant_store_limiter.as_ref() {
+            controller.bind_raft_io_batch_source(source);
+        }
+    }
+
+    /// Changes the tenant-aware policy without replacing the request ledger.
+    /// The controller drains existing accounting before switching enforcement.
+    pub fn set_tenant_store_limiter_mode(&self, mode: &str) -> Result<(), String> {
+        self.update_tenant_store_limiter_config(Some(mode), None, None)
+    }
+
+    /// Returns this scheduler's effective bucket window, if it has a
+    /// controller.
+    #[cfg(test)]
+    pub fn tenant_store_limiter_burst_window(&self) -> Option<Duration> {
+        self.inner
+            .tenant_store_limiter
+            .as_ref()
+            .map(|controller| controller.burst_window())
+    }
+
+    /// Applies tenant Store limiting options together. Raft IO rate control
+    /// requires the local batch observer to be bound before an online enable.
+    pub fn update_tenant_store_limiter_config(
+        &self,
+        mode: Option<&str>,
+        burst: Option<Duration>,
+        raft_io: Option<RaftIoControlUpdate>,
+    ) -> Result<(), String> {
+        if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
+        {
+            return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
+        }
+        let enabling_raft_io = raft_io.is_some_and(|update| update.enabled == Some(true));
+        let Some(controller) = self.inner.tenant_store_limiter.as_ref() else {
+            return if mode.is_none_or(|value| value == "legacy") && !enabling_raft_io {
+                Ok(())
+            } else {
+                Err("tenant-aware Store limiting requires an enabled StoreLimiter".to_owned())
+            };
+        };
+        if enabling_raft_io && !controller.has_raft_io_batch_source() {
+            return Err("Raft IO rate control requires a local batch observer".to_owned());
+        }
+        if mode.is_some_and(|value| value != "legacy") {
+            if let Some(engine) = self.inner.engine.as_ref() {
+                engine.refresh_store_memtable_pressure();
+            }
+        }
+        controller.update_config(mode, burst, raft_io)
     }
 
     pub fn dump_wait_for_entries(
@@ -1210,7 +1381,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task_error(cid, &err);
 
-        let tctx = self.inner.dequeue_task_context(cid);
+        let mut tctx = self.inner.dequeue_task_context(cid);
+        tctx.record_latch_wait(tctx.latch_timer.saturating_elapsed());
         let tracker = tctx.task.as_ref().map(|t| t.tracker);
         txn_debug!(
             trace_event::types::Category::ReqResp,
@@ -1702,9 +1874,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let cmd = task.cmd;
         let pr = command_process_read!(cmd, snapshot, statistics)
             .unwrap_or_else(|e| ProcessResult::Failed { err: e.into() });
+        let elapsed = begin_instant.saturating_elapsed();
         SCHED_PROCESSING_READ_HISTOGRAM_STATIC
             .get(tag)
-            .observe(begin_instant.saturating_elapsed_secs());
+            .observe(duration_to_sec(elapsed));
+        GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
+            tracker.metrics.scheduler_process_nanos = tracker
+                .metrics
+                .scheduler_process_nanos
+                .saturating_add(elapsed.as_nanos() as u64);
+        });
         self.on_read_finished(task.cid, pr, tag);
     }
 
@@ -1715,6 +1894,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         fail_point!("txn_before_process_write");
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
+        let snap_keyspace_id = snap.as_ref().map(|snap| snap.get_keyspace_id());
         tikv_util::set_current_region(region_id);
         let quota_limiter = self.inner.quota_limiter.clone();
         let mut quota_sample = quota_limiter
@@ -1746,9 +1926,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let begin_instant = Instant::now();
             let res = command_process_write!(task.cmd, snapshot, context, quota_sample)
                 .map_err(StorageError::from);
+            let elapsed = begin_instant.saturating_elapsed();
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
-                .observe(begin_instant.saturating_elapsed_secs());
+                .observe(duration_to_sec(elapsed));
+            GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+                tracker.metrics.scheduler_process_nanos = tracker
+                    .metrics
+                    .scheduler_process_nanos
+                    .saturating_add(elapsed.as_nanos() as u64);
+            });
             res
         };
 
@@ -1926,52 +2113,42 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             _ => (),
         }
 
-        let flow_control = FlowControlHelper::new(
+        let mut flow_control = FlowControlHelper::new(
             region_id,
             write_size,
             self.inner.flow_controller.clone(),
             region_limiter,
+        )
+        .with_tenant_limiter(
+            snap_keyspace_id.unwrap_or_else(|| ctx.get_keyspace_id()),
+            self.inner.tenant_store_limiter.clone(),
         );
-        if flow_control.enabled() {
-            if flow_control.is_unlimited() {
-                // no need to delay if unthrottled, just call consume to record write flow
-                let _ = flow_control.consume();
-            } else {
-                let start = Instant::now_coarse();
-
-                // Note: cloud storage engine remove the `control_mutex`.
-                let consume_delay = flow_control.consume();
-
-                let deadline_delay = deadline.inner().saturating_duration_since(start);
-                let deadline_exceeded = consume_delay >= deadline_delay;
-                if deadline_exceeded {
-                    flow_control.unconsume();
+        let throttle_started = Instant::now();
+        let acquired = flow_control.acquire(deadline.inner()).await;
+        let waited = match &acquired {
+            Ok(waited) => *waited,
+            Err(_) => throttle_started.saturating_elapsed(),
+        };
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            tracker.metrics.scheduler_throttle_nanos = tracker
+                .metrics
+                .scheduler_throttle_nanos
+                .saturating_add(waited.as_nanos() as u64);
+        });
+        match acquired {
+            Ok(waited) => {
+                if !waited.is_zero() {
+                    SCHED_THROTTLE_TIME.observe(duration_to_sec(waited));
                 }
-
-                // Always sleep even if it must exceed deadline.
-                let delay = consume_delay.min(deadline_delay);
-                let after_delay = if delay > Duration::ZERO {
-                    GLOBAL_TIMER_HANDLE
-                        .delay(std::time::Instant::now() + delay)
-                        .compat()
-                        .await
-                        .unwrap();
-                    let after_delay = Instant::now_coarse();
-                    SCHED_THROTTLE_TIME.observe(duration_to_sec(
-                        after_delay.saturating_duration_since(start),
-                    ));
-                    after_delay
-                } else {
-                    start
-                };
-
-                if deadline_exceeded || after_delay >= deadline.inner() {
-                    scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
-                    if !deadline_exceeded {
-                        flow_control.unconsume();
-                    }
-                    return;
-                }
+            }
+            Err(TenantWaitError::Deadline) => {
+                scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
+                return;
+            }
+            Err(TenantWaitError::Full) => {
+                SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
+                scheduler.finish_with_err(cid, StorageErrorInner::SchedTooBusy);
+                return;
             }
         }
 
@@ -2051,6 +2228,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             });
 
+            flow_control.mark_submitted();
             let new_res = unsafe {
                 with_tls_engine(|e: &mut E| {
                     tikv_util::set_current_region(region_id);
@@ -2140,14 +2318,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         .get(tag)
                         .observe(rows as f64);
 
-                    if !ok {
-                        // Only consume the quota when write succeeds, otherwise failed write
-                        // requests may exhaust the quota and other write requests would be in long
-                        // delay.
-                        if flow_control.enabled() {
-                            flow_control.unconsume();
-                        }
-                    }
+                    flow_control.finish(ok);
                     return;
                 }
             }
@@ -2576,13 +2747,17 @@ mod tests {
     use futures_executor::block_on;
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
-    use tikv_util::{config::ReadableSize, future::paired_future_callback};
+    use tikv_util::{
+        config::{ReadableDuration, ReadableSize},
+        future::paired_future_callback,
+    };
+    use tracker::{RequestInfo, Tracker};
     use txn_types::{Key, PessimisticLock, TimeStamp};
 
     use super::*;
     use crate::{
         config::UnifiedReadPoolConfig,
-        read_pool::build_tokio_pool,
+        read_pool::{ReadPool, build_tokio_pool},
         storage::{
             RocksEngine, TestEngineBuilder, TxnStatus,
             kv::{Error as KvError, ErrorInner as KvErrorInner},
@@ -2601,8 +2776,196 @@ mod tests {
         fn report_write_stats(&self, _write_stats: WriteStats) {}
     }
 
+    struct TestRequestTracker {
+        token: TrackerToken,
+        previous: TrackerToken,
+    }
+
+    impl TestRequestTracker {
+        fn new() -> Self {
+            let token = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::default()));
+            let previous = get_tls_tracker_token();
+            set_tls_tracker_token(token);
+            Self { token, previous }
+        }
+
+        fn write_detail(&self) -> kvproto::kvrpcpb::WriteDetail {
+            GLOBAL_TRACKERS
+                .with_tracker(self.token, |tracker| {
+                    let mut detail = kvproto::kvrpcpb::WriteDetail::default();
+                    tracker.write_write_detail(&mut detail);
+                    detail
+                })
+                .unwrap()
+        }
+    }
+
+    impl Drop for TestRequestTracker {
+        fn drop(&mut self) {
+            set_tls_tracker_token(self.previous);
+            GLOBAL_TRACKERS.remove(self.token);
+        }
+    }
+
+    /// Exercises real cloud MVCC reads, while recording prepared writes at the
+    /// engine boundary. Raft and persistence are outside these timing tests.
+    #[derive(Clone)]
+    struct WriteDetailEngine {
+        engine: kvengine::Engine,
+        writes: Arc<Mutex<Vec<WriteData>>>,
+    }
+
+    impl Engine for WriteDetailEngine {
+        type Snap = rfstore::store::RegionSnapshot;
+        type Local = ();
+
+        fn kv_engine(&self) -> Option<Self::Local> {
+            None
+        }
+
+        fn raft_extension(&self) -> &tikv_kv::FakeExtension {
+            &tikv_kv::FakeExtension
+        }
+
+        fn modify_on_kv_engine(&self, _modifies: HashMap<u64, Vec<Modify>>) -> EngineResult<()> {
+            unreachable!("scheduler writes must use async_write")
+        }
+
+        type SnapshotRes = std::future::Ready<EngineResult<Self::Snap>>;
+
+        fn async_snapshot(&mut self, _ctx: SnapContext<'_>) -> Self::SnapshotRes {
+            let snap = self.engine.get_shard(1).unwrap().new_snap_access();
+            let mut snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap, None, None);
+            let txn_ext = Arc::new(TxnExt::default());
+            txn_ext.max_ts_sync_status.store(1, Ordering::SeqCst);
+            snapshot.txn_ext = Some(txn_ext);
+            std::future::ready(Ok(snapshot))
+        }
+
+        type WriteRes = impl futures::Stream<Item = WriteEvent> + Send;
+
+        fn async_write(
+            &self,
+            _ctx: &Context,
+            batch: WriteData,
+            subscribed: u8,
+            mut on_applied: Option<tikv_kv::OnAppliedCb>,
+            _tracker: Option<TrackerToken>,
+        ) -> Self::WriteRes {
+            assert_eq!(subscribed, WriteEvent::BASIC_EVENT);
+            assert!(!batch.modifies.is_empty());
+            self.writes.lock().push(batch);
+            let mut finished = false;
+            futures::stream::poll_fn(move |_| {
+                if finished {
+                    return std::task::Poll::Ready(None);
+                }
+                finished = true;
+                let mut result = Ok(());
+                if let Some(callback) = on_applied.take() {
+                    callback(&mut result);
+                }
+                std::task::Poll::Ready(Some(WriteEvent::Finished(result)))
+            })
+        }
+
+        fn get_kvengine(&self) -> Option<kvengine::Engine> {
+            Some(self.engine.clone())
+        }
+    }
+
+    struct WriteDetailFixture {
+        scheduler: Scheduler<WriteDetailEngine, MockLockManager>,
+        _read_pool: ReadPool,
+        _engine: kvengine::test_engine::TestEngine,
+        writes: Arc<Mutex<Vec<WriteData>>>,
+    }
+
+    fn new_scheduler_for_write_details<E: Engine>(
+        engine: E,
+        flow_controller: Arc<FlowController>,
+    ) -> (ReadPool, Scheduler<E, MockLockManager>) {
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        let read_pool = build_tokio_pool(
+            &UnifiedReadPoolConfig::default(),
+            DummyReporter,
+            engine.clone(),
+        );
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            flow_controller,
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            None,
+            latest_feature_gate(),
+            SchedulerPool::Merged(read_pool.handle()),
+            None,
+        );
+        (read_pool, scheduler)
+    }
+
+    fn new_write_detail_fixture(flow_controller: Arc<FlowController>) -> WriteDetailFixture {
+        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let scheduler_engine = WriteDetailEngine {
+            engine: engine.engine.clone(),
+            writes: writes.clone(),
+        };
+        let (read_pool, scheduler) =
+            new_scheduler_for_write_details(scheduler_engine, flow_controller);
+        WriteDetailFixture {
+            scheduler,
+            _read_pool: read_pool,
+            _engine: engine,
+            writes,
+        }
+    }
+
+    fn write_detail_prewrite(key: &[u8], deadline_ms: u64) -> Command {
+        let mut ctx = Context::default();
+        ctx.set_max_execution_duration_ms(deadline_ms);
+        commands::Prewrite::new(
+            vec![Mutation::make_put(Key::from_raw(key), b"value".to_vec())],
+            key.to_vec(),
+            10.into(),
+            0,
+            false,
+            0,
+            TimeStamp::zero(),
+            20.into(),
+            None,
+            true,
+            kvproto::kvrpcpb::AssertionLevel::Off,
+            vec![],
+            ctx,
+        )
+        .cmd
+    }
+
     // TODO(cosven): use this in the following test cases to reduce duplicate code.
     fn new_test_scheduler() -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+        new_test_scheduler_with_flow_controller(Arc::new(FlowController::NoLimit))
+    }
+
+    fn new_test_scheduler_with_flow_controller(
+        flow_controller: Arc<FlowController>,
+    ) -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
             scheduler_concurrency: 1024,
@@ -2624,7 +2987,7 @@ mod tests {
                     in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                     in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
                 },
-                Arc::new(FlowController::NoLimit),
+                flow_controller,
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
                 None,
@@ -2688,6 +3051,306 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_online_configuration_is_scheduler_local() {
+        use file_system::IoRateLimiter;
+        use kvengine::limiter::{LimiterOptions, StoreLimiter};
+
+        use crate::{
+            config::{ConfigController, Module, TikvConfig},
+            storage::{config::StorageRuntimeConfig, config_manager::StorageConfigManager},
+        };
+
+        let store = Arc::new(StoreLimiter::new(LimiterOptions {
+            enable: true,
+            soft_limit: 100,
+            hard_limit: 200,
+            min_speed_limit: 10,
+            max_speed_limit: 100,
+        }));
+        store.update_usage(&kvengine::ShardTag::default(), 0, || None);
+        let (scheduler, engine) =
+            new_test_scheduler_with_flow_controller(Arc::new(FlowController::Cloud(store.clone())));
+        let (other_scheduler, _other_engine) =
+            new_test_scheduler_with_flow_controller(Arc::new(FlowController::Cloud(store)));
+        let raft_directory = tempfile::tempdir().unwrap();
+        let mut raft_config = rfengine::RfEngineConfig::default();
+        raft_config.disable_compaction = true;
+        let raft_engine =
+            rfengine::RfEngine::open(raft_directory.path(), &raft_config, None, None).unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap_err();
+        let (mut config, _directory) = TikvConfig::with_tmp().unwrap();
+        config.storage.flow_control.soft_store_mem_limit = Some(ReadableSize(100));
+        config.storage.flow_control.hard_store_mem_limit = Some(ReadableSize(200));
+        config.raft_store.io_worker_batch_shadow = true;
+        config.raft_store.io_worker_keyspace_fairness = true;
+        config.validate().unwrap();
+        let manager = StorageConfigManager::new(
+            engine,
+            scheduler.inner.concurrency_manager.clone(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            scheduler.clone(),
+            StorageRuntimeConfig::new(&config.storage),
+            config.storage.use_separated_scheduler_pool,
+        );
+        let config_controller = ConfigController::new(config);
+        config_controller.register(Module::Storage, Box::new(manager));
+
+        let raft_io_key = "storage.flow-control.tenant-aware-raft-io-rate-control-enabled";
+        assert!(
+            config_controller
+                .update_config(raft_io_key, "true")
+                .is_err()
+        );
+        scheduler
+            .bind_store_raft_io_batch_source(Arc::new(rfengine::RaftIoBatchObserver::default()));
+        for enabled in [true, false] {
+            config_controller
+                .update_config(raft_io_key, if enabled { "true" } else { "false" })
+                .unwrap();
+            assert_eq!(
+                scheduler
+                    .inner
+                    .tenant_store_limiter
+                    .as_ref()
+                    .unwrap()
+                    .raft_io_rate_control_enabled(),
+                enabled
+            );
+        }
+        let raft_io_high_jitter =
+            "storage.flow-control.tenant-aware-raft-io-high-jitter-multiplier";
+        let raft_io_min_ratio = "storage.flow-control.tenant-aware-raft-io-min-anchor-rate-ratio";
+        let update_tuning = |multiplier: &str, ratio: &str| {
+            config_controller.update(std::collections::HashMap::from([
+                (raft_io_high_jitter.to_owned(), multiplier.to_owned()),
+                (raft_io_min_ratio.to_owned(), ratio.to_owned()),
+            ]))
+        };
+        update_tuning("1.5", "0.6").unwrap();
+        assert!(update_tuning("2.0", "0.0").is_err());
+        assert_eq!(
+            scheduler
+                .inner
+                .tenant_store_limiter
+                .as_ref()
+                .unwrap()
+                .raft_io_tuning(),
+            (1.5, 0.6)
+        );
+        assert_eq!(
+            other_scheduler
+                .inner
+                .tenant_store_limiter
+                .as_ref()
+                .unwrap()
+                .raft_io_tuning(),
+            (3.0, 0.7)
+        );
+        // Retired callback-feedback keys cannot enable another actuator,
+        // including when they arrive in an otherwise valid online batch.
+        for key in [
+            "storage.flow-control.tenant-aware-backend-ready-rate-control-enabled",
+            "storage.flow-control.tenant-aware-backend-ready-latency-target",
+        ] {
+            assert!(
+                config_controller
+                    .update(std::collections::HashMap::from([
+                        (key.to_owned(), "true".to_owned()),
+                        (
+                            "storage.flow-control.tenant-aware-raft-io-rate-control-enabled"
+                                .to_owned(),
+                            "true".to_owned()
+                        ),
+                    ]))
+                    .is_err()
+            );
+            assert!(
+                !scheduler
+                    .inner
+                    .tenant_store_limiter
+                    .as_ref()
+                    .unwrap()
+                    .raft_io_rate_control_enabled()
+            );
+            assert!(
+                !other_scheduler
+                    .inner
+                    .tenant_store_limiter
+                    .as_ref()
+                    .unwrap()
+                    .raft_io_rate_control_enabled()
+            );
+        }
+
+        for mode in ["observe", "enforce", "legacy", "enforce", "legacy"] {
+            config_controller
+                .update_config("storage.flow-control.tenant-aware-mode", mode)
+                .unwrap();
+            assert_eq!(scheduler.tenant_store_limiter_mode(), mode);
+            assert_eq!(
+                config_controller
+                    .get_current()
+                    .storage
+                    .flow_control
+                    .tenant_aware_mode,
+                mode
+            );
+            assert_eq!(other_scheduler.tenant_store_limiter_mode(), "legacy");
+        }
+        // The old startup key remains readable but cannot install or update
+        // a WAL actuator through the live configuration interface.
+        for value in ["true", "false"] {
+            assert!(
+                config_controller
+                    .update_config(
+                        "storage.flow-control.tenant-aware-wal-rate-control-enabled",
+                        value
+                    )
+                    .is_err()
+            );
+        }
+        for millis in [5, 20] {
+            config_controller
+                .update_config(
+                    "storage.flow-control.tenant-aware-burst-window",
+                    &format!("{millis}ms"),
+                )
+                .unwrap();
+            assert_eq!(
+                scheduler.tenant_store_limiter_burst_window(),
+                Some(Duration::from_millis(millis))
+            );
+            assert_eq!(
+                config_controller
+                    .get_current()
+                    .storage
+                    .flow_control
+                    .tenant_aware_burst_window
+                    .0,
+                Duration::from_millis(millis)
+            );
+            assert_eq!(
+                other_scheduler.tenant_store_limiter_burst_window(),
+                Some(Duration::from_millis(20))
+            );
+        }
+        config_controller
+            .update(std::collections::HashMap::from([
+                (
+                    "storage.flow-control.tenant-aware-mode".to_owned(),
+                    "observe".to_owned(),
+                ),
+                (
+                    "storage.flow-control.tenant-aware-burst-window".to_owned(),
+                    "30ms".to_owned(),
+                ),
+            ]))
+            .unwrap();
+        assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
+        assert_eq!(
+            scheduler.tenant_store_limiter_burst_window(),
+            Some(Duration::from_millis(30))
+        );
+        for value in ["0ms", "999us", "1001ms", "invalid"] {
+            assert!(
+                config_controller
+                    .update(std::collections::HashMap::from([
+                        (
+                            "storage.flow-control.tenant-aware-mode".to_owned(),
+                            "enforce".to_owned()
+                        ),
+                        (
+                            "storage.flow-control.tenant-aware-burst-window".to_owned(),
+                            value.to_owned()
+                        ),
+                    ]))
+                    .is_err()
+            );
+
+            assert!(
+                !config_controller
+                    .get_current()
+                    .storage
+                    .flow_control
+                    .tenant_aware_wal_rate_control_enabled
+            );
+            assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
+            assert_eq!(
+                scheduler.tenant_store_limiter_burst_window(),
+                Some(Duration::from_millis(30))
+            );
+            let current = config_controller.get_current();
+            assert_eq!(current.storage.flow_control.tenant_aware_mode, "observe");
+            assert_eq!(
+                current.storage.flow_control.tenant_aware_burst_window,
+                ReadableDuration::millis(30)
+            );
+        }
+        for (name, value) in [
+            ("tenant-aware-mode", "auto"),
+            ("tenant-aware-wal-rate-control-enabled", "invalid"),
+            ("tenant-aware-metrics-keyspaces", "[1,2]"),
+        ] {
+            assert!(
+                config_controller
+                    .update_config(&format!("storage.flow-control.{name}"), value)
+                    .is_err()
+            );
+            assert_eq!(scheduler.tenant_store_limiter_mode(), "observe");
+        }
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_requires_an_enabled_store() {
+        let (scheduler, _engine) = new_test_scheduler();
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = rfengine::RfEngineConfig::default();
+        config.disable_compaction = true;
+        let raft_engine = rfengine::RfEngine::open(directory.path(), &config, None, None).unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap();
+        assert!(scheduler.inner.tenant_store_limiter.is_none());
+        scheduler
+            .set_tenant_store_limiter_mode("observe")
+            .unwrap_err();
+        scheduler
+            .set_tenant_store_limiter_mode("enforce")
+            .unwrap_err();
+        scheduler
+            .set_tenant_store_limiter_mode("invalid")
+            .unwrap_err();
+        scheduler.set_tenant_store_limiter_mode("legacy").unwrap();
+        scheduler
+            .update_tenant_store_limiter_config(None, Some(Duration::from_millis(5)), None)
+            .unwrap();
+        scheduler
+            .update_tenant_store_limiter_config(
+                Some("legacy"),
+                Some(Duration::from_millis(20)),
+                None,
+            )
+            .unwrap();
+        assert!(scheduler.inner.tenant_store_limiter.is_none());
+        assert_eq!(scheduler.tenant_store_limiter_burst_window(), None);
+        scheduler
+            .update_tenant_store_limiter_config(
+                Some("enforce"),
+                Some(Duration::from_millis(5)),
+                None,
+            )
+            .unwrap_err();
+        scheduler
+            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::ZERO), None)
+            .unwrap_err();
     }
 
     #[test]
@@ -2978,37 +3641,143 @@ mod tests {
     }
 
     #[test]
+    fn test_write_detail_records_latch_wait_and_prepare() {
+        let fixture = new_write_detail_fixture(Arc::new(FlowController::NoLimit));
+        let scheduler = &fixture.scheduler;
+        let key = Key::from_raw(b"tracked-prewrite");
+        let mut lock = Lock::new(0, std::slice::from_ref(&key), None);
+        let cid = scheduler.inner.gen_id();
+        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
+
+        let tracker = TestRequestTracker::new();
+        let started = Instant::now();
+        let cmd = write_detail_prewrite(b"tracked-prewrite", 5000);
+        let (cb, result) = paired_future_callback();
+        scheduler.run_cmd(cmd, StorageCallback::Prewrite(cb));
+
+        // The actual latch owner keeps this request out of MVCC preparation.
+        let held_since = Instant::now();
+        let detail = tracker.write_detail();
+        assert_eq!(detail.get_latch_wait_nanos(), 0);
+        assert_eq!(detail.get_process_nanos(), 0);
+        assert_eq!(detail.get_throttle_nanos(), 0);
+        let held_for = held_since.saturating_elapsed();
+        scheduler.release_latches(lock, cid, None);
+        let result = block_on(result).unwrap().unwrap();
+        assert!(!result.one_pc_commit_ts.is_zero());
+        let writes = fixture.writes.lock();
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].extra.one_pc);
+
+        let detail = tracker.write_detail();
+        assert!(detail.get_latch_wait_nanos() >= held_for.as_nanos() as u64);
+        assert!(detail.get_process_nanos() > 0);
+        assert_eq!(detail.get_throttle_nanos(), 0);
+        let elapsed = started.saturating_elapsed().as_nanos() as u64;
+        assert!(detail.get_latch_wait_nanos() + detail.get_process_nanos() <= elapsed);
+    }
+
+    #[test]
+    fn test_write_detail_records_prepare_failure_without_throttle() {
+        let fixture = new_write_detail_fixture(Arc::new(FlowController::NoLimit));
+        let scheduler = &fixture.scheduler;
+        let tracker = TestRequestTracker::new();
+        let cmd = commands::Commit::new(
+            vec![Key::from_raw(b"missing-lock")],
+            10.into(),
+            20.into(),
+            false,
+            false,
+            Context::default(),
+        );
+        let (cb, result) = paired_future_callback();
+        scheduler.run_cmd(cmd.cmd, StorageCallback::TxnStatus(cb));
+        block_on(result).unwrap().unwrap_err();
+        assert!(fixture.writes.lock().is_empty());
+
+        let detail = tracker.write_detail();
+        assert!(detail.get_latch_wait_nanos() > 0);
+        assert!(detail.get_process_nanos() > 0);
+        assert_eq!(detail.get_throttle_nanos(), 0);
+    }
+
+    #[test]
+    fn test_write_detail_records_noop_prepare_without_throttle() {
+        let fixture = new_write_detail_fixture(Arc::new(FlowController::NoLimit));
+        let scheduler = &fixture.scheduler;
+        let tracker = TestRequestTracker::new();
+        let cmd = commands::PessimisticRollback::new(
+            vec![Key::from_raw(b"missing-pessimistic-lock")],
+            10.into(),
+            20.into(),
+            None,
+            Context::default(),
+        );
+        let (cb, result) = paired_future_callback();
+        scheduler.run_cmd(cmd.cmd, StorageCallback::Booleans(cb));
+        for result in block_on(result).unwrap().unwrap() {
+            result.unwrap();
+        }
+        assert!(fixture.writes.lock().is_empty());
+
+        let detail = tracker.write_detail();
+        assert!(detail.get_process_nanos() > 0);
+        assert_eq!(detail.get_throttle_nanos(), 0);
+    }
+
+    #[test]
+    fn test_write_detail_records_store_wait_and_timeout() {
+        use kvengine::limiter::{LimiterOptions, StoreLimiter};
+
+        let store = Arc::new(StoreLimiter::new(LimiterOptions {
+            enable: true,
+            soft_limit: 100,
+            hard_limit: 200,
+            min_speed_limit: 1,
+            max_speed_limit: 128,
+        }));
+        let fixture = new_write_detail_fixture(Arc::new(FlowController::Cloud(store.clone())));
+        let scheduler = &fixture.scheduler;
+
+        for (key, speed, deadline_ms, succeeds) in [
+            (b"waited-store".as_slice(), 128.0, 5000, true),
+            (b"expired-store".as_slice(), 1.0, 200, false),
+        ] {
+            store.set_speed_limit(0, speed);
+            // Put real bytes ahead of the request instead of relying on an
+            // initially empty bucket or clock overhead to produce a wait.
+            assert!(!store.consume(0, 32).is_zero());
+            let consumed_before = store.total_bytes_consumed(0);
+            let tracker = TestRequestTracker::new();
+            let cmd = write_detail_prewrite(key, deadline_ms);
+            let started = Instant::now();
+            let (cb, result) = paired_future_callback();
+            scheduler.run_cmd(cmd, StorageCallback::Prewrite(cb));
+            let result = block_on(result).unwrap();
+
+            if succeeds {
+                assert!(!result.unwrap().one_pc_commit_ts.is_zero());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(StorageError(box StorageErrorInner::DeadlineExceeded))
+                ));
+                // Observation must not change the failed grant's refund.
+                assert_eq!(store.total_bytes_consumed(0), consumed_before);
+            }
+            assert_eq!(fixture.writes.lock().len(), 1);
+            let detail = tracker.write_detail();
+            assert!(detail.get_process_nanos() > 0);
+            assert!(detail.get_throttle_nanos() > 0);
+            assert!(detail.get_throttle_nanos() <= started.saturating_elapsed().as_nanos() as u64);
+        }
+    }
+
+    #[test]
     fn test_acquire_latch_deadline() {
         let engine = TestEngineBuilder::new().build().unwrap();
-        let config = Config {
-            scheduler_concurrency: 1024,
-            scheduler_worker_pool_size: 1,
-            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
-            enable_async_apply_prewrite: false,
-            ..Default::default()
-        };
-        let read_pool = new_read_pool_handle(engine.clone());
-        let scheduler = Scheduler::new(
-            engine,
-            MockLockManager::new(),
-            ConcurrencyManager::new(1.into()),
-            &config,
-            DynamicConfigs {
-                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
-                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
-                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
-            },
-            Arc::new(FlowController::NoLimit),
-            DummyReporter,
-            ResourceTagFactory::new_for_test(),
-            None,
-            latest_feature_gate(),
-            SchedulerPool::Merged(read_pool),
-            None,
-        );
-
+        let (_read_pool, scheduler) =
+            new_scheduler_for_write_details(engine, Arc::new(FlowController::NoLimit));
         let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
@@ -3016,71 +3785,91 @@ mod tests {
         let mut req = BatchRollbackRequest::default();
         req.mut_context().max_execution_duration_ms = 100;
         req.set_keys(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()].into());
-
+        let tracker = TestRequestTracker::new();
         let cmd: TypedCommand<()> = req.into();
-        let (cb, f) = paired_future_callback();
+        let (cb, result) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
 
-        // The task waits for 200ms until it acquires the latch, but the execution
-        // time limit is 100ms. Before the latch is released, it should return
-        // DeadlineExceeded error.
-        thread::sleep(Duration::from_millis(200));
+        // Return the deadline error while the real latch remains held.
         assert!(matches!(
-            block_on(f).unwrap(),
+            block_on(result).unwrap(),
             Err(StorageError(box StorageErrorInner::DeadlineExceeded))
         ));
+        let detail = tracker.write_detail();
+        assert!(detail.get_latch_wait_nanos() > 0);
+        assert_eq!(detail.get_process_nanos(), 0);
+        assert_eq!(detail.get_throttle_nanos(), 0);
+        set_tls_tracker_token(tracker.previous);
         scheduler.release_latches(lock, cid, None);
 
-        // A new request should not be blocked.
-        let mut req = BatchRollbackRequest::default();
-        req.mut_context().max_execution_duration_ms = 100;
-        req.set_keys(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()].into());
-        let cmd: TypedCommand<()> = req.into();
-        let (cb, f) = paired_future_callback();
+        // A no-op command on those keys completes only after the late error
+        // completion has released the expired request's latches.
+        let mut ctx = Context::default();
+        ctx.set_max_execution_duration_ms(1000);
+        let cmd = commands::Pause::new(
+            vec![
+                Key::from_raw(b"a"),
+                Key::from_raw(b"b"),
+                Key::from_raw(b"c"),
+            ],
+            0,
+            ctx,
+        );
+        let (cb, result) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
-        block_on(f).unwrap().unwrap();
+        block_on(result).unwrap().unwrap();
+        assert_eq!(tracker.write_detail(), detail);
     }
 
     /// When all latches are acquired, the command should be executed directly.
     /// When any latch is not acquired, the command should be prechecked.
     #[test]
     fn test_schedule_command_with_fail_fast_mode() {
-        let (scheduler, engine) = new_test_scheduler();
-
-        // req can acquire all latches, so it should be executed directly.
-        let mut req = BatchRollbackRequest::default();
-        req.mut_context().max_execution_duration_ms = 10000;
-        req.set_keys(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()].into());
-        let cmd: TypedCommand<()> = req.into();
-        let (cb, f) = paired_future_callback();
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let (_read_pool, scheduler) =
+            new_scheduler_for_write_details(engine.clone(), Arc::new(FlowController::NoLimit));
+        let cmd = commands::Pause::new(
+            vec![
+                Key::from_raw(b"a"),
+                Key::from_raw(b"b"),
+                Key::from_raw(b"c"),
+            ],
+            0,
+            Context::default(),
+        );
+        let (cb, result) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
-        // It must be executed (and succeed).
-        block_on(f).unwrap().unwrap();
+        block_on(result).unwrap().unwrap();
 
-        // Acquire the latch, so that next command(req2) can't require all latches.
+        // Keep the next command at the actual latch boundary while the
+        // engine's precheck reports that leadership has changed.
         let mut lock = Lock::new(0, &[Key::from_raw(b"d")], None);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
-
         engine.trigger_not_leader();
-
-        // req2 can't acquire all latches, req2 will be prechecked.
-        let mut req2 = BatchRollbackRequest::default();
-        req2.mut_context().max_execution_duration_ms = 10000;
-        req2.set_keys(vec![b"a".to_vec(), b"b".to_vec(), b"d".to_vec()].into());
-        let cmd2: TypedCommand<()> = req2.into();
-        let (cb2, f2) = paired_future_callback();
-        scheduler.run_cmd(cmd2.cmd, StorageCallback::Boolean(cb2));
-
-        // Precheck should return NotLeader error.
+        let tracker = TestRequestTracker::new();
+        let cmd = commands::Pause::new(
+            vec![
+                Key::from_raw(b"a"),
+                Key::from_raw(b"b"),
+                Key::from_raw(b"d"),
+            ],
+            0,
+            Context::default(),
+        );
+        let (cb, result) = paired_future_callback();
+        scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
         assert!(matches!(
-            block_on(f2).unwrap(),
+            block_on(result).unwrap(),
             Err(StorageError(box StorageErrorInner::Kv(KvError(
                 box KvErrorInner::Request(ref e),
             )))) if e.has_not_leader(),
         ));
-        // The task context should be owned, and it's cb should be taken.
-        let cid2 = cid + 1; // Hack: get the cid of req2.
+        let detail = tracker.write_detail();
+        assert!(detail.get_latch_wait_nanos() > 0);
+        assert_eq!(detail.get_process_nanos(), 0);
+        assert_eq!(detail.get_throttle_nanos(), 0);
+        let cid2 = cid + 1;
         let mut task_slot = scheduler.inner.get_task_slot(cid2);
         let tctx = task_slot.get_mut(&cid2).unwrap();
         assert!(!tctx.try_own());

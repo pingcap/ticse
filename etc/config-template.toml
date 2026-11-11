@@ -478,6 +478,33 @@
 ## When enabled, it disables kvdb's write stall and raftdb's write stall(except memtable) and vice versa.
 # enable = true
 
+## CSE Store memory throttling: legacy keeps the existing shared limiter;
+## observe computes tenant selection without enforcing it; enforce limits the
+## selected high-load tenants first. This mode can be changed online. Observe
+## and enforce require flow control and a positive soft Store memory limit.
+# tenant-aware-mode = "legacy"
+
+## Online positive credit window, between 1ms and 1s. A legal request
+## larger than this window uses one full byte debt, not an extra token bucket.
+# tenant-aware-burst-window = "20ms"
+## Online Raft IO rate feedback in tenant-aware enforce mode. It uses the
+## existing byte bucket and the Store's physical batch observations.
+## Requires raftstore.io-worker-batch-shadow at startup. Disabling this
+## setting removes the Raft IO cap and keeps batch observation active.
+# tenant-aware-raft-io-rate-control-enabled = false
+
+## Online multiplier on learned healthy Raft IO batch jitter, from 1.25 to 4.0
+## inclusive. The high threshold is max(2 * baseline, baseline + multiplier * jitter).
+# tenant-aware-raft-io-high-jitter-multiplier = 3.0
+
+## Online minimum fraction of the grant rate at the first Raft IO cut, from
+## 0.10 to 1.0 inclusive. Store minimum and bypass demand can raise this floor.
+# tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
+
+## Startup-only metric detail, at most 128 unique IDs. All active keyspaces
+## participate in classification, even when they are absent from this list.
+# tenant-aware-metrics-keyspaces = []
+
 ## When the number of immutable memtables of kvdb reaches the threshold, the flow controller begins to work
 # memtables-threshold = 5
 
@@ -576,6 +603,25 @@
 ## Values above 16MiB, up to 128MiB, require
 ## `kvengine.enable-crossbeam-memtable = true`.
 # raft-entry-max-size = "16MB"
+
+## Target batch size for Raft worker aggregation and physical Raft IO batches.
+## A single indivisible persistence unit can exceed this target.
+# raft-worker-max-batch-size = "512KB"
+
+## Schedule independently persistable Raft IO work fairly across keyspaces.
+## This is a startup-only experimental switch. Unknown or cross-peer lifecycle
+## work remains an ordering barrier.
+# io-worker-keyspace-fairness = false
+
+## Collect Raft IO unit latency metrics for at most 128 unique keyspace IDs.
+## Requires IO worker keyspace fairness. An empty list disables the metrics.
+## Restart to change the allowlist.
+# io-worker-metrics-keyspaces = []
+
+## Observe physical Raft IO batches and evaluate Store pressure. Required for
+## tenant-aware Raft IO rate feedback. Requires IO worker keyspace fairness.
+## Restart to change this switch.
+# io-worker-batch-shadow = false
 
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"

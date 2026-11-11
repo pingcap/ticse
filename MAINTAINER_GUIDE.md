@@ -441,6 +441,32 @@ Why this design exists:
   for queue-only comparisons; it does not change read-pool slice semantics.
 - See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
 
+### 7.6 Tenant-aware Store flow control
+
+- The opt-in tenant policy runs after MVCC preparation and before `async_write`.
+  Its prepared-byte budget is the lower of Store memory feedback and local
+  physical Raft IO feedback. Region eligibility precedes tenant byte grants;
+  Apply/flush work does not wait on this queue. It is neither CPU-cost admission
+  nor a hard memory reservation.
+- Request receipts retain their accounting owner across online mode, burst and
+  Raft IO changes. Handoffs drain old requests and debt. Burst changes settle
+  elapsed refill before clamping positive credit; no change erases debt or
+  refunds a submitted write. Unknown engine results retain their receipt and
+  latch until restart, because client cancellation cannot prove non-execution.
+- Physical Raft IO feedback is the only latency controller. Removing its cap
+  leaves the memory budget; callback-ready feedback, probes and configuration
+  no longer exist. Preserve memory-source freshness and the memory veto on
+  the first IO cut. Two or three heavy writers may qualify together while
+  lighter traffic is active; retain that group across first-cut observations.
+- WAL epochs and reuse margin never calculate a rate. Congestion and rotation
+  exclude baseline learning but do not block evaluation after learning finishes.
+  Healthy margin permits upward probes after five continuous seconds; it does
+  not block first cuts, idle cap release or memory recovery. The original writer
+  guard remains independent. Before the IO baseline and tenant attribution are
+  ready there is no new victim latency guarantee, and follower pressure is not
+  sent to the source leader.
+- See [the byte-accounting and fallback contract](doc/features/tenant-aware-store-limiter.md).
+
 ## 8. Read path and coprocessor execution
 
 The read path balances latency and consistency with multiple mechanisms.

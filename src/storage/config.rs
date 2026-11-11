@@ -120,6 +120,23 @@ const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.15;
 pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 
+pub(super) const TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER: f64 = 3.0;
+pub(super) const TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO: f64 = 0.70;
+
+/// Validates Raft IO tuning for both loaded configuration and online updates.
+pub(super) fn validate_tenant_raft_io_tuning(
+    high_jitter_multiplier: Option<f64>,
+    min_anchor_rate_ratio: Option<f64>,
+) -> Result<(), String> {
+    if high_jitter_multiplier.is_some_and(|multiplier| !(1.25..=4.0).contains(&multiplier)) {
+        return Err("storage.flow-control.tenant-aware-raft-io-high-jitter-multiplier must be between 1.25 and 4.0 inclusive".to_owned());
+    }
+    if min_anchor_rate_ratio.is_some_and(|ratio| !(0.10..=1.0).contains(&ratio)) {
+        return Err("storage.flow-control.tenant-aware-raft-io-min-anchor-rate-ratio must be between 0.10 and 1.0 inclusive".to_owned());
+    }
+    Ok(())
+}
+
 // In tests, we've observed 1.2M entries in the TxnStatusCache. We
 // conservatively set the limit to 5M entries in total.
 // As TxnStatusCache have 128 slots by default. We round it to 5.12M.
@@ -466,8 +483,8 @@ pub struct Config {
     /// Startup-only fairness policy, independent of read-pool scheduling.
     #[online_config(skip)]
     pub scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig,
-    // TODO: next-gen's flow-control parameters (for kvengine) does not
-    // support online config currently.
+    // Tenant policy controls support online changes; pressure thresholds and
+    // the metrics allowlist remain startup-only.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
     // TODO: Do not support online config currently.
@@ -666,6 +683,27 @@ pub struct FlowControlConfig {
     // do not support online config currently for next-gen.
     #[online_config(skip)]
     pub enable: bool,
+    /// Selects legacy throttling, observation only, or tenant-aware
+    /// enforcement.
+    pub tenant_aware_mode: String,
+    /// Maximum positive credit retained by the shared tenant-aware byte bucket.
+    pub tenant_aware_burst_window: ReadableDuration,
+    /// Deprecated no-op, retained only to read older configuration files.
+    /// WAL epochs and reuse headroom are always observed; no WAL rate is set.
+    #[online_config(skip)]
+    pub tenant_aware_wal_rate_control_enabled: bool,
+    /// Applies the local physical Raft IO rate cap in enforce mode.
+    /// Requires the startup Raft IO batch observer.
+    pub tenant_aware_raft_io_rate_control_enabled: bool,
+    /// Multiplier on the learned healthy jitter when setting the Raft IO high
+    /// latency threshold. The threshold is at least twice the healthy baseline.
+    pub tenant_aware_raft_io_high_jitter_multiplier: f64,
+    /// Fraction of the actual grant rate at the first Raft IO cut that bounds
+    /// how far this feedback can lower its rate cap.
+    pub tenant_aware_raft_io_min_anchor_rate_ratio: f64,
+    /// Bounded metric detail only; classification always includes every tenant.
+    #[online_config(skip)]
+    pub tenant_aware_metrics_keyspaces: Vec<u32>,
     #[online_config(skip)]
     pub soft_pending_compaction_bytes_limit: ReadableSize,
     #[online_config(skip)]
@@ -706,6 +744,15 @@ impl Default for FlowControlConfig {
     fn default() -> FlowControlConfig {
         FlowControlConfig {
             enable: true,
+            tenant_aware_mode: "legacy".to_owned(),
+            tenant_aware_burst_window: ReadableDuration::millis(20),
+            tenant_aware_wal_rate_control_enabled: false,
+            tenant_aware_raft_io_rate_control_enabled: false,
+            tenant_aware_raft_io_high_jitter_multiplier:
+                TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER,
+            tenant_aware_raft_io_min_anchor_rate_ratio:
+                TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
+            tenant_aware_metrics_keyspaces: Vec::new(),
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
@@ -724,6 +771,40 @@ impl Default for FlowControlConfig {
 
 impl FlowControlConfig {
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.tenant_aware_wal_rate_control_enabled {
+            static DEPRECATED_WAL_WARNING: std::sync::Once = std::sync::Once::new();
+            DEPRECATED_WAL_WARNING.call_once(|| {
+                warn!("tenant-aware-wal-rate-control-enabled is deprecated and ignored; independent WAL rate feedback has been removed");
+            });
+        }
+        if !matches!(
+            self.tenant_aware_mode.as_str(),
+            "legacy" | "observe" | "enforce"
+        ) {
+            return Err(
+                "storage.flow-control.tenant-aware-mode must be legacy, observe, or enforce".into(),
+            );
+        }
+        if !(Duration::from_millis(1)..=Duration::from_secs(1))
+            .contains(&self.tenant_aware_burst_window.0)
+        {
+            return Err(
+                "storage.flow-control.tenant-aware-burst-window must be between 1ms and 1s".into(),
+            );
+        }
+        let mut metric_keyspaces = std::collections::HashSet::new();
+        validate_tenant_raft_io_tuning(
+            Some(self.tenant_aware_raft_io_high_jitter_multiplier),
+            Some(self.tenant_aware_raft_io_min_anchor_rate_ratio),
+        )?;
+        if self.tenant_aware_metrics_keyspaces.len() > 128
+            || !self
+                .tenant_aware_metrics_keyspaces
+                .iter()
+                .all(|id| metric_keyspaces.insert(*id))
+        {
+            return Err("storage.flow-control.tenant-aware-metrics-keyspaces must contain at most 128 unique IDs".into());
+        }
         let total_mem = SysQuota::memory_limit_in_bytes() as f64;
         if self.soft_store_mem_limit.is_none() {
             let limit = (total_mem * SOFT_STORE_MEM_LIMIT_RATE) as u64;
@@ -738,6 +819,11 @@ impl FlowControlConfig {
                     "storage.flow-control.soft-store-mem-limit should be less than or equal to storage.flow-control.hard-store-mem-limit."
                         .into(),
                 );
+        }
+        if (self.tenant_aware_mode != "legacy" || self.tenant_aware_raft_io_rate_control_enabled)
+            && (!self.enable || self.soft_store_mem_limit.unwrap().0 == 0)
+        {
+            return Err("tenant-aware Store limiting requires storage.flow-control.enable and a positive soft-store-mem-limit".into());
         }
 
         if self.soft_region_mem_limit.0 > self.hard_region_mem_limit.0 {
@@ -996,6 +1082,102 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_deprecated_wal_rate_setting_remains_readable() {
+        for value in [false, true] {
+            let mut config: FlowControlConfig =
+                toml::from_str(&format!("tenant-aware-wal-rate-control-enabled = {value}"))
+                    .unwrap();
+            assert_eq!(config.tenant_aware_wal_rate_control_enabled, value);
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_configuration_roundtrip() {
+        let mut config = FlowControlConfig::default();
+        assert_eq!(config.tenant_aware_mode, "legacy");
+        assert_eq!(
+            config.tenant_aware_burst_window,
+            ReadableDuration::millis(20)
+        );
+        let defaults: FlowControlConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults, config);
+        assert!(!defaults.tenant_aware_wal_rate_control_enabled);
+        assert!(!defaults.tenant_aware_raft_io_rate_control_enabled);
+        config.tenant_aware_wal_rate_control_enabled = false;
+        config.tenant_aware_raft_io_rate_control_enabled = true;
+        config.tenant_aware_raft_io_high_jitter_multiplier = 1.25;
+        config.tenant_aware_raft_io_min_anchor_rate_ratio = 0.10;
+        for mode in ["legacy", "observe", "enforce"] {
+            config.tenant_aware_mode = mode.to_owned();
+            config.tenant_aware_metrics_keyspaces = vec![0, 1, u32::MAX];
+            config.validate().unwrap();
+            let decoded: FlowControlConfig =
+                toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(decoded, config);
+        }
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_rejects_invalid_configuration() {
+        let valid = FlowControlConfig {
+            tenant_aware_mode: "enforce".to_owned(),
+            soft_store_mem_limit: Some(ReadableSize(100)),
+            hard_store_mem_limit: Some(ReadableSize(200)),
+            ..Default::default()
+        };
+        for mode in ["off", "auto", "", "ENFORCE"] {
+            let mut config = valid.clone();
+            config.tenant_aware_mode = mode.to_owned();
+            config.validate().unwrap_err();
+        }
+        for burst in [Duration::ZERO, Duration::from_millis(1001)] {
+            let mut config = valid.clone();
+            config.tenant_aware_burst_window = ReadableDuration(burst);
+            config.validate().unwrap_err();
+        }
+        for multiplier in [1.24, 4.01, f64::INFINITY, f64::NAN] {
+            let mut config = valid.clone();
+            config.tenant_aware_raft_io_high_jitter_multiplier = multiplier;
+            config.validate().unwrap_err();
+        }
+        for ratio in [0.09, 1.01, f64::INFINITY, f64::NAN] {
+            let mut config = valid.clone();
+            config.tenant_aware_raft_io_min_anchor_rate_ratio = ratio;
+            config.validate().unwrap_err();
+        }
+        let mut config = valid.clone();
+        config.tenant_aware_raft_io_high_jitter_multiplier = 4.0;
+        config.tenant_aware_raft_io_min_anchor_rate_ratio = 1.0;
+        config.validate().unwrap();
+        for keyspaces in [vec![1, 1], (0..129).collect()] {
+            let mut config = valid.clone();
+            config.tenant_aware_metrics_keyspaces = keyspaces;
+            config.validate().unwrap_err();
+        }
+        for mode in ["observe", "enforce"] {
+            let mut config = valid.clone();
+            config.tenant_aware_mode = mode.to_owned();
+            config.enable = false;
+            config.validate().unwrap_err();
+            config.enable = true;
+            config.soft_store_mem_limit = Some(ReadableSize(0));
+            config.validate().unwrap_err();
+        }
+        let mut config = valid.clone();
+        config.hard_store_mem_limit = Some(ReadableSize(99));
+        config.validate().unwrap_err();
+        config.tenant_aware_mode = "legacy".to_owned();
+        config.enable = false;
+        config.soft_store_mem_limit = Some(ReadableSize(0));
+        config.validate().unwrap();
+        config.tenant_aware_raft_io_rate_control_enabled = true;
+        config.validate().unwrap_err();
+        config.enable = true;
+        config.validate().unwrap_err();
+    }
 
     #[test]
     fn test_scheduler_keyspace_metrics_are_opt_in_and_require_separated_yatp() {

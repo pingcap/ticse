@@ -16,7 +16,12 @@ use tikv_util::{
     worker::{Builder, Worker},
 };
 
-use crate::{RaftLogOp, Result, RlogCache, RlogHeader, raft_log_file_name, write_batch::PeerBatch};
+use crate::{
+    RaftLogOp, Result, RlogCache, RlogHeader,
+    metrics::{ENGINE_RLOG_WRITE_BYTES, ENGINE_RLOG_WRITE_FILES},
+    raft_log_file_name,
+    write_batch::PeerBatch,
+};
 
 const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
 
@@ -242,25 +247,23 @@ fn write_raft_log_file(
     }
     let mut file = File::create(filename)?;
     if let Some(rate_limiter) = &rate_limiter {
-        let synced_size = file_system::write_all_with_rate_limiter(
+        file_system::write_all_with_rate_limiter(
             &mut file,
             &buf,
             rate_limiter,
             WRITE_RLOG_BATCH_SIZE,
         )?;
-        let remained_size = buf.len() - synced_size;
-        if remained_size > 0 {
-            // `write_all_with_rate_limiter(...)` has already persisted every
-            // full `WRITE_RLOG_BATCH_SIZE` chunk. Only the final short tail may
-            // remain unsynced, so finish durability here and let the caller
-            // keep a simple "write file -> return durable metadata" contract.
-            file.sync_data()?;
-        }
     } else {
         file.write_all(&buf)?;
-        file.sync_data()?;
     }
+    // Both paths persist the complete file here, so the returned metadata always
+    // points to a durable rlog file without paying one fsync per write chunk.
+    file.sync_data()?;
 
+    // Count completed durable file writes, not reclaimed WAL bytes. A failed
+    // epoch may retry already-written files and that work remains observable.
+    ENGINE_RLOG_WRITE_BYTES.inc_by(buf.len() as u64);
+    ENGINE_RLOG_WRITE_FILES.inc();
     let meta = RaftLogFile {
         first_index: first,
         last_index: last,

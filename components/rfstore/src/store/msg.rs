@@ -268,6 +268,12 @@ pub enum StoreMsg {
         inspector: LatencyInspector,
     },
     Stop,
+    /// Exercises the committed-removal handler without a consensus fixture.
+    #[cfg(any(test, feature = "testexport"))]
+    DestroyPeerForTest {
+        region_id: u64,
+        callback: Box<dyn FnOnce() + Send>,
+    },
     #[cfg(any(test, feature = "testexport"))]
     QueryColdPeerStates {
         region_ids: Arc<HashSet<u64>>,
@@ -320,26 +326,43 @@ impl fmt::Debug for StoreMsg {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PersistUnitRole {
+    Leader,
+    Follower,
+}
+
+impl PersistUnitRole {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Leader => "leader",
+            Self::Follower => "follower",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PersistReady {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
+    pub(crate) keyspace_id: u32,
+    // The local peer's role when this Ready was prepared for the IO queue.
+    pub(crate) io_metrics_role: Option<PersistUnitRole>,
     pub(crate) ready_number: u64,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
 
-/// IOTask contains I/O tasks which need to be persisted to raft db.
-pub(crate) struct IoTask {
-    pub(crate) readies: Vec<PersistReady>,
-    pub(crate) raft_wb: rfengine::WriteBatch,
-    pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
-    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    pub(crate) send_time: Instant,
+pub(crate) struct PersistUnitIoSample {
+    pub(crate) keyspace_id: u32,
+    pub(crate) role: PersistUnitRole,
+    pub(crate) queue_wait: Duration,
+    /// Send call, channel residency and receive, excluding queue expansion.
+    pub(crate) handoff: Duration,
 }
 
 pub(crate) enum IoWorkerTask {
-    IoTask(IoTask),
+    PersistUnits(super::peer_worker::PersistUnits),
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
@@ -352,6 +375,7 @@ pub struct RaftCommand {
     pub(crate) request: RaftCmdRequest,
     pub callback: Callback,
     request_size: usize,
+    inline_mvcc: bool,
 }
 
 impl RaftCommand {
@@ -363,7 +387,22 @@ impl RaftCommand {
             callback,
             send_time,
             request_size,
+            inline_mvcc: false,
         }
+    }
+
+    /// Submits an inline transaction encoded by RaftKv for one Region. Use
+    /// this only when the command changes that Region's MVCC records and has
+    /// no metadata, file, or cross-peer persistence dependency.
+    pub fn new_inline_mvcc(request: RaftCmdRequest, callback: Callback) -> Self {
+        Self {
+            inline_mvcc: true,
+            ..Self::new(request, callback)
+        }
+    }
+
+    pub(super) fn is_inline_mvcc(&self) -> bool {
+        self.inline_mvcc
     }
 }
 
