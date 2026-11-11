@@ -11,10 +11,15 @@ use std::{
         Arc, Once,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
+use prometheus::{
+    GaugeVec, IntCounter, IntGaugeVec, register_gauge_vec, register_int_counter,
+    register_int_gauge_vec,
+};
 use strum::EnumCount;
 use tikv_util::sys::thread::{self, Pid};
 
@@ -25,6 +30,17 @@ const PROC_IO_READER_CAPACITY: usize = 256;
 static REGISTER_THREAD_START_HOOK: Once = Once::new();
 
 lazy_static! {
+    // Experimental paired collector: the original metric remains the reference.
+    static ref RESIDUAL_EXPERIMENT: Mutex<ResidualExperiment> = Mutex::new(ResidualExperiment::default());
+    static ref EXPERIMENT_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_io_experiment_bytes", "Paired collector cumulative byte snapshots", &["source", "op"]
+    ).unwrap();
+    static ref EXPERIMENT_SAMPLE: GaugeVec = register_gauge_vec!(
+        "tikv_io_experiment_sample", "Paired collector timing and completeness", &["field"]
+    ).unwrap();
+    static ref EXPERIMENT_FAILURES: IntCounter = register_int_counter!(
+        "tikv_io_experiment_failures_total", "Incomplete process or classified thread samples"
+    ).unwrap();
     /// Total I/O bytes read/written by each I/O type.
     static ref GLOBAL_IO_STATS: [AtomicIoBytes; IoType::COUNT] = Default::default();
     /// Active threads whose incremental I/O stats are collected periodically.
@@ -70,32 +86,36 @@ impl ThreadId {
             ));
         }
         let reader = self.proc_reader.as_mut().unwrap();
-        reader
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(|e| format!("seek: {}", e))?;
-        let mut io_bytes = IoBytes::default();
-        for line in reader.lines() {
-            match line {
-                Ok(line) => {
-                    if line.len() > 11 {
-                        let mut s = line.split_whitespace();
-                        if let (Some(field), Some(value)) = (s.next(), s.next()) {
-                            if field.starts_with("read_bytes") {
-                                io_bytes.read = u64::from_str(value)
-                                    .map_err(|e| format!("parse read_bytes: {}", e))?;
-                            } else if field.starts_with("write_bytes") {
-                                io_bytes.write = u64::from_str(value)
-                                    .map_err(|e| format!("parse write_bytes: {}", e))?;
-                            }
-                        }
-                    }
+        read_io_bytes(reader)
+    }
+}
+
+// A partial proc read must not become a zero-valued successful sample.
+fn read_io_bytes(reader: &mut BufReader<File>) -> Result<IoBytes, String> {
+    reader
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| format!("seek: {e}"))?;
+    let mut read = None;
+    let mut write = None;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("read: {e}"))?;
+        let mut fields = line.split_whitespace();
+        if let (Some(field), Some(value)) = (fields.next(), fields.next()) {
+            match field {
+                "read_bytes:" => {
+                    read = Some(u64::from_str(value).map_err(|e| format!("parse read_bytes: {e}"))?)
                 }
-                // ESRCH 3 No such process
-                Err(e) if e.raw_os_error() == Some(3) => break,
-                Err(e) => return Err(format!("read: {}", e)),
+                "write_bytes:" => {
+                    write =
+                        Some(u64::from_str(value).map_err(|e| format!("parse write_bytes: {e}"))?)
+                }
+                _ => {}
             }
         }
-        Ok(io_bytes)
+    }
+    match (read, write) {
+        (Some(read), Some(write)) => Ok(IoBytes { read, write }),
+        _ => Err("incomplete proc I/O sample".to_owned()),
     }
 }
 
@@ -103,6 +123,7 @@ struct LocalIoStats {
     id: ThreadId,
     io_type: IoType,
     last_flushed: IoBytes,
+    was_typed: bool,
 }
 
 impl LocalIoStats {
@@ -111,6 +132,7 @@ impl LocalIoStats {
             id: ThreadId::current(),
             io_type: IO_TYPE.with(|io_type| io_type.get()),
             last_flushed: IoBytes::default(),
+            was_typed: IO_TYPE.with(|io_type| io_type.get() != IoType::Other),
         }
     }
 }
@@ -163,11 +185,14 @@ impl AtomicIoBytes {
 
 /// Flushes the local I/O stats to global I/O stats.
 #[inline]
-fn flush_thread_io(sentinel: &mut LocalIoStats) {
+fn flush_thread_io(sentinel: &mut LocalIoStats) -> bool {
     if let Ok(io_bytes) = sentinel.id.fetch_io_bytes() {
         GLOBAL_IO_STATS[sentinel.io_type as usize]
             .fetch_add(io_bytes - sentinel.last_flushed, Ordering::Relaxed);
         sentinel.last_flushed = io_bytes;
+        true
+    } else {
+        false
     }
 }
 
@@ -201,6 +226,7 @@ pub fn set_io_type(new_io_type: IoType) {
                 let mut sentinel = stats.stats.lock();
                 flush_thread_io(&mut sentinel);
                 sentinel.io_type = new_io_type;
+                sentinel.was_typed |= new_io_type != IoType::Other;
             });
             io_type.set(new_io_type);
         }
@@ -211,16 +237,124 @@ pub fn get_io_type() -> IoType {
     IO_TYPE.with(|io_type| io_type.get())
 }
 
-pub fn fetch_io_bytes() -> [IoBytes; IoType::COUNT] {
-    let mut bytes: [IoBytes; IoType::COUNT] = Default::default();
-    // Keep proc reads outside the registry lock so collection does not block
-    // thread registration or cleanup while accessing procfs.
-    let sentinels = LOCAL_IO_STATS.lock().clone();
-    for sentinel in sentinels {
-        flush_thread_io(&mut sentinel.lock());
+#[derive(Default)]
+struct ResidualExperiment {
+    process: Option<BufReader<File>>,
+    other: IoBytes,
+    samples: u64,
+}
+
+impl ResidualExperiment {
+    fn process_bytes(&mut self) -> Result<IoBytes, String> {
+        if self.process.is_none() {
+            self.process = Some(BufReader::with_capacity(
+                PROC_IO_READER_CAPACITY,
+                File::open("/proc/self/io").map_err(|e| format!("open process: {e}"))?,
+            ));
+        }
+        read_io_bytes(self.process.as_mut().unwrap())
     }
-    for i in 0..IoType::COUNT {
-        bytes[i] = GLOBAL_IO_STATS[i].load(Ordering::Relaxed);
+}
+
+fn publish_bytes(source: &str, bytes: IoBytes) {
+    EXPERIMENT_BYTES
+        .with_label_values(&[source, "read"])
+        .set(bytes.read as i64);
+    EXPERIMENT_BYTES
+        .with_label_values(&[source, "write"])
+        .set(bytes.write as i64);
+}
+
+pub fn fetch_io_bytes() -> [IoBytes; IoType::COUNT] {
+    // Serialize complete sample cycles without adding a lock to I/O operations.
+    let mut experiment = RESIDUAL_EXPERIMENT.lock();
+    let start = Instant::now();
+    // Read the process BEFORE taking the registry snapshot, then flush every
+    // thread that has ever been classified. Never-typed threads are only read
+    // afterwards for the reference collector, outside the residual window.
+    let process_before = experiment.process_bytes();
+    let process_read = Instant::now();
+    let sentinels = LOCAL_IO_STATS.lock().clone();
+    let mut complete = process_before.is_ok();
+    let mut typed_count = 0;
+    for sentinel in &sentinels {
+        let mut local = sentinel.lock();
+        if local.was_typed {
+            complete &= flush_thread_io(&mut local);
+            typed_count += 1;
+        }
+    }
+    let mut bytes: [IoBytes; IoType::COUNT] = Default::default();
+    let mut typed = IoBytes::default();
+    for (i, counter) in GLOBAL_IO_STATS.iter().enumerate().skip(1) {
+        bytes[i] = counter.load(Ordering::Relaxed);
+        typed.read += bytes[i].read;
+        typed.write += bytes[i].write;
+    }
+    let typed_read = Instant::now();
+    let process_after = experiment.process_bytes();
+    if let Ok(process) = process_before {
+        publish_bytes("process_before", process);
+        if complete {
+            let residual = process - typed;
+            experiment.other.read = experiment.other.read.max(residual.read);
+            experiment.other.write = experiment.other.write.max(residual.write);
+        }
+    }
+    let bracket_complete = process_after.is_ok();
+    if let Ok(process) = process_after {
+        publish_bytes("process_after", process);
+    }
+    publish_bytes("typed", typed);
+    publish_bytes("residual_other", experiment.other);
+    if !complete {
+        EXPERIMENT_FAILURES.inc();
+    }
+    // Complete the original collector after the residual snapshot. Re-read
+    // all counters because type transitions may have flushed in the meantime.
+    for sentinel in &sentinels {
+        let mut local = sentinel.lock();
+        if !local.was_typed {
+            flush_thread_io(&mut local);
+        }
+    }
+    for (i, counter) in GLOBAL_IO_STATS.iter().enumerate() {
+        bytes[i] = counter.load(Ordering::Relaxed);
+    }
+    let reference_read = Instant::now();
+    publish_bytes("registered_other", bytes[IoType::Other as usize]);
+    experiment.samples += 1;
+    for (field, value) in [
+        (
+            "process_read_seconds",
+            process_read.duration_since(start).as_secs_f64(),
+        ),
+        (
+            "typed_window_seconds",
+            typed_read.duration_since(process_read).as_secs_f64(),
+        ),
+        (
+            "residual_total_seconds",
+            typed_read.duration_since(start).as_secs_f64(),
+        ),
+        (
+            "reference_extra_seconds",
+            reference_read.duration_since(typed_read).as_secs_f64(),
+        ),
+        ("registered_threads", sentinels.len() as f64),
+        ("typed_threads", typed_count as f64),
+        ("complete", f64::from(complete)),
+        ("bracket_complete", f64::from(bracket_complete)),
+        ("sequence", experiment.samples as f64),
+        (
+            "unix_time_seconds",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64(),
+        ),
+    ] {
+        EXPERIMENT_SAMPLE.with_label_values(&[field]).set(value);
     }
     bytes
 }
