@@ -667,10 +667,17 @@ class ManualEnvironment:
                 raise RuntimeError("a stopped process resumed before commit")
             self.journal.record("fault_still_active_before_commit", **still_down)
 
-            commit = self.probe(*route.argv, [route(
-                "commit", start_ts=start_ts, commit_ts=commit_ts, timeout_ms=5000)])[0]
-            if not commit.get("ok"):
-                raise RuntimeError("commit failed: %s" % json.dumps(commit)[:400])
+            commit = None
+            for attempt in range(3):
+                commit = self.probe(*route.argv, [route(
+                    "commit", start_ts=start_ts, commit_ts=commit_ts, timeout_ms=5000)])[0]
+                if commit.get("ok"):
+                    break
+                # The first commit after leadership moves can wait for the
+                # witness to catch up; Commit is idempotent for one start_ts.
+                if attempt == 2:
+                    raise RuntimeError("commit failed: %s" % json.dumps(commit)[:400])
+                time.sleep(2)
             read = self.probe(*route.argv, [route(
                 "get", read_ts=read_ts, return_value=True, timeout_ms=5000)])[0]
             digest = hashlib.sha256(value).hexdigest()
