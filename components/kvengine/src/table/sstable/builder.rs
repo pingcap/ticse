@@ -16,7 +16,6 @@ use crate::table::{
     SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
     blobtable::BlobRef,
     compression::{lz4_compress_append, zstd_compress_append},
-    format,
 };
 
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
@@ -93,13 +92,17 @@ pub(crate) struct EntrySlice {
 
 #[allow(dead_code)]
 impl EntrySlice {
-    pub(crate) fn data_len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub(crate) fn check_append(&self, len: usize) -> Result<()> {
-        format::sum(&[self.buf.len(), len])?;
-        format::sum(&[self.end_offs.len(), 1])?;
+    /// Appends an entry only if its cumulative end offset fits in u32.
+    /// Format errors leave the entry slice unchanged.
+    pub(crate) fn try_append(&mut self, data: &[u8]) -> Result<()> {
+        let end_off = self
+            .buf
+            .len()
+            .checked_add(data.len())
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or(Error::FormatLimitExceeded)?;
+        self.buf.extend_from_slice(data);
+        self.end_offs.push(end_off);
         Ok(())
     }
 
@@ -1118,6 +1121,24 @@ mod tests {
         assert_eq!(slice.get_entry(0), b"key1");
         assert_eq!(slice.get_entry(1), b"key2");
         assert_eq!(slice.get_last(), b"key2");
+    }
+
+    #[test]
+    fn test_entry_slice_try_append_preserves_offsets() {
+        let mut slice = EntrySlice::default();
+        slice.append(b"key1");
+        slice.try_append(b"").unwrap();
+        slice.try_append(b"key2").unwrap();
+
+        assert_eq!(slice.end_offs, [4, 4, 8]);
+        assert_eq!(slice.get_entry(0), b"key1");
+        assert_eq!(slice.get_entry(1), b"");
+        assert_eq!(slice.get_last(), b"key2");
+
+        slice.reset();
+        slice.try_append(b"key3").unwrap();
+        assert_eq!(slice.end_offs, [4]);
+        assert_eq!(slice.get_last(), b"key3");
     }
 
     #[test]

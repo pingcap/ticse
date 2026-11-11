@@ -1474,10 +1474,10 @@ Invariants:
 - TxnFile is identified by (shard_id, shard_ver, start_ts).
 - Contains a list of TxnChunks, each with an index over key ranges.
 - TxnCtx records the key bounds and metadata used for reads.
-- Txn upload callers use `TxnChunkBuilder::check_add_entry` and `check_finish`
-  before its infallible encoding APIs. Bounds include temporary entry offsets,
-  block addresses and cumulative section/footer offsets, using full keys rather
-  than prefix-compression savings.
+- `TxnChunkBuilder::add_entry` checks entry lengths and block/key addresses;
+  finalization checks actual encoded section lengths and cumulative footer
+  offsets before appending output. An accepted entry does not guarantee that
+  the completed chunk fits. Discard the builder on error; no file is published.
 
 ### 21.3 TxnChunkManager
 

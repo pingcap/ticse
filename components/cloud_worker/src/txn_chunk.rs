@@ -250,18 +250,17 @@ pub(crate) async fn create_txn_chunk(
                 "out-of-order transaction keys",
             ));
         }
-        if let Err(e) = txn_chunk_builder.check_add_entry(inner_key.len(), entry.value.len()) {
+        if let Err(e) = txn_chunk_builder.add_entry(inner_key, entry.op, entry.action, entry.value)
+        {
             return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
         }
-        txn_chunk_builder.add_entry(inner_key, entry.op, entry.action, entry.value);
         previous_key = Some(inner_key);
     }
     drop(body);
-    if let Err(e) = txn_chunk_builder.check_finish() {
+    let mut txn_chunk_buf = vec![];
+    if let Err(e) = txn_chunk_builder.finish(&mut txn_chunk_buf) {
         return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
     }
-    let mut txn_chunk_buf = vec![];
-    txn_chunk_builder.finish(&mut txn_chunk_buf);
     let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
     fail::fail_point!("worker_txn_chunk_before_upload");
     if let Err(err) = dfs.create(chunk_id, txn_chunk_buf.into(), opts).await {

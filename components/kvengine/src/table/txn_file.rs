@@ -1553,74 +1553,6 @@ pub struct TxnChunkBuilder {
 }
 
 impl TxnChunkBuilder {
-    /// Validates an entry before any mutation or narrowing address conversion.
-    /// Full-key bounds intentionally do not rely on prefix compression.
-    pub fn check_add_entry(&self, key_len: usize, val_len: usize) -> Result<()> {
-        check_key_addr(self.block_offsets.len(), self.block.length())?;
-        u16::try_from(key_len).map_err(|_| Error::FormatLimitExceeded)?;
-        self.block.tmp_keys.check_append(key_len)?;
-        self.block.tmp_vals.check_append(val_len)?;
-        let entries = format::sum(&[self.block.length(), 1])?;
-        let kv_size = format::sum(&[
-            self.block.kv_size,
-            key_len,
-            val_len,
-            if self.store_pessimistic_action() {
-                2
-            } else {
-                1
-            },
-        ])?;
-        let data = format::sum(&[
-            self.data_buf.len(),
-            checked_txn_block_size(entries, kv_size)?,
-        ])?;
-        let first_key_len = if self.block.length() > 0 {
-            self.block.tmp_keys.get_entry(0).len()
-        } else {
-            key_len
-        };
-        checked_txn_file_size(
-            data,
-            format::sum(&[self.block_offsets.len(), 1])?,
-            format::sum(&[self.block_keys.data_len(), first_key_len])?,
-            key_len,
-            format::sum(&[self.hash_idx_builder.key_hashes.len(), 1])?,
-        )?;
-        Ok(())
-    }
-
-    /// Validates pending blocks, indexes and cumulative footer offsets before
-    /// finishing. This is independent of the worker's available memory budget.
-    pub fn check_finish(&self) -> Result<()> {
-        let pending = self.block.length() > 0;
-        let data = format::sum(&[
-            self.data_buf.len(),
-            checked_txn_block_size(self.block.length(), self.block.kv_size)?,
-        ])?;
-        let key_bytes = format::sum(&[
-            self.block_keys.data_len(),
-            if pending {
-                self.block.tmp_keys.get_entry(0).len()
-            } else {
-                0
-            },
-        ])?;
-        let biggest = if pending {
-            self.block.tmp_keys.get_last().len()
-        } else {
-            self.biggest_key.len()
-        };
-        checked_txn_file_size(
-            data,
-            format::sum(&[self.block_offsets.len(), usize::from(pending)])?,
-            key_bytes,
-            biggest,
-            self.hash_idx_builder.key_hashes.len(),
-        )?;
-        Ok(())
-    }
-
     pub fn new(
         chunk_id: u64,
         target_block_size: usize,
@@ -1642,40 +1574,48 @@ impl TxnChunkBuilder {
         self.file_format_version >= TXN_FILE_FORMAT_V2
     }
 
+    /// Appends an entry with checked lengths and addresses. Final file offsets
+    /// are checked by `finish`. Discard the builder on error.
     pub fn add_entry(
         &mut self,
         inner_key: InnerKey<'_>,
         op: u8,
         pessimistic_action: PessimisticAction,
         val: &[u8],
-    ) {
-        let key_hash = farmhash::fingerprint64(inner_key.deref());
-
+    ) -> Result<()> {
         let key = inner_key.deref();
-
-        let block_idx = self.block_offsets.len() as u16;
-        let key_idx = self.block.tmp_keys.length() as u16;
+        let block_idx =
+            u16::try_from(self.block_offsets.len()).map_err(|_| Error::FormatLimitExceeded)?;
+        let key_idx = u16::try_from(self.block.length()).map_err(|_| Error::FormatLimitExceeded)?;
+        u16::try_from(key.len()).map_err(|_| Error::FormatLimitExceeded)?;
+        let key_hash = farmhash::fingerprint64(key);
         self.hash_idx_builder
             .add_key_hash(key_hash, KeyAddr::new(block_idx, key_idx));
-        let entry_size = U8_SIZE /* op */
+        let entry_size = (U8_SIZE /* op */
             + if self.store_pessimistic_action() {
                 U8_SIZE /* pessimistic_action */
             } else {
                 0
             }
-            + key.len()
-            + val.len();
+            + key.len())
+        .checked_add(val.len())
+        .ok_or(Error::FormatLimitExceeded)?;
         self.block.tmp_ops.push(op);
         self.block
             .tmp_pessimistic_actions
             .push(pessimistic_action as u8);
-        self.block.tmp_keys.append(key);
-        self.block.tmp_vals.append(val);
-        self.block.kv_size += entry_size;
+        self.block.tmp_keys.try_append(key)?;
+        self.block.tmp_vals.try_append(val)?;
+        self.block.kv_size = self
+            .block
+            .kv_size
+            .checked_add(entry_size)
+            .ok_or(Error::FormatLimitExceeded)?;
         self.block.update_common_prefix_len();
         if self.block.block_size() >= self.target_block_size {
-            self.finish_block();
+            self.finish_block()?;
         }
+        Ok(())
     }
 
     fn build_properties(&self, buf: &mut Vec<u8>) {
@@ -1730,9 +1670,11 @@ impl TxnChunkBuilder {
         buf.put_slice(val);
     }
 
-    fn finish_block(&mut self) {
-        self.block_keys.append(self.block.tmp_keys.get_entry(0));
-        self.block_offsets.push(self.data_buf.len() as u32);
+    fn finish_block(&mut self) -> Result<()> {
+        self.block_keys
+            .try_append(self.block.tmp_keys.get_entry(0))?;
+        self.block_offsets
+            .push(u32::try_from(self.data_buf.len()).map_err(|_| Error::FormatLimitExceeded)?);
         let common_prefix_len = self.block.common_prefix_len;
         let num_entries = self.block.tmp_keys.length();
         let block_offset = self.data_buf.len();
@@ -1749,13 +1691,23 @@ impl TxnChunkBuilder {
             self.data_buf.put_u32_le(entry_offset);
             let key = self.block.tmp_keys.get_entry(i);
             let val = self.block.tmp_vals.get_entry(i);
-            entry_offset += (2 + key.len() + entry_op_len + val.len() - common_prefix_len) as u32;
+            let entry_size = format::checked_u32_sum(&[
+                2,
+                key.len() - common_prefix_len,
+                entry_op_len,
+                val.len(),
+            ])? as u32;
+            entry_offset = entry_offset
+                .checked_add(entry_size)
+                .ok_or(Error::FormatLimitExceeded)?;
         }
         self.data_buf.put_u32_le(entry_offset);
         for i in 0..num_entries {
             let key = self.block.tmp_keys.get_entry(i);
-            self.data_buf
-                .put_u16_le((key.len() - common_prefix_len) as u16);
+            self.data_buf.put_u16_le(
+                u16::try_from(key.len() - common_prefix_len)
+                    .map_err(|_| Error::FormatLimitExceeded)?,
+            );
             self.data_buf.extend_from_slice(&key[common_prefix_len..]);
             let op = self.block.tmp_ops[i];
             let pessimistic_action = if self.store_pessimistic_action() {
@@ -1766,10 +1718,16 @@ impl TxnChunkBuilder {
             if pessimistic_action != PessimisticAction::SkipCheck {
                 match pessimistic_action {
                     PessimisticAction::DoCheck => {
-                        self.pessimistic_lock_count += 1;
+                        self.pessimistic_lock_count = self
+                            .pessimistic_lock_count
+                            .checked_add(1)
+                            .ok_or(Error::FormatLimitExceeded)?;
                     }
                     PessimisticAction::DoConstraintCheck => {
-                        self.pessimistic_check_constraint_count += 1;
+                        self.pessimistic_check_constraint_count = self
+                            .pessimistic_check_constraint_count
+                            .checked_add(1)
+                            .ok_or(Error::FormatLimitExceeded)?;
                     }
                     _ => {}
                 }
@@ -1777,11 +1735,17 @@ impl TxnChunkBuilder {
             } else {
                 match op {
                     OP_INSERT => {
-                        self.insert_count += 1;
+                        self.insert_count = self
+                            .insert_count
+                            .checked_add(1)
+                            .ok_or(Error::FormatLimitExceeded)?;
                         has_constraint = true;
                     }
                     OP_CHECK_NOT_EXIST => {
-                        self.check_not_exist_count += 1;
+                        self.check_not_exist_count = self
+                            .check_not_exist_count
+                            .checked_add(1)
+                            .ok_or(Error::FormatLimitExceeded)?;
                         has_constraint = true;
                     }
                     _ => {}
@@ -1795,7 +1759,7 @@ impl TxnChunkBuilder {
             self.data_buf.extend_from_slice(val);
         }
         // if this is a pessimistic txn, then we only use pessimic related count.
-        if self.pessimistic_lock_count + self.pessimistic_check_constraint_count > 0 {
+        if self.pessimistic_lock_count > 0 || self.pessimistic_check_constraint_count > 0 {
             self.insert_count = 0;
             self.check_not_exist_count = 0;
         }
@@ -1806,21 +1770,28 @@ impl TxnChunkBuilder {
             .extend_from_slice(self.block.tmp_keys.get_last());
         self.check_constraint_blocks.push(has_constraint);
         self.block.reset();
+        Ok(())
     }
 
-    fn build_index(&mut self) {
+    fn build_index(&mut self) -> Result<()> {
         let num_blocks = self.block_keys.length();
         self.idx_buf.put_u32_le(num_blocks as u32);
         for i in 0..num_blocks {
             let block_offset = self.block_offsets[i];
             self.idx_buf.put_u32_le(block_offset);
         }
-        self.idx_buf.put_u32_le(self.data_buf.len() as u32);
+        self.idx_buf.put_u32_le(
+            u32::try_from(self.data_buf.len()).map_err(|_| Error::FormatLimitExceeded)?,
+        );
         let mut offset = 0u32;
         for i in 0..num_blocks {
             self.idx_buf.put_u32_le(offset);
             let block_key = self.block_keys.get_entry(i);
-            offset += block_key.len() as u32;
+            offset = offset
+                .checked_add(
+                    u32::try_from(block_key.len()).map_err(|_| Error::FormatLimitExceeded)?,
+                )
+                .ok_or(Error::FormatLimitExceeded)?;
         }
         self.idx_buf.put_u32_le(offset);
         for i in 0..num_blocks {
@@ -1830,6 +1801,7 @@ impl TxnChunkBuilder {
         self.idx_buf.extend_from_slice(&self.biggest_key);
         let checksum = self.checksum_type.checksum(&self.idx_buf);
         self.idx_buf.put_u32_le(checksum);
+        Ok(())
     }
 
     fn build_blocks(&self, output: &mut Vec<u8>) {
@@ -1848,25 +1820,32 @@ impl TxnChunkBuilder {
         }
     }
 
-    pub fn finish(&mut self, data_buf: &mut Vec<u8>) {
+    /// Appends the encoded chunk after checking its actual section lengths and
+    /// footer offsets. Errors leave the output unchanged; discard the builder.
+    pub fn finish(&mut self, data_buf: &mut Vec<u8>) -> Result<()> {
         if self.block.length() > 0 {
-            self.finish_block();
+            self.finish_block()?;
         }
 
         debug_assert_eq!(self.check_constraint_blocks.len(), self.block_keys.length());
 
-        self.build_index();
-        let (bucket_buf, entry_buf) = self.hash_idx_builder.build();
+        self.build_index()?;
+        let (bucket_buf, entry_buf) = self.hash_idx_builder.build()?;
         let mut hash_index_checksum = self.checksum_type.checksum(&bucket_buf);
         hash_index_checksum = self.checksum_type.append(hash_index_checksum, &entry_buf);
-        let hash_index_len = bucket_buf.len() + entry_buf.len() + 4;
+        let hash_index_len = format::checked_u32_sum(&[bucket_buf.len(), entry_buf.len(), 4])?;
         let mut props = vec![];
         self.build_properties(&mut props);
-        let size = self.data_buf.len()
-            + self.idx_buf.len()
-            + hash_index_len
-            + props.len()
-            + TXN_FILE_CHUNK_FOOTER_SIZE;
+        let index_offset = format::checked_u32_size(Some(self.data_buf.len()))? as u32;
+        let hash_index_offset =
+            format::checked_u32_sum(&[index_offset as usize, self.idx_buf.len()])? as u32;
+        let properties_offset =
+            format::checked_u32_sum(&[hash_index_offset as usize, hash_index_len])? as u32;
+        let size = format::checked_u32_sum(&[
+            properties_offset as usize,
+            props.len(),
+            TXN_FILE_CHUNK_FOOTER_SIZE,
+        ])?;
         data_buf.reserve(size);
         self.build_blocks(data_buf);
         data_buf.extend_from_slice(&self.idx_buf);
@@ -1874,9 +1853,6 @@ impl TxnChunkBuilder {
         data_buf.extend_from_slice(&entry_buf);
         data_buf.put_u32_le(hash_index_checksum);
         data_buf.extend_from_slice(&props);
-        let index_offset = self.data_buf.len() as u32;
-        let hash_index_offset = index_offset + self.idx_buf.len() as u32;
-        let properties_offset = hash_index_offset + hash_index_len as u32;
         let footer = TxnChunkFooter {
             index_offset,
             hash_index_offset,
@@ -1887,70 +1863,8 @@ impl TxnChunkBuilder {
             magic: TXN_FILE_MAGIC,
         };
         footer.marshal(data_buf);
+        Ok(())
     }
-}
-
-fn check_key_addr(block_idx: usize, key_idx: usize) -> Result<()> {
-    u16::try_from(block_idx).map_err(|_| Error::FormatLimitExceeded)?;
-    u16::try_from(key_idx).map_err(|_| Error::FormatLimitExceeded)?;
-    Ok(())
-}
-
-fn checked_txn_block_size(entries: usize, kv_size: usize) -> Result<usize> {
-    if entries == 0 {
-        return Ok(0);
-    }
-    // entry count, prefix length, end offset, checksum; then each offset and
-    // key-length field. kv_size already includes operation/action bytes.
-    format::sum(&[14, format::product(entries, 6)?, kv_size])
-}
-
-fn checked_txn_file_size(
-    data: usize,
-    blocks: usize,
-    key_bytes: usize,
-    biggest: usize,
-    entries: usize,
-) -> Result<usize> {
-    // Block/key addresses are zero based, so 65536 blocks are representable.
-    if blocks > u16::MAX as usize + 1 {
-        return Err(Error::FormatLimitExceeded);
-    }
-    let index = format::sum(&[16, format::product(blocks, 8)?, key_bytes, biggest])?;
-    let buckets = (entries
-        .checked_next_power_of_two()
-        .ok_or(Error::FormatLimitExceeded)?
-        / 4)
-    .max(2);
-    let hash_index = format::sum(&[
-        12,
-        format::product(buckets, 4)?,
-        format::product(entries, 12)?,
-    ])?;
-    let scalar_properties = [
-        TXN_FILE_PROP_INSERT_COUNT,
-        TXN_FILE_PROP_CHECK_NON_EXIST_COUNT,
-        TXN_FILE_PROP_PESSIMISTIC_LOCK_COUNT,
-        TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT,
-        TXN_FILE_PROP_ENCRYPTION_VER,
-    ]
-    .iter()
-    .map(|key| 6 + key.len() + 4)
-    .sum::<usize>();
-    let properties = format::sum(&[
-        scalar_properties,
-        6,
-        TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS.len(),
-        blocks,
-        4,
-    ])?;
-    format::sum(&[
-        data,
-        index,
-        hash_index,
-        properties,
-        TXN_FILE_CHUNK_FOOTER_SIZE,
-    ])
 }
 
 #[derive(Default)]
@@ -2091,16 +2005,27 @@ impl HashIndexBuilder {
         self.key_hashes.push((key_hash, key_addr))
     }
 
-    pub(crate) fn build(&mut self) -> (Vec<u8>, Vec<u8>) {
-        let num_buckets = (self.key_hashes.len().next_power_of_two() / 4).max(2);
+    pub(crate) fn build(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let entry_capacity = format::checked_u32_product(self.key_hashes.len(), 12)?;
+        let num_buckets = (self
+            .key_hashes
+            .len()
+            .checked_next_power_of_two()
+            .ok_or(Error::FormatLimitExceeded)?
+            / 4)
+        .max(2);
+        // Bucket count (4 bytes), initial zero offset (4 bytes), then one
+        // 4-byte end offset per bucket.
+        let bucket_capacity =
+            format::checked_u32_sum(&[8, format::checked_u32_product(num_buckets, 4)?])?;
         let bucket_mask = (num_buckets - 1) as u64;
         self.key_hashes.sort_by(|&(hash_a, _), &(hash_b, _)| {
             (hash_a & bucket_mask).cmp(&(hash_b & bucket_mask))
         });
-        let mut bucket_buf = Vec::with_capacity(4 + num_buckets * 4 + 4);
+        let mut bucket_buf = Vec::with_capacity(bucket_capacity);
         bucket_buf.put_u32_le(num_buckets as u32);
         bucket_buf.put_u32_le(0u32);
-        let mut entry_buf = Vec::with_capacity(self.key_hashes.len() * 12);
+        let mut entry_buf = Vec::with_capacity(entry_capacity);
         let mut current_bucket = 0;
         for &(key_hash, key_addr) in &self.key_hashes {
             let bucket_num = (key_hash & bucket_mask) as usize;
@@ -2116,7 +2041,7 @@ impl HashIndexBuilder {
             bucket_buf.put_u32_le(entry_buf.len() as u32);
             current_bucket += 1;
         }
-        (bucket_buf, entry_buf)
+        Ok((bucket_buf, entry_buf))
     }
 }
 
@@ -2193,41 +2118,179 @@ impl BlockBitmap {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn test_txn_format_bounds_accept_boundaries_and_reject_overflow() {
+    fn test_txn_finish_uses_encoded_section_lengths() {
         use super::*;
 
-        let max = u32::MAX as usize;
-        check_key_addr(u16::MAX as usize, u16::MAX as usize).unwrap();
-        check_key_addr(u16::MAX as usize + 1, 0).unwrap_err();
-        check_key_addr(0, u16::MAX as usize + 1).unwrap_err();
-        assert_eq!(checked_txn_block_size(1, max - 20).unwrap(), max);
-        checked_txn_block_size(1, max - 19).unwrap_err();
-        checked_txn_block_size(usize::MAX, 0).unwrap_err();
-        let overhead = checked_txn_file_size(0, 1, 3, 3, 1).unwrap();
-        assert_eq!(
-            checked_txn_file_size(max - overhead, 1, 3, 3, 1).unwrap(),
-            max
-        );
-        checked_txn_file_size(max - overhead + 1, 1, 3, 3, 1).unwrap_err();
-        checked_txn_file_size(0, 65536, 0, 0, 1).unwrap();
-        checked_txn_file_size(0, 65537, 0, 0, 1).unwrap_err();
-        checked_txn_file_size(0, 1, 0, 0, max / 12 + 1).unwrap_err();
-        checked_txn_file_size(0, 1, 0, 0, usize::MAX).unwrap_err();
+        for version in [TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2] {
+            let encode = |kv_size| {
+                let mut builder = TxnChunkBuilder::new(1, usize::MAX, None, version);
+                let key = vec![b'k'; u16::MAX as usize];
+                builder
+                    .add_entry(
+                        InnerKey::from_inner_buf(&key),
+                        OP_PUT,
+                        PessimisticAction::SkipCheck,
+                        b"v",
+                    )
+                    .unwrap();
+                if let Some(kv_size) = kv_size {
+                    // Simulate large uncompressed accounting without a multi-GiB allocation.
+                    builder.block.kv_size = kv_size;
+                }
+                let mut output = vec![];
+                builder.finish(&mut output).unwrap();
+                let mut footer = TxnChunkFooter::default();
+                footer.unmarshal(&output[output.len() - TXN_FILE_CHUNK_FOOTER_SIZE..]);
+                assert_eq!(footer.index_offset as usize, builder.data_buf.len());
+                assert_eq!(
+                    footer.hash_index_offset as usize,
+                    builder.data_buf.len() + builder.idx_buf.len()
+                );
+                let (buckets, entries) = builder.hash_idx_builder.build().unwrap();
+                assert_eq!(
+                    footer.properties_offset as usize,
+                    footer.hash_index_offset as usize + buckets.len() + entries.len() + 4
+                );
+                let mut properties = vec![];
+                builder.build_properties(&mut properties);
+                assert_eq!(
+                    output.len(),
+                    footer.properties_offset as usize
+                        + properties.len()
+                        + TXN_FILE_CHUNK_FOOTER_SIZE
+                );
+                output
+            };
+            assert_eq!(encode(Some(u32::MAX as usize)), encode(None));
+        }
     }
 
     #[test]
-    fn test_txn_format_rejection_precedes_mutation() {
+    fn test_txn_entry_length_and_size_overflow_rejected() {
+        use super::*;
+
+        for version in [TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2] {
+            let mut builder = TxnChunkBuilder::new(1, usize::MAX, None, version);
+            let key = vec![b'k'; u16::MAX as usize];
+            builder
+                .add_entry(
+                    InnerKey::from_inner_buf(&key),
+                    OP_PUT,
+                    PessimisticAction::SkipCheck,
+                    b"v",
+                )
+                .unwrap();
+            let oversized_key = vec![b'k'; u16::MAX as usize + 1];
+            assert!(matches!(
+                builder.add_entry(
+                    InnerKey::from_inner_buf(&oversized_key),
+                    OP_PUT,
+                    PessimisticAction::SkipCheck,
+                    b"v",
+                ),
+                Err(Error::FormatLimitExceeded)
+            ));
+            assert_eq!(builder.block.tmp_keys.length(), 1);
+            assert_eq!(builder.block.tmp_keys.get_entry(0), key);
+            assert_eq!(builder.block.tmp_vals.get_entry(0), b"v");
+            assert_eq!(builder.block.tmp_ops, [OP_PUT]);
+            assert_eq!(builder.hash_idx_builder.key_hashes.len(), 1);
+            assert!(builder.data_buf.is_empty());
+            assert!(builder.block_offsets.is_empty());
+
+            // Force arithmetic overflow without allocating a multi-GiB entry.
+            builder.block.kv_size = usize::MAX;
+            assert!(matches!(
+                builder.add_entry(
+                    InnerKey::from_inner_buf(&key),
+                    OP_PUT,
+                    PessimisticAction::SkipCheck,
+                    b"v",
+                ),
+                Err(Error::FormatLimitExceeded)
+            ));
+            assert_eq!(builder.block.kv_size, usize::MAX);
+        }
+    }
+
+    #[test]
+    fn test_txn_entry_size_includes_op_and_optional_action() {
+        use super::*;
+
+        for (version, op_and_action_size) in [(TXN_FILE_FORMAT_V1, 1), (TXN_FILE_FORMAT_V2, 2)] {
+            let mut builder = TxnChunkBuilder::new(1, usize::MAX, None, version);
+            let key = b"key";
+            let value = b"value";
+            for entries in 1..=2 {
+                builder
+                    .add_entry(
+                        InnerKey::from_inner_buf(key),
+                        OP_PUT,
+                        PessimisticAction::SkipCheck,
+                        value,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    builder.block.kv_size,
+                    entries * (key.len() + value.len() + op_and_action_size)
+                );
+                assert_eq!(
+                    builder.block.block_size(),
+                    entries * (value.len() + op_and_action_size)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_txn_entry_address_overflow_preserves_accepted_entries() {
+        use super::*;
+
+        for block_size in [1, usize::MAX] {
+            let mut builder = TxnChunkBuilder::new(1, block_size, None, TXN_FILE_FORMAT_V2);
+            let key = InnerKey::from_inner_buf(b"k");
+            // Exercise both the largest block address and the largest key address.
+            for _ in 0..=u16::MAX {
+                builder
+                    .add_entry(key, OP_PUT, PessimisticAction::SkipCheck, b"")
+                    .unwrap();
+            }
+            let blocks = builder.block_offsets.len();
+            let keys = builder.block.length();
+            let data_len = builder.data_buf.len();
+            assert!(matches!(
+                builder.add_entry(key, OP_PUT, PessimisticAction::SkipCheck, b""),
+                Err(Error::FormatLimitExceeded)
+            ));
+            assert_eq!(builder.block_offsets.len(), blocks);
+            assert_eq!(builder.block.length(), keys);
+            assert_eq!(builder.data_buf.len(), data_len);
+            assert_eq!(builder.hash_idx_builder.key_hashes.len(), 65536);
+            builder.finish(&mut vec![]).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_txn_finish_format_error_preserves_output() {
         use super::*;
 
         let mut builder = TxnChunkBuilder::new(1, usize::MAX, None, TXN_FILE_FORMAT_V2);
-        builder.check_add_entry(65535, 0).unwrap();
-        builder.check_add_entry(65536, 0).unwrap_err();
-        builder.check_add_entry(1, u32::MAX as usize).unwrap_err();
-        builder.block_offsets.resize(65536, 0);
-        builder.check_add_entry(1, 0).unwrap_err();
-        assert_eq!(builder.block.tmp_keys.length(), 0);
-        assert!(builder.data_buf.is_empty());
-        assert!(builder.hash_idx_builder.key_hashes.is_empty());
+        builder
+            .add_entry(
+                InnerKey::from_inner_buf(b"k"),
+                OP_PUT,
+                PessimisticAction::DoCheck,
+                b"v",
+            )
+            .unwrap();
+        // Exercise a checked serialization counter without billions of entries.
+        builder.pessimistic_lock_count = u32::MAX;
+        let mut output = vec![42];
+        assert!(matches!(
+            builder.finish(&mut output),
+            Err(Error::FormatLimitExceeded)
+        ));
+        assert_eq!(output, [42]);
     }
 
     use std::{collections::HashSet, iter::Iterator as StdIterator, sync::Arc};
@@ -2523,15 +2586,17 @@ mod tests {
             let key = kb.i_to_key(i);
             let val = get_test_value(i);
             let op = op_fn(i);
-            chunk_builder.add_entry(
-                InnerKey::from_outer_key(&key),
-                op,
-                PessimisticAction::SkipCheck,
-                val.as_bytes(),
-            );
+            chunk_builder
+                .add_entry(
+                    InnerKey::from_outer_key(&key),
+                    op,
+                    PessimisticAction::SkipCheck,
+                    val.as_bytes(),
+                )
+                .unwrap();
         }
         let mut chunk_data = vec![];
-        chunk_builder.finish(&mut chunk_data);
+        chunk_builder.finish(&mut chunk_data).unwrap();
         let chunk_file = Arc::new(InMemFile::new(id, chunk_data.into()));
         TxnChunk::new(
             chunk_file,

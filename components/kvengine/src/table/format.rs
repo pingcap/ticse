@@ -14,19 +14,24 @@
 
 use super::{Error, Result};
 
-/// Checks arithmetic and the u32 lengths/offsets shared by upload file formats.
-pub(super) fn size(value: Option<usize>) -> Result<usize> {
+/// Returns a size as usize for buffer calculations, rejecting arithmetic
+/// overflow (`None`) and values above u32::MAX.
+pub(super) fn checked_u32_size(value: Option<usize>) -> Result<usize> {
     value
         .filter(|&v| v <= u32::MAX as usize)
         .ok_or(Error::FormatLimitExceeded)
 }
 
-pub(super) fn sum(values: &[usize]) -> Result<usize> {
-    size(values.iter().try_fold(0usize, |n, &v| n.checked_add(v)))
+/// Returns the sum as usize, rejecting arithmetic overflow and values above
+/// u32::MAX.
+pub(super) fn checked_u32_sum(values: &[usize]) -> Result<usize> {
+    checked_u32_size(values.iter().try_fold(0usize, |n, &v| n.checked_add(v)))
 }
 
-pub(super) fn product(count: usize, width: usize) -> Result<usize> {
-    size(count.checked_mul(width))
+/// Returns the product as usize, rejecting arithmetic overflow and values above
+/// u32::MAX.
+pub(super) fn checked_u32_product(count: usize, width: usize) -> Result<usize> {
+    checked_u32_size(count.checked_mul(width))
 }
 
 #[cfg(test)]
@@ -34,13 +39,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_format_size_boundaries() {
+    fn test_checked_u32_arithmetic_boundaries() {
         let max = u32::MAX as usize;
-        assert_eq!(sum(&[max - 1, 1]).unwrap(), max);
-        sum(&[max, 1]).unwrap_err();
-        sum(&[usize::MAX, 1]).unwrap_err();
-        assert_eq!(product(max / 4, 4).unwrap(), max - 3);
-        product(max / 4 + 1, 4).unwrap_err();
-        product(usize::MAX, 12).unwrap_err();
+        assert_eq!(checked_u32_sum(&[max - 1, 1]).unwrap(), max);
+        checked_u32_sum(&[max, 1]).unwrap_err();
+        checked_u32_sum(&[usize::MAX, 1]).unwrap_err();
+        assert_eq!(checked_u32_product(max / 4, 4).unwrap(), max - 3);
+        checked_u32_product(max / 4 + 1, 4).unwrap_err();
+        checked_u32_product(usize::MAX, 12).unwrap_err();
     }
 }
