@@ -133,6 +133,7 @@ cloud_encryption = { workspace = true }
 cloud_server = { workspace = true }
 cloud_worker = { workspace = true }
 collections = { workspace = true }
+crc32c = { workspace = true }
 crc64fast = { workspace = true }
 crossbeam = { workspace = true }
 dashmap = { workspace = true }

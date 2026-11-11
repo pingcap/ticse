@@ -330,6 +330,7 @@ impl Manifest {
         }
         self.offset = offset;
         fs::rename(&tmp_path, &self.file_path)?;
+        fail::fail_point!("rfengine::manifest_before_sync_dir");
         file_system::sync_dir(dir)?;
         self.file = OpenOptions::new()
             .read(true)

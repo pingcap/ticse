@@ -950,12 +950,6 @@ impl EngineCore {
 
     fn sync_local_file_parent(id: u64, file_path: &Path) -> Result<()> {
         let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
-        fail::fail_point!("kvengine::write_local_file_sync_dir_error", |_| {
-            Err(Error::Io {
-                err: std::io::Error::other("injected: write_local_file sync dir error"),
-                ctx: "write_local_file.sync_dir".to_owned(),
-            })
-        });
         file_system::sync_dir(parent).table_ctx(id, "write_local_file.sync_dir")?;
         record_local_dir_sync_success(parent);
         Ok(())

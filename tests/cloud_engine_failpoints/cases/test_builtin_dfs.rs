@@ -1,11 +1,16 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
+use std::path::{Path, PathBuf};
+
 use builtin_dfs::BuiltinDfs;
 use bytes::Bytes;
 use http::{Request, StatusCode};
 use hyper::{Body, Client};
-use kvengine::dfs::{Dfs, FileType, Options};
+use kvengine::{
+    dfs::{Dfs, FileType, Options},
+    table::get_local_dir,
+};
 use pd_client::PdClient;
 use test_cloud_server::{ServerClusterBuilder, alloc_node_id_vec};
 use tikv::config::TikvConfig;
@@ -17,7 +22,7 @@ use super::{FailpointGuard, cfg_notify_once};
 #[test]
 fn test_builtin_dfs_create_requires_durable_publish_on_single_store() {
     let nodes = alloc_node_id_vec(1);
-    let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {
+    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs.s3_endpoint = "local".to_string();
     })
     .pd_server_cnt(1)
@@ -66,8 +71,13 @@ fn test_builtin_dfs_create_requires_durable_publish_on_single_store() {
     // visible but not yet acknowledged as durable. Retrying the same file must
     // re-run the parent-directory sync instead of accepting a size match.
     let file_id = 12343;
+    let config = cluster.get_node_config(nodes[0]);
+    let mut local_dirs = vec![Path::new(&config.storage.data_dir).join("db")];
+    local_dirs.extend(config.kvengine.extra_dirs.iter().map(PathBuf::from));
+    let local_file_parent = get_local_dir(&local_dirs, file_id);
+    let sync_failure_action = format!("return({})", local_file_parent.display());
     let sync_failure =
-        FailpointGuard::new().cfg("kvengine::write_local_file_sync_dir_error", "return");
+        FailpointGuard::new().cfg("file_system::sync_dir_error", sync_failure_action.as_str());
     assert!(
         runtime
             .block_on(builtin_dfs.create(file_id, data.clone(), opts))
