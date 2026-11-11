@@ -1618,6 +1618,13 @@ impl RaftWorker {
     /// inbox itself remains in the caller's deferred queue. Returning false
     /// means an existing owner can process it through its funded Ready path,
     /// or fresh local resource relief has made the drain plan obsolete.
+    /// Whether the witness still holds a checkpointed prefix it may reclaim.
+    /// A pressure verdict only authorizes work while this is true.
+    fn witness_gc_pending(&self, peer: &Peer) -> bool {
+        let store = peer.get_store();
+        store.witness_gc_limit().unwrap_or_default() > store.truncated_index()
+    }
+
     fn try_begin_witness_pre_step(&mut self, inbox: &mut PeerInbox) -> bool {
         let Some(input) = inbox.msgs.first().map(|message| message.as_ref()) else {
             return false;
@@ -1672,14 +1679,29 @@ impl RaftWorker {
                 .election_elapsed
                 .saturating_add(1)
                 >= self.ctx.cfg.raft_election_timeout_ticks
+            || (self.witness_gc_pending(&peer_fsm.peer)
+                && peer_fsm
+                    .peer
+                    .witness_pressure
+                    .as_ref()
+                    .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg)));
+        // Pressure alone is not work: with nothing left to reclaim and no
+        // election to fund, the window would be handed off immediately and
+        // re-opened by the next heartbeat, sealing the store on every message.
+        let pressure_work_pending = self.witness_gc_pending(&peer_fsm.peer)
+            || witness_election_input(input)
+            || peer_fsm.peer.need_campaign
+            || peer_fsm.peer.get_role() != raft::StateRole::Follower
             || peer_fsm
                 .peer
-                .witness_pressure
-                .as_ref()
-                .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg));
+                .raft_group
+                .raft
+                .election_elapsed
+                .saturating_add(1)
+                >= self.ctx.cfg.raft_election_timeout_ticks;
         let local_recovery = !full_plan
             && owner.is_none()
-            && (!normal_resources
+            && ((!normal_resources && pressure_work_pending)
                 || self
                     .ctx
                     .global
