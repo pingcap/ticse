@@ -1661,7 +1661,8 @@ Why:
   gives each keyspace its own main queue; the small queue stays shared. A keyspace with local IA data wants
   `max(ia_size * ratio, 256 segments)`, where the ratio is `ia_cache_ratio` in
   PD keyspace meta (kept in sync by cloud_server through `WatchKeyspaces`,
-  which keyspace isolation always starts) or the global ratio. The
+  which keyspace isolation always starts; TiKV panics if PD does not support
+  it) or the global ratio. The
   node target is the wanted total clamped by disk-cap, and each keyspace's
   target is its proportional share. The FIFO thread moves each queue toward its
   target: a shrink is at most `cache-capacity-shrink-step` per keyspace per

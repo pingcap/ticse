@@ -668,9 +668,9 @@ pub struct IaConfig {
     pub cache_capacity_shrink_step: ReadableSize,
     /// Give each keyspace its own main queue with a capacity derived from the
     /// keyspace `ia_cache_ratio` in PD keyspace meta, which TiKV then watches
-    /// through PD `WatchKeyspaces`. Keyspaces without it use
-    /// `cache-cap-to-total-data-size-ratio`. Takes effect only with
-    /// `dynamic-capacity`; ignored otherwise.
+    /// through PD `WatchKeyspaces` and panics if PD does not support it.
+    /// Keyspaces without the key use `cache-cap-to-total-data-size-ratio`.
+    /// Takes effect only with `dynamic-capacity`; ignored otherwise.
     #[online_config(skip)]
     pub keyspace_isolation: bool,
 
