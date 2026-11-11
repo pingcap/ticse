@@ -122,7 +122,14 @@ pub async fn reschedule_if_time_slice_exhausted_with_now(now: &mut LazyInstant) 
 fn is_time_slice_exhausted_with_now(now: impl FnOnce() -> Instant) -> bool {
     RESCHEDULE_CONTEXT.with(|slot| {
         slot.borrow().as_ref().is_some_and(|context| {
-            now().saturating_duration_since(context.poll_started_at) >= context.max_time_slice
+            let now = now();
+            let elapsed = now.saturating_duration_since(context.poll_started_at);
+            let exhausted = elapsed >= context.max_time_slice;
+            crate::readpool_trace::checkpoint(
+                now,
+                exhausted.then(|| elapsed.saturating_sub(context.max_time_slice)),
+            );
+            exhausted
         })
     })
 }

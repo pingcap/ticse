@@ -27,6 +27,7 @@ use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
 use tikv_util::{
+    readpool_trace,
     sys::{SysQuota, cpu_time::ProcessStat},
     task_reschedule::PollRescheduleContextGuard,
     time::Instant,
@@ -420,6 +421,7 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
         if self.read_limiter.is_dry_run() {
             return FairQueueAdmissionResult::Ready;
         }
+        readpool_trace::gate_pending(retry_at);
         // TODO(#5480): add fair-gate observability before enabling this path in
         // production. The fair path should expose admit/pending counters and a
         // per-keyspace token-wait histogram instead of logging expected global
@@ -450,6 +452,41 @@ pub trait YatpPollEventTracker {
 
     /// Called after one invocation of the task future's `poll`.
     fn on_poll_end(&mut self, task_finished: bool, profile: &TaskPollProfile);
+}
+
+struct LatencyTraceObserver {
+    keyspace_id: u32,
+    task_type: u8,
+    last_dispatch: Option<StdInstant>,
+    inner: Option<Box<dyn YatpPollEventTracker + Send>>,
+}
+
+impl YatpPollEventTracker for LatencyTraceObserver {
+    fn on_poll_start(&mut self, profile: &TaskDispatchProfile) {
+        let queued_at = if self.last_dispatch == Some(profile.dispatch_id()) {
+            None
+        } else {
+            profile.schedule_time
+        };
+        self.last_dispatch = Some(profile.dispatch_id());
+        readpool_trace::begin_poll(
+            self.keyspace_id,
+            self.task_type,
+            profile.poll_start_time,
+            queued_at,
+            profile.dispatch_start_time,
+        );
+        if let Some(inner) = &mut self.inner {
+            inner.on_poll_start(profile);
+        }
+    }
+
+    fn on_poll_end(&mut self, task_finished: bool, profile: &TaskPollProfile) {
+        readpool_trace::finish_poll(profile.cpu_time, profile.wall_time);
+        if let Some(inner) = &mut self.inner {
+            inner.on_poll_end(task_finished, profile);
+        }
+    }
 }
 
 /// Scheduling information for the YATP dispatch containing one task poll.
@@ -1193,6 +1230,16 @@ impl ReadPoolHandle {
             tracked,
             fixed_level,
         } = options;
+        let poll_tracker_observer = if readpool_trace::enabled() {
+            Some(Box::new(LatencyTraceObserver {
+                keyspace_id,
+                task_type: fair_cpu_admission.as_ref().map_or(0, |meta| meta.task_type),
+                last_dispatch: None,
+                inner: poll_tracker_observer,
+            }) as Box<dyn YatpPollEventTracker + Send>)
+        } else {
+            poll_tracker_observer
+        };
         let mut f = ObserveReadPoolTaskFuture::new(f, keyspace_id);
         #[cfg(feature = "testexport")]
         f.set_req_tracker_spawn_task_id(task_id);

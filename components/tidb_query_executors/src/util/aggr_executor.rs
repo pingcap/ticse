@@ -224,11 +224,16 @@ impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> AggregationExecutor<Sr
         // Consume all data from the underlying executor. We directly return when there
         // are errors for the same reason as above.
         if !src_result.logical_rows.is_empty() {
-            self.imp.process_batch_input(
+            let trace_start = tikv_util::readpool_trace::enabled().then(std::time::Instant::now);
+            let result = self.imp.process_batch_input(
                 &mut self.entities,
                 src_result.physical_columns,
                 &src_result.logical_rows,
-            )?;
+            );
+            if let Some(start) = trace_start {
+                tikv_util::readpool_trace::aggregation_batch(start.elapsed());
+            }
+            result?;
         }
 
         if let Some(required_row) = self.required_row {
