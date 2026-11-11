@@ -1692,7 +1692,7 @@ impl TxnChunkBuilder {
             let key = self.block.tmp_keys.get_entry(i);
             let val = self.block.tmp_vals.get_entry(i);
             let entry_size = format::checked_u32_sum(&[
-                2,
+                2, // Byte width of the u16 key suffix length.
                 key.len() - common_prefix_len,
                 entry_op_len,
                 val.len(),
@@ -1833,6 +1833,7 @@ impl TxnChunkBuilder {
         let (bucket_buf, entry_buf) = self.hash_idx_builder.build()?;
         let mut hash_index_checksum = self.checksum_type.checksum(&bucket_buf);
         hash_index_checksum = self.checksum_type.append(hash_index_checksum, &entry_buf);
+        // Include the trailing 4-byte u32 checksum.
         let hash_index_len = format::checked_u32_sum(&[bucket_buf.len(), entry_buf.len(), 4])?;
         let mut props = vec![];
         self.build_properties(&mut props);
