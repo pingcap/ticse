@@ -162,7 +162,7 @@ impl MemoryTrace {
             item,
             size,
             node,
-            memory_charge: None,
+            memory_charges: MemoryChargeSet::default(),
         }
     }
 
@@ -246,7 +246,42 @@ pub struct MemoryTraceGuard<T: Default> {
     item: T,
     size: usize,
     node: Option<Arc<MemoryTrace>>,
-    memory_charge: Option<crate::MemoryCharge>,
+    memory_charges: MemoryChargeSet,
+}
+
+/// A collection of charges held for one traced item. The first charge is
+/// stored inline so the common single-charge case does not allocate.
+#[derive(Debug, Default)]
+pub struct MemoryChargeSet {
+    first: Option<crate::MemoryCharge>,
+    additional: Vec<crate::MemoryCharge>,
+}
+
+impl MemoryChargeSet {
+    /// Adds a charge to this set.
+    pub fn push(&mut self, charge: crate::MemoryCharge) {
+        if self.first.is_none() {
+            self.first = Some(charge);
+        } else {
+            self.additional.push(charge);
+        }
+    }
+
+    /// Appends all charges from another set.
+    pub fn append(&mut self, mut charges: Self) {
+        if let Some(first) = charges.first.take() {
+            self.push(first);
+        }
+        self.additional.append(&mut charges.additional);
+    }
+
+    /// Returns the bytes covered by all charges in this set.
+    pub fn bytes(&self) -> u64 {
+        self.additional.iter().fold(
+            self.first.as_ref().map_or(0, crate::MemoryCharge::bytes),
+            |bytes, charge| bytes.saturating_add(charge.bytes()),
+        )
+    }
 }
 
 impl<T: Default> MemoryTraceGuard<T> {
@@ -264,16 +299,36 @@ impl<T: Default> MemoryTraceGuard<T> {
             item: f(item),
             size: self.size,
             node: self.node.take(),
-            memory_charge: self.memory_charge.take(),
+            memory_charges: std::mem::take(&mut self.memory_charges),
         }
     }
 
     pub fn consume(&mut self) -> T {
+        let (item, memory_charges) = self.consume_with_memory_charges();
+        drop(memory_charges);
+        item
+    }
+
+    /// Consumes the guarded item while transferring its memory charges to the
+    /// caller, which can keep them alive for the item's next owner.
+    pub fn consume_with_memory_charges(&mut self) -> (T, MemoryChargeSet) {
         if let Some(node) = self.node.take() {
             node.trace(TraceEvent::Sub(self.size));
         }
-        self.memory_charge.take();
-        std::mem::take(&mut self.item)
+        (
+            std::mem::take(&mut self.item),
+            std::mem::take(&mut self.memory_charges),
+        )
+    }
+
+    /// Adds memory charges transferred from another owner of the same item.
+    pub fn append_memory_charges(&mut self, memory_charges: MemoryChargeSet) {
+        self.memory_charges.append(memory_charges);
+    }
+
+    /// Returns the bytes covered by all charges attached to this guard.
+    pub fn memory_charged_bytes(&self) -> u64 {
+        self.memory_charges.bytes()
     }
 
     /// Adjusts the traced size to `size`, e.g. after replacing the item with
@@ -293,9 +348,9 @@ impl<T: Default> MemoryTraceGuard<T> {
     /// guard. The charge follows the guarded item through `map` and is
     /// released when the item is consumed or the guard is dropped.
     pub fn retrack(&mut self, tracker: &Arc<crate::MemoryTracker>, size: usize) {
-        match &mut self.memory_charge {
+        match self.memory_charges.first.as_mut() {
             Some(charge) => charge.resize(size as u64),
-            None => self.memory_charge = Some(tracker.charge(size as u64)),
+            None => self.memory_charges.push(tracker.charge(size as u64)),
         }
     }
 
@@ -308,12 +363,13 @@ impl<T: Default> MemoryTraceGuard<T> {
         category: crate::CopRequestMemoryCategory,
         size: usize,
     ) {
-        match &mut self.memory_charge {
+        match self.memory_charges.first.as_mut() {
             Some(charge) => charge.track_for_request(size as u64, request_tracker, category),
-            None => {
-                self.memory_charge =
-                    Some(tracker.charge_for_request(size as u64, request_tracker, category));
-            }
+            None => self.memory_charges.push(tracker.charge_for_request(
+                size as u64,
+                request_tracker,
+                category,
+            )),
         }
     }
 
@@ -325,11 +381,11 @@ impl<T: Default> MemoryTraceGuard<T> {
         category: crate::CopRequestMemoryCategory,
         size: usize,
     ) {
-        match &mut self.memory_charge {
+        match self.memory_charges.first.as_mut() {
             Some(charge) => charge.track_for_request(size as u64, request_tracker, category),
-            None => {
-                self.memory_charge = Some(request_tracker.charge_for_owner(size as u64, category));
-            }
+            None => self
+                .memory_charges
+                .push(request_tracker.charge_for_owner(size as u64, category)),
         }
     }
 }
@@ -348,7 +404,7 @@ impl<T: Default> From<T> for MemoryTraceGuard<T> {
             item,
             size: 0,
             node: None,
-            memory_charge: None,
+            memory_charges: MemoryChargeSet::default(),
         }
     }
 }

@@ -190,14 +190,14 @@ fn attach_batch_responses(
             .filter_map(|response| response.trace_node())
             .all(|child| Arc::ptr_eq(node, &child))
     }));
-    let mut response = response.consume();
-    response.set_batch_responses(
-        batch_responses
-            .into_iter()
-            .map(|mut response| response.consume())
-            .collect::<Vec<_>>()
-            .into(),
-    );
+    let (mut response, mut memory_charges) = response.consume_with_memory_charges();
+    let mut batch_response_items = Vec::with_capacity(batch_responses.len());
+    for mut batch_response in batch_responses {
+        let (batch_response, charges) = batch_response.consume_with_memory_charges();
+        memory_charges.append(charges);
+        batch_response_items.push(batch_response);
+    }
+    response.set_batch_responses(batch_response_items.into());
     let retained_capacity = response
         .get_batch_responses()
         .iter()
@@ -208,12 +208,16 @@ fn attach_batch_responses(
         Some(node) => node.trace_guard(response, retained_capacity),
         None => response.into(),
     };
-    if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
-        response.retrack(
-            &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
-            retained_capacity,
+    let already_charged = memory_charges.bytes();
+    if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled()
+        && (retained_capacity as u64) > already_charged
+    {
+        memory_charges.push(
+            tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY
+                .charge((retained_capacity as u64) - already_charged),
         );
     }
+    response.append_memory_charges(memory_charges);
     response
 }
 

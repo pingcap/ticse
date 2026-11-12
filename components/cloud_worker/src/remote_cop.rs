@@ -307,16 +307,20 @@ impl Tikv for CopService {
         };
         let task = async move {
             match future.await {
-                Ok(mut result) => {
+                Ok(result) => {
                     let scan_stats = result.scan_stats;
                     record_remote_cop_scan_stats(scan_stats);
                     record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::success);
-                    if let Err(err) = sink.success(result.response.consume()).await {
+                    let mut response = result.response;
+                    let (response, response_memory_charges) =
+                        response.consume_with_memory_charges();
+                    if let Err(err) = sink.success(response).await {
                         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
                             .response_send_error
                             .inc();
                         return Err(err);
                     }
+                    drop(response_memory_charges);
                 }
                 Err(err) => {
                     sink.fail(RpcStatus::with_message(

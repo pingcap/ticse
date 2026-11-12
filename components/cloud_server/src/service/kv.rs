@@ -916,8 +916,10 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let begin_instant = Instant::now_coarse();
         let future = future_copr(&self.copr, ctx.peer(), req, &self.txn_protocol_admission);
         let task = async move {
-            let resp = future.await?.consume();
+            let mut traced_response = future.await?;
+            let (resp, response_memory_charges) = traced_response.consume_with_memory_charges();
             sink.success(resp).await?;
+            drop(response_memory_charges);
             GRPC_MSG_HISTOGRAM_STATIC
                 .coprocessor
                 .observe(begin_instant.saturating_elapsed().as_secs_f64());
