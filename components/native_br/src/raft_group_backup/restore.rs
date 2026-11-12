@@ -731,14 +731,16 @@ mod tests {
         };
 
         let mut chunk = TxnChunkBuilder::new(chunk_id, 4096, None, TXN_FILE_FORMAT_V2);
-        chunk.add_entry(
-            InnerKey::from_outer_key(&lock.primary),
-            OP_PUT,
-            PessimisticAction::SkipCheck,
-            lock.short_value.as_ref().unwrap(),
-        );
+        chunk
+            .add_entry(
+                InnerKey::from_outer_key(&lock.primary),
+                OP_PUT,
+                PessimisticAction::SkipCheck,
+                lock.short_value.as_ref().unwrap(),
+            )
+            .unwrap();
         let mut data = Vec::new();
-        chunk.finish(&mut data);
+        chunk.finish(&mut data).unwrap();
         env.dfs
             .get_runtime()
             .block_on(env.dfs.create(
