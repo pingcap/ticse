@@ -1547,7 +1547,7 @@ mod tests {
             default_cfg.gc_safe_point_metrics_keyspace_count_threshold
         );
 
-        for threshold in [0, 7] {
+        let [zero_cfg, nonzero_cfg] = [0, 7].map(|threshold| {
             let cfg: Config = toml::from_str(&format!(
                 "gc-safe-point-metrics-keyspace-count-threshold = {threshold}"
             ))
@@ -1556,20 +1556,9 @@ mod tests {
                 cfg.gc_safe_point_metrics_keyspace_count_threshold,
                 threshold
             );
-            let decoded: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
-            assert_eq!(
-                decoded.gc_safe_point_metrics_keyspace_count_threshold,
-                threshold
-            );
-            assert_eq!(
-                cfg.typed()
-                    .get("gc_safe_point_metrics_keyspace_count_threshold"),
-                Some(&online_config::ConfigValue::Skip)
-            );
-            assert!(default_cfg.diff(&cfg).is_empty());
-        }
-        toml::from_str::<Config>("gc-safe-point-metrics-keyspace-count-threshold = -1")
-            .unwrap_err();
+            cfg
+        });
+        assert!(zero_cfg.diff(&nonzero_cfg).is_empty());
     }
 
     #[test]

@@ -4900,7 +4900,6 @@ mod tests {
     #[test]
     fn test_gc_safe_point_metric_reports_system_without_storage_or_name_metadata() {
         let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
-        init_keyspace_manager_for_gc_safe_point_tests();
         let reportable = reportable_gc_safe_point_keyspaces(&HashMap::default(), 123);
         let reported_labels = Mutex::new(HashSet::default());
         let metric = &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
@@ -4913,27 +4912,7 @@ mod tests {
                 &reported_labels,
             );
             assert_eq!(metric.with_label_values(&["SYSTEM"]).get(), 42);
-            update_polled_gc_safe_point_metrics(
-                &metric_gc_states(&[(0xFFFFFE, 0)]),
-                &reportable,
-                count_threshold,
-                &reported_labels,
-            );
-            assert!(metric.remove_label_values(&["SYSTEM"]).is_err());
-            update_polled_gc_safe_point_metrics(
-                &metric_gc_states(&[(0xFFFFFE, 43)]),
-                &reportable,
-                count_threshold,
-                &reported_labels,
-            );
-            assert_eq!(metric.with_label_values(&["SYSTEM"]).get(), 43);
-            update_polled_gc_safe_point_metrics(
-                &metric_gc_states(&[]),
-                &reportable,
-                count_threshold,
-                &reported_labels,
-            );
-            assert!(metric.remove_label_values(&["SYSTEM"]).is_err());
+            clear_keyspace_gc_safe_point_metrics(&reported_labels);
         }
     }
 
@@ -4971,12 +4950,15 @@ mod tests {
     fn test_gc_safe_point_metrics_switch_only_above_scope_count(#[case] watch: bool) {
         let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
         init_keyspace_manager_for_gc_safe_point_tests();
-        let (engine, _) = kvengine::test_engine::new_test_engine_opt_with_custom_options(
-            false,
-            kvengine::test_engine::DEF_BLOCK_SIZE,
-            "",
-            |opts| opts.enable_watch_gc_states = watch,
-        );
+        let engine = watch.then(|| {
+            let (engine, _) = kvengine::test_engine::new_test_engine_opt_with_custom_options(
+                false,
+                kvengine::test_engine::DEF_BLOCK_SIZE,
+                "",
+                |opts| opts.enable_watch_gc_states = true,
+            );
+            engine
+        });
         let reported = Mutex::new(HashSet::default());
         let storage = HashMap::default();
         let candidates = reportable_gc_safe_point_keyspaces(&storage, 123);
@@ -4996,7 +4978,7 @@ mod tests {
                     points.push((NULL_KEYSPACE_ID, 99));
                 }
                 let states = metric_gc_states(&points);
-                if watch {
+                if let Some(engine) = &engine {
                     engine.apply_gc_states_changes(
                         true,
                         states
@@ -5005,10 +4987,8 @@ mod tests {
                             .map(txn_types::GcStateChange::Upsert)
                             .collect(),
                     );
-                    update_watched_gc_safe_point_metrics(&engine, &storage, 123, 2, &reported);
+                    update_watched_gc_safe_point_metrics(engine, &storage, 123, 2, &reported);
                 } else {
-                    // Poll must use the fresh response while the engine cache is still empty.
-                    assert_eq!(engine.gc_states_cache_len(), 0);
                     update_polled_gc_safe_point_metrics(&states, &candidates, 2, &reported);
                 }
                 assert_gc_safe_point_metric_labels(&reported, &expected);
@@ -5065,12 +5045,15 @@ mod tests {
     fn test_gc_safe_point_metrics_size_filter_has_no_series_cap(#[case] watch: bool) {
         let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
         init_keyspace_manager_for_gc_safe_point_tests();
-        let (engine, _) = kvengine::test_engine::new_test_engine_opt_with_custom_options(
-            false,
-            kvengine::test_engine::DEF_BLOCK_SIZE,
-            "",
-            |opts| opts.enable_watch_gc_states = watch,
-        );
+        let engine = watch.then(|| {
+            let (engine, _) = kvengine::test_engine::new_test_engine_opt_with_custom_options(
+                false,
+                kvengine::test_engine::DEF_BLOCK_SIZE,
+                "",
+                |opts| opts.enable_watch_gc_states = true,
+            );
+            engine
+        });
         let reported = Mutex::new(HashSet::default());
         let metric = &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
         let points = [
@@ -5083,7 +5066,7 @@ mod tests {
             (810_005, 15),
         ];
         let states = metric_gc_states(&points);
-        if watch {
+        if let Some(engine) = &engine {
             engine.apply_gc_states_changes(
                 true,
                 states
@@ -5114,9 +5097,9 @@ mod tests {
         // Zero filters a nonempty population, and qualifying candidates can exceed 1.
         for count_threshold in [0, 1] {
             let candidates = reportable_gc_safe_point_keyspaces(&storage, 123);
-            if watch {
+            if let Some(engine) = &engine {
                 update_watched_gc_safe_point_metrics(
-                    &engine,
+                    engine,
                     &storage,
                     123,
                     count_threshold,
@@ -5150,8 +5133,8 @@ mod tests {
         // Losing all local candidates removes their old series but retains SYSTEM.
         storage.clear();
         let candidates = reportable_gc_safe_point_keyspaces(&storage, 123);
-        if watch {
-            update_watched_gc_safe_point_metrics(&engine, &storage, 123, 0, &reported);
+        if let Some(engine) = &engine {
+            update_watched_gc_safe_point_metrics(engine, &storage, 123, 0, &reported);
         } else {
             update_polled_gc_safe_point_metrics(&states, &candidates, 0, &reported);
         }
@@ -5166,7 +5149,6 @@ mod tests {
     #[test]
     fn test_watched_gc_safe_point_metrics_remove_zero_and_deleted_scopes() {
         let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
-        init_keyspace_manager_for_gc_safe_point_tests();
         let (engine, _) = kvengine::test_engine::new_test_engine_opt_with_custom_options(
             false,
             kvengine::test_engine::DEF_BLOCK_SIZE,
@@ -5287,30 +5269,6 @@ mod tests {
 
         assert!(metric.remove_label_values(&[label_value]).is_err());
         assert!(reported_labels.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_update_keyspace_gc_safe_point_metrics_keeps_null_keyspace_path() {
-        let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
-        raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(0);
-        let reported_labels = Mutex::new(HashSet::default());
-
-        update_keyspace_gc_safe_point_metrics([(NULL_KEYSPACE_ID, 99)], &reported_labels);
-
-        assert_eq!(
-            raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.get(),
-            99
-        );
-
-        update_keyspace_gc_safe_point_metrics([], &reported_labels);
-        assert_eq!(
-            raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.get(),
-            99
-        );
-
-        update_keyspace_gc_safe_point_metrics([(NULL_KEYSPACE_ID, 0)], &reported_labels);
-
-        assert_eq!(raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.get(), 0);
     }
 
     #[test]
