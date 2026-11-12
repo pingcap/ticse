@@ -1062,7 +1062,9 @@ Fallback behavior:
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes.
+  that task's running slot until the spawned future finishes. Obsolete completion
+  resets the same-version shard's compacting flag and refreshes its state so
+  reactivation requests dropped while the old task ran do not stall compaction.
 
 Why:
 
