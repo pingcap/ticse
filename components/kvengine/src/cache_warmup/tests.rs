@@ -125,8 +125,10 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
             let state = key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
             let (engine, table) = open_engine(&path, state.clone());
             populate(&table);
-            let manifest = engine.capture_cache_warmup();
+            let mut manifest = engine.capture_cache_warmup();
             assert!(manifest.capture.selected_blocks > 1);
+            // Data-only v1 hints also gain filter dependencies during replay.
+            manifest.version = 1;
             drop(table);
             drop(engine);
 
@@ -136,7 +138,13 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
             let quick = replay(&engine, manifest.clone()).unwrap();
             assert_eq!(quick.failed_blocks, 0);
             assert!(quick.mostly_warmed());
-            assert_eq!(quick.inserted_items, quick.completed_blocks + 1);
+            assert_eq!(quick.completed_filters, 1);
+            assert_eq!(quick.inserted_items, quick.completed_blocks + 2);
+            let (filter_key, ..) = table.warmup_filter_location();
+            assert!(matches!(
+                engine.cache.peek_warmup(&filter_key),
+                Some(CacheItem::Filter(_))
+            ));
             assert!(!quick.worker_running);
             let resident_weight: u64 = manifest
                 .records
@@ -147,6 +155,60 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
             assert!(resident_weight >= quick.planned_weight - quick.planned_weight / 10);
         }
     }
+}
+
+#[test]
+fn test_filter_only_warmup_restores_residency_and_rejects_corruption() {
+    use std::os::unix::fs::FileExt;
+
+    use xorf::Filter;
+
+    let dir = TempDir::new().unwrap();
+    let path = table_file(&dir, NO_COMPRESSION, None);
+    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
+    let (key, offset, length) = table.warmup_filter_location();
+    let raw = table.file().read(offset as u64, length).unwrap();
+    let item = table.warmup_decode_filter(raw).unwrap();
+    assert!(engine.cache.publish_warmup(key, item));
+    assert!(table.warmup_cached_index().is_none());
+    let manifest = engine.capture_cache_warmup();
+    assert_eq!(manifest.capture.selected_filters, 1);
+    assert_eq!(manifest.capture.selected_blocks, 0);
+    assert_eq!(manifest.records.len(), 1);
+    drop(table);
+    drop(engine);
+
+    // A filter-only table needs neither index IO nor data-block IO.
+    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
+    let restored = serde_json::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let report = replay(&engine, restored).unwrap();
+    assert_eq!(report.read_operations, 1);
+    assert_eq!(report.completed_filters, 1);
+    assert_eq!(report.completed_blocks, 0);
+    assert!(engine.cache_warmup_ready());
+    assert!(table.warmup_cached_index().is_none());
+    let Some(CacheItem::Filter(filter)) = engine.cache.peek_warmup(&key) else {
+        panic!("filter was not restored");
+    };
+    assert!(filter.contains(&farmhash::fingerprint64(b"key0000")));
+    drop(filter);
+    populate(&table);
+    let manifest = engine.capture_cache_warmup();
+    let records = manifest.records.len();
+    assert!(manifest.capture.selected_blocks > 0);
+    drop(table);
+    drop(engine);
+
+    // A failed filter also prevents its data blocks from counting as ready.
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_at(&[255; 4], offset as u64).unwrap();
+    let (engine, _) = open_engine(&path, EncryptionState::Disabled);
+    let report = replay(&engine, manifest).unwrap();
+    assert_eq!(report.failed_blocks, records as u64);
+    assert_eq!(report.completed_blocks, 0);
+    assert_eq!(report.warmed_weight, 0);
+    assert!(!engine.cache_warmup_ready());
+    assert!(path.exists());
 }
 
 #[test]
@@ -273,7 +335,7 @@ fn test_corrupt_warmup_data_and_index_leave_local_file_intact() {
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     let index = table.load_index(false);
     let (_, offset, _) = table
-        .warmup_block_location(&index, manifest.records[0].position)
+        .warmup_block_location(&index, manifest.records[0].position.unwrap())
         .unwrap();
     file.write_at(&[255; 4], offset as u64).unwrap();
     let report = replay(&engine, manifest).unwrap();

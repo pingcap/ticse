@@ -38,7 +38,7 @@ use crate::{
     },
 };
 
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
 const MANIFEST_FILE: &str = "cache-warmup.json";
 const MAX_MEMORY_BYTES: usize = 64 << 20;
 const MAX_MANIFEST_BYTES: u64 = MAX_MEMORY_BYTES as u64;
@@ -59,6 +59,8 @@ pub struct CaptureStats {
     pub index_entries: usize,
     pub resident_blocks: usize,
     pub selected_blocks: usize,
+    #[serde(default)]
+    pub selected_filters: usize,
     pub selected_read_bytes: u64,
     pub selected_cache_bytes: u64,
     pub limit_reached: bool,
@@ -77,7 +79,8 @@ struct Source {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Record {
     source: Source,
-    position: u32,
+    // Version 1 stored a block position; None adds a resident filter in v2.
+    position: Option<u32>,
     key: BlockCacheKey,
     decoded_len: usize,
 }
@@ -102,14 +105,16 @@ pub struct WarmupReport {
     pub inserted_items: u64,
     pub inserted_weight: u64,
     pub completed_blocks: u64,
+    pub completed_filters: u64,
     pub stale_blocks: u64,
     pub failed_blocks: u64,
     pub skipped_publications: u64,
     pub timed_out: bool,
     pub worker_running: bool,
-    /// Expected data-block cache weight after filtering unusable references.
+    /// Expected data-block and filter cache weight after filtering unusable
+    /// references.
     pub planned_weight: u64,
-    /// Successfully published or already resident data-block cache weight.
+    /// Successfully warmed data-block and filter cache weight.
     pub warmed_weight: u64,
 }
 
@@ -237,9 +242,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Captures resident WRITE_CF L1+ blocks without disk reads or updating
-    /// access accounting. Snapshot time and metadata memory are bounded so
-    /// shutdown does not scan an unbounded working set.
+    /// Captures resident WRITE_CF L1+ blocks and filters without disk reads or
+    /// updating access accounting. Snapshot time and metadata memory are
+    /// bounded so shutdown does not scan an unbounded working set.
     pub fn capture_cache_warmup(&self) -> CacheWarmupManifest {
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut manifest = CacheWarmupManifest {
@@ -268,10 +273,6 @@ impl Engine {
                     if files.contains(&table.id()) || table.warmup_local_file().is_none() {
                         continue;
                     }
-                    let Some(index) = table.warmup_cached_index() else {
-                        continue;
-                    };
-                    manifest.capture.indexes += 1;
                     let source = Source {
                         shard: shard.id,
                         incarnation: shard.ver,
@@ -280,8 +281,36 @@ impl Engine {
                         table_slot,
                         file: table.id(),
                     };
+                    let (filter_key, _, filter_len) = table.warmup_filter_location();
+                    let cached_filter = self
+                        .cache
+                        .peek_warmup(&filter_key)
+                        .filter(|item| matches!(item, CacheItem::Filter(_)));
+                    let filter_captured = cached_filter.is_some();
+                    if let Some(item) = cached_filter {
+                        if manifest.records.len() == MAX_RECORDS {
+                            manifest.capture.limit_reached = true;
+                            break 'capture;
+                        }
+                        manifest.records.push(Record {
+                            source: source.clone(),
+                            position: None,
+                            key: filter_key,
+                            decoded_len: item.size(),
+                        });
+                        files.insert(source.file);
+                        manifest.capture.selected_filters += 1;
+                        manifest.capture.selected_read_bytes += filter_len as u64;
+                        manifest.capture.selected_cache_bytes +=
+                            BlockCache::warmup_weight(&filter_key, &item);
+                    }
+                    let Some(index) = table.warmup_cached_index() else {
+                        continue;
+                    };
+                    manifest.capture.indexes += 1;
                     let (index_key, index_item) = table.warmup_index_item(index.clone());
                     let index_weight = BlockCache::warmup_weight(&index_key, &index_item);
+                    let mut index_captured = false;
                     for position in 0..index.num_blocks() {
                         if manifest.records.len() == MAX_RECORDS || Instant::now() >= deadline {
                             manifest.capture.limit_reached = true;
@@ -302,13 +331,22 @@ impl Engine {
                         }
                         let decoded_len = block.len();
                         let weight = BlockCache::warmup_weight(&key, &CacheItem::Block(block));
-                        if files.insert(source.file) {
+                        if !index_captured {
+                            files.insert(source.file);
+                            index_captured = true;
                             manifest.capture.selected_read_bytes += table.current_index_size();
                             manifest.capture.selected_cache_bytes += index_weight;
+                            if !filter_captured && filter_len > 0 {
+                                manifest.capture.selected_read_bytes += filter_len as u64;
+                                manifest.capture.selected_cache_bytes +=
+                                    BlockCache::warmup_payload_weight(
+                                        filter_len + size_of::<xorf::BinaryFuse8>(),
+                                    );
+                            }
                         }
                         manifest.records.push(Record {
                             source: source.clone(),
-                            position: position as u32,
+                            position: Some(position as u32),
                             key,
                             decoded_len,
                         });
@@ -330,7 +368,7 @@ impl Engine {
     ) -> table::Result<WarmupReport> {
         let manifest_memory =
             manifest.records.capacity() * size_of::<Record>() + size_of::<CacheWarmupManifest>();
-        if manifest.version != MANIFEST_VERSION
+        if !(1..=MANIFEST_VERSION).contains(&manifest.version)
             || manifest.engine != self.get_engine_id()
             || manifest.records.len() > MAX_RECORDS
             || manifest_memory >= MAX_MEMORY_BYTES
@@ -346,27 +384,46 @@ impl Engine {
             manifest_memory,
         };
         // Select live, local, decodable blocks that fit the actual cache,
-        // including their index dependencies. No IO or key resolution here.
+        // including their index and filter dependencies. No IO or key resolution here.
         let mut remaining = self.cache.warmup_capacity();
         let mut last_file = None;
+        let mut index_selected = false;
+        let mut filter_selected = false;
         manifest.records.retain(|record| {
             let Some(table) = replay.resolve(&record.source) else {
                 return false;
             };
-            if table.warmup_encryption_key().is_err() || table.warmup_local_file().is_none() {
+            if table.warmup_local_file().is_none()
+                || (record.position.is_some() && table.warmup_encryption_key().is_err())
+            {
                 return false;
             }
-            let mut weight = BlockCache::warmup_payload_weight(record.decoded_len);
             if last_file != Some(table.id()) {
-                weight = weight.saturating_add(BlockCache::warmup_payload_weight(
-                    table.current_index_size() as usize + size_of::<Index>(),
-                ));
+                last_file = Some(table.id());
+                index_selected = false;
+                filter_selected = false;
+            }
+            let mut weight = BlockCache::warmup_payload_weight(record.decoded_len);
+            if record.position.is_some() {
+                if !index_selected {
+                    weight = weight.saturating_add(BlockCache::warmup_payload_weight(
+                        table.current_index_size() as usize + size_of::<Index>(),
+                    ));
+                }
+                if !filter_selected && table.filter_size() > 0 {
+                    weight = weight.saturating_add(BlockCache::warmup_payload_weight(
+                        table.filter_size() as usize + size_of::<xorf::BinaryFuse8>(),
+                    ));
+                }
+            } else if table.filter_size() == 0 {
+                return false;
             }
             if weight > remaining {
                 return false;
             }
             remaining -= weight;
-            last_file = Some(table.id());
+            index_selected |= record.position.is_some();
+            filter_selected = true;
             true
         });
         replay.report.lock().planned_weight = manifest
@@ -459,9 +516,9 @@ impl Replay {
         Ok(Bytes::from(raw))
     }
 
-    fn publish(&self, source: &Source, key: BlockCacheKey, item: CacheItem) {
+    fn publish(&self, source: &Source, key: BlockCacheKey, item: CacheItem) -> bool {
         if self.stopped() {
-            return;
+            return false;
         }
         let weight = BlockCache::warmup_weight(&key, &item);
         if tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
@@ -475,6 +532,7 @@ impl Replay {
         } else {
             self.report.lock().skipped_publications += 1;
         }
+        self.engine.cache.peek_warmup(&key).is_some()
     }
 
     fn run(&mut self, manifest: &CacheWarmupManifest) {
@@ -487,7 +545,9 @@ impl Replay {
                 self.report.lock().stale_blocks += records.len() as u64;
                 continue;
             };
-            if table.warmup_encryption_key().is_err() {
+            if records.iter().any(|r| r.position.is_some())
+                && table.warmup_encryption_key().is_err()
+            {
                 self.report.lock().failed_blocks += records.len() as u64;
                 continue;
             }
@@ -509,6 +569,28 @@ impl Replay {
             } else {
                 file
             };
+            if table.filter_size() > 0 {
+                match self.replay_filter(&table, file.as_ref(), source) {
+                    Ok(size) => {
+                        let (key, ..) = table.warmup_filter_location();
+                        for record in records.iter().filter(|r| r.position.is_none()) {
+                            if record.key == key && record.decoded_len == size {
+                                self.report.lock().warmed_weight +=
+                                    BlockCache::warmup_payload_weight(size);
+                            } else {
+                                self.report.lock().failed_blocks += 1;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.report.lock().failed_blocks += records.len() as u64;
+                        continue;
+                    }
+                }
+            }
+            if self.stopped() || records.iter().all(|r| r.position.is_none()) {
+                continue;
+            }
             let index_len = table.current_index_size() as usize;
             if !self.memory_fits(index_len + size_of::<Index>()) {
                 self.report.lock().failed_blocks += records.len() as u64;
@@ -525,8 +607,10 @@ impl Replay {
                 }
             };
             let (index_key, index_item) = table.warmup_index_item(index.clone());
-            self.publish(source, index_key, index_item);
-            for record in records {
+            if !self.publish(source, index_key, index_item) {
+                continue;
+            }
+            for record in records.iter().filter(|r| r.position.is_some()) {
                 if self.stopped() {
                     break;
                 }
@@ -541,6 +625,30 @@ impl Replay {
         }
     }
 
+    fn replay_filter(
+        &mut self,
+        table: &SsTable,
+        file: &dyn File,
+        source: &Source,
+    ) -> table::Result<usize> {
+        let (key, offset, length) = table.warmup_filter_location();
+        let item = if let Some(item @ CacheItem::Filter(_)) = self.engine.cache.peek_warmup(&key) {
+            item
+        } else {
+            if !self.memory_fits(length + size_of::<xorf::BinaryFuse8>()) {
+                return Err(invalid("warmup filter exceeds memory limit"));
+            }
+            let raw = self.read(file, offset as u64, length)?;
+            table.warmup_decode_filter(raw)?
+        };
+        let size = item.size();
+        if !self.publish(source, key, item) {
+            return Err(invalid("warmup filter is not resident"));
+        }
+        self.report.lock().completed_filters += 1;
+        Ok(size)
+    }
+
     fn replay_block(
         &mut self,
         table: &SsTable,
@@ -552,7 +660,7 @@ impl Replay {
             self.report.lock().stale_blocks += 1;
             return Ok(());
         }
-        let (key, offset, length) = table.warmup_block_location(index, record.position)?;
+        let (key, offset, length) = table.warmup_block_location(index, record.position.unwrap())?;
         if key != record.key {
             return Err(invalid("warmup block identity mismatch"));
         }
@@ -567,8 +675,7 @@ impl Replay {
         let weight = BlockCache::warmup_payload_weight(record.decoded_len);
         let raw = self.read(file, offset as u64, length)?;
         let block = table.warmup_decode_block(raw, key, offset, record.decoded_len)?;
-        self.publish(&record.source, key, CacheItem::Block(block));
-        if self.engine.cache.peek_warmup(&key).is_some() {
+        if self.publish(&record.source, key, CacheItem::Block(block)) {
             self.report.lock().warmed_weight += weight;
         }
         self.report.lock().completed_blocks += 1;

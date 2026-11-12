@@ -1826,13 +1826,17 @@ Why:
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
-- Store shutdown saves a bounded resident WRITE_CF L1+ block manifest. After
+- Store shutdown saves a bounded resident WRITE_CF L1+ block/filter manifest,
+  including filters whose tables have no resident index or data block. After
   recovery, `cache_warmup` consumes it once and replays matching live identities
-  from pinned local backing, using only ready keys. The plan fits the actual
-  cache capacity, including indexes; there is no fixed cumulative IO or cache
+  from pinned local backing. Data decoding uses only ready keys; filter metadata
+  is unencrypted. The plan fits the actual
+  cache capacity, including index and filter dependencies. Each table's filter
+  and index are warmed before its data blocks count as complete. Filter-only
+  records do not require an index read. There is no fixed cumulative IO or cache
   fill quota. Capture bounds snapshot time and metadata memory, not a fixed
   shard/table cohort. Missing/invalid/empty hints skip warmup. Voluntary leader
-  transfers wait for 90% of planned data-block cache weight or five minutes;
+  transfers wait for 90% of planned data-block/filter cache weight or five minutes;
   incomplete worker exit does not release admission. Raft replication/elections
   do not wait. Reads run outside cache initialization; foreground values/initializers
   win. The deadline also covers reading the manifest. One startup worker may

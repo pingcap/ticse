@@ -538,7 +538,7 @@ impl SsTableCore {
     }
 
     /// Pins a concrete local backing so a concurrent Auto-IA transition cannot
-    /// redirect an experimental warmup read to remote storage.
+    /// redirect a warmup read to remote storage.
     pub(crate) fn warmup_local_file(&self) -> Option<Arc<dyn File>> {
         use crate::table::file::{InMemFile, LocalFile};
         let mut file = self.file.clone();
@@ -602,6 +602,34 @@ impl SsTableCore {
 
     pub(crate) fn warmup_index_item(&self, index: Arc<Index>) -> (BlockCacheKey, CacheItem) {
         (self.index_cache_key(), CacheItem::Index(index))
+    }
+
+    /// Uses the same filter identity and physical range as foreground point
+    /// reads.
+    pub(crate) fn warmup_filter_location(&self) -> (BlockCacheKey, u32, usize) {
+        (
+            self.filter_cache_key(),
+            self.filter_offset(),
+            self.filter_size() as usize,
+        )
+    }
+
+    /// Decodes a privately read filter without repairing files or claiming the
+    /// foreground cache initializer. Filter metadata is stored unencrypted.
+    pub(crate) fn warmup_decode_filter(&self, mut raw: Bytes) -> Result<CacheItem> {
+        validate_checksum_impl(self.id(), &raw, &self.footer, false)?;
+        if raw.len() < 12 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        raw.advance(4);
+        if raw.get_u32_le() != AUX_INDEX_BINARY_FUSE8 {
+            return Err(table::Error::Other("invalid filter type".to_owned()));
+        }
+        if raw.get_u32_le() as usize != raw.len() {
+            return Err(table::Error::InvalidFileSize);
+        }
+        self.decode_filter(&raw)
+            .map(|filter| CacheItem::Filter(Arc::new(filter)))
     }
 
     /// Checks warmup eligibility without initiating key resolution or KMS
