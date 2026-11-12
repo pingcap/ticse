@@ -450,9 +450,9 @@ Why this design exists:
   nor a hard memory reservation.
 - Request receipts retain their accounting owner across online mode, burst and
   Raft IO changes. Handoffs drain old requests and debt. Burst changes settle
-  elapsed refill before clamping positive credit; no change erases debt or
-  refunds a submitted write. Unknown engine results retain their receipt and
-  latch until restart, because client cancellation cannot prove non-execution.
+  elapsed refill before clamping positive credit, preserving debt. A terminal
+  `Undetermined` retires the receipt and keeps the charge. A submitted stream
+  that closes without a terminal event keeps its receipt and latch until restart.
 - Physical Raft IO feedback is the only latency controller. Removing its cap
   leaves the memory budget; callback-ready feedback, probes and configuration
   no longer exist. Preserve memory-source freshness and the memory veto on

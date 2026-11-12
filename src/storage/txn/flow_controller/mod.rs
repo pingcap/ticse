@@ -76,6 +76,15 @@ impl FlowController {
 
 pub const CLOUD_MIN_THROTTLE_SPEED: u64 = 1024 * 1024; // 1MB/s
 
+/// Outcome reported by the engine's terminal write event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Succeeded,
+    Failed,
+    /// The write may have taken effect, so all existing charges stay in place.
+    Undetermined,
+}
+
 pub struct FlowControlHelper {
     region_id: u64,
     write_size: usize,
@@ -178,16 +187,17 @@ impl FlowControlHelper {
         }
     }
 
-    /// Releases request-owned accounting after the engine's final result.
-    pub fn finish(&mut self, success: bool) {
+    /// Retires the Store receipt after a terminal event. Only a known failure
+    /// refunds legacy Store and Region charges.
+    pub fn finish(&mut self, outcome: WriteOutcome) {
         if self.finished {
             return;
         }
         self.finished = true;
         if let Some(permit) = &mut self.store_permit {
-            permit.finish(success);
+            permit.finish(outcome);
         }
-        if !success {
+        if outcome == WriteOutcome::Failed {
             self.refund_legacy();
         }
     }

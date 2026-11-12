@@ -28,6 +28,7 @@ use tikv_util::{
 use tokio::sync::{Notify, oneshot};
 
 use super::{
+    WriteOutcome,
     raft_io_batch_shadow::Shadow as RaftIoBatchShadow,
     tenant_policy::{EXIT_STATES, Grant, Policy, Pressure, Snapshot},
 };
@@ -749,7 +750,6 @@ impl TenantStoreLimiter {
                         bytes,
                         owner: Some(Owner::Legacy),
                         submitted: false,
-                        finished: false,
                         waited: waited_transition || !delay.is_zero(),
                     };
                     self.record("offered", keyspace, bytes);
@@ -838,7 +838,6 @@ impl TenantStoreLimiter {
                         bytes,
                         owner: Some(Owner::Managed(grant)),
                         submitted: false,
-                        finished: false,
                         waited: waited_transition || queued,
                     });
                 }
@@ -919,7 +918,6 @@ pub struct StorePermit {
     bytes: usize,
     owner: Option<Owner>,
     submitted: bool,
-    finished: bool,
     waited: bool,
 }
 
@@ -934,20 +932,18 @@ impl StorePermit {
         self.submitted = true;
     }
 
-    /// A failed engine result retains managed charges once submitted; legacy
-    /// accounting keeps its existing failed-write refund semantics.
-    pub fn finish(&mut self, success: bool) {
-        if self.owner.is_none() {
-            return;
-        }
-        self.finished = true;
-        self.release(!success, success);
+    /// Retires this receipt. An undetermined result retains its full charge.
+    /// A known failure refunds the legacy charge or an unsubmitted managed
+    /// grant.
+    pub fn finish(&mut self, outcome: WriteOutcome) {
+        self.release(outcome);
     }
 
-    fn release(&mut self, failed: bool, success: bool) {
+    fn release(&mut self, outcome: WriteOutcome) {
         let Some(owner) = self.owner.take() else {
             return;
         };
+        let failed = outcome == WriteOutcome::Failed;
         let mut state = self.controller.state.lock();
         let legacy = matches!(&owner, Owner::Legacy);
         let refunded = match owner {
@@ -968,20 +964,18 @@ impl StorePermit {
                 }
             }
         };
-        self.controller.record(
-            if refunded && legacy {
-                "legacy_refunded"
-            } else if refunded {
-                "refunded"
-            } else if success {
-                "completed"
-            } else {
-                "retained"
-            },
-            self.keyspace,
-            self.bytes,
-        );
         drop(state);
+        let event = match outcome {
+            WriteOutcome::Succeeded => "completed",
+            WriteOutcome::Failed if refunded && legacy => "legacy_refunded",
+            WriteOutcome::Failed if refunded => "refunded",
+            WriteOutcome::Failed => "retained",
+            WriteOutcome::Undetermined => {
+                EVENTS.with_label_values(&["undetermined_completion"]).inc();
+                "undetermined"
+            }
+        };
+        self.controller.record(event, self.keyspace, self.bytes);
         self.controller.work.notify_one();
         self.controller.changed.notify_waiters();
     }
@@ -989,10 +983,10 @@ impl StorePermit {
 
 impl Drop for StorePermit {
     fn drop(&mut self) {
-        if !self.finished && !self.submitted {
-            self.release(true, false);
-        } else if !self.finished && self.owner.is_some() {
-            // The engine has not established a final result. Just as the
+        if !self.submitted {
+            self.release(WriteOutcome::Failed);
+        } else if self.owner.is_some() {
+            // No terminal engine event was handled. Just as the
             // scheduler retains its latch in this case, keep the old ledger's
             // outstanding count so a handoff cannot mistake it for drained.
             // Process restart is the recovery boundary for this poisoned write.

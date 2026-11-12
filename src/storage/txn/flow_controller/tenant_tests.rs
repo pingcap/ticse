@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use futures::poll;
+use futures::{FutureExt, poll};
 use kvengine::limiter::{LimiterOptions, RegionLimiter};
 
 use super::{
@@ -227,8 +227,8 @@ async fn test_io_feedback_and_mode_updates_do_not_move_byte_owners() {
         .unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 64);
     assert_eq!(controller.state.lock().legacy_active, 1);
-    legacy.finish(true);
-    legacy.finish(true);
+    legacy.finish(WriteOutcome::Succeeded);
+    legacy.finish(WriteOutcome::Succeeded);
     controller.tick();
     assert!(controller.state.lock().managed);
 
@@ -254,8 +254,8 @@ async fn test_io_feedback_and_mode_updates_do_not_move_byte_owners() {
     assert_eq!(before.balance, after.balance);
     assert_eq!(controller.store.total_bytes_consumed(0), 64);
     assert!(controller.state.lock().managed);
-    managed.finish(false);
-    managed.finish(false);
+    managed.finish(WriteOutcome::Failed);
+    managed.finish(WriteOutcome::Failed);
     controller.tick();
     assert!(!controller.state.lock().managed);
     assert!(controller.state.lock().policy.drained());
@@ -350,7 +350,7 @@ async fn test_disabled_scheduler_byte_limit_keeps_handoff_queue_bounded() {
     assert!(matches!(result, Err(TenantWaitError::Full)));
     assert_eq!(controller.state.lock().transition_count, 0);
     assert_eq!(controller.state.lock().transition_bytes, 0);
-    old.finish(false);
+    old.finish(WriteOutcome::Failed);
 }
 
 #[test]
@@ -414,13 +414,13 @@ async fn test_legacy_to_enforce_waits_for_old_receipt() {
     }
 
     old.mark_submitted();
-    old.finish(true);
+    old.finish(WriteOutcome::Succeeded);
     controller.tick();
     let mut new = request.await.unwrap();
     assert!(new.did_wait());
     assert_eq!(controller.store.total_bytes_consumed(0), 64);
     assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 32);
-    new.finish(true);
+    new.finish(WriteOutcome::Succeeded);
     let state = controller.state.lock();
     assert!(state.managed);
     assert_eq!(state.transition_count, 0);
@@ -447,47 +447,72 @@ async fn test_legacy_to_enforce_waits_for_debt_after_rate_decrease() {
     let mut permit = waiting.await.unwrap();
     assert!(controller.state.lock().managed);
     assert_eq!(controller.store.total_bytes_consumed(0), 0);
-    permit.finish(false);
+    permit.finish(WriteOutcome::Failed);
 }
 
 #[tokio::test]
-async fn test_enforce_to_legacy_repay_large_request_debt_before_handoff() {
+async fn test_enforce_to_legacy_drains_debt_and_queue_after_terminal_undetermined() {
     let controller = new_controller("enforce", 200);
-    let mut large = controller
-        .acquire(1, 1000, Instant::now(), deadline())
-        .await
-        .unwrap();
+    let region_options = LimiterOptions {
+        min_speed_limit: 100_000,
+        max_speed_limit: 100_000,
+        ..limiter_options()
+    };
+    let region = RegionLimiter::new(region_options.clone(), region_options);
+    region.update_usage(&kvengine::ShardTag::default(), 200, 200, || None);
+    let mut large = helper(&controller, 1000, Some(region));
+    large.acquire(deadline()).await.unwrap();
+    assert!(large.region_charged);
     large.mark_submitted();
-    large.finish(true);
+    let mut queued = Box::pin(controller.acquire(1, 32, Instant::now(), deadline()));
+    assert!(poll!(queued.as_mut()).is_pending());
     controller
         .update_config(Some("legacy"), Some(Duration::from_millis(5)), None)
         .unwrap();
     let mut next = Box::pin(controller.acquire(2, 1, Instant::now(), deadline()));
     assert!(poll!(next.as_mut()).is_pending());
+
+    // The terminal result retires the in-flight write and leaves its debt.
+    large.finish(WriteOutcome::Undetermined);
+    assert!(large.region_charged);
+    controller.tick();
     {
         let state = controller.state.lock();
+        let snapshot = state.policy.snapshot();
         assert!(state.managed);
         assert_eq!(state.legacy_active, 0);
-        assert!(state.policy.snapshot().balance < -900.0);
+        assert_eq!(snapshot.inflight_requests, 0);
+        assert_eq!(snapshot.pending_requests, 1);
+        assert!(snapshot.balance < -900.0);
     }
     assert_eq!(controller.store.total_bytes_consumed(0), 0);
 
-    // Advance only the deterministic policy clock to repay debt. New legacy
-    // requests must remain stopped until the runtime observes the drained ledger.
+    // Repay the debt and let the old queue drain. The new request waits for
+    // the old queued request to finish before it can charge Legacy.
     let future = Instant::now() + Duration::from_secs(200);
-    let pressure = controller.pressure();
-    {
-        let mut state = controller.state.lock();
-        assert!(state.policy.tick(future, pressure, false).is_empty());
-        assert!(state.policy.drained());
-        assert!(state.managed);
-    }
     controller.store.set_speed_limit(0, f64::INFINITY);
-    controller.tick();
-    let mut permit = next.await.unwrap();
+    controller.drive(&mut controller.state.lock(), future);
+    let mut old = queued
+        .as_mut()
+        .now_or_never()
+        .expect("old queue should be granted once the first debt is repaid")
+        .unwrap();
+    assert!(matches!(old.owner, Some(Owner::Managed(_))));
+    assert!(poll!(next.as_mut()).is_pending());
+    old.finish(WriteOutcome::Succeeded);
+    // The last queued grant can incur its own debt.
+    controller.drive(
+        &mut controller.state.lock(),
+        future + Duration::from_secs(5),
+    );
+    let mut permit = next
+        .as_mut()
+        .now_or_never()
+        .expect("handoff should complete once the old queue and debt drain")
+        .unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 1);
     assert!(!controller.state.lock().managed);
-    permit.finish(false);
+    permit.finish(WriteOutcome::Failed);
     assert_eq!(controller.store.total_bytes_consumed(0), 0);
 }
 
@@ -509,8 +534,8 @@ async fn test_mode_flip_charges_each_request_once() {
     let mut second = waiting.await.unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 96);
     assert_eq!(controller.state.lock().legacy_active, 2);
-    first.finish(true);
-    second.finish(true);
+    first.finish(WriteOutcome::Succeeded);
+    second.finish(WriteOutcome::Succeeded);
 
     controller.set_mode("enforce").unwrap();
     controller.tick();
@@ -523,8 +548,8 @@ async fn test_mode_flip_charges_each_request_once() {
         .unwrap();
     assert_eq!(controller.store.total_bytes_consumed(0), 96);
     assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 16);
-    third.finish(false);
-    third.finish(false);
+    third.finish(WriteOutcome::Failed);
+    third.finish(WriteOutcome::Failed);
     controller.set_mode("legacy").unwrap();
     controller.tick();
     let fourth = controller
@@ -547,7 +572,7 @@ async fn test_cancel_selected_request_refunds_unclaimed_receipt() {
         .acquire(1, 1000, Instant::now(), deadline())
         .await
         .unwrap();
-    first.finish(true);
+    first.finish(WriteOutcome::Succeeded);
     let mut waiting = Box::pin(controller.acquire(2, 100, Instant::now(), deadline()));
     assert!(poll!(waiting.as_mut()).is_pending());
     controller.drive(
@@ -581,7 +606,7 @@ async fn test_deadline_after_selection_refunds_unclaimed_receipt() {
         .acquire(1, 1000, Instant::now(), deadline())
         .await
         .unwrap();
-    first.finish(true);
+    first.finish(WriteOutcome::Succeeded);
     let deadline = Deadline::from_now(Duration::from_millis(100)).inner();
     let mut waiting = Box::pin(controller.acquire(2, 100, Instant::now(), deadline));
     assert!(poll!(waiting.as_mut()).is_pending());
@@ -655,7 +680,7 @@ async fn test_legacy_fast_path_reports_no_throttle_wait() {
     let mut flow = helper(&controller, 64, None);
     assert_eq!(flow.acquire(deadline()).await.unwrap(), Duration::ZERO);
     flow.mark_submitted();
-    flow.finish(true);
+    flow.finish(WriteOutcome::Succeeded);
     assert_eq!(controller.store.total_bytes_consumed(0), 64);
     assert_eq!(controller.state.lock().legacy_active, 0);
 }
@@ -697,12 +722,12 @@ async fn test_engine_failure_keeps_managed_bytes_but_refunds_region() {
     flow.acquire(deadline()).await.unwrap();
     assert!(flow.region_charged);
     flow.mark_submitted();
-    flow.finish(false);
+    flow.finish(WriteOutcome::Failed);
     assert!(!flow.region_charged);
     assert_eq!(controller.state.lock().policy.snapshot().inflight_bytes, 0);
     assert!(controller.state.lock().policy.snapshot().balance < -60.0);
     assert_eq!(controller.store.total_bytes_consumed(0), 0);
     assert!(flow.store_permit.as_ref().unwrap().owner.is_none());
-    flow.finish(false);
+    flow.finish(WriteOutcome::Failed);
     drop(flow);
 }

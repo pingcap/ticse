@@ -65,12 +65,12 @@ managed Store bucket. There are no additional per-Region request queues.
 
 Every Store grant has one request-owned receipt. Cancellation before submission
 refunds that receipt once, including cancellation after selection but before the
-request receives its receipt. A known final result retires its outstanding count.
-Managed bytes stay charged after submission, even for a final failed result;
-legacy Store and Region charges retain their existing failed-result refunds.
-An unknown result after submission neither refunds nor retires the Store receipt.
-Like the scheduler's retained latch for an unknown write, it blocks ledger
-handoff until process restart; a client cancellation cannot prove non-execution.
+request receives its receipt. A terminal `WriteEvent::Finished` retires the
+receipt. A terminal `Undetermined` keeps both Store and Region charges because
+the write may have taken effect. A known failure after submission refunds legacy
+Store and Region charges and keeps managed Store bytes charged. When a submitted
+stream closes without a terminal event, the outstanding receipt and scheduler
+latch stay in place and ledger handoff remains blocked until process restart.
 
 Two bucket implementations exist for compatibility, but never serve new requests
 concurrently. Switching between legacy/observe and enforce first stops new grants
@@ -383,8 +383,10 @@ Region eligibility and mode handoff, so it is not interchangeable with the
 Store-only histogram. Its buckets cover the common 30-second request deadline.
 Keyspace labels use the existing allowlist; other keyspaces share `other`.
 
-Byte counters distinguish offered,
-granted, completed, refunded, retained and unknown work. Managed grants are
+Byte counters distinguish offered, granted, completed, refunded and retained
+work. Terminal `Undetermined` uses the `undetermined` byte label and
+`undetermined_completion` event. A stream closed without a terminal event uses
+`unknown` and `unknown_completion`. Managed grants are
 counted when selected, before the future resumes. Legacy bucket reservations
 and their refunds use separate `legacy_reserved` / `legacy_refunded` events;
 `granted` is counted after the legacy delay finishes. Grant rates are not

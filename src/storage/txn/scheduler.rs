@@ -108,7 +108,7 @@ use crate::{
                 txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
             flow_controller::{
-                FlowControlHelper, FlowController,
+                FlowControlHelper, FlowController, WriteOutcome,
                 tenant::{RaftIoControlUpdate, TenantStoreLimiter, TenantWaitError},
             },
             latch::Lock,
@@ -2301,7 +2301,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
                 WriteEvent::Finished(res) => {
                     fail_point!("scheduler_async_write_finish");
-                    let ok = res.is_ok();
+                    let outcome = match &res {
+                        Ok(()) => WriteOutcome::Succeeded,
+                        Err(err) if Self::is_undetermined_error(err) => WriteOutcome::Undetermined,
+                        Err(_) => WriteOutcome::Failed,
+                    };
 
                     sched.on_write_finished(
                         cid,
@@ -2318,7 +2322,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         .get(tag)
                         .observe(rows as f64);
 
-                    flow_control.finish(ok);
+                    flow_control.finish(outcome);
                     return;
                 }
             }
@@ -2813,6 +2817,7 @@ mod tests {
     struct WriteDetailEngine {
         engine: kvengine::Engine,
         writes: Arc<Mutex<Vec<WriteData>>>,
+        write_result: fn() -> EngineResult<()>,
     }
 
     impl Engine for WriteDetailEngine {
@@ -2855,13 +2860,14 @@ mod tests {
             assert_eq!(subscribed, WriteEvent::BASIC_EVENT);
             assert!(!batch.modifies.is_empty());
             self.writes.lock().push(batch);
+            let write_result = self.write_result;
             let mut finished = false;
             futures::stream::poll_fn(move |_| {
                 if finished {
                     return std::task::Poll::Ready(None);
                 }
                 finished = true;
-                let mut result = Ok(());
+                let mut result = write_result();
                 if let Some(callback) = on_applied.take() {
                     callback(&mut result);
                 }
@@ -2921,11 +2927,19 @@ mod tests {
     }
 
     fn new_write_detail_fixture(flow_controller: Arc<FlowController>) -> WriteDetailFixture {
+        new_write_detail_fixture_with_result(flow_controller, || Ok(()))
+    }
+
+    fn new_write_detail_fixture_with_result(
+        flow_controller: Arc<FlowController>,
+        write_result: fn() -> EngineResult<()>,
+    ) -> WriteDetailFixture {
         let (engine, _apply_tx) = kvengine::test_engine::new_test_engine();
         let writes = Arc::new(Mutex::new(Vec::new()));
         let scheduler_engine = WriteDetailEngine {
             engine: engine.engine.clone(),
             writes: writes.clone(),
+            write_result,
         };
         let (read_pool, scheduler) =
             new_scheduler_for_write_details(scheduler_engine, flow_controller);
@@ -3051,6 +3065,46 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_terminal_undetermined_keeps_legacy_charge_and_allows_enforce_handoff() {
+        use kvengine::limiter::{LimiterOptions, StoreLimiter};
+
+        let store = Arc::new(StoreLimiter::new(LimiterOptions {
+            enable: true,
+            soft_limit: 100,
+            hard_limit: 200,
+            min_speed_limit: 10,
+            max_speed_limit: 10,
+        }));
+        store.update_usage(&kvengine::ShardTag::default(), 0, || None);
+        let fixture = new_write_detail_fixture_with_result(
+            Arc::new(FlowController::Cloud(store.clone())),
+            || Err(KvErrorInner::Undetermined("apply callback dropped".to_owned()).into()),
+        );
+        let scheduler = &fixture.scheduler;
+        let cmd = write_detail_prewrite(b"undetermined-prewrite", 5000);
+        let (cb, result) = paired_future_callback();
+        scheduler.run_cmd(cmd, StorageCallback::Prewrite(cb));
+        assert!(matches!(
+            block_on(result).unwrap(),
+            Err(StorageError(box StorageErrorInner::Kv(KvError(box KvErrorInner::Undetermined(
+                _,
+            )))))
+        ));
+        let bytes = fixture.writes.lock()[0].size();
+        assert!(bytes > 0);
+
+        // Wait for a new grant through the target ledger before reading the
+        // old charge, since the error callback can precede receipt retirement.
+        scheduler.set_tenant_store_limiter_mode("enforce").unwrap();
+        store.update_usage(&kvengine::ShardTag::default(), 0, || None);
+        let controller = scheduler.inner.tenant_store_limiter.as_ref().unwrap();
+        let deadline = Deadline::from_now(Duration::from_secs(5)).inner();
+        let _next =
+            block_on(controller.acquire(1, 1, std::time::Instant::now(), deadline)).unwrap();
+        assert_eq!(store.total_bytes_consumed(0), bytes);
     }
 
     #[test]
