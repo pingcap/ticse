@@ -579,19 +579,22 @@ fn test_txn_file_basic(
 
     {
         // Verify rollback & resolve locks.
-        // Pessimistic prewrite has slightly different TTL bookkeeping, so keep
-        // enough margin for the scan to observe and resolve its expired lock.
+        // TTL starts at the transaction timestamp, so prewrite and file upload
+        // time can consume it before verification starts. Check lock state
+        // directly instead of imposing a minimum scan duration.
         let lock_ttl = if is_pessimistic {
             Duration::from_secs(1)
         } else {
             Duration::from_millis(300)
         };
+        let start_ts = client.get_ts();
         client
             .try_put_kv_with_txn(
                 2 * size_factor..12 * size_factor,
                 &gen_key,
                 i_to_val_opt("value2_", 3),
                 MutateOptions {
+                    start_ts: Some(start_ts),
                     commit_action: CommitAction::NoCommit,
                     write_method,
                     lock_ttl,
@@ -600,23 +603,50 @@ fn test_txn_file_basic(
                 is_pessimistic,
             )
             .unwrap();
-        let start = Instant::now_coarse();
+        let primary = gen_key(2 * size_factor);
+        let status = client
+            .kv_check_txn_status(
+                &primary,
+                start_ts,
+                0.into(),
+                0.into(),
+                false,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(!status.has_error(), "{:?}", status);
+        assert!(status.get_lock_ttl() > 0, "{:?}", status);
         // Verify on non-primary txn file when there are more than one.
         verify_data(
             Some((&gen_key(7 * size_factor), &gen_key(12 * size_factor))),
             4 * size_factor,
         )
         .unwrap();
-        // Wait until locks expired.
-        // Note that txn client will not wait lock timeout during scan because of min
-        // commit ts pushed.
-        let elapsed = start.saturating_elapsed();
-        let minimum_wait = if is_pessimistic {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_millis(200)
-        };
-        assert!(elapsed > minimum_wait, "elapsed {:?}", elapsed);
+        // The read must have rolled back the primary, not just bypassed its lock.
+        // A zero current_ts makes this status probe incapable of expiring a lock.
+        let status = client
+            .kv_check_txn_status(
+                &primary,
+                start_ts,
+                0.into(),
+                0.into(),
+                false,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(!status.has_error(), "{:?}", status);
+        assert_eq!(status.get_lock_ttl(), 0, "{:?}", status);
+        assert_eq!(status.get_commit_version(), 0, "{:?}", status);
+        assert_eq!(
+            status.get_action(),
+            kvrpcpb::Action::NoAction,
+            "{:?}",
+            status
+        );
     }
 
     verify_data(None, 11 * size_factor).unwrap();
