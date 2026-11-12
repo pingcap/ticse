@@ -202,6 +202,12 @@ lazy_static! {
         &["reason"],
     )
     .unwrap();
+    pub static ref COPR_REMOTE_ANALYZE_BATCH_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_analyze_batch_total",
+        "Total number of remote Analyze batches by result and V1 fallback reason",
+        &["result", "reason"],
+    )
+    .unwrap();
     pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
         "tikv_coprocessor_remote_topn_paging_rewrite_total",
         "Total number of remote TopN requests whose paging size is rewritten before dispatch",

@@ -21,6 +21,7 @@ pub fn new_security_cfg(cn: Option<HashSet<String>>) -> SecurityConfig {
         encryption: EncryptionConfig::default(),
         redact_info_log: Some(true),
         master_key: Default::default(),
+        trusted_kms_endpoints: Vec::new(),
     }
 }
 

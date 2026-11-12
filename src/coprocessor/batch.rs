@@ -1,8 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Finalization of one remote Analyze batch into the combined response the
-//! store forwards. This runs on the worker: the store never merges, so the
-//! merge and its cancellation both live here.
+//! Batch assembly. Only the worker merges Analyze data; stores use the same
+//! assembly without merging results.
 
 use std::sync::Arc;
 
@@ -105,6 +104,20 @@ pub(super) async fn merge_batch_task_responses(
     }
 
     finalize_batch_merge_response(output, batch_responses)
+}
+
+/// Attaches already executed store tasks without merging their data.
+pub(super) fn attach_batch_task_outputs(
+    response: TracedResponse,
+    children: Vec<BatchTaskOutput>,
+) -> TracedResponse {
+    attach_batch_responses(
+        response,
+        children
+            .into_iter()
+            .map(BatchTaskOutput::into_response)
+            .collect(),
+    )
 }
 
 /// Materializes the response produced by the batch merge path.

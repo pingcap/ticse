@@ -611,9 +611,19 @@ pub struct SnapAccessCore {
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
         let base_version = shard.get_base_version();
-        let meta_seq = shard.get_meta_sequence();
-        let write_sequence = shard.get_write_sequence();
-        let data = shard.get_data();
+        let (meta_seq, write_sequence, data) = loop {
+            let meta_seq = shard.get_meta_sequence();
+            let write_sequence = shard.get_write_sequence();
+            fail::fail_point!("kvengine_snapshot_after_read_write_sequence");
+            let data = shard.get_data();
+            // A switch follows write-sequence publication and replaces the
+            // changed generation with an empty one. Retry rather than pairing
+            // that new generation with the preceding sequence: its zero start
+            // watermark would otherwise incorrectly permit a cache hit.
+            if write_sequence == shard.get_write_sequence() {
+                break (meta_seq, write_sequence, data);
+            }
+        };
         // Blob values are resolved while iterating WRITE_CF, so async (IA) blob
         // tables require the async read path too.
         let is_sync = data.is_sync() && data.blob_tbl_map.files.values().all(|t| t.is_sync());
@@ -678,7 +688,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            cf,
+            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts,
@@ -714,7 +724,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            cf,
+            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -747,7 +757,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            cf,
+            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -790,7 +800,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            cf: WRITE_CF,
+            seek_version: SnapVersion::zero(),
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
@@ -1247,6 +1257,16 @@ impl SnapAccessCore {
 
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence
+    }
+
+    /// Reports writes that started after this snapshot's captured apply
+    /// boundary. Read this after checking locks, from the captured memtable
+    /// generation; the shard may already have switched to a new, empty
+    /// generation.
+    pub fn has_memtable_write_started_after_snapshot(&self) -> bool {
+        self.data
+            .get_writable_mem_table()
+            .has_write_started_after(self.get_mem_table_snap_version())
     }
 
     pub fn get_mem_table_snap_version(&self) -> SnapVersion {
@@ -1764,7 +1784,7 @@ impl SnapAccessCore {
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
-            cf: WRITE_CF,
+            seek_version: SnapVersion::zero(),
             all_versions,
             reversed: false,
             read_ts: start_ts,
@@ -3254,7 +3274,8 @@ impl ExtraCfPrefixBound {
 }
 
 pub struct Iterator {
-    cf: usize,
+    // Completed memtable write version sampled before the last full seek.
+    seek_version: SnapVersion,
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
@@ -3433,6 +3454,10 @@ impl Iterator {
     #[maybe_async::both]
     pub async fn seek(&mut self, key: &[u8]) {
         let timer = Instant::now();
+        let completed_version = self
+            .data
+            .get_writable_mem_table()
+            .get_write_completed_version();
 
         let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
         if key.len() <= self.data.inner_key_off {
@@ -3444,6 +3469,7 @@ impl Iterator {
         self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
             .await;
         self.parse_item().await;
+        self.seek_version = completed_version;
 
         ENGINE_SEEK_DURATION_STATIC
             .seek
@@ -3500,6 +3526,10 @@ impl Iterator {
     #[maybe_async::both]
     pub async fn rewind(&mut self) {
         let timer = Instant::now();
+        let completed_version = self
+            .data
+            .get_writable_mem_table()
+            .get_write_completed_version();
 
         let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
         self.inner.rewind().await;
@@ -3507,6 +3537,7 @@ impl Iterator {
         self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
             .await;
         self.parse_item().await;
+        self.seek_version = completed_version;
 
         ENGINE_SEEK_DURATION_STATIC
             .seek
@@ -3546,14 +3577,14 @@ impl Iterator {
         );
         let (inner_lower_bound, inner_upper_bound) = (range.0.as_ref(), range.1.as_ref());
         let mut seeked = false;
-        // reset monotonic range can be optimized to avoid seek, unless the writable
-        // memtable has data in the new range. See `can_reuse_cursor_for_range`.
-        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound)
-            && self.can_reuse_cursor_for_range(inner_lower_bound, inner_upper_bound)
-        {
-            // If inner is not valid, the iterator has reached the end. As the writable
-            // memtable has no data in the new range either, there is no more data to
-            // return, we can avoid the seek.
+        // Sample completion before positioning any source. A batch that is still
+        // applying must not become a reusable cursor checkpoint.
+        let memtable = self.data.get_writable_mem_table();
+        let completed_version = memtable.get_write_completed_version();
+        let has_newer_write = memtable.has_write_started_after(self.seek_version);
+        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) && !has_newer_write {
+            // With no newer write, EOF remains final and positioned children
+            // can be reused subject to the new bounds.
             if self.inner.valid() {
                 if self.reversed {
                     // If the new inner_upper_bound is greater than the current key, we can
@@ -3591,41 +3622,12 @@ impl Iterator {
             }
             seeked = true;
         }
+        if seeked {
+            self.seek_version = completed_version;
+        }
         self.range = Some(range);
         self.parse_item().await;
         seeked
-    }
-
-    /// Returns whether a monotonic `set_range` can keep the current cursor
-    /// instead of seeking.
-    ///
-    /// The snapshot shares its writable memtable with the apply thread, so it
-    /// is the only source that can change after the cursor was positioned. A
-    /// key inserted behind a source cursor, or after the cursor reached EOF, is
-    /// invisible to the reused cursor but visible to a fresh seek.
-    ///
-    /// For example, a scanner validates the locks of a new range before
-    /// positioning WRITE_CF. If a lock in that range is resolved after the
-    /// previous range positioned the cursor, the validation no longer sees the
-    /// lock, while the reused cursor may miss its committed record and return a
-    /// stale version. `Engine::write` inserts WRITE_CF before removing the
-    /// lock, so the committed record is visible to this check, which runs
-    /// after the validation.
-    ///
-    /// If the writable memtable has no key in the new range at this point, the
-    /// reused cursor cannot miss any key that a fresh seek would find.
-    fn can_reuse_cursor_for_range(
-        &self,
-        inner_lower_bound: InnerKey<'_>,
-        inner_upper_bound: InnerKey<'_>,
-    ) -> bool {
-        // Transaction files of the writable memtable are immutable, so only its
-        // skiplist needs to be checked.
-        !self
-            .data
-            .get_writable_mem_table()
-            .get_cf(self.cf)
-            .has_skl_key_in_range(inner_lower_bound, inner_upper_bound)
     }
 
     fn is_reset_monotonic_range(
@@ -4725,7 +4727,9 @@ impl CloudColumnarReader {
                 .prefetch_ns
                 .saturating_add(prefetch_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
-            COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
+            if let Some(prefetch) = prefetch {
+                COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch * 100.0);
+            }
         }
         let rt = self.runtime.clone();
         rt.block_on(self.update_range_handle())?;
@@ -5721,6 +5725,90 @@ mod tests {
 
     const KEYSPACE_ID: u32 = 42;
     const TERM: u64 = 11;
+
+    #[test]
+    fn test_reused_range_tracks_completed_write_progress() {
+        for implementation in [
+            MemTableImplementation::Arena,
+            MemTableImplementation::Crossbeam,
+        ] {
+            for reversed in [false, true] {
+                for use_async in [false, true] {
+                    for eof in [false, true] {
+                        check_reused_range_write_progress(implementation, reversed, use_async, eof);
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_reused_range_write_progress(
+        implementation: MemTableImplementation,
+        reversed: bool,
+        use_async: bool,
+        eof: bool,
+    ) {
+        let prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+        let key = |suffix: &[u8]| [prefix.as_slice(), suffix].concat();
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            ShardRange::new(&prefix, &ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID + 1)),
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let memtable = CfTable::with_implementation(implementation);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![memtable.clone()]);
+        shard.set_data(builder.build());
+        let put = |suffix: &[u8]| {
+            let mut batch = table::memtable::WriteBatch::new();
+            batch.put(InnerKey::from_outer_key(&key(suffix)), 0, &[], 10, b"value");
+            memtable
+                .get_cf(WRITE_CF)
+                .put_batch(&mut batch, None, WRITE_CF);
+        };
+        // Position beyond the next range, or leave every source at EOF.
+        if !eof {
+            put(if reversed { b"a" } else { b"z" });
+        }
+        let snap = shard.new_snap_access();
+        let mut iter = snap.new_iterator(WRITE_CF, reversed, false, Some(20), false);
+        let set_range = |iter: &mut super::Iterator, lower: &[u8], upper: &[u8]| {
+            let (lower, upper) = (Bytes::from(key(lower)), Bytes::from(key(upper)));
+            if use_async {
+                block_on(iter.set_range_async(lower, upper))
+            } else {
+                iter.set_range(lower, upper)
+            }
+        };
+        // The batch has started, but has not inserted its target key yet. A
+        // seek must retain the older completed checkpoint, not the start value.
+        let version = table::SnapVersion::new(100, 2);
+        memtable.begin_write(version);
+        let (lower, upper) = if reversed { (b"x", b"y") } else { (b"b", b"c") };
+        assert!(set_range(&mut iter, lower, upper));
+        assert!(!iter.valid());
+        put(b"m");
+        memtable.finish_write(version);
+        assert!(set_range(&mut iter, b"m", b"n"));
+        assert!(iter.valid());
+        assert_eq!(iter.key(), key(b"m"));
+        assert_eq!(iter.val(), b"value");
+        if use_async {
+            block_on(iter.next_async());
+        } else {
+            iter.next();
+        }
+        // The completed write was present before that full seek. The next
+        // monotonic range can reuse the cursor even with writable data present.
+        let (lower, upper) = if reversed { (b"k", b"l") } else { (b"o", b"p") };
+        assert!(!set_range(&mut iter, lower, upper));
+        assert!(!iter.valid());
+    }
 
     #[test]
     fn test_reconstruct_large_remote_memtable_with_crossbeam() {

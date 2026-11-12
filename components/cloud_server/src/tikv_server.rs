@@ -42,6 +42,7 @@ use kvengine::{
     dfs::Dfs,
     ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
+    table::tiny_meta::MetaPacker,
 };
 use kvproto::{
     brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
@@ -186,6 +187,7 @@ pub struct TikvServer {
     resolver: resolve::PdStoreAddrResolver,
     store_path: PathBuf,
     raw_engines: Engines,
+    meta_packer: Option<MetaPacker>,
     raft_kv: Option<RaftKv>,
     servers: Option<Servers>,
     region_info_accessor: RegionInfoAccessor,
@@ -341,7 +343,7 @@ impl TikvServer {
             .block_on(config.security.new_master_key())
             .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
         let engine_init_instant = std::time::Instant::now();
-        let raw_engines = Self::init_raw_engines(
+        let (raw_engines, meta_packer) = Self::init_raw_engines(
             pd_client.clone(),
             &config,
             dfs.clone(),
@@ -503,6 +505,7 @@ impl TikvServer {
             resolver,
             store_path,
             raw_engines,
+            meta_packer,
             raft_kv: None,
             servers: None,
             region_info_accessor,
@@ -1076,6 +1079,7 @@ impl TikvServer {
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
                 server.txn_protocol_admission_config(),
+                server.rpc_worker_switches(),
                 copr_config_manager,
             )),
         );
@@ -1416,6 +1420,9 @@ impl TikvServer {
         self.raw_engines.raft.close_writer();
         self.resource_controller.stop();
         self.background_worker.stop();
+        if let Some(mut meta_packer) = self.meta_packer {
+            meta_packer.stop();
+        }
         self.raw_engines.kv.close();
 
         for f in self.lock_files {
@@ -1640,7 +1647,7 @@ impl TikvServer {
         store_limiter: Arc<StoreLimiter>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
-    ) -> Engines {
+    ) -> (Engines, Option<MetaPacker>) {
         Self::check_disk_capacity_on_k8s(&conf.storage.data_dir);
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
         let panic_region_ids = panic_regions.iter().map(|(id, _)| *id).collect::<Vec<_>>();
@@ -1660,7 +1667,23 @@ impl TikvServer {
             "auto blacklisted table_ids: {:?}, keyspace_ids: {:?}, by black_list_regons: {:?}",
             black_list_tables, black_list_keyspaces, black_list_regions
         );
-        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        let mut meta_packer = if conf.kvengine.meta_pack.enabled {
+            let path = Path::new(&conf.storage.data_dir).join("metas.pack");
+            match MetaPacker::new(path.clone(), conf.kvengine.meta_pack.clone()) {
+                Ok(packer) => Some(packer),
+                Err(err) => {
+                    warn!("failed to open MetaPacker, disable MetaPack";
+                        "path" => ?path, "err" => ?err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        if let Some(packer) = meta_packer.as_mut() {
+            recoverer.set_meta_pack(Some(packer.get_scheduler()), packer.take_reader());
+        }
         let mut meta_iter = recoverer.clone();
         if let Some(mut black_list) = load_black_list(conf) {
             black_list.add_regions(black_list_regions);
@@ -1689,11 +1712,21 @@ impl TikvServer {
             security_mgr,
         )
         .unwrap();
-        Engines::new(
-            kv_engine,
-            rf_engine,
-            (sender, receiver),
-            meta_iter.take_black_list(),
+        // Recovery may enqueue metadata; compact only after all shards are loaded.
+        if let Some(packer) = meta_packer.as_mut() {
+            if let Err(err) = packer.start_worker(kv_engine.clone()) {
+                warn!("failed to start MetaPacker, disable MetaPack"; "err" => ?err);
+                meta_packer.take();
+            }
+        }
+        (
+            Engines::new(
+                kv_engine,
+                rf_engine,
+                (sender, receiver),
+                meta_iter.take_black_list(),
+            ),
+            meta_packer,
         )
     }
 
