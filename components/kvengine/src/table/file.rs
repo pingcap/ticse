@@ -22,7 +22,7 @@ use schema::schema::StorageClass;
 use crate::{
     error::IoContext,
     ia::{ia_file::IaMmapSource, types::FileSegmentIdent},
-    table::table,
+    table::{local_file_lifecycle::LocalFileLease, table},
 };
 
 /// A guard that describes whether the underlying entity of a mmapped `Bytes`
@@ -226,6 +226,7 @@ pub struct LocalFile {
     path: PathBuf,
     mmap_bytes: Mutex<Option<Bytes>>,
     fd_cache: FdCache,
+    _lease: LocalFileLease,
 }
 
 impl LocalFile {
@@ -240,6 +241,7 @@ impl LocalFile {
         fd_cache_opt: Option<FdCache>,
         set_mtime: bool,
     ) -> table::Result<LocalFile> {
+        let lease = LocalFileLease::acquire(&path).table_ctx(id, "local.open.lease")?;
         let fd_cache = match fd_cache_opt {
             None => {
                 let fd =
@@ -266,6 +268,7 @@ impl LocalFile {
             path,
             mmap_bytes: Mutex::new(None),
             fd_cache,
+            _lease: lease,
         };
         Ok(local_file)
     }
@@ -274,6 +277,7 @@ impl LocalFile {
         // The file may have been unlinked after it was opened (e.g. due to cache
         // eviction), while the file descriptor is still valid. Use fd metadata
         // instead of path metadata to avoid spurious ENOENT.
+        let lease = LocalFileLease::acquire(&path).table_ctx(id, "local.from_file.lease")?;
         let meta = file.metadata().table_ctx(id, "local.from_file.metadata")?;
         let fd_cache = FdCache::new(2);
         fd_cache.insert(id, file);
@@ -283,6 +287,7 @@ impl LocalFile {
             path,
             mmap_bytes: Mutex::new(None),
             fd_cache,
+            _lease: lease,
         };
         Ok(local_file)
     }
@@ -671,7 +676,35 @@ mod tests {
     use bytes::Bytes;
     use rand::Rng;
 
-    use crate::table::file::{MmapData, TtlCache};
+    use crate::table::{
+        file::{FdCache, File, LocalFile, MmapData, TtlCache},
+        local_file_lifecycle::remove_if_unused,
+    };
+
+    #[test]
+    fn test_local_file_references_survive_fd_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sst");
+        std::fs::write(&path, b"sst data").unwrap();
+        let cache = FdCache::new(1);
+        let first = LocalFile::open_ext(1, path.clone(), None, Some(cache.clone()), false).unwrap();
+        let second =
+            LocalFile::open_ext(1, path.clone(), None, Some(cache.clone()), false).unwrap();
+        assert_eq!(first.read_all().unwrap().as_ref(), b"sst data");
+        drop(first);
+        second.expire_open_file(0);
+        assert!(!cache.is_loaded(1));
+        assert!(!remove_if_unused(&path, |_| true, || {}).unwrap());
+        assert_eq!(second.read_all().unwrap().as_ref(), b"sst data");
+        drop(second);
+        assert!(cache.is_loaded(1));
+
+        // A failed open must not leave a reference that prevents GC forever.
+        assert!(remove_if_unused(&path, |_| true, || {}).unwrap());
+        assert!(LocalFile::open_ext(1, path.clone(), None, Some(cache.clone()), false).is_err());
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(remove_if_unused(&path, |_| true, || {}).unwrap());
+    }
 
     #[test]
     fn test_mmap_data_to_aligned() {

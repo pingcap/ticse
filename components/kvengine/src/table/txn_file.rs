@@ -554,6 +554,12 @@ impl fmt::Debug for TxnChunk {
 }
 
 impl TxnChunk {
+    /// Whether a reader owns this chunk in addition to its manager cache.
+    /// The caller must exclude new manager lookups while deciding to evict it.
+    pub fn has_readers(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
+    }
+
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,

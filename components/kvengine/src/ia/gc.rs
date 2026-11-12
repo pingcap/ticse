@@ -19,6 +19,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use tikv_util::{box_err, config::ReadableDuration, time::Instant};
@@ -31,6 +32,7 @@ use crate::{
         types::{FileSegmentIdent, SEGMENT_LOCAL_FILE_SUFFIX, TABLE_META_LOCAL_FILE_SUFFIX},
         util::TEMPORARY_FILE_SUFFIX,
     },
+    table::local_file_lifecycle::remove_if_unused,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -202,11 +204,9 @@ impl IaGcRunner {
             .elapsed()
             .unwrap_or_default();
         if modified_dur > lifetime {
-            self.ia_mgr.remove_table_meta(file_id);
             let is_removed = self
-                .remove_file(path)
+                .remove_file(path, lifetime, || self.ia_mgr.remove_table_meta(file_id))
                 .with_ctx(|| format!("remove_meta.{}", path.display()))?;
-            debug_assert!(is_removed, "meta file not removed: {}:{:?}", file_id, path);
             return Ok(is_removed);
         }
         Ok(false)
@@ -261,7 +261,7 @@ impl IaGcRunner {
         if !self.ia_mgr.contains_segment(segment_ident) {
             warn!("ia gc: segment file is leaked"; "path" => ?path, "segment" => %segment_ident);
             let is_removed = self
-                .remove_file(path)
+                .remove_file(path, Duration::ZERO, || {})
                 .with_ctx(|| format!("remove_segment.{}", path.display()))?;
             return Ok(is_removed);
         }
@@ -277,17 +277,33 @@ impl IaGcRunner {
             .unwrap_or_default();
         if modified_dur >= self.config.tmp_lifetime.0 {
             let is_removed = self
-                .remove_file(path)
+                .remove_file(path, self.config.tmp_lifetime.0, || {})
                 .with_ctx(|| format!("remove_seg_tmp.{}", path.display()))?;
             return Ok(is_removed);
         }
         Ok(false)
     }
 
-    fn remove_file(&self, path: &Path) -> io::Result<bool /* is_removed */> {
-        info!("ia gc: remove file {:?}", path);
-        match fs::remove_file(path) {
-            Ok(()) => Ok(true),
+    fn remove_file(
+        &self,
+        path: &Path,
+        lifetime: Duration,
+        before_remove: impl FnOnce(),
+    ) -> io::Result<bool> {
+        match remove_if_unused(
+            path,
+            |meta| {
+                meta.modified()
+                    .ok()
+                    .and_then(|mtime| mtime.elapsed().ok())
+                    .is_some_and(|age| age >= lifetime)
+            },
+            || {
+                before_remove();
+                info!("ia gc: remove file {:?}", path);
+            },
+        ) {
+            Ok(removed) => Ok(removed),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 // Removed by segment eviction of IA manager.
                 info!("ia gc: remove file not found: {:?}", path);

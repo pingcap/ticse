@@ -48,6 +48,7 @@ use crate::{
         file::{FdCache, File, InMemFile, LocalFile},
         fts::FtsCache,
         get_local_dir,
+        local_file_lifecycle::LocalFileLease,
         schema_file::SchemaFile,
         sstable::{PROP_KEY_MAX_TS, SsTable, SsTableCore, SsTableProperty},
         tiny_meta::{MetaPackReader, TypedTinyMeta},
@@ -957,7 +958,11 @@ impl EngineCore {
         file_path: &Path,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
+        let _publication =
+            LocalFileLease::acquire(file_path).table_ctx(id, "write_local_file.lease")?;
         let tmp_file_name = Self::tmp_file_path(file_path);
+        let _writer =
+            LocalFileLease::acquire(&tmp_file_name).table_ctx(id, "write_local_file.tmp_lease")?;
         let _io_type_guard = WithIoType::new(io_type);
         if use_direct_io {
             let mut writer =
@@ -1105,6 +1110,8 @@ impl EngineCore {
         };
         let data_dir = get_local_dir(&data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+        let _publication =
+            LocalFileLease::acquire(&meta_file_path).table_ctx(id, "ia_meta.lease")?;
         // Stat the file even on a tiny-meta hit: a cached size would let the FD
         // cache defer opening a missing file until after recovery has finished.
         let mut table_meta_file = self.open_local_file_with_file_path(
@@ -1192,8 +1199,11 @@ impl EngineCore {
         use_direct_io: bool,
         io_type: IoType,
     ) -> Result<LocalFile> {
+        let _publication = LocalFileLease::acquire(&self.local_file_path(id, fm.file_type))
+            .table_ctx(id, "save_and_open.lease")?;
         let data_len = data.len() as u64;
         self.write_local_file(id, data, use_direct_io, io_type, fm.file_type)?;
+        fail_point!("after_publish_local_table_before_open");
         drop(permit);
 
         ENGINE_LEVEL_WRITE_VEC
@@ -1236,6 +1246,8 @@ impl EngineCore {
         let data_len = table_meta_data.len() as u64;
         let data_dir = get_local_dir(data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+        let _publication =
+            LocalFileLease::acquire(&meta_file_path).table_ctx(id, "ia_meta.lease")?;
         self.write_local_file_with_file_path(
             id,
             table_meta_data,

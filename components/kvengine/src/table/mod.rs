@@ -7,6 +7,7 @@ mod compression;
 pub mod file;
 mod format;
 pub mod fts;
+pub mod local_file_lifecycle;
 pub mod memtable;
 pub mod merge_iterator;
 pub mod schema_file;

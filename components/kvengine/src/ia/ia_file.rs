@@ -51,6 +51,7 @@ use crate::{
         blobtable::{self, blobtable::BlobTable},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, FileMmapGuard, InMemFile, MmapData},
+        local_file_lifecycle::LocalFileLease,
         search, sstable,
         sstable::SsTable,
         tiny_meta::{SstTinyMeta, TypedTinyMeta},
@@ -519,7 +520,10 @@ impl IaFile {
         let local_path = table_meta_file_local_path(file_id, ftype, data_dir);
         let local_path_cloned = local_path.clone();
         let runtime = ia_mgr.get_dfs().get_runtime();
-        let read_result = runtime.spawn_blocking(move || fs::read(local_path_cloned));
+        let read_result = runtime.spawn_blocking(move || {
+            let _reader = LocalFileLease::acquire(&local_path_cloned)?;
+            fs::read(local_path_cloned)
+        });
         let ia_dfs = ia_mgr.get_dfs();
         let dfs = dfs.unwrap_or(ia_dfs);
         let table_meta_data = match read_result.await.unwrap() {
@@ -575,9 +579,13 @@ impl IaFile {
             TABLE_META_LOCAL_FILE_SUFFIX,
             TMP_ID.fetch_add(1, Relaxed)
         ));
+        let _publication =
+            LocalFileLease::acquire(local_path).table_ctx(file_id, "meta.publish_lease")?;
+        let _writer = LocalFileLease::acquire(&tmp_path).table_ctx(file_id, "meta.tmp_lease")?;
         let mut f = fs::File::create(&tmp_path).table_ctx(file_id, "create_tmp")?;
         f.write_all(data).table_ctx(file_id, "write_tmp")?;
         f.sync_data().table_ctx(file_id, "sync_tmp")?;
+        fail::fail_point!("before_rename_ia_meta");
         fs::rename(&tmp_path, local_path).table_ctx(file_id, "rename")?;
         if let Some(local_dir) = local_path.parent() {
             record_local_dir_sync_success(local_dir);

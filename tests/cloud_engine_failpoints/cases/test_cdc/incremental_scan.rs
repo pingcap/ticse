@@ -11,9 +11,10 @@ use futures::{SinkExt, executor::block_on};
 use grpcio::{ChannelBuilder, EnvBuilder, WriteFlags};
 use kvproto::cdcpb::{ChangeDataClient, ChangeDataRequest, ChangeDataRequestRegister};
 use pd_client::PdClient;
+use rfstore::store::worker::{GcRunner, GcTask};
 use test_cloud_server::{ServerCluster, alloc_node_id, must_wait};
 use tikv::config::TikvConfig;
-use tikv_util::{config::ReadableDuration, future::block_on_timeout};
+use tikv_util::{config::ReadableDuration, future::block_on_timeout, worker::Runnable};
 
 use crate::cases::{FailpointGuard, cfg_notify_once, i_to_key, i_to_val};
 
@@ -41,7 +42,7 @@ fn list_sst_files(config: &TikvConfig) -> Vec<PathBuf> {
 }
 
 #[test]
-fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
+fn test_cdc_incremental_scan_timeout_releases_gc_files() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.cdc.enable = true;
@@ -100,27 +101,42 @@ fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
     let resume_scan = block_on_timeout(scan_started, Duration::from_secs(10))
         .expect("CDC scanner did not reach cdc_incremental_scan_start")
         .expect("CDC scanner failpoint callback was dropped");
+    let old_sst_ids = kv.get_snap_access(region_id).unwrap().get_all_sst_files();
     let old_ssts = list_sst_files(cluster.get_node_config(node_id));
     assert!(!old_ssts.is_empty(), "test setup did not create local SSTs");
 
-    // Replace the scanner's SSTs, then wait until local GC has both evicted
-    // their FdCache entries and removed every old path.
+    // Wait until compaction replaces all of the scanner's SSTs in the live shard.
     fail::remove("kvengine_compact");
     must_wait(
-        || old_ssts.iter().all(|path| !path.exists()),
-        20,
         || {
-            let remaining = old_ssts
-                .iter()
-                .filter(|path| path.exists())
-                .collect::<Vec<_>>();
-            format!("local GC did not remove old compaction inputs: {remaining:?}")
+            let live_ssts = kv.get_snap_access(region_id).unwrap().get_all_sst_files();
+            old_sst_ids.iter().all(|id| !live_ssts.contains(id))
         },
+        20,
+        || "compaction did not replace the scanner's SSTs".to_owned(),
     );
 
-    // The scan timeout is two thirds of the local GC lifetime. On resuming, the
-    // scanner must check its deadline and send Congested before Iterator::set_range
-    // is allowed to reopen the removed paths.
+    // A complete GC pass with no age grace must preserve files held by the
+    // paused scanner, even after their file descriptors have been evicted.
+    let mut gc = GcRunner::new(kv.clone(), None, Duration::ZERO);
+    for &id in &old_sst_ids {
+        kv.remove_fd_cache(id);
+    }
+    gc.run(GcTask {});
+    assert!(
+        old_ssts.iter().all(|path| path.exists()),
+        "local GC removed SSTs still held by the CDC scanner"
+    );
+
+    // The scan timeout is two thirds of the local GC lifetime. Ensure it has
+    // elapsed, then verify Congested is returned before any rows are scanned.
+    std::thread::sleep(
+        cluster
+            .get_node_config(node_id)
+            .raft_store
+            .local_file_gc_timeout
+            .0,
+    );
     resume_scan.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -140,6 +156,16 @@ fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
                     event.get_error().has_congested(),
                     "CDC incremental scan returned an unexpected error: {:?}",
                     event.get_error()
+                );
+                // Timing out must release the scanner's leases so obsolete SSTs
+                // can be reclaimed while the cluster is still running.
+                must_wait(
+                    || {
+                        gc.run(GcTask {});
+                        old_ssts.iter().all(|path| !path.exists())
+                    },
+                    20,
+                    || "local GC did not reclaim SSTs after the CDC scan timed out".to_owned(),
                 );
                 cluster.stop();
                 return;

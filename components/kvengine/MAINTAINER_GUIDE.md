@@ -1849,7 +1849,17 @@ Why:
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
-- FdCache caches open file descriptors.
+- FdCache caches descriptors; it does not own file lifetimes. `LocalFile` readers
+  and active writers hold path leases (`table/local_file_lifecycle.rs`). GC checks
+  leases and file age atomically with unlink, so old snapshots and iterators can
+  reopen files after shard removal or FD eviction. Writers lease both temporary
+  and final paths through publication and handoff to the reader.
+- Leases are shared within a process and resolve directory aliases. Separate
+  processes must exclusively own their local directories. Txn chunk GC releases
+  its cache-only owner after excluding external readers and concurrent lookups.
+  IA metadata uses leases; evictable IA segments retain their remote-read fallback.
+  Explicit corruption invalidation and administrative removal have separate
+  semantics from GC.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
 - Meta file cache reduces repeated reads of table metadata.

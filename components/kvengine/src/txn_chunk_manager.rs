@@ -50,6 +50,7 @@ use crate::{
         TxnCtx, TxnFile, TxnFileId,
         file::{FdCache, InMemFile, LocalFile},
         get_local_dir,
+        local_file_lifecycle::{LocalFileLease, remove_if_unused},
         sstable::BlockCache,
         txn_file::TxnChunk,
     },
@@ -268,6 +269,8 @@ impl TxnChunkManagerCore {
 
         let txn_chunk = if self.get_local_path(txn_chunk_id).is_some() {
             let local_file_path = self.local_file_path(txn_chunk_id).unwrap();
+            let _publication = LocalFileLease::acquire(&local_file_path)
+                .table_ctx(txn_chunk_id, "txn.prepare.lease")?;
             self.write_and_rename_tmp_to_txn_file(
                 txn_chunk_id,
                 file_data.chunk(),
@@ -360,6 +363,8 @@ impl TxnChunkManagerCore {
         })?;
         let txn_chunk = if self.get_local_path(chunk_id).is_some() {
             let local_file_path = self.local_file_path(chunk_id).unwrap();
+            let _publication =
+                LocalFileLease::acquire(&local_file_path).table_ctx(chunk_id, "txn.recv.lease")?;
             if !local_file_path.exists() {
                 self.write_and_rename_tmp_to_txn_file(
                     chunk_id,
@@ -411,6 +416,8 @@ impl TxnChunkManagerCore {
             return Err(Error::Other(box_err!("local_dirs is empty")));
         }
         let local_file_path = self.local_file_path(chunk_id).unwrap();
+        let _reader =
+            LocalFileLease::acquire(&local_file_path).table_ctx(chunk_id, "txn.read.lease")?;
         if check_exists_only {
             let _ =
                 fs::metadata(local_file_path).table_ctx(chunk_id, "read_local_chunk.metadata")?;
@@ -487,8 +494,7 @@ impl TxnChunkManagerCore {
         match self.txn_chunks.entry(txn_chunk_id) {
             Entry::Vacant(_entry) => {
                 warn!("{} gc: chunk file is leak", store_id; "id" => txn_chunk_id);
-                let _ = self.remove_chunk_file(txn_chunk_id);
-                true
+                self.remove_unused_chunk_file(txn_chunk_id, timeout)
             }
             Entry::Occupied(entry) => {
                 let chunk_data = entry.get().chunk_data.clone();
@@ -501,14 +507,16 @@ impl TxnChunkManagerCore {
                     return false;
                 }
                 let to_remove = match guard.as_ref() {
-                    Some(x) => x.prepare_time().saturating_elapsed() >= timeout,
+                    Some(x) => {
+                        !x.chunk.has_readers() && x.prepare_time().saturating_elapsed() >= timeout
+                    }
                     None => {
                         warn!("{} gc: chunk file is leak", store_id; "id" => txn_chunk_id);
                         true
                     }
                 };
                 if to_remove {
-                    let _ = self.remove_chunk_file(txn_chunk_id);
+                    // Release cache-only ownership before consulting file leases.
                     *guard = None;
 
                     // The safety to remove the entry:
@@ -516,10 +524,39 @@ impl TxnChunkManagerCore {
                     //    write lock.
                     // 2. Threads has cloned the `chunk_data` but waiting for lock of `chunk_data`
                     //    must result in `Arc::strong_count(&chunk_data) > 2`.
+                    let removed = self.remove_unused_chunk_file(txn_chunk_id, timeout);
                     entry.remove();
                     debug_assert_eq!(Arc::strong_count(&chunk_data), 1);
+                    return removed;
                 }
-                to_remove
+                false
+            }
+        }
+    }
+
+    fn remove_unused_chunk_file(&self, chunk_id: u64, timeout: Duration) -> bool {
+        let Some(path) = self.local_file_path(chunk_id) else {
+            return false;
+        };
+        match remove_if_unused(
+            &path,
+            |meta| {
+                meta.modified()
+                    .ok()
+                    .and_then(|mtime| mtime.elapsed().ok())
+                    .is_some_and(|age| age >= timeout)
+            },
+            || {
+                if let Some(cache) = &self.fd_cache {
+                    cache.remove(chunk_id);
+                }
+            },
+        ) {
+            Ok(removed) => removed,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                warn!("failed to GC txn chunk"; "id" => chunk_id, "err" => ?err);
+                false
             }
         }
     }
@@ -547,6 +584,10 @@ impl TxnChunkManagerCore {
         let _io_type_guard = WithIoType::new(io_type);
         let local_path = self.get_local_path(chunk_id).unwrap();
         let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
+        let _writer =
+            LocalFileLease::acquire(&txn_file_tmp_path).table_ctx(chunk_id, "txn.tmp_lease")?;
+        let _publication = LocalFileLease::acquire(&self.local_file_path(chunk_id).unwrap())
+            .table_ctx(chunk_id, "txn.publish_lease")?;
         fs::write(&txn_file_tmp_path, file_data).table_ctx(chunk_id, write_ctx)?;
 
         fail_point!("before_rename_tmp_to_txn");
@@ -820,6 +861,9 @@ mod tests {
         fs::write(&chunk1_path, &chunk1).unwrap();
         assert!(chunk1_path.try_exists().unwrap());
         assert!(mgr.get(1).is_none());
+        // A candidate may have been republished after the directory/age scan.
+        assert!(!mgr.gc_chunk_file(1, Duration::from_secs(60), 1));
+        filetime::set_file_mtime(&chunk1_path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
         assert!(mgr.gc_chunk_file(1, Duration::from_secs(60), 1));
         assert!(!chunk1_path.try_exists().unwrap());
 
@@ -830,6 +874,32 @@ mod tests {
         assert!(mgr.all_chunks_exists(&[1]));
         assert!(!mgr.gc_chunk_file(1, Duration::from_secs(1), 1));
         mgr.get(1).unwrap();
+    }
+
+    #[test]
+    fn test_gc_preserves_outstanding_txn_chunk() {
+        ::test_util::init_log_for_test();
+        let dir = TempDir::new().unwrap();
+        let mgr = TxnChunkManager::new(
+            vec![dir.path().to_path_buf()],
+            Arc::new(InMemFs::new()),
+            BlockCache::None,
+            Some(FdCache::new(8)),
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let path = mgr.local_file_path(1).unwrap();
+        fs::write(&path, make_txn_chunk(1)).unwrap();
+        mgr.init().unwrap();
+        let reader = mgr.get(1).unwrap();
+        let expected = reader.load_block(0, &mut Vec::new()).unwrap();
+        assert!(!mgr.gc_chunk_file(1, Duration::ZERO, 1));
+        mgr.fd_cache.as_ref().unwrap().remove(1);
+        assert_eq!(reader.load_block(0, &mut Vec::new()).unwrap(), expected);
+        drop(reader);
+        assert!(mgr.gc_chunk_file(1, Duration::ZERO, 1));
+        assert!(!path.exists());
+        assert!(mgr.get(1).is_none());
     }
 
     fn make_txn_chunk(chunk_id: u64) -> Vec<u8> {

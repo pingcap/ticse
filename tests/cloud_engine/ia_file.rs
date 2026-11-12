@@ -31,7 +31,7 @@ use kvengine::{
     table::{
         ChecksumType, InnerKey, NO_COMPRESSION, Value,
         blobtable::builder::BlobTableBuilder,
-        file::InMemFile,
+        file::{FdCache, File, InMemFile},
         get_local_dir,
         sstable::{self},
     },
@@ -431,7 +431,14 @@ fn test_local_gc() {
         let fm = make_file_meta(file_type);
         let file_count = 10;
 
-        let mgr = IaManager::new(options, s3fs.clone(), None, rt.clone().into()).unwrap();
+        let meta_cache = FdCache::new(16);
+        let mgr = IaManager::new(
+            options,
+            s3fs.clone(),
+            Some(meta_cache.clone()),
+            rt.clone().into(),
+        )
+        .unwrap();
         fn not_live(_: u64) -> IaFileGcState {
             IaFileGcState::NotLive
         }
@@ -484,6 +491,7 @@ fn test_local_gc() {
         let meta_path_2 = get_local_dir(&meta_paths, 2);
         let ia2 = IaFile::open_in_path(2, &fm, meta_path_2, mgr.clone()).unwrap();
         let data2_100_64 = ia2.multi_read_async(100, 64).await.unwrap();
+        let meta2 = ia2.read_table_meta(files[1].2, 8).unwrap();
         assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
 
         // To make sure that segments are written to local store.
@@ -504,7 +512,7 @@ fn test_local_gc() {
                 ..Default::default()
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
-            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), file_count - 1);
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), file_count - 2);
             assert!(meta_file_path_1.exists());
         }
 
@@ -522,6 +530,10 @@ fn test_local_gc() {
             // Opened IA files are not affected.
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
             assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
+            meta_cache.remove(2);
+            assert_eq!(ia2.read_table_meta(files[1].2, 8).unwrap(), meta2);
+            drop(ia2);
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 1);
         }
 
         // No segment is GCed.
@@ -534,7 +546,6 @@ fn test_local_gc() {
             assert_eq!(gc_runner.segment_gc(not_live).unwrap(), 0);
 
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
-            assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
         }
 
         // Leaked segments are GCed even if their file id is still marked live.
@@ -560,12 +571,21 @@ fn test_local_gc() {
         let mgr = IaManager::new(options, s3fs.clone(), None, rt.clone().into()).unwrap();
 
         let config = IaGcConfig {
+            meta_lifetime: ReadableDuration::ZERO,
             segment_interval: ReadableDuration::ZERO,
             ..Default::default()
         };
         let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
         gc_runner.set_segment_path(segment_paths.clone()); // Change to original path which has segments.
         assert!(gc_runner.segment_gc(file_1_live).unwrap() > 0); // The number of segments is not determined.
+
+        // A second manager sweeping the same directory sees the first
+        // manager's reader, even with a different metadata FD cache.
+        assert_eq!(gc_runner.meta_file_gc(not_live).unwrap(), 0);
+        meta_cache.remove(1);
+        ia1.read_table_meta(files[0].2, 8).unwrap();
+        drop(ia1);
+        assert_eq!(gc_runner.meta_file_gc(not_live).unwrap(), 1);
 
         for segment_path in &segment_paths {
             assert!(fs::read_dir(segment_path).unwrap().next().is_none());
@@ -597,6 +617,16 @@ fn test_local_gc() {
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
             gc_runner.set_segment_path(segment_paths.clone());
+            let segment_writer =
+                kvengine::table::local_file_lifecycle::LocalFileLease::acquire(&segment_tmp_path)
+                    .unwrap();
+            let meta_writer =
+                kvengine::table::local_file_lifecycle::LocalFileLease::acquire(&meta_tmp_path)
+                    .unwrap();
+            assert_eq!(gc_runner.segment_gc(file_1_live).unwrap(), 0);
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 0);
+            drop(segment_writer);
+            drop(meta_writer);
             assert_eq!(gc_runner.segment_gc(file_1_live).unwrap(), 1);
             assert!(!segment_tmp_path.exists());
 

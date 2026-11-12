@@ -46,7 +46,7 @@ use crate::{
         },
         types::SegmentHandle,
     },
-    table::{Error, Result, file::LocalFile, get_local_dir},
+    table::{Error, Result, file::LocalFile, get_local_dir, local_file_lifecycle::LocalFileLease},
 };
 
 pub const TEMPORARY_FILE_SUFFIX: &str = "tmp";
@@ -209,6 +209,9 @@ impl LocalStore for LocalFileStore {
         );
         let dir = get_local_dir(&self.dirs, file_id);
         let tmp_path = dir.join(tmp_filename);
+        let _writer = LocalFileLease::acquire(&tmp_path).table_ctx(file_id, "ia.tmp_lease")?;
+        let _publication =
+            LocalFileLease::acquire(&dir.join(key)).table_ctx(file_id, "ia.publish_lease")?;
         let mut f = fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
 
         let local_write_charge = self.io_limiter.throttle_local_write(data.len() as u64);
@@ -217,6 +220,7 @@ impl LocalStore for LocalFileStore {
         f.sync_data()
             .table_ctx(file_id, format!("sync_tmp.{key}"))?;
 
+        fail::fail_point!("before_rename_ia_segment");
         let path = dir.join(key);
         fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
         record_local_dir_sync_success(dir);

@@ -18,7 +18,7 @@ use kvengine::{
     SST_FILE_SUFFIX, TEMP_FILE_SUFFIX, TXN_FILE_SUFFIX, VECTOR_INDEX_FILE_SUFFIX,
     context::IaCtx,
     ia::gc::{IaFileGcState, IaGcConfig, IaGcRunner},
-    table::sstable,
+    table::{local_file_lifecycle::remove_if_unused, sstable},
 };
 use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
@@ -429,7 +429,7 @@ impl GcRunner {
 
             fail_point!("before_gc_remove_tmp_file");
 
-            Self::remove_file(store_id, path, LocalFileType::Temp)
+            self.remove_file(store_id, path, LocalFileType::Temp, || {})
                 .with_ctx(|| format!("gc.tmp.remove_file: {path_str}"))?;
             return Ok(0);
         } else if path_str.ends_with(SST_FILE_SUFFIX) {
@@ -534,15 +534,29 @@ impl GcRunner {
         if !self.is_old_file(meta) {
             return Ok(1);
         }
-        cleanup_before_remove(self, id);
-        Self::remove_file(store_id, path, file_type).table_ctx(id, remove_ctx)?;
+        self.remove_file(store_id, path, file_type, || {
+            cleanup_before_remove(self, id)
+        })
+        .table_ctx(id, remove_ctx)?;
         Ok(0)
     }
 
-    fn remove_file(store_id: u64, file: &Path, file_type: LocalFileType) -> std::io::Result<()> {
-        info!("{} local file GC remove file {:?}", store_id, file);
-        LOCAL_FILE_GC.with_label_values(&[file_type.label()]).inc();
-        fs::remove_file(file)
+    fn remove_file(
+        &self,
+        store_id: u64,
+        file: &Path,
+        file_type: LocalFileType,
+        before_remove: impl FnOnce(),
+    ) -> std::io::Result<bool> {
+        remove_if_unused(
+            file,
+            |meta| self.is_old_file(meta.clone()),
+            || {
+                before_remove();
+                info!("{} local file GC remove file {:?}", store_id, file);
+                LOCAL_FILE_GC.with_label_values(&[file_type.label()]).inc();
+            },
+        )
     }
 
     fn gc_importer_files(&self) -> sst_importer::Result<()> {
@@ -688,7 +702,7 @@ impl GcRunner {
             }
 
             fail_point!("before_gc_remove_txn_tmp_file");
-            Self::remove_file(store_id, path, LocalFileType::Temp)
+            self.remove_file(store_id, path, LocalFileType::Temp, || {})
                 .with_ctx(|| format!("gc.txn.tmp.remove_file: {filename}"))?;
             return Ok(0);
         } else if filename.ends_with(TXN_FILE_SUFFIX) {

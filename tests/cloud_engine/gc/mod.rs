@@ -7,10 +7,11 @@ use collections::HashSet;
 use futures::executor::block_on;
 use kvengine::{
     ShardStats, new_schema_filename, new_tmp_filename, new_vector_index_filename,
-    table::{get_local_dir, sstable::new_filename},
+    table::{InnerKey, get_local_dir, sstable::new_filename},
 };
 use pd_client::PdClient;
 use rand::Rng;
+use rfstore::store::worker::{GcRunner, GcTask};
 use test_cloud_server::{
     MajorCompactionTarget, ServerCluster, client::RequestOptions, keyspace::CreateKeyspaceOptions,
     must_wait,
@@ -19,6 +20,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
     time::Instant,
+    worker::Runnable,
 };
 use uuid::Uuid;
 
@@ -130,6 +132,98 @@ fn test_local_file_gc() {
         std::thread::sleep(Duration::from_secs(1));
     }
     assert_eq!(None, exist_files());
+    cluster.stop();
+}
+
+#[test]
+fn test_local_file_gc_preserves_reads_after_peer_removal() {
+    let node_ids = (0..3).map(|_| alloc_node_id()).collect::<Vec<_>>();
+    let mut cluster = ServerCluster::new(node_ids, |_, conf| {
+        // Drive GC explicitly so file age and background ticks cannot mask the race.
+        conf.raft_store.local_file_gc_timeout = ReadableDuration::hours(1);
+        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::hours(1);
+        conf.storage.block_cache.capacity = Some(ReadableSize(0).into());
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+    client.put_kv(0..100, gen_key, gen_val);
+    let region_id = client.get_region_id(&gen_key(0));
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(region_id),
+        false,
+        Duration::from_secs(20),
+    );
+
+    let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+    let region = client.get_region_by_key(&gen_key(0));
+    let peer = region.peers[(region.leader_idx + 1) % region.peers.len()].clone();
+    let node_id = cluster.get_server_node_id(peer.store_id).unwrap();
+    let kv = cluster.get_kvengine(node_id);
+    must_wait(
+        || kv.get_shard_stat(region_id).is_major_compacted(),
+        30,
+        || "SST compaction did not finish".to_string(),
+    );
+    let snap = kv.get_snap_access(region_id).unwrap();
+    let files = snap.get_all_sst_files();
+    assert!(!files.is_empty());
+    let paths: Vec<_> = files
+        .iter()
+        .map(|&id| new_filename(id, get_local_dir(&kv.opts.local_dirs, id).as_path()))
+        .collect();
+    assert!(paths.iter().all(|path| path.exists()));
+
+    // Keep an old snapshot after the source peer and its shard have gone away.
+    pd_client.remove_peer(region_id, peer);
+    must_wait(
+        || kv.get_shard(region_id).is_none(),
+        10,
+        || "source shard was not removed".to_string(),
+    );
+    let mut gc = GcRunner::new(kv.clone(), None, Duration::ZERO);
+    for &id in &files {
+        kv.remove_fd_cache(id);
+    }
+    gc.run(GcTask {});
+    assert!(paths.iter().all(|path| path.exists()));
+    for i in 0..100 {
+        assert_eq!(
+            snap.get(kvengine::WRITE_CF, &gen_key(i), u64::MAX)
+                .get_value(),
+            gen_val(i)
+        );
+    }
+
+    // An iterator can outlive its snapshot and still needs to reopen SSTs.
+    let mut iter = snap.new_iterator(kvengine::WRITE_CF, false, false, Some(u64::MAX), false);
+    drop(snap);
+    for &id in &files {
+        kv.remove_fd_cache(id);
+    }
+    gc.run(GcTask {});
+    assert!(paths.iter().all(|path| path.exists()));
+    iter.seek(&gen_key(0));
+    for i in 0..100 {
+        assert!(iter.valid());
+        assert_eq!(iter.key(), &*InnerKey::from_outer_key(&gen_key(i)));
+        assert_eq!(iter.val(), gen_val(i));
+        iter.next();
+    }
+    assert!(!iter.valid());
+
+    // Releasing the final reader must allow the obsolete files to be collected.
+    drop(iter);
+    must_wait(
+        || {
+            gc.run(GcTask {});
+            paths.iter().all(|path| !path.exists())
+        },
+        10,
+        || "SST files remained after the last reader was dropped".to_string(),
+    );
     cluster.stop();
 }
 
@@ -1061,5 +1155,45 @@ fn test_file_gc_hint_refreshes_on_follower_after_online_config_change() {
         u64::MAX,
         "the hint refreshed while a follower must persist into leadership"
     );
+    cluster.stop();
+}
+
+// Exercise the real GC dispatch for every ordinary local-file suffix. These
+// files have no Shard or pending-file entry, as during new-peer preparation.
+#[test]
+fn test_local_file_gc_preserves_unpublished_readers() {
+    use std::sync::Arc;
+
+    use kvengine::table::file::{FdCache, File, LocalFile};
+
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::hours(1);
+        conf.raft_store.local_file_gc_timeout = ReadableDuration::hours(1);
+    });
+    let kv = cluster.get_kvengine(node_id);
+    let cache = FdCache::new(1);
+    let mut gc = GcRunner::new(kv.clone(), None, Duration::ZERO);
+    for (index, suffix) in ["sst", "blob", "col", "vec", "schema"].iter().enumerate() {
+        let id = u64::MAX - index as u64;
+        let path = get_local_dir(&kv.opts.local_dirs, id).join(format!("{id:016x}.{suffix}"));
+        fs::write(&path, b"reader data").unwrap();
+        let reader = Arc::new(
+            LocalFile::open_ext(id, path.clone(), None, Some(cache.clone()), false).unwrap(),
+        );
+        let surviving_reader = reader.clone();
+        drop(reader);
+        gc.run(GcTask {});
+        assert!(
+            path.exists(),
+            "GC removed {} with an outstanding reader",
+            suffix
+        );
+        cache.remove(id);
+        assert_eq!(&surviving_reader.read(0, 11).unwrap()[..], b"reader data");
+        drop(surviving_reader);
+        gc.run(GcTask {});
+        assert!(!path.exists(), "GC retained unused {}", suffix);
+    }
     cluster.stop();
 }

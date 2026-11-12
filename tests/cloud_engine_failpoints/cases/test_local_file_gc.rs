@@ -1005,3 +1005,324 @@ fn test_gc_importer_file_remove_race() {
     fail::remove("gc_importer_files_failed");
     assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
 }
+
+fn pause_at_failpoint(
+    name: &'static str,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let resume_rx = std::sync::Mutex::new(resume_rx);
+    fail::cfg_callback(name, move || {
+        ready_tx.send(()).unwrap();
+        resume_rx.lock().unwrap().recv().unwrap();
+    })
+    .unwrap();
+    (ready_rx, resume_tx)
+}
+
+// Pause the real writer after writing its temp file, run a complete GC pass
+// with zero grace time, then allow publication. Channels fix the interleaving.
+fn check_active_writer(
+    failpoint: &'static str,
+    dirs: &[PathBuf],
+    write: impl FnOnce() + Send + 'static,
+    mut gc: impl FnMut(),
+) {
+    let (ready_rx, resume_tx) = pause_at_failpoint(failpoint);
+    let writer = thread::spawn(write);
+    ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let temporary_files = list_files_with_ext_in_dirs(dirs, "tmp");
+    assert!(!temporary_files.is_empty());
+    gc();
+    assert!(temporary_files.iter().all(|p| p.exists()));
+    resume_tx.send(()).unwrap();
+    writer.join().unwrap();
+    fail::remove(failpoint);
+    assert!(temporary_files.iter().all(|p| !p.exists()));
+}
+
+#[test]
+fn test_gc_preserves_active_sst_and_txn_writers() {
+    use bytes::Bytes;
+    use kvengine::dfs::FileType;
+    use rfstore::store::worker::{GcRunner, GcTask};
+    use tikv_util::worker::Runnable;
+
+    let node = alloc_node_id();
+    let mut cluster = test_cloud_server::ServerCluster::new(vec![node], |_, cfg| {
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::hours(1);
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::hours(1);
+    });
+    let kv = cluster.get_kvengine(node);
+    let mut gc = GcRunner::new(kv.clone(), None, Duration::ZERO);
+    let id = u64::MAX;
+    let writer = kv.clone();
+    check_active_writer(
+        "before_rename_tmp_to_sst",
+        &kv.opts.local_dirs,
+        move || {
+            writer
+                .write_local_file_if_not_exists(id, Bytes::from_static(b"data"), FileType::Sst)
+                .unwrap();
+        },
+        || gc.run(GcTask {}),
+    );
+    assert_eq!(
+        &kv.read_local_file(id, FileType::Sst, 0, None, false)
+            .unwrap()[..],
+        b"data"
+    );
+    gc.run(GcTask {});
+    kv.read_local_file(id, FileType::Sst, 0, None, true)
+        .unwrap_err();
+
+    let manager = kv.get_txn_chunk_manager();
+    let writer = manager.clone();
+    let txn_dirs = kv
+        .opts
+        .local_dirs
+        .iter()
+        .map(|d| d.join("txn"))
+        .collect::<Vec<_>>();
+    check_active_writer(
+        "before_rename_tmp_to_txn",
+        &txn_dirs,
+        move || {
+            writer
+                .write_local_chunk(id, Bytes::from_static(b"chunk"))
+                .unwrap();
+        },
+        || gc.run(GcTask {}),
+    );
+    assert_eq!(&manager.read_local_chunk(id, false).unwrap()[..], b"chunk");
+    gc.run(GcTask {});
+    manager.read_local_chunk(id, true).unwrap_err();
+    cluster.stop();
+}
+
+#[test]
+fn test_gc_preserves_active_ia_segment_writer() {
+    use bytes::Bytes;
+    use kvengine::{
+        dfs::new_dfs_from_config,
+        ia::{
+            gc::{IaFileGcState, IaGcConfig, IaGcRunner},
+            manager::IaManager,
+            util::{IaCapacity, IaManagerOptionsBuilder, LocalFileStore, LocalStore},
+        },
+    };
+
+    let (dir, mut oss, config) = prepare_dfs("test");
+    let path = dir.path().join("segments");
+    std::fs::create_dir_all(&path).unwrap();
+    let paths = vec![path.clone()];
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let opts = IaManagerOptionsBuilder::default()
+        .capacity(IaCapacity::MemoryAndDiskCap(
+            0.into(),
+            paths.clone(),
+            1024.into(),
+        ))
+        .build()
+        .unwrap();
+    let manager = IaManager::new(
+        opts,
+        new_dfs_from_config(config),
+        None,
+        rt.handle().clone().into(),
+    )
+    .unwrap();
+    let mut gc = IaGcRunner::new(
+        IaGcConfig {
+            segment_interval: ReadableDuration::ZERO,
+            tmp_lifetime: ReadableDuration::ZERO,
+            ..Default::default()
+        },
+        manager,
+        Arc::new(vec![]),
+    );
+    let store = Arc::new(LocalFileStore::new(paths.clone(), 1));
+    let writer = store.clone();
+    check_active_writer(
+        "before_rename_ia_segment",
+        &paths,
+        move || {
+            writer
+                .save(1, "1-0-7.seg", Bytes::from_static(b"segment"))
+                .unwrap();
+        },
+        || {
+            assert_eq!(gc.segment_gc(|_| IaFileGcState::NotLive).unwrap(), 0);
+        },
+    );
+    assert_eq!(
+        store.read(1, "1-0-7.seg", 0, 7).unwrap().unwrap(),
+        Bytes::from_static(b"segment")
+    );
+    // A failed rename releases both leases, leaving its temp file reclaimable.
+    let invalid_target = path.join("2-0-7.seg");
+    std::fs::create_dir(&invalid_target).unwrap();
+    store
+        .save(2, "2-0-7.seg", Bytes::from_static(b"segment"))
+        .unwrap_err();
+    std::fs::remove_dir(&invalid_target).unwrap();
+    assert_eq!(gc.segment_gc(|_| IaFileGcState::NotLive).unwrap(), 2);
+    assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+    oss.shutdown();
+}
+
+#[test]
+fn test_gc_preserves_prepare_without_shard_through_publication() {
+    use kvengine::{
+        PrepareOpts, dfs,
+        table::{InnerKey, NO_COMPRESSION, blobtable::builder::BlobTableBuilder},
+    };
+    use rfstore::store::worker::{GcRunner, GcTask};
+    use tikv_util::worker::Runnable;
+
+    let (_dir, mut oss, dfs_config) = prepare_dfs("test");
+    let node = alloc_node_id();
+    let mut cluster = test_cloud_server::ServerCluster::new(vec![node], |_, cfg| {
+        cfg.dfs = dfs_config.clone();
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::hours(1);
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::hours(1);
+        cfg.storage.block_cache.capacity = Some(ReadableSize(0).into());
+    });
+    let kv = cluster.get_kvengine(node);
+    let id = u64::MAX;
+    let mut builder = BlobTableBuilder::new(id, NO_COMPRESSION, 0, 0, 32, None);
+    let blob_ref = builder
+        .add_blob(InnerKey::from_inner_buf(b"key"), 1, b"value", None)
+        .unwrap();
+    let data = builder.finish();
+    let mut blob = kvenginepb::BlobCreate::default();
+    blob.set_id(id);
+    blob.set_meta_offset(builder.meta_offset() as u32);
+    let mut change = kvenginepb::ChangeSet::default();
+    change.set_shard_id(id);
+    change.set_shard_ver(1);
+    change.mut_ingest_files().mut_blob_creates().push(blob);
+    let dfs_opts = dfs::Options::default()
+        .with_shard(id, 1)
+        .with_type(dfs::FileType::Blob);
+    kv.fs
+        .get_runtime()
+        .block_on(kv.fs.create(id, data, dfs_opts))
+        .unwrap();
+    assert!(kv.get_shard(id).is_none());
+
+    let (ready_rx, resume_tx) = pause_at_failpoint("after_publish_local_table_before_open");
+    let preparing = kv.clone();
+    let task = thread::spawn(move || {
+        preparing
+            .prepare_change_set(change, PrepareOpts::default())
+            .unwrap()
+    });
+    ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let path = kvengine::table::get_local_dir(&kv.opts.local_dirs, id).join(new_blob_filename(id));
+    assert!(path.exists());
+    let mut gc = GcRunner::new(kv.clone(), None, Duration::ZERO);
+    gc.run(GcTask {});
+    assert!(
+        path.exists(),
+        "publication must stay protected before opening the reader"
+    );
+    resume_tx.send(()).unwrap();
+    let prepared = task.join().unwrap();
+    fail::remove("after_publish_local_table_before_open");
+
+    // Preparation still has no Shard/pending root. The returned object owns the
+    // file even if the caller abandons the ChangeSet rather than applying it.
+    let reader = prepared.blob_tables.get(&id).unwrap().clone();
+    drop(prepared);
+    kv.remove_fd_cache(id);
+    gc.run(GcTask {});
+    assert_eq!(
+        reader.get_by_ref(&blob_ref, &mut vec![], None).unwrap(),
+        b"value"
+    );
+    drop(reader);
+    gc.run(GcTask {});
+    assert!(!path.exists());
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_gc_preserves_ia_meta_writer_after_cancellation() {
+    use bytes::Bytes;
+    use kvengine::{
+        dfs::{self, FileType, new_dfs_from_config},
+        ia::{
+            gc::{IaFileGcState, IaGcConfig, IaGcRunner},
+            ia_file::{IaFile, table_meta_file_local_path},
+            manager::IaManager,
+            util::{IaCapacity, IaManagerOptionsBuilder},
+        },
+    };
+
+    let (dir, mut oss, config) = prepare_dfs("test");
+    let meta_dir = dir.path().join("meta");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dfs = new_dfs_from_config(config);
+    let opts = IaManagerOptionsBuilder::default()
+        .capacity(IaCapacity::MemoryCap(1024.into()))
+        .build()
+        .unwrap();
+    let manager = IaManager::new(opts, dfs.clone(), None, rt.handle().clone().into()).unwrap();
+    rt.block_on(dfs.create(
+        1,
+        Bytes::from_static(b"metadata"),
+        dfs::Options::default().with_type(FileType::Blob),
+    ))
+    .unwrap();
+    let mut gc = IaGcRunner::new(
+        IaGcConfig {
+            meta_lifetime: ReadableDuration::ZERO,
+            tmp_lifetime: ReadableDuration::ZERO,
+            ..Default::default()
+        },
+        manager.clone(),
+        Arc::new(vec![meta_dir.clone()]),
+    );
+    let (ready_rx, resume_tx) = pause_at_failpoint("before_rename_ia_meta");
+    let path = meta_dir.clone();
+    let task = rt.spawn(async move {
+        IaFile::prepare_table_meta(
+            1,
+            FileType::Blob,
+            0,
+            &path,
+            &dfs::Options::default(),
+            &manager,
+            None,
+        )
+        .await
+    });
+    ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    // Aborting the parent future cannot cancel its already running blocking IO.
+    task.abort();
+    assert!(rt.block_on(task).unwrap_err().is_cancelled());
+    let temporary_files = list_files_with_ext_in_dirs(std::slice::from_ref(&meta_dir), "tmp");
+    assert_eq!(temporary_files.len(), 1);
+    assert_eq!(gc.meta_file_gc(|_| IaFileGcState::NotLive).unwrap(), 0);
+    assert!(temporary_files[0].exists());
+    resume_tx.send(()).unwrap();
+    let final_path = table_meta_file_local_path(1, FileType::Blob, &meta_dir);
+    must_wait(
+        || final_path.exists(),
+        5,
+        || "detached metadata writer did not finish".into(),
+    );
+    assert_eq!(std::fs::read(&final_path).unwrap(), b"metadata");
+    fail::remove("before_rename_ia_meta");
+    must_wait(
+        || gc.meta_file_gc(|_| IaFileGcState::NotLive).unwrap() == 1,
+        5,
+        || "cancelled preparation retained its lease".into(),
+    );
+    assert!(!final_path.exists());
+
+    oss.shutdown();
+}
