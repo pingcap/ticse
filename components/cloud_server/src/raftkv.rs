@@ -43,7 +43,7 @@ use raftstore::{
     },
 };
 use rfstore::{
-    Error as RaftServerError, RaftStoreRouter, store,
+    Error as RaftServerError, store,
     store::{
         Callback as StoreCallback, CustomBuilder, LocalReader, ReadIndexContext, ReadResponse,
         RegionSnapshot, WriteResponse, rlog,
@@ -440,7 +440,10 @@ impl Engine for RaftKv {
             })();
         }
 
-        let req = modifies_to_requests(ctx, &mut batch);
+        let (req, inline_mvcc) = match encode_write(&mut batch) {
+            EncodedWrite::InlineMvcc(req) => (req, true),
+            EncodedWrite::Ordered(req) => (req, false),
+        };
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
         if txn_extra.one_pc {
@@ -554,7 +557,12 @@ impl Engine for RaftKv {
                 TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
 
             // TODO: do we need to support deadline?
-            self.router.send_command(cmd, trace_ctx, cb);
+            let cmd = if inline_mvcc {
+                store::RaftCommand::new_inline_mvcc(cmd, trace_ctx, cb)
+            } else {
+                store::RaftCommand::new(cmd, trace_ctx, cb)
+            };
+            store::ProposalRouter::send(&self.router, cmd);
         } else {
             // Note that `on_applied` is not called in this case. We send a message to the
             // channel here to notify the caller that the writing ended, like
@@ -821,13 +829,26 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 /// Heartbeat
 /// modify::put cf_lock(optimistc or pessimistic)
 pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomRequest {
+    match encode_write(data) {
+        EncodedWrite::InlineMvcc(req) | EncodedWrite::Ordered(req) => req,
+    }
+}
+
+enum EncodedWrite {
+    InlineMvcc(CustomRequest),
+    Ordered(CustomRequest),
+}
+
+fn encode_write(data: &mut WriteData) -> EncodedWrite {
     let builder = &mut rlog::CustomBuilder::new();
     let modifies = std::mem::take(&mut data.modifies);
     let shared_lock_lifecycle = data.extra.shared_lock_lifecycle;
     if let Some(txn_file) = data.txn_file.take() {
         builder.set_txn_file(&txn_file.txn_file_ref);
-        return builder.build();
+        return EncodedWrite::Ordered(builder.build());
     }
+    // Only encoders for inline MVCC changes on the addressed Region belong
+    // here. Route operations with file or metadata effects as Ordered.
     if data.extra.one_pc {
         build_one_pc(builder, modifies);
     } else {
@@ -849,7 +870,12 @@ pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomReque
             ReqType::Noop => unreachable!("modifies: {:?}", modifies),
         }
     }
-    builder.build()
+    let req = builder.build();
+    if data.extra.for_flashback {
+        EncodedWrite::Ordered(req)
+    } else {
+        EncodedWrite::InlineMvcc(req)
+    }
 }
 
 fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
@@ -2059,7 +2085,9 @@ mod tests {
         ]);
         data.set_req_type(ReqType::ResolveLock);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let EncodedWrite::InlineMvcc(custom_req) = encode_write(&mut data) else {
+            panic!("commit with stale lock cleanup is an inline MVCC write");
+        };
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::ResolveLock);
         let mut entries = vec![];
@@ -2141,7 +2169,9 @@ mod tests {
         data.set_req_type(ReqType::Commit);
         data.set_shared_lock_lifecycle(true);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let EncodedWrite::InlineMvcc(custom_req) = encode_write(&mut data) else {
+            panic!("shared-lock commit is an inline MVCC write");
+        };
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -2173,6 +2203,27 @@ mod tests {
         });
         assert!(seen_write_put);
         assert!(seen_lock_delete);
+    }
+
+    #[test]
+    fn test_txn_file_write_remains_ordered_with_inline_modifications() {
+        let mut data =
+            WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"stale"))]);
+        data.set_req_type(ReqType::ResolveLock);
+        let mut txn_file_ref = kvenginepb::TxnFileRef::default();
+        txn_file_ref.shard_ver = 5;
+        data.txn_file = Some(tikv_kv::TxnFileWriteData {
+            txn_file_ref: txn_file_ref.clone(),
+            write_bytes: 128,
+        });
+
+        let EncodedWrite::Ordered(req) = encode_write(&mut data) else {
+            panic!("txn file references require ordered persistence");
+        };
+        let log = rlog::CustomRaftLog::new_from_data(req.get_data());
+        assert_eq!(log.get_type(), rlog::CustomRaftLogType::TxnFileRef);
+        assert_eq!(log.get_txn_file_ref().unwrap(), txn_file_ref);
+        assert!(data.txn_file.is_none());
     }
 
     #[test]

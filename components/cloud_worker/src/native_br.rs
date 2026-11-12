@@ -1698,7 +1698,6 @@ pub mod v1x {
         collections::HashMap,
         fmt::{Debug, Display},
         marker::PhantomData,
-        ops::Add,
         path::Path,
         sync::Arc,
         time::Duration,
@@ -3322,9 +3321,10 @@ pub mod v1x {
         // When querying a backup contains "15:01:02:600", we need a backup newer than
         // "150103.meta".
         let next_second = point_in_time
-            .add(chrono::Duration::milliseconds(500))
+            .checked_add_signed(chrono::Duration::milliseconds(500))
+            .ok_or_else(|| Error::CheckError("point_in_time is out of range".to_owned()))?
             .duration_round(chrono::Duration::seconds(1))
-            .unwrap();
+            .map_err(|err| Error::CheckError(format!("point_in_time is out of range: {err}")))?;
         let s3 = ctx.br.overridden_storage_local(&req.s3_override);
         let (backups, _) = get_all_incremental_backups(
             s3.as_ref(),
@@ -4676,6 +4676,51 @@ mod tests {
 
     use super::*;
     use crate::native_br::RestoreState::{Init, Running, Succeed};
+
+    #[test]
+    fn test_get_backup_rejects_out_of_range_point_in_time() {
+        let (manager, _dir) = new_test_br_manager("1h");
+        let manager = Arc::new(manager);
+
+        manager.context.runtime.block_on(async {
+            for point_in_time in [
+                "9999-01-01T00:00:00Z".to_owned(),
+                "1600-01-01T00:00:00Z".to_owned(),
+                // Adding 500ms crosses the upper nanosecond timestamp limit.
+                "2262-04-11T23:47:16.354775808Z".to_owned(),
+                "1677-09-21T00:12:42Z".to_owned(),
+                DateTime::<Utc>::MIN_UTC.to_rfc3339(),
+                DateTime::<Utc>::MAX_UTC.to_rfc3339(),
+            ] {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("query", "for-pitr")
+                    .append_pair("point_in_time", &point_in_time)
+                    .finish();
+                let request = hyper::Request::get(format!("/api/v1/x/backup?{query}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let response = v1x::serve(Arc::clone(&manager), request).await.unwrap();
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{point_in_time}"
+                );
+                let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+                let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(error["internal_code"], "CheckErr");
+                assert!(
+                    error["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("point_in_time is out of range"),
+                    "{}: {}",
+                    point_in_time,
+                    error
+                );
+            }
+        });
+    }
 
     #[test]
     fn test_restore_task_state() {

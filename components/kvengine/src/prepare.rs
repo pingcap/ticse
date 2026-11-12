@@ -1010,6 +1010,10 @@ impl EngineCore {
         data: Bytes,
         file_type: FileType,
     ) -> Result<()> {
+        // Schema uploads must be parseable before they can seed the local cache.
+        if file_type == FileType::Schema {
+            SchemaFile::open(Arc::new(InMemFile::new(id, data.clone())))?;
+        }
         let file_path = self.local_file_path(id, file_type);
         let _guard = self.lock_file(id);
         if !file_path.exists() {
@@ -1101,11 +1105,13 @@ impl EngineCore {
         };
         let data_dir = get_local_dir(&data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+        // Stat the file even on a tiny-meta hit: a cached size would let the FD
+        // cache defer opening a missing file until after recovery has finished.
         let mut table_meta_file = self.open_local_file_with_file_path(
             id,
             ia_mgr.get_meta_fd_cache(),
             meta_file_path.clone(),
-            tiny_meta.meta_size(),
+            None,
         );
         if table_meta_file.is_err() {
             if let Ok(local_file) = self.open_local_file(id, fm.file_type, tiny_meta.file_size()) {

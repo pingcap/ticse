@@ -131,6 +131,7 @@ yatp = { workspace = true }
 signal-hook = "0.3"
 
 [dev-dependencies]
+cloud_encryption = { workspace = true, features = ["testexport"] }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

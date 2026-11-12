@@ -299,6 +299,13 @@ Why:
 ### 6.3 Write Sequence And MemTable Switching
 
 - Write sequence updates after each WriteBatch.
+- Each memtable generation shares started/completed `SnapVersion` watermarks,
+  including wrappers derived by split or txn-file attachment. Publish start
+  before modifying any CF and completion after all changes. New generations
+  and private reconstructed memtables start at zero; immutable copies retain
+  their progress. Readers use the generation captured by their snapshot, and
+  validate started progress through write state, which acquires preceding
+  skiplist observations before comparing versions.
 - Memtable switch triggers when:
   - The current memtable exceeds `max_mem_table_size`.
   - A property requires a switch (for example, delete range overlap).
@@ -435,6 +442,9 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
+- Sample the published write sequence around `ShardData` acquisition and retry
+  if it changes. Otherwise a concurrent switch can pair an old sequence with a
+  new empty writable generation, whose zero watermark cannot reveal that write.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
 - `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
   scheduler while entering the DFS runtime for each poll. Otherwise preparation
@@ -620,22 +630,18 @@ Why:
 
 ### 9.4 Range Reuse
 
-- `Iterator::set_range` keeps the current cursor for a monotonic range only
-  when the writable memtable has no key of the iterator's CF in the new range.
-  Otherwise it seeks every source. The check borrows the skiplist for a fresh
-  lower-bound lookup of physical keys, including tombstones, without creating
-  an iterator or consulting the length counter.
-
-Why:
-
-- A snapshot shares its writable memtable with the apply thread. A key inserted
-  behind a source cursor, or after the cursor reached EOF, is invisible to a
-  reused cursor.
-- Scanners validate a new range's locks before positioning WRITE_CF. A lock
-  resolved after the previous range positioned the cursor passes validation,
-  while its committed record can be behind the reused cursor. The record is
-  inserted before the lock is removed (§6.1), so the check sees it.
-- Immutable sources never change, so reusing their cursors stays exact.
+- A monotonic `set_range` reuses cursors only when the captured memtable's
+  started version is no newer than the iterator's completed-write checkpoint.
+  Otherwise every source is sought again, including sources at EOF. No
+  separate writable-memtable probe is needed.
+- Sample completion **before** each full seek/rewind, and only advance the
+  checkpoint when all sources are repositioned. Sampling start, or sampling
+  completion after seeking, can certify an in-flight batch whose later writes
+  land behind a child cursor. `next` and bounds-only reuse cannot refresh it.
+- Range lock validation precedes the version check. WRITE_CF is inserted before
+  removing its lock (§6.1), so a resolve missed by validation has published its
+  start and forces a fresh seek. Private remote snapshots have no later writes
+  and retain cursor reuse even when their memtables contain data.
 
 ## 10. LSM Layout And File Types
 
@@ -886,14 +892,51 @@ Why:
 
 ### 13.4 Meta Pack And Tiny Metadata
 
-- Engine can consume a MetaPack that stores "tiny" SST metadata.
-- Tiny metadata includes footer, properties, and optional IA segment offsets.
-- When available, it avoids full footer reads during startup and preparation.
+- MetaPack is a local, non-authoritative cache for non-L0 SST footer,
+  properties, and optional IA segment offsets.
+- The startup reader loads the whole pack before parsing or repairing it, so a
+  filesystem read error cannot trigger destructive repair. The shared slice
+  decoder bounds-checks lengths and verifies a CRC32C over each complete record
+  (identity, lengths, properties, footer, and IA offsets) before allocating
+  payloads. Writable opens repair invalid headers and corrupt/incomplete tails;
+  duplicate file IDs retain the last valid record. IA recovery still stats each
+  local meta file so a cache hit cannot hide a missing file and bypass recovery.
+- The pack file is opened no-follow with regular-file and link-count checks
+  and restrictive creation permissions. A missing file is created empty; an
+  unsafe or unreadable file is skipped without modification.
+- Queued records are bounded by count. Foreground producers skip cache updates
+  rather than block when the queue is full.
+- Compaction is failure-atomic: it writes, flushes, and syncs a separate file
+  created with `create_new`, renames only a complete generation, and installs
+  the retained compacted descriptor as the new writer immediately after
+  rename, so a later failure never appends through the old unlinked inode.
+  Pre-rename failures keep the old writer; the next compaction removes the
+  stale temporary file. Failed compactions follow the ordinary trigger cadence
+  rather than retrying on every subsequent append.
+- Compaction collects local, IA, and blacklisted SST IDs into one HashSet, then
+  copies records with fixed read/write buffers. It retains the first record for
+  each ID without holding metadata bodies in memory. SST contents are immutable;
+  missing IA offsets can be regenerated. Every record, including skipped ones,
+  is checksummed while copying; corruption or a read error aborts compaction
+  without replacing the current generation.
+- A potentially partial append makes the packer read-only for the process.
+  Compaction failures keep the current generation writable: the old file before
+  rename, the new file after rename. A directory-sync failure affects cache
+  crash durability, not the safety of subsequent appends.
+- Expected cache failures never panic or debug-assert. Open and worker-start
+  failures surface as ordinary errors; the engine owner logs them and
+  continues without the cache rather than failing initialization.
+- Scheduler shutdown closes admission without waiting for in-flight producers.
+  Updates racing with `Stop` may be discarded; missing cache records are loaded
+  from SSTs on the next startup. Abandoned queues are drained, and stopping a
+  packer whose worker never started must not wait on it.
 
 Why:
 
 - DFS round trips dominate startup with many small files;
-- Tiny metadata keeps recovery fast without loading full table data.
+- Bounds-checked, validated cache reads reduce metadata IO without weakening
+  recovery correctness or allowing local cache damage to prevent physical
+  recovery.
 
 ## 14. Flush Implementation Details
 
@@ -1077,6 +1120,10 @@ Why:
 - `CompactionRequest::streamed_input_metas()` is the one list of streamed inputs. The
   worker gate, `open_inputs` and `estimated_peak_memory` all use it, so what
   the MemoryLimiter reserves and what compaction reads cannot disagree.
+- Metadata download batches run on the DFS runtime, like segment reads and
+  uploads, so shared HTTP connection drivers do not depend on busy compaction
+  threads. Metadata parsing stays on the compaction task, which retains admission
+  and memory guards while awaiting the batch.
 - Each read stream (one level's data blocks, its old-version data blocks, or
   one blob table) has one `PrefetchBuffer` whose cursor only moves forward.
   Its read-ahead follows how fast it is read: the deepest level of the
@@ -1110,7 +1157,12 @@ Why:
 ### 17.1 SchemaFile Role
 
 - SchemaFile stores table schemas used for columnar and vector building.
-- Standalone file with checksum and format version.
+- Standalone file with checksum and format version; opening validates framing,
+  nested protobufs, storage-class properties, and vector references and returns
+  errors for malformed data instead of panicking.
+- Status cache uploads validate schema files before writing. For an existing
+  file id, uploads check the file size and retain the cached file without
+  rereading or comparing its contents.
 - SchemaFile includes per-table and per-partition storage class specs.
 - `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
   schema manager updates and restore-time schema reconstruction.
@@ -1717,6 +1769,18 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- Each S3 runtime sizes its worker pool at construction as
+  `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
+  cgroup limits, and `TIKV_CPU_CORES_QUOTA` constrain the calculation.
+- An empty S3 endpoint selects `https://s3.<region>.amazonaws.com`; explicit
+  HTTP and schemeless custom endpoints retain their existing HTTP behavior.
+  AWS buckets containing dots use path-style HTTPS requests because the S3
+  wildcard certificate cannot cover their virtual-hosted names.
+  HTTPS uses rustls with system roots, independently of gRPC's
+  `security.ca-path`. `SSL_CERT_FILE` and `SSL_CERT_DIR` override its trust store.
+  Rusoto uses Hyper 1 with the standard `hyper-rustls` connector in HTTP/1.1
+  mode; the client retains its explicit connect timeout, keepalive, pool idle
+  timeout, and 256 KiB read buffer.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.
@@ -1870,9 +1934,10 @@ Why:
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in
   periodic heartbeat or metrics paths.
-- Periodic store-usage collection should use the lightweight cached stats path
-  (`collect_store_usage_stats`), which reuses summaries refreshed by
-  `Shard::refresh_states()` and only reads live memtable state on demand.
+- Periodic store-usage and engine-metrics collection must use the lightweight
+  cached stats path (`collect_store_usage_stats`), which reuses summaries
+  refreshed by `Shard::refresh_states()` and only reads lightweight live shard
+  state on demand.
 
 ### 26.2 Debug Features
 

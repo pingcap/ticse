@@ -20,7 +20,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
+use api_version::{
+    ApiV2,
+    api_v2::{MAX_KEYSPACE_ID, TXN_KEY_PREFIX},
+};
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -79,7 +82,7 @@ use rfstore::{
     },
 };
 use schema::schema::StorageClass;
-use security::SecurityConfig;
+use security::{HttpServerConnection, SecurityConfig};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
@@ -117,7 +120,7 @@ use tokio::{
 };
 use txn_types::{TimeStamp, TsSet};
 
-use self::authorization::{ServerConnection, is_authorized};
+use self::authorization::is_authorized;
 use crate::{
     server::Result,
     status_server::metrics::{
@@ -773,6 +776,7 @@ impl StatusServer {
         })
     }
 
+    /// Collects a CPU profile, rejecting durations that overflow the deadline.
     pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -798,8 +802,15 @@ impl StatusServer {
             hyper::http::HeaderValue::from_str("application/protobuf").unwrap();
         let output_protobuf = req.headers().get("Content-Type") == Some(&prototype_content_type);
 
-        let timer =
-            GLOBAL_TIMER_HANDLE.delay(std::time::Instant::now() + Duration::from_secs(seconds));
+        // A panic here terminates the process through the global panic hook.
+        let Some(deadline) = std::time::Instant::now().checked_add(Duration::from_secs(seconds))
+        else {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "seconds is too large".to_owned(),
+            ));
+        };
+        let timer = GLOBAL_TIMER_HANDLE.delay(deadline);
         let end = async move {
             Compat01As03::new(timer)
                 .await
@@ -1605,6 +1616,7 @@ impl StatusServer {
                 };
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
+                fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
                     region_snapshot,
                     start_ts,
@@ -1637,8 +1649,12 @@ impl StatusServer {
                         let server_meta_seq = snap_access.get_meta_seq();
                         let server_write_seq = snap_access.get_write_sequence();
 
+                        // Read the live start watermark after checking locks.
+                        // The snapshot's completed sequence can predate a
+                        // resolve that has already removed its lock.
                         if client_meta_seq == server_meta_seq
                             && client_write_seq == server_write_seq
+                            && !snap_access.has_memtable_write_started_after_snapshot()
                         {
                             debug!(
                                 "cache hit for shard {} with meta_seq={}, write_seq={}",
@@ -1857,17 +1873,17 @@ impl StatusServer {
 
     async fn get_change_set_request(
         raw_req: Request<Body>,
-    ) -> hyper::Result<kvenginepb::ChangeSet> {
-        let mut body = Vec::new();
-        raw_req
-            .into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
+    ) -> std::result::Result<kvenginepb::ChangeSet, Response<Body>> {
+        let body = hyper::body::to_bytes(raw_req.into_body())
+            .await
+            .map_err(|err| make_response(StatusCode::BAD_REQUEST, err.to_string()))?;
         let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(&body).unwrap();
+        cs.merge_from_bytes(&body).map_err(|err| {
+            make_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid ChangeSet protobuf: {err}"),
+            )
+        })?;
         Ok(cs)
     }
 
@@ -1938,7 +1954,10 @@ impl StatusServer {
     }
 
     async fn ingest_files(req: Request<Body>, ctx: StatusContext) -> hyper::Result<Response<Body>> {
-        let cs = Self::get_change_set_request(req).await?;
+        let cs = match Self::get_change_set_request(req).await {
+            Ok(cs) => cs,
+            Err(resp) => return Ok(resp),
+        };
         Self::handle_ingest_request(cs, ctx).await
     }
 
@@ -2232,11 +2251,17 @@ impl StatusServer {
             }
             let (_, target_shard_id, target_shard_ver, _) = target_regions[0];
             let mut delegate_resp = DelegateResponse::default();
-            delegate_resp.merge_from_bytes(body.chunk()).unwrap();
+            if let Err(err) = delegate_resp.merge_from_bytes(body.chunk()) {
+                return Ok(bad_request_resp(&format!(
+                    "invalid DelegateResponse protobuf: {err}",
+                )));
+            }
             let mut change_set = kvenginepb::ChangeSet::default();
-            change_set
-                .merge_from_bytes(delegate_resp.get_snapshot())
-                .unwrap();
+            if let Err(err) = change_set.merge_from_bytes(delegate_resp.get_snapshot()) {
+                return Ok(bad_request_resp(&format!(
+                    "invalid snapshot ChangeSet protobuf: {err}",
+                )));
+            }
             if change_set.get_shard_id() != target_shard_id {
                 return Ok(bad_request_resp(&format!(
                     "body shard_id {} not match target {}",
@@ -3199,6 +3224,7 @@ impl StatusServer {
         req: Request<Body>,
         engine: kvengine::Engine,
         pd_client: Arc<dyn PdClient>,
+        security_config: &SecurityConfig,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
 
@@ -3211,6 +3237,10 @@ impl StatusServer {
                 ));
             }
         };
+
+        if let Err(e) = request.mode.validate_kms_target(security_config) {
+            return Ok(make_response(e.status_code(), e.to_string()));
+        }
 
         let shard = match engine.get_shard(request.region_id) {
             Some(s) => s,
@@ -3539,17 +3569,8 @@ impl StatusServer {
     async fn get_restore_shard_request(
         raw_req: Request<Body>,
         expected_conf_ver: Option<u64>,
-    ) -> hyper::Result<RestoreShardRequest> {
-        let mut body = Vec::new();
-        raw_req
-            .into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(&body).unwrap();
+    ) -> std::result::Result<RestoreShardRequest, Response<Body>> {
+        let cs = Self::get_change_set_request(raw_req).await?;
         Ok(RestoreShardRequest {
             cs,
             expected_conf_ver,
@@ -3567,7 +3588,10 @@ impl StatusServer {
             Ok(value) => value,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
         };
-        let req = Self::get_restore_shard_request(req, expected_conf_ver).await?;
+        let req = match Self::get_restore_shard_request(req, expected_conf_ver).await {
+            Ok(req) => req,
+            Err(resp) => return Ok(resp),
+        };
         let tag = tag_from_cs(&ctx.kvengine, &req.cs);
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", tag, req);
@@ -3645,9 +3669,11 @@ impl StatusServer {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
-            Some(keyspace_id) => keyspace_id,
-            None => {
-                return Ok(bad_request_resp("keyspace_id not found"));
+            Some(keyspace_id) if keyspace_id <= u64::from(MAX_KEYSPACE_ID) => keyspace_id as u32,
+            _ => {
+                return Ok(bad_request_resp(&format!(
+                    "keyspace_id must be between 0 and {MAX_KEYSPACE_ID}",
+                )));
             }
         };
         let file_id = match get_uint_param(&query_pairs, "file_id") {
@@ -3663,7 +3689,12 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
             }
         };
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id as u32);
+        if schema_file.get_keyspace_id() != keyspace_id {
+            return Ok(bad_request_resp(
+                "schema file keyspace_id does not match request",
+            ));
+        }
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let (callback, future) = paired_future_callback();
         ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
             start,
@@ -4414,7 +4445,7 @@ impl StatusServer {
         I: Accept<Conn = C, Error = std::io::Error> + Send + 'static,
         I::Error: Into<Box<dyn StdError + Send + Sync>>,
         I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        C: ServerConnection,
+        C: HttpServerConnection,
     {
         let owner_check = match load_store_ident(&self.rfengine) {
             Some(ident) if ident.store_id != 0 => OwnerCheckMode::Enforced {
@@ -4658,7 +4689,7 @@ impl StatusServer {
                                 .await
                             }
                             (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
-                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone(), &ctx.security_config).await
                             },
                             (Method::GET, path) if path.starts_with("/encryption/get-meta") => {
                                 Self::handle_get_encryption_meta(
@@ -5341,11 +5372,12 @@ mod tests {
 
     use bytes::Bytes;
     use hyper::{
-        Body, Client, Request, Server,
+        Body, Client, Request, Server, StatusCode,
         body::HttpBody,
         header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
         service::{make_service_fn, service_fn},
     };
+    use protobuf::Message;
     use tikv_util::memory::MemoryLimiter;
     use tokio::sync::Semaphore;
 
@@ -5357,6 +5389,41 @@ mod tests {
         online_snapshot_dump_concurrency, online_snapshot_memory_permits,
     };
     use crate::StatusServer;
+
+    #[tokio::test]
+    async fn test_change_set_requests_reject_malformed_protobuf() {
+        for body in [b"\x00".as_slice(), b"\x80", b"\x0a\x02\x01"] {
+            let req = Request::new(Body::from(body));
+            let resp = StatusServer::get_change_set_request(req).await.unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+            let req = Request::new(Body::from(body));
+            let resp = StatusServer::get_restore_shard_request(req, Some(42))
+                .await
+                .unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_change_set_requests_preserve_valid_protobuf() {
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(123);
+        cs.set_shard_ver(456);
+        for cs in [cs, kvenginepb::ChangeSet::default()] {
+            let req = Request::new(Body::from(cs.write_to_bytes().unwrap()));
+            assert_eq!(StatusServer::get_change_set_request(req).await.unwrap(), cs);
+
+            for expected_conf_ver in [None, Some(42)] {
+                let req = Request::new(Body::from(cs.write_to_bytes().unwrap()));
+                let restore = StatusServer::get_restore_shard_request(req, expected_conf_ver)
+                    .await
+                    .unwrap();
+                assert_eq!(restore.cs, cs);
+                assert_eq!(restore.expected_conf_ver, expected_conf_ver);
+            }
+        }
+    }
 
     fn admit(
         request_in_flight: &Arc<AtomicUsize>,
@@ -5793,6 +5860,37 @@ mod tests {
         // keys.
         let encoded_wrong_end = keys::next_key(&encoded_start);
         assert!(encoded_row_key >= encoded_wrong_end);
+    }
+
+    #[test]
+    fn test_dump_cpu_profile_rejects_overflowing_seconds() {
+        for seconds in [u64::MAX, u64::MAX - 1] {
+            let req = Request::builder()
+                .uri(format!("/debug/pprof/profile?seconds={seconds}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp =
+                futures::executor::block_on(StatusServer::dump_cpu_prof_to_resp(req)).unwrap();
+
+            assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
+            let body =
+                futures::executor::block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
+            assert_eq!(body.as_ref(), b"seconds is too large");
+        }
+    }
+
+    #[test]
+    fn test_dump_cpu_profile_rejects_malformed_seconds() {
+        for seconds in ["18446744073709551616", "-1", "invalid"] {
+            let req = Request::builder()
+                .uri(format!("/debug/pprof/profile?seconds={seconds}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp =
+                futures::executor::block_on(StatusServer::dump_cpu_prof_to_resp(req)).unwrap();
+
+            assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]

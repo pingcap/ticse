@@ -421,7 +421,16 @@ impl BTreeEngineSnapshot {
             batch.put(LOCK_CF, &raw_key, &value, 0, &[], 0);
         }
 
-        for (key, value) in self.inner_engine.get_cf(CF_WRITE).read().unwrap().iter() {
+        // Encoded timestamps sort newest first, but kvengine memtables only
+        // append newer versions. Replay each key oldest first to retain history.
+        for (key, value) in self
+            .inner_engine
+            .get_cf(CF_WRITE)
+            .read()
+            .unwrap()
+            .iter()
+            .rev()
+        {
             let commit_ts = key.decode_ts().unwrap().into_inner();
             let raw_key = key.clone().truncate_ts().unwrap().into_raw().unwrap();
             let write = WriteRef::parse(value).unwrap();
