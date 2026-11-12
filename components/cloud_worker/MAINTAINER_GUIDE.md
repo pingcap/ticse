@@ -932,11 +932,12 @@ The request creates one independently restorable manifest per live keyspace at
 a common PD timestamp. It rejects `backup_name` and storage overrides because
 newly flushed files belong to the live physical cluster. The result is an array of
 packed-backup views; legacy single-keyspace backup packing keeps its existing
-response. Preparation, GC-lease acquisition, and retry scans across keyspaces
-use `online-snapshot-capture-concurrency`. Capture runs one concurrent task per
-leader Store, with serial batches combining Regions from all sources. Retries
-retain completed snapshots and rediscover only uncovered ranges. Stores must
-support the V1 batch capture endpoint.
+response. Keyspace preparation, initial GC-lease acquisition, topology scans,
+and retry scans use an internal request concurrency limit of 32.
+`online-snapshot-capture-concurrency` bounds concurrent Store captures, including
+Store preparation. Each active Store sends serial batches combining Regions
+from all sources. Retries retain completed snapshots and rediscover only
+uncovered ranges. Stores must support the V1 batch capture endpoint.
 `native-br.online-pack-memtable-memory-limit` bounds retained memtable allocations
 per request (default 1 GiB); captures exceeding it spill to local temporary files.
 Zero spills every capture. Receive/decode buffers and engine memory are additional.

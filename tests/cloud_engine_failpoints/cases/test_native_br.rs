@@ -2258,6 +2258,19 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     drop(no_source_file_refs);
     assert_eq!(packed.len(), 2);
     assert_eq!(packed[0].backup_ts, packed[1].backup_ts);
+    for (backup, keyspace_id) in packed.iter().zip([1, 2]) {
+        assert_eq!(
+            backup.path,
+            format!(
+                "{}/{}",
+                dfs.get_storage_name(),
+                native_br::backup::packed_backup_prefixed(
+                    &dfs.get_prefix(),
+                    &format!("online/{keyspace_id}/{:020}.packed.meta", backup.backup_ts),
+                ),
+            ),
+        );
+    }
     assert!(block_on(
         all_dfs_workers_match(&cluster, |s| !s.enabled && !s.running)
     ));
@@ -2321,18 +2334,29 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
         );
     drop(publication_failure);
     let (objects, _) = dfs
-        .list_objects("", Some("packed_backup/native/online/"), Some(1000))
+        .list_objects("", Some("packed_backup/online/"), Some(1000))
         .unwrap();
     let manifests = objects
         .into_iter()
-        .filter(|o| o.key.ends_with("snapshot.packed.meta"))
+        .filter(|o| o.key.ends_with(".packed.meta"))
         .collect::<Vec<_>>();
     assert_eq!(manifests.len(), 3);
     for object in manifests {
+        let path = object.key.clone();
         let bytes = runtime
             .block_on(dfs.get_object(object.key.clone(), object.key, Default::default()))
             .unwrap();
         let manifest: kvenginepb::PackedBackup = protobuf::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(
+            path,
+            native_br::backup::packed_backup_prefixed(
+                &dfs.get_prefix(),
+                &format!(
+                    "online/{}/{:020}.packed.meta",
+                    manifest.keyspace_id, manifest.backup_ts,
+                ),
+            ),
+        );
         for file in &manifest.content_file_refs {
             assert!(
                 runtime

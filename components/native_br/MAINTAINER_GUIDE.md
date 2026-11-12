@@ -384,15 +384,18 @@ keyspaces at one live-PD timestamp without lightweight backups or WAL replay.
 Boundary preparation, pre-T Region scans, and scheduling-guard installation run
 concurrently across keyspaces before selecting the shared timestamp. GC
 safe-point leases then protect all sources until publication completes. Source
-scheduling guards fence capture; preparation, lease acquisition, and retry scans
-use the configured capture concurrency limit. The client buffers and decodes
-at most two Region payloads at a time. Completed memtable allocations stay in memory
+scheduling guards fence capture. Keyspace preparation, initial GC-lease
+acquisition, topology scans, and retry scans use an internal request concurrency
+limit of 32. `online-snapshot-capture-concurrency` bounds concurrent Store
+captures, including Store preparation, independently of metadata requests.
+The client buffers and decodes at most two Region payloads at a time.
+Completed memtable allocations stay in memory
 within the request's `online-pack-memtable-memory-limit` (default 1 GiB);
 captures that do not fit spill to the job's temporary directory. Zero spills
 every capture. The budget excludes receive/decode buffers and engine memory.
-All Store requests still start concurrently; receive admission applies
-backpressure to their bodies. Waiting for a receive slot is bounded by the
-attempt deadline without consuming a Store's active receive timeout. Once
+Receive admission applies backpressure to active Store response bodies,
+independently of the Store capture limit. Waiting for a receive slot is bounded
+by the attempt deadline without consuming a Store's active receive timeout. Once
 admitted, the complete Region must arrive and be buffered within that timeout.
 Materialization loads and flushes one captured Region before loading the next,
 so payload memory does not grow with the number of Regions or keyspaces.
@@ -406,8 +409,11 @@ post-capture source scan or file-reference dump: subsequent source changes do
 not invalidate captured immutable contents while DFS GC is excluded. Each
 keyspace resolves locks only after all its Regions are installed, since primary
 and secondary locks can span Regions. Resolution changes are flushed before
-publishing its independent manifest. Its `safe_ts` equals `backup_ts`: it
-promises that point in time only.
+publishing its independent manifest at
+`packed_backup/online/<keyspace_id>/<backup_ts:020>.packed.meta` under the DFS
+prefix. The filename uses the full shared PD TSO, so keyspace-local listings
+sort by backup time. Its `safe_ts` equals `backup_ts`: it promises that point in
+time only.
 Timestamp truncation and schema preparation remain restore-time operations.
 
 Capture groups Regions across source keyspaces by leader Store into bounded

@@ -63,6 +63,7 @@ use crate::{
 
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 const SAFE_POINT_TTL: Duration = Duration::from_secs(60);
+// Bound preparation and metadata requests independently of payload capture.
 const ONLINE_SNAPSHOT_REQUEST_CONCURRENCY: usize = 32;
 const SOURCE_OPERATOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SOURCE_REGION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -1142,7 +1143,7 @@ fn prepare_online_pack_sources(
                     })
                 }
             })
-            .buffered(config.online_snapshot_capture_concurrency)
+            .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
             .collect::<Vec<Result<_>>>()
             .await
             .into_iter()
@@ -1216,7 +1217,6 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
             Ok(pd_client.get_tso().await?)
         }))?
         .into_inner();
-    let job_id = Uuid::new_v4();
     let mut leases = Vec::new();
     let result = (|| {
         // Protect later keyspaces while earlier ones are materialized.
@@ -1228,12 +1228,12 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                         KeyspaceSafePointLease::acquire(
                             pd_client.clone(),
                             source.keyspace.get_id(),
-                            format!("online-pack-{job_id}"),
+                            format!("online-pack-{backup_ts}"),
                             backup_ts,
                         ),
                     )
                 })
-                .buffered(config.online_snapshot_capture_concurrency)
+                .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
                 .collect::<Vec<_>>()
                 .await
         });
@@ -1268,9 +1268,9 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
         ))?;
         let mut backups = Vec::with_capacity(captures.len());
         for ((keyspace, snapshots), safe_point) in captures.into_iter().zip(&leases) {
-            let output_prefix = crate::backup::packed_backup_prefixed(
+            let path = crate::backup::packed_backup_prefixed(
                 &dfs.get_prefix(),
-                &format!("native/online/{job_id}/{}", keyspace.get_id()),
+                &format!("online/{}/{backup_ts:020}.packed.meta", keyspace.get_id()),
             );
             deadline.remaining("online pack materialization")?;
             safe_point.check_healthy()?;
@@ -1298,14 +1298,10 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                 ));
             }
             let packed = PackedBackupMeta {
-                copyable_path: format!(
-                    "{}/{output_prefix}/snapshot.packed.meta",
-                    dfs.get_storage_name()
-                ),
+                copyable_path: format!("{}/{path}", dfs.get_storage_name()),
                 packed_content: packed,
             };
             reporter.report_step(PackBackupStep::CreateMeta);
-            let path = format!("{output_prefix}/snapshot.packed.meta");
             let data = box_try!(packed.packed_content.write_to_bytes());
             // A timed-out PUT may still publish. Shared cluster files must
             // remain available even when the publication outcome is unknown.
@@ -1521,7 +1517,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_online_pack_prepares_keyspaces_concurrently_with_bounded_guards() {
+    fn test_online_pack_preparation_uses_request_limit_independent_of_capture_limit() {
         use std::{convert::Infallible, sync::atomic::AtomicUsize};
 
         use hyper::{
@@ -1530,12 +1526,14 @@ mod tests {
         };
         use test_pd_client::{KeyspaceInfo, KeyspaceInfoProvider, PdWrapper};
 
+        const SOURCE_COUNT: u32 = (ONLINE_SNAPSHOT_REQUEST_CONCURRENCY * 2) as u32;
+
         struct SourceKeyspaces;
 
         impl KeyspaceInfoProvider for SourceKeyspaces {
             fn get_all_keyspaces(&self) -> collections::HashMap<u32, KeyspaceInfo> {
-                [txn_types::NULL_KEYSPACE_ID, 1, 2, 3, 4, 5]
-                    .into_iter()
+                (1..=SOURCE_COUNT + 1)
+                    .chain(std::iter::once(txn_types::NULL_KEYSPACE_ID))
                     .map(|id| {
                         let is_null = id == txn_types::NULL_KEYSPACE_ID;
                         (
@@ -1563,7 +1561,7 @@ mod tests {
         pd_client.set_bootstrap(true);
         // Every source and its end boundary already has its own Region.
         runtime.block_on(async {
-            for id in 1..=5 {
+            for id in 1..=SOURCE_COUNT + 1 {
                 let (start, end) = ApiV2::get_keyspace_range_by_id(id);
                 let (region, leader) = source_region_with_version(
                     id as u64,
@@ -1589,7 +1587,9 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let installed = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let barrier = Arc::new(tokio::sync::Barrier::new(
+            ONLINE_SNAPSHOT_REQUEST_CONCURRENCY,
+        ));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -1613,7 +1613,9 @@ mod tests {
                         assert_eq!(rule.labels[0].value, "deny");
                         let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(current, Ordering::SeqCst);
-                        // Serial guard installation cannot pass this barrier.
+                        assert!(current <= ONLINE_SNAPSHOT_REQUEST_CONCURRENCY);
+                        // Fill the request limit before releasing each wave.
+                        // A capture limit of one must not serialize preparation.
                         let overlapped =
                             tokio::time::timeout(Duration::from_secs(3), barrier.wait())
                                 .await
@@ -1645,9 +1647,12 @@ mod tests {
         )
         .unwrap();
         pd_control.set_timeout(Duration::from_secs(5));
-        let names = [3, 1, 4, 2].map(|id| format!("ks{id}"));
+        let names = (1..=SOURCE_COUNT)
+            .rev()
+            .map(|id| format!("ks{id}"))
+            .collect::<Vec<_>>();
         let config = RestoreConfig {
-            online_snapshot_capture_concurrency: 2,
+            online_snapshot_capture_concurrency: 1,
             ..RestoreConfig::default_for_test()
         };
         let sources = prepare_online_pack_sources(
@@ -1659,9 +1664,15 @@ mod tests {
             RestoreDeadline::after(Duration::from_secs(10)).unwrap(),
         )
         .unwrap();
-        assert_eq!(observed_peak.load(Ordering::SeqCst), 2);
-        assert_eq!(observed_installed.load(Ordering::SeqCst), 4);
-        for (source, id) in sources.iter().zip([3, 1, 4, 2]) {
+        assert_eq!(
+            observed_peak.load(Ordering::SeqCst),
+            ONLINE_SNAPSHOT_REQUEST_CONCURRENCY
+        );
+        assert_eq!(
+            observed_installed.load(Ordering::SeqCst),
+            SOURCE_COUNT as usize
+        );
+        for (source, id) in sources.iter().zip((1..=SOURCE_COUNT).rev()) {
             assert_eq!(source.keyspace.get_id(), id);
             assert_eq!(source.initial_versions.len(), 1);
             assert_eq!(source.initial_versions[0].id, id as u64);

@@ -1307,9 +1307,10 @@ pub struct NativeBrConfig {
     pub online_snapshot_max_unaligned_voter_peers: usize,
     pub online_snapshot_attempt_timeout: ReadableDuration,
     /// Maximum number of source Regions captured concurrently by an online
-    /// snapshot branch. For online packs, bounds keyspace preparation, GC-lease
-    /// acquisition, and retry scans; capture runs one serial batch sender per
-    /// leader Store.
+    /// snapshot branch, or leader Stores captured concurrently by an online
+    /// pack. Each Store sends its capture batches serially. Keyspace
+    /// preparation and metadata requests use a separate internal
+    /// concurrency limit.
     pub online_snapshot_capture_concurrency: usize,
     /// Maximum retained online pack memtable payload bytes per request; excess
     /// captures spill to local disk. Excludes receive/decode and engine memory.

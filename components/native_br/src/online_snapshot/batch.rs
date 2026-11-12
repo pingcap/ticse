@@ -45,11 +45,11 @@ use tikv_util::{box_err, box_try};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
-    KeyspaceSafePointLease, PreparedOnlinePackSource, SOURCE_REGION_RETRY_INTERVAL,
-    SourceRegionVersion, SourceRegionVersionRef, decode_captured_snapshot,
-    decode_source_region_range, prepare_store, scan_source_regions_after_operator_drain,
-    validate_captured_source_versions, validate_source_region_descendants,
-    wait_while_schedule_guards_healthy,
+    KeyspaceSafePointLease, ONLINE_SNAPSHOT_REQUEST_CONCURRENCY, PreparedOnlinePackSource,
+    SOURCE_REGION_RETRY_INTERVAL, SourceRegionVersion, SourceRegionVersionRef,
+    decode_captured_snapshot, decode_source_region_range, prepare_store,
+    scan_source_regions_after_operator_drain, validate_captured_source_versions,
+    validate_source_region_descendants, wait_while_schedule_guards_healthy,
 };
 use crate::{
     error::{Error, Result},
@@ -76,7 +76,7 @@ const CAPTURE_RECEIVE_CONCURRENCY: usize = 2;
 /// to disk. At most two Regions are buffered and decoded at a time (each at
 /// most 512 MiB on the wire, plus its decoded representation), in addition to
 /// that budget. A slow Store must not own the only receive slot.
-/// Acquire after receiving the first header so every Store can receive its
+/// Acquire after receiving the first header so each admitted Store receives its
 /// HTTP request before client-side memory admission applies backpressure.
 pub(super) struct CaptureBuffer {
     path: PathBuf,
@@ -272,7 +272,7 @@ pub(super) async fn capture_online_pack_sources(
                 Ok((source, regions))
             }
         })
-        .buffered(config.online_snapshot_capture_concurrency)
+        .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
         .collect::<Vec<Result<_>>>()
         .await
         .into_iter()
@@ -322,7 +322,7 @@ impl CaptureContext<'_> {
         &self,
         mut pending: Vec<PendingCapture>,
         baselines: &[&[SourceRegionVersion]],
-        scan_concurrency: usize,
+        capture_concurrency: usize,
         max_retry: usize,
         guards: &[RestoreScheduleGuardState],
     ) -> Result<Vec<Vec<OnlinePackSnapshotShard>>> {
@@ -341,10 +341,7 @@ impl CaptureContext<'_> {
                         Ok(())
                     })
                     .await?;
-                match self
-                    .rediscover_holes(pending, baselines, scan_concurrency, guards)
-                    .await?
-                {
+                match self.rediscover_holes(pending, baselines, guards).await? {
                     HoleDiscovery::Ready(regions) => pending = regions,
                     HoleDiscovery::Retry(holes, err) => {
                         pending = holes;
@@ -360,10 +357,11 @@ impl CaptureContext<'_> {
                     .or_default()
                     .push(region);
             }
-            let store_count = stores.len();
+            // Bound Store requests independently of Region receive admission.
+            // Each admitted Store still sends all of its batches serially.
             let mut requests = stream::iter(stores.into_values())
                 .map(|regions| self.capture_store(regions, guards))
-                .buffer_unordered(store_count.max(1));
+                .buffer_unordered(capture_concurrency);
             pending = Vec::new();
             while let Some((captured, holes, error)) = requests.next().await {
                 for (source, snapshot) in captured {
@@ -392,7 +390,6 @@ impl CaptureContext<'_> {
         &self,
         pending: Vec<PendingCapture>,
         baselines: &[&[SourceRegionVersion]],
-        concurrency: usize,
         guards: &[RestoreScheduleGuardState],
     ) -> Result<HoleDiscovery> {
         let RetryScanPlan { holes, scans } = RetryScanPlan::new(pending, baselines)?;
@@ -400,7 +397,7 @@ impl CaptureContext<'_> {
             "scans" => scans.len(), "whole_keyspaces" => scans.iter().filter(|scan| scan.whole_keyspace).count());
         let mut scans = stream::iter(scans)
             .map(|scan| self.rediscover_scan(scan, &holes, baselines, guards))
-            .buffer_unordered(concurrency);
+            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY);
         let mut discovered = Vec::with_capacity(holes.len());
         let mut first_error = None;
         // Drain every query before dropping source guards or GC leases.
@@ -792,7 +789,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_capture_runs_all_stores_concurrently_with_serial_batches() {
+    async fn test_capture_limits_concurrent_stores_and_completes_serial_batches() {
         use std::{
             convert::Infallible,
             sync::atomic::{AtomicUsize, Ordering},
@@ -804,10 +801,12 @@ mod tests {
         };
         use test_pd_client::TestPdClient;
 
+        let capture_concurrency = 2;
         let counts = [
             ONLINE_SNAPSHOT_BATCH_MAX_REGIONS + 1,
             1,
             ONLINE_SNAPSHOT_BATCH_MAX_REGIONS * 2 + 1,
+            1,
         ];
         let mut regions = Vec::new();
         let mut owners = HashMap::new();
@@ -828,10 +827,16 @@ mod tests {
         let calls = Arc::new(counts.map(|_| AtomicUsize::new(0)));
         let active = Arc::new(counts.map(|_| AtomicUsize::new(0)));
         let peak = Arc::new(counts.map(|_| AtomicUsize::new(0)));
-        let first_batches = Arc::new(tokio::sync::Barrier::new(counts.len()));
+        let first_batches = Arc::new(tokio::sync::Barrier::new(capture_concurrency));
+        let active_total = Arc::new(AtomicUsize::new(0));
+        let peak_total = Arc::new(AtomicUsize::new(0));
+        let observed_active_total = active_total.clone();
+        let observed_peak_total = peak_total.clone();
         let observed_calls = calls.clone();
         let observed_peak = peak.clone();
         let make_service = make_service_fn(move |_| {
+            let active_total = active_total.clone();
+            let peak_total = peak_total.clone();
             let (owners, calls, active, peak, first_batches) = (
                 owners.clone(),
                 calls.clone(),
@@ -841,6 +846,8 @@ mod tests {
             );
             async move {
                 Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+                    let active_total = active_total.clone();
+                    let peak_total = peak_total.clone();
                     let (owners, calls, active, peak, first_batches) = (
                         owners.clone(),
                         calls.clone(),
@@ -866,6 +873,9 @@ mod tests {
                         let call = calls[store].fetch_add(1, Ordering::SeqCst);
                         let current = active[store].fetch_add(1, Ordering::SeqCst) + 1;
                         peak[store].fetch_max(current, Ordering::SeqCst);
+                        let current = active_total.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_total.fetch_max(current, Ordering::SeqCst);
+                        assert!(current <= capture_concurrency);
                         let mut bytes = Vec::new();
                         for region in request.regions {
                             assert_eq!(owners[&region.shard_id], store);
@@ -878,13 +888,14 @@ mod tests {
                             ));
                         }
                         let body = Body::wrap_stream(stream::once(async move {
-                            // All Stores must send their first request before any
-                            // first response completes, even with a scan limit of 1.
+                            // Fill the configured slots before responding, then
+                            // allow queued Stores to progress as slots are freed.
                             if call == 0 {
                                 first_batches.wait().await;
                             }
                             tokio::task::yield_now().await;
                             active[store].fetch_sub(1, Ordering::SeqCst);
+                            active_total.fetch_sub(1, Ordering::SeqCst);
                             Ok::<_, Infallible>(Bytes::from(bytes))
                         }));
                         Ok(Response::builder()
@@ -924,7 +935,7 @@ mod tests {
             buffer: CaptureBuffer::new(spool_dir.path().to_path_buf(), 0).unwrap(),
         };
         let result = context
-            .capture_regions(regions, &[&baseline], 1, 1, &[])
+            .capture_regions(regions, &[&baseline], capture_concurrency, 1, &[])
             .await;
         server.abort();
         let snapshots = result.unwrap();
@@ -936,6 +947,11 @@ mod tests {
         assert_eq!(
             ids,
             (1..=counts.into_iter().sum::<usize>() as u64).collect()
+        );
+        assert_eq!(observed_active_total.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            observed_peak_total.load(Ordering::SeqCst),
+            capture_concurrency
         );
         for (store, count) in counts.into_iter().enumerate() {
             assert_eq!(
@@ -1271,7 +1287,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            context.rediscover_holes(holes, &[&baseline], 1, &[]),
+            context.rediscover_holes(holes, &[&baseline], &[]),
         )
         .await
         .unwrap();
@@ -1311,7 +1327,7 @@ mod tests {
             deadline: RestoreDeadline::after(Duration::from_secs(10)).unwrap(),
             buffer: CaptureBuffer::new(spool_dir.path().to_path_buf(), 0).unwrap(),
         };
-        let result = match context.rediscover_holes(holes, &[baseline], 4, &[]).await {
+        let result = match context.rediscover_holes(holes, &[baseline], &[]).await {
             Ok(HoleDiscovery::Ready(regions)) => Ok(regions),
             Ok(HoleDiscovery::Retry(_, err)) | Err(err) => Err(err),
         };
