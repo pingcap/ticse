@@ -4,8 +4,8 @@
 //!
 //! Baseline learning uses healthy ordinary batches regardless of physical batch
 //! size. If one healthy second has too few completed batches, adjacent healthy
-//! seconds are merged (up to `MAX_LEARNING_WINDOWS`) and the merged histogram
-//! is sampled once; unqualified windows are never forced into the baseline.
+//! seconds are merged (up to `MAX_SPARSE_WINDOWS`) and the merged histogram is
+//! sampled once; unqualified windows are never forced into the baseline.
 
 use std::{
     sync::Arc,
@@ -27,17 +27,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_POLL_GAP: Duration = Duration::from_millis(400);
 const WARMUP_SECONDS: u64 = 5;
 const MIN_BATCHES: u64 = 64;
-/// Learning samples may use fewer batches than pressure evaluation: a fast
-/// writer can complete only a few large physical batches per second, and a
-/// 64-batch block is not reachable in a useful cold-start time. Eight batches
-/// still give the block P95 more than a single observation.
-const MIN_LEARNING_BATCHES: u64 = 8;
 const BASELINE_WINDOWS: usize = 30;
 const MAX_SPARSE_WINDOWS: u64 = 5;
-/// Learning may merge more healthy seconds than pressure evaluation because a
-/// fast writer can complete only a few large physical batches per second. Each
-/// source second must still pass every health gate.
-const MAX_LEARNING_WINDOWS: u64 = 30;
 const BUSY_FRACTION: f64 = 0.9;
 const MODERATE_BUSY_FRACTION: f64 = 0.95;
 const MODERATE_WINDOWS: usize = 5;
@@ -916,7 +907,7 @@ impl Shadow {
             }
             // Learn from ordinary batches only. A fast writer may merge its writes
             // into large physical batches; batch size is not a health signal. Merge
-            // at most MAX_LEARNING_WINDOWS healthy seconds when one window has too few
+            // at most MAX_SPARSE_WINDOWS healthy seconds when one window has too few
             // completed batches, and count the merged block as one sample.
             let mut block = window;
             let mut block_seconds = 1;
@@ -924,8 +915,8 @@ impl Shadow {
                 block.merge(self.learning_sparse.window);
                 block_seconds += self.learning_sparse.seconds;
             }
-            if block.batches() < MIN_LEARNING_BATCHES {
-                if block_seconds >= MAX_LEARNING_WINDOWS {
+            if block.batches() < MIN_BATCHES {
+                if block_seconds >= MAX_SPARSE_WINDOWS {
                     self.learning_sparse = LearningSparse::default();
                     BASELINE_BLOCK_DISCARDS
                         .with_label_values(&["insufficient_batches"])
@@ -1990,17 +1981,25 @@ mod tests {
     fn test_merged_windows_use_merged_histogram_once() {
         let mut shadow = Shadow::new(Arc::default());
         assert_eq!(
-            learn(&mut shadow, 5, learning_window(4, Duration::from_millis(1))),
+            learn(
+                &mut shadow,
+                5,
+                learning_window(32, Duration::from_millis(1))
+            ),
             "baseline_collecting_samples"
         );
         assert_eq!(
-            learn(&mut shadow, 6, learning_window(4, Duration::from_millis(4))),
+            learn(
+                &mut shadow,
+                6,
+                learning_window(32, Duration::from_millis(4))
+            ),
             "baseline_learning"
         );
         assert_eq!(shadow.learned_windows, 1);
         assert_eq!(shadow.learning_sparse.seconds, 0);
-        let mut combined = vec![Duration::from_millis(1); 4];
-        combined.extend([Duration::from_millis(4); 4]);
+        let mut combined = vec![Duration::from_millis(1); 32];
+        combined.extend([Duration::from_millis(4); 32]);
         let equivalent = RaftIoBatchWindow::test_window(
             &combined,
             &[],
@@ -2011,7 +2010,7 @@ mod tests {
             Duration::ZERO,
         );
         let expected = equivalent.p95().expect("combined histogram");
-        let last_only = learning_window(4, Duration::from_millis(4))
+        let last_only = learning_window(32, Duration::from_millis(4))
             .p95()
             .expect("last-second histogram");
         assert_eq!(
@@ -2025,14 +2024,20 @@ mod tests {
     }
 
     #[test]
-    fn test_two_healthy_seconds_reaching_the_learning_minimum_are_accepted() {
+    fn test_fifth_healthy_second_reaching_64_batches_is_accepted() {
         let mut shadow = Shadow::new(Arc::default());
+        for second in 5..9 {
+            assert_eq!(
+                learn(
+                    &mut shadow,
+                    second,
+                    learning_window(15, Duration::from_millis(2))
+                ),
+                "baseline_collecting_samples"
+            );
+        }
         assert_eq!(
-            learn(&mut shadow, 5, learning_window(4, Duration::from_millis(2))),
-            "baseline_collecting_samples"
-        );
-        assert_eq!(
-            learn(&mut shadow, 6, learning_window(4, Duration::from_millis(2))),
+            learn(&mut shadow, 9, learning_window(4, Duration::from_millis(2))),
             "baseline_learning"
         );
         assert_eq!(shadow.learned_windows, 1);
@@ -2040,25 +2045,20 @@ mod tests {
     }
 
     #[test]
-    fn test_max_learning_seconds_without_learning_minimum_discards_the_block() {
+    fn test_fifth_healthy_second_below_64_discards_the_block() {
         let mut shadow = Shadow::new(Arc::default());
-        for second in 5..(5 + MAX_LEARNING_WINDOWS - 1) {
+        for second in 5..9 {
             assert_eq!(
                 learn(
                     &mut shadow,
                     second,
-                    learning_window(0, Duration::from_millis(2))
+                    learning_window(15, Duration::from_millis(2))
                 ),
                 "baseline_collecting_samples"
             );
         }
-        assert_eq!(shadow.learning_sparse.seconds, MAX_LEARNING_WINDOWS - 1);
         assert_eq!(
-            learn(
-                &mut shadow,
-                5 + MAX_LEARNING_WINDOWS - 1,
-                learning_window(0, Duration::from_millis(2))
-            ),
+            learn(&mut shadow, 9, learning_window(0, Duration::from_millis(2))),
             "baseline_block_discarded"
         );
         assert_eq!(shadow.learned_windows, 0);
@@ -2066,8 +2066,8 @@ mod tests {
         assert_eq!(
             learn(
                 &mut shadow,
-                5 + MAX_LEARNING_WINDOWS,
-                learning_window(1, Duration::from_millis(2))
+                10,
+                learning_window(15, Duration::from_millis(2))
             ),
             "baseline_collecting_samples"
         );
@@ -2081,11 +2081,15 @@ mod tests {
     fn test_bad_second_breaks_the_learning_block() {
         let mut shadow = Shadow::new(Arc::default());
         assert_eq!(
-            learn(&mut shadow, 5, learning_window(4, Duration::from_millis(2))),
+            learn(
+                &mut shadow,
+                5,
+                learning_window(32, Duration::from_millis(2))
+            ),
             "baseline_collecting_samples"
         );
         let busy = RaftIoBatchWindow::test_window(
-            &[Duration::from_millis(2); 4],
+            &vec![Duration::from_millis(2); 32],
             &[],
             0,
             0,
@@ -2096,7 +2100,11 @@ mod tests {
         assert_eq!(learn(&mut shadow, 6, busy), "baseline_unqualified");
         assert_eq!(shadow.learning_sparse.seconds, 0);
         assert_eq!(
-            learn(&mut shadow, 7, learning_window(4, Duration::from_millis(2))),
+            learn(
+                &mut shadow,
+                7,
+                learning_window(32, Duration::from_millis(2))
+            ),
             "baseline_collecting_samples"
         );
         assert_eq!(shadow.learning_sparse.seconds, 1);
@@ -2107,7 +2115,11 @@ mod tests {
     fn test_memory_and_wal_boundaries_clear_the_learning_block() {
         let mut shadow = Shadow::new(Arc::default());
         assert_eq!(
-            learn(&mut shadow, 5, learning_window(4, Duration::from_millis(2))),
+            learn(
+                &mut shadow,
+                5,
+                learning_window(32, Duration::from_millis(2))
+            ),
             "baseline_collecting_samples"
         );
         let memory = WindowContext {
@@ -2117,7 +2129,7 @@ mod tests {
         assert_eq!(
             shadow.evaluate(
                 6,
-                learning_window(4, Duration::from_millis(2)),
+                learning_window(32, Duration::from_millis(2)),
                 memory,
                 mixed_load()
             ),
@@ -2126,7 +2138,11 @@ mod tests {
         assert_eq!(shadow.learning_sparse.seconds, 0);
 
         assert_eq!(
-            learn(&mut shadow, 7, learning_window(4, Duration::from_millis(2))),
+            learn(
+                &mut shadow,
+                7,
+                learning_window(32, Duration::from_millis(2))
+            ),
             "baseline_collecting_samples"
         );
         let wal = WindowContext {
@@ -2136,7 +2152,7 @@ mod tests {
         assert_eq!(
             shadow.evaluate(
                 8,
-                learning_window(4, Duration::from_millis(2)),
+                learning_window(32, Duration::from_millis(2)),
                 wal,
                 mixed_load()
             ),
@@ -2167,7 +2183,11 @@ mod tests {
         );
         assert_eq!(shadow.learned_windows, 1);
         assert_eq!(
-            learn(&mut shadow, 6, learning_window(4, Duration::from_millis(2))),
+            learn(
+                &mut shadow,
+                6,
+                learning_window(32, Duration::from_millis(2))
+            ),
             "baseline_collecting_samples"
         );
         assert_eq!(shadow.learning_sparse.seconds, 1);
@@ -2184,13 +2204,21 @@ mod tests {
     fn test_skip_and_reset_clear_the_learning_block() {
         let mut shadow = Shadow::new(Arc::default());
         assert_eq!(
-            learn(&mut shadow, 5, learning_window(4, Duration::from_millis(2))),
+            learn(
+                &mut shadow,
+                5,
+                learning_window(32, Duration::from_millis(2))
+            ),
             "baseline_collecting_samples"
         );
         let _ = shadow.skip("missing_window");
         assert_eq!(shadow.learning_sparse.seconds, 0);
         assert_eq!(
-            learn(&mut shadow, 7, learning_window(4, Duration::from_millis(2))),
+            learn(
+                &mut shadow,
+                7,
+                learning_window(32, Duration::from_millis(2))
+            ),
             "baseline_collecting_samples"
         );
         shadow.reset_decisions();
