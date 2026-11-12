@@ -148,17 +148,17 @@ mod tests {
     use std::{collections::VecDeque, sync::Mutex};
 
     use futures::{StreamExt, channel::mpsc};
-    use pd_client::{KeyspaceWatchStream, PdFuture};
+    use pd_client::{KeyspacesStream, PdFuture};
     use security::GetSecurityManager;
 
     use super::*;
 
     struct Source {
-        streams: Mutex<VecDeque<KeyspaceWatchStream>>,
+        streams: Mutex<VecDeque<KeyspacesStream>>,
     }
     impl GetSecurityManager for Source {}
     impl PdClient for Source {
-        fn watch_keyspaces(&self) -> PdFuture<KeyspaceWatchStream> {
+        fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
             let stream = self.streams.lock().unwrap().pop_front().unwrap();
             Box::pin(async move { Ok(stream) })
         }

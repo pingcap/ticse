@@ -1245,7 +1245,8 @@ pub struct TestPdClient {
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
     keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
-    keyspace_changes: tokio::sync::broadcast::Sender<kvproto::keyspacepb::KeyspaceMeta>,
+    /// Subscribers of `watch_keyspaces`, notified on keyspace config patches.
+    keyspace_watchers: RwLock<Vec<UnboundedSender<Result<Vec<kvproto::keyspacepb::KeyspaceMeta>>>>>,
     scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
     keyspace_group_tso: RwLock<Option<KeyspaceGroupTso>>,
 }
@@ -1280,7 +1281,7 @@ impl TestPdClient {
             feature_gate,
             keyspace_encryption: Default::default(),
             keyspace_config: Default::default(),
-            keyspace_changes: tokio::sync::broadcast::channel(128).0,
+            keyspace_watchers: Default::default(),
             scheduling_deny_rules: Default::default(),
             keyspace_group_tso: Default::default(),
         }
@@ -1351,36 +1352,50 @@ impl TestPdClient {
             })
     }
 
+    /// Send the current metadata of `keyspace_id` to `watch_keyspaces`
+    /// subscribers.
+    fn notify_keyspace_watchers(&self, keyspace_id: u32) {
+        let Some(info) = self.cluster.rl().get_keyspace_info(keyspace_id) else {
+            return;
+        };
+        let Ok(meta) = self.keyspace_meta_from_info(info) else {
+            return;
+        };
+        self.keyspace_watchers
+            .write()
+            .unwrap()
+            .retain(|watcher| watcher.unbounded_send(Ok(vec![meta.clone()])).is_ok());
+    }
+
     fn keyspace_meta_from_info(
         &self,
         info: KeyspaceInfo,
     ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
-        let id = info.id;
-        let config = self.keyspace_config.read().unwrap();
-        let encryption = self.keyspace_encryption.read().unwrap();
-        Self::keyspace_meta(
-            info,
-            config.get(&id).cloned().unwrap_or_default(),
-            encryption.get(&id),
-        )
-    }
-
-    fn keyspace_meta(
-        info: KeyspaceInfo,
-        mut config: StdHashMap<String, String>,
-        encryption: Option<&KeyspaceEncryptionConfig>,
-    ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
-        if let Some(encryption) = encryption {
-            config.insert(
-                "encryption".to_owned(),
-                serde_json::to_string(encryption).map_err(|error| {
-                    Error::Other(format!("serialize keyspace encryption: {error}").into())
-                })?,
-            );
-        }
         let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
         meta.set_id(info.id);
         meta.set_name(info.name);
+
+        let mut config = self
+            .keyspace_config
+            .read()
+            .unwrap()
+            .get(&meta.get_id())
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(cfg) = self
+            .keyspace_encryption
+            .read()
+            .unwrap()
+            .get(&meta.get_id())
+            .cloned()
+        {
+            let value = serde_json::to_string(&cfg).map_err(|e| {
+                Error::Other(format!("serialize keyspace encryption: {}", e).into())
+            })?;
+            config.insert("encryption".to_owned(), value);
+        }
+
         meta.set_config(config);
         Ok(meta)
     }
@@ -2778,49 +2793,16 @@ impl PdClient for TestPdClient {
             .collect()
     }
 
-    fn watch_keyspaces(&self) -> PdFuture<pd_client::KeyspaceWatchStream> {
-        let mut changes = self.keyspace_changes.subscribe();
-        let initial = self.get_all_keyspaces(None, None);
-        let initial = initial.and_then(|metas| {
-            let mut metas: StdHashMap<_, _> = metas
-                .into_iter()
-                .map(|meta| (meta.get_id(), meta))
-                .collect();
-            // Fold changes queued during the scan into the initial image so
-            // older deltas cannot roll that image back.
-            loop {
-                match changes.try_recv() {
-                    Ok(meta) => {
-                        metas.insert(meta.get_id(), meta);
-                    }
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                    Err(error) => return Err(Error::Other(error.into())),
-                }
-            }
-            Ok(metas.into_values().collect::<Vec<_>>())
-        });
-        Box::pin(async move {
-            let initial = initial?;
-            let updates = stream::unfold(changes, |mut changes| async move {
-                match changes.recv().await {
-                    Ok(meta) => Some((Ok(vec![meta]), changes)),
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
-                    Err(error) => Some((Err(Error::Other(error.into())), changes)),
-                }
-            });
-            Ok(stream::once(ready(Ok(initial))).chain(updates).boxed())
-        })
-    }
-
     fn patch_keyspace_config(
         &self,
         keyspace_id: u32,
         config: StdHashMap<String, Option<String>>,
         preconditions: Option<StdHashMap<String, Option<String>>>,
     ) -> PdFuture<()> {
-        let Some(info) = self.cluster.rl().get_keyspace_info(keyspace_id) else {
+        let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
+        if !keyspace_exists {
             return Box::pin(err(Error::KeyspaceNotFound(keyspace_id)));
-        };
+        }
 
         {
             let mut guard = self.keyspace_config.write().unwrap();
@@ -2896,18 +2878,22 @@ impl PdClient for TestPdClient {
                     }
                 }
             }
-            let meta = match Self::keyspace_meta(
-                info,
-                keyspace_config.clone(),
-                keyspace_encryption.get(&keyspace_id),
-            ) {
-                Ok(meta) => meta,
-                Err(error) => return Box::pin(err(error)),
-            };
-            let _ = self.keyspace_changes.send(meta);
         }
+        self.notify_keyspace_watchers(keyspace_id);
 
         Box::pin(ok(()))
+    }
+
+    fn watch_keyspaces(&self) -> PdFuture<pd_client::KeyspacesStream> {
+        // Subscribe before listing, so a concurrent patch is not lost.
+        let (sender, receiver) = mpsc::unbounded();
+        self.keyspace_watchers.write().unwrap().push(sender);
+        let keyspaces = match self.get_all_keyspaces(None, None) {
+            Ok(keyspaces) => keyspaces,
+            Err(error) => return Box::pin(err(error)),
+        };
+        let stream = stream::iter([Ok(keyspaces)]).chain(receiver);
+        Box::pin(ok(Box::pin(stream) as pd_client::KeyspacesStream))
     }
 
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
@@ -3504,5 +3490,25 @@ mod tests {
         // A new group's future allocations must exceed every min-ts already
         // handed out.
         pd_client.set_group_tso(1, 500);
+    }
+
+    #[test]
+    fn test_watch_keyspaces_sends_list_then_patched_keyspaces() {
+        let pd = TestPdClient::new(0, false);
+        let mut stream = futures::executor::block_on(pd.watch_keyspaces()).unwrap();
+        // The full list leaves out the null keyspace, the only one here.
+        assert!(
+            futures::executor::block_on(stream.next())
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        let config = StdHashMap::from([("ratio".to_owned(), Some("0.5".to_owned()))]);
+        futures::executor::block_on(pd.patch_keyspace_config(NULL_KEYSPACE_ID, config, None))
+            .unwrap();
+        let metas = futures::executor::block_on(stream.next()).unwrap().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].get_config()["ratio"], "0.5");
     }
 }

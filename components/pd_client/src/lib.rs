@@ -19,6 +19,7 @@ pub use util::{check_regions_boundary, grpc_error_is_unimplemented};
 mod config;
 pub mod errors;
 pub mod keyspace;
+pub mod keyspace_config;
 pub mod pd_control;
 
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
@@ -26,9 +27,10 @@ use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Dura
 use async_trait::async_trait;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use dashmap::DashMap;
-use futures::{compat::Future01CompatExt, future::BoxFuture, stream::BoxStream};
+use futures::{compat::Future01CompatExt, future::BoxFuture};
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
+    keyspacepb::KeyspaceMeta,
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
@@ -55,14 +57,14 @@ pub use self::{
 pub type Key = Vec<u8>;
 pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
 
-/// Keyspace metadata batches. The first batch is a complete image; subsequent
-/// batches contain changed keyspaces. A new subscription starts with a full
-/// image.
-pub type KeyspaceWatchStream = BoxStream<'static, Result<Vec<kvproto::keyspacepb::KeyspaceMeta>>>;
-
 /// Ordered GC changes. Dropping the stream cancels the subscription.
 pub type GcStatesStream =
     futures::stream::BoxStream<'static, Result<Vec<txn_types::GcStateChange>>>;
+
+/// Keyspace metadata from `WatchKeyspaces`. The first item lists every
+/// keyspace; later items list keyspaces whose metadata changed. Dropping the
+/// stream cancels the subscription.
+pub type KeyspacesStream = futures::stream::BoxStream<'static, Result<Vec<KeyspaceMeta>>>;
 
 #[derive(Default, Clone)]
 pub struct RegionStat {
@@ -356,6 +358,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Watching change of GlobalConfig
     fn watch_global_config(&self) -> Result<ClientSStreamReceiver<WatchGlobalConfigResponse>> {
         unimplemented!();
+    }
+
+    /// Watch keyspace metadata. See [`KeyspacesStream`].
+    fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+        Box::pin(async { Err(Error::Incompatible) })
     }
 
     async fn watch_gc_safepoint_v2(&self) {
@@ -859,11 +866,6 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         _start_id: Option<u32>,
         _limit: Option<u32>,
     ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
-        unimplemented!();
-    }
-
-    /// Watches all keyspaces, starting with their current metadata.
-    fn watch_keyspaces(&self) -> PdFuture<KeyspaceWatchStream> {
         unimplemented!();
     }
 
