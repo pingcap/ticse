@@ -220,8 +220,7 @@ pub mod tests {
                 ))
                 .unwrap();
         }
-        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutUnversioned(
-            engine_traits::CF_LOCK,
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutLock(
             Key::from_raw(key),
             shared_locks.to_bytes(),
         )]);

@@ -355,7 +355,6 @@ pub fn lock_only_filter(mut cmd_batch: CmdBatch) -> Option<CmdBatch> {
 
 #[cfg(test)]
 mod shared_lock_tests {
-    use engine_traits::CF_LOCK;
     use tikv_kv::Modify;
     use txn_types::{Key, Lock, LockType, SharedLocks, TimeStamp};
 
@@ -378,7 +377,7 @@ mod shared_lock_tests {
             ))
             .unwrap();
 
-        let reqs = vec![Modify::PutUnversioned(CF_LOCK, key, shared_locks.to_bytes()).into()];
+        let reqs = vec![Modify::PutLock(key, shared_locks.to_bytes()).into()];
         let (changes, has_ingest_sst) = group_row_changes(reqs);
 
         assert!(!has_ingest_sst);
@@ -413,8 +412,13 @@ mod tests {
         let base_engine = TestEngineBuilder::new().build().unwrap();
         let mut engine = MockEngineBuilder::from_engine(base_engine).build();
 
-        let mut reqs =
-            vec![Modify::PutUnversioned("default", Key::from_raw(b"k1"), b"v1".to_vec()).into()];
+        let mut put = kvproto::raft_cmdpb::PutRequest::default();
+        put.set_key(Key::from_raw(b"k1").into_encoded());
+        put.set_value(b"v1".to_vec());
+        let mut request = Request::default();
+        request.set_cmd_type(CmdType::Put);
+        request.set_put(put);
+        let mut reqs = vec![request];
         let mut req = Request::default();
         req.set_cmd_type(CmdType::IngestSst);
         reqs.push(req);

@@ -29,7 +29,7 @@ use super::SnapContext;
 use crate::{
     DummySnapshotExt, Engine, Error as EngineError, ErrorInner as EngineErrorInner, Iterator,
     Modify, OnAppliedCb, Result as EngineResult, Snapshot, TrackerToken, WriteData, WriteEvent,
-    legacy_version,
+    assert_unversioned_key, legacy_version,
 };
 
 type Tree = BTreeMap<Key, Value>;
@@ -134,6 +134,24 @@ impl BTreeEngine {
             not_leader: Arc::new(AtomicBool::new(false)),
             api_version,
         }
+    }
+
+    /// Inserts unversioned fixture data directly into a test CF.
+    /// Transactional writes must use `Engine::write` with explicit
+    /// modifications.
+    pub fn put_unversioned(&self, cf: CfName, key: Key, value: Value) {
+        assert_unversioned_key(&key);
+        let tree = self.get_cf(cf);
+        let mut contents = tree.write().unwrap();
+        Arc::make_mut(&mut contents.data).insert(key, value);
+    }
+
+    /// Deletes unversioned fixture data without changing any MVCC versions.
+    pub fn delete_unversioned(&self, cf: CfName, key: &Key) {
+        assert_unversioned_key(key);
+        let tree = self.get_cf(cf);
+        let mut contents = tree.write().unwrap();
+        Arc::make_mut(&mut contents.data).remove(key);
     }
 
     fn get_cf(&self, cf: CfName) -> Arc<RwLock<CfContents>> {
@@ -567,11 +585,11 @@ fn write_modifies(engine: &BTreeEngine, modifies: Vec<Modify>) -> EngineResult<(
 
     for modify in modifies {
         match modify {
-            Modify::DeleteUnversioned(cf, k) => {
-                Arc::make_mut(&mut trees[cf_index(cf)].data).remove(&k);
+            Modify::DeleteLock(k) => {
+                Arc::make_mut(&mut trees[cf_index(CF_LOCK)].data).remove(&k);
             }
-            Modify::PutUnversioned(cf, k, v) => {
-                Arc::make_mut(&mut trees[cf_index(cf)].data).insert(k, v);
+            Modify::PutLock(k, v) => {
+                Arc::make_mut(&mut trees[cf_index(CF_LOCK)].data).insert(k, v);
             }
             Modify::DeleteVersion(cf, key, ts) => {
                 trees[cf_index(cf)].delete_version(&key, ts);
@@ -814,33 +832,53 @@ pub mod tests {
     fn test_invalid_modification_rejects_entire_batch() {
         let mut engine = BTreeEngine::default();
         let key = Key::from_raw(b"key");
-        let valid = Modify::PutUnversioned(CF_DEFAULT, key.clone(), b"value".to_vec());
-        for cf in [CF_DEFAULT, CF_WRITE, CF_LOCK] {
-            let encoded = key.clone().append_ts(42.into());
-            for invalid in [
-                Modify::PutUnversioned(cf, encoded.clone(), vec![]),
-                Modify::DeleteUnversioned(cf, encoded.clone()),
-            ] {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    write_modifies(&engine, vec![valid.clone(), invalid]).unwrap();
-                }));
-                result.expect_err("timestamped Modify key must reject the batch");
-                // Validation must run before any write or acquisition of CF
-                // locks, so a rejected batch neither mutates nor poisons them.
-                let snapshot = engine.snapshot(Default::default()).unwrap();
-                assert!(snapshot.get(&key).unwrap().is_none());
-                assert!(snapshot.get_version(cf, &key, 42.into()).is_none());
-            }
+        let valid = Modify::PutLock(key.clone(), b"value".to_vec());
+        let encoded = key.clone().append_ts(42.into());
+        for invalid in [
+            Modify::PutLock(encoded.clone(), vec![]),
+            Modify::DeleteLock(encoded.clone()),
+            Modify::PutVersion(CF_WRITE, encoded.clone(), 43.into(), vec![]),
+            Modify::DeleteVersion(CF_DEFAULT, encoded, 43.into()),
+        ] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_modifies(&engine, vec![valid.clone(), invalid]).unwrap();
+            }));
+            result.expect_err("timestamped Modify key must reject the batch");
+            // Validation must precede writes and CF locks, so a rejected batch
+            // neither partially applies nor poisons the engine.
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            assert!(snapshot.get_cf(CF_LOCK, &key).unwrap().is_none());
         }
         write_modifies(&engine, vec![valid]).unwrap();
         assert_eq!(
             engine
                 .snapshot(Default::default())
                 .unwrap()
-                .get(&key)
+                .get_cf(CF_LOCK, &key)
                 .unwrap(),
             Some(b"value".to_vec())
         );
+    }
+
+    #[test]
+    fn test_fixture_deletion_preserves_versions_and_old_snapshots() {
+        let mut engine = BTreeEngine::default();
+        let key = Key::from_raw(b"key");
+        write_modifies(&engine, vec![versioned_put(b"key", 20, b"version")]).unwrap();
+        engine.put_unversioned(CF_WRITE, key.clone(), b"fixture".to_vec());
+        let old = engine.snapshot(Default::default()).unwrap();
+        engine.delete_unversioned(CF_WRITE, &key);
+        let new = engine.snapshot(Default::default()).unwrap();
+        assert_eq!(
+            old.get_cf(CF_WRITE, &key).unwrap(),
+            Some(b"fixture".to_vec())
+        );
+        assert!(new.get_cf(CF_WRITE, &key).unwrap().is_none());
+        assert_eq!(
+            new.get_version(CF_WRITE, &key, 20.into()),
+            old.get_version(CF_WRITE, &key, 20.into())
+        );
+        assert!(new.get_version(CF_WRITE, &key, 20.into()).is_some());
     }
 
     #[test]
@@ -855,10 +893,10 @@ pub mod tests {
                 vec![
                     legacy(versioned_put(raw_key, 20, b"old")),
                     versioned_put(raw_key, 40, b"new"),
-                    Modify::PutUnversioned(CF_DEFAULT, key.clone(), b"raw-old".to_vec()),
                 ],
             )
             .unwrap();
+            engine.put_unversioned(CF_DEFAULT, key.clone(), b"raw-old".to_vec());
             let old = engine.snapshot(Default::default()).unwrap();
             let mut old_iter = old.iter(CF_WRITE, IterOptions::default()).unwrap();
 
@@ -868,10 +906,10 @@ pub mod tests {
                 vec![
                     versioned_put(raw_key, 20, b"updated"),
                     legacy(Modify::DeleteVersion(CF_WRITE, key.clone(), 40.into())),
-                    Modify::PutUnversioned(CF_DEFAULT, key.clone(), b"raw-new".to_vec()),
                 ],
             )
             .unwrap();
+            engine.put_unversioned(CF_DEFAULT, key.clone(), b"raw-new".to_vec());
             let new = engine.snapshot(Default::default()).unwrap();
             assert!(old.get_version(CF_WRITE, &key, 40.into()).is_some());
             assert!(new.get_version(CF_WRITE, &key, 40.into()).is_none());
@@ -1020,11 +1058,8 @@ pub mod tests {
         let mut engine = BTreeEngine::default();
         let raw_keys = [b"a".as_slice(), b"b", b"b\0", b"c"];
         for raw_key in raw_keys {
-            let mut modifies = vec![Modify::PutUnversioned(
-                CF_WRITE,
-                Key::from_raw(raw_key),
-                b"generic".to_vec(),
-            )];
+            engine.put_unversioned(CF_WRITE, Key::from_raw(raw_key), b"generic".to_vec());
+            let mut modifies = vec![];
             for ts in [0, 20, u64::MAX] {
                 modifies.push(versioned_put(raw_key, ts, b"value"));
             }
