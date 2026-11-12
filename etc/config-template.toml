@@ -547,10 +547,11 @@
 ## the known GC keyspace count exceeds this value. Count SYSTEM, DEFAULT, and
 ## zero-valued scopes; exclude NULL only when present. At or below this count,
 ## report every available nonzero keyspace safe point without local size samples.
-## SYSTEM is always exempt from size filtering. Zero size-filters any nonempty
-## keyspace population. This switches reporting modes, not the maximum number
-## of exported series: all size-qualified candidates are reported. Requires restart.
-# gc-safe-point-metrics-keyspace-count-threshold = 256
+## SYSTEM is always exempt from size filtering. This switches reporting modes,
+## not the maximum number of exported series: all size-qualified candidates are
+## reported. Requires restart.
+## Override example: size-filter every nonempty keyspace population.
+# gc-safe-point-metrics-keyspace-count-threshold = 0
 
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase

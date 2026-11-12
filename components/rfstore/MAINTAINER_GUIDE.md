@@ -1529,9 +1529,9 @@ Key rfstore specific metrics.
   included in `tikv_keyspace_size_bytes`.
 - `tikv_raftstore_keyspace_gc_safe_points` reports all nonzero keyspace safe
   points until the known GC scope count, excluding NULL, exceeds
-  `raftstore.gc-safe-point-metrics-keyspace-count-threshold` (default 256,
-  restart required). Above it, `skip-storage-size-metrics-threshold` filters
-  local candidates; SYSTEM is exempt and labeled `SYSTEM`. Zero filters every
+  `raftstore.gc-safe-point-metrics-keyspace-count-threshold` (restart required).
+  Above it, `skip-storage-size-metrics-threshold` filters local candidates;
+  SYSTEM is exempt and labeled `SYSTEM`. Zero filters every
   nonempty population; the count threshold is not a series cap. Poll counts its
   fresh response; Watch accepts approximate cache counts and reads only selected
   IDs when size-filtered. Zero, removed, or filtered scopes lose stale series.

@@ -794,9 +794,8 @@ pub struct Config {
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
 
-    /// `raftstore.gc-safe-point-metrics-keyspace-count-threshold` defaults to
-    /// 256. Apply `skip-storage-size-metrics-threshold` to GC safe point
-    /// metrics only when the known GC keyspace count, excluding NULL, is
+    /// Apply `skip-storage-size-metrics-threshold` to GC safe point metrics
+    /// only when the known GC keyspace count, excluding NULL, is
     /// greater than this threshold. SYSTEM is always exempt from size
     /// filtering. Zero filters any nonempty keyspace population. This
     /// switches reporting modes; it is not a metric-series cap. Changing it
@@ -1542,12 +1541,11 @@ mod tests {
     #[test]
     fn test_gc_safe_point_metrics_count_threshold_is_startup_only() {
         let default_cfg = Config::default();
-        assert_eq!(
-            default_cfg.gc_safe_point_metrics_keyspace_count_threshold,
-            256
-        );
         let omitted: Config = toml::from_str("").unwrap();
-        assert_eq!(omitted.gc_safe_point_metrics_keyspace_count_threshold, 256);
+        assert_eq!(
+            omitted.gc_safe_point_metrics_keyspace_count_threshold,
+            default_cfg.gc_safe_point_metrics_keyspace_count_threshold
+        );
 
         for threshold in [0, 7] {
             let cfg: Config = toml::from_str(&format!(

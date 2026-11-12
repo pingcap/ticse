@@ -4905,7 +4905,7 @@ mod tests {
         let reported_labels = Mutex::new(HashSet::default());
         let metric = &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
 
-        for count_threshold in [0, 256] {
+        for count_threshold in [0, 1] {
             update_polled_gc_safe_point_metrics(
                 &metric_gc_states(&[(0xFFFFFE, 42)]),
                 &reportable,
@@ -5178,7 +5178,7 @@ mod tests {
         let metric = &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
         use txn_types::GcStateChange::{Removed, Upsert};
 
-        for count_threshold in [0, 256] {
+        for count_threshold in [0, 1] {
             let states = metric_gc_states(&[(NULL_KEYSPACE_ID, 99), (0xFFFFFE, 42)]);
             engine.apply_gc_states_changes(
                 true,
