@@ -1245,6 +1245,8 @@ pub struct TestPdClient {
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
     keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
+    /// Subscribers of `watch_keyspaces`, notified on keyspace config patches.
+    keyspace_watchers: RwLock<Vec<UnboundedSender<Result<Vec<kvproto::keyspacepb::KeyspaceMeta>>>>>,
     scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
     keyspace_group_tso: RwLock<Option<KeyspaceGroupTso>>,
 }
@@ -1279,6 +1281,7 @@ impl TestPdClient {
             feature_gate,
             keyspace_encryption: Default::default(),
             keyspace_config: Default::default(),
+            keyspace_watchers: Default::default(),
             scheduling_deny_rules: Default::default(),
             keyspace_group_tso: Default::default(),
         }
@@ -1347,6 +1350,21 @@ impl TestPdClient {
                     && (region.get_end_key().is_empty()
                         || start_key.as_slice() < region.get_end_key())
             })
+    }
+
+    /// Send the current metadata of `keyspace_id` to `watch_keyspaces`
+    /// subscribers.
+    fn notify_keyspace_watchers(&self, keyspace_id: u32) {
+        let Some(info) = self.cluster.rl().get_keyspace_info(keyspace_id) else {
+            return;
+        };
+        let Ok(meta) = self.keyspace_meta_from_info(info) else {
+            return;
+        };
+        self.keyspace_watchers
+            .write()
+            .unwrap()
+            .retain(|watcher| watcher.unbounded_send(Ok(vec![meta.clone()])).is_ok());
     }
 
     fn keyspace_meta_from_info(
@@ -2861,8 +2879,21 @@ impl PdClient for TestPdClient {
                 }
             }
         }
+        self.notify_keyspace_watchers(keyspace_id);
 
         Box::pin(ok(()))
+    }
+
+    fn watch_keyspaces(&self) -> PdFuture<pd_client::KeyspacesStream> {
+        // Subscribe before listing, so a concurrent patch is not lost.
+        let (sender, receiver) = mpsc::unbounded();
+        self.keyspace_watchers.write().unwrap().push(sender);
+        let keyspaces = match self.get_all_keyspaces(None, None) {
+            Ok(keyspaces) => keyspaces,
+            Err(error) => return Box::pin(err(error)),
+        };
+        let stream = stream::iter([Ok(keyspaces)]).chain(receiver);
+        Box::pin(ok(Box::pin(stream) as pd_client::KeyspacesStream))
     }
 
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
@@ -3459,5 +3490,25 @@ mod tests {
         // A new group's future allocations must exceed every min-ts already
         // handed out.
         pd_client.set_group_tso(1, 500);
+    }
+
+    #[test]
+    fn test_watch_keyspaces_sends_list_then_patched_keyspaces() {
+        let pd = TestPdClient::new(0, false);
+        let mut stream = futures::executor::block_on(pd.watch_keyspaces()).unwrap();
+        // The full list leaves out the null keyspace, the only one here.
+        assert!(
+            futures::executor::block_on(stream.next())
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        let config = StdHashMap::from([("ratio".to_owned(), Some("0.5".to_owned()))]);
+        futures::executor::block_on(pd.patch_keyspace_config(NULL_KEYSPACE_ID, config, None))
+            .unwrap();
+        let metas = futures::executor::block_on(stream.next()).unwrap().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].get_config()["ratio"], "0.5");
     }
 }
