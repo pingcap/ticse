@@ -26,7 +26,7 @@ use prometheus::{
 };
 use tikv::{
     config::{
-        MEMORY_USAGE_THROTTLING_RATE, MetricConfig, TikvConfig, check_critical_config,
+        LogLevel, MEMORY_USAGE_THROTTLING_RATE, MetricConfig, TikvConfig, check_critical_config,
         persist_config,
     },
     server::metrics::ADVERTISE_ADDR_PROBE_FAILURE_COUNTER,
@@ -320,80 +320,116 @@ fn configured_memory_usage_throttling_level(
     (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64
 }
 
-pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatches<'_>) {
-    if let Some(level) = matches.value_of("log-level") {
-        config.log.level = logger::get_level_by_string(level).unwrap().into();
-        config.log_level = slog::Level::Info.into();
-    }
+/// Owned, parsed startup arguments, including values defaulted by clap.
+/// Programmatic servers use `Default` rather than parsing process arguments.
+#[derive(Clone, Default)]
+pub struct CommandLineOverrides {
+    log_level: Option<LogLevel>,
+    log_file: Option<String>,
+    addr: Option<String>,
+    advertise_addr: Option<String>,
+    status_addr: Option<String>,
+    advertise_status_addr: Option<String>,
+    data_dir: Option<String>,
+    pd_endpoints: Option<Vec<String>>,
+    labels: Option<HashMap<String, String>>,
+    capacity: Option<ReadableSize>,
+    push_metrics_addr: Option<String>,
+    push_metrics_interval: Option<ReadableDuration>,
+}
 
-    if let Some(file) = matches.value_of("log-file") {
-        config.log.file.filename = file.to_owned();
-        config.log_file = "".to_owned();
-    }
-
-    if let Some(addr) = matches.value_of("addr") {
-        config.server.addr = addr.to_owned();
-    }
-
-    if let Some(advertise_addr) = matches.value_of("advertise-addr") {
-        config.server.advertise_addr = advertise_addr.to_owned();
-    }
-
-    if let Some(status_addr) = matches.value_of("status-addr") {
-        config.server.status_addr = status_addr.to_owned();
-    }
-
-    if let Some(advertise_status_addr) = matches.value_of("advertise-status-addr") {
-        config.server.advertise_status_addr = advertise_status_addr.to_owned();
-    }
-
-    if let Some(data_dir) = matches.value_of("data-dir") {
-        config.storage.data_dir = data_dir.to_owned();
-    }
-
-    if let Some(endpoints) = matches.values_of("pd-endpoints") {
-        config.pd.endpoints = endpoints.map(ToOwned::to_owned).collect();
-    }
-
-    if let Some(labels_vec) = matches.values_of("labels") {
-        let mut labels = HashMap::default();
-        for label in labels_vec {
-            let mut parts = label.split('=');
-            let key = parts.next().unwrap().to_owned();
-            let value = match parts.next() {
-                None => fatal!("invalid label: {}", label),
-                Some(v) => v.to_owned(),
-            };
-            if parts.next().is_some() {
-                fatal!("invalid label: {}", label);
+impl CommandLineOverrides {
+    /// Captures the existing parser's precedence and fatal argument errors
+    /// once.
+    pub fn from_matches(matches: &ArgMatches<'_>) -> Self {
+        let labels = matches.values_of("labels").map(|labels_vec| {
+            let mut labels = HashMap::default();
+            for label in labels_vec {
+                let mut parts = label.split('=');
+                let key = parts.next().unwrap().to_owned();
+                let value = match parts.next() {
+                    None => fatal!("invalid label: {}", label),
+                    Some(v) => v.to_owned(),
+                };
+                if parts.next().is_some() {
+                    fatal!("invalid label: {}", label);
+                }
+                labels.insert(key, value);
             }
-            labels.insert(key, value);
-        }
-        config.server.labels = labels;
-    }
-
-    if let Some(capacity_str) = matches.value_of("capacity") {
-        let capacity = capacity_str.parse().unwrap_or_else(|e| {
-            fatal!("invalid capacity: {}", e);
+            labels
         });
-        config.raft_store.capacity = capacity;
-    }
-
-    if matches.value_of("metrics-addr").is_some() {
-        warn!("metrics push is not supported any more.");
-    }
-
-    if let Some(addr) = matches.value_of("push-metrics-addr") {
-        config.server.push_metrics_addr = addr.to_owned();
-    }
-
-    if let Some(interval) = matches.value_of("push-metrics-interval") {
-        let push_metrics_interval =
+        let capacity = matches.value_of("capacity").map(|capacity| {
+            capacity
+                .parse()
+                .unwrap_or_else(|e| fatal!("invalid capacity: {}", e))
+        });
+        if matches.value_of("metrics-addr").is_some() {
+            warn!("metrics push is not supported any more.");
+        }
+        let push_metrics_interval = matches.value_of("push-metrics-interval").map(|interval| {
             ReadableDuration::secs(interval.parse().unwrap_or_else(|e: ParseIntError| {
                 fatal!("invalid push-metrics-interval: {}", e);
-            }));
-        config.server.push_metrics_interval = push_metrics_interval;
+            }))
+        });
+        Self {
+            log_level: matches
+                .value_of("log-level")
+                .map(|level| logger::get_level_by_string(level).unwrap().into()),
+            log_file: matches.value_of("log-file").map(ToOwned::to_owned),
+            addr: matches.value_of("addr").map(ToOwned::to_owned),
+            advertise_addr: matches.value_of("advertise-addr").map(ToOwned::to_owned),
+            status_addr: matches.value_of("status-addr").map(ToOwned::to_owned),
+            advertise_status_addr: matches
+                .value_of("advertise-status-addr")
+                .map(ToOwned::to_owned),
+            data_dir: matches.value_of("data-dir").map(ToOwned::to_owned),
+            pd_endpoints: matches
+                .values_of("pd-endpoints")
+                .map(|values| values.map(ToOwned::to_owned).collect()),
+            labels,
+            capacity,
+            push_metrics_addr: matches.value_of("push-metrics-addr").map(ToOwned::to_owned),
+            push_metrics_interval,
+        }
     }
+
+    /// Applies the captured arguments without reparsing or startup side
+    /// effects.
+    pub fn apply(&self, config: &mut TikvConfig) {
+        if let Some(level) = self.log_level {
+            config.log.level = level;
+            config.log_level = slog::Level::Info.into();
+        }
+        if let Some(file) = &self.log_file {
+            config.log.file.filename.clone_from(file);
+            config.log_file.clear();
+        }
+        macro_rules! assign {
+            ($($source:ident => $target:expr),* $(,)?) => {
+                $(if let Some(value) = &self.$source { $target = value.clone(); })*
+            };
+        }
+        assign!(
+            addr => config.server.addr,
+            advertise_addr => config.server.advertise_addr,
+            status_addr => config.server.status_addr,
+            advertise_status_addr => config.server.advertise_status_addr,
+            data_dir => config.storage.data_dir,
+            pd_endpoints => config.pd.endpoints,
+            labels => config.server.labels,
+            push_metrics_addr => config.server.push_metrics_addr,
+        );
+        if let Some(capacity) = self.capacity {
+            config.raft_store.capacity = capacity;
+        }
+        if let Some(interval) = self.push_metrics_interval {
+            config.server.push_metrics_interval = interval;
+        }
+    }
+}
+
+pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatches<'_>) {
+    CommandLineOverrides::from_matches(matches).apply(config);
 }
 
 pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
@@ -576,6 +612,72 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_owned_cli_overrides_preserve_precedence_and_defaulted_flags() {
+        let mut app = clap::App::new("test");
+        for name in [
+            "log-level",
+            "log-file",
+            "addr",
+            "advertise-addr",
+            "status-addr",
+            "advertise-status-addr",
+            "data-dir",
+            "pd-endpoints",
+            "labels",
+            "capacity",
+            "metrics-addr",
+            "push-metrics-addr",
+        ] {
+            app = app.arg(clap::Arg::with_name(name).long(name).takes_value(true));
+        }
+        let matches = app
+            .arg(
+                clap::Arg::with_name("push-metrics-interval")
+                    .long("push-metrics-interval")
+                    .default_value("30"),
+            )
+            .get_matches_from(vec![
+                "test",
+                "--log-level",
+                "debug",
+                "--log-file",
+                "cli.log",
+                "--addr",
+                "127.0.0.1:20260",
+                "--labels",
+                "zone=test",
+                "--capacity",
+                "1GB",
+            ]);
+        let overrides = CommandLineOverrides::from_matches(&matches);
+        let text = "log-level = 'error'\nlog-file = 'legacy.log'\n[log]\nlevel = 'warn'\n[log.file]\nfilename = 'new.log'\n[server]\npush-metrics-interval = '60s'\n";
+        let mut config = TikvConfig::from_toml_str(text, Path::new("file.toml"), None).unwrap();
+        let mut wrapped = config.clone();
+        overwrite_config_with_cmd_args(&mut wrapped, &matches);
+        drop(matches);
+        overrides.apply(&mut config);
+        assert_eq!(wrapped, config);
+        config.logger_compatible_adjust();
+        assert_eq!(config.log.level, slog::Level::Debug.into());
+        assert_eq!(config.log.file.filename, "cli.log");
+        assert_eq!(config.server.addr, "127.0.0.1:20260");
+        assert_eq!(config.server.labels.get("zone").unwrap(), "test");
+        assert_eq!(config.raft_store.capacity, ReadableSize::gb(1));
+        assert_eq!(
+            config.server.push_metrics_interval,
+            ReadableDuration::secs(30)
+        );
+        let mut programmatic = TikvConfig::default();
+        programmatic.server.push_metrics_interval = ReadableDuration::secs(60);
+        CommandLineOverrides::default().apply(&mut programmatic);
+        assert_eq!(
+            programmatic.server.push_metrics_interval,
+            ReadableDuration::secs(60)
+        );
+    }
+
 
     lazy_static! {
         static ref MEMORY_USAGE_THROTTLING_LEVEL_GUARD: Mutex<()> = Mutex::new(());

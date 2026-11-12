@@ -3299,7 +3299,17 @@ impl TikvConfig {
         unrecognized_keys: Option<&mut Vec<String>>,
     ) -> Result<Self, Box<dyn Error>> {
         let s = fs::read_to_string(path)?;
-        let mut deserializer = toml::Deserializer::new(&s);
+        Self::from_toml_str(&s, path, unrecognized_keys)
+    }
+
+    /// Parses a complete configuration from one already-read file snapshot.
+    /// `path` records its source without opening or canonicalizing the file.
+    pub fn from_toml_str(
+        contents: &str,
+        path: &Path,
+        unrecognized_keys: Option<&mut Vec<String>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut deserializer = toml::Deserializer::new(contents);
         let mut cfg = if let Some(keys) = unrecognized_keys {
             serde_ignored::deserialize(&mut deserializer, |key| keys.push(key.to_string()))
         } else {
@@ -3940,6 +3950,26 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_string_parser_uses_supplied_snapshot_and_preserves_unknown_keys() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let text = "unknown-root = true\n[server]\naddr = '127.0.0.1:20161'\nunknown-child = 42\n";
+        std::fs::write(file.path(), text).unwrap();
+        let mut file_unknown = Vec::new();
+        let from_file = super::TikvConfig::from_file(file.path(), Some(&mut file_unknown)).unwrap();
+        // Parsing never reopens the path, even when its contents have changed.
+        std::fs::write(file.path(), "not valid TOML").unwrap();
+        let mut string_unknown = Vec::new();
+        let parsed =
+            super::TikvConfig::from_toml_str(text, file.path(), Some(&mut string_unknown)).unwrap();
+        assert_eq!(parsed, from_file);
+        assert_eq!(string_unknown, file_unknown);
+        assert_eq!(string_unknown, ["unknown-root", "server.unknown-child"]);
+        assert!(super::TikvConfig::from_toml_str("[", file.path(), None).is_err());
+        std::fs::write(file.path(), [0xff]).unwrap();
+        assert!(super::TikvConfig::from_file(file.path(), None).is_err());
+    }
+
     use std::{convert::TryInto, sync::Arc};
 
     use case_macros::*;
