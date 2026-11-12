@@ -394,10 +394,10 @@ resource_metering = { path = "components/resource_metering" }
 rfengine = { path = "components/rfengine", default-features = true }
 rfenginepb = { path = "components/rfenginepb" }
 rfstore = { path = "components/rfstore", default-features = true }
-rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
 rusoto_credential = { git = "https://github.com/tikv/rusoto", branch = "cse" }
-rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse" }
-rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
+rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
 schema = { path = "components/schema" }
 security = { path = "components/security", default-features = false }
 sst_importer = { path = "components/sst_importer" }
@@ -750,7 +750,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
 time = { version = "0.2.23", default-features = true }
-tokio = { version = "=1.41.1", features = [
+tokio = { version = "=1.43.1", features = [
     "fs",
     "full",
     "macros",

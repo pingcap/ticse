@@ -433,7 +433,13 @@ Key initialization steps.
 - Configure remote compactor addresses and concurrency limits.
 - Choose txn file worker pool size based on memory.
 - Build the PD id allocator and meta change listener.
-- Pass recovery handler and blacklist to kvengine.
+- Pass recovery handler and blacklist to kvengine. With the default-on,
+  restart-only `kvengine.meta-pack` setting, install the reader and scheduler
+  before recovery and start the cache writer only after shard loading. The
+  cache lives at `<data-dir>/metas.pack`; cache open/start failures disable it
+  without preventing startup. Stop it before closing kvengine so queued
+  metadata is available on the next restart. See the
+  [MetaPack invariants](../kvengine/MAINTAINER_GUIDE.md#134-meta-pack-and-tiny-metadata).
 
 Important constraints.
 - `max_mem_table_size` is capped to kvengine maximum.
@@ -549,6 +555,8 @@ Key stages.
 2. Convert `WriteData` into a custom raft log request.
 3. Build request header and set flags (one_pc, stale read, etc).
 4. Send to rfstore with a callback that completes the WriteRes stream.
+   Only ordinary inline MVCC encoding grants Raft IO reorder permission.
+   The generic command path, file-backed transactions, and flashback stay ordered.
 5. Update metrics based on result and duration.
 
 Why a stream.
@@ -899,7 +907,22 @@ batch_commands is a duplex stream for heterogeneous requests.
 It accepts a stream of requests and returns a stream of responses.
 
 Key behaviors.
-- Request handlers are spawned on the tokio runtime.
+- Register through `KvService::register_services`: its raw BatchCommands handler
+  must follow the generated service registration to replace that method path.
+- The raw handler uses `MessageReader` and `GrpcSlice`; protobuf adapters run
+  when the request and response tasks are polled.
+  `server.rpc-worker.request-enabled` and
+  `server.rpc-worker.response-enabled` switch the request-decoding and
+  response-encoding tasks independently between the unified read pool and the
+  gRPC executor. The switch is read when a stream creates its tasks, so online
+  changes apply to new streams. A stream without the `tikv-keyspace-id`
+  metadata header keeps both tasks on the gRPC executor even when the switch
+  is enabled, because the read pool needs a keyspace for fair accounting.
+  Long-lived stream tasks do not consume the read pool's normal task admission
+  slots; they still participate in keyspace fairness and fair CPU accounting
+  when those features are enabled. Proxy forwarding keeps using the gRPC
+  executor and the generated client wire format, and forwards the
+  `tikv-keyspace-id` header to the receiving store.
 - Responses are multiplexed by request id.
 - A batcher may coalesce get requests into batch_get.
 
@@ -981,17 +1004,26 @@ Additional notes.
 - Import threads use IO type tagging to isolate IO metrics.
 - A periodic tick shrinks importer state to control memory usage.
 
+Cleanup trust boundary.
+- `ClearFiles.prefix` is RPC input; only the import root is derived from Store
+  configuration. Filesystem confinement belongs in `SstImporter::remove_dir`,
+  so direct RPC callers and restore clients share the same boundary. Cleanup
+  must preserve the import root and every path outside it.
+
 ## Backup and diagnostics services
 cloud_server registers several additional gRPC services.
 These are started during register_services.
 
 ### Backup service
 Backup is handled by the backup crate.
-It uses a background worker and a dedicated endpoint.
+The legacy BR gRPC service and its endpoint worker are created only when
+`backup.enable` is set at startup (default false). This does not control CSE
+native backups through `native_br` and the status server.
 
 Key points.
 - The endpoint uses RaftKv and region info accessor.
-- Config is registered for online updates.
+- When enabled, endpoint tuning is registered for online updates; enabling or
+  disabling the service requires a restart.
 - The service is registered before server start.
 
 ### Diagnostics service
@@ -1020,24 +1052,32 @@ The status server accepts either plain or TLS connections.
 It uses the PD security manager to build the acceptor.
 
 Certificate gating.
-- With TLS and a nonempty CN allowlist, protected endpoints require a trusted
-  client certificate with an exactly matching subject CN. Missing or unsupported
-  CNs return HTTP 403. Without TLS or with an empty allowlist, this gate is skipped.
+- With TLS, protected endpoints require a trusted client certificate. A nonempty
+  CN allowlist additionally requires an exactly matching subject CN; an empty
+  allowlist skips only the CN check. Missing certificates or disallowed CNs return
+  HTTP 403. Without TLS, this gate is skipped.
 - TLS handshakes stay optional for client certificates so public GET endpoints
   remain accessible. Hyper captures a shared peer identity before the lazy
   handshake; the TLS stream fills it before processing the first HTTP request.
 - Authorization runs per request, including on reused connections and before
   failpoint dispatch. See [authorization.rs](src/status_server/authorization.rs).
 
-Allowlist behavior.
-- Supported certificates and renewal templates use UTF8String or PrintableString
-  CNs; legacy DirectoryString encodings are rejected on protected endpoints.
+KMS destination trust is separate from HTTP authentication. Before gen-meta
+accesses key material, a request-supplied endpoint must exactly match a
+`security.trusted-kms-endpoints` entry (vendor names are case-insensitive).
+An empty endpoint uses the vendor's normal defaults and trusted deployment
+configuration, including environment variables and profiles. The trusted list
+requires a restart; online config updates cannot change it. This policy does
+not authorize callers or grant access to destination KMS keys.
 
-Endpoints allowed without cert.
+Allowlist behavior.
+- With a nonempty allowlist, supported certificates and renewal templates use
+  UTF8String or PrintableString CNs; legacy DirectoryString encodings are rejected
+  on protected endpoints.
+
+Endpoints allowed without cert (GET only).
 - /metrics
 - /status
-- /config (GET)
-- /debug/pprof/profile
 
 Why gating exists.
 - Status endpoints can mutate config or expose key ranges.
@@ -1090,6 +1130,9 @@ Storage engine operations.
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
 - DFS file read and write helpers.
+- Schema notifications validate the 24-bit keyspace id (excluding the reserved
+  unknown id) and require it to match the file header before querying Regions
+  or sending updates.
 - Columnar build and cleanup.
 - Storage-class status counts local replicas whose immediate tier matches the
   target and which have no pending or transiting entry in the schema worker.
@@ -1109,6 +1152,15 @@ Design note.
 - Expensive operations run on blocking threads or via worker tasks.
 
 ### Concurrency control in status server
+For real-timestamp `/kvengine/snapshot` cache validation, check locks before
+reading the captured memtable generation's live started version. Return 304
+only when it is no newer than the snapshot's captured `SnapVersion` and both
+client sequences match. Using the shard's current memtable is unsafe: a switch
+can replace the changed generation with a new one whose watermark is zero.
+`SnapAccess` also resamples the write sequence after acquiring `ShardData` so
+snapshot construction cannot pair an old sequence with that new generation.
+Legacy maximum-timestamp requests retain their upgrade-compatible behavior.
+
 Some endpoints limit concurrency explicitly.
 The DFS file read path combines a configurable in-flight request limit with
 kvengine's non-blocking cache-read memory admission.
@@ -1171,7 +1223,7 @@ This is the typical control plane request flow.
 Sequence.
 1. Hyper accepts connection with or without TLS.
 2. The service_fn builds a handler with StatusContext.
-3. Certificate gating checks cert_allowed_cn when required.
+3. Certificate gating requires authentication and checks cert_allowed_cn when set.
 4. Path and method dispatch select a handler.
 5. Handler runs, often via spawn_blocking for heavy IO.
 6. Response is returned and latency is recorded in histogram.
@@ -1280,8 +1332,8 @@ Understanding them is key to safe changes.
 - Paused stores return DiscardReason::Paused and do not reconnect.
 
 ### Status server failure modes
-- With TLS and a nonempty CN allowlist, absent or disallowed client identities
-  return 403 for protected endpoints; untrusted certificates fail the handshake.
+- With TLS, absent certificates or disallowed client CNs return 403 for protected
+  endpoints; untrusted certificates fail the handshake even on public endpoints.
 - DFS file reads can fail with too many concurrent requests.
 - PD stats failures return stale data until max TTL expires.
 

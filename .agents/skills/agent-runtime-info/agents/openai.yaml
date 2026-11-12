@@ -1,0 +1,3 @@
+interface:
+  display_name: "Agent Runtime Info"
+  short_description: "Inspect the current model and reasoning effort"

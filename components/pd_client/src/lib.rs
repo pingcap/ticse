@@ -19,6 +19,7 @@ pub use util::{check_regions_boundary, grpc_error_is_unimplemented};
 mod config;
 pub mod errors;
 pub mod keyspace;
+pub mod keyspace_config;
 pub mod pd_control;
 
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
@@ -29,6 +30,7 @@ use dashmap::DashMap;
 use futures::{compat::Future01CompatExt, future::BoxFuture};
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
+    keyspacepb::KeyspaceMeta,
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
@@ -58,6 +60,11 @@ pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
 /// Ordered GC changes. Dropping the stream cancels the subscription.
 pub type GcStatesStream =
     futures::stream::BoxStream<'static, Result<Vec<txn_types::GcStateChange>>>;
+
+/// Keyspace metadata from `WatchKeyspaces`. The first item lists every
+/// keyspace; later items list keyspaces whose metadata changed. Dropping the
+/// stream cancels the subscription.
+pub type KeyspacesStream = futures::stream::BoxStream<'static, Result<Vec<KeyspaceMeta>>>;
 
 #[derive(Default, Clone)]
 pub struct RegionStat {
@@ -351,6 +358,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Watching change of GlobalConfig
     fn watch_global_config(&self) -> Result<ClientSStreamReceiver<WatchGlobalConfigResponse>> {
         unimplemented!();
+    }
+
+    /// Watch keyspace metadata. See [`KeyspacesStream`].
+    fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+        Box::pin(async { Err(Error::Incompatible) })
     }
 
     async fn watch_gc_safepoint_v2(&self) {
