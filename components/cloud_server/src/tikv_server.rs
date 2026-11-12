@@ -40,7 +40,6 @@ use kvengine::{
     KvEngineConfig,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
-    ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
     table::tiny_meta::MetaPacker,
 };
@@ -139,8 +138,6 @@ const MIN_OPEN_FDS: u64 =
 const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
 const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 
-const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
-
 const PD_WORKER_PENDING_CAPACITY: usize = 40960;
 // Keep queue small so fresh region tasks win over buffering stale ones and
 // delayed resolve attempts.
@@ -180,6 +177,7 @@ pub struct CdcCreationContext<'a> {
 /// A complete TiKV server.
 pub struct TikvServer {
     config: TikvConfig,
+    reload_context: Arc<crate::config_reload::ReloadContext>,
     cfg_controller: Option<ConfigController>,
     security_mgr: Arc<SecurityManager>,
     pd_client: Arc<dyn PdClient>,
@@ -232,9 +230,18 @@ impl TikvServer {
 }
 
 impl TikvServer {
-    pub fn new(mut config: TikvConfig) -> TikvServer {
+    pub fn new(config: TikvConfig) -> TikvServer {
+        Self::new_with_overrides(config, crate::setup::CommandLineOverrides::default())
+    }
+
+    /// Starts with already-applied CLI overrides, retaining them for candidate
+    /// resolution. Programmatic callers need not parse process arguments.
+    pub fn new_with_overrides(
+        mut config: TikvConfig,
+        overrides: crate::setup::CommandLineOverrides,
+    ) -> TikvServer {
         let (security_mgr, env, pd, dfs) = Self::prepare(&mut config);
-        Self::setup(config, security_mgr, env, pd, dfs)
+        Self::setup_with_overrides(config, security_mgr, env, pd, dfs, overrides)
     }
 
     #[allow(clippy::type_complexity)]
@@ -292,21 +299,18 @@ impl TikvServer {
         let pd_client =
             TikvServer::connect_to_pd_cluster(config, env.clone(), Arc::clone(&security_mgr));
 
-        config.dfs.override_from_env();
-        config.security.override_from_env();
-
-        // If zstd_compression_level is not set, set it to default value
-        if config.dfs.zstd_compression_level.is_empty() {
-            config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_string();
+        crate::config_reload::apply_environment_overrides(config);
+        let builtin = crate::config_reload::uses_builtin_dfs(config);
+        crate::config_reload::adjust_dfs_config(config);
+        if builtin {
+            info!("disable IA because builtin DFS is used");
         }
 
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn Dfs> = match dfs_conf.backend.to_ascii_lowercase().as_str() {
             "azure" => kvengine::dfs::new_dfs_from_config(dfs_conf.clone()),
             _ => {
-                if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty() {
-                    info!("disable IA because builtin DFS is used");
-                    config.kvengine.ia = IaConfig::disabled();
+                if builtin {
                     let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
                     Arc::new(builtin_dfs)
                 } else if dfs_conf.s3_endpoint == "memory" {
@@ -327,9 +331,32 @@ impl TikvServer {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
     ) -> TikvServer {
+        Self::setup_with_overrides(
+            config,
+            security_mgr,
+            env,
+            pd_client,
+            dfs,
+            crate::setup::CommandLineOverrides::default(),
+        )
+    }
+
+    fn setup_with_overrides(
+        config: TikvConfig,
+        security_mgr: Arc<SecurityManager>,
+        env: Arc<Environment>,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<dyn Dfs>,
+        overrides: crate::setup::CommandLineOverrides,
+    ) -> TikvServer {
+        let mut reload_context =
+            crate::config_reload::ReloadContext::new(&config, security_mgr.config(), overrides);
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
+        if reload_context.config_path.as_os_str().is_empty() {
+            reload_context.config_path = PathBuf::from(&config.cfg_path);
+        }
         report_advertise_addr_probe_failures(&config);
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(
@@ -505,6 +532,7 @@ impl TikvServer {
         info!("created tikv server");
         TikvServer {
             config,
+            reload_context: Arc::new(reload_context),
             cfg_controller: Some(cfg_controller),
             security_mgr,
             pd_client,
@@ -1397,6 +1425,7 @@ impl TikvServer {
                     return;
                 }
             };
+            status_server.set_reload_context(self.reload_context.clone());
             // Start the status server.
             if let Err(e) = status_server.start(self.config.server.status_addr.clone()) {
                 error_unknown!(%e; "failed to bind addr for status service");

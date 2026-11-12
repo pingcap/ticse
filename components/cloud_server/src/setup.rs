@@ -310,7 +310,7 @@ fn write_empty_metrics_for_metrics_checker() {
 /// part of compatibility checks. Registering from those normalized or persisted
 /// configs would let a secondary validation pass overwrite the live
 /// throttling threshold.
-fn configured_memory_usage_throttling_level(
+pub fn configured_memory_usage_throttling_level(
     configured_memory_usage_limit: Option<ReadableSize>,
 ) -> u64 {
     let total_mem_quota = configured_memory_usage_limit
@@ -436,11 +436,10 @@ pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
     // Preserve whether the operator explicitly configured `memory_usage_limit`
     // before validation materializes derived defaults.
     let configured_memory_usage_limit = config.memory_usage_limit;
-    config.compatible_adjust();
-    config.adjust_cpu_limited_worker_counts();
-    if let Err(e) = config.validate() {
+    if let Err(e) = normalize_and_validate_config(config) {
         fatal!("invalid configuration: {}", e);
     }
+    config.server.record_compression_metrics();
     // Initialize the global throttling level exactly once for the live server
     // config. Compatibility validation of `last_tikv.toml` must not mutate this
     // process-wide threshold.
@@ -457,6 +456,17 @@ pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
             fatal!("persist critical config failed: {}", e);
         }
     }
+}
+
+/// Resolves compatibility and resource-dependent defaults without
+/// initialization, persistence, global metric writes, or fatal startup error
+/// handling.
+pub fn normalize_and_validate_config(
+    config: &mut TikvConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    config.compatible_adjust();
+    config.adjust_cpu_limited_worker_counts();
+    config.validate_for_reload()
 }
 
 #[derive(Debug, PartialEq)]
@@ -678,6 +688,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_shared_normalization_does_not_register_memory_threshold() {
+        let _guard = MEMORY_USAGE_THROTTLING_LEVEL_GUARD.lock().unwrap();
+        let before = memory_usage_throttling_level();
+        let (mut config, dir) = TikvConfig::with_tmp().unwrap();
+        config.storage.data_dir = dir.path().join("not-created").display().to_string();
+        normalize_and_validate_config(&mut config).unwrap();
+        assert_eq!(memory_usage_throttling_level(), before);
+        assert!(!dir.path().join("not-created").exists());
+        assert!(!dir.path().join("last_tikv.toml").exists());
+    }
 
     lazy_static! {
         static ref MEMORY_USAGE_THROTTLING_LEVEL_GUARD: Mutex<()> = Mutex::new(());

@@ -478,14 +478,18 @@ impl Config {
 
     /// Validates the configuration and returns an error if it is misconfigured.
     pub fn validate(&mut self) -> Result<()> {
+        self.validate_without_metrics()?;
+        self.record_compression_metrics();
+        Ok(())
+    }
+
+    /// Validates a candidate without publishing process-wide metric values.
+    pub fn validate_without_metrics(&mut self) -> Result<()> {
         box_try!(config::check_addr(&self.addr));
         if !self.advertise_addr.is_empty() {
             box_try!(config::check_addr(&self.advertise_addr));
         } else {
-            info!(
-                "no advertise-addr is specified, falling back to default addr";
-                "addr" => %self.addr
-            );
+            info!("no advertise-addr is specified, falling back to default addr");
             self.advertise_addr = self.addr.clone();
         }
         if box_try!(config::check_addr(&self.advertise_addr)) {
@@ -507,16 +511,12 @@ impl Config {
                     ));
                 }
             } else if !status_addr_unspecified {
-                info!(
-                    "no advertise-status-addr is specified, falling back to status-addr";
-                    "status-addr" => %self.status_addr
-                );
+                info!("no advertise-status-addr is specified, falling back to status-addr");
                 self.advertise_status_addr = self.status_addr.clone();
             } else {
                 info!(
                     "no advertise-status-addr is specified, and we can't falling back to \
-                    status-addr because it is invalid as advertise-status-addr";
-                    "status-addr" => %self.status_addr
+                    status-addr because it is invalid as advertise-status-addr"
                 );
             }
         }
@@ -599,10 +599,13 @@ impl Config {
             self.heavy_load_threshold = 75;
         }
 
+        Ok(())
+    }
+
+    /// Publishes startup compression metrics after candidate validation.
+    pub fn record_compression_metrics(&self) {
         GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type as i64);
         GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.raft_client_grpc_compression_type as i64);
-
-        Ok(())
     }
 
     /// Gets configured grpc compression algorithm.

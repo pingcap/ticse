@@ -380,6 +380,7 @@ pub struct StatusServer {
     addr: Option<SocketAddr>,
     server_config: Arc<VersionTrack<ServerConfig>>,
     cfg_controller: ConfigController,
+    reload_context: Option<Arc<crate::config_reload::ReloadContext>>,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
@@ -433,6 +434,7 @@ impl StatusServer {
             addr: None,
             server_config,
             cfg_controller,
+            reload_context: None,
             router,
             security_config,
             kvengine,
@@ -441,6 +443,17 @@ impl StatusServer {
             pd_client,
             region_info_accessor,
         })
+    }
+
+    /// Retains startup inputs without enabling a reload route.
+    pub fn set_reload_context(&mut self, context: Arc<crate::config_reload::ReloadContext>) {
+        self.reload_context = Some(context);
+    }
+
+    /// Startup resolution evidence, absent for standalone status-server
+    /// callers.
+    pub fn reload_context(&self) -> Option<&crate::config_reload::ReloadContext> {
+        self.reload_context.as_deref()
     }
 
     fn load_raft_state(rf: &RfEngine, peer_id: u64, ver: u64) -> Option<RaftState> {

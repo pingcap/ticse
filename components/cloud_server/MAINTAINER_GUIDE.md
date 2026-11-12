@@ -313,6 +313,11 @@ Important invariant.
 cloud_server uses ConfigController to manage runtime configuration changes.
 It is created during init_config and passed to status server and modules.
 
+Candidate resolution lives in `src/config_reload.rs`: reuse startup parsing,
+overrides, and validation, never `prepare` or `init_config` (which initialize and
+persist). Retain parsed CLI defaults, the pre-environment TLS settings, and the
+pre-validation memory throttling threshold alongside the validated config.
+
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
 - Resource control config manager updates resource controller policy.

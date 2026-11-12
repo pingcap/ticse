@@ -205,6 +205,11 @@ pub struct SecurityManager {
 }
 
 impl SecurityManager {
+    /// Returns the immutable configuration retained by the TLS consumers.
+    pub fn config(&self) -> &SecurityConfig {
+        &self.cfg
+    }
+
     pub fn new(cfg: &SecurityConfig) -> Result<SecurityManager, Box<dyn Error>> {
         Ok(SecurityManager {
             cfg: Arc::new(cfg.clone()),

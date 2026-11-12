@@ -212,7 +212,8 @@ fn main() {
             })
         });
 
-    cloud_server::setup::overwrite_config_with_cmd_args(&mut config, &matches);
+    let overrides = cloud_server::setup::CommandLineOverrides::from_matches(&matches);
+    overrides.apply(&mut config);
     config.logger_compatible_adjust();
 
     if is_config_check {
@@ -233,7 +234,7 @@ fn main() {
         process::exit(0);
     }
 
-    let mut tikv = TikvServer::new(config);
+    let mut tikv = TikvServer::new_with_overrides(config, overrides);
     tikv.run();
     signal_handler::wait_for_signal();
     tikv.stop();
