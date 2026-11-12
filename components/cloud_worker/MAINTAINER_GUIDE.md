@@ -712,6 +712,17 @@ Reasoning:
 - The request body includes a trailing CRC32 checksum.
 - The worker verifies checksum before parsing.
 - Checksum mismatch returns `400`.
+- After CRC verification, txn fields are decoded with checked slices; truncated
+  fields, unsupported operations and descending inner keys return `400`
+  without publishing a file. Sorted keys are required by block prefix encoding.
+- Txn uploads check entry lengths and u16 block/key addresses on insertion, then
+  actual encoded section lengths and u32 file offsets during finalization.
+  A format error aborts the upload without publishing a file. These limits are
+  independent of memory admission; upload payload memory is not charged to the
+  shared limiter.
+  Rejections are counted by endpoint and bounded
+  `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
+  txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 
 --------------------------------------------------------------------------
 ## Native BR (Backup and Restore)

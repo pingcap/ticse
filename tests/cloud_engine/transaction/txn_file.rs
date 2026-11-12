@@ -3087,10 +3087,12 @@ where
     for i in start..end {
         let key = key_fn(i);
         let val = i_to_val(i);
-        txn_chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, &val);
+        txn_chunk_builder
+            .add_entry(InnerKey::from_outer_key(&key), OP_PUT, &val)
+            .unwrap();
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
-            txn_chunk_builder.finish(&mut data_buf);
+            txn_chunk_builder.finish(&mut data_buf).unwrap();
             txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
             let opts = dfs::Options::default().with_type(FileType::TxnChunk);
             dfs.get_runtime()
