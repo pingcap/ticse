@@ -1011,7 +1011,7 @@ pub mod tests {
         if shrink_only {
             shared_locks.set_shrink_only();
         }
-        let mut data = WriteData::from_modifies(vec![Modify::Put(
+        let mut data = WriteData::from_modifies(vec![Modify::PutUnversioned(
             engine_traits::CF_LOCK,
             Key::from_raw(key),
             shared_locks.to_bytes(),

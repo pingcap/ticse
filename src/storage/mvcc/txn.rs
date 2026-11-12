@@ -165,7 +165,7 @@ impl MvccTxn {
     }
 
     pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock) {
-        let write = Modify::Put(CF_LOCK, key, lock.to_bytes());
+        let write = Modify::PutUnversioned(CF_LOCK, key, lock.to_bytes());
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -222,7 +222,7 @@ impl MvccTxn {
     }
 
     fn put_serialized_lock(&mut self, key: Key, value: Vec<u8>) {
-        let write = Modify::Put(CF_LOCK, key, value);
+        let write = Modify::PutUnversioned(CF_LOCK, key, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -258,7 +258,7 @@ impl MvccTxn {
         commit_ts: TimeStamp,
     ) -> Option<ReleasedLock> {
         let released = ReleasedLock::new(self.start_ts, commit_ts, key.clone(), pessimistic);
-        let write = Modify::Delete(CF_LOCK, key);
+        let write = Modify::DeleteUnversioned(CF_LOCK, key);
         self.write_size += write.size();
         self.modifies.push(write);
         Some(released)
@@ -355,10 +355,10 @@ impl MvccTxn {
     pub fn get_pending_lock_bytes(&self, key: &Key) -> Option<Option<&[u8]>> {
         for modify in self.modifies.iter().rev() {
             match modify {
-                Modify::Put(cf, k, v) if *cf == CF_LOCK && k == key => {
+                Modify::PutUnversioned(cf, k, v) if *cf == CF_LOCK && k == key => {
                     return Some(Some(v.as_slice()));
                 }
-                Modify::Delete(cf, k) if *cf == CF_LOCK && k == key => {
+                Modify::DeleteUnversioned(cf, k) if *cf == CF_LOCK && k == key => {
                     return Some(None);
                 }
                 _ => {}

@@ -215,9 +215,9 @@ struct CmdTimer {
 fn can_move_to_in_memory_pessimistic_lock_table(to_be_write: &WriteData) -> bool {
     // The in-memory lock table stores `PessimisticLock` structs only. Shared
     // pessimistic lock acquisition goes through `MvccTxn::put_shared_locks`,
-    // which emits `Modify::Put(CF_LOCK, ..., SharedLocks::to_bytes())`. Reject
-    // those modifies here so shared locks always fall back to raft proposal and
-    // are persisted by every peer.
+    // which emits `Modify::PutUnversioned(CF_LOCK, ..., SharedLocks::to_bytes())`.
+    // Reject those modifies here so shared locks always fall back to raft
+    // proposal and are persisted by every peer.
     to_be_write
         .modifies
         .iter()
@@ -2045,7 +2045,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         .modifies
                         .iter()
                         .filter_map(|write| match write {
-                            Modify::Put(cf, key, ..) | Modify::Delete(cf, key)
+                            Modify::PutUnversioned(cf, key, ..) | Modify::DeleteUnversioned(cf, key)
                                 if *cf == CF_LOCK =>
                             {
                                 locks.get_mut(key).map(|(_, deleted)| {
@@ -4096,7 +4096,7 @@ mod tests {
         assert!(can_move_to_in_memory_pessimistic_lock_table(&write_data));
 
         let write_data = WriteData::new(
-            vec![Modify::Put(CF_LOCK, key, vec![b'H'])],
+            vec![Modify::PutUnversioned(CF_LOCK, key, vec![b'H'])],
             txn_types::TxnExtra::default(),
             None,
         );

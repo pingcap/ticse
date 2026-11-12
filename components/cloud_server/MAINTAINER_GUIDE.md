@@ -543,8 +543,9 @@ It bridges storage requests to rfstore via Raft commands.
 ### Purpose
 - Convert Storage write and read calls into Raft commands. MVCC modifications
   carry an unversioned `Key` and a separate timestamp (`PutVersion` / `DeleteVersion`);
-  custom logs and BTreeEngine consume these directly. Timestamp suffixes belong
-  to generic Raft requests and the legacy generic test-engine read/write adapters.
+  locks and ordinary KV use `PutUnversioned` / `DeleteUnversioned`. All point
+  modifications reject timestamp suffixes. Generic Raft request conversion owns
+  timestamp encoding/decoding; BTreeEngine writes never infer versions from keys.
 - Provide async write and snapshot APIs for Storage.
 - Track write progress and provide proposed and committed events.
 

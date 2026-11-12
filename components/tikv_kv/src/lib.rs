@@ -37,7 +37,7 @@ use std::{
 
 use collections::HashMap;
 use concurrency_manager::TrackedBackupTs;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CfName, IterOptions, ReadOptions};
+use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions, ReadOptions};
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::{compat::Future01CompatExt, prelude::*};
 use into_other::IntoOther;
@@ -52,7 +52,12 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use raftstore::store::{PessimisticLockPair, TxnExt};
 use thiserror::Error;
-use tikv_util::{deadline::Deadline, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{
+    codec::{bytes::encoded_bytes_len, number::U64_SIZE},
+    deadline::Deadline,
+    time::ThreadReadId,
+    timer::GLOBAL_TIMER_HANDLE,
+};
 pub use tracker::TrackerToken;
 use tracker::with_tls_tracker;
 use txn_types::{Key, PessimisticLock, ReqType, TimeStamp, TxnExtra, Value};
@@ -116,8 +121,12 @@ pub type Result<T> = result::Result<T, Error>;
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Modify {
-    Delete(CfName, Key),
-    Put(CfName, Key, Value),
+    /// Deletes an unversioned entry, such as a lock or ordinary KV pair.
+    /// The key must not contain a timestamp suffix.
+    DeleteUnversioned(CfName, Key),
+    /// Writes an unversioned entry, such as a lock or ordinary KV pair.
+    /// The key must not contain a timestamp suffix.
+    PutUnversioned(CfName, Key, Value),
     /// Deletes exactly one MVCC version. The key has no timestamp suffix.
     DeleteVersion(CfName, Key, TimeStamp),
     /// Writes one MVCC version. The key has no timestamp suffix.
@@ -130,16 +139,16 @@ pub enum Modify {
 impl Modify {
     pub fn size(&self) -> usize {
         let cf = match self {
-            Modify::Delete(cf, _) | Modify::DeleteVersion(cf, ..) => cf,
-            Modify::Put(cf, ..) | Modify::PutVersion(cf, ..) => cf,
+            Modify::DeleteUnversioned(cf, _) | Modify::DeleteVersion(cf, ..) => cf,
+            Modify::PutUnversioned(cf, ..) | Modify::PutVersion(cf, ..) => cf,
             Modify::PessimisticLock(..) => &CF_LOCK,
             Modify::DeleteRange(..) => unreachable!(),
         };
         let cf_size = if cf == &CF_DEFAULT { 0 } else { cf.len() };
 
         match self {
-            Modify::Delete(_, k) => cf_size + k.as_encoded().len(),
-            Modify::Put(_, k, v) => cf_size + k.as_encoded().len() + v.len(),
+            Modify::DeleteUnversioned(_, k) => cf_size + k.as_encoded().len(),
+            Modify::PutUnversioned(_, k, v) => cf_size + k.as_encoded().len() + v.len(),
             Modify::DeleteVersion(_, k, _) => cf_size + k.as_encoded().len() + 8,
             Modify::PutVersion(_, k, _, v) => cf_size + k.as_encoded().len() + 8 + v.len(),
             Modify::PessimisticLock(k, _) => cf_size + k.as_encoded().len(), // FIXME: inaccurate
@@ -147,45 +156,77 @@ impl Modify {
         }
     }
 
-    /// Returns the key as supplied by the caller, without a timestamp suffix
-    /// for versioned modifications.
+    /// Returns the unversioned key supplied by the caller.
     pub fn key(&self) -> &Key {
         match self {
-            Modify::Delete(_, ref k) | Modify::DeleteVersion(_, ref k, _) => k,
-            Modify::Put(_, ref k, _) | Modify::PutVersion(_, ref k, ..) => k,
+            Modify::DeleteUnversioned(_, ref k) | Modify::DeleteVersion(_, ref k, _) => k,
+            Modify::PutUnversioned(_, ref k, _) | Modify::PutVersion(_, ref k, ..) => k,
             Modify::PessimisticLock(ref k, _) => k,
             Modify::DeleteRange(..) => unreachable!(),
         }
     }
 
-    /// Adapts logical MVCC writes to generic Raft requests with encoded keys.
-    /// Cloud custom logs and BTreeEngine consume versions directly.
-    fn into_encoded_modify(self) -> Self {
-        match self {
-            Modify::DeleteVersion(cf, key, ts) => Modify::Delete(cf, key.append_ts(ts)),
-            Modify::PutVersion(cf, key, ts, value) => Modify::Put(cf, key.append_ts(ts), value),
-            modify => modify,
+    /// Checks the key representation before encoding or applying a
+    /// modification.
+    ///
+    /// Panics if a point operation carries an encoded timestamp suffix.
+    /// Versions must use the explicit timestamp field; range bounds retain
+    /// wire ordering.
+    pub fn assert_valid(&self) {
+        if matches!(self, Modify::DeleteRange(..)) {
+            return;
         }
+        let encoded = self.key().as_encoded();
+        assert!(
+            encoded.len() != U64_SIZE && encoded_bytes_len(encoded, false) == encoded.len(),
+            "Modify keys must not contain timestamp suffixes; use an explicit version timestamp"
+        );
     }
+}
+
+/// Recognizes timestamp suffixes only at legacy request and read boundaries.
+/// Default CF also supports ordinary KV entries without a timestamp suffix.
+fn legacy_version(cf: CfName, key: &Key) -> Option<(&[u8], TimeStamp)> {
+    if cf != CF_DEFAULT && cf != CF_WRITE {
+        return None;
+    }
+    let encoded = key.as_encoded();
+    // An empty encoded prefix is also a valid Key, so its versioned wire
+    // representation consists solely of the timestamp.
+    if encoded.len() != U64_SIZE && encoded.len() != encoded_bytes_len(encoded, false) + U64_SIZE {
+        return None;
+    }
+    Key::split_on_ts_for(encoded).ok()
 }
 
 impl From<Modify> for raft_cmdpb::Request {
     fn from(m: Modify) -> raft_cmdpb::Request {
+        m.assert_valid();
         let mut req = raft_cmdpb::Request::default();
-        match m.into_encoded_modify() {
-            Modify::Delete(cf, k) => {
+        match m {
+            Modify::DeleteUnversioned(..) | Modify::DeleteVersion(..) => {
+                let (cf, key) = match m {
+                    Modify::DeleteUnversioned(cf, key) => (cf, key),
+                    Modify::DeleteVersion(cf, key, ts) => (cf, key.append_ts(ts)),
+                    _ => unreachable!(),
+                };
                 let mut delete = raft_cmdpb::DeleteRequest::default();
-                delete.set_key(k.into_encoded());
+                delete.set_key(key.into_encoded());
                 if cf != CF_DEFAULT {
                     delete.set_cf(cf.to_string());
                 }
                 req.set_cmd_type(raft_cmdpb::CmdType::Delete);
                 req.set_delete(delete);
             }
-            Modify::Put(cf, k, v) => {
+            Modify::PutUnversioned(..) | Modify::PutVersion(..) => {
+                let (cf, key, value) = match m {
+                    Modify::PutUnversioned(cf, key, value) => (cf, key, value),
+                    Modify::PutVersion(cf, key, ts, value) => (cf, key.append_ts(ts), value),
+                    _ => unreachable!(),
+                };
                 let mut put = raft_cmdpb::PutRequest::default();
-                put.set_key(k.into_encoded());
-                put.set_value(v);
+                put.set_key(key.into_encoded());
+                put.set_value(value);
                 if cf != CF_DEFAULT {
                     put.set_cf(cf.to_string());
                 }
@@ -201,7 +242,6 @@ impl From<Modify> for raft_cmdpb::Request {
                 req.set_cmd_type(raft_cmdpb::CmdType::Put);
                 req.set_put(put);
             }
-            Modify::DeleteVersion(..) | Modify::PutVersion(..) => unreachable!(),
             Modify::DeleteRange(cf, start_key, end_key, notify_only) => {
                 let mut delete_range = raft_cmdpb::DeleteRangeRequest::default();
                 delete_range.set_cf(cf.to_string());
@@ -216,8 +256,9 @@ impl From<Modify> for raft_cmdpb::Request {
     }
 }
 
-// For test purpose only. It converts raft requests back into the generic
-// in-memory engine's modifications.
+// For test purpose only. Decode legacy timestamp suffixes here so the
+// in-memory engine receives only explicitly versioned or unversioned
+// operations.
 impl From<raft_cmdpb::Request> for Modify {
     fn from(mut req: raft_cmdpb::Request) -> Modify {
         let name_to_cf = |name: &str| -> Option<CfName> {
@@ -225,21 +266,25 @@ impl From<raft_cmdpb::Request> for Modify {
                 .or_else(|| TEST_ENGINE_CFS.iter().copied().find(|c| name == *c))
         };
 
-        match req.get_cmd_type() {
+        let modify = match req.get_cmd_type() {
             raft_cmdpb::CmdType::Delete => {
                 let delete = req.mut_delete();
-                Modify::Delete(
-                    name_to_cf(delete.get_cf()).unwrap(),
-                    Key::from_encoded(delete.take_key()),
-                )
+                let cf = name_to_cf(delete.get_cf()).unwrap();
+                let key = Key::from_encoded(delete.take_key());
+                match legacy_version(cf, &key) {
+                    Some((_, ts)) => Modify::DeleteVersion(cf, key.truncate_ts().unwrap(), ts),
+                    None => Modify::DeleteUnversioned(cf, key),
+                }
             }
             raft_cmdpb::CmdType::Put => {
                 let put = req.mut_put();
-                Modify::Put(
-                    name_to_cf(put.get_cf()).unwrap(),
-                    Key::from_encoded(put.take_key()),
-                    put.take_value(),
-                )
+                let cf = name_to_cf(put.get_cf()).unwrap();
+                let key = Key::from_encoded(put.take_key());
+                let value = put.take_value();
+                match legacy_version(cf, &key) {
+                    Some((_, ts)) => Modify::PutVersion(cf, key.truncate_ts().unwrap(), ts, value),
+                    None => Modify::PutUnversioned(cf, key, value),
+                }
             }
             raft_cmdpb::CmdType::DeleteRange => {
                 let delete_range = req.mut_delete_range();
@@ -253,7 +298,9 @@ impl From<raft_cmdpb::Request> for Modify {
             _ => {
                 unimplemented!()
             }
-        }
+        };
+        modify.assert_valid();
+        modify
     }
 }
 
@@ -496,7 +543,7 @@ pub trait Engine: Send + Clone + 'static {
     fn put_cf(&self, ctx: &Context, cf: CfName, key: Key, value: Value) -> Result<()> {
         self.write(
             ctx,
-            WriteData::from_modifies(vec![Modify::Put(cf, key, value)]),
+            WriteData::from_modifies(vec![Modify::PutUnversioned(cf, key, value)]),
         )
     }
 
@@ -505,7 +552,10 @@ pub trait Engine: Send + Clone + 'static {
     }
 
     fn delete_cf(&self, ctx: &Context, cf: CfName, key: Key) -> Result<()> {
-        self.write(ctx, WriteData::from_modifies(vec![Modify::Delete(cf, key)]))
+        self.write(
+            ctx,
+            WriteData::from_modifies(vec![Modify::DeleteUnversioned(cf, key)]),
+        )
     }
 
     // Some engines have a `TxnExtraScheduler`. This method is to send the extra
@@ -943,8 +993,8 @@ pub mod tests {
             .write(
                 &Context::default(),
                 WriteData::from_modifies(vec![
-                    Modify::Put(CF_DEFAULT, Key::from_raw(b"x"), b"1".to_vec()),
-                    Modify::Put(CF_DEFAULT, Key::from_raw(b"y"), b"2".to_vec()),
+                    Modify::PutUnversioned(CF_DEFAULT, Key::from_raw(b"x"), b"1".to_vec()),
+                    Modify::PutUnversioned(CF_DEFAULT, Key::from_raw(b"y"), b"2".to_vec()),
                 ]),
             )
             .unwrap();
@@ -955,8 +1005,8 @@ pub mod tests {
             .write(
                 &Context::default(),
                 WriteData::from_modifies(vec![
-                    Modify::Delete(CF_DEFAULT, Key::from_raw(b"x")),
-                    Modify::Delete(CF_DEFAULT, Key::from_raw(b"y")),
+                    Modify::DeleteUnversioned(CF_DEFAULT, Key::from_raw(b"x")),
+                    Modify::DeleteUnversioned(CF_DEFAULT, Key::from_raw(b"y")),
                 ]),
             )
             .unwrap();
@@ -1310,33 +1360,81 @@ mod unit_tests {
 
     #[test]
     fn test_versioned_modifies_preserve_request_encoding_and_size() {
-        for raw_key in [b"".as_slice(), b"k\0", b"12345678", b"x\0\0\x01key"] {
+        for key in [
+            Key::from_encoded(vec![]),
+            Key::from_raw(b""),
+            Key::from_raw(b"k\0"),
+            Key::from_raw(b"12345678"),
+            Key::from_raw(b"x\0\0\x01key"),
+        ] {
             for ts in [TimeStamp::zero(), 42.into(), TimeStamp::max()] {
                 for cf in [CF_DEFAULT, CF_WRITE] {
-                    let key = Key::from_raw(raw_key);
-                    // This is a wire-format boundary test: retain the old encoded
-                    // representation as the compatibility oracle.
-                    let encoded_key = key.clone().append_ts(ts);
+                    // Build legacy wire bytes directly: internally, there must
+                    // be only one representation of a versioned modification.
+                    let encoded_key = key.clone().append_ts(ts).into_encoded();
                     let value = b"value".to_vec();
-                    let pairs = [
+                    let wire_cf = if cf == CF_DEFAULT { "" } else { cf };
+                    let mut put = raft_cmdpb::PutRequest::default();
+                    put.set_cf(wire_cf.to_owned());
+                    put.set_key(encoded_key.clone());
+                    put.set_value(value.clone());
+                    let mut put_req = raft_cmdpb::Request::default();
+                    put_req.set_cmd_type(raft_cmdpb::CmdType::Put);
+                    put_req.set_put(put);
+                    let mut delete = raft_cmdpb::DeleteRequest::default();
+                    delete.set_cf(wire_cf.to_owned());
+                    delete.set_key(encoded_key.clone());
+                    let mut delete_req = raft_cmdpb::Request::default();
+                    delete_req.set_cmd_type(raft_cmdpb::CmdType::Delete);
+                    delete_req.set_delete(delete);
+
+                    for (modify, request, value_len) in [
                         (
                             Modify::PutVersion(cf, key.clone(), ts, value.clone()),
-                            Modify::Put(cf, encoded_key.clone(), value),
+                            put_req,
+                            value.len(),
                         ),
-                        (
-                            Modify::DeleteVersion(cf, key.clone(), ts),
-                            Modify::Delete(cf, encoded_key),
-                        ),
-                    ];
-                    for (versioned, encoded) in pairs {
-                        assert_eq!(versioned.key(), &key);
-                        assert_eq!(versioned.size(), encoded.size());
-                        let request = raft_cmdpb::Request::from(versioned);
-                        assert_eq!(request, raft_cmdpb::Request::from(encoded.clone()));
-                        // Generic requests are decoded into the legacy test-engine
-                        // representation; raw default-CF keys must stay untouched.
-                        assert_eq!(Modify::from(request), encoded);
+                        (Modify::DeleteVersion(cf, key.clone(), ts), delete_req, 0),
+                    ] {
+                        assert_eq!(modify.key(), &key);
+                        assert_eq!(modify.size(), wire_cf.len() + encoded_key.len() + value_len);
+                        assert_eq!(raft_cmdpb::Request::from(modify.clone()), request);
+                        assert_eq!(Modify::from(request), modify);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_unversioned_requests_preserve_binary_keys() {
+        for cf in [CF_DEFAULT, CF_WRITE, CF_LOCK] {
+            for raw in [b"".as_slice(), b"k\0", b"12345678", b"x\0\0\x01key"] {
+                let key = Key::from_raw(raw);
+                for modify in [
+                    Modify::PutUnversioned(cf, key.clone(), b"value".to_vec()),
+                    Modify::DeleteUnversioned(cf, key.clone()),
+                ] {
+                    let request = raft_cmdpb::Request::from(modify.clone());
+                    assert_eq!(Modify::from(request), modify);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_point_requests_reject_timestamp_suffixes() {
+        for cf in [CF_DEFAULT, CF_WRITE, CF_LOCK] {
+            for key in [Key::from_raw(b"key"), Key::from_encoded(vec![])] {
+                let encoded = key.append_ts(42.into());
+                for modify in [
+                    Modify::PutUnversioned(cf, encoded.clone(), vec![]),
+                    Modify::DeleteUnversioned(cf, encoded.clone()),
+                    Modify::PutVersion(cf, encoded.clone(), 43.into(), vec![]),
+                    Modify::DeleteVersion(cf, encoded.clone(), 43.into()),
+                ] {
+                    std::panic::catch_unwind(|| raft_cmdpb::Request::from(modify))
+                        .expect_err("timestamped Modify key must be rejected");
                 }
             }
         }
@@ -1345,8 +1443,8 @@ mod unit_tests {
     #[test]
     fn test_modifies_to_requests() {
         let modifies = vec![
-            Modify::Delete(CF_DEFAULT, Key::from_encoded_slice(b"k-del")),
-            Modify::Put(
+            Modify::DeleteUnversioned(CF_DEFAULT, Key::from_encoded_slice(b"k-del")),
+            Modify::PutUnversioned(
                 CF_WRITE,
                 Key::from_encoded_slice(b"k-put"),
                 b"v-put".to_vec(),
@@ -1442,7 +1540,7 @@ mod unit_tests {
             .into_iter()
             .map(|m| match m {
                 Modify::PessimisticLock(k, lock) => {
-                    Modify::Put(CF_LOCK, k, lock.into_lock().to_bytes())
+                    Modify::PutUnversioned(CF_LOCK, k, lock.into_lock().to_bytes())
                 }
                 _ => m,
             })

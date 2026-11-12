@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(result.to_be_write.extra.req_type, ReqType::ResolveLock);
         assert!(matches!(
             result.to_be_write.modifies.first(),
-            Some(Modify::Delete(cf, modify_key))
+            Some(Modify::DeleteUnversioned(cf, modify_key))
                 if *cf == CF_LOCK && modify_key == &Key::from_raw(key)
         ));
     }
@@ -269,11 +269,11 @@ mod tests {
         fixture::assert_put_write(&result.to_be_write.modifies[0], k1, 20);
         assert!(matches!(
             result.to_be_write.modifies.get(1),
-            Some(Modify::Delete(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k1)
+            Some(Modify::DeleteUnversioned(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k1)
         ));
         assert!(matches!(
             result.to_be_write.modifies.get(2),
-            Some(Modify::Delete(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k2)
+            Some(Modify::DeleteUnversioned(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k2)
         ));
     }
 }

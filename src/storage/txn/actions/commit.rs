@@ -348,7 +348,7 @@ pub mod tests {
             }
             shared_locks.insert_lock(lock).unwrap();
         }
-        let mut data = WriteData::from_modifies(vec![Modify::Put(
+        let mut data = WriteData::from_modifies(vec![Modify::PutUnversioned(
             engine_traits::CF_LOCK,
             Key::from_raw(key),
             shared_locks.to_bytes(),

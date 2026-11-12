@@ -21,7 +21,6 @@ use collections::HashMap;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions, ReadOptions};
 use futures::{Future, Stream, stream};
 use kvproto::kvrpcpb::{ApiVersion, Context};
-use tikv_util::codec::{bytes::encoded_bytes_len, number::U64_SIZE};
 #[cfg(any(test, feature = "testexport"))]
 use txn_types::LockType;
 use txn_types::{Key, TimeStamp, Value, WriteRef, WriteType};
@@ -30,6 +29,7 @@ use super::SnapContext;
 use crate::{
     DummySnapshotExt, Engine, Error as EngineError, ErrorInner as EngineErrorInner, Iterator,
     Modify, OnAppliedCb, Result as EngineResult, Snapshot, TrackerToken, WriteData, WriteEvent,
+    legacy_version,
 };
 
 type Tree = BTreeMap<Key, Value>;
@@ -91,37 +91,6 @@ impl CfContents {
             });
             !versions.is_empty()
         });
-    }
-}
-
-/// Recognizes a legacy timestamp suffix after the memcomparable key. Default
-/// CF also accepts ordinary KV entries, whose keys have no trailing timestamp.
-fn legacy_version(cf: CfName, key: &Key) -> Option<(&[u8], TimeStamp)> {
-    if cf != CF_DEFAULT && cf != CF_WRITE {
-        return None;
-    }
-    let encoded = key.as_encoded();
-    // Key also permits an empty encoded prefix, whose versioned form consists
-    // solely of the timestamp bytes.
-    if encoded.len() != U64_SIZE && encoded.len() != encoded_bytes_len(encoded, false) + U64_SIZE {
-        return None;
-    }
-    Key::split_on_ts_for(encoded).ok()
-}
-
-fn decode_legacy_modify(modify: Modify) -> Modify {
-    match modify {
-        Modify::Put(cf, key, value) => match legacy_version(cf, &key) {
-            Some((prefix, ts)) => {
-                Modify::PutVersion(cf, Key::from_encoded_slice(prefix), ts, value)
-            }
-            None => Modify::Put(cf, key, value),
-        },
-        Modify::Delete(cf, key) => match legacy_version(cf, &key) {
-            Some((prefix, ts)) => Modify::DeleteVersion(cf, Key::from_encoded_slice(prefix), ts),
-            None => Modify::Delete(cf, key),
-        },
-        modify => modify,
     }
 }
 
@@ -575,6 +544,10 @@ impl BTreeEngineSnapshot {
 }
 
 fn write_modifies(engine: &BTreeEngine, modifies: Vec<Modify>) -> EngineResult<()> {
+    // Validate the entire batch before locking or mutating any CF.
+    for modify in &modifies {
+        modify.assert_valid();
+    }
     // Acquire every CF in a stable order before applying anything. Readers can
     // therefore observe either the old batch or the new batch, never a partial
     // cross-CF write.
@@ -593,11 +566,11 @@ fn write_modifies(engine: &BTreeEngine, modifies: Vec<Modify>) -> EngineResult<(
     };
 
     for modify in modifies {
-        match decode_legacy_modify(modify) {
-            Modify::Delete(cf, k) => {
+        match modify {
+            Modify::DeleteUnversioned(cf, k) => {
                 Arc::make_mut(&mut trees[cf_index(cf)].data).remove(&k);
             }
-            Modify::Put(cf, k, v) => {
+            Modify::PutUnversioned(cf, k, v) => {
                 Arc::make_mut(&mut trees[cf_index(cf)].data).insert(k, v);
             }
             Modify::DeleteVersion(cf, key, ts) => {
@@ -838,6 +811,39 @@ pub mod tests {
     }
 
     #[test]
+    fn test_invalid_modification_rejects_entire_batch() {
+        let mut engine = BTreeEngine::default();
+        let key = Key::from_raw(b"key");
+        let valid = Modify::PutUnversioned(CF_DEFAULT, key.clone(), b"value".to_vec());
+        for cf in [CF_DEFAULT, CF_WRITE, CF_LOCK] {
+            let encoded = key.clone().append_ts(42.into());
+            for invalid in [
+                Modify::PutUnversioned(cf, encoded.clone(), vec![]),
+                Modify::DeleteUnversioned(cf, encoded.clone()),
+            ] {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    write_modifies(&engine, vec![valid.clone(), invalid]).unwrap();
+                }));
+                result.expect_err("timestamped Modify key must reject the batch");
+                // Validation must run before any write or acquisition of CF
+                // locks, so a rejected batch neither mutates nor poisons them.
+                let snapshot = engine.snapshot(Default::default()).unwrap();
+                assert!(snapshot.get(&key).unwrap().is_none());
+                assert!(snapshot.get_version(cf, &key, 42.into()).is_none());
+            }
+        }
+        write_modifies(&engine, vec![valid]).unwrap();
+        assert_eq!(
+            engine
+                .snapshot(Default::default())
+                .unwrap()
+                .get(&key)
+                .unwrap(),
+            Some(b"value".to_vec())
+        );
+    }
+
+    #[test]
     fn test_mixed_versioned_and_legacy_writes_preserve_old_snapshots() {
         // The generic request adapter represents callers still using encoded keys.
         let legacy = |modify| Modify::from(kvproto::raft_cmdpb::Request::from(modify));
@@ -849,7 +855,7 @@ pub mod tests {
                 vec![
                     legacy(versioned_put(raw_key, 20, b"old")),
                     versioned_put(raw_key, 40, b"new"),
-                    Modify::Put(CF_DEFAULT, key.clone(), b"raw-old".to_vec()),
+                    Modify::PutUnversioned(CF_DEFAULT, key.clone(), b"raw-old".to_vec()),
                 ],
             )
             .unwrap();
@@ -862,7 +868,7 @@ pub mod tests {
                 vec![
                     versioned_put(raw_key, 20, b"updated"),
                     legacy(Modify::DeleteVersion(CF_WRITE, key.clone(), 40.into())),
-                    Modify::Put(CF_DEFAULT, key.clone(), b"raw-new".to_vec()),
+                    Modify::PutUnversioned(CF_DEFAULT, key.clone(), b"raw-new".to_vec()),
                 ],
             )
             .unwrap();
@@ -1014,7 +1020,7 @@ pub mod tests {
         let mut engine = BTreeEngine::default();
         let raw_keys = [b"a".as_slice(), b"b", b"b\0", b"c"];
         for raw_key in raw_keys {
-            let mut modifies = vec![Modify::Put(
+            let mut modifies = vec![Modify::PutUnversioned(
                 CF_WRITE,
                 Key::from_raw(raw_key),
                 b"generic".to_vec(),
