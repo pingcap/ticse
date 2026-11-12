@@ -105,6 +105,10 @@ impl TestEnv {
         });
         cluster.wait_region_replicated(&[], 1);
         let mut client = cluster.new_client();
+        // Replication only checks shard creation. Finish a write before CDC
+        // registration or installing hooks, so bootstrap apply cannot hit a
+        // hook intended for the transaction under test.
+        client.put_kv(0..1, i_to_key, i_to_val);
         let region_id = client.get_region_id(&i_to_key(0));
         Self {
             cluster,
