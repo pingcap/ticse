@@ -107,6 +107,11 @@ Key target → script mappings:
 - `unit-test.yml` — `make test-cloud-engine`
 - `integrations.yml` — `make test-cloud-engine-integration`
 - `random-test.yml` — `cargo nextest` directly (no scripts/ wrapper)
+- `flaky-case-runs.yml` — trusted `workflow_run` collector that reads UT/IT JUnit
+  artifacts via `scripts/flaky-governance/report_case_runs.py` and publishes the
+  shared `test-case-run-report` event. Endpoint/credential provisioning is an
+  explicit opt-in; see `scripts/flaky-governance/README.md` for rollout and
+  append-only delivery limitations. It does not change issue governance.
 - `coverage.yml` — `make coverage-report`, then direct invocations of:
   - `scripts/coverage/prepare_run.sh`
   - `scripts/coverage/check_duplicate.sh`

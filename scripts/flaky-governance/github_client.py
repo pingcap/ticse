@@ -165,6 +165,11 @@ class GitHubClient:
     def run(self, run_id: int) -> WorkflowRun:
         return _workflow_run(self._call_json("repos/%s/actions/runs/%s" % (self.repository, run_id)))
 
+    def run_attempt(self, run_id: int, attempt: int) -> Tuple[WorkflowRun, Optional[str]]:
+        """Return attempt metadata and its conclusion, absent from WorkflowRun."""
+        item = _mapping(self._call_json("repos/%s/actions/runs/%s/attempts/%s" % (self.repository, run_id, attempt)))
+        return _workflow_run(item), _string(item.get("conclusion"))
+
     def attempt_started_at(self, run_id: int, attempt: int) -> str:
         item = _mapping(self._call_json("repos/%s/actions/runs/%s/attempts/%s" % (self.repository, run_id, attempt)))
         return _required_string(item.get("run_started_at"))
