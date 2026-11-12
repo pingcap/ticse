@@ -547,6 +547,7 @@ async fn execute_remote_coprocessor_batch_item(
         None,
         remaining,
         ctx.config.cop_max_resp_size.0,
+        ctx.config.coprocessor_memory_tracking_enabled,
         snap,
     )
     .await;

@@ -582,6 +582,8 @@ pub struct Endpoint<E: Engine> {
     status_addr: String,
 
     storage_runtime_config: StorageRuntimeConfig,
+
+    request_memory_tracking_enabled: bool,
 }
 
 /// The result of parsing a Coprocessor request.
@@ -789,8 +791,12 @@ impl<E: Engine> Endpoint<E> {
         resource_tag_factory: ResourceTagFactory,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
+        tidb_query_datatype::codec::batch::set_copr_memory_tracking_enabled(
+            cfg.coprocessor_memory_tracking_enabled,
+        );
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
+        register_coprocessor_tracked_memory_metrics();
         let status_addr = if cfg.advertise_status_addr.is_empty() {
             cfg.status_addr.clone()
         } else {
@@ -818,6 +824,7 @@ impl<E: Engine> Endpoint<E> {
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
             storage_runtime_config: StorageRuntimeConfig::default(),
+            request_memory_tracking_enabled: cfg.coprocessor_memory_tracking_enabled,
         }
     }
 
@@ -953,6 +960,7 @@ impl<E: Engine> Endpoint<E> {
         // settings when the corresponding read operation starts.
         let storage_runtime_config = self.storage_runtime_config.clone();
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
+        let request_memory_tracking_enabled = self.request_memory_tracking_enabled;
         let has_remote_worker = self
             .remote_ctx
             .as_ref()
@@ -971,6 +979,10 @@ impl<E: Engine> Endpoint<E> {
             req.take_ranges().to_vec(),
             req.get_start_ts(),
         );
+        let _input_memory_charge =
+            tidb_query_datatype::codec::batch::copr_memory_tracking_enabled().then(|| {
+                tidb_query_datatype::codec::batch::COPR_INPUT_MEMORY.charge(data.capacity() as u64)
+            });
         let cache_match_version = if req.get_is_cache_enabled() {
             Some(req.get_cache_if_match_version())
         } else {
@@ -1086,6 +1098,7 @@ impl<E: Engine> Endpoint<E> {
                     let local_paging_size_bytes = paging_size_bytes;
                     let local_is_cache_enabled = req.get_is_cache_enabled();
                     let local_batch_row_limit = batch_row_limit;
+                    let local_request_memory_tracking_enabled = request_memory_tracking_enabled;
                     let local_start_ts = start_ts;
                     let local_builder = move || {
                         let data_version = snap.ext().get_data_version();
@@ -1118,6 +1131,8 @@ impl<E: Engine> Endpoint<E> {
                             local_max_resp_size,
                             read_reschedule_options.range_scan(),
                         )
+                        .keyspace_id(local_req_ctx.context.get_keyspace_id())
+                        .request_memory_tracking_enabled(local_request_memory_tracking_enabled)
                         .data_version(data_version)
                         .build::<F>()
                     };
@@ -2088,6 +2103,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
+    request_memory_tracking_enabled: bool,
     snap: S,
 ) -> Result<RemoteCopResult> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
@@ -2100,6 +2116,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
                 peer,
                 max_handle_duration,
                 max_resp_size,
+                request_memory_tracking_enabled,
                 snap,
             )?;
             handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, false)
@@ -2128,6 +2145,7 @@ pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
+    request_memory_tracking_enabled: bool,
     snap: S,
 ) -> Result<RemoteCopBatchOutput> {
     // Guards the per-item TLS tracker contract in the doc comment.
@@ -2141,6 +2159,7 @@ pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot
                 peer,
                 max_handle_duration,
                 max_resp_size,
+                request_memory_tracking_enabled,
                 snap,
             )?;
             handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, true)
@@ -2157,6 +2176,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
+    request_memory_tracking_enabled: bool,
     snap: S,
 ) -> Result<(Box<dyn RequestHandler>, RemoteCopRequestKind)> {
     let (context, data, ranges, mut start_ts) = (
@@ -2248,6 +2268,8 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
                 max_resp_size,
                 ReadRescheduleOptions::default().range_scan(),
             )
+            .keyspace_id(req_ctx.context.get_keyspace_id())
+            .request_memory_tracking_enabled(request_memory_tracking_enabled)
             .build::<F>()?
         }
         REQ_TYPE_DB9_DAG => {
@@ -4002,6 +4024,7 @@ mod tests {
             None,
             Duration::from_secs(60),
             1024,
+            true,
             snap,
         ))
         .unwrap();
@@ -4247,6 +4270,7 @@ mod tests {
             None,
             Duration::from_secs(60),
             1024,
+            true,
             snap,
         ));
         clear_tls_tracker_token();

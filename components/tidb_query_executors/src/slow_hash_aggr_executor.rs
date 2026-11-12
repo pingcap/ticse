@@ -18,6 +18,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext},
 };
 use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tikv_alloc::CopRequestMemoryCategory;
 use tipb::{Aggregation, Expr, FieldType};
 
 use crate::{
@@ -192,6 +193,8 @@ impl<Src: BatchExecutor> BatchSlowHashAggregationExecutor<Src> {
         let group_by_col_len = group_by_exps.len() + extra_group_by_col_index.len();
         let aggr_impl = SlowHashAggregationImpl {
             states: Vec::with_capacity(1024),
+            estimated_group_state_sizes: Vec::new(),
+            estimated_states_heap_size: 0,
             groups: HashMap::default(),
             group_by_exps,
             extra_group_by_col_index,
@@ -215,6 +218,8 @@ impl<Src: BatchExecutor> BatchSlowHashAggregationExecutor<Src> {
 
 pub struct SlowHashAggregationImpl {
     states: Vec<Box<dyn AggrFunctionState>>,
+    estimated_group_state_sizes: Vec<usize>,
+    estimated_states_heap_size: usize,
 
     /// The value is the group index. `states` and `group_key_offsets` are
     /// stored in the order of group index.
@@ -437,6 +442,13 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SlowHashAggregationImp
             &mut self.states,
             &self.states_offset_each_logical_row,
         )?;
+        crate::util::aggr_executor::refresh_estimated_aggr_states_size(
+            &self.states,
+            &mut self.states_offset_each_logical_row,
+            aggr_fn_len,
+            &mut self.estimated_group_state_sizes,
+            &mut self.estimated_states_heap_size,
+        );
 
         // Remember to remove expression results of the current batch. They are invalid
         // in the next batch.
@@ -498,6 +510,45 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SlowHashAggregationImp
     #[inline]
     fn is_partial_results_ready(&self) -> bool {
         false
+    }
+
+    fn estimated_heap_size(&self) -> usize {
+        self.states
+            .len()
+            .saturating_mul(std::mem::size_of::<Box<dyn AggrFunctionState>>())
+            .saturating_add(self.estimated_states_heap_size)
+            .saturating_add(
+                self.estimated_group_state_sizes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                self.groups
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(GroupKeyRefUnsafe, usize)>()),
+            )
+            .saturating_add(self.group_key_buffer.capacity())
+            .saturating_add(
+                self.group_key_offsets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                self.states_offset_each_logical_row
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                self.cached_encoded_result
+                    .iter()
+                    .filter_map(Option::as_ref)
+                    .map(Vec::capacity)
+                    .sum::<usize>(),
+            )
+    }
+
+    fn memory_category(&self) -> CopRequestMemoryCategory {
+        CopRequestMemoryCategory::SlowHashAggregation
     }
 }
 

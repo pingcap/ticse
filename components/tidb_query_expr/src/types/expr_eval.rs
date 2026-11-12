@@ -121,6 +121,22 @@ pub enum RpnStackNode<'a> {
 }
 
 impl RpnStackNode<'_> {
+    /// Estimates heap owned by this evaluated node, excluding referenced input
+    /// columns.
+    pub fn estimated_heap_size(&self) -> usize {
+        match self {
+            RpnStackNode::Vector {
+                value: RpnStackNodeVectorValue::Generated { physical_value },
+                ..
+            } => physical_value.estimated_heap_size().unwrap_or_default(),
+            RpnStackNode::Vector {
+                value: RpnStackNodeVectorValue::Ref { .. },
+                ..
+            }
+            | RpnStackNode::Scalar { .. } => 0,
+        }
+    }
+
     /// Gets the field type.
     #[inline]
     pub fn field_type(&self) -> &FieldType {

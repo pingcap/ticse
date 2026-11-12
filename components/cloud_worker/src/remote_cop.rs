@@ -206,6 +206,7 @@ impl Tikv for CopService {
         let mem_limiter = self.ctx.memory_limiter.clone();
         let peer = Some(ctx.peer());
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
+        let request_memory_tracking_enabled = self.ctx.config.coprocessor_memory_tracking_enabled;
         let future = async move {
             let delegate_start = Instant::now_coarse();
             let delegate_receiver =
@@ -263,6 +264,7 @@ impl Tikv for CopService {
                     peer,
                     max_handle_duration,
                     max_resp_size,
+                    request_memory_tracking_enabled,
                     snapshot,
                 )
                 .await

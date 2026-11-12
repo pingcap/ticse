@@ -27,6 +27,23 @@ pub enum VectorValue {
 }
 
 impl VectorValue {
+    /// Estimates heap capacity for the scalar types covered by cop memory
+    /// tracking. Unsupported variants return `None` instead of appearing free.
+    pub fn estimated_heap_size(&self) -> Option<usize> {
+        match self {
+            VectorValue::Int(v) => Some(v.estimated_heap_size()),
+            VectorValue::Real(v) => Some(v.estimated_heap_size()),
+            VectorValue::Decimal(v) => Some(v.estimated_heap_size()),
+            VectorValue::DateTime(v) => Some(v.estimated_heap_size()),
+            VectorValue::Duration(v) => Some(v.estimated_heap_size()),
+            VectorValue::Bytes(v) => Some(v.estimated_heap_size()),
+            VectorValue::Json(_)
+            | VectorValue::Enum(_)
+            | VectorValue::Set(_)
+            | VectorValue::VectorFloat32(_) => None,
+        }
+    }
+
     /// Creates an empty `VectorValue` according to `eval_tp` and reserves
     /// capacity according to `capacity`.
     #[inline]

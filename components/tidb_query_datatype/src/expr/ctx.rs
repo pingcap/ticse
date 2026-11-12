@@ -4,6 +4,7 @@
 use std::{mem, sync::Arc};
 
 use bitflags::bitflags;
+use tikv_alloc::CopRequestMemoryTracker;
 use tipb::DagRequest;
 
 use super::{Error, Result};
@@ -75,6 +76,8 @@ pub struct EvalConfig {
     pub paging_size: Option<u64>,
     pub div_precision_increment: u8,
     pub is_test: bool,
+    /// Memory tracker shared by the coprocessor request that owns this plan.
+    pub cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
 }
 
 impl Default for EvalConfig {
@@ -116,6 +119,7 @@ impl EvalConfig {
             paging_size: None,
             div_precision_increment: DEFAULT_DIV_FRAC_INCR,
             is_test: false,
+            cop_request_memory_tracker: None,
         }
     }
 

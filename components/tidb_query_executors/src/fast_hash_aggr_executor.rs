@@ -18,6 +18,7 @@ use tidb_query_datatype::{
     match_template_collator,
 };
 use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tikv_alloc::CopRequestMemoryCategory;
 use tikv_util::box_try;
 use tipb::{Aggregation, Expr, FieldType};
 
@@ -202,6 +203,8 @@ impl<Src: BatchExecutor> BatchFastHashAggregationExecutor<Src> {
 
         let aggr_impl = FastHashAggregationImpl {
             states: Vec::with_capacity(1024),
+            estimated_group_state_sizes: Vec::new(),
+            estimated_states_heap_size: 0,
             groups,
             group_by_exp,
             group_by_field_type,
@@ -253,10 +256,41 @@ impl Groups {
             }
         }
     }
+
+    fn estimated_heap_size(&self) -> usize {
+        match self {
+            Self::Int(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Int>, usize)>()),
+            Self::Real(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Real>, usize)>()),
+            Self::Bytes(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Bytes>, usize)>()),
+            Self::Duration(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Duration>, usize)>()),
+            Self::Decimal(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Decimal>, usize)>()),
+            Self::DateTime(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<DateTime>, usize)>()),
+            Self::Enum(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Enum>, usize)>()),
+            Self::VectorFloat32(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<VectorFloat32>, usize)>()),
+        }
+    }
 }
 
 pub struct FastHashAggregationImpl {
     states: Vec<Box<dyn AggrFunctionState>>,
+    estimated_group_state_sizes: Vec<usize>,
+    estimated_states_heap_size: usize,
     groups: Groups,
     group_by_exp: RpnExpression,
     group_by_field_type: FieldType,
@@ -370,6 +404,13 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
             &mut self.states,
             &self.states_offset_each_logical_row,
         )?;
+        crate::util::aggr_executor::refresh_estimated_aggr_states_size(
+            &self.states,
+            &mut self.states_offset_each_logical_row,
+            entities.each_aggr_fn.len(),
+            &mut self.estimated_group_state_sizes,
+            &mut self.estimated_states_heap_size,
+        );
 
         Ok(())
     }
@@ -417,6 +458,28 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
     #[inline]
     fn is_partial_results_ready(&self) -> bool {
         false
+    }
+
+    fn estimated_heap_size(&self) -> usize {
+        self.states
+            .len()
+            .saturating_mul(std::mem::size_of::<Box<dyn AggrFunctionState>>())
+            .saturating_add(self.estimated_states_heap_size)
+            .saturating_add(
+                self.estimated_group_state_sizes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(self.groups.estimated_heap_size())
+            .saturating_add(
+                self.states_offset_each_logical_row
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+    }
+
+    fn memory_category(&self) -> CopRequestMemoryCategory {
+        CopRequestMemoryCategory::FastHashAggregation
     }
 }
 
@@ -494,6 +557,7 @@ mod tests {
         RpnExpression, RpnExpressionBuilder,
         impl_arithmetic::{RealPlus, arithmetic_fn_meta},
     };
+    use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryTracker};
     use tipb::{ExprType, ScalarFuncSig};
     use tipb_helper::ExprDefBuilder;
 
@@ -504,6 +568,50 @@ mod tests {
     };
 
     // Test cases also cover BatchSlowHashAggregationExecutor.
+
+    #[test]
+    fn test_fast_hash_aggregation_tracks_operator_state() {
+        let src = MockExecutor::new(
+            vec![FieldTypeTp::LongLong.into()],
+            vec![BatchExecuteResult {
+                physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Int(
+                    vec![Some(1), Some(2)].into(),
+                )]),
+                logical_rows: vec![0, 1],
+                warnings: EvalWarnings::default(),
+                is_drained: Ok(BatchExecIsDrain::Drain),
+            }],
+        );
+        let request_tracker = Arc::new(CopRequestMemoryTracker::default());
+        let mut config = EvalConfig::default();
+        config.cop_request_memory_tracker = Some(request_tracker.clone());
+        let mut exec = BatchFastHashAggregationExecutor::new_for_test_with_config(
+            Arc::new(config),
+            src,
+            RpnExpressionBuilder::new_for_test()
+                .push_column_ref_for_test(0)
+                .build_for_test(),
+            vec![
+                ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
+                    .push_child(ExprDefBuilder::constant_int(1))
+                    .build(),
+            ],
+            AllAggrDefinitionParser,
+        );
+
+        let result = block_on(exec.next_batch(1));
+        assert!(result.is_drained.unwrap().stop());
+        assert!(
+            request_tracker.peak_bytes_by_category(CopRequestMemoryCategory::FastHashAggregation)
+                > 0
+        );
+        drop(exec);
+        assert_eq!(
+            request_tracker
+                .current_bytes_by_category(CopRequestMemoryCategory::FastHashAggregation),
+            0
+        );
+    }
 
     #[test]
     fn test_it_works_integration() {

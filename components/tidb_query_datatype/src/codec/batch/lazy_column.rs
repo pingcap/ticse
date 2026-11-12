@@ -41,6 +41,17 @@ impl From<VectorValue> for LazyBatchColumn {
 }
 
 impl LazyBatchColumn {
+    /// Estimates the heap capacity of this column for supported scalar types.
+    pub fn estimated_heap_size(&self) -> Option<usize> {
+        match self {
+            LazyBatchColumn::Raw(v) => Some(
+                v.data_capacity()
+                    .saturating_add(v.capacity().saturating_mul(std::mem::size_of::<usize>())),
+            ),
+            LazyBatchColumn::Decoded(v) => v.estimated_heap_size(),
+        }
+    }
+
     /// Creates a new `LazyBatchColumn::Raw` with specified capacity.
     #[inline]
     pub fn raw_with_capacity(capacity: usize) -> Self {

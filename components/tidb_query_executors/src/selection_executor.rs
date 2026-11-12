@@ -11,6 +11,7 @@ use tidb_query_datatype::{
     match_template_evaltype,
 };
 use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tikv_alloc::CopRequestMemoryCategory;
 use tipb::{Expr, FieldType, Selection};
 
 use crate::interface::*;
@@ -78,20 +79,37 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
     fn handle_src_result(&mut self, src_result: &mut BatchExecuteResult) -> Result<()> {
         // We handle errors in next_batch, so we can ingore it here.
 
+        let request_memory_tracker = self.context.cfg.cop_request_memory_tracker.clone();
+
         // TODO: Avoid allocation.
         let mut src_logical_rows_copy = Vec::with_capacity(src_result.logical_rows.len());
+        let _request_memory_charge = request_memory_tracker.as_ref().map(|tracker| {
+            tracker.charge(
+                src_logical_rows_copy
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()) as u64,
+                CopRequestMemoryCategory::Selection,
+            )
+        });
         let mut condition_index = 0;
         while condition_index < self.conditions.len() && !src_result.logical_rows.is_empty() {
             src_logical_rows_copy.clear();
             src_logical_rows_copy.extend_from_slice(&src_result.logical_rows);
 
-            match self.conditions[condition_index].eval(
+            let eval_result = self.conditions[condition_index].eval(
                 &mut self.context,
                 self.src.schema(),
                 &mut src_result.physical_columns,
                 &src_logical_rows_copy,
                 src_logical_rows_copy.len(),
-            )? {
+            )?;
+            let _eval_result_charge = request_memory_tracker.as_ref().map(|tracker| {
+                tracker.charge(
+                    eval_result.estimated_heap_size() as u64,
+                    CopRequestMemoryCategory::Selection,
+                )
+            });
+            match eval_result {
                 RpnStackNode::Scalar { value, .. } => {
                     update_logical_rows_by_scalar_value(
                         &mut src_result.logical_rows,
@@ -398,6 +416,28 @@ mod tests {
             assert_eq!(&r.logical_rows, &[1]);
             assert!(r.is_drained.unwrap().stop());
         }
+    }
+
+    #[test]
+    fn test_selection_tracks_its_owned_scratch_memory() {
+        let mut exec = BatchSelectionExecutor::new_for_test(
+            make_src_executor_using_fixture_1(),
+            vec![
+                RpnExpressionBuilder::new_for_test()
+                    .push_constant_for_test(1i64)
+                    .build_for_test(),
+            ],
+        );
+        let tracker = Arc::new(tikv_alloc::CopRequestMemoryTracker::default());
+        let mut config = EvalConfig::default();
+        config.cop_request_memory_tracker = Some(tracker.clone());
+        exec.context = EvalContext::new(Arc::new(config));
+
+        let result = block_on(exec.next_batch(1));
+
+        assert_eq!(&result.logical_rows, &[2, 0]);
+        assert!(tracker.peak_bytes_by_category(CopRequestMemoryCategory::Selection) > 0);
+        assert_eq!(tracker.current_bytes(), 0);
     }
 
     /// Tests the scenario that the predicate always returns false.

@@ -137,6 +137,10 @@ where
 {
     type ParameterType = &'static T;
 
+    fn estimated_heap_size(&self) -> Option<usize> {
+        Some(std::mem::size_of::<Self>())
+    }
+
     impl_concrete_state! { Self::ParameterType }
 
     #[inline]

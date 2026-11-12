@@ -17,6 +17,7 @@ use tidb_query_datatype::{
     match_template_evaltype,
 };
 use tidb_query_expr::RpnStackNode;
+use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryTracker, MemoryCharge};
 use tipb::{Aggregation, Expr, FieldType};
 
 use crate::{interface::*, util::aggr_executor::*};
@@ -128,6 +129,8 @@ impl<Src: BatchExecutor> BatchSimpleAggregationExecutor<Src> {
         // content in entities.
         let aggr_impl = SimpleAggregationImpl {
             states: Vec::new(),
+            state_memory_charge: None,
+            request_memory_tracker: config.cop_request_memory_tracker.clone(),
             has_input_rows: false,
         };
 
@@ -143,6 +146,8 @@ impl<Src: BatchExecutor> BatchSimpleAggregationExecutor<Src> {
 
 pub struct SimpleAggregationImpl {
     states: Vec<Box<dyn AggrFunctionState>>,
+    state_memory_charge: Option<MemoryCharge>,
+    request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
     // To fix https://github.com/pingcap/tidb/issues/30923
     // for aggregation without group by, it should return at least 1 row even if
     // there is no input row, however, the aggregation executed in TiKV is always
@@ -160,6 +165,7 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SimpleAggregationImpl 
             .map(|f| f.create_state())
             .collect();
         self.states = states;
+        self.refresh_state_memory_charge();
         self.has_input_rows = false
     }
 
@@ -185,8 +191,7 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SimpleAggregationImpl 
                 input_logical_rows,
                 rows_len,
             )?;
-
-            match aggr_fn_input {
+            let update_result = match aggr_fn_input {
                 RpnStackNode::Scalar { value, .. } => {
                     match_template_evaltype! {
                         TT, match value.as_scalar_value_ref() {
@@ -196,7 +201,7 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SimpleAggregationImpl 
                                     &mut entities.context,
                                     scalar_value,
                                     rows_len
-                                )?;
+                                )
                             },
                         }
                     }
@@ -212,14 +217,17 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SimpleAggregationImpl 
                                     &mut entities.context,
                                     vec,
                                     logical_rows
-                                )?;
+                                )
                             },
                         }
                     }
                 }
-            }
+            };
+            input_physical_columns.refresh_memory_charge();
+            update_result?;
         }
 
+        input_physical_columns.refresh_memory_charge();
         Ok(())
     }
 
@@ -247,6 +255,60 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SimpleAggregationImpl 
     #[inline]
     fn is_partial_results_ready(&self) -> bool {
         false
+    }
+}
+
+impl SimpleAggregationImpl {
+    fn refresh_state_memory_charge(&mut self) {
+        use tidb_query_datatype::codec::batch::{
+            COPR_MEMORY_UNSUPPORTED_COLUMNS, COPR_SIMPLE_AGGR_STATE_MEMORY,
+            copr_memory_tracking_enabled,
+        };
+
+        let global_tracking_enabled = copr_memory_tracking_enabled();
+        if !global_tracking_enabled && self.request_memory_tracker.is_none() {
+            return;
+        }
+
+        let mut bytes = self
+            .states
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Box<dyn AggrFunctionState>>());
+        for state in &self.states {
+            if let Some(size) = state.estimated_heap_size() {
+                bytes = bytes.saturating_add(size);
+            } else {
+                COPR_MEMORY_UNSUPPORTED_COLUMNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        match &mut self.state_memory_charge {
+            Some(charge) => match &self.request_memory_tracker {
+                Some(request_tracker) => charge.track_for_request(
+                    bytes as u64,
+                    request_tracker,
+                    CopRequestMemoryCategory::SimpleAggrState,
+                ),
+                None => charge.resize(bytes as u64),
+            },
+            None => {
+                self.state_memory_charge = Some(
+                    match (global_tracking_enabled, &self.request_memory_tracker) {
+                        (true, Some(request_tracker)) => COPR_SIMPLE_AGGR_STATE_MEMORY
+                            .charge_for_request(
+                                bytes as u64,
+                                request_tracker,
+                                CopRequestMemoryCategory::SimpleAggrState,
+                            ),
+                        (true, None) => COPR_SIMPLE_AGGR_STATE_MEMORY.charge(bytes as u64),
+                        (false, Some(request_tracker)) => request_tracker.charge_for_owner(
+                            bytes as u64,
+                            CopRequestMemoryCategory::SimpleAggrState,
+                        ),
+                        (false, None) => unreachable!(),
+                    },
+                )
+            }
+        }
     }
 }
 

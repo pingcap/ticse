@@ -10,13 +10,16 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
 use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryCharge, CopRequestMemoryTracker};
 use tipb::{Expr, FieldType};
 
 use crate::{
     interface::*,
     util::{
         ensure_columns_decoded, eval_exprs_decoded_no_lifetime,
-        top_n_heap::{HeapItemSourceData, HeapItemUnsafe, TopNHeap},
+        top_n_heap::{
+            HeapItemSourceData, HeapItemUnsafe, TopNHeap, estimated_eval_columns_heap_size,
+        },
     },
 };
 
@@ -27,6 +30,7 @@ pub struct BatchPartitionTopNExecutor<Src: BatchExecutor> {
     /// information.
     #[allow(clippy::box_collection)]
     eval_columns_buffer_unsafe: Box<Vec<RpnStackNode<'static>>>,
+    eval_columns_heap_size: usize,
 
     /// The data should be sorted by the partition expression.
     /// But if not, the result is still correct after the second-stage topn.
@@ -52,6 +56,8 @@ pub struct BatchPartitionTopNExecutor<Src: BatchExecutor> {
     n: usize,
 
     context: EvalContext,
+    request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
+    operator_memory_charge: Option<CopRequestMemoryCharge>,
     src: Src,
 }
 
@@ -79,6 +85,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
         Self {
             heap: TopNHeap::new(n),
             eval_columns_buffer_unsafe: Box::<Vec<_>>::default(),
+            eval_columns_heap_size: 0,
             partition_is_desc: vec![false; partition_exprs.len()].into_boxed_slice(),
             partition_exprs: partition_exprs.into_boxed_slice(),
             partition_exprs_field_type: partition_exprs_field_type.into_boxed_slice(),
@@ -89,6 +96,8 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             n,
 
             context: EvalContext::default(),
+            request_memory_tracker: None,
+            operator_memory_charge: None,
             src,
         }
     }
@@ -114,9 +123,11 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             .map(|expr| expr.ret_field_type(src.schema()).clone())
             .collect();
 
+        let request_memory_tracker = config.cop_request_memory_tracker.clone();
         Self {
             heap: TopNHeap::new(n),
             eval_columns_buffer_unsafe: Box::<Vec<_>>::default(),
+            eval_columns_heap_size: 0,
             partition_is_desc: vec![false; partition_exprs.len()].into_boxed_slice(),
             partition_exprs: partition_exprs.into_boxed_slice(),
             partition_exprs_field_type: partition_exprs_field_type.into_boxed_slice(),
@@ -127,6 +138,8 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             n,
 
             context: EvalContext::new(config),
+            request_memory_tracker,
+            operator_memory_charge: None,
             src,
         }
     }
@@ -169,10 +182,12 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             .map(|expr| expr.ret_field_type(src.schema()).clone())
             .collect();
 
+        let request_memory_tracker = config.cop_request_memory_tracker.clone();
         Ok(Self {
             // Simply large enough to avoid repeated allocations
             heap: TopNHeap::new(n),
             eval_columns_buffer_unsafe: Box::new(Vec::with_capacity(512)),
+            eval_columns_heap_size: 0,
             partition_is_desc: vec![false; partition_exprs.len()].into_boxed_slice(),
             partition_exprs: partition_exprs.into_boxed_slice(),
             partition_exprs_field_type: partition_exprs_field_type.into_boxed_slice(),
@@ -181,6 +196,8 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
             context: EvalContext::new(config),
+            request_memory_tracker,
+            operator_memory_charge: None,
             src,
             last_partition_key: None,
         })
@@ -230,7 +247,8 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
                 logical_rows,
             });
 
-            let order_eval_offset = self.eval_columns_buffer_unsafe.len();
+            let eval_columns_offset = self.eval_columns_buffer_unsafe.len();
+            let order_eval_offset = eval_columns_offset;
             unsafe {
                 eval_exprs_decoded_no_lifetime(
                     &mut self.context,
@@ -253,6 +271,11 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
                     &mut self.eval_columns_buffer_unsafe,
                 )?;
             }
+            self.eval_columns_heap_size =
+                self.eval_columns_heap_size
+                    .saturating_add(estimated_eval_columns_heap_size(
+                        &self.eval_columns_buffer_unsafe[eval_columns_offset..],
+                    ));
             // todo: optimize the memory usage of this, don't need so many same information
             // in items. Maybe we can import a Heap with customized comparator.
             for logical_row_index in 0..pinned_source_data.logical_rows.len() {
@@ -287,7 +310,31 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             self.heap.take_all_append_to(&mut result);
         }
 
+        self.refresh_operator_memory_charge();
+
         Ok((result, src_is_drained))
+    }
+
+    fn refresh_operator_memory_charge(&mut self) {
+        let Some(request_tracker) = &self.request_memory_tracker else {
+            return;
+        };
+        let eval_columns_capacity = self
+            .eval_columns_buffer_unsafe
+            .capacity()
+            .saturating_mul(std::mem::size_of::<RpnStackNode<'static>>());
+        let bytes = self
+            .heap
+            .estimated_heap_size()
+            .saturating_add(eval_columns_capacity)
+            .saturating_add(self.eval_columns_heap_size) as u64;
+        match &mut self.operator_memory_charge {
+            Some(charge) => charge.resize(bytes),
+            None => {
+                self.operator_memory_charge =
+                    Some(request_tracker.charge(bytes, CopRequestMemoryCategory::PartitionTopN));
+            }
+        }
     }
 }
 

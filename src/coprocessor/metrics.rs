@@ -402,3 +402,147 @@ pub fn register_coprocessor_memory_quota_metrics(source: Arc<MemoryQuota>) {
         warn!("register memory quota metrics failed"; "error" => ?e);
     }
 }
+
+pub fn register_coprocessor_tracked_memory_metrics() {
+    const CATEGORIES: [tikv_alloc::CopRequestMemoryCategory; 11] = [
+        tikv_alloc::CopRequestMemoryCategory::ScanBatch,
+        tikv_alloc::CopRequestMemoryCategory::SimpleAggrState,
+        tikv_alloc::CopRequestMemoryCategory::Output,
+        tikv_alloc::CopRequestMemoryCategory::TopN,
+        tikv_alloc::CopRequestMemoryCategory::PartitionTopN,
+        tikv_alloc::CopRequestMemoryCategory::FastHashAggregation,
+        tikv_alloc::CopRequestMemoryCategory::SlowHashAggregation,
+        tikv_alloc::CopRequestMemoryCategory::StreamAggregation,
+        tikv_alloc::CopRequestMemoryCategory::IndexLookup,
+        tikv_alloc::CopRequestMemoryCategory::Selection,
+        tikv_alloc::CopRequestMemoryCategory::Input,
+    ];
+    struct TrackedMemoryCollector {
+        gauges: IntGaugeVec,
+        peak_gauges: IntGaugeVec,
+        global_category_gauges: Vec<IntGauge>,
+        global_category_peak_gauges: Vec<IntGauge>,
+        global_total_gauge: IntGauge,
+        global_total_peak_gauge: IntGauge,
+        keyspace_ids: std::sync::Mutex<std::collections::HashSet<u32>>,
+        unsupported: IntGauge,
+    }
+    impl prometheus::core::Collector for TrackedMemoryCollector {
+        fn desc(&self) -> Vec<&prometheus::core::Desc> {
+            self.gauges
+                .desc()
+                .into_iter()
+                .chain(self.peak_gauges.desc())
+                .chain(self.unsupported.desc())
+                .collect()
+        }
+
+        fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+            tikv_alloc::rotate_cop_tracked_memory_peak_window();
+            for (index, category) in CATEGORIES.iter().enumerate() {
+                let request_bytes = tikv_alloc::cop_request_memory_bytes_by_category(*category);
+                self.global_category_gauges[index].set(request_bytes as i64);
+                self.global_category_peak_gauges[index].set(
+                    tikv_alloc::cop_request_memory_peak_window_bytes_by_category(*category) as i64,
+                );
+            }
+            self.global_total_gauge
+                .set(tikv_alloc::cop_tracked_memory_total_bytes() as i64);
+            self.global_total_peak_gauge
+                .set(tikv_alloc::cop_tracked_memory_total_peak_window_bytes() as i64);
+            let keyspace_snapshots = tikv_alloc::cop_keyspace_memory_snapshots();
+            let mut previous_keyspace_ids = self.keyspace_ids.lock().unwrap();
+            let current_keyspace_ids: std::collections::HashSet<u32> = keyspace_snapshots
+                .iter()
+                .map(|snapshot| snapshot.keyspace_id)
+                .collect();
+            for keyspace_id in previous_keyspace_ids.difference(&current_keyspace_ids) {
+                let keyspace_id = keyspace_id.to_string();
+                for category in CATEGORIES {
+                    let _ = self
+                        .gauges
+                        .remove_label_values(&[&keyspace_id, category.as_str()]);
+                    let _ = self
+                        .peak_gauges
+                        .remove_label_values(&[&keyspace_id, category.as_str()]);
+                }
+                let _ = self.gauges.remove_label_values(&[&keyspace_id, "total"]);
+                let _ = self
+                    .peak_gauges
+                    .remove_label_values(&[&keyspace_id, "total"]);
+            }
+            for snapshot in keyspace_snapshots {
+                let keyspace_id = snapshot.keyspace_id.to_string();
+                for (category, current, peak) in snapshot.categories {
+                    self.gauges
+                        .with_label_values(&[&keyspace_id, category.as_str()])
+                        .set(current as i64);
+                    self.peak_gauges
+                        .with_label_values(&[&keyspace_id, category.as_str()])
+                        .set(peak as i64);
+                }
+                self.gauges
+                    .with_label_values(&[&keyspace_id, "total"])
+                    .set(snapshot.total_bytes as i64);
+                self.peak_gauges
+                    .with_label_values(&[&keyspace_id, "total"])
+                    .set(snapshot.total_peak_bytes as i64);
+            }
+            *previous_keyspace_ids = current_keyspace_ids;
+            drop(previous_keyspace_ids);
+            self.unsupported.set(
+                tidb_query_datatype::codec::batch::COPR_MEMORY_UNSUPPORTED_COLUMNS
+                    .load(std::sync::atomic::Ordering::Relaxed) as i64,
+            );
+            let mut families = self.gauges.collect();
+            families.extend(self.peak_gauges.collect());
+            families.extend(self.unsupported.collect());
+            tikv_alloc::prune_idle_cop_keyspace_memory_trackers();
+            families
+        }
+    }
+
+    let gauges = IntGaugeVec::new(
+        Opts::new(
+            "tikv_coprocessor_tracked_memory_bytes",
+            "Estimated coprocessor operator memory by keyspace and type; keyspace_id=all is the process-wide total",
+        ),
+        &["keyspace_id", "type"],
+    )
+    .unwrap();
+    let unsupported = IntGauge::new(
+        "tikv_coprocessor_memory_unsupported_events",
+        "Number of capacity-estimation refreshes that encountered unsupported column or aggregation state types",
+    )
+    .unwrap();
+    let peak_gauges = IntGaugeVec::new(
+        Opts::new(
+            "tikv_coprocessor_tracked_memory_peak_bytes",
+            "Peak estimated coprocessor operator memory by keyspace and type in the one-minute scrape-rotated window; keyspace_id=all is process-wide",
+        ),
+        &["keyspace_id", "type"],
+    )
+    .unwrap();
+    let global_category_gauges = CATEGORIES
+        .iter()
+        .map(|category| gauges.with_label_values(&["all", category.as_str()]))
+        .collect();
+    let global_category_peak_gauges = CATEGORIES
+        .iter()
+        .map(|category| peak_gauges.with_label_values(&["all", category.as_str()]))
+        .collect();
+    let global_total_gauge = gauges.with_label_values(&["all", "total"]);
+    let global_total_peak_gauge = peak_gauges.with_label_values(&["all", "total"]);
+    if let Err(e) = prometheus::default_registry().register(Box::new(TrackedMemoryCollector {
+        gauges,
+        peak_gauges,
+        global_category_gauges,
+        global_category_peak_gauges,
+        global_total_gauge,
+        global_total_peak_gauge,
+        keyspace_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
+        unsupported,
+    })) {
+        warn!("register coprocessor tracked memory metrics failed"; "error" => ?e);
+    }
+}

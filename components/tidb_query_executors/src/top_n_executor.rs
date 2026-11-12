@@ -10,12 +10,15 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
 use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryCharge, CopRequestMemoryTracker};
 use tipb::{Expr, FieldType, TopN};
 
 use crate::{
     interface::*,
     util::{
-        top_n_heap::{HeapItemSourceData, HeapItemUnsafe, TopNHeap},
+        top_n_heap::{
+            HeapItemSourceData, HeapItemUnsafe, TopNHeap, estimated_eval_columns_heap_size,
+        },
         *,
     },
 };
@@ -46,6 +49,7 @@ pub struct BatchTopNExecutor<Src: BatchExecutor> {
     /// data in those fields and we want this field to be dropped first.
     #[allow(clippy::box_collection)]
     eval_columns_buffer_unsafe: Box<Vec<RpnStackNode<'static>>>,
+    eval_columns_heap_size: usize,
 
     order_exprs: Box<[RpnExpression]>,
 
@@ -59,6 +63,8 @@ pub struct BatchTopNExecutor<Src: BatchExecutor> {
     n: usize,
 
     context: EvalContext,
+    request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
+    operator_memory_charge: Option<CopRequestMemoryCharge>,
     src: Src,
     is_ended: bool,
 }
@@ -103,12 +109,15 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
         Self {
             heap: TopNHeap::new(n),
             eval_columns_buffer_unsafe: Box::<Vec<_>>::default(),
+            eval_columns_heap_size: 0,
             order_exprs: order_exprs.into_boxed_slice(),
             order_exprs_field_type: order_exprs_field_type.into_boxed_slice(),
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
 
             context: EvalContext::default(),
+            request_memory_tracker: None,
+            operator_memory_charge: None,
             src,
             is_ended: false,
         }
@@ -129,15 +138,19 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
             .map(|expr| expr.ret_field_type(src.schema()).clone())
             .collect();
 
+        let request_memory_tracker = config.cop_request_memory_tracker.clone();
         Self {
             heap: TopNHeap::new(n),
             eval_columns_buffer_unsafe: Box::<Vec<_>>::default(),
+            eval_columns_heap_size: 0,
             order_exprs: order_exprs.into_boxed_slice(),
             order_exprs_field_type: order_exprs_field_type.into_boxed_slice(),
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
 
             context: EvalContext::new(config),
+            request_memory_tracker,
+            operator_memory_charge: None,
             src,
             is_ended: false,
         }
@@ -166,16 +179,20 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
             .map(|expr| expr.ret_field_type(src.schema()).clone())
             .collect();
 
+        let request_memory_tracker = config.cop_request_memory_tracker.clone();
         Ok(Self {
             heap: TopNHeap::new(n),
             // Simply large enough to avoid repeated allocations
             eval_columns_buffer_unsafe: Box::new(Vec::with_capacity(512)),
+            eval_columns_heap_size: 0,
             order_exprs: order_exprs.into_boxed_slice(),
             order_exprs_field_type: order_exprs_field_type.into_boxed_slice(),
             order_is_desc: order_is_desc.into_boxed_slice(),
             n,
 
             context: EvalContext::new(config),
+            request_memory_tracker,
+            operator_memory_charge: None,
             src,
             is_ended: false,
         })
@@ -195,10 +212,35 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
             self.process_batch_input(src_result.physical_columns, src_result.logical_rows)?;
         }
 
+        self.refresh_operator_memory_charge();
         if src_is_drained.stop() {
-            Ok(Some(self.heap.take_all()))
+            let output = self.heap.take_all();
+            self.refresh_operator_memory_charge();
+            Ok(Some(output))
         } else {
             Ok(None)
+        }
+    }
+
+    fn refresh_operator_memory_charge(&mut self) {
+        let Some(request_tracker) = &self.request_memory_tracker else {
+            return;
+        };
+        let eval_columns_capacity = self
+            .eval_columns_buffer_unsafe
+            .capacity()
+            .saturating_mul(std::mem::size_of::<RpnStackNode<'static>>());
+        let bytes = self
+            .heap
+            .estimated_heap_size()
+            .saturating_add(eval_columns_capacity)
+            .saturating_add(self.eval_columns_heap_size) as u64;
+        match &mut self.operator_memory_charge {
+            Some(charge) => charge.resize(bytes),
+            None => {
+                self.operator_memory_charge =
+                    Some(request_tracker.charge(bytes, CopRequestMemoryCategory::TopN));
+            }
         }
     }
 
@@ -233,6 +275,11 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
                 &mut self.eval_columns_buffer_unsafe,
             )?;
         }
+        self.eval_columns_heap_size =
+            self.eval_columns_heap_size
+                .saturating_add(estimated_eval_columns_heap_size(
+                    &self.eval_columns_buffer_unsafe[eval_offset..],
+                ));
 
         for logical_row_index in 0..pinned_source_data.logical_rows.len() {
             let row = HeapItemUnsafe {
@@ -357,6 +404,7 @@ mod tests {
         Collation, FieldTypeFlag, FieldTypeTp, builder::FieldTypeBuilder, expr::EvalWarnings,
     };
     use tidb_query_expr::RpnExpressionBuilder;
+    use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryTracker};
 
     use super::*;
     use crate::util::mock_executor::MockExecutor;
@@ -389,6 +437,45 @@ mod tests {
         let r = block_on(exec.next_batch(1));
         assert_eq!(r.physical_columns.rows_len(), 0);
         assert!(r.is_drained.unwrap().stop());
+    }
+
+    #[test]
+    fn test_top_n_tracks_operator_state_until_executor_drop() {
+        let src_exec = MockExecutor::new(
+            vec![FieldTypeTp::LongLong.into()],
+            vec![BatchExecuteResult {
+                physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Int(
+                    vec![Some(3), Some(1), Some(2)].into(),
+                )]),
+                logical_rows: vec![0, 1, 2],
+                warnings: EvalWarnings::default(),
+                is_drained: Ok(BatchExecIsDrain::Drain),
+            }],
+        );
+        let request_tracker = Arc::new(CopRequestMemoryTracker::default());
+        let mut config = EvalConfig::default();
+        config.cop_request_memory_tracker = Some(request_tracker.clone());
+        let mut exec = BatchTopNExecutor::new_for_test_with_config(
+            Arc::new(config),
+            src_exec,
+            vec![
+                RpnExpressionBuilder::new_for_test()
+                    .push_column_ref_for_test(0)
+                    .build_for_test(),
+            ],
+            vec![false],
+            2,
+        );
+
+        let result = block_on(exec.next_batch(1));
+        assert!(result.is_drained.as_ref().unwrap().stop());
+        assert!(request_tracker.peak_bytes_by_category(CopRequestMemoryCategory::TopN) > 0);
+        drop(exec);
+        assert_eq!(
+            request_tracker.current_bytes_by_category(CopRequestMemoryCategory::TopN),
+            0
+        );
+        drop(result);
     }
 
     #[test]

@@ -228,6 +228,10 @@ fn start_server_impl(
     running_ctl: &RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
+    tidb_query_datatype::codec::batch::set_copr_memory_tracking_enabled(
+        config.coprocessor_memory_tracking_enabled,
+    );
+    tikv::coprocessor::register_coprocessor_memory_metrics();
     let coprocessor_pool = config.coprocessor_fairness.enabled.then(|| {
         coprocessor_pool::CoprocessorPool::new(
             config.coprocessor_fairness,
@@ -1131,6 +1135,9 @@ pub struct Config {
     pub cop_remote_dfs_cache_ttl: ReadableDuration,
     // When the coprocessor response reached this value, we update paging_size to return early.
     pub cop_max_resp_size: ReadableSize,
+    /// Tracks estimated coprocessor operator memory in remote coprocessor
+    /// workers.
+    pub coprocessor_memory_tracking_enabled: bool,
     /// Compatibility override for TiKV HTTP remote-offload requests from
     /// versions that still send the `u32::MAX` paging sentinel. Non-partition
     /// TopN limits above this value bypass TopN. Zero disables both DAG parsing
@@ -1261,6 +1268,7 @@ impl Default for Config {
             cop_block_size: ReadableSize::kb(32),
             cop_remote_dfs_cache_ttl: ReadableDuration::minutes(10),
             cop_max_resp_size: ReadableSize::mb(32),
+            coprocessor_memory_tracking_enabled: true,
             cop_topn_max_pushdown_rows: COP_TOPN_MAX_PUSHDOWN_ROWS_DEFAULT,
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),

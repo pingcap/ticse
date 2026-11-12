@@ -19,6 +19,7 @@ use tidb_query_datatype::{
     codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
+use tikv_alloc::CopRequestMemoryTracker;
 use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
     self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
@@ -756,6 +757,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
+        cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
         snap: Option<kvengine::SnapAccess>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
@@ -773,6 +775,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         };
         let mut config = EvalConfig::from_request(&req)?;
         config.paging_size = paging_size;
+        config.cop_request_memory_tracker = cop_request_memory_tracker;
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
         let (out_most_executor, executor_types) = build_executors::<_, F>(
@@ -1573,6 +1576,7 @@ mod tests {
             None,
             paging_size_bytes,
             u64::MAX,
+            None,
             None,
             ScanRescheduleOptions::default(),
         )

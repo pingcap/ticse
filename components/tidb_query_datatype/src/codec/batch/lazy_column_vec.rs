@@ -1,8 +1,12 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::ops::{Index, IndexMut, Range, RangeFrom, RangeTo};
+use std::{
+    ops::{Index, IndexMut, Range, RangeFrom, RangeTo},
+    sync::Arc,
+};
 
+use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryTracker, MemoryCharge, MemoryTracker};
 use tipb::FieldType;
 
 use super::LazyBatchColumn;
@@ -12,7 +16,7 @@ use crate::{
 };
 
 /// Stores multiple `LazyBatchColumn`s. Each column has an equal length.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LazyBatchColumnVec {
     /// Multiple lazy batch columns. Each column is either decoded, or not
     /// decoded.
@@ -25,6 +29,26 @@ pub struct LazyBatchColumnVec {
     /// exchange the common handle keys when needed, e.g. for index lookup
     /// to lookup table rows.
     extra_common_handle_keys: Option<Vec<Vec<u8>>>,
+
+    memory_tracker: Option<Arc<MemoryTracker>>,
+    cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
+    memory_charge: Option<MemoryCharge>,
+    logical_rows_bytes: usize,
+}
+
+impl Clone for LazyBatchColumnVec {
+    fn clone(&self) -> Self {
+        let mut cloned = Self {
+            columns: self.columns.clone(),
+            extra_common_handle_keys: self.extra_common_handle_keys.clone(),
+            memory_tracker: self.memory_tracker.clone(),
+            cop_request_memory_tracker: self.cop_request_memory_tracker.clone(),
+            memory_charge: None,
+            logical_rows_bytes: self.logical_rows_bytes,
+        };
+        cloned.refresh_memory_charge();
+        cloned
+    }
 }
 
 impl From<Vec<LazyBatchColumn>> for LazyBatchColumnVec {
@@ -33,6 +57,10 @@ impl From<Vec<LazyBatchColumn>> for LazyBatchColumnVec {
         LazyBatchColumnVec {
             columns,
             extra_common_handle_keys: None,
+            memory_tracker: None,
+            cop_request_memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 }
@@ -43,6 +71,10 @@ impl From<Vec<VectorValue>> for LazyBatchColumnVec {
         LazyBatchColumnVec {
             columns: columns.into_iter().map(LazyBatchColumn::from).collect(),
             extra_common_handle_keys: None,
+            memory_tracker: None,
+            cop_request_memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 }
@@ -58,6 +90,10 @@ impl LazyBatchColumnVec {
         Self {
             columns: Vec::new(),
             extra_common_handle_keys: None,
+            memory_tracker: None,
+            cop_request_memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 
@@ -76,6 +112,10 @@ impl LazyBatchColumnVec {
                 .extra_common_handle_keys
                 .as_ref()
                 .map(|_| Vec::with_capacity(capacity)),
+            memory_tracker: None,
+            cop_request_memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 
@@ -92,6 +132,10 @@ impl LazyBatchColumnVec {
         Self {
             columns,
             extra_common_handle_keys: None,
+            memory_tracker: None,
+            cop_request_memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
         }
     }
 
@@ -103,6 +147,122 @@ impl LazyBatchColumnVec {
         LazyBatchColumnVec {
             columns,
             extra_common_handle_keys,
+            memory_tracker: None,
+            cop_request_memory_tracker: None,
+            memory_charge: None,
+            logical_rows_bytes: 0,
+        }
+    }
+
+    /// Starts tracking this owner, including the logical row-index backing
+    /// that is consumed alongside the columns by batch executors.
+    pub fn track_memory(&mut self, tracker: Arc<MemoryTracker>, logical_rows_capacity: usize) {
+        self.track_memory_for_request(tracker, None, logical_rows_capacity);
+    }
+
+    /// Tracks this batch globally and against the request that owns it.
+    pub fn track_memory_for_request(
+        &mut self,
+        tracker: Arc<MemoryTracker>,
+        request_tracker: Option<Arc<CopRequestMemoryTracker>>,
+        logical_rows_capacity: usize,
+    ) {
+        let global_tracking_enabled = super::copr_memory_tracking_enabled();
+        if !global_tracking_enabled && request_tracker.is_none() {
+            return;
+        }
+        self.memory_tracker = global_tracking_enabled.then_some(tracker);
+        self.cop_request_memory_tracker = request_tracker;
+        self.logical_rows_bytes =
+            logical_rows_capacity.saturating_mul(std::mem::size_of::<usize>());
+        self.refresh_memory_charge();
+    }
+
+    /// Transfers an existing charge to a derived batch, such as projection
+    /// output.
+    pub fn transfer_memory_tracking_to(
+        &mut self,
+        target: &mut Self,
+        fallback_tracker: Arc<MemoryTracker>,
+        fallback_request_tracker: Option<Arc<CopRequestMemoryTracker>>,
+        logical_rows_capacity: usize,
+    ) {
+        if self.memory_charge.is_some() {
+            target.memory_tracker = self.memory_tracker.take();
+            target.cop_request_memory_tracker = self.cop_request_memory_tracker.take();
+            target.memory_charge = self.memory_charge.take();
+            target.logical_rows_bytes =
+                logical_rows_capacity.saturating_mul(std::mem::size_of::<usize>());
+            target.refresh_memory_charge();
+        } else {
+            target.track_memory_for_request(
+                fallback_tracker,
+                fallback_request_tracker,
+                logical_rows_capacity,
+            );
+        }
+    }
+
+    /// Refreshes the tracked estimate after decoded columns or other backing
+    /// buffers have changed capacity.
+    pub fn refresh_memory_charge(&mut self) {
+        if self.memory_tracker.is_none() && self.cop_request_memory_tracker.is_none() {
+            return;
+        }
+        let mut bytes = self
+            .columns
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LazyBatchColumn>())
+            .saturating_add(self.logical_rows_bytes);
+        let mut unsupported = false;
+        for column in &self.columns {
+            if let Some(size) = column.estimated_heap_size() {
+                bytes = bytes.saturating_add(size);
+            } else {
+                unsupported = true;
+            }
+        }
+        if let Some(keys) = &self.extra_common_handle_keys {
+            bytes = bytes.saturating_add(
+                keys.capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+            );
+            for key in keys {
+                bytes = bytes.saturating_add(key.capacity());
+            }
+        }
+        if unsupported {
+            super::COPR_MEMORY_UNSUPPORTED_COLUMNS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match (
+            &mut self.memory_charge,
+            &self.memory_tracker,
+            &self.cop_request_memory_tracker,
+        ) {
+            (Some(charge), _, Some(request_tracker)) => charge.track_for_request(
+                bytes as u64,
+                request_tracker,
+                CopRequestMemoryCategory::ScanBatch,
+            ),
+            (Some(charge), _, None) => charge.resize(bytes as u64),
+            (None, Some(tracker), Some(request_tracker)) => {
+                self.memory_charge = Some(tracker.charge_for_request(
+                    bytes as u64,
+                    request_tracker,
+                    CopRequestMemoryCategory::ScanBatch,
+                ));
+            }
+            (None, Some(tracker), None) => {
+                self.memory_charge = Some(tracker.charge(bytes as u64));
+            }
+            (None, None, Some(request_tracker)) => {
+                self.memory_charge = Some(
+                    request_tracker
+                        .charge_for_owner(bytes as u64, CopRequestMemoryCategory::ScanBatch),
+                );
+            }
+            (None, None, None) => unreachable!(),
         }
     }
 

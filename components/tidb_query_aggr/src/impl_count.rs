@@ -126,6 +126,10 @@ where
 }
 
 impl super::AggrFunctionState for AggrFnStateCount {
+    fn estimated_heap_size(&self) -> Option<usize> {
+        Some(std::mem::size_of::<Self>())
+    }
+
     #[inline]
     fn push_result(&self, _ctx: &mut EvalContext, target: &mut [VectorValue]) -> Result<()> {
         assert_eq!(target.len(), 1);

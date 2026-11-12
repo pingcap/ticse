@@ -312,6 +312,11 @@ pub struct Config {
     // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
     pub end_point_memory_quota: ReadableSize,
+    /// Tracks estimated current capacity for covered coprocessor batch and
+    /// response owners, with attribution through coprocessor, keyspace, and
+    /// request trackers. This does not alter query behavior or memory limits.
+    #[online_config(skip)]
+    pub coprocessor_memory_tracking_enabled: bool,
     // Deprecated for next-gen
     pub snap_max_total_size: ReadableSize,
     #[online_config(skip)]
@@ -445,6 +450,7 @@ impl Default for Config {
             ),
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
+            coprocessor_memory_tracking_enabled: true,
             snap_max_total_size: ReadableSize(0),
             stats_concurrency: 1,
             // 75 means a gRPC thread is under heavy load if its total CPU usage
