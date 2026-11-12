@@ -1326,7 +1326,8 @@
 ## a restart and cannot be applied through /config. With no endpoint in the
 ## request, the vendor uses its normal deployment configuration. Custom targets
 ## match region and endpoint exactly (including trailing slashes); vendor names
-## are case-insensitive. HTTP is supported for trusted local KMS emulators.
+## are case-insensitive. AWS and Aliyun support HTTP for trusted local KMS
+## emulators; GCP and Azure require HTTPS.
 # trusted-kms-endpoints = [
 #   { vendor = "aws", region = "us-east-1", endpoint = "http://127.0.0.1:4566" },
 # ]

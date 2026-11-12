@@ -18,8 +18,12 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 kvproto = { workspace = true }
 oauth2 = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
+thiserror = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }

@@ -132,14 +132,28 @@ impl SecurityConfig {
     /// Validates TLS files and the startup KMS destination policy.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         for target in &self.trusted_kms_endpoints {
+            let vendor = target.vendor.parse::<cloud_encryption::KmsVendor>();
             if target.endpoint.is_empty()
                 || (!target.region.is_empty() && !cloud::kms::is_valid_region(&target.region))
                 || !matches!(
-                    target.vendor.parse::<cloud_encryption::KmsVendor>(),
-                    Ok(cloud_encryption::KmsVendor::Aws | cloud_encryption::KmsVendor::Aliyun)
+                    vendor,
+                    Ok(cloud_encryption::KmsVendor::Aws
+                        | cloud_encryption::KmsVendor::Aliyun
+                        | cloud_encryption::KmsVendor::Gcp
+                        | cloud_encryption::KmsVendor::Azure)
                 )
             {
                 return Err("invalid security.trusted-kms-endpoints entry".into());
+            }
+            if matches!(
+                vendor,
+                Ok(cloud_encryption::KmsVendor::Gcp | cloud_encryption::KmsVendor::Azure)
+            ) && !target
+                .endpoint
+                .parse::<::http::Uri>()
+                .is_ok_and(|uri| uri.scheme_str() == Some("https") && uri.authority().is_some())
+            {
+                return Err("GCP and Azure KMS endpoints must use HTTPS".into());
             }
         }
         check_key_file("ca key", &self.ca_path)?;
@@ -361,6 +375,32 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_trusted_kms_endpoints_support_gcp_and_azure_over_https() {
+        for (vendor, endpoint, valid) in [
+            ("gcp", "https://us-east4-cloudkms.googleapis.com", true),
+            ("Azure", "https://customer-vault.vault.azure.net", true),
+            ("gcp", "http://127.0.0.1:8080", false),
+            ("azure", "http://127.0.0.1:8080", false),
+            ("gcp", "not-a-url", false),
+            ("azure", "", false),
+            ("unknown", "https://example.com", false),
+            ("test", "https://example.com", false),
+            ("aws", "http://127.0.0.1:4566", true),
+            ("aliyun", "http://127.0.0.1:4566", true),
+        ] {
+            let config = SecurityConfig {
+                trusted_kms_endpoints: vec![TrustedKmsEndpoint {
+                    vendor: vendor.to_owned(),
+                    region: String::new(),
+                    endpoint: endpoint.to_owned(),
+                }],
+                ..Default::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "{vendor}: {endpoint}");
+        }
+    }
 
     #[test]
     fn test_security() {
