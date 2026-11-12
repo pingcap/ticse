@@ -21,9 +21,10 @@ use collections::HashMap;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions, ReadOptions};
 use futures::{Future, Stream, stream};
 use kvproto::kvrpcpb::{ApiVersion, Context};
+use tikv_util::codec::{bytes::encoded_bytes_len, number::U64_SIZE};
 #[cfg(any(test, feature = "testexport"))]
 use txn_types::LockType;
-use txn_types::{Key, Value, WriteRef, WriteType};
+use txn_types::{Key, TimeStamp, Value, WriteRef, WriteType};
 
 use super::SnapContext;
 use crate::{
@@ -31,14 +32,105 @@ use crate::{
     Modify, OnAppliedCb, Result as EngineResult, Snapshot, TrackerToken, WriteData, WriteEvent,
 };
 
-type RwLockTree = RwLock<BTreeMap<Key, Value>>;
+type Tree = BTreeMap<Key, Value>;
+type VersionTree = BTreeMap<Key, BTreeMap<TimeStamp, Value>>;
+
+/// Ordinary KV entries and MVCC versions share one CF lock. Snapshots share
+/// immutable maps; a later write copies only the map it changes.
+#[derive(Clone, Default)]
+struct CfContents {
+    data: Arc<Tree>,
+    versions: Arc<VersionTree>,
+}
+
+impl CfContents {
+    fn get_version(&self, key: &Key, ts: TimeStamp) -> Option<&Value> {
+        self.versions.get(key)?.get(&ts)
+    }
+
+    fn delete_version(&mut self, key: &Key, ts: TimeStamp) {
+        let versions = Arc::make_mut(&mut self.versions);
+        if let Some(values) = versions.get_mut(key) {
+            values.remove(&ts);
+            if values.is_empty() {
+                versions.remove(key);
+            }
+        }
+    }
+
+    /// Materializes timestamp suffixes only for the legacy generic iterator.
+    /// Ordinary KV iteration shares the immutable map without copying it.
+    fn encoded_entries(&self) -> Arc<Tree> {
+        if self.versions.is_empty() {
+            return self.data.clone();
+        }
+        let mut entries = (*self.data).clone();
+        for (key, versions) in self.versions.iter() {
+            for (&ts, value) in versions {
+                entries.insert(key.clone().append_ts(ts), value.clone());
+            }
+        }
+        Arc::new(entries)
+    }
+
+    fn delete_range(&mut self, start: &Key, end: &Key) {
+        assert!(start <= end, "invalid delete range");
+        Arc::make_mut(&mut self.data).retain(|key, _| key < start || key >= end);
+        Arc::make_mut(&mut self.versions).retain(|key, versions| {
+            versions.retain(|ts, _| {
+                // Compare the legacy wire representation without allocating a
+                // timestamped Key for every version in the range.
+                let encoded = || {
+                    key.as_encoded()
+                        .iter()
+                        .copied()
+                        .chain((!ts.into_inner()).to_be_bytes())
+                };
+                encoded().cmp(start.as_encoded().iter().copied()).is_lt()
+                    || !encoded().cmp(end.as_encoded().iter().copied()).is_lt()
+            });
+            !versions.is_empty()
+        });
+    }
+}
+
+/// Recognizes a legacy timestamp suffix after the memcomparable key. Default
+/// CF also accepts ordinary KV entries, whose keys have no trailing timestamp.
+fn legacy_version(cf: CfName, key: &Key) -> Option<(&[u8], TimeStamp)> {
+    if cf != CF_DEFAULT && cf != CF_WRITE {
+        return None;
+    }
+    let encoded = key.as_encoded();
+    // Key also permits an empty encoded prefix, whose versioned form consists
+    // solely of the timestamp bytes.
+    if encoded.len() != U64_SIZE && encoded.len() != encoded_bytes_len(encoded, false) + U64_SIZE {
+        return None;
+    }
+    Key::split_on_ts_for(encoded).ok()
+}
+
+fn decode_legacy_modify(modify: Modify) -> Modify {
+    match modify {
+        Modify::Put(cf, key, value) => match legacy_version(cf, &key) {
+            Some((prefix, ts)) => {
+                Modify::PutVersion(cf, Key::from_encoded_slice(prefix), ts, value)
+            }
+            None => Modify::Put(cf, key, value),
+        },
+        Modify::Delete(cf, key) => match legacy_version(cf, &key) {
+            Some((prefix, ts)) => Modify::DeleteVersion(cf, Key::from_encoded_slice(prefix), ts),
+            None => Modify::Delete(cf, key),
+        },
+        modify => modify,
+    }
+}
 
 /// The `BTreeEngine` is an in-memory engine used by logic tests and benchmarks.
 /// It deliberately provides no persistence or physical-SST behavior.
 #[derive(Clone)]
 pub struct BTreeEngine {
     cf_names: Vec<CfName>,
-    cf_contents: Vec<Arc<RwLockTree>>,
+    cf_contents: Vec<Arc<RwLock<CfContents>>>,
     raft_extension: crate::FakeExtension,
     not_leader: Arc<AtomicBool>,
     api_version: ApiVersion,
@@ -58,12 +150,12 @@ impl BTreeEngine {
         // create default cf if missing
         if !cfs.contains(&CF_DEFAULT) {
             cf_names.push(CF_DEFAULT);
-            cf_contents.push(Arc::new(RwLock::new(BTreeMap::new())))
+            cf_contents.push(Arc::new(RwLock::new(CfContents::default())))
         }
 
         for cf in cfs.iter() {
             cf_names.push(*cf);
-            cf_contents.push(Arc::new(RwLock::new(BTreeMap::new())))
+            cf_contents.push(Arc::new(RwLock::new(CfContents::default())))
         }
 
         Self {
@@ -75,7 +167,7 @@ impl BTreeEngine {
         }
     }
 
-    pub fn get_cf(&self, cf: CfName) -> Arc<RwLockTree> {
+    fn get_cf(&self, cf: CfName) -> Arc<RwLock<CfContents>> {
         let index = self
             .cf_names
             .iter()
@@ -184,7 +276,7 @@ impl Debug for BTreeEngine {
 }
 
 pub struct BTreeEngineIterator {
-    tree: Arc<RwLockTree>,
+    tree: Arc<Tree>,
     cur_key: Option<Key>,
     cur_value: Option<Value>,
     valid: bool,
@@ -192,7 +284,7 @@ pub struct BTreeEngineIterator {
 }
 
 impl BTreeEngineIterator {
-    pub fn new(tree: Arc<RwLockTree>, iter_opt: IterOptions) -> BTreeEngineIterator {
+    fn new(tree: Arc<Tree>, iter_opt: IterOptions) -> BTreeEngineIterator {
         let lower_bound = match iter_opt.lower_bound() {
             None => Unbounded,
             Some(key) => Included(Key::from_raw(key)),
@@ -217,8 +309,7 @@ impl BTreeEngineIterator {
     /// to the right one. Returns true when the endpoint is valid, which means
     /// the endpoint exist and in `self.bounds`.
     fn seek_to_range_endpoint(&mut self, range: (Bound<Key>, Bound<Key>), left: bool) -> bool {
-        let tree = self.tree.read().unwrap();
-        let mut range = tree.range(range);
+        let mut range = self.tree.range(range);
         let item = if left {
             range.next() // move to the left endpoint
         } else {
@@ -296,7 +387,10 @@ impl Snapshot for BTreeEngineSnapshot {
     fn get_cf(&self, cf: CfName, key: &Key) -> EngineResult<Option<Value>> {
         let tree_cf = self.inner_engine.get_cf(cf);
         let tree = tree_cf.read().unwrap();
-        let v = tree.get(key);
+        let v = match legacy_version(cf, key) {
+            Some((prefix, ts)) => tree.get_version(&Key::from_encoded_slice(prefix), ts),
+            None => tree.data.get(key),
+        };
         match v {
             None => Ok(None),
             Some(v) => Ok(Some(v.clone())),
@@ -310,7 +404,8 @@ impl Snapshot for BTreeEngineSnapshot {
     #[inline]
     fn iter(&self, cf: CfName, iter_opt: IterOptions) -> EngineResult<Self::Iter> {
         let tree = self.inner_engine.get_cf(cf);
-        Ok(BTreeEngineIterator::new(tree, iter_opt))
+        let entries = tree.read().unwrap().encoded_entries();
+        Ok(BTreeEngineIterator::new(entries, iter_opt))
     }
 
     fn ext(&self) -> DummySnapshotExt {
@@ -372,6 +467,18 @@ impl BTreeEngineSnapshot {
         }
     }
 
+    /// Returns the exact stored MVCC record, including rollback and lock
+    /// writes. The key has no timestamp suffix; this does not perform
+    /// visibility checks.
+    pub fn get_version(&self, cf: CfName, key: &Key, ts: TimeStamp) -> Option<Value> {
+        self.inner_engine
+            .get_cf(cf)
+            .read()
+            .unwrap()
+            .get_version(key, ts)
+            .cloned()
+    }
+
     /// Projects the generic test state into the current production MVCC
     /// layout. Most BTree tests never call this: it is built lazily only for
     /// code paths which explicitly request a `kvengine::SnapAccess`.
@@ -392,27 +499,22 @@ impl BTreeEngineSnapshot {
         let mut batch = WriteBatch::default();
         batch.reset(1);
 
-        let default_values = self
+        let default_cf = self.inner_engine.get_cf(CF_DEFAULT);
+        let default_values = default_cf.read().unwrap();
+
+        for (key, value) in self
             .inner_engine
-            .get_cf(CF_DEFAULT)
+            .get_cf(CF_LOCK)
             .read()
             .unwrap()
+            .data
             .iter()
-            .filter_map(|(key, value)| {
-                let start_ts = key.decode_ts().ok()?;
-                let raw_key = key.clone().truncate_ts().ok()?.into_raw().ok()?;
-                Some(((raw_key, start_ts.into_inner()), value.clone()))
-            })
-            .collect::<HashMap<_, _>>();
-
-        for (key, value) in self.inner_engine.get_cf(CF_LOCK).read().unwrap().iter() {
+        {
             let raw_key = key.to_raw().unwrap();
             let value = match txn_types::parse_lock(value).unwrap() {
                 tikv_util::Either::Left(mut lock) => {
                     if lock.lock_type == LockType::Put && lock.short_value.is_none() {
-                        lock.short_value = default_values
-                            .get(&(raw_key.clone(), lock.ts.into_inner()))
-                            .cloned();
+                        lock.short_value = default_values.get_version(key, lock.ts).cloned();
                     }
                     lock.to_bytes()
                 }
@@ -421,45 +523,42 @@ impl BTreeEngineSnapshot {
             batch.put(LOCK_CF, &raw_key, &value, 0, &[], 0);
         }
 
-        // Encoded timestamps sort newest first, but kvengine memtables only
-        // append newer versions. Replay each key oldest first to retain history.
-        for (key, value) in self
-            .inner_engine
-            .get_cf(CF_WRITE)
-            .read()
-            .unwrap()
-            .iter()
-            .rev()
-        {
-            let commit_ts = key.decode_ts().unwrap().into_inner();
-            let raw_key = key.clone().truncate_ts().unwrap().into_raw().unwrap();
-            let write = WriteRef::parse(value).unwrap();
-            let start_ts = write.start_ts.into_inner();
-            let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
-            match write.write_type {
-                WriteType::Put => {
-                    let value = write.short_value.map_or_else(
-                        || {
-                            default_values
-                                .get(&(raw_key.clone(), start_ts))
-                                .cloned()
-                                .expect("put write must have a value")
-                        },
-                        <[u8]>::to_vec,
-                    );
-                    batch.put(WRITE_CF, &raw_key, &value, 0, &user_meta, commit_ts);
-                }
-                WriteType::Delete => {
-                    batch.put(WRITE_CF, &raw_key, &[], 0, &user_meta, commit_ts);
-                }
-                WriteType::Lock => {
-                    let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
-                    batch.put(EXTRA_CF, &extra_key, &[0], 0, &user_meta, commit_ts);
-                }
-                WriteType::Rollback => {
-                    let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
-                    let rollback_meta = UserMeta::new(start_ts, 0).to_array();
-                    batch.put(EXTRA_CF, &extra_key, &[0], 0, &rollback_meta, start_ts);
+        // kvengine memtables append newer versions, so replay each logical key
+        // in ascending timestamp order to retain its complete history.
+        let write_cf = self.inner_engine.get_cf(CF_WRITE);
+        let writes = write_cf.read().unwrap();
+        for (key, versions) in writes.versions.iter() {
+            let raw_key = key.to_raw().unwrap();
+            for (&commit_ts, value) in versions {
+                let commit_ts = commit_ts.into_inner();
+                let write = WriteRef::parse(value).unwrap();
+                let start_ts = write.start_ts.into_inner();
+                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+                match write.write_type {
+                    WriteType::Put => {
+                        let value = write.short_value.map_or_else(
+                            || {
+                                default_values
+                                    .get_version(key, start_ts.into())
+                                    .cloned()
+                                    .expect("put write must have a value")
+                            },
+                            <[u8]>::to_vec,
+                        );
+                        batch.put(WRITE_CF, &raw_key, &value, 0, &user_meta, commit_ts);
+                    }
+                    WriteType::Delete => {
+                        batch.put(WRITE_CF, &raw_key, &[], 0, &user_meta, commit_ts);
+                    }
+                    WriteType::Lock => {
+                        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
+                        batch.put(EXTRA_CF, &extra_key, &[0], 0, &user_meta, commit_ts);
+                    }
+                    WriteType::Rollback => {
+                        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
+                        let rollback_meta = UserMeta::new(start_ts, 0).to_array();
+                        batch.put(EXTRA_CF, &extra_key, &[0], 0, &rollback_meta, start_ts);
+                    }
                 }
             }
         }
@@ -494,11 +593,17 @@ fn write_modifies(engine: &BTreeEngine, modifies: Vec<Modify>) -> EngineResult<(
     };
 
     for modify in modifies {
-        match modify {
+        match decode_legacy_modify(modify) {
             Modify::Delete(cf, k) => {
-                trees[cf_index(cf)].remove(&k);
+                Arc::make_mut(&mut trees[cf_index(cf)].data).remove(&k);
             }
-            Modify::Put(cf, k, mut v) => {
+            Modify::Put(cf, k, v) => {
+                Arc::make_mut(&mut trees[cf_index(cf)].data).insert(k, v);
+            }
+            Modify::DeleteVersion(cf, key, ts) => {
+                trees[cf_index(cf)].delete_version(&key, ts);
+            }
+            Modify::PutVersion(cf, k, ts, mut v) => {
                 // The production commit log consumes the lock while applying
                 // the commit. Preserve its inline value in this generic test
                 // representation before the following lock deletion removes
@@ -506,8 +611,7 @@ fn write_modifies(engine: &BTreeEngine, modifies: Vec<Modify>) -> EngineResult<(
                 if cf == CF_WRITE {
                     if let Ok(write) = WriteRef::parse(&v) {
                         if write.write_type == WriteType::Put && write.short_value.is_none() {
-                            let lock_key = k.clone().truncate_ts().unwrap();
-                            if let Some(lock_value) = trees[cf_index(CF_LOCK)].get(&lock_key) {
+                            if let Some(lock_value) = trees[cf_index(CF_LOCK)].data.get(&k) {
                                 if let tikv_util::Either::Left(lock) =
                                     txn_types::parse_lock(lock_value).unwrap()
                                 {
@@ -521,24 +625,20 @@ fn write_modifies(engine: &BTreeEngine, modifies: Vec<Modify>) -> EngineResult<(
                         }
                     }
                 }
-                trees[cf_index(cf)].insert(k, v);
+                Arc::make_mut(&mut trees[cf_index(cf)].versions)
+                    .entry(k)
+                    .or_default()
+                    .insert(ts, v);
             }
             Modify::PessimisticLock(k, lock) => {
                 let v = lock.into_lock().to_bytes();
-                trees[cf_index(CF_LOCK)].insert(k, v);
+                Arc::make_mut(&mut trees[cf_index(CF_LOCK)].data).insert(k, v);
             }
             Modify::DeleteRange(cf, start_key, end_key, notify_only) => {
                 if notify_only {
                     continue;
                 }
-                let tree = &mut trees[cf_index(cf)];
-                let keys = tree
-                    .range((Included(start_key), Excluded(end_key)))
-                    .map(|(key, _)| key.clone())
-                    .collect::<Vec<_>>();
-                for key in keys {
-                    tree.remove(&key);
-                }
+                trees[cf_index(cf)].delete_range(&start_key, &end_key);
             }
         };
     }
@@ -646,7 +746,7 @@ pub mod tests {
         }
 
         let iter_op = IterOptions::default();
-        let tree = engine.get_cf(CF_DEFAULT);
+        let tree = engine.get_cf(CF_DEFAULT).read().unwrap().encoded_entries();
         let mut iter = BTreeEngineIterator::new(tree, iter_op);
         assert!(!iter.valid().unwrap());
 
@@ -680,7 +780,10 @@ pub mod tests {
     #[test]
     fn test_get_not_exist_cf() {
         let engine = BTreeEngine::new(&[]);
-        ::panic_hook::recover_safe(|| engine.get_cf("not_exist_cf")).unwrap_err();
+        ::panic_hook::recover_safe(|| {
+            engine.get_cf("not_exist_cf");
+        })
+        .unwrap_err();
     }
 
     #[test]
@@ -691,9 +794,10 @@ pub mod tests {
             let value = b"value".to_vec();
             write_modifies(
                 &engine,
-                vec![Modify::Put(
+                vec![Modify::PutVersion(
                     CF_WRITE,
-                    Key::from_raw(raw_key).append_ts(commit_ts),
+                    Key::from_raw(raw_key),
+                    commit_ts,
                     Write::new(WriteType::Put, 1.into(), Some(value.clone()))
                         .as_ref()
                         .to_bytes(),
@@ -716,6 +820,286 @@ pub mod tests {
         let mut api_v2_key = vec![b'x', 0, 0, 1];
         api_v2_key.extend_from_slice(b"key");
         check(ApiVersion::V2, &api_v2_key);
+    }
+
+    fn versioned_put(raw_key: &[u8], ts: u64, value: &[u8]) -> Modify {
+        Modify::PutVersion(
+            CF_WRITE,
+            Key::from_raw(raw_key),
+            ts.into(),
+            Write::new(
+                WriteType::Put,
+                ts.saturating_sub(1).into(),
+                Some(value.to_vec()),
+            )
+            .as_ref()
+            .to_bytes(),
+        )
+    }
+
+    #[test]
+    fn test_mixed_versioned_and_legacy_writes_preserve_old_snapshots() {
+        // The generic request adapter represents callers still using encoded keys.
+        let legacy = |modify| Modify::from(kvproto::raft_cmdpb::Request::from(modify));
+        for raw_key in [b"".as_slice(), b"a\0", b"12345678", b"x\0\0\x01key"] {
+            let mut engine = BTreeEngine::default();
+            let key = Key::from_raw(raw_key);
+            write_modifies(
+                &engine,
+                vec![
+                    legacy(versioned_put(raw_key, 20, b"old")),
+                    versioned_put(raw_key, 40, b"new"),
+                    Modify::Put(CF_DEFAULT, key.clone(), b"raw-old".to_vec()),
+                ],
+            )
+            .unwrap();
+            let old = engine.snapshot(Default::default()).unwrap();
+            let mut old_iter = old.iter(CF_WRITE, IterOptions::default()).unwrap();
+
+            // Overwrite through the new interface, then delete through the old one.
+            write_modifies(
+                &engine,
+                vec![
+                    versioned_put(raw_key, 20, b"updated"),
+                    legacy(Modify::DeleteVersion(CF_WRITE, key.clone(), 40.into())),
+                    Modify::Put(CF_DEFAULT, key.clone(), b"raw-new".to_vec()),
+                ],
+            )
+            .unwrap();
+            let new = engine.snapshot(Default::default()).unwrap();
+            assert!(old.get_version(CF_WRITE, &key, 40.into()).is_some());
+            assert!(new.get_version(CF_WRITE, &key, 40.into()).is_none());
+            assert!(new.get_version(CF_WRITE, &key, 21.into()).is_none());
+            assert_eq!(old.get(&key).unwrap().unwrap(), b"raw-old");
+            assert_eq!(new.get(&key).unwrap().unwrap(), b"raw-new");
+
+            // Encoded reads and iteration expose the same exact versions.
+            assert_eq!(
+                old.get_cf(CF_WRITE, &key.clone().append_ts(40.into()))
+                    .unwrap(),
+                old.get_version(CF_WRITE, &key, 40.into())
+            );
+            assert!(
+                new.get_cf(CF_WRITE, &key.clone().append_ts(40.into()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(old_iter.seek_to_first().unwrap());
+            assert_eq!(
+                old_iter.key(),
+                key.clone().append_ts(40.into()).as_encoded()
+            );
+            assert!(old_iter.next().unwrap());
+            assert_eq!(
+                old_iter.key(),
+                key.clone().append_ts(20.into()).as_encoded()
+            );
+            assert!(!old_iter.next().unwrap());
+
+            // Build both lazy projections only after the engine has changed.
+            let old_item =
+                old.get_kvengine_snap()
+                    .unwrap()
+                    .core
+                    .get(kvengine::WRITE_CF, raw_key, 40);
+            assert_eq!(old_item.get_value(), b"new");
+            let old_item =
+                old.get_kvengine_snap()
+                    .unwrap()
+                    .core
+                    .get(kvengine::WRITE_CF, raw_key, 20);
+            assert_eq!(old_item.get_value(), b"old");
+            let new_item =
+                new.get_kvengine_snap()
+                    .unwrap()
+                    .core
+                    .get(kvengine::WRITE_CF, raw_key, 40);
+            assert_eq!(new_item.get_value(), b"updated");
+        }
+    }
+
+    #[test]
+    fn test_legacy_requests_preserve_empty_encoded_keys() {
+        let mut engine = BTreeEngine::default();
+        let key = Key::from_encoded(vec![]);
+        for ts in [TimeStamp::zero(), 20.into(), TimeStamp::max()] {
+            let value = Write::new_rollback(ts, false).as_ref().to_bytes();
+            let request = kvproto::raft_cmdpb::Request::from(Modify::PutVersion(
+                CF_WRITE,
+                key.clone(),
+                ts,
+                value.clone(),
+            ));
+            write_modifies(&engine, vec![Modify::from(request)]).unwrap();
+            let snap = engine.snapshot(Default::default()).unwrap();
+            assert_eq!(snap.get_version(CF_WRITE, &key, ts), Some(value.clone()));
+            assert_eq!(
+                snap.get_cf(CF_WRITE, &key.clone().append_ts(ts)).unwrap(),
+                Some(value)
+            );
+
+            write_modifies(
+                &engine,
+                vec![Modify::DeleteVersion(CF_WRITE, key.clone(), ts)],
+            )
+            .unwrap();
+            let new = engine.snapshot(Default::default()).unwrap();
+            assert!(
+                new.get_cf(CF_WRITE, &key.clone().append_ts(ts))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(snap.get_version(CF_WRITE, &key, ts).is_some());
+        }
+    }
+
+    #[test]
+    fn test_legacy_iterator_preserves_version_order_and_bounds() {
+        let mut engine = BTreeEngine::default();
+        let raw_keys = [b"".as_slice(), b"a\0", b"a\0long", b"bbbbbbbb"];
+        let mut expected = Vec::new();
+        for raw_key in raw_keys {
+            for ts in [0, 20, u64::MAX] {
+                write_modifies(&engine, vec![versioned_put(raw_key, ts, b"value")]).unwrap();
+                expected.push(Key::from_raw(raw_key).append_ts(ts.into()));
+            }
+        }
+        expected.sort();
+        let snap = engine.snapshot(Default::default()).unwrap();
+        let mut iter = snap.iter(CF_WRITE, IterOptions::default()).unwrap();
+        let mut actual = Vec::new();
+        let mut valid = iter.seek_to_first().unwrap();
+        while valid {
+            actual.push(Key::from_encoded_slice(iter.key()));
+            valid = iter.next().unwrap();
+        }
+        assert_eq!(actual, expected);
+        actual.clear();
+        let mut valid = iter.seek_to_last().unwrap();
+        while valid {
+            actual.push(Key::from_encoded_slice(iter.key()));
+            valid = iter.prev().unwrap();
+        }
+        assert_eq!(actual, expected.iter().rev().cloned().collect::<Vec<_>>());
+
+        let between = Key::from_raw(b"a\0").append_ts(21.into());
+        assert!(iter.seek(&between).unwrap());
+        assert_eq!(
+            iter.key(),
+            Key::from_raw(b"a\0").append_ts(20.into()).as_encoded()
+        );
+        assert!(iter.seek_for_prev(&between).unwrap());
+        assert_eq!(
+            iter.key(),
+            Key::from_raw(b"a\0")
+                .append_ts(TimeStamp::max())
+                .as_encoded()
+        );
+
+        let mut options = IterOptions::default();
+        options.set_lower_bound(b"a\0", 0);
+        options.set_upper_bound(b"bbbbbbbb", 0);
+        let mut iter = snap.iter(CF_WRITE, options).unwrap();
+        actual.clear();
+        let mut valid = iter.seek_to_first().unwrap();
+        while valid {
+            actual.push(Key::from_encoded_slice(iter.key()));
+            valid = iter.next().unwrap();
+        }
+        assert_eq!(actual, expected[3..9]);
+    }
+
+    #[test]
+    fn test_delete_range_respects_version_bounds_and_notify_only() {
+        let mut engine = BTreeEngine::default();
+        let raw_keys = [b"a".as_slice(), b"b", b"b\0", b"c"];
+        for raw_key in raw_keys {
+            let mut modifies = vec![Modify::Put(
+                CF_WRITE,
+                Key::from_raw(raw_key),
+                b"generic".to_vec(),
+            )];
+            for ts in [0, 20, u64::MAX] {
+                modifies.push(versioned_put(raw_key, ts, b"value"));
+            }
+            write_modifies(&engine, modifies).unwrap();
+        }
+        let old = engine.snapshot(Default::default()).unwrap();
+        let start = Key::from_raw(b"b").append_ts(TimeStamp::max());
+        let end = Key::from_raw(b"b").append_ts(20.into());
+        write_modifies(
+            &engine,
+            vec![Modify::DeleteRange(
+                CF_WRITE,
+                start.clone(),
+                end.clone(),
+                true,
+            )],
+        )
+        .unwrap();
+        let unchanged = engine.snapshot(Default::default()).unwrap();
+        assert!(
+            unchanged
+                .get_version(CF_WRITE, &Key::from_raw(b"b"), TimeStamp::max())
+                .is_some()
+        );
+
+        // Timestamp bounds delete just one version, leaving the exclusive endpoint.
+        write_modifies(
+            &engine,
+            vec![Modify::DeleteRange(CF_WRITE, start, end, false)],
+        )
+        .unwrap();
+        let partial = engine.snapshot(Default::default()).unwrap();
+        assert!(
+            partial
+                .get_version(CF_WRITE, &Key::from_raw(b"b"), TimeStamp::max())
+                .is_none()
+        );
+        assert!(
+            partial
+                .get_version(CF_WRITE, &Key::from_raw(b"b"), 20.into())
+                .is_some()
+        );
+        assert!(
+            partial
+                .get_version(CF_WRITE, &Key::from_raw(b"b"), 0.into())
+                .is_some()
+        );
+        assert_eq!(
+            partial
+                .get_cf(CF_WRITE, &Key::from_raw(b"b"))
+                .unwrap()
+                .unwrap(),
+            b"generic"
+        );
+
+        // Logical key bounds delete all versions and ordinary KV entries in range.
+        write_modifies(
+            &engine,
+            vec![Modify::DeleteRange(
+                CF_WRITE,
+                Key::from_raw(b"a"),
+                Key::from_raw(b"c"),
+                false,
+            )],
+        )
+        .unwrap();
+        let new = engine.snapshot(Default::default()).unwrap();
+        for raw_key in raw_keys {
+            let key = Key::from_raw(raw_key);
+            assert_eq!(
+                new.get_cf(CF_WRITE, &key).unwrap().is_some(),
+                raw_key == b"c"
+            );
+            for ts in [0, 20, u64::MAX] {
+                assert!(old.get_version(CF_WRITE, &key, ts.into()).is_some());
+                assert_eq!(
+                    new.get_version(CF_WRITE, &key, ts.into()).is_some(),
+                    raw_key == b"c"
+                );
+            }
+        }
     }
 
     #[test]

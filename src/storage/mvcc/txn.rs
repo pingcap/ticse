@@ -265,13 +265,13 @@ impl MvccTxn {
     }
 
     pub(crate) fn put_value(&mut self, key: Key, ts: TimeStamp, value: Value) {
-        let write = Modify::Put(CF_DEFAULT, key.append_ts(ts), value);
+        let write = Modify::PutVersion(CF_DEFAULT, key, ts, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
 
     pub(crate) fn delete_value(&mut self, key: Key, ts: TimeStamp) {
-        let write = Modify::Delete(CF_DEFAULT, key.append_ts(ts));
+        let write = Modify::DeleteVersion(CF_DEFAULT, key, ts);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -279,7 +279,7 @@ impl MvccTxn {
     /// Note: This method is also used by resolving locks during restoring
     /// keyspace.
     pub fn put_write(&mut self, key: Key, ts: TimeStamp, value: Value) {
-        let write = Modify::Put(CF_WRITE, key.append_ts(ts), value);
+        let write = Modify::PutVersion(CF_WRITE, key, ts, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }

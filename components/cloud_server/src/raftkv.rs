@@ -880,8 +880,8 @@ fn encode_write(data: &mut WriteData) -> EncodedWrite {
 
 fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
     match modify {
-        Modify::Put(CF_WRITE, key, value) => {
-            let commit_ts = key.decode_ts().unwrap().into_inner();
+        Modify::PutVersion(CF_WRITE, key, commit_ts, value) => {
+            let commit_ts = commit_ts.into_inner();
             let raw_key = key.into_raw().unwrap();
             builder.append_shared_lock_modify_write_put(&raw_key, commit_ts, &value);
         }
@@ -893,7 +893,7 @@ fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
             let raw_key = key.into_raw().unwrap();
             builder.append_shared_lock_modify_lock_delete(&raw_key);
         }
-        Modify::Delete(CF_WRITE, key) => {
+        Modify::DeleteVersion(CF_WRITE, key, _) => {
             debug_assert!(
                 false,
                 "shared-lock modifies should not contain Delete(CF_WRITE): {:?}",
@@ -924,13 +924,13 @@ fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>
     // shared-lock wrapper update for the same raw key.
     for modify in modifies {
         match &modify {
-            Modify::Put(CF_WRITE, ..) => {
+            Modify::PutVersion(CF_WRITE, ..) => {
                 append_shared_lock_modify(builder, modify);
             }
             Modify::Put(CF_LOCK, ..) | Modify::Delete(CF_LOCK, ..) => {
                 lock_cf_modifies.push(modify);
             }
-            Modify::Delete(CF_WRITE, _) => {
+            Modify::DeleteVersion(CF_WRITE, ..) => {
                 debug_assert!(
                     false,
                     "shared-lock modifies should not contain Delete(CF_WRITE): {:?}",
@@ -985,7 +985,7 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     let mut default_vals = modifies
         .iter_mut()
         .filter_map(|m| {
-            if let Modify::Put(CF_DEFAULT, k, v) = m {
+            if let Modify::PutVersion(CF_DEFAULT, k, _, v) = m {
                 Some((k.to_raw().unwrap(), mem::take(v)))
             } else {
                 None
@@ -1012,7 +1012,7 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
                 }
                 builder.append_lock(&raw_key, &val);
             }
-            Modify::Put(CF_DEFAULT, ..) => {}
+            Modify::PutVersion(CF_DEFAULT, ..) => {}
             _ => unreachable!("unexpected modify {:?}", m),
         }
     }
@@ -1025,8 +1025,7 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 fn append_compact_commit_entries(builder: &mut CustomBuilder, modifies: &[Modify]) {
     for modify in modifies {
         match modify {
-            Modify::Put(CF_WRITE, key, _) => {
-                let commit_ts = key.decode_ts().unwrap();
+            Modify::PutVersion(CF_WRITE, key, commit_ts, _) => {
                 let raw_key = key.to_raw().unwrap();
                 builder.append_commit(&raw_key, commit_ts.into_inner());
                 // value will be fetched during applying.
@@ -1070,7 +1069,7 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     let mut default_vals = modifies
         .iter_mut()
         .filter_map(|m| {
-            if let Modify::Put(CF_DEFAULT, k, v) = m {
+            if let Modify::PutVersion(CF_DEFAULT, k, _, v) = m {
                 Some((k.to_raw().unwrap(), mem::take(v)))
             } else {
                 None
@@ -1080,9 +1079,8 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 
     for m in modifies {
         match m {
-            Modify::Put(CF_WRITE, key, val) => {
-                let commit_ts = key.decode_ts().unwrap().into_inner();
-                let key = key.truncate_ts().unwrap();
+            Modify::PutVersion(CF_WRITE, key, commit_ts, val) => {
+                let commit_ts = commit_ts.into_inner();
                 let del_lock = deleted_lock.contains(&key);
                 let raw_key = key.into_raw().unwrap();
                 let write = WriteRef::parse(&val).unwrap();
@@ -1096,7 +1094,7 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
                 let start_ts = write.start_ts.into_inner();
                 builder.append_one_pc(&raw_key, &value, is_extra, del_lock, start_ts, commit_ts);
             }
-            Modify::Delete(CF_LOCK, _) | Modify::Put(CF_DEFAULT, ..) => {}
+            Modify::Delete(CF_LOCK, _) | Modify::PutVersion(CF_DEFAULT, ..) => {}
             _ => unreachable!("unexpected modify: {:?}", m),
         }
     }
@@ -1145,9 +1143,8 @@ fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_loc
 
     for modify in modifies {
         match modify {
-            Modify::Put(CF_WRITE, key, _) => {
-                let start_ts = key.decode_ts().unwrap().into_inner();
-                let key = key.truncate_ts().unwrap();
+            Modify::PutVersion(CF_WRITE, key, start_ts, _) => {
+                let start_ts = start_ts.into_inner();
                 let del_lock = deleted_locks.remove(&key);
                 let raw_key = key.into_raw().unwrap();
                 builder.append_rollback(&raw_key, start_ts, del_lock);
@@ -1159,7 +1156,7 @@ fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_loc
                 // The EXTRA_CF ensures no overlapped rollback and commit
                 // record, so we ignore them.
             }
-            Modify::Delete(CF_WRITE, _) => {
+            Modify::DeleteVersion(CF_WRITE, ..) => {
                 // No need to collapse rollback write due to the EXTRA_CF.
             }
             _ => unreachable!("unexpected modify: {:?}", modify),
@@ -1193,7 +1190,7 @@ fn build_check_txn_status(
                 rlog::CustomRaftLogType::Rollback
             }
         }
-        Modify::Put(CF_WRITE, ..) | Modify::Delete(CF_WRITE, ..) => {
+        Modify::PutVersion(CF_WRITE, ..) | Modify::DeleteVersion(CF_WRITE, ..) => {
             rlog::CustomRaftLogType::Rollback
         }
         _ => unreachable!("unexpected modifies: {:?}", modifies),
@@ -1236,7 +1233,7 @@ fn build_resolve_lock(
             key_modifies
         );
         if key_modifies.len() == 2 {
-            if let Modify::Put(CF_WRITE, _, value) = &key_modifies[0] {
+            if let Modify::PutVersion(CF_WRITE, _, _, value) = &key_modifies[0] {
                 let write = WriteRef::parse(value).unwrap();
                 if write.write_type != WriteType::Rollback {
                     assert!(matches!(&key_modifies[1], Modify::Delete(CF_LOCK, _)));
@@ -1260,7 +1257,7 @@ fn is_reversed_resolve_lock_commit_group(modifies: &[Modify]) -> bool {
         return false;
     }
     match &modifies[1] {
-        Modify::Put(CF_WRITE, _, v) => {
+        Modify::PutVersion(CF_WRITE, _, _, v) => {
             WriteRef::parse(v).unwrap().write_type != WriteType::Rollback
         }
         _ => false,
@@ -1318,7 +1315,7 @@ mod tests {
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv_kv::BTreeEngine;
     use tracker::TrackerToken;
-    use txn_types::{SHORT_VALUE_MAX_LEN, Write};
+    use txn_types::{SHORT_VALUE_MAX_LEN, TimeStamp, Write};
     use uuid::Uuid;
 
     use super::*;
@@ -1416,7 +1413,7 @@ mod tests {
         .unwrap();
         let (tx, rx) = mpsc::channel();
         let get_modify_value = |modify: &_| match modify {
-            Modify::Put(_, _, v) => v.clone(),
+            Modify::Put(_, _, v) | Modify::PutVersion(_, _, _, v) => v.clone(),
             Modify::PessimisticLock(_, lock) => lock.to_lock().to_bytes(),
             _ => unreachable!("unexpected modify: {:?}", modify),
         };
@@ -2023,11 +2020,79 @@ mod tests {
     }
 
     #[test]
+    fn test_versioned_transactions_preserve_one_pc_and_rollback_logs() {
+        use tikv::storage::mvcc::MvccTxn;
+
+        for raw_key in [b"".as_slice(), b"k\0", b"12345678", b"x\0\0\x01key"] {
+            for delete_lock in [false, true] {
+                // 1PC must still match the unversioned lock key and preserve the
+                // data/extra-CF distinction for Put, Delete, and Lock records.
+                for write_type in [WriteType::Put, WriteType::Delete, WriteType::Lock] {
+                    let key = Key::from_raw(raw_key);
+                    let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new(10.into()));
+                    let value = if write_type == WriteType::Put {
+                        b"value".as_slice()
+                    } else {
+                        b""
+                    };
+                    txn.put_write(
+                        key.clone(),
+                        TimeStamp::max(),
+                        Write::new(write_type, 10.into(), Some(value.to_vec()))
+                            .as_ref()
+                            .to_bytes(),
+                    );
+                    if delete_lock {
+                        txn.unlock_key(key, true, TimeStamp::max());
+                    }
+                    let mut data = WriteData::from_modifies(txn.into_modifies());
+                    data.extra.one_pc = true;
+                    let actual = modifies_to_requests(&Context::default(), &mut data);
+                    let mut expected = CustomBuilder::new();
+                    expected.set_type(rlog::CustomRaftLogType::OnePc);
+                    expected.append_one_pc(
+                        raw_key,
+                        value,
+                        write_type == WriteType::Lock,
+                        delete_lock,
+                        10,
+                        u64::MAX,
+                    );
+                    assert_eq!(actual.get_data(), expected.build().get_data());
+                }
+
+                // Rollback writes carry start_ts as their version. The suffix
+                // must not affect whether the lock deletion matches this key.
+                let key = Key::from_raw(raw_key);
+                let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new(10.into()));
+                txn.put_write(
+                    key.clone(),
+                    10.into(),
+                    Write::new(WriteType::Rollback, 10.into(), None)
+                        .as_ref()
+                        .to_bytes(),
+                );
+                if delete_lock {
+                    txn.unlock_key(key, false, TimeStamp::zero());
+                }
+                let mut data = WriteData::from_modifies(txn.into_modifies());
+                data.set_req_type(ReqType::Rollback);
+                let actual = modifies_to_requests(&Context::default(), &mut data);
+                let mut expected = CustomBuilder::new();
+                expected.set_type(rlog::CustomRaftLogType::Rollback);
+                expected.append_rollback(raw_key, 10, delete_lock);
+                assert_eq!(actual.get_data(), expected.build().get_data());
+            }
+        }
+    }
+
+    #[test]
     fn test_normal_commit_uses_legacy_commit_log() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 txn_types::Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2073,9 +2138,10 @@ mod tests {
     #[test]
     fn test_mixed_commit_resolve_lock_log_uses_existing_encoding() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2115,9 +2181,10 @@ mod tests {
     fn test_resolve_lock_debug_asserts_reversed_commit_group() {
         let mut data = WriteData::from_modifies(vec![
             Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2133,17 +2200,19 @@ mod tests {
     #[should_panic(expected = "unexpected ResolveLock modifies for one key")]
     fn test_resolve_lock_debug_asserts_unexpected_three_entry_group() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
             Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(31.into()),
+                Key::from_raw(b"pk"),
+                31.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2157,9 +2226,10 @@ mod tests {
     #[test]
     fn test_shared_lock_commit_uses_shared_lock_replay_log() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"k1").append_ts(20.into()),
+                Key::from_raw(b"k1"),
+                20.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2229,17 +2299,19 @@ mod tests {
     #[test]
     fn test_mixed_commit_uses_shared_lock_replay_log() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
             Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"sk").append_ts(30.into()),
+                Key::from_raw(b"sk"),
+                30.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2299,9 +2371,10 @@ mod tests {
     #[test]
     fn test_shared_lock_resolve_lock_uses_shared_lock_entries() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"k1").append_ts(20.into()),
+                Key::from_raw(b"k1"),
+                20.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2348,17 +2421,19 @@ mod tests {
     #[test]
     fn test_shared_lock_modifies_orders_same_key_write_puts_before_lock_updates() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"k1").append_ts(20.into()),
+                Key::from_raw(b"k1"),
+                20.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
             Modify::Put(CF_LOCK, Key::from_raw(b"k1"), b"remaining".to_vec()),
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"k1").append_ts(11.into()),
+                Key::from_raw(b"k1"),
+                11.into(),
                 Write::new(WriteType::Rollback, 11.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2434,17 +2509,19 @@ mod tests {
     #[test]
     fn test_mixed_resolve_lock_uses_shared_lock_replay_log() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
             Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"sk").append_ts(30.into()),
+                Key::from_raw(b"sk"),
+                30.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
