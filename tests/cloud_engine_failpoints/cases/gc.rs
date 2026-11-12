@@ -7,8 +7,8 @@ use futures::executor::block_on;
 use more_asserts::assert_le;
 use pd_client::PdClient;
 use test_cloud_server::{
-    ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
-    util::request_major_compaction,
+    MajorCompactionTarget, ServerCluster, ServerClusterBuilder, alloc_node_id_vec,
+    keyspace::CreateKeyspaceOptions,
 };
 use txn_types::{Key, NULL_KEYSPACE_ID};
 
@@ -93,58 +93,29 @@ fn test_gc_safe_point_passing_to_compaction() {
 
     fail::cfg("trigger_major_compaction_no_skip_on_empty", "return").unwrap();
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    request_major_compaction(&runtime, &pd_client, NULL_KEYSPACE_ID);
-    for &keyspace_id in keyspace_ids {
-        request_major_compaction(&runtime, &pd_client, keyspace_id);
+    // Split requests can finish before the child peers have applied their
+    // snapshots. Compact each region only after it exists on all replicas;
+    // otherwise the keyspace-wide request can miss a new child entirely.
+    for (&keyspace_id, expected) in keyspace_ids.iter().zip([10003, 10005, 10007]) {
+        let key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        cluster.wait_region_replicated(&key, node_ids.len());
+        let region_id = pd_client
+            .get_region(Key::from_raw(&key).as_encoded())
+            .unwrap()
+            .id;
+        cluster.request_major_compaction(
+            MajorCompactionTarget::Region(region_id),
+            false,
+            Duration::from_secs(10),
+        );
+        wait_max_used_gc_safe_point(
+            &cluster,
+            &node_ids,
+            region_id,
+            expected,
+            Duration::from_secs(5),
+        );
     }
-
-    // TODO: The `major-compact` HTTP API, which is used in
-    //   `request_major_compaction`, doesn't handle the null keyspace properly.
-    //   Therefore the check on the null keyspace cannot pass as expected. we
-    //   may enable this check when the API is fixed, or there's found to be some
-    //   other ways to trigger the compaction.
-    // let null_ks_region = pd_client.get_region(b"t").unwrap().id;
-    // wait_max_used_gc_safe_point(
-    //     &cluster,
-    //     &node_ids,
-    //     null_ks_region,
-    //     10001,
-    //     Duration::from_secs(5),
-    // );
-    let ks1_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[0])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks1_region,
-        10003,
-        Duration::from_secs(5),
-    );
-    let ks2_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[1])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks2_region,
-        10005,
-        Duration::from_secs(5),
-    );
-    let ks3_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[2])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks3_region,
-        10007,
-        Duration::from_secs(5),
-    );
 
     fail::remove("trigger_major_compaction_no_skip_on_empty");
 }
