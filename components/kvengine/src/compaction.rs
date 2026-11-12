@@ -1705,8 +1705,46 @@ impl Engine {
         }
     }
 
-    /// Returns the cached scope count; Watch's shard counts are not one atomic
-    /// snapshot.
+    /// Copies all cached raw scope safe points for metrics, including zero and
+    /// NULL values. GC decisions must use `get_gc_safe_point` to resolve
+    /// unified/default scopes. Watch reads may observe partial publication.
+    pub fn all_gc_safe_points(&self) -> Vec<(u32, u64)> {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states
+                .iter()
+                .map(|state| (*state.key(), state.gc_safe_point.into_inner()))
+                .collect(),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                snapshot
+                    .keyspace_gc_states
+                    .iter()
+                    .map(|(&id, state)| (id, state.gc_safe_point.into_inner()))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Counts cached GC keyspaces, excluding NULL only when present. Zero safe
+    /// points still count. Watch's shard counts and NULL lookup are not atomic;
+    /// this approximation is for selecting the metric reporting policy only.
+    pub fn gc_keyspace_count(&self) -> usize {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states.len().saturating_sub(usize::from(
+                states.contains_key(&txn_types::NULL_KEYSPACE_ID),
+            )),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                snapshot.keyspace_gc_states.len()
+                    - usize::from(
+                        snapshot
+                            .keyspace_gc_states
+                            .contains_key(&txn_types::NULL_KEYSPACE_ID),
+                    )
+            }),
+        }
+    }
+
+    /// Returns the cached scope count, including NULL; Watch's shard counts are
+    /// not one atomic snapshot.
     pub fn gc_states_cache_len(&self) -> usize {
         match &self.cluster_gc_states {
             GcStatesCache::Watch(states) => states.len(),

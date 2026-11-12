@@ -794,6 +794,16 @@ pub struct Config {
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
 
+    /// `raftstore.gc-safe-point-metrics-keyspace-count-threshold` defaults to
+    /// 256. Apply `skip-storage-size-metrics-threshold` to GC safe point
+    /// metrics only when the known GC keyspace count, excluding NULL, is
+    /// greater than this threshold. SYSTEM is always exempt from size
+    /// filtering. Zero filters any nonempty keyspace population. This
+    /// switches reporting modes; it is not a metric-series cap. Changing it
+    /// requires a restart.
+    #[online_config(skip)]
+    pub gc_safe_point_metrics_keyspace_count_threshold: usize,
+
     #[online_config(submodule)]
     pub cold_region: ColdRegionConfig,
 
@@ -958,6 +968,7 @@ impl Default for Config {
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
+            gc_safe_point_metrics_keyspace_count_threshold: 256,
         }
     }
 }
@@ -1526,6 +1537,41 @@ mod tests {
                 .diff(&configured)
                 .contains_key("enable_watch_gc_states")
         );
+    }
+
+    #[test]
+    fn test_gc_safe_point_metrics_count_threshold_is_startup_only() {
+        let default_cfg = Config::default();
+        assert_eq!(
+            default_cfg.gc_safe_point_metrics_keyspace_count_threshold,
+            256
+        );
+        let omitted: Config = toml::from_str("").unwrap();
+        assert_eq!(omitted.gc_safe_point_metrics_keyspace_count_threshold, 256);
+
+        for threshold in [0, 7] {
+            let cfg: Config = toml::from_str(&format!(
+                "gc-safe-point-metrics-keyspace-count-threshold = {threshold}"
+            ))
+            .unwrap();
+            assert_eq!(
+                cfg.gc_safe_point_metrics_keyspace_count_threshold,
+                threshold
+            );
+            let decoded: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(
+                decoded.gc_safe_point_metrics_keyspace_count_threshold,
+                threshold
+            );
+            assert_eq!(
+                cfg.typed()
+                    .get("gc_safe_point_metrics_keyspace_count_threshold"),
+                Some(&online_config::ConfigValue::Skip)
+            );
+            assert!(default_cfg.diff(&cfg).is_empty());
+        }
+        toml::from_str::<Config>("gc-safe-point-metrics-keyspace-count-threshold = -1")
+            .unwrap_err();
     }
 
     #[test]
