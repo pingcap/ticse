@@ -2007,7 +2007,9 @@ impl HashIndexBuilder {
     }
 
     pub(crate) fn build(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
+        // Each entry stores an 8-byte hash and two 2-byte indexes.
         let entry_capacity = format::checked_u32_product(self.key_hashes.len(), 12)?;
+        // Target 2–4 entries per bucket with a power-of-two count, at least 2.
         let num_buckets = (self
             .key_hashes
             .len()
