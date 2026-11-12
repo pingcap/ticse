@@ -1010,7 +1010,11 @@ Split flow (high level).
   child shard ID in a small `ApplyMsg::PendingSplit.skip_new_shard_ids` list so
   kvengine replay will not materialize a stale child shard.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
-- Store FSM updates `RegionMap` and registers new peers.
+- Store FSM updates `RegionMap` and registers new peers. Split children on the
+  parent leader's Store inherit its in-memory pessimistic locks before their
+  first election. [Ready role handling](src/store/peer.rs) must preserve these
+  locks through initial candidacy and leadership, while clearing them on a
+  transition to Follower or loss of previously initialized leadership.
 
 Why split checks are strict.
 - Split changes region ranges and must be serialized with metadata updates.

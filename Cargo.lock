@@ -3839,7 +3839,6 @@ dependencies = [
  "slog-global",
  "strum 0.20.0",
  "tempfile",
- "thread_local",
  "tikv_alloc",
  "tikv_util",
  "tokio",

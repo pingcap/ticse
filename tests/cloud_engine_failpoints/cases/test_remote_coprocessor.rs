@@ -601,17 +601,12 @@ impl WorkerHttpFixture {
         }
         let engine = cluster.get_kvengine(node);
         if storage != WorkerSnapshot::Memtable {
-            must_wait(
-                || {
-                    engine.get_all_shard_stats().iter().any(|s| {
-                        s.keyspace == 1
-                            && (s.l0_table_count > 0
-                                || s.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0))
-                    })
-                },
-                30,
-                || "snapshot has no flushed files".to_owned(),
-            );
+            // Initial empty L0 files do not prove the test rows are on disk.
+            // Flush all of keyspace 1 so its request must perform cold DFS IO.
+            let key = build_row_key(1, &schema, &mut eval.lock().unwrap(), 0);
+            let region_id = client.get_region_id(&key);
+            cluster.flush_memtable(region_id).unwrap();
+            assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(30)));
         }
         if storage.uses_ia() {
             let dfs = cluster.get_dfs().unwrap();

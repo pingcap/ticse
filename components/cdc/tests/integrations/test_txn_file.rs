@@ -92,15 +92,17 @@ fn build_txn_file_chunk_with_ops(
 ) -> Vec<u64> {
     let mut builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
     for (key, op, value) in rows {
-        builder.add_entry(
-            InnerKey::from_outer_key(key),
-            *op,
-            PessimisticAction::SkipCheck,
-            value,
-        );
+        builder
+            .add_entry(
+                InnerKey::from_outer_key(key),
+                *op,
+                PessimisticAction::SkipCheck,
+                value,
+            )
+            .unwrap();
     }
     let mut data = Vec::new();
-    builder.finish(&mut data);
+    builder.finish(&mut data).unwrap();
     let opts = dfs::Options::default().with_type(FileType::TxnChunk);
     dfs.get_runtime()
         .block_on(dfs.create(chunk_id, Bytes::from(data), opts))

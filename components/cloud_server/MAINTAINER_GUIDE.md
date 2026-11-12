@@ -468,6 +468,10 @@ Why two layers.
 
 IO metrics flusher.
 - IO stats are collected from either the OS collector or the rate limiter.
+- Proc accounting derives `Other` from process I/O minus classified thread I/O.
+  Only threads that change I/O type need TLS registration. Process sampling must
+  precede the thread snapshot and flush; incomplete samples keep `Other` unchanged.
+  Sampling skew can delay `Other` increments until a later collection.
 - A background task periodically flushes IO metrics to Prometheus.
 
 ### Kubernetes disk capacity check

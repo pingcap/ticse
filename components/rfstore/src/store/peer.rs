@@ -607,6 +607,9 @@ pub(crate) struct Peer {
     reported_leader_id: u64,
     leader_missing_time: Option<Instant>,
     leader_lease: Lease,
+    /// Role observed by the last processed Ready, before any batched
+    /// transitions.
+    last_ready_role: StateRole,
     /// Runtime-only state used by the cold-region scheduling policy.
     cold_state: ColdPeerState,
     /// Whether current Region metadata needs one more PD heartbeat attempt
@@ -761,6 +764,7 @@ impl Peer {
             delay_destroy: false,
             delay_destroy_merged_target: None,
             reported_leader_id: 0,
+            last_ready_role: StateRole::Follower,
             leader_missing_time: Some(Instant::now()),
             cold_state: ColdPeerState::Regular,
             region_meta_heartbeat_pending: false,
@@ -1983,8 +1987,21 @@ impl Peer {
         export: &mut exporting::PeerContext,
     ) {
         let start = tikv_util::time::Instant::now_coarse();
-        // Update leader lease when the Raft state changes.
-        if let Some(ss) = ready.ss() {
+        // A complete re-election in one batch can leave SoftState unchanged.
+        // Treat a new leader term as a role change so initialization still runs.
+        let leader_term_changed = self.is_leader()
+            && ready
+                .hs()
+                .is_some_and(|hs| hs.get_term() != self.get_store().raft_state.term);
+        let new_leader_state = leader_term_changed.then(|| self.raft_group.raft.soft_state());
+        if let Some(ss) = ready.ss().or(new_leader_state.as_ref()) {
+            // A batch may hide the intermediate Follower state. Revoke old
+            // leadership, but preserve split-inherited locks on first election.
+            if self.last_ready_role == StateRole::Leader || ss.raft_state == StateRole::Follower {
+                self.leader_lease.expire();
+                self.clear_in_memory_pessimistic_locks();
+            }
+            self.last_ready_role = ss.raft_state;
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
@@ -2031,10 +2048,6 @@ impl Peer {
                         }
                     }
                     self.reset_last_leader_committed_idx_tracking();
-                    self.leader_lease.expire();
-                    // Clear in-memory pessimistic locks when losing leadership to prevent
-                    // stale locks from being retained.
-                    self.clear_in_memory_pessimistic_locks();
                 }
                 _ => {}
             }

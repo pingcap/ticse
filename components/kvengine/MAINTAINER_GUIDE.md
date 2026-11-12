@@ -1189,6 +1189,13 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
+  Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
+  directly. Other sessions project temporary bounds and TIMESTAMP literals to
+  session time, preserving DATETIME literals. An optional owned
+  `TimestampProjector` binds both conversions to the caller's row evaluator;
+  without it named zones retain packs. Failed proofs retain packs, including
+  under boolean NOT, and never fall back to a different projection provider.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
   back to the normal handle/version path.
@@ -1476,6 +1483,10 @@ Invariants:
 - TxnFile is identified by (shard_id, shard_ver, start_ts).
 - Contains a list of TxnChunks, each with an index over key ranges.
 - TxnCtx records the key bounds and metadata used for reads.
+- `TxnChunkBuilder::add_entry` checks entry lengths and block/key addresses;
+  finalization checks actual encoded section lengths and cumulative footer
+  offsets before appending output. An accepted entry does not guarantee that
+  the completed chunk fits. Discard the builder on error; no file is published.
 
 ### 21.3 TxnChunkManager
 
