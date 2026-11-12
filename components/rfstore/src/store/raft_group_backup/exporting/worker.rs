@@ -16,8 +16,8 @@ use kvproto::metapb::Region;
 use pd_client::PdClient;
 use raft_proto::eraftpb::Entry;
 use rfenginepb::{
-    FileDependency, InitialSnapshot, RaftEntrySegment, RaftEntrySegmentData,
-    RaftEntrySegmentDataFile, RegionExportState, SegmentPosition,
+    FileDependency, InitialSnapshot, RaftEntrySegment, RaftEntrySegmentData, RegionExportState,
+    SegmentPosition,
 };
 use tikv_util::{box_err, error, info, warn, worker::Runnable};
 use tokio_util::sync::CancellationToken;
@@ -64,9 +64,8 @@ impl Display for Task {
 
 #[derive(Debug)]
 struct EncodedDataFile {
-    keyspace_id: u32,
     data: Bytes,
-    metadata: RaftEntrySegmentDataFile,
+    metadata: RaftEntrySegmentData,
 }
 
 fn dependency(file_type: FileType, file_id: u64) -> (u32, u64) {
@@ -203,15 +202,12 @@ impl Publication {
                 };
                 results.insert(region.region.id, result);
             }
-            let (data, mut metadata) = writer.finish();
-            if !metadata.region_blocks.is_empty() {
-                metadata.id = context.pd.get_tso().await?.into_inner();
-                data_files.push(EncodedDataFile {
-                    keyspace_id: keyspace[0].meta.range.keyspace_id,
-                    data,
-                    metadata,
-                });
+            let (data, mut metadata) = writer.finish(keyspace[0].meta.range.keyspace_id);
+            if metadata.region_blocks.is_empty() {
+                continue;
             }
+            metadata.id = context.pd.get_tso().await?.into_inner();
+            data_files.push(EncodedDataFile { data, metadata });
         }
         Ok(Self {
             data_files,
@@ -230,12 +226,11 @@ impl Publication {
         segment.cluster_id = context.cluster_id;
         segment.store_id = context.store_id;
         segment.initial_snapshots = self.register_snapshots().into();
-        for encoded in std::mem::take(&mut self.data_files) {
-            let mut segment_data = RaftEntrySegmentData::new();
-            segment_data.keyspace_id = encoded.keyspace_id;
-            segment_data.data_files.push(encoded.metadata);
-            segment.segment_data.push(segment_data);
-        }
+        segment.segment_data = self
+            .data_files
+            .drain(..)
+            .map(|file| file.metadata)
+            .collect();
         segment
     }
 

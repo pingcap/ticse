@@ -11,7 +11,7 @@ use kvengine::dfs::{Dfs, FileType, Options};
 use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
-    InitialSnapshot, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentDataFile,
+    InitialSnapshot, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData,
     RaftEntrySegmentRegionBlock,
 };
 use tikv_util::{box_err, errors::BoxError};
@@ -215,9 +215,9 @@ impl SegmentDataFileWriter {
         Ok(())
     }
 
-    /// Finishes the bytes and matching directory; the caller assigns the file
-    /// ID.
-    pub fn finish(mut self) -> (Bytes, RaftEntrySegmentDataFile) {
+    /// Finishes the bytes and matching keyspace directory; the caller assigns
+    /// the file ID.
+    pub fn finish(mut self, keyspace_id: u32) -> (Bytes, RaftEntrySegmentData) {
         let prefix_len = self.preprocess_data.len() as u64;
         for block in &mut self.blocks {
             if block.entry_type != ENTRY_TYPE_PREPROCESS {
@@ -233,10 +233,13 @@ impl SegmentDataFileWriter {
             self.data.copy_within(..data_len, prefix_len);
             self.data[..prefix_len].copy_from_slice(&self.preprocess_data);
         }
-        let mut file = RaftEntrySegmentDataFile::new();
-        file.compression_type = self.compression_type.to();
-        file.region_blocks = self.blocks.into();
-        (self.data.into(), file)
+        let metadata = RaftEntrySegmentData {
+            keyspace_id,
+            compression_type: self.compression_type.to(),
+            region_blocks: self.blocks.into(),
+            ..Default::default()
+        };
+        (self.data.into(), metadata)
     }
 }
 
@@ -324,7 +327,7 @@ pub(crate) mod tests {
             for (id, entries) in &histories {
                 writer.append(*id, entries.clone()).unwrap();
             }
-            let (data, file) = writer.finish();
+            let (data, file) = writer.finish(0);
             assert_eq!(
                 file.region_blocks
                     .iter()

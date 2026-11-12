@@ -107,22 +107,20 @@ pub fn read_archive(dfs: &dyn Dfs, segment_id: u64) -> BTreeMap<(u32, u64), Vec<
         let segment =
             decode_segment(&read_object(dfs, segment_id, FileType::RaftLogSegment).await).unwrap();
         let mut entries = BTreeMap::new();
-        for keyspace in segment.segment_data.into_vec() {
-            for file in keyspace.data_files.into_vec() {
-                let data = read_object(dfs, file.id, FileType::RaftLogSegmentData).await;
-                for block in &file.region_blocks {
-                    let start = block.compressed_offset as usize;
-                    let end = start + block.compressed_length as usize;
-                    let history = if start == end {
-                        Vec::new()
-                    } else {
-                        decode_region_block(&data[start..end], file.compression_type).unwrap()
-                    };
-                    entries
-                        .entry((keyspace.keyspace_id, block.region_id))
-                        .or_insert_with(Vec::new)
-                        .extend(history);
-                }
+        for file in segment.segment_data.into_vec() {
+            let data = read_object(dfs, file.id, FileType::RaftLogSegmentData).await;
+            for block in &file.region_blocks {
+                let start = block.compressed_offset as usize;
+                let end = start + block.compressed_length as usize;
+                let history = if start == end {
+                    Vec::new()
+                } else {
+                    decode_region_block(&data[start..end], file.compression_type).unwrap()
+                };
+                entries
+                    .entry((file.keyspace_id, block.region_id))
+                    .or_insert_with(Vec::new)
+                    .extend(history);
             }
         }
         for history in entries.values_mut() {

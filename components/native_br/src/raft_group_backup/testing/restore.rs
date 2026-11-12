@@ -6,14 +6,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use api_version::ApiV2;
-use bytes::Bytes;
 use kvengine::ShardMeta;
 use kvproto::metapb;
-use raft::eraftpb::Entry;
-use rfenginepb::{
-    RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile, RaftGroupBackupMeta,
-    RegionExport,
-};
+use rfenginepb::{RaftEntrySegment, RaftGroupBackupMeta, RegionExport};
 use rfstore::store::{
     peer_storage::encode_snap_data,
     raft_group_backup::{
@@ -80,16 +75,9 @@ impl ReplayArchive {
         let files = publish_segment(
             &self.env,
             id,
-            &self.env.snapshots,
             self.compression,
             &mut self.data_ids,
-            histories
-                .into_iter()
-                .flat_map(|history| {
-                    let (region, entries) = history.into_entries();
-                    entries.into_iter().map(move |entry| (region, entry))
-                })
-                .collect(),
+            histories,
         );
         self.files.insert(id, files);
     }
@@ -157,22 +145,6 @@ impl ReplayArchive {
     pub fn data_files(&self, segment: u64) -> &[u64] {
         &self.files[&segment]
     }
-}
-
-fn encoded_data_file(
-    cluster_id: u64,
-    compression: rfengine::CompressionType,
-    entries: Vec<(u64, Entry)>,
-) -> (Bytes, RaftEntrySegmentDataFile) {
-    let mut regions = BTreeMap::<u64, Vec<_>>::new();
-    for (region_id, entry) in entries {
-        regions.entry(region_id).or_default().push(entry);
-    }
-    let mut writer = SegmentDataFileWriter::new(cluster_id, compression);
-    for (region_id, entries) in regions {
-        writer.append(region_id, entries).unwrap();
-    }
-    writer.finish()
 }
 
 fn snapshot_export(cs: &kvenginepb::ChangeSet, target: u64) -> RegionExport {
@@ -250,15 +222,15 @@ fn replay_snapshots(
 fn publish_segment(
     env: &SnapshotEnvironment,
     id: u64,
-    snapshots: &[kvenginepb::ChangeSet],
     compression: rfengine::CompressionType,
     data_ids: &mut std::ops::RangeFrom<u64>,
-    entries: Vec<(u64, Entry)>,
+    histories: impl IntoIterator<Item = History>,
 ) -> Vec<u64> {
     use kvengine::dfs::{FileType, Options};
 
     let mut file_ids = Vec::new();
-    let keyspaces = snapshots
+    let keyspaces = env
+        .snapshots
         .iter()
         .map(|cs| {
             (
@@ -267,34 +239,39 @@ fn publish_segment(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let mut groups = BTreeMap::<u32, Vec<_>>::new();
-    for (region_id, entry) in entries {
+    let mut groups = BTreeMap::<u32, BTreeMap<u64, Vec<_>>>::new();
+    for history in histories {
+        let (region_id, entries) = history.into_entries();
+        if entries.is_empty() {
+            continue;
+        }
         groups
             .entry(keyspaces[&region_id])
             .or_default()
-            .push((region_id, entry));
+            .entry(region_id)
+            .or_default()
+            .extend(entries);
     }
     let mut metadata = RaftEntrySegment::default();
     metadata.cluster_id = env.cluster_id;
     metadata.segment_id = id;
-    for (keyspace, entries) in groups {
-        let (data, mut file) = encoded_data_file(env.cluster_id, compression, entries);
+    for (keyspace, regions) in groups {
+        let mut writer = SegmentDataFileWriter::new(env.cluster_id, compression);
+        for (region, entries) in regions {
+            writer.append(region, entries).unwrap();
+        }
+        let (data, mut file) = writer.finish(keyspace);
         file.id = data_ids.next().unwrap();
         file_ids.push(file.id);
-        {
-            env.dfs
-                .get_runtime()
-                .block_on(env.dfs.create(
-                    file.id,
-                    data,
-                    Options::default().with_type(FileType::RaftLogSegmentData),
-                ))
-                .unwrap();
-        }
-        let mut group = RaftEntrySegmentData::default();
-        group.keyspace_id = keyspace;
-        group.data_files.push(file);
-        metadata.segment_data.push(group);
+        env.dfs
+            .get_runtime()
+            .block_on(env.dfs.create(
+                file.id,
+                data,
+                Options::default().with_type(FileType::RaftLogSegmentData),
+            ))
+            .unwrap();
+        metadata.segment_data.push(file);
     }
     env.dfs
         .get_runtime()

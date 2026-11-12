@@ -341,8 +341,8 @@ pub(super) mod tests {
     use kvproto::metapb::Region;
     use protobuf::Message;
     use rfenginepb::{
-        InitialSnapshot, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
-        RaftEntrySegmentRegionBlock, RaftGroupBackupMeta, RegionExport,
+        InitialSnapshot, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentRegionBlock,
+        RaftGroupBackupMeta, RegionExport,
     };
     use rfstore::store::{
         peer_storage::encode_snap_data, raft_group_backup::exporting::new_initial_snapshot,
@@ -549,9 +549,8 @@ pub(super) mod tests {
         let mut segment = RaftEntrySegment::default();
         segment.segment_id = id;
         segment.cluster_id = 7;
-        let mut data = RaftEntrySegmentData::default();
         for (file_id, region_id, range) in files {
-            data.data_files.push(RaftEntrySegmentDataFile {
+            segment.segment_data.push(RaftEntrySegmentData {
                 id: *file_id,
                 region_blocks: vec![RaftEntrySegmentRegionBlock {
                     region_id: *region_id,
@@ -564,7 +563,6 @@ pub(super) mod tests {
                 ..Default::default()
             });
         }
-        segment.segment_data.push(data);
         segment
     }
 

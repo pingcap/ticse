@@ -49,7 +49,6 @@ impl ReplayRanges {
         segment
             .segment_data
             .iter()
-            .flat_map(|data| data.data_files.iter())
             .filter(|file| {
                 file.region_blocks
                     .iter()
@@ -368,12 +367,7 @@ impl SegmentDownloader {
     fn select_blocks(&self, segment: DownloadedSegment) -> Vec<BlockRead> {
         let DownloadedSegment { metadata, trace } = segment;
         let mut selected = Vec::new();
-        for file in metadata
-            .segment_data
-            .into_vec()
-            .into_iter()
-            .flat_map(|data| data.data_files.into_vec())
-        {
+        for file in metadata.segment_data.into_vec() {
             for mut block in file.region_blocks.into_vec() {
                 let Some(log_range) = self.region_logs.overlap(&block) else {
                     continue;
@@ -610,7 +604,7 @@ mod tests {
     fn test_discovery_rejects_invalid_block_class(#[case] entry_type: u32) {
         let mut archive = Archive::new();
         let mut metadata = segment(1, &[(42, 11, 6..=6)]);
-        metadata.segment_data[0].data_files[0].region_blocks[0].entry_type = entry_type;
+        metadata.segment_data[0].region_blocks[0].entry_type = entry_type;
         archive.segment(metadata);
         let mut meta = backup([region_backup(11, 5, &[]).replay_to(6)]);
         let downloader = SegmentDownloader::new(archive.dfs.clone(), &meta, Arc::new(NoopReporter));
@@ -646,10 +640,10 @@ mod tests {
             })
             .collect();
         writer.append(11, entries).unwrap();
-        let (_, mut file) = writer.finish();
+        let (_, mut file) = writer.finish(0);
         file.id = 42;
         let mut metadata = segment(1, &[]);
-        metadata.segment_data[0].data_files.push(file);
+        metadata.segment_data.push(file);
         archive.segment(metadata);
         let mut meta = backup([region_backup(11, 5, &[]).replay_to(8)]);
         let downloader = SegmentDownloader::new(archive.dfs.clone(), &meta, Arc::new(NoopReporter));
@@ -702,11 +696,11 @@ mod tests {
                     }],
                 )
                 .unwrap();
-            let (bytes, mut file) = writer.finish();
+            let (bytes, mut file) = writer.finish(0);
             file.id = 100 + id;
             archive.file(RaftLogSegmentData, file.id, bytes);
             let mut metadata = segment(id, &[]);
-            metadata.segment_data[0].data_files.push(file);
+            metadata.segment_data.push(file);
             if id == snapshot_segment {
                 metadata.initial_snapshots = snapshots.to_vec().into();
             }
