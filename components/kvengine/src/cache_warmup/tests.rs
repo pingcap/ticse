@@ -212,6 +212,55 @@ fn test_filter_only_warmup_restores_residency_and_rejects_corruption() {
 }
 
 #[test]
+fn test_warmup_restores_data_when_filter_and_index_cannot_be_cached() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("700.sst");
+    let mut builder = Builder::new(700, 2048, NO_COMPRESSION, 1, ChecksumType::Crc32, None);
+    for n in 0..200_000 {
+        let key = format!("key{n:08}");
+        builder
+            .add(
+                InnerKey::from_inner_buf(key.as_bytes()),
+                &Value::new_with_meta_version(0, 1, 0, &[42; 64]),
+                None,
+            )
+            .unwrap();
+    }
+    let mut bytes = Vec::new();
+    builder.finish(0, &mut bytes).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+
+    // Capture both data and a filter that fit the original cache.
+    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
+    engine.cache.set_capacity(32 << 20).unwrap();
+    populate(&table);
+    let (filter_key, offset, length) = table.warmup_filter_location();
+    let item = table
+        .warmup_decode_filter(table.file().read(offset as u64, length).unwrap())
+        .unwrap();
+    let filter_weight = BlockCache::warmup_weight(&filter_key, &item);
+    engine.cache.publish_warmup(filter_key, item);
+    let manifest = engine.capture_cache_warmup();
+    assert_eq!(manifest.capture.selected_filters, 1);
+    assert!(manifest.capture.selected_blocks > 0);
+    drop(table);
+    drop(engine);
+
+    // A smaller cache rejects both metadata entries but still holds data blocks.
+    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
+    engine.cache.set_capacity(2 << 20).unwrap();
+    let report = replay(&engine, manifest).unwrap();
+    assert!(engine.cache.peek_warmup(&filter_key).is_none());
+    assert!(table.warmup_cached_index().is_none());
+    assert_eq!(report.failed_blocks, 0);
+    assert_eq!(report.completed_filters, 0);
+    assert!(report.completed_blocks > 0);
+    assert_eq!(report.warmed_weight, report.planned_weight - filter_weight);
+    // The rejected filter remains missing from progress, not counted as warm.
+    assert!(!engine.cache_warmup_ready());
+}
+
+#[test]
 fn test_pending_key_warmup_skips_reads_and_startup_weight() {
     let dir = TempDir::new().unwrap();
     let key = MasterKey::new(&[7; 32])

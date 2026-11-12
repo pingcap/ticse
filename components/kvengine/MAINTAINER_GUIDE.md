@@ -1832,7 +1832,8 @@ Why:
   from pinned local backing. Data decoding uses only ready keys; filter metadata
   is unencrypted. The plan fits the actual
   cache capacity, including index and filter dependencies. Each table's filter
-  and index are warmed before its data blocks count as complete. Filter-only
+  and index are decoded before its data blocks; cache rejection does not skip
+  data replay. Only resident manifest items count toward progress. Filter-only
   records do not require an index read. There is no fixed cumulative IO or cache
   fill quota. Capture bounds snapshot time and metadata memory, not a fixed
   shard/table cohort. Missing/invalid/empty hints skip warmup. Voluntary leader

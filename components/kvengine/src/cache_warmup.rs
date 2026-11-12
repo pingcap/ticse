@@ -571,7 +571,7 @@ impl Replay {
             };
             if table.filter_size() > 0 {
                 match self.replay_filter(&table, file.as_ref(), source) {
-                    Ok(size) => {
+                    Ok(Some(size)) => {
                         let (key, ..) = table.warmup_filter_location();
                         for record in records.iter().filter(|r| r.position.is_none()) {
                             if record.key == key && record.decoded_len == size {
@@ -582,6 +582,7 @@ impl Replay {
                             }
                         }
                     }
+                    Ok(None) => {}
                     Err(_) => {
                         self.report.lock().failed_blocks += records.len() as u64;
                         continue;
@@ -607,9 +608,8 @@ impl Replay {
                 }
             };
             let (index_key, index_item) = table.warmup_index_item(index.clone());
-            if !self.publish(source, index_key, index_item) {
-                continue;
-            }
+            // The decoded index is usable even if the cache cannot retain it.
+            self.publish(source, index_key, index_item);
             for record in records.iter().filter(|r| r.position.is_some()) {
                 if self.stopped() {
                     break;
@@ -630,7 +630,7 @@ impl Replay {
         table: &SsTable,
         file: &dyn File,
         source: &Source,
-    ) -> table::Result<usize> {
+    ) -> table::Result<Option<usize>> {
         let (key, offset, length) = table.warmup_filter_location();
         let item = if let Some(item @ CacheItem::Filter(_)) = self.engine.cache.peek_warmup(&key) {
             item
@@ -643,10 +643,11 @@ impl Replay {
         };
         let size = item.size();
         if !self.publish(source, key, item) {
-            return Err(invalid("warmup filter is not resident"));
+            // Cache rejection must not prevent warming this table's data.
+            return Ok(None);
         }
         self.report.lock().completed_filters += 1;
-        Ok(size)
+        Ok(Some(size))
     }
 
     fn replay_block(
