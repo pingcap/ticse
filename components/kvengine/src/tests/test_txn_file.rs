@@ -623,15 +623,17 @@ pub(crate) fn build_txn_chunk<OpF: Fn(usize) -> u8>(
     let mut chunk_builder = TxnChunkBuilder::new(id, 64, enc_key.cloned(), TXN_FILE_FORMAT_V2);
     for i in start..end {
         let key = kb.i_to_key(i);
-        chunk_builder.add_entry(
-            InnerKey::from_outer_key(&key),
-            op_fn(i),
-            PessimisticAction::SkipCheck,
-            &key,
-        );
+        chunk_builder
+            .add_entry(
+                InnerKey::from_outer_key(&key),
+                op_fn(i),
+                PessimisticAction::SkipCheck,
+                &key,
+            )
+            .unwrap();
     }
     let mut buf = vec![];
-    chunk_builder.finish(&mut buf);
+    chunk_builder.finish(&mut buf).unwrap();
     let runtime = engine.fs.get_runtime();
     let fs = engine.fs.clone();
     let opts = dfs::Options::default().with_type(FileType::TxnChunk);
