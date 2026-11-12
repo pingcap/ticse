@@ -605,6 +605,9 @@ pub(crate) struct Peer {
     reported_leader_id: u64,
     leader_missing_time: Option<Instant>,
     leader_lease: Lease,
+    /// Role observed by the last processed Ready, before any batched
+    /// transitions.
+    last_ready_role: StateRole,
     /// Runtime-only state used by the cold-region scheduling policy.
     cold_state: ColdPeerState,
     /// Whether current Region metadata needs one more PD heartbeat attempt
@@ -759,6 +762,7 @@ impl Peer {
             delay_destroy: false,
             delay_destroy_merged_target: None,
             reported_leader_id: 0,
+            last_ready_role: StateRole::Follower,
             leader_missing_time: Some(Instant::now()),
             cold_state: ColdPeerState::Regular,
             region_meta_heartbeat_pending: false,
@@ -1988,7 +1992,16 @@ impl Peer {
                 .is_some_and(|ss| ss.raft_state != StateRole::Leader)
         {
             self.leader_lease.expire();
-            self.clear_in_memory_pessimistic_locks();
+            // A split child inherits locks before its first election. Preserve
+            // them while campaigning or becoming leader, but discard them if
+            // it becomes a follower or loses previously initialized leadership.
+            if self.last_ready_role == StateRole::Leader
+                || ready
+                    .ss()
+                    .is_some_and(|ss| ss.raft_state == StateRole::Follower)
+            {
+                self.clear_in_memory_pessimistic_locks();
+            }
         }
         // A complete re-election within a batch can also leave SoftState
         // unchanged. The new term still needs all leader initialization.
@@ -1997,6 +2010,7 @@ impl Peer {
             .map(|ss| ss.raft_state)
             .or_else(|| (term_changed && self.is_leader()).then_some(StateRole::Leader));
         if let Some(role) = role {
+            self.last_ready_role = role;
             match role {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied

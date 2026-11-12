@@ -1076,6 +1076,116 @@ fn test_cold_campaign_expires_old_leader_lease(
     mark_shutdown();
 }
 
+#[rstest::rstest]
+#[case::pre_vote(true, false)]
+#[case::no_pre_vote(false, false)]
+#[case::single_ready(false, true)]
+fn test_first_election_preserves_inherited_pessimistic_locks(
+    #[case] prevote: bool,
+    #[case] single_ready: bool,
+) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    raft_ctx
+        .global
+        .readers
+        .pin()
+        .insert(fsm.region_id(), ReadDelegate::from_peer(&fsm.peer));
+    fsm.peer.raft_group.raft.pre_vote = prevote;
+
+    // Split children inherit locks before processing their first election Ready.
+    let key = Key::from_raw(b"inherited");
+    fsm.peer
+        .txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(
+            key.clone(),
+            PessimisticLock {
+                primary: b"primary".to_vec().into_boxed_slice(),
+                start_ts: 10.into(),
+                ttl: 3000,
+                for_update_ts: 10.into(),
+                min_commit_ts: 0.into(),
+                last_change_ts: 0.into(),
+                versions_to_last_change: 0,
+            },
+        )])
+        .unwrap();
+    fsm.peer.raft_group.campaign().unwrap();
+    if !single_ready {
+        assert_eq!(
+            process_role_change_ready(&mut fsm, &mut raft_ctx),
+            Some(if prevote { PreCandidate } else { Candidate })
+        );
+        assert!(
+            fsm.peer
+                .txn_ext
+                .pessimistic_locks
+                .read()
+                .get(&key)
+                .is_some()
+        );
+    }
+    if prevote {
+        let mut response = raft_proto::eraftpb::Message::default();
+        response.set_msg_type(MessageType::MsgRequestPreVoteResponse);
+        response.set_from(2);
+        response.set_to(fsm.peer.peer_id());
+        response.set_term(fsm.peer.term() + 1);
+        fsm.peer.raft_group.step(response).unwrap();
+        assert_eq!(
+            process_role_change_ready(&mut fsm, &mut raft_ctx),
+            Some(Candidate)
+        );
+        assert!(
+            fsm.peer
+                .txn_ext
+                .pessimistic_locks
+                .read()
+                .get(&key)
+                .is_some()
+        );
+    }
+    let mut response = raft_proto::eraftpb::Message::default();
+    response.set_msg_type(MessageType::MsgRequestVoteResponse);
+    response.set_from(2);
+    response.set_to(fsm.peer.peer_id());
+    response.set_term(fsm.peer.term());
+    fsm.peer.raft_group.step(response).unwrap();
+    assert_eq!(
+        process_role_change_ready(&mut fsm, &mut raft_ctx),
+        Some(Leader)
+    );
+    {
+        let locks = fsm.peer.txn_ext.pessimistic_locks.read();
+        assert_eq!(locks.status, LocksStatus::Normal);
+        assert_eq!(locks.term, fsm.peer.term());
+        assert_eq!(
+            locks.version,
+            fsm.peer.region().get_region_epoch().get_version()
+        );
+        let (lock, deleted) = locks
+            .get(&key)
+            .expect("inherited lock must survive election");
+        assert_eq!(lock.start_ts, 10.into());
+        assert!(!deleted);
+    }
+
+    // Once this peer has led, stepping down must still discard its locks.
+    let term = fsm.peer.term();
+    fsm.peer.raft_group.raft.become_follower(term, 2);
+    assert_eq!(
+        process_role_change_ready(&mut fsm, &mut raft_ctx),
+        Some(Follower)
+    );
+    let locks = fsm.peer.txn_ext.pessimistic_locks.read();
+    assert_eq!(locks.status, LocksStatus::NotLeader);
+    assert!(locks.is_empty());
+    mark_shutdown();
+}
+
 #[test]
 fn test_leader_lease_preserved_for_same_term_ready() {
     ::test_util::init_log_for_test();
