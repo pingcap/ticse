@@ -1660,7 +1660,7 @@ Why:
   `dynamic-capacity`, so storage nodes can use it and the cloud worker cannot)
   gives each keyspace its own main queue; the small queue stays shared. A keyspace with local IA data wants
   `max(ia_size * ratio, 256 segments)`, where the ratio is `ia_cache_ratio` in
-  PD keyspace meta (kept in sync by cloud_server through `WatchKeyspaces`,
+  PD keyspace meta (0 to 1; other values count as unset; kept in sync by cloud_server through `WatchKeyspaces`,
   which keyspace isolation starts itself; TiKV panics if PD does not support
   it) or the global ratio. The
   node target is the wanted total clamped by disk-cap, and each keyspace's

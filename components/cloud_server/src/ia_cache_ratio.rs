@@ -44,9 +44,15 @@ impl KeyspaceCacheRatios for KeyspaceConfigCacheRatios {
     }
 }
 
+/// A keyspace's share of the node cache grows with its ratio, so a ratio above
+/// 1 (for example a percentage written as `50`) is rejected instead of letting
+/// it take the capacity of other keyspaces.
 fn parse_ratio(value: &str) -> Result<f64, String> {
     let ratio = value.trim().parse::<f64>().map_err(|err| err.to_string())?;
     validate_cache_capacity_ratio(ratio).map_err(|err| err.to_string())?;
+    if ratio > 1.0 {
+        return Err(format!("ia_cache_ratio must not exceed 1, got {ratio}"));
+    }
     Ok(ratio)
 }
 
@@ -58,7 +64,8 @@ mod tests {
     fn test_parse_ratio_rejects_invalid_values() {
         assert_eq!(parse_ratio(" 0.5 "), Ok(0.5));
         assert_eq!(parse_ratio("0"), Ok(0.0));
-        for value in ["-1", "abc", "NaN", "inf", ""] {
+        assert_eq!(parse_ratio("1"), Ok(1.0));
+        for value in ["-1", "1.01", "50", "abc", "NaN", "inf", ""] {
             assert!(parse_ratio(value).is_err(), "{}", value);
         }
     }
