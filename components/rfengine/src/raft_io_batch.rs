@@ -163,6 +163,7 @@ struct InFlight {
 }
 
 /// Age of the current batch and its Store-local identity.
+#[derive(Clone, Copy)]
 pub struct RaftIoInFlightBatch {
     /// Monotonic sequence used to avoid repeatedly reacting to one stalled
     /// write.
@@ -175,6 +176,7 @@ pub struct RaftIoInFlightBatch {
 
 /// A bounded snapshot. The in-flight age keeps advancing while persist is
 /// blocked. The sequence is local state for deduplication, never a label.
+#[derive(Clone, Copy)]
 pub struct RaftIoBatchSnapshot {
     /// Changes when worker configuration invalidates the observation history.
     pub generation: u64,
@@ -222,6 +224,8 @@ impl BatchObservations {
 pub struct RaftIoBatchObserver {
     origin: Instant,
     observations: Mutex<BatchObservations>,
+    #[cfg(feature = "testexport")]
+    test_snapshot: Mutex<Option<RaftIoBatchSnapshot>>,
 }
 
 impl Default for RaftIoBatchObserver {
@@ -229,6 +233,8 @@ impl Default for RaftIoBatchObserver {
         Self {
             origin: Instant::now(),
             observations: Mutex::default(),
+            #[cfg(feature = "testexport")]
+            test_snapshot: Mutex::default(),
         }
     }
 }
@@ -349,8 +355,35 @@ impl RaftIoBatchObserver {
         duration
     }
 
+    /// Reads the ordinary batch evidence produced by a test IO worker.
+    #[cfg(feature = "testexport")]
+    pub fn test_observed_window(&self) -> RaftIoBatchWindow {
+        let state = self.observations.lock().unwrap();
+        let mut observed = RaftIoBatchWindow::default();
+        for (_, window) in state.windows {
+            observed.merge(window);
+        }
+        observed
+    }
+
+    /// Replays a closed window at the test's sampling cadence.
+    #[cfg(feature = "testexport")]
+    pub fn test_replay_window(&self, second: u64, closed: RaftIoBatchWindow) {
+        let generation = self.observations.lock().unwrap().generation;
+        *self.test_snapshot.lock().unwrap() = Some(RaftIoBatchSnapshot {
+            generation,
+            second,
+            closed: Some(closed),
+            inflight: None,
+        });
+    }
+
     /// Samples the last closed second and the current in-flight batch.
     pub fn snapshot(&self) -> RaftIoBatchSnapshot {
+        #[cfg(feature = "testexport")]
+        if let Some(snapshot) = *self.test_snapshot.lock().unwrap() {
+            return snapshot;
+        }
         let mut state = self.observations.lock().unwrap();
         let now = Instant::now();
         let now_ns = self.elapsed_ns(now);

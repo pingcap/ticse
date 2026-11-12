@@ -58,6 +58,13 @@ lazy_static! {
         &["decision"]
     )
     .unwrap();
+    static ref PRESSURE_DECISIONS: IntCounterVec = register_int_counter_vec!(
+        "tikv_tenant_store_limiter_raft_io_shadow_pressure_decisions_total",
+        "Overloaded evaluation windows by pressure source and resulting decision. \
+         A merged window counts once.",
+        &["source", "decision"]
+    )
+    .unwrap();
     static ref BASELINE_WINDOW_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_tenant_store_limiter_raft_io_shadow_baseline_windows_total",
         "Closed windows evaluated while the Store baseline is not ready, by rule set. \
@@ -764,6 +771,11 @@ impl Shadow {
         self.decisions.cap
     }
 
+    #[cfg(test)]
+    pub(super) fn baseline_ready(&self) -> bool {
+        self.baseline.is_some()
+    }
+
     /// Accounts a prepared offer while the IO cap is released. The caller
     /// reinstalls the returned rate and classifies before granting this offer.
     pub fn rearm_on_offer(&mut self, now: Instant, bytes: usize, burst: Duration) -> Option<f64> {
@@ -1067,10 +1079,11 @@ impl Shadow {
         // in its selection queue. Count fresh aged selections in the same
         // sustained-pressure streak as slow batches.
         let queue_overloaded = busy && window.selected_queue_age > high * QUEUE_AGE_MULTIPLIER;
+        let persist_overloaded =
+            (busy || backed_up) && (stalled.is_some() || p95.is_some_and(|p| p > high));
         let evidence = Evidence {
             seconds: window_seconds,
-            overloaded: queue_overloaded
-                || ((busy || backed_up) && (stalled.is_some() || p95.is_some_and(|p| p > high))),
+            overloaded: queue_overloaded || persist_overloaded,
             // A long in-flight age alone does not choose the faster cut.
             severe_batch: p95.is_some_and(|p| p >= high * 2),
             moderate_batch: p95
@@ -1082,7 +1095,19 @@ impl Shadow {
                 && p95.is_some_and(|p| p <= baseline.low),
             stalled_batch: stalled,
         };
-        self.decisions.evaluate(second, &load, evidence)
+        let decision = self.decisions.evaluate(second, &load, evidence);
+        let source = match (queue_overloaded, persist_overloaded) {
+            (true, false) => Some("queue_age_only"),
+            (false, true) => Some("persist_only"),
+            (true, true) => Some("both"),
+            (false, false) => None,
+        };
+        if let Some(source) = source {
+            PRESSURE_DECISIONS
+                .with_label_values(&[source, decision])
+                .inc();
+        }
+        decision
     }
 
     fn publish_decisions(&self) {
@@ -2058,11 +2083,8 @@ mod tests {
         shadow.evaluate(second, window, WindowContext::default(), mixed_load())
     }
 
-    #[test]
-    fn test_sustained_busy_selection_queue_can_start_cap_with_fast_persist() {
-        let mut shadow = baseline_ready_shadow();
-        shadow.reset_decisions();
-        let mut window = RaftIoBatchWindow::test_window(
+    fn busy_fast_window() -> RaftIoBatchWindow {
+        RaftIoBatchWindow::test_window(
             &[Duration::from_millis(2); MIN_BATCHES as usize],
             &[],
             0,
@@ -2070,7 +2092,78 @@ mod tests {
             MIN_BATCHES,
             Duration::from_millis(990),
             Duration::ZERO,
+        )
+    }
+
+    #[test]
+    fn test_queue_age_only_does_not_cut_without_local_competition() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.reset_decisions();
+        let mut window = busy_fast_window();
+        window.selected_queue_age = Duration::from_millis(50);
+        let load = Load {
+            active: 1,
+            competition: false,
+            dominant_granting: None,
+            ..mixed_load()
+        };
+        let count = PRESSURE_DECISIONS.with_label_values(&["queue_age_only", "no_competition"]);
+        let before = count.get();
+        for second in 10..20 {
+            assert_eq!(
+                shadow.evaluate(second, window, WindowContext::default(), load),
+                "no_competition"
+            );
+        }
+        assert!(shadow.cap().is_infinite());
+        assert!(count.get() >= before + 10);
+    }
+
+    #[test]
+    fn test_queue_age_only_waits_for_complete_grant_history() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.reset_decisions();
+        let mut window = busy_fast_window();
+        window.selected_queue_age = Duration::from_millis(50);
+        let mut load = Load {
+            dominant_granting: None,
+            ..mixed_load()
+        };
+        let count =
+            PRESSURE_DECISIONS.with_label_values(&["queue_age_only", "awaiting_grant_history"]);
+        let before = count.get();
+        for second in 10..15 {
+            let expected = if second < 12 {
+                "high_evidence"
+            } else {
+                "awaiting_grant_history"
+            };
+            assert_eq!(
+                shadow.evaluate(second, window, WindowContext::default(), load),
+                expected
+            );
+        }
+        load.dominant_granting = Some(1);
+        for second in 15..20 {
+            assert_eq!(
+                shadow.evaluate(second, window, WindowContext::default(), load),
+                "awaiting_grant_history"
+            );
+        }
+        assert!(shadow.cap().is_infinite());
+        assert!(count.get() >= before + 8);
+        assert_eq!(
+            shadow.evaluate(20, window, WindowContext::default(), load),
+            "would_cut"
         );
+        assert_eq!(shadow.cap(), 90.0);
+    }
+
+    #[test]
+    fn test_sustained_busy_selection_queue_can_start_cap_with_fast_persist() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.reset_decisions();
+        let mut window = busy_fast_window();
         let quiet = window;
         window.selected_queue_age = Duration::from_millis(50);
         for second in 10..20 {

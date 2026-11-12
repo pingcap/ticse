@@ -1039,6 +1039,123 @@ mod pressure_clock_tests {
     }
 
     #[test]
+    fn test_fair_worker_queue_age_limits_only_with_local_competition() {
+        use rfengine::{RaftIoBatchWindow, RfEngine, RfEngineConfig};
+
+        let dir = test_util::temp_dir("raft-io-queue-age", true);
+        let mut config = RfEngineConfig::default();
+        config.wal_sync_dir = dir.path().join("wal").display().to_string();
+        let engine =
+            RfEngine::open(&dir.path().join("raft"), &config, Some(dir.path()), None).unwrap();
+        let source = engine.enable_raft_io_batch_shadow();
+        let age = Duration::from_millis(80);
+        rfstore::store::peer_worker::test_persist_aged_unit(engine.clone(), age);
+        let observed = source.test_observed_window();
+        assert_eq!(observed.batches(), 1);
+        assert_eq!(observed.special_batches, 0);
+        assert!(observed.selected_queue_age >= age);
+
+        // Keep the actual age from the worker. Supply the remaining fast
+        // persists and the busy interval so the result is independent of
+        // the test filesystem and the host's scheduling rate.
+        let fast_batches = |busy| {
+            RaftIoBatchWindow::test_window(
+                &[Duration::from_millis(2); 64],
+                &[],
+                0,
+                0,
+                0,
+                busy,
+                Duration::ZERO,
+            )
+        };
+        let quiet = fast_batches(Duration::from_millis(128));
+        let mut queued = fast_batches(Duration::from_millis(990));
+        queued.merge(observed);
+        assert!(queued.p95().unwrap() < Duration::from_millis(4));
+
+        for competing in [false, true] {
+            let controller = controller();
+            controller.bind_raft_io_batch_source(source.clone());
+            controller
+                .bind_wal_pressure_source(engine.wal_pressure_observer())
+                .unwrap();
+            controller
+                .update_config(
+                    None,
+                    None,
+                    Some(RaftIoControlUpdate {
+                        enabled: Some(true),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            let start = Instant::now();
+            let mut state = controller.state.lock();
+            let mut requests = Vec::new();
+            let mut binding = false;
+            for tick in 0..250 {
+                let second = tick / 5;
+                let now = start + Duration::from_millis(tick * 200);
+                source.test_replay_window(second, if second < 38 { quiet } else { queued });
+                controller.store.update_store_usage_at(
+                    &ShardTag::default(),
+                    0,
+                    TiInstant::now(),
+                    || None,
+                );
+                for (keyspace, bytes) in [(1, 10_000), (2, 256)] {
+                    if keyspace == 2 && !competing {
+                        continue;
+                    }
+                    let id = state.policy.enqueue(keyspace, bytes, now).unwrap();
+                    state.waiting.insert(
+                        id,
+                        Waiting {
+                            notify: None,
+                            grant: None,
+                        },
+                    );
+                    requests.push(id);
+                }
+                controller.drive(&mut state, now);
+                requests.retain(|id| {
+                    if let Some(grant) = state.waiting.get_mut(id).unwrap().grant.take() {
+                        state.waiting.remove(id);
+                        state.policy.complete(grant, now);
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                let snapshot = state.policy.snapshot();
+                assert!(!snapshot.global_fallback && snapshot.source_rate.is_infinite());
+                if !competing || second < 38 {
+                    assert!(snapshot.raft_io_rate_limit.is_infinite());
+                }
+                if snapshot.raft_io_rate_binding {
+                    assert!(snapshot.raft_io_rate_limit.is_finite());
+                    assert_eq!(snapshot.limited_keyspaces, 1);
+                    assert!(state.policy.tenant_snapshot(1, now).unwrap().limited);
+                    assert!(!state.policy.tenant_snapshot(2, now).unwrap().limited);
+                    binding = true;
+                    break;
+                }
+            }
+            assert!(
+                state
+                    .raft_io_batch_shadow
+                    .as_ref()
+                    .unwrap()
+                    .baseline_ready()
+            );
+            assert_eq!(binding, competing, "{:?}", state.policy.snapshot());
+        }
+        engine.stop_worker(false);
+    }
+
+    #[test]
     fn test_repeated_pressure_reads_preserve_sample_identity() {
         let controller = controller();
         let source_at = TiInstant::now();

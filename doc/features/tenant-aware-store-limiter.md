@@ -222,6 +222,12 @@ ends at selection. The maximum is taken over newly completed ordinary batches
 in the window and is exported as `window_selected_queue_age_seconds`.
 This evidence uses the same competition check and the ordinary 10% cut
 when physical batch P95 remains below the severe threshold.
+`tikv_tenant_store_limiter_raft_io_shadow_pressure_decisions_total{source,decision}`
+counts each overloaded evaluation window once, including merged windows.
+The sources are `queue_age_only`, `persist_only` (physical batch P95 or
+in-flight stall), and `both`. The decision label includes gates such as
+`no_competition` and `awaiting_grant_history` as well as actions such as
+`would_cut`. No tenant ID is used as a label.
 
 The first rate cut also requires
 five seconds of recent grants from the same dominant local tenant or the same

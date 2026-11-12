@@ -2412,6 +2412,69 @@ fn rebuild_cold_deadline_heap_if_needed(
         .collect();
 }
 
+/// Runs a write-bearing ordinary unit through the fair IO worker, with a
+/// controlled enqueue timestamp so selection age does not depend on the host.
+#[cfg(feature = "testexport")]
+pub fn test_persist_aged_unit(engine: rfengine::RfEngine, age: Duration) {
+    #[derive(Clone)]
+    struct NoopTransport;
+
+    impl Transport for NoopTransport {
+        fn send(&mut self, _: kvproto::raft_serverpb::RaftMessage) -> crate::Result<()> {
+            unreachable!("the fixture has no outbound Raft messages")
+        }
+
+        fn need_flush(&self) -> bool {
+            false
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    let (peer_sender, _peer_receiver) = tikv_util::mpsc::unbounded();
+    let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+    let (mut worker, sender) = IoWorker::new(
+        engine.clone(),
+        RaftRouter::new(peer_sender, store_sender),
+        Box::new(NoopTransport),
+        usize::MAX,
+        Duration::ZERO,
+        0,
+        false,
+        true,
+        &[],
+    );
+    let mut batch = PersistBatch::new();
+    let entry = raft_proto::eraftpb::Entry {
+        index: 1,
+        term: 1,
+        context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
+        data: b"ordinary write".to_vec().into(),
+        ..Default::default()
+    };
+    batch.append_raft_log(10, 100, 1, &entry);
+    batch.record_ready(
+        PersistReady {
+            io_metrics_role: None,
+            region_id: 100,
+            peer_id: 10,
+            keyspace_id: 1,
+            ready_number: 1,
+            _commit_idx: 1,
+            raft_messages: vec![],
+        },
+        vec![],
+    );
+    engine.apply(&batch);
+    let PersistUnits(units) = build_persist_units(batch, true);
+    assert_eq!(units.len(), 1);
+    let mut unit = units.into_iter().next().unwrap();
+    unit.delivery.enqueued_at = Some(StdInstant::now() - age);
+    assert!(worker.pending.push(unit));
+    drop(sender);
+    worker.run();
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;

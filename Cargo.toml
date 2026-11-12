@@ -184,6 +184,7 @@ kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }
 reqwest = { workspace = true }
 rfengine = { workspace = true, features = ["testexport"] }
+rfstore = { workspace = true, features = ["testexport"] }
 rstest = { workspace = true }
 test_sst_importer = { workspace = true }
 test_util = { workspace = true }
