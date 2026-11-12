@@ -2637,6 +2637,9 @@ mod tests {
 
     #[test]
     fn test_probe_current_data_key_does_not_install_failed_candidate() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let keyspace_id = 77;
         let (mut installed_meta, installed_key) = build_test_encryption_meta(keyspace_id);
         installed_meta.mut_current().set_file_id(10);
@@ -2684,6 +2687,8 @@ mod tests {
     }
 
     lazy_static! {
+        // Hold this lock when triggering master key decryption failures or
+        // updating CMEK health metrics, even in tests that do not assert metrics.
         static ref METRICS_TEST_LOCK: StdMutex<()> = StdMutex::new(());
     }
 
@@ -2717,6 +2722,9 @@ mod tests {
 
     #[test]
     fn test_azure_rejects_unsupported_context_before_accessing_kms() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let config = MasterKeyConfig {
             vendor: "azure".to_owned(),
             key_id: "https://test-vault.vault.azure.net/keys/key/version1".to_owned(),
@@ -2884,6 +2892,9 @@ mod tests {
 
     #[test]
     fn test_master_key_config_decrypt_rejects_invalid_aws_ciphertext() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let config = MasterKeyConfig {
             vendor: "aws".to_owned(),
             key_id: "test-key".to_owned(),
@@ -2925,6 +2936,9 @@ mod tests {
 
     #[test]
     fn test_master_key_config_decrypt_empty_vendor_only_allowed_for_legacy() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let config = MasterKeyConfig::default();
         let master_key = new_test_runtime().block_on(config.decrypt(true)).unwrap();
         assert!(!master_key.is_valid());
@@ -3192,6 +3206,9 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let mut config = MasterKeyConfig::default();
         config.vendor = "test".to_owned();
         let (master_key, master_key_ciphertext) = new_test_runtime()
@@ -3893,6 +3910,9 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager_returns_pending_state_on_kms_failure() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let mut source_config = MasterKeyConfig::default();
         source_config.vendor = "test".to_owned();
         let (source_master_key, source_master_key_ciphertext) = new_test_runtime()
