@@ -1156,7 +1156,7 @@ fn process_role_change_ready(fsm: &mut PeerFsm, ctx: &mut RaftContext) -> Option
     let mut ready = fsm.peer.raft_group.ready();
     let role = ready.ss().map(|ss| ss.raft_state);
     let ready_number = ready.number();
-    fsm.peer.on_role_changed(ctx, &ready);
+    fsm.peer.on_role_changed(ctx, &ready, &mut fsm.export);
     let preprocessed = fsm.peer.last_applying_idx;
     fsm.peer
         .mut_store()
