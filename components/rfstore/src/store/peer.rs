@@ -1980,38 +1980,22 @@ impl Peer {
 
     pub(crate) fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
         let start = tikv_util::time::Instant::now_coarse();
-        let term_changed = ready
-            .hs()
-            .is_some_and(|hs| hs.get_term() != self.get_store().raft_state.term);
-        // Ready contains only the final state of a message batch. A leader can
-        // step down and campaign again before Ready, hiding the Follower state.
-        // Revoke the old leadership before renewing a lease in the new term.
-        if term_changed
-            || ready
-                .ss()
-                .is_some_and(|ss| ss.raft_state != StateRole::Leader)
-        {
-            self.leader_lease.expire();
-            // A split child inherits locks before its first election. Preserve
-            // them while campaigning or becoming leader, but discard them if
-            // it becomes a follower or loses previously initialized leadership.
-            if self.last_ready_role == StateRole::Leader
-                || ready
-                    .ss()
-                    .is_some_and(|ss| ss.raft_state == StateRole::Follower)
-            {
+        // A complete re-election in one batch can leave SoftState unchanged.
+        // Treat a new leader term as a role change so initialization still runs.
+        let leader_term_changed = self.is_leader()
+            && ready
+                .hs()
+                .is_some_and(|hs| hs.get_term() != self.get_store().raft_state.term);
+        let new_leader_state = leader_term_changed.then(|| self.raft_group.raft.soft_state());
+        if let Some(ss) = ready.ss().or(new_leader_state.as_ref()) {
+            // A batch may hide the intermediate Follower state. Revoke old
+            // leadership, but preserve split-inherited locks on first election.
+            if self.last_ready_role == StateRole::Leader || ss.raft_state == StateRole::Follower {
+                self.leader_lease.expire();
                 self.clear_in_memory_pessimistic_locks();
             }
-        }
-        // A complete re-election within a batch can also leave SoftState
-        // unchanged. The new term still needs all leader initialization.
-        let role = ready
-            .ss()
-            .map(|ss| ss.raft_state)
-            .or_else(|| (term_changed && self.is_leader()).then_some(StateRole::Leader));
-        if let Some(role) = role {
-            self.last_ready_role = role;
-            match role {
+            self.last_ready_role = ss.raft_state;
+            match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
                     // the first empty entry on its term. After that the lease expiring time
@@ -2060,20 +2044,20 @@ impl Peer {
                 }
                 _ => {}
             }
-            if role != StateRole::Leader {
+            if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
             }
 
-            self.notify_role_changed(&ctx.global.pd_scheduler, role);
-            self.on_leader_changed(self.leader_id(), self.term());
+            self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
+            self.on_leader_changed(ss.leader_id, self.term());
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
             ctx.global.coprocessor_host.on_role_change(
                 self.region(),
                 RoleChange {
-                    state: role,
-                    leader_id: self.leader_id(),
+                    state: ss.raft_state,
+                    leader_id: ss.leader_id,
                     prev_lead_transferee: self.lead_transferee,
                     vote: self.raft_group.raft.vote,
                 },
