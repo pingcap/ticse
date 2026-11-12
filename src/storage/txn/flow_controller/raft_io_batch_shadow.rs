@@ -36,6 +36,9 @@ const MODERATE_REQUIRED: usize = 4;
 const BAD_WINDOWS: u64 = 3;
 const INITIAL_GRANT_SECONDS: u64 = 5;
 const HEALTHY_SECONDS: u64 = 10;
+const IDLE_RELEASE_RATIO: f64 = 0.5;
+// Matches the offered-demand threshold used by normal admission classification.
+const REARM_RATE_RATIO: f64 = 0.9;
 const CUT_INTERVAL: u64 = 5;
 const ROLLBACK_DELAY: u64 = 20;
 const CUT_FACTOR: f64 = 0.9;
@@ -107,6 +110,7 @@ const BASELINE_REASONS: [&str; 10] = [
 
 const REMOVED_BASELINE_REASONS: [&str; 4] = ["active", "special", "small_count", "small_ratio"];
 
+#[derive(Clone, Copy)]
 pub(super) struct Load {
     pub active: usize,
     pub grant: f64,
@@ -411,10 +415,19 @@ struct GrantHistory {
     last: u64,
 }
 
+struct ReleasedCap {
+    rate: f64,
+    // A separate offer budget detects returning demand. It never gives the
+    // real admission bucket credit or forgives debt.
+    last_offer: Option<Instant>,
+    bytes_left: f64,
+}
+
 struct Decisions {
     bad: u64,
     healthy: u64,
-    recovering_nonbinding: bool,
+    idle_seconds: u64,
+    released_cap: Option<ReleasedCap>,
     grant_history: Option<GrantHistory>,
     competition: Competition,
     limited_cohort: Option<Cohort>,
@@ -435,7 +448,8 @@ impl Default for Decisions {
         Self {
             bad: 0,
             healthy: 0,
-            recovering_nonbinding: false,
+            idle_seconds: 0,
+            released_cap: None,
             grant_history: None,
             competition: Competition::None,
             limited_cohort: None,
@@ -531,6 +545,35 @@ impl Decisions {
         self.observe_grant(second, source);
     }
 
+    // Count source seconds independently of the batch histogram. Sparse
+    // foreground writes can establish spare capacity if the queue stays quiet.
+    fn observe_idle(&mut self, second: u64, load: &Load, io_quiet: bool) -> bool {
+        let stable_cap = self.probe_from.unwrap_or(self.cap);
+        if !stable_cap.is_finite()
+            || !io_quiet
+            || load.queued
+            || load.demand >= stable_cap * IDLE_RELEASE_RATIO
+        {
+            self.idle_seconds = 0;
+            return false;
+        }
+        self.idle_seconds = (self.idle_seconds + 1).min(HEALTHY_SECONDS);
+        if self.idle_seconds < HEALTHY_SECONDS || second < self.next_change {
+            return false;
+        }
+
+        self.idle_seconds = 0;
+        self.released_cap = Some(ReleasedCap {
+            rate: stable_cap,
+            last_offer: None,
+            bytes_left: 0.0,
+        });
+        self.cap = f64::INFINITY;
+        self.probe_from = None;
+        self.clear_streaks();
+        true
+    }
+
     fn evaluate(&mut self, second: u64, load: &Load, evidence: Evidence) -> &'static str {
         let competition = self.competition(load);
         let cohort = competition.cohort();
@@ -616,8 +659,6 @@ impl Decisions {
         }
 
         self.bad = 0;
-        // A small foreground stream can still prove that a finite cap is idle.
-        // The demand floor prevents unnecessary capacity probes, not release.
         if !evidence.healthy
             || (self.cap.is_infinite() && !load.queued && load.demand <= load.min_rate)
         {
@@ -629,16 +670,15 @@ impl Decisions {
             };
         }
 
-        // A grant already limited by this cap cannot show it is safe to remove.
         let safety_binding = self.cap >= load.safety_rate;
         if self.cap.is_finite() && safety_binding && load.queued {
             self.healthy = 0;
             return "safety_binding";
         }
-        let nonbinding = !load.queued && (safety_binding || load.demand < self.cap * 0.9);
-        if nonbinding != self.recovering_nonbinding {
+        if !load.queued && (safety_binding || load.demand < self.cap * REARM_RATE_RATIO) {
+            // A budget with spare capacity should not earn an upward probe.
             self.healthy = 0;
-            self.recovering_nonbinding = nonbinding;
+            return "healthy";
         }
         self.healthy = (self.healthy + evidence.seconds).min(HEALTHY_SECONDS);
         if self.cap.is_infinite() || self.healthy < HEALTHY_SECONDS || second < self.next_change {
@@ -646,13 +686,6 @@ impl Decisions {
         }
         self.probe_from = None;
         self.moderate = Moderate::default();
-        if nonbinding {
-            self.healthy = 0;
-            self.cap = f64::INFINITY;
-            self.anchor = None;
-            self.limited_cohort = None;
-            return "would_release";
-        }
         // WAL margin gates only a probe that raises the effective budget.
         // Idle release above is not a capacity probe and must remain possible.
         if !load.recovery_allowed
@@ -730,6 +763,36 @@ impl Shadow {
         self.decisions.cap
     }
 
+    /// Accounts a prepared offer while the IO cap is released. The caller
+    /// reinstalls the returned rate and classifies before granting this offer.
+    pub fn rearm_on_offer(&mut self, now: Instant, bytes: usize, burst: Duration) -> Option<f64> {
+        let released = self.decisions.released_cap.as_mut()?;
+        if bytes == 0 {
+            return None;
+        }
+        let offer_rate = released.rate * REARM_RATE_RATIO;
+        let burst_bytes = offer_rate * burst.as_secs_f64();
+        let available = released.last_offer.map_or(burst_bytes, |last| {
+            (released.bytes_left + now.saturating_duration_since(last).as_secs_f64() * offer_rate)
+                .min(burst_bytes)
+        });
+        if bytes as f64 <= available {
+            released.last_offer = Some(now);
+            released.bytes_left = available - bytes as f64;
+            return None;
+        }
+
+        let rate = released.rate;
+        self.decisions.released_cap = None;
+        self.decisions.cap = rate;
+        self.decisions.next_change = self.second.unwrap_or_default() + CUT_INTERVAL;
+        self.decisions.clear_streaks();
+        self.sparse = Sparse::default();
+        self.context.invalid = true;
+        self.publish_decisions();
+        Some(rate)
+    }
+
     /// Starts a fresh control episode while retaining the learned baseline.
     pub fn reset_decisions(&mut self) {
         self.decisions.reset();
@@ -752,6 +815,7 @@ impl Shadow {
             // Do not combine windows judged against different thresholds.
             self.sparse = Sparse::default();
             self.decisions.clear_streaks();
+            self.decisions.idle_seconds = 0;
             self.context.invalid = true;
         }
         if let Some(ratio) = min_anchor_rate_ratio {
@@ -876,6 +940,7 @@ impl Shadow {
         self.sparse = Sparse::default();
         self.learning_sparse = LearningSparse::default();
         self.decisions.clear_streaks();
+        self.decisions.idle_seconds = 0;
         reason
     }
 
@@ -944,17 +1009,27 @@ impl Shadow {
         }
         let baseline = self.baseline.as_ref().expect("baseline ready above");
 
+        if self.decisions.released_cap.is_some() {
+            return "idle_released";
+        }
+        let high = baseline.high(self.high_jitter_multiplier);
+        let stalled = context
+            .oldest
+            .filter(|(_, age)| *age > high * 4)
+            .map(|(sequence, _)| sequence);
+        let io_quiet = stalled.is_none()
+            && window.busy_seconds() < BUSY_FRACTION
+            && selection_queue_quiet(&window);
+        if self.decisions.observe_idle(second, &load, io_quiet) {
+            self.sparse = Sparse::default();
+            return "would_release";
+        }
         let competition = self.decisions.competition(&load);
         if self.sparse.seconds != 0 && self.sparse.competition != competition {
             self.sparse = Sparse::default();
             self.decisions.clear_streaks();
         }
         self.decisions.observe_load(second, &load, competition);
-        let high = baseline.high(self.high_jitter_multiplier);
-        let stalled = context
-            .oldest
-            .filter(|(_, age)| *age > high * 4)
-            .map(|(sequence, _)| sequence);
         let mut window_seconds = 1;
         if stalled.is_some() {
             // Ongoing stalls have no completed sample yet.
@@ -965,7 +1040,9 @@ impl Shadow {
             if window.batches() < MIN_BATCHES {
                 self.decisions.moderate = Moderate::default();
                 if window_seconds >= MAX_SPARSE_WINDOWS {
-                    return self.skip("insufficient_samples");
+                    self.sparse = Sparse::default();
+                    self.decisions.clear_streaks();
+                    return "insufficient_samples";
                 }
                 self.sparse = Sparse {
                     window,
@@ -1035,6 +1112,14 @@ impl Shadow {
                 self.decisions.grant_history_seconds() as f64,
             ),
             ("healthy_seconds", self.decisions.healthy as f64),
+            ("idle_seconds", self.decisions.idle_seconds as f64),
+            (
+                "released_cap_bytes_per_sec",
+                self.decisions
+                    .released_cap
+                    .as_ref()
+                    .map_or(0.0, |cap| cap.rate),
+            ),
             ("candidate_rate_bytes_per_sec", self.decisions.cap),
             ("last_cut_factor", self.decisions.last_cut_factor),
             (
@@ -1434,19 +1519,11 @@ mod tests {
         load.demand = 20.0;
         let recovery_start = first_cut + CUT_INTERVAL + 1;
         for second in recovery_start..recovery_start + HEALTHY_SECONDS - 1 {
-            assert_eq!(decide(&mut decisions, second, &load, healthy()), "healthy");
+            assert!(!decisions.observe_idle(second, &load, true));
         }
-        assert_eq!(
-            decide(
-                &mut decisions,
-                recovery_start + HEALTHY_SECONDS - 1,
-                &load,
-                healthy(),
-            ),
-            "would_release"
-        );
+        assert!(decisions.observe_idle(recovery_start + HEALTHY_SECONDS - 1, &load, true));
         assert!(decisions.cap.is_infinite());
-        assert_eq!(decisions.limited_cohort, None);
+        assert_eq!(decisions.released_cap.as_ref().unwrap().rate, 72.0);
     }
 
     #[test]
@@ -1712,7 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn test_raft_io_batch_shadow_releases_after_sustained_nonbinding_health() {
+    fn test_memory_budget_does_not_earn_a_probe_for_a_nonbinding_io_cap() {
         let mut decisions = Decisions {
             cap: 90.0,
             ..Decisions::default()
@@ -1722,14 +1799,11 @@ mod tests {
         load.queued = true;
         assert_eq!(decisions.evaluate(1, &load, healthy()), "safety_binding");
         load.queued = false;
-        for second in 2..=HEALTHY_SECONDS {
+        for second in 2..=HEALTHY_SECONDS + 1 {
             assert_eq!(decisions.evaluate(second, &load, healthy()), "healthy");
         }
-        assert_eq!(
-            decisions.evaluate(HEALTHY_SECONDS + 1, &load, healthy()),
-            "would_release"
-        );
-        assert!(decisions.cap.is_infinite());
+        assert_eq!(decisions.cap, 90.0);
+        assert_eq!(decisions.healthy, 0);
     }
 
     #[test]
@@ -1836,24 +1910,38 @@ mod tests {
     }
 
     #[test]
-    fn test_small_write_demand_releases_idle_cap_without_a_capacity_probe() {
-        let mut decisions = Decisions::default();
-        decisions.cap = 90.0;
-        decisions.anchor = Some(100.0);
+    fn test_sparse_high_p95_still_releases_a_quiet_cap_and_rearms_on_offer() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.decisions.cap = 1_000_000.0;
+        shadow.decisions.probe_from = Some(900_000.0);
         let mut load = mixed_load();
-        load.demand = load.min_rate * 0.5;
-        load.queued = false;
+        load.demand = 1_000.0;
         load.recovery_allowed = false;
-        for second in 1..HEALTHY_SECONDS {
-            decide(&mut decisions, second, &load, healthy());
-            assert_eq!(decisions.cap, 90.0);
+        for second in 1..=HEALTHY_SECONDS {
+            let result = shadow.evaluate(
+                second,
+                learning_window(1, Duration::from_millis(50)),
+                WindowContext::default(),
+                load,
+            );
+            assert_eq!(result == "would_release", second == HEALTHY_SECONDS);
         }
+        assert!(shadow.cap().is_infinite());
+
+        let burst = Duration::from_millis(5);
+        let now = Instant::now();
+        assert_eq!(shadow.rearm_on_offer(now, 512, burst), None);
         assert_eq!(
-            decide(&mut decisions, HEALTHY_SECONDS, &load, healthy()),
-            "would_release"
+            shadow.rearm_on_offer(now + Duration::from_millis(100), 512, burst),
+            None
         );
-        assert!(decisions.cap.is_infinite());
-        assert!(decisions.probe_from.is_none());
+        assert_eq!(
+            shadow.rearm_on_offer(now + Duration::from_millis(100), 4_000, burst),
+            Some(900_000.0)
+        );
+        assert_eq!(shadow.cap(), 900_000.0);
+        assert!(shadow.decisions.probe_from.is_none());
+        assert!(shadow.context.invalid);
     }
 
     #[test]
@@ -1867,6 +1955,7 @@ mod tests {
         load.recovery_allowed = false;
         let mut reason = "";
         for second in 1..=HEALTHY_SECONDS {
+            assert!(!decisions.observe_idle(second, &load, true));
             reason = decide(&mut decisions, second, &load, healthy());
         }
         assert_eq!(reason, "wal_recovery_blocked");
@@ -1874,26 +1963,22 @@ mod tests {
     }
 
     #[test]
-    fn test_small_write_demand_without_healthy_io_does_not_release_cap() {
-        let mut decisions = Decisions::default();
-        decisions.cap = 90.0;
-        decisions.anchor = Some(100.0);
+    fn test_missing_observation_and_stalled_io_break_idle_release_streak() {
+        let mut shadow = baseline_ready_shadow();
         let mut load = mixed_load();
-        load.demand = load.min_rate * 0.5;
-        load.queued = false;
-        for second in 1..=HEALTHY_SECONDS * 2 {
-            decide(
-                &mut decisions,
-                second,
-                &load,
-                Evidence {
-                    healthy: false,
-                    ..healthy()
-                },
-            );
+        load.demand = 20.0;
+        for second in 1..HEALTHY_SECONDS {
+            assert!(!shadow.decisions.observe_idle(second, &load, true));
         }
-        assert_eq!(decisions.cap, 90.0);
-        assert_eq!(decisions.healthy, 0);
+        shadow.skip("missing_window");
+        assert_eq!(shadow.decisions.idle_seconds, 0);
+        for second in 10..30 {
+            let mut context = WindowContext::default();
+            context.oldest = Some((second, Duration::from_millis(100)));
+            shadow.evaluate(second, RaftIoBatchWindow::default(), context, load);
+            assert_eq!(shadow.decisions.idle_seconds, 0);
+        }
+        assert_eq!(shadow.cap(), 90.0);
     }
 
     #[test]
@@ -1910,7 +1995,11 @@ mod tests {
             }
             let mut reason = "";
             for second in 1..=HEALTHY_SECONDS {
-                reason = decide(&mut decisions, second, &load, healthy());
+                reason = if decisions.observe_idle(second, &load, true) {
+                    "would_release"
+                } else {
+                    decide(&mut decisions, second, &load, healthy())
+                };
             }
             assert_eq!(
                 reason,

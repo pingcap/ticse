@@ -380,6 +380,7 @@ pub struct Policy {
     wal_recovery_healthy_since: Option<Instant>,
     raft_io_rate_control_enabled: bool,
     raft_io_rate_limit: f64,
+    raft_io_rearming: bool,
     last_limited_wait: Instant,
     emergency_active: bool,
     // Cached once per classification, keeping allowlisted diagnostics O(1).
@@ -439,6 +440,7 @@ impl Policy {
             wal_recovery_healthy_since: None,
             raft_io_rate_control_enabled: false,
             raft_io_rate_limit: f64::INFINITY,
+            raft_io_rearming: false,
             last_limited_wait: now,
             emergency_active: false,
             exit_average_share: 0.0,
@@ -661,10 +663,19 @@ impl Policy {
 
     /// Installs a newly sampled IO cap for the next grant decision.
     pub fn set_raft_io_rate_limit(&mut self, rate: f64) {
+        self.raft_io_rearming = false;
         if self.raft_io_rate_limit != rate {
             self.raft_io_rate_limit = rate;
             self.last_control = None;
         }
+    }
+
+    /// Restores the previous IO cap before the next grant. The offer that
+    /// depleted the release budget is already included in tenant demand.
+    pub fn rearm_raft_io_rate_limit(&mut self, rate: f64) {
+        self.set_raft_io_rate_limit(rate);
+        self.raft_io_rearming = true;
+        self.last_control = None;
     }
 
     fn effective_raft_io_rate_limit(&self) -> f64 {
@@ -720,6 +731,9 @@ impl Policy {
         // Account elapsed time at the old rate before changing the target.
         self.refill_for_mode(now, pressure, allow_grant);
         if control_due {
+            if self.raft_io_rearming {
+                self.balance = self.balance.min(0.0);
+            }
             self.control(now, pressure);
         }
         if !allow_grant {
@@ -1036,6 +1050,7 @@ impl Policy {
             }
         }
         self.total_rate = self.memory_rate.min(self.effective_raft_io_rate_limit());
+        let rearming = std::mem::take(&mut self.raft_io_rearming);
 
         // Metadata is retained for outstanding receipts, queues and debt. This
         // avoids recreating a tenant with a zero virtual position after a pause.
@@ -1062,7 +1077,7 @@ impl Policy {
             self.balance = self.balance.min(0.0);
             self.reason = "normal";
         } else {
-            self.classify(now, pressure, tick);
+            self.classify(now, pressure, tick, rearming);
             self.bypass_rate = self.bypass_rate(tick);
             self.limited_rate = (self.total_rate - self.bypass_rate).max(0.0);
             self.balance = self.balance.min(self.capacity());
@@ -1106,7 +1121,7 @@ impl Policy {
         self.trial_failures += 1;
     }
 
-    fn classify(&mut self, now: Instant, pressure: Pressure, tick: u64) {
+    fn classify(&mut self, now: Instant, pressure: Pressure, tick: u64, rearming: bool) {
         if self.global_fallback {
             let keys: Vec<_> = self.tenants.keys().copied().collect();
             for keyspace in keys {
@@ -1177,8 +1192,12 @@ impl Policy {
             let unfair = blocked
                 && limited_count != 0
                 && candidates[index].1 > remaining / limited_count as f64 * 1.2;
+            // The release guard can see a burst before one full demand
+            // window. Select its leading group before any new grants escape.
+            let returning_burst = rearming && self.reason == "raft_io" && limited_count == 0;
             if bypass < self.total_rate * 0.9
                 && !unfair
+                && !returning_burst
                 && (limited_count != 0 || total_demand < self.total_rate * 0.9)
             {
                 break;
@@ -1631,6 +1650,40 @@ mod tests {
         }
         assert!(shrunk && expanded);
         assert!((990..=1010).contains(&granted), "granted: {}", granted);
+    }
+
+    #[test]
+    fn test_rearm_classifies_new_offender_before_grant_and_preserves_debt() {
+        let now = Instant::now();
+        let mut policy = Policy::new(Duration::from_millis(5), 1 << 20, now);
+        let pressure = pressure(f64::INFINITY);
+        policy.update_raft_io_rate_control(true, now, pressure, true);
+        assert!(policy.tick(now, pressure, true).is_empty());
+
+        let victim = policy.enqueue(1, 128, now).unwrap();
+        let offender = policy.enqueue(2, 10_000, now).unwrap();
+        policy.balance = -200.0;
+        policy.rearm_raft_io_rate_limit(1_000_000.0);
+        let grants = policy.tick(now, pressure, true);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].id, victim);
+        assert!(!grants[0].limited);
+        assert!(policy.tenants[&2].limited);
+        assert_eq!(policy.balance, -200.0);
+        assert_eq!(policy.snapshot().raft_io_rate_limit, 1_000_000.0);
+
+        // The offender stays queued until old debt is repaid, then borrows
+        // once using the existing oversized-request rule.
+        let later = now + Duration::from_millis(1);
+        let grants = policy.tick(later, pressure, true);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].id, offender);
+        assert!(grants[0].limited);
+        assert!(policy.balance < 0.0);
+
+        policy.update_raft_io_rate_control(false, later, pressure, true);
+        assert!(policy.snapshot().raft_io_rate_limit.is_infinite());
+        assert!(policy.balance < 0.0);
     }
 
     #[test]

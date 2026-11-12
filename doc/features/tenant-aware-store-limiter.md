@@ -248,15 +248,25 @@ divided by 0.9. A lower ratio allows deeper cuts while these other floors hold.
 Changing the Raft IO rate switch resets its control history,
 while the learned baseline and request accounting remain intact.
 
-After ten healthy seconds, the controller can remove the cap if the queue is
-empty and either the memory budget is already as low or offered demand is
-below 90% of the Raft IO cap. Otherwise it probes a 5% increase when the Raft IO
-cap is binding and WAL probe eligibility permits a higher effective budget.
-Idle release is not a capacity probe and bypasses the WAL gate. A healthy small-write stream below the Store
-minimum byte rate still qualifies for idle release of a finite cap. It must
-still supply healthy physical-batch evidence and have no queued admission work;
-low demand alone is not evidence of healthy IO. Three new bad windows roll back the probe, with cuts spaced by
-at least five seconds and another probe held back for 20 seconds.
+The controller releases a finite cap after ten consecutive observed seconds
+with no queued admission work, offered demand below half the last stable IO
+cap, a quiet Raft IO queue, and no stalled ordinary batch. A quiet window has
+less than 90% busy time and at most 10% of ordinary selections leaving work
+queued. These windows qualify even with too few batches to estimate a P95.
+Missing observations or memory pressure break the idle streak. If a probe
+was active, release remembers the pre-probe cap.
+
+While released, the controller allows prepared offers within a byte budget
+refilled at 90% of the remembered cap with at most one configured burst
+window of allowance. The offer that exceeds this allowance reinstalls the
+remembered cap before grant and immediately triggers tenant classification.
+This check grants no admission credit. Any existing admission debt is kept,
+and memory protection continues to set its own ceiling.
+
+With returning demand, ten healthy IO seconds still qualify a 5% upward
+probe when the IO cap binds and the WAL margin permits a higher effective
+budget. Three new bad windows roll back the probe, with cuts spaced by at
+least five seconds and another probe held back for 20 seconds.
 
 ## Bounds, observability and limitations
 
@@ -304,6 +314,10 @@ Raft IO cap and whether it limits `B`. No callback-latency cap or action metrics
 remain.
 The Raft IO shadow gauges `moderate_qualified_windows` and `last_cut_moderate`
 show recent qualifying windows and whether the last cut used them.
+`idle_seconds` reports the low-demand release streak and
+`released_cap_bytes_per_sec` reports the remembered cap while it is released.
+`tikv_tenant_store_limiter_events_total{event="raft_io_rearmed"}` counts
+demand-triggered reinstalls in enforce mode.
 `tikv_tenant_store_limiter_raft_io_shadow_baseline_windows_total{rule}` counts
 closed source windows evaluated while the Store baseline is not ready, and
 `tikv_tenant_store_limiter_raft_io_shadow_baseline_reject_total{rule,reason}`

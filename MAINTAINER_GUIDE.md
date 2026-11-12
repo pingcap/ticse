@@ -458,6 +458,10 @@ Why this design exists:
   no longer exist. Preserve memory-source freshness and the memory veto on
   the first IO cut. Two or three heavy writers may qualify together while
   lighter traffic is active; retain that group across first-cut observations.
+  Release the IO cap after a quiet low-demand interval. Keep its last stable
+  rate and reinstall it before granting the offer that exhausts the released
+  byte allowance. This transition must classify with the triggering offer
+  already in the ledger and must not create positive admission credit.
 - WAL epochs and reuse margin never calculate a rate. Congestion and rotation
   exclude baseline learning but do not block evaluation after learning finishes.
   Healthy margin permits upward probes after five continuous seconds; it does

@@ -797,6 +797,16 @@ impl TenantStoreLimiter {
                             id,
                         };
                         self.record("offered", keyspace, bytes);
+                        let burst = state.policy.burst_window();
+                        if let Some(rate) = state
+                            .raft_io_batch_shadow
+                            .as_mut()
+                            .and_then(|shadow| shadow.rearm_on_offer(now, bytes, burst))
+                            && state.policy.raft_io_rate_control_enabled()
+                        {
+                            state.policy.rearm_raft_io_rate_limit(rate);
+                            EVENTS.with_label_values(&["raft_io_rearmed"]).inc();
+                        }
                         self.drive(&mut state, now);
                         let queued = state.waiting.get(&id).unwrap().grant.is_none();
                         (id, receiver, guard, queued, now)
