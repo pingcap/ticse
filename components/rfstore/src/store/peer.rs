@@ -24,7 +24,7 @@ use kvengine::{
     STORAGE_CLASS_KEY, ShardMeta, encryption_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
-    table::{BoundedDataSet, InnerKey},
+    table::InnerKey,
     util::{PropertiesHelper, estimated_entries_by_table_count},
 };
 use kvproto::{
@@ -2717,7 +2717,12 @@ pub enum PreprocessScene<'a> {
     /// Reconstructs source metadata for validation while retaining only
     /// restore dependencies in `target_meta`. Source compaction outputs are
     /// unavailable, so this scene never schedules physical change-set apply.
-    RaftGroupReplay { target_meta: &'a mut ShardMeta },
+    RaftGroupReplay {
+        target_meta: &'a mut ShardMeta,
+        /// Source-accepted ingest, after deduplication, for replay to rewrite
+        /// before installing its files in the target layout.
+        ingest: &'a mut Option<kvenginepb::ChangeSet>,
+    },
     /// Offline replay of committed raft logs inside merged-engine.
     ///
     /// This scene reuses rfstore preprocessing without running the full online
@@ -2730,14 +2735,12 @@ pub enum PreprocessScene<'a> {
 impl PreprocessRef<'_> {
     /// Preprocesses one committed raft-group backup entry in `RaftGroupReplay`.
     /// Ignored commands retain their index/term as empty entries for normal
-    /// apply. Unsupported topology changes and unsafe ingests fail the offline
-    /// restore.
+    /// apply. Unsupported topology changes fail the offline restore.
     pub fn preprocess_raft_group_entry(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         entry: &mut Entry,
     ) -> Result<()> {
-        let mut target_ingest_check = Ok(());
         if entry.entry_type != eraftpb::EntryType::EntryNormal {
             clear_raft_group_entry(entry);
         } else if let Some(request) = get_preprocess_cmd(entry) {
@@ -2775,39 +2778,13 @@ impl PreprocessRef<'_> {
                             cs
                         ));
                     }
-                    if let PreprocessScene::RaftGroupReplay { target_meta } = &ctx.scene {
-                        // Check before shared preprocessing adds the incoming files.
-                        // Report a target conflict only if the source accepts ingest.
-                        target_ingest_check = cs
-                            .get_ingest_files()
-                            .get_table_creates()
-                            .iter()
-                            .filter(|file| !target_meta.all_files().contains_key(&file.id))
-                            .try_for_each(|file| {
-                                // Retained compaction inputs above the ingest level
-                                // can shadow its newer values during point get.
-                                let max_level = target_meta.get_ingest_level(file.data_bound());
-                                if file.level <= max_level {
-                                    return Ok(());
-                                }
-                                Err(box_err!(
-                                    "raft-group backup replay cannot safely ingest file {} at level {}: target allows at most level {}, region {}, index {}, term {}",
-                                    file.id,
-                                    file.level,
-                                    max_level,
-                                    self.region_id(),
-                                    entry.index,
-                                    entry.term
-                                ))
-                            });
-                    }
                 }
             }
         }
         let PreprocessResult::Rejected { reason, report_err } =
             self.preprocess_committed_entry(ctx, entry)
         else {
-            return target_ingest_check;
+            return Ok(());
         };
         // A duplicated property still needs its unpersisted memtable side
         // effects, as in recovery. Other rejected commands become no-ops.
@@ -3100,11 +3077,17 @@ impl PreprocessRef<'_> {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
-            if let PreprocessScene::RaftGroupReplay { target_meta } = &mut ctx.scene {
+            if let PreprocessScene::RaftGroupReplay {
+                target_meta,
+                ingest,
+            } = &mut ctx.scene
+            {
                 // REVIEW CAREFULLY: validation uses the source layout, including
                 // compactions. Restore retains their inputs and loads the target
                 // snapshot before applying entries above its data_sequence.
-                if is_property_change_set(&cs) || cs.has_flush() || cs.has_ingest_files() {
+                if cs.has_ingest_files() {
+                    **ingest = Some(cs);
+                } else if is_property_change_set(&cs) || cs.has_flush() {
                     target_meta.apply_change_set(&cs);
                 }
                 return PreprocessResult::Ok;

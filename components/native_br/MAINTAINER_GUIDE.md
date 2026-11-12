@@ -614,8 +614,8 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   exact, gap-free keyspace tree. It must not read segments or add per-Region
   content preflight checks unless a concrete end-to-end failure can violate the
   export-state contract. Segment content and integrity validation belong to restore.
-- Replay validates source metadata through shared preprocessing while retaining
-  original flushes, ingest and properties for restoration. It loads this target
+- Replay validates source metadata through shared preprocessing while preserving
+  flush inputs, ingested data and properties for restoration. It loads this target
   snapshot before passing entries above its data sequence to the normal applier.
   This boundary requires careful review: source hard-limit switches can precede
   their flush records across batches, with intervening tail writes. Compaction

@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
+    convert::TryFrom,
     future::Future,
     sync::Arc,
 };
@@ -12,7 +13,14 @@ use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::{
     Engine, FilePrepareType, LoadTableFilterFn, PrepareOpts, Shard, ShardMeta,
     dfs::{FileType, Options as DfsOptions},
-    table::sstable::L0Table,
+    table::{
+        BoundedDataSet, ChecksumType, SnapVersion, add_property,
+        sstable::{
+            FOOTER_SIZE, Footer, L0Table, MAGIC_NUMBER_SPLIT_L0, PROP_KEY_SNAP_VERSION,
+            parse_prop_data,
+        },
+    },
+    util::new_l0_create_pb,
 };
 use kvproto::metapb;
 use protobuf::Message;
@@ -478,6 +486,55 @@ impl Drop for Pool {
     }
 }
 
+// Rewrite only the metadata tail. Keeping every data/index byte and its offset
+// also preserves encrypted blocks' origin_fid and IV inputs under the new ID.
+fn rewrite_ingest_as_l0(
+    engine: &Engine,
+    table: kvenginepb::TableCreate,
+    snap_version: SnapVersion,
+    opts: DfsOptions,
+) -> kvengine::Result<kvenginepb::L0Create> {
+    engine.fs.get_runtime().block_on(async {
+        let original = engine.fs.read_file(table.id, opts).await?;
+        let version = snap_version.into_inner().to_le_bytes();
+        let mut data = Vec::with_capacity(
+            original.len() + 2 + PROP_KEY_SNAP_VERSION.len() + 4 + version.len(),
+        );
+        data.extend_from_slice(&original);
+        drop(original);
+        let footer_start = data.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&data[footer_start..]);
+        let properties_start = footer.properties_offset as usize;
+        let mut properties = &data[properties_start + 4..footer_start];
+        let mut version_offset = None;
+        while !properties.is_empty() {
+            let (key, value, remaining) = parse_prop_data(properties)?;
+            if key == PROP_KEY_SNAP_VERSION {
+                version_offset = Some(footer_start - remaining.len() - value.len());
+                break;
+            }
+            properties = remaining;
+        }
+        data.truncate(footer_start);
+        if let Some(offset) = version_offset {
+            data[offset..offset + version.len()].copy_from_slice(&version);
+        } else {
+            add_property(&mut data, PROP_KEY_SNAP_VERSION, &version);
+        }
+        let checksum =
+            ChecksumType::try_from(footer.checksum_type)?.checksum(&data[properties_start + 4..]);
+        data[properties_start..properties_start + 4].copy_from_slice(&checksum.to_le_bytes());
+        footer.magic = MAGIC_NUMBER_SPLIT_L0;
+        footer.marshal(&mut data);
+
+        let id = engine.alloc_file_id().await?;
+        let l0 = new_l0_create_pb(id, table.smallest, table.biggest, data.len() as u32);
+        engine.fs.create(id, data.into(), opts).await?;
+        Ok(l0)
+    })
+}
+
 /// Owns one Region's metadata while applying source entries in order.
 struct Applier {
     shard: Arc<Shard>,
@@ -519,6 +576,7 @@ impl Applier {
         };
         let mut raft_writes = rfengine::WriteBatch::new();
         let mut remove_dependents = Vec::new();
+        let mut ingest = None;
         let mut preprocess_ctx = PreprocessContext {
             store_id: self.store_id,
             raft: &ctx.raft,
@@ -528,11 +586,42 @@ impl Applier {
             destroying: &mut Default::default(),
             scene: PreprocessScene::RaftGroupReplay {
                 target_meta: &mut self.meta,
+                ingest: &mut ingest,
             },
         };
         preprocess
             .preprocess_raft_group_entry(&mut preprocess_ctx, entry)
-            .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))
+            .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))?;
+        let Some(mut cs) = ingest else {
+            return Ok(());
+        };
+        let opts = DfsOptions::default().with_shard(self.meta.id, self.meta.ver);
+        // TODO: This minimal fallback does not repair source memtable/ingest
+        // version-order violations (e.g. memtable k@20 shadows ingested k@30).
+        // A delayed flush can also carry k@40 with a snap_version below this
+        // k@30 ingest's index; promoting ingest to L0 then changes precedence.
+        // That delayed-flush ordering case is intentionally deferred.
+        let snap_version = SnapVersion::new(self.meta.base_version, entry.index);
+        let files = cs.mut_ingest_files();
+        for table in files.take_table_creates().into_iter() {
+            // Source and target may have different LSM layouts. SSTs that do
+            // not fit the target layout are rewritten as L0. This is uncommon:
+            // most ingests land in L3, with no existing SST data in their range.
+            if self.meta.all_files().contains_key(&table.id)
+                || table.level <= self.meta.get_ingest_level(table.data_bound())
+            {
+                files.mut_table_creates().push(table);
+                continue;
+            }
+            files.mut_l0_creates().push(rewrite_ingest_as_l0(
+                &ctx.apply.engine,
+                table,
+                snap_version,
+                opts,
+            )?);
+        }
+        self.meta.apply_change_set(&cs);
+        Ok(())
     }
 
     fn load_snapshot(&mut self, ctx: &ApplyContext) -> kvengine::Result<()> {

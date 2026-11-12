@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_rejects_ingest_shadowed_by_retained_compaction_inputs() {
+    fn test_replay_reads_latest_ingest_after_major_compaction() {
         use kvengine::{
             UserMeta, WRITE_CF,
             dfs::Options,
@@ -586,15 +586,38 @@ mod tests {
         archive.replay_to(&[(701, 8)]);
 
         // Source accepts L2 after major compaction. Replay retains the old L1
-        // input, which would shadow the newer value. Refuse this restore.
-        let Err(error) = archive.replay(1) else {
-            panic!("replay must reject ingest shadowed by retained compaction inputs");
-        };
-        assert!(
-            error.to_string().contains(
-                "cannot safely ingest file 900005 at level 2: target allows at most level 0, region 701, index 8"
-            ),
-            "unexpected replay error: {error}"
+        // input, so it rewrites the ingested SST as a new WRITE-only L0.
+        let output = archive.replay(1).unwrap();
+        let rewritten = output.before_flush[0]
+            .to_change_set()
+            .get_snapshot()
+            .get_l0_creates()[0]
+            .id;
+        assert_ne!(rewritten, 900_005);
+        // The rewrite preserves the full data/index prefix byte-for-byte.
+        archive.env.dfs.get_runtime().block_on(async {
+            let original = archive
+                .env
+                .dfs
+                .read_file(900_005, Options::default())
+                .await
+                .unwrap();
+            let rewritten = archive
+                .env
+                .dfs
+                .read_file(rewritten, Options::default())
+                .await
+                .unwrap();
+            let mut footer = kvengine::table::sstable::Footer::default();
+            footer.unmarshal(&original[original.len() - kvengine::table::sstable::FOOTER_SIZE..]);
+            let end = footer.properties_offset as usize;
+            assert_eq!(&rewritten[..end], &original[..end]);
+        });
+        assert_latest(
+            &archive.env,
+            &output.snapshots,
+            &outer_key,
+            "restored-after-ingest",
         );
     }
 

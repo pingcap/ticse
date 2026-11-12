@@ -1205,9 +1205,10 @@ Recover handler overview.
   source layout, including compactions, while its restore target retains their
   inputs because compaction outputs are unavailable. Their mutable properties
   must be independent: source cleanup must leave target delete prefixes pending.
-  Ingest must also fit the retained target layout: overlapping inputs at the
-  same or a higher level can hide newer ingested values. A source-accepted
-  ingest that fails this target check aborts restore.
+  Retained inputs can hide a source-accepted ingest. Replay rewrites conflicting
+  SSTs as WRITE-only L0s under new IDs, preserving data/index bytes. Their
+  synthetic version follows the ingest index; ordering against delayed source
+  flushes remains unresolved, as documented at the rewrite call site.
   This boundary requires careful review: hard-limit switches happen during writes,
   and a flush record can follow later writes in another batch. Replay loads the
   retained SST snapshot first, then passes entries above its data sequence to
