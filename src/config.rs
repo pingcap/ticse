@@ -57,6 +57,7 @@ use crate::{
     storage::config::{Config as StorageConfig, DEFAULT_DATA_DIR},
 };
 
+pub mod reload;
 mod rocksdb_config;
 use rocksdb_config as rocks_config;
 pub use rocksdb_config::{
@@ -4026,9 +4027,9 @@ mod tests {
         assert_eq!(parsed, from_file);
         assert_eq!(string_unknown, file_unknown);
         assert_eq!(string_unknown, ["unknown-root", "server.unknown-child"]);
-        assert!(super::TikvConfig::from_toml_str("[", file.path(), None).is_err());
+        super::TikvConfig::from_toml_str("[", file.path(), None).unwrap_err();
         std::fs::write(file.path(), [0xff]).unwrap();
-        assert!(super::TikvConfig::from_file(file.path(), None).is_err());
+        super::TikvConfig::from_file(file.path(), None).unwrap_err();
     }
 
     #[test]
@@ -4045,7 +4046,7 @@ mod tests {
         let mut previous = config.clone();
         previous.server.grpc_stream_initial_window_size = tikv_util::config::ReadableSize(u64::MAX);
         previous.write_to_file(&path).unwrap();
-        assert!(super::check_critical_config_for_reload(&config).is_ok());
+        super::check_critical_config_for_reload(&config).unwrap();
         previous.rocksdb.wal_dir = "different-wal-dir".into();
         previous.write_to_file(&path).unwrap();
         assert_eq!(

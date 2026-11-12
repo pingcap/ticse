@@ -20,7 +20,11 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use kvengine::ia::util::IaConfig;
 use security::SecurityConfig;
-use tikv::config::{TikvConfig, check_critical_config_for_reload};
+use serde::Serialize;
+use tikv::config::{
+    TikvConfig, check_critical_config_for_reload,
+    reload::{ComparisonError, canonical_field, changed_fields},
+};
 
 use crate::setup::{
     CommandLineOverrides, configured_memory_usage_throttling_level, normalize_and_validate_config,
@@ -127,12 +131,36 @@ pub enum ResolutionError {
     UnknownFields,
     Validation,
     CriticalConfig,
+    Comparison,
 }
 
-/// Fully validated candidate, including early startup behavior.
+impl From<ComparisonError> for ResolutionError {
+    fn from(_: ComparisonError) -> Self {
+        Self::Comparison
+    }
+}
+
+/// A field supplied by the file but masked by an immutable higher-precedence
+/// input.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct OverrideDiagnostic {
+    pub field: String,
+    pub source: OverrideSource,
+}
+
+/// Only fixed source names may leave the resolver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideSource {
+    CommandLine,
+    Environment,
+}
+
+/// Fully validated candidate, with early startup behavior and safe diagnostics.
 pub struct ResolvedConfig {
     pub config: TikvConfig,
     pub startup: StartupEffectiveSettings,
+    pub overrides: Vec<OverrideDiagnostic>,
 }
 
 impl ReloadContext {
@@ -160,19 +188,92 @@ impl ReloadContext {
         if !unknown.is_empty() {
             return Err(ResolutionError::UnknownFields);
         }
+        let supplied: toml::Value = toml::from_str(contents).map_err(|_| ResolutionError::Parse)?;
+        let mut file_fields = BTreeSet::new();
+        supplied_fields(&supplied, "", &mut file_fields);
+        let mut override_stages = Vec::new();
+
+        let before = config.clone();
         self.command_line.apply(&mut config);
+        override_stages.push((before, config.clone(), OverrideSource::CommandLine));
         config.logger_compatible_adjust_for_reload();
         let startup = StartupEffectiveSettings::new(&config, &config.security);
+
+        let before = config.clone();
         apply_environment_overrides(&mut config);
+        override_stages.push((before, config.clone(), OverrideSource::Environment));
         adjust_dfs_config(&mut config);
+
+        // Observe the existing validation reader on a clone. Actual validation
+        // invokes it at its original position; there is no duplicate env mapping.
+        let mut env_adjusted = config.clone();
+        env_adjusted.apply_validation_environment_overrides();
+        override_stages.push((config.clone(), env_adjusted, OverrideSource::Environment));
         normalize_and_validate_config(&mut config).map_err(|_| ResolutionError::Validation)?;
         check_critical_config_for_reload(&config).map_err(|_| ResolutionError::CriticalConfig)?;
-        Ok(ResolvedConfig { config, startup })
+        // Validation failures take precedence over comparison/diagnostic work.
+        let mut overrides = BTreeSet::new();
+        for (before, after, source) in override_stages {
+            observe_overrides(&before, &after, &file_fields, source, &mut overrides)?;
+        }
+        // Startup falls back to last_tikv.toml only after validation. Retain the
+        // original mount path when one was explicitly configured.
+        Ok(ResolvedConfig {
+            config,
+            startup,
+            overrides: overrides.into_iter().collect(),
+        })
+    }
+}
+
+impl ResolvedConfig {
+    /// Complete effective differences, including early startup consumers.
+    pub fn changed_fields(
+        &self,
+        current: &TikvConfig,
+        startup: &StartupEffectiveSettings,
+    ) -> Result<Vec<String>, ComparisonError> {
+        let mut fields: BTreeSet<_> = changed_fields(current, &self.config)?.into_iter().collect();
+        fields.extend(startup.changed_fields(&self.startup));
+        Ok(fields.into_iter().collect())
+    }
+}
+
+fn observe_overrides(
+    before: &TikvConfig,
+    after: &TikvConfig,
+    supplied: &BTreeSet<String>,
+    source: OverrideSource,
+    overrides: &mut BTreeSet<OverrideDiagnostic>,
+) -> Result<(), ComparisonError> {
+    for field in changed_fields(before, after)? {
+        if supplied.contains(&field) {
+            overrides.insert(OverrideDiagnostic { field, source });
+        }
+    }
+    Ok(())
+}
+
+fn supplied_fields(value: &toml::Value, path: &str, fields: &mut BTreeSet<String>) {
+    fields.insert(canonical_field(path).to_owned());
+    if let toml::Value::Table(table) = value {
+        for (key, value) in table {
+            let path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            supplied_fields(value, &path, fields);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{path::Path, process::Command};
+
+    use tikv_util::config::{ReadableDuration, ReadableSize};
+
     use super::*;
 
     fn fixture() -> (ReloadContext, tempfile::TempDir) {
@@ -205,8 +306,12 @@ mod tests {
         cold.compatible_adjust();
         cold.adjust_cpu_limited_worker_counts();
         cold.validate_for_reload().unwrap();
-        assert!(resolved.config == cold);
-        assert!(resolved.startup.changed_fields(&context.startup).is_empty());
+        assert!(
+            resolved
+                .changed_fields(&cold, &context.startup)
+                .unwrap()
+                .is_empty()
+        );
         assert!(!dir.path().join("data").exists());
         assert!(!context.config_path.exists());
         assert!(!dir.path().join("last_tikv.toml").exists());
@@ -216,6 +321,195 @@ mod tests {
         );
         assert_eq!(resolved.config.server.advertise_addr, "127.0.0.1:20161");
         assert!(resolved.config.readpool.unified.max_thread_count < 100000);
+    }
+
+    #[test]
+    fn test_resolution_starts_from_defaults_and_validates_complete_candidate() {
+        let (context, dir) = fixture();
+        let first = context
+            .resolve(&file_in(&dir, "[log]\nlevel = 'debug'\n"))
+            .unwrap();
+        let omitted = context.resolve(&file_in(&dir, "")).unwrap();
+        assert_ne!(first.config.log.level, omitted.config.log.level);
+        assert_eq!(omitted.config.log.level, TikvConfig::default().log.level);
+        for (text, error) in [
+            (
+                "[not-a-known-section]\nprivate-key = 'secret'",
+                ResolutionError::UnknownFields,
+            ),
+            ("private-key = [", ResolutionError::Parse),
+            (
+                "[log]\nlevel = 'debug'\n[storage]\nrange-scan-max-time-slice-us = 0",
+                ResolutionError::Validation,
+            ),
+            (
+                "[storage]\nmax-ts.action-on-invalid-update = 'secret-invalid-value'",
+                ResolutionError::Validation,
+            ),
+        ] {
+            assert_eq!(context.resolve(text).err(), Some(error));
+        }
+    }
+
+    #[test]
+    fn test_resolution_preserves_published_and_persisted_file_bytes() {
+        let (context, dir) = fixture();
+        let text = file_in(&dir, "");
+        let initial = context.resolve(&text).unwrap();
+        tikv::config::persist_config(&initial.config).unwrap();
+        std::fs::write(&context.config_path, &text).unwrap();
+        let persisted_path = dir.path().join("data").join(tikv::config::LAST_CONFIG_FILE);
+        let persisted = std::fs::read(&persisted_path).unwrap();
+
+        context
+            .resolve(&file_in(&dir, "[log]\nlevel = 'debug'\n"))
+            .unwrap();
+        assert_eq!(
+            context
+                .resolve("[storage]\nrange-scan-max-time-slice-us = 0")
+                .err(),
+            Some(ResolutionError::Validation)
+        );
+        assert_eq!(
+            std::fs::read(&context.config_path).unwrap(),
+            text.as_bytes()
+        );
+        assert_eq!(std::fs::read(&persisted_path).unwrap(), persisted);
+
+        std::fs::write(&persisted_path, "private-value = [").unwrap();
+        assert_eq!(
+            context.resolve(&text).err(),
+            Some(ResolutionError::CriticalConfig)
+        );
+        assert_eq!(
+            std::fs::read(&persisted_path).unwrap(),
+            b"private-value = ["
+        );
+        assert_eq!(
+            std::fs::read(&context.config_path).unwrap(),
+            text.as_bytes()
+        );
+    }
+
+    #[test]
+    fn test_omitted_memory_limit_can_have_distinct_early_effective_threshold() {
+        let (context, dir) = fixture();
+        let omitted_text = file_in(&dir, "");
+        let omitted = context.resolve(&omitted_text).unwrap();
+        let explicit_text = format!(
+            "memory-usage-limit = '{}B'\n{omitted_text}",
+            omitted.config.memory_usage_limit.unwrap().0
+        );
+        let explicit = context.resolve(&explicit_text).unwrap();
+        assert!(
+            changed_fields(&omitted.config, &explicit.config)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            explicit
+                .changed_fields(&omitted.config, &omitted.startup)
+                .unwrap(),
+            ["memory-usage-limit"]
+        );
+        let zero = context
+            .resolve(&format!("memory-usage-limit = '0B'\n{omitted_text}"))
+            .unwrap();
+        assert!(
+            zero.changed_fields(&omitted.config, &omitted.startup)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_logging_compatibility_preserves_startup_precedence() {
+        let (context, dir) = fixture();
+        for (logging, expected_level, expected_file) in [
+            (
+                "log-level = 'error'\nlog-file = 'old.log'\n",
+                slog::Level::Error,
+                "old.log",
+            ),
+            (
+                "log-level = 'error'\nlog-file = 'old.log'\n[log]\nlevel = 'debug'\n[log.file]\nfilename = 'new.log'\n",
+                slog::Level::Debug,
+                "new.log",
+            ),
+            (
+                "log-level = 'error'\n[log]\nlevel = 'info'\n",
+                slog::Level::Error,
+                "",
+            ),
+        ] {
+            let text = format!("{logging}{}", file_in(&dir, ""));
+            let resolved = context.resolve(&text).unwrap();
+            assert_eq!(resolved.config.log.level, expected_level.into());
+            assert_eq!(resolved.config.log.file.filename, expected_file);
+        }
+    }
+
+    #[test]
+    fn test_override_diagnostics_use_canonical_supplied_fields() {
+        let (mut context, dir) = fixture();
+        let mut app = clap::App::new("test");
+        for name in [
+            "log-level",
+            "log-file",
+            "addr",
+            "advertise-addr",
+            "status-addr",
+            "advertise-status-addr",
+            "data-dir",
+            "pd-endpoints",
+            "labels",
+            "capacity",
+            "metrics-addr",
+            "push-metrics-addr",
+        ] {
+            app = app.arg(clap::Arg::with_name(name).long(name).takes_value(true));
+        }
+        let matches = app
+            .arg(
+                clap::Arg::with_name("push-metrics-interval")
+                    .long("push-metrics-interval")
+                    .default_value("30"),
+            )
+            .get_matches_from(vec!["test", "--log-level", "debug"]);
+        context.command_line = CommandLineOverrides::from_matches(&matches);
+        let text = format!(
+            "log-level = 'error'\n{}[server]\npush-metrics-interval = '60s'\n",
+            file_in(&dir, "")
+        );
+        let resolved = context.resolve(&text).unwrap();
+        assert_eq!(
+            resolved.overrides,
+            [
+                OverrideDiagnostic {
+                    field: "log.level".into(),
+                    source: OverrideSource::CommandLine
+                },
+                OverrideDiagnostic {
+                    field: "server.push-metrics-interval".into(),
+                    source: OverrideSource::CommandLine
+                },
+            ]
+        );
+        let masked = context
+            .resolve(&text.replace("'error'", "'warn'").replace("'60s'", "'90s'"))
+            .unwrap();
+        assert!(
+            masked
+                .changed_fields(&resolved.config, &resolved.startup)
+                .unwrap()
+                .is_empty()
+        );
+        let omitted = context.resolve(&file_in(&dir, "")).unwrap();
+        assert!(omitted.overrides.is_empty());
+        assert_eq!(
+            omitted.config.server.push_metrics_interval,
+            ReadableDuration::secs(30)
+        );
     }
 
     #[test]
@@ -235,5 +529,154 @@ mod tests {
         }
         config.dfs.s3_endpoint = "memory".into();
         assert!(!uses_builtin_dfs(&config));
+    }
+
+    #[test]
+    fn test_resolution_uses_subprocess_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("cert");
+        std::fs::write(&cert, "test TLS files are only opened by validation").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config_reload::tests::test_resolution_environment_child",
+                "--nocapture",
+            ])
+            .env("CSE_RELOAD_ENV_TEST", "1")
+            .env_remove("TIKV_DISABLE_LOG_TARGETS")
+            .env("CSE_RELOAD_TEST_DIR", dir.path())
+            .env("DFS_BACKEND", "s3")
+            .env("DFS_S3_ENDPOINT", "memory")
+            .env("DFS_S3_BUCKET", "environment-bucket")
+            .env("DFS_S3_SECRET_KEY", "environment-secret")
+            .env("CSE_MASTER_KEY_CIPHER_TEXT", "environment-cipher")
+            .env("CSE_MASTER_KEY_ID", "environment-key")
+            .env("CSE_MASTER_KEY_VENDOR", "aws")
+            .env("AWS_REGION", "environment-region")
+            .env("ALIBABA_CLOUD_REGION_ID", "region")
+            .env("CA_PATH", &cert)
+            .env("CERT_PATH", &cert)
+            .env("KEY_PATH", &cert)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let diagnostics = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            diagnostics
+                .contains("storage.max-ts.action-on-invalid-update is set to an invalid value")
+        );
+        for secret in [
+            "environment-secret",
+            "environment-cipher",
+            "file-secret",
+            "file-cipher",
+            "secret-invalid-value",
+            "private-log-file",
+        ] {
+            assert!(!diagnostics.contains(secret));
+        }
+    }
+
+    #[test]
+    fn test_resolution_environment_child() {
+        if std::env::var_os("CSE_RELOAD_ENV_TEST").is_none() {
+            return;
+        }
+        tikv_util::logger::init_log(
+            tikv_util::logger::text_format(tikv_util::logger::term_writer(), false),
+            slog::Level::Trace,
+            false,
+            false,
+            vec![],
+            0,
+        )
+        .unwrap();
+        // This isolated process has no concurrent test updating these globals.
+        tikv::server::metrics::GRPC_COMPRESSION_TYPE_FOR_MSG.set(123);
+        tikv::server::metrics::GRPC_COMPRESSION_TYPE_FOR_RAFT.set(124);
+        tikv_util::sys::register_memory_usage_throttling_level(125);
+        let dir = PathBuf::from(std::env::var_os("CSE_RELOAD_TEST_DIR").unwrap());
+        let text = format!(
+            "log-file = 'private-log-file'\n[storage]\ndata-dir = {:?}\n[dfs]\ns3-endpoint = ''\ns3-bucket = ''\ns3-secret-key = 'file-secret'\n[security]\nca-path = 'file-ca'\ncert-path = 'file-cert'\nkey-path = 'file-key'\n[security.master-key]\ncipher-text = 'file-cipher'\nkey-id = 'file-key'\nvendor = 'test'\nregion = 'file-region'\n[rfengine]\nenable-compact-rate-limiter = false\n",
+            dir.join("data").display().to_string()
+        );
+        let file = TikvConfig::from_toml_str(&text, Path::new("mounted.toml"), None).unwrap();
+        let context = ReloadContext::new(&file, &file.security, CommandLineOverrides::default());
+        let resolved = context.resolve(&text).unwrap();
+        assert_eq!(resolved.config.dfs.s3_endpoint, "memory");
+        assert_ne!(resolved.config.kvengine.ia, IaConfig::disabled());
+        assert!(resolved.config.rfengine.enable_compact_rate_limiter);
+        for field in [
+            "dfs.s3-endpoint",
+            "dfs.s3-bucket",
+            "dfs.s3-secret-key",
+            "security.ca-path",
+            "security.master-key.cipher-text",
+            "security.master-key.region",
+            "rfengine.enable-compact-rate-limiter",
+        ] {
+            assert!(resolved.overrides.contains(&OverrideDiagnostic {
+                field: field.into(),
+                source: OverrideSource::Environment
+            }));
+        }
+        let masked = context
+            .resolve(
+                &text
+                    .replace("file-secret", "another-file-secret")
+                    .replace("file-cipher", "another-file-cipher"),
+            )
+            .unwrap();
+        assert!(
+            masked
+                .changed_fields(&resolved.config, &resolved.startup)
+                .unwrap()
+                .is_empty()
+        );
+        // TLS retains its file settings before the same environment masks them.
+        let early_tls = context
+            .resolve(&text.replace("file-ca", "different-file-ca"))
+            .unwrap();
+        assert!(
+            changed_fields(&resolved.config, &early_tls.config)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            early_tls
+                .changed_fields(&resolved.config, &resolved.startup)
+                .unwrap(),
+            ["security.ca-path"]
+        );
+        // Numeric startup helpers reuse the fixed process resource readers.
+        assert_eq!(
+            resolved.config.server.push_metrics_interval,
+            TikvConfig::default().server.push_metrics_interval
+        );
+        assert!(resolved.config.memory_usage_limit.unwrap() > ReadableSize(0));
+        assert!(resolved.config.server.grpc_keepalive_time >= ReadableDuration::secs(1));
+        assert_eq!(
+            context
+                .resolve("[storage.max-ts]\naction-on-invalid-update = 'secret-invalid-value'")
+                .err(),
+            Some(ResolutionError::Validation)
+        );
+        assert_eq!(
+            tikv::server::metrics::GRPC_COMPRESSION_TYPE_FOR_MSG.get(),
+            123
+        );
+        assert_eq!(
+            tikv::server::metrics::GRPC_COMPRESSION_TYPE_FOR_RAFT.get(),
+            124
+        );
+        assert_eq!(tikv_util::sys::memory_usage_throttling_level(), 125);
     }
 }
