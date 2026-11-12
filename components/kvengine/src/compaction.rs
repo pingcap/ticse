@@ -1663,6 +1663,7 @@ impl Engine {
             );
             return None;
         }
+        fail_point!("before_kvengine_compact");
         store_bool(&shard.compacting, true);
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
@@ -9457,6 +9458,11 @@ impl CompactRunner {
                 "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
+            // Clear may drop a reactivation request while the old task still runs.
+            if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                store_bool(&shard.compacting, false);
+                self.engine.refresh_shard_states(&shard);
+            }
             self.schedule_pending_compaction();
             return;
         }
@@ -11582,15 +11588,19 @@ mod tests {
         assert_eq!(decoded.input_files.get(&7).unwrap().table_meta_off, 64);
     }
 
-    #[test]
-    fn test_clear_keeps_running_slot_until_finish() {
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn test_clear_keeps_running_slot_until_finish(#[case] active: bool) {
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
             });
         let (_tx, rx) = tikv_util::mpsc::unbounded();
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
-        let id_ver = IdVer::new(42, 7);
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        shard.set_active(active);
 
         runner.running.insert(
             id_ver,
@@ -11605,10 +11615,13 @@ mod tests {
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
 
+        // The old future can first run after Clear reset this flag.
+        store_bool(&shard.compacting, true);
         runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+        assert!(!load_bool(&shard.compacting));
     }
 
     #[test]
