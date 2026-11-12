@@ -1656,12 +1656,12 @@ Why:
   ratio, with a one-segment minimum so it always makes progress. Repeated
   reports converge to the latest target and each intermediate live-cap change
   bounds the work submitted by the existing full trim.
-- `keyspace-isolation` (restart-only, default on; takes effect only with
-  `dynamic-capacity`, so storage nodes use it and the cloud worker does not)
+- `keyspace-isolation` (restart-only, default off; takes effect only with
+  `dynamic-capacity`, so storage nodes can use it and the cloud worker cannot)
   gives each keyspace its own main queue; the small queue stays shared. A keyspace with local IA data wants
   `max(ia_size * ratio, 256 segments)`, where the ratio is `ia_cache_ratio` in
   PD keyspace meta (kept in sync by cloud_server through `WatchKeyspaces`,
-  which keyspace isolation always starts; TiKV panics if PD does not support
+  which keyspace isolation starts itself; TiKV panics if PD does not support
   it) or the global ratio. The
   node target is the wanted total clamped by disk-cap, and each keyspace's
   target is its proportional share. The FIFO thread moves each queue toward its

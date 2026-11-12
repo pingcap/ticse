@@ -671,6 +671,8 @@ pub struct IaConfig {
     /// through PD `WatchKeyspaces` and panics if PD does not support it.
     /// Keyspaces without the key use `cache-cap-to-total-data-size-ratio`.
     /// Takes effect only with `dynamic-capacity`; ignored otherwise.
+    ///
+    /// Default is false.
     #[online_config(skip)]
     pub keyspace_isolation: bool,
 
@@ -706,7 +708,7 @@ impl Default for IaConfig {
             dynamic_capacity: IA_DYNAMIC_CACHE_CAPACITY_DEF,
             cache_cap_to_total_data_size_ratio: IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF,
             cache_capacity_shrink_step: IA_CACHE_CAPACITY_SHRINK_STEP_DEF,
-            keyspace_isolation: true,
+            keyspace_isolation: false,
             disable_sync_read: false,
             sync_read_timeout: ReadableDuration(SYNC_READ_TIMEOUT),
             force_ia: false,
