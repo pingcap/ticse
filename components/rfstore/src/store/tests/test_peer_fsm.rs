@@ -42,7 +42,7 @@ use raft::StateRole::{Candidate, Follower, Leader, PreCandidate};
 use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{
     coprocessor::{ObserveHandle, RegionChangeReason},
-    store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
+    store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util::LeaseState},
 };
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -50,7 +50,7 @@ use tikv_util::{
     thread_group::{GroupProperties, mark_shutdown, set_properties},
     worker::{ReceiverWrapper, Worker},
 };
-use txn_types::{Lock, LockType, TimeStamp};
+use txn_types::{Key, Lock, LockType, PessimisticLock, TimeStamp};
 
 use super::*;
 use crate::{
@@ -928,6 +928,235 @@ fn test_cold_candidate_stays_regular() {
     assert_eq!(fsm.peer.raft_group.raft.state, Candidate);
     fsm.refresh_cold_state(&raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
+    mark_shutdown();
+}
+
+// Process role changes before storing and advancing Ready, as the peer worker
+// does.
+fn process_role_change_ready(fsm: &mut PeerFsm, ctx: &mut RaftContext) -> Option<raft::StateRole> {
+    let mut ready = fsm.peer.raft_group.ready();
+    let role = ready.ss().map(|ss| ss.raft_state);
+    let ready_number = ready.number();
+    fsm.peer.on_role_changed(ctx, &ready);
+    let preprocessed = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(ctx, &mut ready, preprocessed);
+    let mut persist = std::mem::take(&mut ctx.persist);
+    ctx.global
+        .engines
+        .raft
+        .write(std::mem::take(persist.unclassified_writes()))
+        .unwrap();
+    fsm.peer.raft_group.advance_append_async(ready);
+    fsm.peer.raft_group.on_persist_ready(ready_number);
+    role
+}
+
+fn initialize_leader_lease(
+    fsm: &mut PeerFsm,
+    ctx: &mut RaftContext,
+) -> raftstore::store::util::RemoteLease {
+    ctx.global
+        .readers
+        .pin()
+        .insert(fsm.region_id(), ReadDelegate::from_peer(&fsm.peer));
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    assert_eq!(process_role_change_ready(fsm, ctx), Some(Leader));
+    fsm.peer
+        .txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(
+            Key::from_raw(b"key"),
+            PessimisticLock {
+                primary: b"primary".to_vec().into_boxed_slice(),
+                start_ts: 10.into(),
+                ttl: 3000,
+                for_update_ts: 10.into(),
+                min_commit_ts: 0.into(),
+                last_change_ts: 0.into(),
+                versions_to_last_change: 0,
+            },
+        )])
+        .unwrap();
+    ctx.global
+        .readers
+        .pin()
+        .get(&fsm.region_id())
+        .unwrap()
+        .leader_lease
+        .clone()
+        .unwrap()
+}
+
+#[rstest::rstest]
+#[case::pre_candidate(true, PreCandidate)]
+#[case::candidate(false, Candidate)]
+fn test_cold_campaign_expires_old_leader_lease(
+    #[case] prevote: bool,
+    #[case] expected_role: raft::StateRole,
+) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    fsm.peer.raft_group.raft.pre_vote = prevote;
+    let old_lease = initialize_leader_lease(&mut fsm, &mut raft_ctx);
+    let lease_check_ts = tikv_util::time::monotonic_raw_now();
+    assert_eq!(old_lease.inspect(Some(lease_check_ts)), LeaseState::Valid);
+
+    // A higher-term vote and a foreground request share one inbox batch.
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    let mut vote = RaftMessage::default();
+    vote.set_region_id(fsm.region_id());
+    vote.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    vote.set_from_peer(new_peer(2, 2));
+    vote.set_to_peer(fsm.peer.peer.clone());
+    let message = vote.mut_message();
+    message.set_msg_type(MessageType::MsgRequestVote);
+    message.set_from(2);
+    message.set_to(fsm.peer.peer_id());
+    message.set_term(fsm.peer.term() + 1);
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![
+            PeerMsg::RaftMessage(vote),
+            PeerMsg::CasualMessage(CasualMessage::CheckLeader {
+                shard_ver: 0,
+                callback: Callback::None,
+            }),
+        ],
+    );
+    assert_eq!(fsm.peer.raft_group.raft.state, expected_role);
+    assert_eq!(
+        process_role_change_ready(&mut fsm, &mut raft_ctx),
+        Some(expected_role)
+    );
+    assert_eq!(old_lease.inspect(Some(lease_check_ts)), LeaseState::Expired);
+    {
+        let locks = fsm.peer.txn_ext.pessimistic_locks.read();
+        assert_eq!(locks.status, LocksStatus::NotLeader);
+        assert!(locks.is_empty());
+    }
+
+    // Quorum responses elect this peer later, without ever reporting Follower.
+    if prevote {
+        let mut response = raft_proto::eraftpb::Message::default();
+        response.set_msg_type(MessageType::MsgRequestPreVoteResponse);
+        response.set_from(2);
+        response.set_to(fsm.peer.peer_id());
+        response.set_term(fsm.peer.term() + 1);
+        fsm.peer.raft_group.step(response).unwrap();
+        assert_eq!(
+            process_role_change_ready(&mut fsm, &mut raft_ctx),
+            Some(Candidate)
+        );
+    }
+    let mut response = raft_proto::eraftpb::Message::default();
+    response.set_msg_type(MessageType::MsgRequestVoteResponse);
+    response.set_from(2);
+    response.set_to(fsm.peer.peer_id());
+    response.set_term(fsm.peer.term());
+    fsm.peer.raft_group.step(response).unwrap();
+    assert_eq!(
+        process_role_change_ready(&mut fsm, &mut raft_ctx),
+        Some(Leader)
+    );
+    let readers = raft_ctx.global.readers.pin();
+    let reader = readers.get(&fsm.region_id()).unwrap();
+    let new_lease = reader.leader_lease.as_ref().unwrap();
+    assert_eq!(reader.term, fsm.peer.term());
+    assert_eq!(new_lease.term(), fsm.peer.term());
+    assert_eq!(new_lease.inspect(None), LeaseState::Valid);
+    assert_eq!(old_lease.inspect(Some(lease_check_ts)), LeaseState::Expired);
+    mark_shutdown();
+}
+
+#[test]
+fn test_leader_lease_preserved_for_same_term_ready() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    let lease = initialize_leader_lease(&mut fsm, &mut raft_ctx);
+    let lease_check_ts = tikv_util::time::monotonic_raw_now();
+
+    fsm.peer.raft_group.raft.ping();
+    assert_eq!(process_role_change_ready(&mut fsm, &mut raft_ctx), None);
+    assert_eq!(lease.inspect(Some(lease_check_ts)), LeaseState::Valid);
+    let locks = fsm.peer.txn_ext.pessimistic_locks.read();
+    assert_eq!(locks.status, LocksStatus::Normal);
+    assert!(!locks.is_empty());
+    mark_shutdown();
+}
+
+#[test]
+fn test_leader_lease_expires_on_same_term_pre_candidate() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    let lease = initialize_leader_lease(&mut fsm, &mut raft_ctx);
+    let lease_check_ts = tikv_util::time::monotonic_raw_now();
+
+    // Losing quorum can step down without changing the term. Pre-vote also
+    // keeps the term unchanged, so term checks alone cannot revoke this lease.
+    let term = fsm.peer.term();
+    fsm.peer
+        .raft_group
+        .raft
+        .become_follower(term, raft::INVALID_ID);
+    fsm.peer.raft_group.campaign().unwrap();
+    assert_eq!(fsm.peer.term(), term);
+    assert_eq!(
+        process_role_change_ready(&mut fsm, &mut raft_ctx),
+        Some(PreCandidate)
+    );
+    assert_eq!(lease.inspect(Some(lease_check_ts)), LeaseState::Expired);
+    assert_eq!(
+        fsm.peer.txn_ext.pessimistic_locks.read().status,
+        LocksStatus::NotLeader
+    );
+    mark_shutdown();
+}
+
+#[test]
+fn test_leader_lease_replaced_when_reelection_has_no_soft_state_change() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    let old_lease = initialize_leader_lease(&mut fsm, &mut raft_ctx);
+    let lease_check_ts = tikv_util::time::monotonic_raw_now();
+    assert_eq!(old_lease.inspect(Some(lease_check_ts)), LeaseState::Valid);
+
+    // Coalesce a complete re-election into one Ready with only a changed term.
+    let term = fsm.peer.term();
+    fsm.peer
+        .raft_group
+        .raft
+        .become_follower(term, raft::INVALID_ID);
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    assert_eq!(process_role_change_ready(&mut fsm, &mut raft_ctx), None);
+    let readers = raft_ctx.global.readers.pin();
+    let reader = readers.get(&fsm.region_id()).unwrap();
+    assert_eq!(reader.term, fsm.peer.term());
+    let new_lease = reader.leader_lease.as_ref().unwrap();
+    assert_eq!(new_lease.term(), fsm.peer.term());
+    assert_eq!(new_lease.inspect(None), LeaseState::Valid);
+    assert_eq!(old_lease.inspect(Some(lease_check_ts)), LeaseState::Expired);
+    let locks = fsm.peer.txn_ext.pessimistic_locks.read();
+    assert_eq!(locks.status, LocksStatus::Normal);
+    assert_eq!(locks.term, fsm.peer.term());
+    assert!(locks.is_empty());
+    let max_ts_status = fsm
+        .peer
+        .txn_ext
+        .max_ts_sync_status
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(max_ts_status >> 32, fsm.peer.term());
     mark_shutdown();
 }
 
