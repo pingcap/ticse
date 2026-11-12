@@ -968,7 +968,7 @@ struct PersistUnit {
     remove_dependents: Vec<DependencyRelease>,
     raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     send_time: Instant,
-    // Observation only; never read by scheduling or admission.
+    // Delivery timing is measured without changing the selection order.
     delivery: DeliveryTiming,
     // Set only when an observed ordinary unit is selected for a batch.
     io_sample: Option<PersistUnitIoSample>,
@@ -1658,6 +1658,7 @@ struct SelectedIoBatch {
     estimated_bytes: usize,
     special: bool,
     queued_after_selection: bool,
+    selected_queue_age: Duration,
 }
 
 pub(crate) struct IoWorker {
@@ -1755,7 +1756,7 @@ impl IoWorker {
         mut io_task: PersistUnit,
         tasks: &mut Vec<PersistUnit>,
         kind: PersistKind,
-    ) -> usize {
+    ) -> (usize, Duration) {
         let queue_wait = io_task.send_time.saturating_elapsed();
         self.metrics.task_wait.observe(duration_to_sec(queue_wait));
         let pending_wait = io_task
@@ -1795,7 +1796,7 @@ impl IoWorker {
         let size = io_task.raft_wb.estimated_size();
         self.persist_sizes.observe_unit(kind, size);
         tasks.push(io_task);
-        size
+        (size, pending_wait.unwrap_or_default())
     }
 
     pub(crate) fn run(&mut self) {
@@ -1867,7 +1868,7 @@ impl IoWorker {
                 );
                 *total_estimated_size = 0;
             }
-            *total_estimated_size += self.handle_io_task(unit, tasks, PersistKind::Fifo);
+            *total_estimated_size += self.handle_io_task(unit, tasks, PersistKind::Fifo).0;
         }
     }
 
@@ -1951,6 +1952,7 @@ impl IoWorker {
             let mut total_estimated_size = 0;
             let mut batch_started = false;
             let mut batch_special = false;
+            let mut selected_queue_age = Duration::ZERO;
             let mut ends_at_barrier = false;
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
                 let remaining_bytes = (!tasks.is_empty())
@@ -1965,8 +1967,9 @@ impl IoWorker {
                     selection_stop = Some(self.pending.selection_blocker(remaining_bytes));
                     break;
                 };
+                let has_writes = !unit.raft_wb.is_empty();
                 if let Some(observer) = &self.batch_observer {
-                    if !batch_started && !unit.raft_wb.is_empty() {
+                    if !batch_started && has_writes {
                         observer.begin(StdInstant::now());
                         batch_started = true;
                     }
@@ -1984,7 +1987,11 @@ impl IoWorker {
                     self.keyspace_write_metrics.observe(&unit, barrier_wait);
                     PersistKind::Fair
                 };
-                total_estimated_size += self.handle_io_task(unit, &mut tasks, kind);
+                let (size, pending_wait) = self.handle_io_task(unit, &mut tasks, kind);
+                total_estimated_size += size;
+                if batch_started && has_writes && !barrier {
+                    selected_queue_age = selected_queue_age.max(pending_wait);
+                }
                 if barrier {
                     ends_at_barrier = true;
                     break;
@@ -1995,6 +2002,7 @@ impl IoWorker {
                 estimated_bytes: total_estimated_size,
                 special: batch_special,
                 queued_after_selection: self.pending.len() != 0 || !self.receiver.is_empty(),
+                selected_queue_age,
             });
             let kind = if ends_at_barrier {
                 PersistKind::Barrier
@@ -2174,6 +2182,7 @@ impl IoWorker {
                     selected.special,
                     selected.queued_after_selection,
                     !self.receiver.is_empty(),
+                    selected.selected_queue_age,
                 );
                 let kind = if selected.special {
                     "special"

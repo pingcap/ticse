@@ -215,7 +215,15 @@ The threshold is `max(2 × H, H + multiplier × J)`.
 `tenant-aware-raft-io-high-jitter-multiplier` ranges from 1.25 to 4.0 inclusive.
 Lowering it can detect sustained pressure earlier when jitter sets the threshold.
 
-Three bad windows provide pressure evidence. The first rate cut also requires
+Three consecutive bad windows provide pressure evidence. A busy IO worker can
+also qualify when an ordinary persisted unit spent more than four times the
+high threshold waiting in the selection queue. This wait begins at enqueue and
+ends at selection. The maximum is taken over newly completed ordinary batches
+in the window and is exported as `window_selected_queue_age_seconds`.
+This evidence uses the same competition check and the ordinary 10% cut
+when physical batch P95 remains below the severe threshold.
+
+The first rate cut also requires
 five seconds of recent grants from the same dominant local tenant or the same
 group of heavy writers. A Store can attribute pressure to two or three heavy
 writers when they account for at least 80% of recent demand and grants, and

@@ -30,6 +30,7 @@ const MIN_BATCHES: u64 = 64;
 const BASELINE_WINDOWS: usize = 30;
 const MAX_SPARSE_WINDOWS: u64 = 5;
 const BUSY_FRACTION: f64 = 0.9;
+const QUEUE_AGE_MULTIPLIER: u32 = 4;
 const MODERATE_BUSY_FRACTION: f64 = 0.95;
 const MODERATE_WINDOWS: usize = 5;
 const MODERATE_REQUIRED: usize = 4;
@@ -880,6 +881,10 @@ impl Shadow {
                         "window_selection_backlogged_batches",
                         closed.selection_backlogged_batches as f64,
                     ),
+                    (
+                        "window_selected_queue_age_seconds",
+                        closed.selected_queue_age.as_secs_f64(),
+                    ),
                     ("window_busy_seconds", closed.busy_seconds()),
                     (
                         "window_compaction_overlap_seconds",
@@ -1058,9 +1063,14 @@ impl Shadow {
         let backed_up = window.backlogged_batches != 0;
         let enough_batches = window.batches() >= MIN_BATCHES;
         let p95 = window.p95().filter(|_| enough_batches);
+        // A busy worker can keep persisting quickly while ordinary units wait
+        // in its selection queue. Count fresh aged selections in the same
+        // sustained-pressure streak as slow batches.
+        let queue_overloaded = busy && window.selected_queue_age > high * QUEUE_AGE_MULTIPLIER;
         let evidence = Evidence {
             seconds: window_seconds,
-            overloaded: (busy || backed_up) && (stalled.is_some() || p95.is_some_and(|p| p > high)),
+            overloaded: queue_overloaded
+                || ((busy || backed_up) && (stalled.is_some() || p95.is_some_and(|p| p > high))),
             // A long in-flight age alone does not choose the faster cut.
             severe_batch: p95.is_some_and(|p| p >= high * 2),
             moderate_batch: p95
@@ -2046,6 +2056,45 @@ mod tests {
 
     fn learn(shadow: &mut Shadow, second: u64, window: RaftIoBatchWindow) -> &'static str {
         shadow.evaluate(second, window, WindowContext::default(), mixed_load())
+    }
+
+    #[test]
+    fn test_sustained_busy_selection_queue_can_start_cap_with_fast_persist() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.reset_decisions();
+        let mut window = RaftIoBatchWindow::test_window(
+            &[Duration::from_millis(2); MIN_BATCHES as usize],
+            &[],
+            0,
+            MIN_BATCHES,
+            MIN_BATCHES,
+            Duration::from_millis(990),
+            Duration::ZERO,
+        );
+        let quiet = window;
+        window.selected_queue_age = Duration::from_millis(50);
+        for second in 10..20 {
+            learn(&mut shadow, second, quiet);
+        }
+        assert_eq!(learn(&mut shadow, 20, window), "high_evidence");
+        assert!(shadow.cap().is_infinite());
+        learn(&mut shadow, 21, quiet);
+        assert_eq!(learn(&mut shadow, 22, window), "high_evidence");
+        assert_eq!(learn(&mut shadow, 23, window), "high_evidence");
+        assert_eq!(learn(&mut shadow, 24, window), "would_cut");
+        assert_eq!(shadow.cap(), 90.0);
+    }
+
+    #[test]
+    fn test_selection_queue_age_does_not_cut_when_worker_is_not_busy() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.reset_decisions();
+        let mut window = learning_window(MIN_BATCHES as usize, Duration::from_millis(2));
+        window.selected_queue_age = Duration::from_millis(50);
+        for second in 10..20 {
+            assert_eq!(learn(&mut shadow, second, window), "healthy");
+        }
+        assert!(shadow.cap().is_infinite());
     }
 
     #[test]

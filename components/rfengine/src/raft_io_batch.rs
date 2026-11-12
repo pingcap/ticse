@@ -70,6 +70,8 @@ pub struct RaftIoBatchWindow {
     pub backlogged_batches: u64,
     /// Ordinary batches that left work behind when selection ended.
     pub selection_backlogged_batches: u64,
+    /// Longest wait from enqueue to selection among units in ordinary batches.
+    pub selected_queue_age: Duration,
     /// Nanoseconds of this second covered by an active WAL compaction.
     compaction_overlap_ns: u64,
 }
@@ -115,6 +117,7 @@ impl RaftIoBatchWindow {
         self.special_batches += other.special_batches;
         self.backlogged_batches += other.backlogged_batches;
         self.selection_backlogged_batches += other.selection_backlogged_batches;
+        self.selected_queue_age = self.selected_queue_age.max(other.selected_queue_age);
         self.compaction_overlap_ns += other.compaction_overlap_ns;
     }
 
@@ -315,6 +318,7 @@ impl RaftIoBatchObserver {
         special: bool,
         queued_after_selection: bool,
         queued_at_return: bool,
+        selected_queue_age: Duration,
     ) -> Duration {
         let mut state = self.observations.lock().unwrap();
         let inflight = state.inflight.take().expect("persisted batch was selected");
@@ -340,6 +344,7 @@ impl RaftIoBatchObserver {
             }
             window.backlogged_batches += u64::from(queued_after_selection || queued_at_return);
             window.selection_backlogged_batches += u64::from(queued_after_selection);
+            window.selected_queue_age = window.selected_queue_age.max(selected_queue_age);
         }
         duration
     }
@@ -433,13 +438,27 @@ mod tests {
         assert!(observer.snapshot().inflight.is_some());
         let end = now + Duration::from_micros(200);
         assert_eq!(
-            observer.persisted(end, SMALL_BATCH_BYTES, false, false, true),
+            observer.persisted(
+                end,
+                SMALL_BATCH_BYTES,
+                false,
+                false,
+                true,
+                Duration::from_millis(35),
+            ),
             Duration::from_micros(200)
         );
         let start = end + Duration::from_micros(100);
         observer.begin(start);
         observer.mark_special();
-        observer.persisted(start + Duration::from_micros(400), 1024, true, true, true);
+        observer.persisted(
+            start + Duration::from_micros(400),
+            1024,
+            true,
+            true,
+            true,
+            Duration::from_secs(1),
+        );
         assert!(observer.snapshot().inflight.is_none());
         let window = observer.observations.lock().unwrap().window(0);
         assert_eq!(window.batches(), 1);
@@ -447,6 +466,7 @@ mod tests {
         assert_eq!(window.special_batches, 1);
         assert_eq!(window.backlogged_batches, 1);
         assert_eq!(window.selection_backlogged_batches, 0);
+        assert_eq!(window.selected_queue_age, Duration::from_millis(35));
         assert!(window.busy_seconds() > 0.0);
         observer.reset();
         assert_eq!(observer.snapshot().generation, 1);
