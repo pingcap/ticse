@@ -106,23 +106,23 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         .write(std::mem::take(ctx.persist.unclassified_writes()))
         .unwrap();
     let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
-    let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
+    let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
     ctx.global.router = RaftRouter::new(peer_tx, store_tx);
-    let (preparation, mut prepared) = futures::channel::oneshot::channel();
-    handle_peer_msgs(
-        &mut fsm,
-        &mut ctx,
-        vec![PeerMsg::CasualMessage(
-            CasualMessage::PrepareRaftLogBackup {
-                requested: exporting::BackupRegion::from_region(&region),
-                preparation,
-            },
-        )],
-    );
-    fsm.export.prepare_publication(&mut fsm.peer, &mut ctx);
-    assert!(prepared.try_recv().unwrap().is_none());
+    let mut capture = Box::pin(exporting::collect_region_states(
+        ctx.global.router.clone(),
+        1,
+        vec![region.clone()],
+        false,
+    ));
+    use futures::FutureExt;
+    assert!(capture.as_mut().now_or_never().is_none());
+    let (_, message) = peer_rx.try_recv().unwrap();
+    assert!(matches!(&*message, PeerMsg::RaftCommand(command)
+        if command.request.requests[0].cmd_type == CmdType::Snap));
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
+    assert!(capture.as_mut().now_or_never().is_none());
     assert!(fsm.peer.has_pending_reads());
-    peer_rx.try_recv().unwrap_err();
+    store_rx.try_recv().unwrap_err();
 
     // A quorum heartbeat response completes the existing ReadIndex path.
     let context = fsm
@@ -142,34 +142,40 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     response.term = fsm.peer.term();
     response.context = context;
     fsm.peer.raft_group.step(response).unwrap();
-    fsm.handle_raft_ready(&mut ctx, None);
-    let (_, message) = peer_rx.try_recv().unwrap();
-    let PeerMsg::CasualMessage(CasualMessage::RaftLogBackupReadReady { index, .. }) = *message
+    fsm.peer.handle_raft_ready(&mut ctx, None);
+    assert!(capture.as_mut().now_or_never().is_none());
+    let StoreMsg::FlushRaftLogBackup {
+        regions,
+        completion,
+        ..
+    } = store_rx.try_recv().unwrap()
     else {
-        panic!("expected confirmed backup read")
+        panic!("expected publication after the snapshot read")
     };
-    assert!(index >= state.exported_index);
-    handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
-    fsm.export.prepare_publication(&mut fsm.peer, &mut ctx);
-    prepared.try_recv().unwrap().unwrap().unwrap();
+    assert_eq!(regions, vec![region.id]);
+    completion
+        .send(Arc::new(std::collections::HashMap::from([(
+            region.id,
+            Ok(state.clone().into_region_meta(region.clone())),
+        )])))
+        .unwrap();
+    capture.now_or_never().unwrap()[0].1.as_ref().unwrap();
 
-    // The confirmed quorum renews the lease, so the next admission is local.
-    let (preparation, _prepared) = futures::channel::oneshot::channel();
-    handle_peer_msgs(
-        &mut fsm,
-        &mut ctx,
-        vec![PeerMsg::CasualMessage(
-            CasualMessage::PrepareRaftLogBackup {
-                requested: exporting::BackupRegion::from_region(&region),
-                preparation,
-            },
-        )],
-    );
-    assert!(!fsm.peer.has_pending_reads());
+    // The confirmed quorum renews the lease, so the next snapshot read is local.
+    let mut capture = Box::pin(exporting::collect_region_states(
+        ctx.global.router.clone(),
+        1,
+        vec![region],
+        false,
+    ));
+    assert!(capture.as_mut().now_or_never().is_none());
     let (_, message) = peer_rx.try_recv().unwrap();
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
+    assert!(!fsm.peer.has_pending_reads());
+    assert!(capture.as_mut().now_or_never().is_none());
     assert!(matches!(
-        *message,
-        PeerMsg::CasualMessage(CasualMessage::RaftLogBackupReadReady { .. })
+        store_rx.try_recv().unwrap(),
+        StoreMsg::FlushRaftLogBackup { .. }
     ));
 }
 
@@ -1125,7 +1131,7 @@ fn process_role_change_ready(fsm: &mut PeerFsm, ctx: &mut RaftContext) -> Option
     let mut ready = fsm.peer.raft_group.ready();
     let role = ready.ss().map(|ss| ss.raft_state);
     let ready_number = ready.number();
-    fsm.peer.on_role_changed(ctx, &ready, &mut fsm.export);
+    fsm.peer.on_role_changed(ctx, &ready);
     let preprocessed = fsm.peer.last_applying_idx;
     fsm.peer
         .mut_store()

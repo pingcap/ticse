@@ -26,7 +26,10 @@ mod range_request;
 
 pub(super) use self::range_request::RangeOperation;
 use super::manifest::publish_backup_meta;
-use crate::error::{Error, HttpRequestError, Result};
+use crate::{
+    backup::{BACKUP_TS_TTL_DEFAULT, BACKUP_TS_WAIT_TIMEOUT_DEFAULT},
+    error::{Error, HttpRequestError, Result},
+};
 
 /// Request budgets and retry policy shared by all Raft-group operations.
 #[derive(Clone, Debug)]
@@ -40,6 +43,14 @@ pub struct RaftLogBackupClientConfig {
     /// Maximum retry rounds after the first attempt. Zero disables retries;
     /// `usize::MAX` retries until the overall timeout.
     pub max_retries: usize,
+    /// Matches lightweight backup: a nonzero delay enables the Store timestamp
+    /// barrier. The BackupWorker owns the delay before calling this client.
+    pub backup_delay: Duration,
+    /// Maximum time each Store waits for old transaction markers to be
+    /// released.
+    pub backup_ts_wait_timeout: Duration,
+    /// Maximum timestamp age of an old marker that is still referenced.
+    pub backup_ts_ttl: Duration,
 }
 
 impl Default for RaftLogBackupClientConfig {
@@ -49,6 +60,9 @@ impl Default for RaftLogBackupClientConfig {
             request_timeout: Duration::from_secs(15),
             retry_interval: Duration::from_millis(200),
             max_retries: usize::MAX,
+            backup_delay: Duration::ZERO,
+            backup_ts_wait_timeout: BACKUP_TS_WAIT_TIMEOUT_DEFAULT.0,
+            backup_ts_ttl: BACKUP_TS_TTL_DEFAULT.0,
         }
     }
 }
@@ -94,6 +108,7 @@ impl RaftLogBackupClient {
             .request_keyspace(
                 keyspace_id,
                 &BackupOperation {
+                    backup_ts,
                     force_generate_initial_snapshot,
                 },
             )
@@ -124,6 +139,7 @@ impl RaftLogBackupClient {
 }
 
 struct BackupOperation {
+    backup_ts: u64,
     force_generate_initial_snapshot: bool,
 }
 
@@ -142,6 +158,7 @@ impl RangeOperation for BackupOperation {
                     store,
                     "/raft-log-backup/backup",
                     ranges,
+                    self.backup_ts,
                     self.force_generate_initial_snapshot,
                 )
                 .await?;
@@ -230,12 +247,16 @@ impl RaftLogBackupClient {
         store: &Store,
         path: &str,
         ranges: &[(Vec<u8>, Vec<u8>)],
+        backup_ts: u64,
         force_generate_initial_snapshot: bool,
     ) -> Result<Bytes> {
         let request = exporting::RangeRequest {
             cluster_id: self.cluster_id,
             ranges: ranges.to_vec(),
             force_generate_initial_snapshot,
+            backup_ts: (!self.config.backup_delay.is_zero()).then_some(backup_ts),
+            backup_ts_wait_secs: Some(self.config.backup_ts_wait_timeout.as_secs()),
+            backup_ts_ttl_secs: Some(self.config.backup_ts_ttl.as_secs()),
         };
         let uri = self
             .security_mgr

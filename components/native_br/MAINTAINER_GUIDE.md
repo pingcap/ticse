@@ -526,6 +526,13 @@ pipeline. Architectural requirements for the replay/restore boundary:
   after publication succeeds. Standalone callers own continuity between backups.
   One retry budget covers transport failures and incomplete coverage. Disabling
   retries preserves Store errors for callers that require immediate feedback.
+- Timestamp barriers preserve the lightweight-backup contract: a nonzero
+  `backup_delay` enables Store marker update and drain, while the worker owns
+  the scheduling delay. Standalone client callers own any pre-capture delay.
+  Drain timeout or marker expiry still permits capture; the selected Region
+  metadata retains `has_missing_commit_record` through retries and publication.
+  This warning means timestamp completeness is unproven. The default zero delay
+  keeps the barrier disabled for compatibility with lightweight backup.
 - Use the `raft_log_backup` namespace consistently across Rust APIs, HTTP
   routes, configuration, metrics, failpoints, and manifest paths. Keep producers
   and consumers aligned when changing these external names.
@@ -553,11 +560,11 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
 ([implementation](src/raft_log_backup/restore.rs)):
 - Raft-log backup is an explicit backup type. Ordinary backup requests do
   not request Raft-group export or return export positions.
-- A backup captures a fixed Raft index through leader lease validation or
-  ReadIndex after `backup_ts`. Later commits
-  and membership-only epoch changes must not delay completion; Region logs need
-  not become idle. Adding another completion condition requires explicit
-  approval from a non-agent developer.
+- Store capture uses ordinary leader snapshot reads after the optional timestamp
+  barrier, then freezes each Region's current backupable prefix for publication.
+  Later commits and membership-only epoch changes must not delay completion;
+  Region logs need not become idle. Adding another completion condition requires
+  explicit approval from a non-agent developer.
 - [Range requests](src/raft_log_backup/client/range_request.rs) discover leaders
   on Stores to tolerate topology changes independently of PD's leader view. The
   worker and Store protocols must be upgraded together. Publication still

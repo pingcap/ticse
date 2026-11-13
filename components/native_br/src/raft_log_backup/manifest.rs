@@ -11,12 +11,13 @@ use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use protobuf::Message;
 use rfenginepb::{RaftLogBackupMeta, RegionMeta};
-use slog_global::info;
+use slog_global::{info, warn};
 
 use super::BACKUP_DIR;
 use crate::{
     backup::{IncrementalBackupFile, backup_file_full_path_in},
     error::{Error, RaftLogBackupError, Result},
+    metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
     region_scan::keyspace_region_range,
 };
 
@@ -154,6 +155,16 @@ pub(crate) async fn publish_backup_meta(
     let data = Bytes::from(meta.write_to_bytes().unwrap());
     let manifest_size = data.len();
     dfs.put_object(key.clone(), data, key.clone()).await?;
+    let regions_with_missing_commit_record = meta
+        .regions
+        .iter()
+        .filter_map(|region| region.has_missing_commit_record.then_some(region.region_id))
+        .collect::<Vec<_>>();
+    if !regions_with_missing_commit_record.is_empty() {
+        NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
+        warn!("raft-log backup: has missing commit record";
+            "backup" => &key, "regions" => ?regions_with_missing_commit_record);
+    }
     info!("published raft-log backup meta";
         "path" => &key,
         "keyspace_id" => keyspace_id,

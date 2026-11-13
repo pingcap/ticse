@@ -176,7 +176,7 @@ impl PeerInbox {
         peer_fsm.ticker.tick_flag = 0;
         let handle_ready_start = tikv_util::time::Instant::now_coarse();
         let handle_msgs_duration = handle_ready_start.saturating_duration_since(start);
-        peer_fsm.handle_raft_ready(ctx, None);
+        peer_fsm.peer.handle_raft_ready(ctx, None);
         if peer_fsm.peer.is_cold() || was_leader != peer_fsm.peer.is_leader() {
             peer_fsm.refresh_cold_state(ctx);
         }
@@ -413,7 +413,7 @@ impl RaftWorker {
             persist_states(&mut self.ctx, &self.io_sender);
             self.store_fsm
                 .export_requests
-                .extend(mem::take(&mut self.ctx.export_batch.snapshot_gauge));
+                .extend(mem::take(&mut self.ctx.export_batch));
             if !self.sent_aux_task.iter().any(|sent| *sent) {
                 self.store_fsm.publish_export(&self.ctx);
             }
@@ -959,7 +959,7 @@ impl RaftAuxWorker {
             self.result_tx
                 .send(RaftAuxResult {
                     peer_tick_schedule_updates: mem::take(&mut self.ctx.peer_tick_schedule_updates),
-                    export_requests: mem::take(&mut self.ctx.export_batch.snapshot_gauge),
+                    export_requests: mem::take(&mut self.ctx.export_batch),
                 })
                 .unwrap();
             batch_end(&mut self.ctx, process_start.saturating_elapsed());

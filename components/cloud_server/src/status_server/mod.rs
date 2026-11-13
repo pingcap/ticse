@@ -3371,6 +3371,41 @@ impl StatusServer {
         }
     }
 
+    /// Installs the optional backup boundary and drains old transaction
+    /// markers. Both backup protocols continue capture after a failed drain
+    /// and record the possibility of missing commit records in their
+    /// metadata.
+    async fn prepare_backup_ts(
+        concurrency_manager: &ConcurrencyManager,
+        backup_ts: Option<u64>,
+        wait_secs: Option<u64>,
+        ttl_secs: Option<u64>,
+    ) -> (bool, Option<Duration>) {
+        let Some(backup_ts) = backup_ts else {
+            return (true, None);
+        };
+        if let Err(e) = concurrency_manager.update_max_ts(backup_ts.into(), "status_server_backup")
+        {
+            warn!("failed to update max_ts in concurrency manager"; "err" => ?e);
+        }
+        concurrency_manager.replace_backup_ts(backup_ts.into());
+        let defaults = rfengine::BackupConfig::default();
+        let wait_timeout =
+            wait_secs.map_or_else(|| defaults.backup_ts_wait_timeout(), Duration::from_secs);
+        let ttl = ttl_secs.map_or_else(|| defaults.backup_ts_ttl(), Duration::from_secs);
+        let start_time = Instant::now_coarse();
+        fail::fail_point!("backup_ts_before_wait_old_markers");
+        let ok = concurrency_manager
+            .wait_old_backup_ts_released(
+                backup_ts.into(),
+                wait_timeout,
+                ttl,
+                BACKUP_TS_WAIT_RETRY_INTERVAL,
+            )
+            .await;
+        (ok, Some(start_time.saturating_elapsed()))
+    }
+
     async fn backup_rfengine(
         req: Request<Body>,
         ctx: StatusContext,
@@ -3397,30 +3432,13 @@ impl StatusServer {
                 Err(response) => return Ok(response),
             };
 
-        let (wait_backup_ts_ok, wait_backup_ts_dur) =
-            if let Some(backup_ts) = backup_config.backup_ts {
-                if let Err(e) = ctx
-                    .concurrency_manager
-                    .update_max_ts(backup_ts.into(), "status_server_backup")
-                {
-                    warn!("failed to update max_ts in concurrency manager"; "err" => ?e);
-                }
-
-                ctx.concurrency_manager.replace_backup_ts(backup_ts.into());
-                let start_time = Instant::now_coarse();
-                let ok = ctx
-                    .concurrency_manager
-                    .wait_old_backup_ts_released(
-                        backup_ts.into(),
-                        backup_config.backup_ts_wait_timeout(),
-                        backup_config.backup_ts_ttl(),
-                        BACKUP_TS_WAIT_RETRY_INTERVAL,
-                    )
-                    .await;
-                (ok, Some(start_time.saturating_elapsed()))
-            } else {
-                (true, None)
-            };
+        let (wait_backup_ts_ok, wait_backup_ts_dur) = Self::prepare_backup_ts(
+            &ctx.concurrency_manager,
+            backup_config.backup_ts,
+            backup_config.backup_ts_wait_secs,
+            backup_config.backup_ts_ttl_secs,
+        )
+        .await;
         let (callback, future) = paired_future_callback();
         ctx.rfengine
             .backup(rfengine::BackupTask::new(callback, backup_config));
@@ -3495,13 +3513,17 @@ impl StatusServer {
             Ok(selected) => selected,
             Err(response) => return Ok(response),
         };
-        let requested = regions
-            .into_iter()
-            .map(|region| exporting::BackupRegion::from_region(&region))
-            .collect();
+        let (wait_backup_ts_ok, wait_backup_ts_dur) = Self::prepare_backup_ts(
+            &ctx.concurrency_manager,
+            request.backup_ts,
+            request.backup_ts_wait_secs,
+            request.backup_ts_ttl_secs,
+        )
+        .await;
         let results = exporting::collect_region_states(
             ctx.router.clone(),
-            requested,
+            store_id,
+            regions,
             request.force_generate_initial_snapshot,
         )
         .await;
@@ -3510,7 +3532,10 @@ impl StatusServer {
             let mut region_result = RegionMetaResult::new();
             region_result.region_id = region_id;
             region_result.result = Some(match result {
-                Ok(region_meta) => RegionResult::RegionMeta(region_meta),
+                Ok(mut region_meta) => {
+                    region_meta.has_missing_commit_record = !wait_backup_ts_ok;
+                    RegionResult::RegionMeta(region_meta)
+                }
                 Err(error) => RegionResult::Error(
                     kvproto::errorpb::Error::from(error)
                         .write_to_bytes()
@@ -3520,7 +3545,8 @@ impl StatusServer {
             response.results.push(region_result);
         }
         info!("{}: raft-log backup finished", store_id;
-            "region_count" => response.results.len());
+            "region_count" => response.results.len(),
+            "wait_backup_ts" => ?wait_backup_ts_dur);
         Ok(Response::builder()
             .body(Body::from(response.write_to_bytes().unwrap()))
             .unwrap())

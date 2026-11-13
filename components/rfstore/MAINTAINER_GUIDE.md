@@ -564,12 +564,10 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   no entry buffer or second cursor. Batch writes become visible before hints
   cross the existing main/aux result boundary to StoreFsm.
 - Store-wide batching amortizes publication across Regions. A backup flush waits
-  for all local preparations so per-Peer scheduling cannot fragment its
-  publication. Preparation replies when preprocessing reaches the confirmed
-  index, or as soon as a failure is known. Store captures publication only after
-  the source batches are visible at the main/aux boundary, so preparation needs
-  no separate post-write notification queue. Prepared Regions share one flush,
-  whose uploaded archive states supply the response. The traffic budget measures
+  for all local snapshot reads so per-Peer scheduling cannot fragment its
+  publication. Store captures publication only after source batches become
+  visible at the main/aux boundary. Successful reads share one flush, whose
+  uploaded archive states supply the response. The traffic budget measures
   new preprocessed commits except export-state commands, avoiding publication
   feedback from its own metadata; historical tails exposed by enable, restart,
   or leader change join the next publication.
@@ -622,12 +620,11 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata
   changes; advancing it beyond persisted data must not skip ordinary replay writes.
-- Backup admission reuses the normal leader lease/ReadIndex path and waits for
-  preprocessing to cover the confirmed index. This wait
-  stays inside the Peer. Publication freezes the current preprocessed Region
-  and metadata after preparation, and owns force-refresh decisions. The caller
-  rejects another range version's publication and reports per-Region preparation
-  or publication failures.
+- The request coordinator uses ordinary leader snapshot reads after the caller's
+  timestamp barrier. Snapshot callbacks gate one Store flush; they do not pin KV
+  data through upload or introduce a second wait for preprocessing. Publication
+  freezes the current preprocessed Region and metadata, owns force-refresh
+  decisions, and the caller rejects another range version's publication.
 - Archive states become usable after their data and segment metadata objects
   have been uploaded. Replicating that progress continues in the background to
   support future exports and the log GC fence. Log GC persists progress together

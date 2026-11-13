@@ -1147,7 +1147,9 @@ Storage engine operations.
 
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
-- Optional backup_ts waits are coordinated via ConcurrencyManager.
+- Both backup endpoints share the optional ConcurrencyManager timestamp barrier.
+  Its timeout and marker-expiry contract preserves lightweight backup behavior:
+  capture continues with a missing-commit warning in the returned metadata.
 - [Raft-log backup](../rfstore/src/store/raft_log_backup/mod.rs) is independent
   of ordinary lightweight backup. Normal commit progress after the captured
   target must not delay completion.

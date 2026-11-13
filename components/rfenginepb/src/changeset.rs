@@ -7380,6 +7380,7 @@ pub struct RegionMeta {
     pub start_key: ::std::vec::Vec<u8>,
     pub end_key: ::std::vec::Vec<u8>,
     pub state: ::protobuf::SingularPtrField<RegionState>,
+    pub has_missing_commit_record: bool,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -7510,6 +7511,21 @@ impl RegionMeta {
     pub fn take_state(&mut self) -> RegionState {
         self.state.take().unwrap_or_else(|| RegionState::new())
     }
+
+    // bool has_missing_commit_record = 6;
+
+
+    pub fn get_has_missing_commit_record(&self) -> bool {
+        self.has_missing_commit_record
+    }
+    pub fn clear_has_missing_commit_record(&mut self) {
+        self.has_missing_commit_record = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_has_missing_commit_record(&mut self, v: bool) {
+        self.has_missing_commit_record = v;
+    }
 }
 
 impl ::protobuf::Message for RegionMeta {
@@ -7549,6 +7565,13 @@ impl ::protobuf::Message for RegionMeta {
                 5 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.state)?;
                 },
+                6 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.has_missing_commit_record = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -7577,6 +7600,9 @@ impl ::protobuf::Message for RegionMeta {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
+        if self.has_missing_commit_record != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -7599,6 +7625,9 @@ impl ::protobuf::Message for RegionMeta {
             os.write_tag(5, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
+        }
+        if self.has_missing_commit_record != false {
+            os.write_bool(6, self.has_missing_commit_record)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -7667,6 +7696,11 @@ impl ::protobuf::Message for RegionMeta {
                     |m: &RegionMeta| { &m.state },
                     |m: &mut RegionMeta| { &mut m.state },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "has_missing_commit_record",
+                    |m: &RegionMeta| { &m.has_missing_commit_record },
+                    |m: &mut RegionMeta| { &mut m.has_missing_commit_record },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RegionMeta>(
                     "RegionMeta",
                     fields,
@@ -7694,6 +7728,7 @@ impl ::protobuf::Clear for RegionMeta {
         self.start_key.clear();
         self.end_key.clear();
         self.state.clear();
+        self.has_missing_commit_record = false;
         self.unknown_fields.clear();
     }
 }
@@ -7708,6 +7743,7 @@ impl ::protobuf::PbPrint for RegionMeta {
         ::protobuf::PbPrint::fmt(&self.start_key, "start_key", buf);
         ::protobuf::PbPrint::fmt(&self.end_key, "end_key", buf);
         ::protobuf::PbPrint::fmt(&self.state, "state", buf);
+        ::protobuf::PbPrint::fmt(&self.has_missing_commit_record, "has_missing_commit_record", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -7723,6 +7759,7 @@ impl ::std::fmt::Debug for RegionMeta {
         ::protobuf::PbPrint::fmt(&self.start_key, "start_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.end_key, "end_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.state, "state", &mut s);
+        ::protobuf::PbPrint::fmt(&self.has_missing_commit_record, "has_missing_commit_record", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -7819,11 +7856,12 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     ults\x18\x01\x20\x03(\x0b2\x16.rfpb.RegionMetaResultB\0:\0\"q\n\x10Regio\
     nMetaResult\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12)\n\x0bregio\
     n_meta\x18\x02\x20\x01(\x0b2\x10.rfpb.RegionMetaH\0B\0\x12\x11\n\x05erro\
-    r\x18\x05\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\x88\x01\n\nRegionMeta\
+    r\x18\x05\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\xad\x01\n\nRegionMeta\
     \x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\
     \x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
     \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12\"\n\x05state\x18\x05\
-    \x20\x01(\x0b2\x11.rfpb.RegionStateB\0:\0B\0b\x06proto3\
+    \x20\x01(\x0b2\x11.rfpb.RegionStateB\0\x12#\n\x19has_missing_commit_reco\
+    rd\x18\x06\x20\x01(\x08B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

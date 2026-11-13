@@ -1579,7 +1579,7 @@ pub(crate) struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist: PersistBatch,
-    pub(crate) export_batch: exporting::Longing,
+    pub(crate) export_batch: exporting::RegenerateSnapshotGauge,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
@@ -3347,7 +3347,9 @@ impl<'a> StoreMsgHandler<'a> {
             // Speed up snapshot instead of waiting another heartbeat.
             peer_fsm.peer.ping();
         }
-        peer_fsm.handle_raft_ready(&mut self.ctx.raft_ctx, None);
+        peer_fsm
+            .peer
+            .handle_raft_ready(&mut self.ctx.raft_ctx, None);
         if remove_self {
             drop(peer_fsm);
             self.on_destroy_peer(region_id, None);
@@ -3465,7 +3467,6 @@ impl<'a> StoreMsgHandler<'a> {
             // data too.
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
         }
-        peer_fsm.destroy_export();
         if let Some(edge) = recovery_dependency {
             self.ctx
                 .defer_remove_dependent(DependencyRelease::new(edge, "peer_destroy"));
@@ -3503,7 +3504,9 @@ impl<'a> StoreMsgHandler<'a> {
         let raft_ctx = &mut self.ctx.raft_ctx;
         {
             let mut store_meta = self.ctx.store_meta.lock().unwrap();
-            peer_fsm.handle_raft_ready(raft_ctx, Some(&mut *store_meta));
+            peer_fsm
+                .peer
+                .handle_raft_ready(raft_ctx, Some(&mut *store_meta));
         }
         self.maybe_apply(region_id)
     }
@@ -3635,7 +3638,9 @@ impl<'a> StoreMsgHandler<'a> {
             }
         }
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-        peer_fsm.handle_raft_ready(&mut self.ctx.raft_ctx, None);
+        peer_fsm
+            .peer
+            .handle_raft_ready(&mut self.ctx.raft_ctx, None);
         self.maybe_apply(region_id)
     }
 

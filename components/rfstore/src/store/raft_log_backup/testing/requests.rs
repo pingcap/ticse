@@ -4,19 +4,23 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use futures::{FutureExt, channel::oneshot, future::LocalBoxFuture};
-use kvproto::metapb::Region;
+use kvproto::{
+    metapb::Region,
+    raft_cmdpb::{CmdType, RaftCmdResponse},
+};
 
 use crate::{
     RaftRouter, RaftRouterReceiver, Result,
     store::{
-        CasualMessage, PeerMsg, StoreMsg,
-        raft_log_backup::exporting::{BackupRegion, BackupResults, collect_region_states},
+        Callback, PeerMsg, StoreMsg, cmd_resp,
+        raft_log_backup::exporting::{BackupResults, collect_region_states},
     },
 };
 
 /// Owns the coordinator's Region identities and message endpoints; tests
 /// choose delivery order.
 pub struct RequestHarness {
+    pub store_id: u64,
     pub regions: BTreeMap<u64, Region>,
     pub router: RaftRouter,
     pub peers: RaftRouterReceiver,
@@ -29,8 +33,9 @@ impl RequestHarness {
         PendingRequest(
             collect_region_states(
                 self.router.clone(),
+                self.store_id,
                 ids.iter()
-                    .map(|&region_id| BackupRegion::from_region(&self.regions[&region_id]))
+                    .map(|&region_id| self.regions[&region_id].clone())
                     .collect(),
                 force,
             )
@@ -38,15 +43,16 @@ impl RequestHarness {
         )
     }
 
-    /// Takes the next queued preparation without advancing the coordinator.
-    pub fn preparation(&self) -> Preparation {
+    /// Takes the next snapshot read without advancing the coordinator.
+    pub fn snapshot_read(&self) -> SnapshotRead {
         let (_, message) = self.peers.try_recv().unwrap();
-        let PeerMsg::CasualMessage(CasualMessage::PrepareRaftLogBackup { preparation, .. }) =
-            *message
-        else {
-            panic!("expected preparation")
+        let PeerMsg::RaftCommand(command) = *message else {
+            panic!("expected snapshot read")
         };
-        Preparation { reply: preparation }
+        assert_eq!(command.request.requests[0].cmd_type, CmdType::Snap);
+        SnapshotRead {
+            callback: command.callback,
+        }
     }
 
     /// Takes the queued Store publication request.
@@ -68,14 +74,18 @@ impl RequestHarness {
 }
 
 /// A captured request whose response delivery is controlled by the case.
-pub struct Preparation {
-    reply: oneshot::Sender<Result<()>>,
+pub struct SnapshotRead {
+    callback: Callback,
 }
 
-impl Preparation {
-    /// Delivers the preparation result and releases the waiting coordinator.
+impl SnapshotRead {
+    /// Delivers the read result and releases the waiting coordinator.
     pub fn complete(self, result: Result<()>) {
-        self.reply.send(result).unwrap();
+        let response = match result {
+            Ok(()) => RaftCmdResponse::default(),
+            Err(error) => cmd_resp::new_error(error),
+        };
+        self.callback.invoke_with_response(response);
     }
 }
 
@@ -93,7 +103,7 @@ impl Flush {
     }
 }
 
-/// Owns the coordinator future while a case controls preparation and
+/// Owns the coordinator future while a case controls snapshot reads and
 /// publication.
 pub struct PendingRequest<'a>(LocalBoxFuture<'a, BackupResults>);
 

@@ -7,10 +7,8 @@ mod requests;
 mod state;
 pub(crate) mod worker;
 
-pub use requests::{
-    BackupRegion, BackupResults, FlushResults, RangeRequest, collect_region_states,
-};
+pub use requests::{BackupResults, FlushResults, RangeRequest, collect_region_states};
+pub(crate) use state::RegenerateSnapshotGauge;
 #[cfg(test)]
 pub(crate) use state::tests::open_raft;
-pub use state::{Longing, RegionState, is_export_enabled, new_initial_snapshot};
-pub(crate) use state::{PeerContext, RegenerateSnapshotGauge};
+pub use state::{RegionState, is_export_enabled, new_initial_snapshot};

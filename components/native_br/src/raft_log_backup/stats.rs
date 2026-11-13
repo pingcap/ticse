@@ -17,7 +17,7 @@ use rfstore::store::{peer_storage::decode_snap_data, raft_log_backup::format::Se
 use super::{
     BACKUP_DIR, SHARD_META_ENGINE_ID, decode_error_source,
     manifest::decode_backup_meta,
-    source::{BackupStorage, ReplayRanges, replay_interval},
+    source::{BackupStorageExt, ReplayRanges, replay_interval},
 };
 use crate::error::{RaftLogBackupError, Result};
 
@@ -102,10 +102,9 @@ pub async fn collect_storage_stats(
     dfs: &dyn Dfs,
     concurrency: NonZeroUsize,
 ) -> Result<StorageStats> {
-    let storage = BackupStorage::new(dfs);
     let manifest_prefix = format!("{BACKUP_DIR}/");
-    let manifests = storage
-        .list_objects(&manifest_prefix)
+    let manifests = dfs
+        .stream_objects(&manifest_prefix)
         .try_filter(|object| future::ready(object.key.ends_with(".meta")))
         .map_ok(|object| async move {
             let data = dfs
@@ -165,7 +164,7 @@ pub async fn collect_storage_stats(
             }
         }
     } else {
-        let segments = storage.read_segment_metadata(concurrency);
+        let segments = dfs.read_segment_metadata(concurrency);
         futures::pin_mut!(segments);
         while let Some(segment) = segments.try_next().await? {
             stats.generated_segment_meta_count += 1;
@@ -204,7 +203,7 @@ pub async fn collect_storage_stats(
 /// Computes conservative object references for decoded backups and segment
 /// metadata. Returns typed file IDs addressable with `Dfs::file_key`.
 /// The top-level API owns cluster identity validation. The caller owns metadata
-/// I/O and concurrency; `BackupStorage::read_segment_metadata` is the DFS
+/// I/O and concurrency; `BackupStorageExt::read_segment_metadata` is the DFS
 /// adapter. Empty backup sets and complete inline snapshots leave the segment
 /// stream unpolled. Per-Region replay envelopes retain redundant exports
 /// and gaps between requested intervals. Replay continuity and object existence

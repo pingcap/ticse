@@ -357,7 +357,6 @@ fn should_send_cold_leader_heartbeat(ctx: &RaftContext, region_id: u64, sweep_id
 
 pub struct PeerFsm {
     pub(crate) peer: Peer,
-    pub(crate) export: exporting::PeerContext,
     pub(crate) stopped: bool,
     pub(crate) ticker: Ticker,
     pub(crate) startup_state: Arc<StartupPeerState>,
@@ -396,7 +395,6 @@ impl PeerFsm {
         );
         Ok(PeerFsm {
             peer,
-            export: Default::default(),
             stopped: false,
             reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
@@ -432,7 +430,6 @@ impl PeerFsm {
         );
         Ok(PeerFsm {
             peer,
-            export: Default::default(),
             stopped: false,
             reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
@@ -909,80 +906,6 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            // TODO: Group these operations under one CasualMessage variant carrying
-            // a raft_log_backup-owned message enum, and move their dispatch into that
-            // module. Use RaftLogBackup naming consistently; RaftLogExport is legacy.
-            CasualMessage::PrepareRaftLogBackup {
-                requested,
-                preparation,
-            } => {
-                if !self.fsm.peer.is_leader() {
-                    let error = Error::NotLeader(
-                        self.region_id(),
-                        self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
-                    );
-                    let _ = preparation.send(Err(error));
-                    return;
-                }
-                let region = self.fsm.peer.get_preprocessed_region().clone();
-                if !requested.matches(&region) {
-                    let _ = preparation.send(Err(Error::EpochNotMatch(
-                        format!("requested {requested:?}"),
-                        vec![region],
-                    )));
-                    return;
-                }
-                let region_id = region.id;
-                let peer_id = self.fsm.peer_id();
-                let request = new_read_index_request(
-                    region_id,
-                    region.get_region_epoch().clone(),
-                    self.fsm.peer.peer.clone(),
-                );
-                let router = self.ctx.global.router.clone();
-                self.propose_raft_command(
-                    request,
-                    TraceContext::default(),
-                    Callback::read(Box::new(move |mut response| {
-                        if response.response.get_header().has_error() {
-                            let error = response.response.mut_header().take_error();
-                            let _ = preparation.send(Err(Error::ExportNotReady {
-                                region_id,
-                                peer_id,
-                                message: format!("backup read failed: {error:?}"),
-                            }));
-                            return;
-                        }
-                        let index = response.response.get_responses()[0]
-                            .get_read_index()
-                            .read_index;
-                        router.send_casual_msg(
-                            region_id,
-                            CasualMessage::RaftLogBackupReadReady {
-                                peer_id,
-                                requested,
-                                index,
-                                preparation,
-                            },
-                        );
-                    })),
-                    None,
-                );
-            }
-            CasualMessage::RaftLogBackupReadReady {
-                peer_id,
-                requested,
-                index,
-                preparation,
-            } => {
-                self.fsm.export.prepare_backup(
-                    &self.fsm.peer,
-                    peer_id,
-                    requested,
-                    index,
-                    preparation,
-                );
-            }
             CasualMessage::ProposeRaftLogBackupState { peer_id, update } => {
                 if peer_id != self.fsm.peer_id()
                     || !self.fsm.peer.is_leader()

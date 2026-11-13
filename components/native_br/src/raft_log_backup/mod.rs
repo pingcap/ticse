@@ -20,7 +20,7 @@ pub use manifest::load_backup_meta;
 pub use replay::{BatchId, RegionProgress, ReplaySession};
 pub use restore::{RestoreContext, restore_keyspace};
 pub use rfstore::store::raft_log_backup::format::SegmentMeta;
-pub use source::{BackupStorage, BlockRead, ReplayBatch, SegmentDownloader};
+pub use source::{BackupStorageExt, BlockRead, ReplayBatch, SegmentDownloader};
 pub use stats::{StorageStats, collect_backup_references, collect_storage_stats};
 
 pub(crate) const BACKUP_DIR: &str = "raft_log_backup";

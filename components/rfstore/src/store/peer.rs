@@ -1980,12 +1980,7 @@ impl Peer {
         }
     }
 
-    pub(crate) fn on_role_changed(
-        &mut self,
-        ctx: &mut RaftContext,
-        ready: &Ready,
-        export: &mut exporting::PeerContext,
-    ) {
+    pub(crate) fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
         let start = tikv_util::time::Instant::now_coarse();
         // A complete re-election in one batch can leave SoftState unchanged.
         // Treat a new leader term as a role change so initialization still runs.
@@ -2051,7 +2046,7 @@ impl Peer {
                 }
                 _ => {}
             }
-            export.schedule();
+            self.schedule_export(ctx);
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
@@ -2322,7 +2317,6 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         store_meta: Option<&mut StoreMeta>,
-        export: &mut exporting::PeerContext,
     ) {
         if self.pending_remove {
             return;
@@ -2366,7 +2360,7 @@ impl Peer {
         }
         let mut ready = self.raft_group.ready();
         let ready_stats = ReadyStats::new(&ready);
-        self.on_role_changed(ctx, &ready, export);
+        self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);
 
         // TODO(x) on leader commit index change.
@@ -2420,15 +2414,8 @@ impl Peer {
         } else {
             0
         };
-        if !committed_entries.is_empty() {
-            export.schedule();
-        }
         self.handle_raft_committed_entries(ctx, committed_entries, new_role);
-        ctx.export_batch.snapshot_gauge.bytes = ctx
-            .export_batch
-            .snapshot_gauge
-            .bytes
-            .saturating_add(export_bytes);
+        ctx.export_batch.bytes = ctx.export_batch.bytes.saturating_add(export_bytes);
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2454,7 +2441,6 @@ impl Peer {
                 .handle_raft_ready(ctx, &mut ready, last_preprocessed_index)
         {
             self.last_applying_idx = snap_res.snap_last_index;
-            export.schedule();
             self.mut_store().preprocessed_region = None;
             PreprocessContext::from_raft_context(ctx)
                 .reset_region_state(self.peer_id(), self.get_preprocessed_region());
@@ -2480,6 +2466,7 @@ impl Peer {
             if !self.update_store_meta_for_snap(snap_res, store_meta.unwrap()) {
                 return;
             }
+            self.schedule_export(ctx);
         }
 
         if let Some(ss) = ready.ss() {
@@ -2608,6 +2595,7 @@ impl Peer {
             }
         }
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
+        self.schedule_export(ctx);
         let duration = start.saturating_elapsed();
         if duration > SLOW_LOG_DURATION {
             warn!(

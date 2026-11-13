@@ -8,20 +8,15 @@ use std::{
 };
 
 use api_version::ApiV2;
-use futures::channel::oneshot;
 use kvengine::ShardMeta;
 use kvproto::metapb::Region;
 use protobuf::Message;
 use rfenginepb::{FileDependency, InitialSnapshot};
 
-use super::BackupRegion;
-use crate::{
-    Result,
-    store::{
-        Peer, PeerFsm, RaftContext, StoreMeta,
-        peer::PreprocessContext,
-        peer_storage::{RAFT_LOG_REGION_STATE_KEY, encode_snap_data},
-    },
+use crate::store::{
+    Peer, RaftContext,
+    peer::PreprocessContext,
+    peer_storage::{RAFT_LOG_REGION_STATE_KEY, encode_snap_data},
 };
 
 /// Captures an initial-flushed Region snapshot for raft-log backup replay.
@@ -30,121 +25,6 @@ pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapsho
     snapshot.index = meta.data_sequence;
     snapshot.set_snapshot_data(encode_snap_data(region, &meta.to_change_set()).to_vec());
     snapshot
-}
-
-/// Pending backup preparations and a hint to reconsider preprocessed metadata.
-#[derive(Default)]
-pub(crate) struct PeerContext {
-    preparations: Vec<Preparation>,
-    pending_advance: bool,
-}
-
-struct Preparation {
-    epoch_version: u64,
-    index: u64,
-    sender: oneshot::Sender<Result<()>>,
-}
-
-impl PeerContext {
-    /// Reconsider export after Raft progress or a role change.
-    pub fn schedule(&mut self) {
-        self.pending_advance = true;
-    }
-
-    /// Acknowledges preparation after preprocessing and queues background
-    /// publication hints.
-    pub(crate) fn prepare_publication(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
-        if !std::mem::take(&mut self.pending_advance) {
-            return;
-        }
-        if self.preparations.is_empty() && !peer.is_leader() {
-            return;
-        }
-        if !peer.export_enabled(&ctx.global.backup_policy) {
-            self.fail_preparations(peer, "export is stopped");
-            return;
-        }
-        let region = peer.get_preprocessed_region();
-        let epoch_version = region.get_region_epoch().version;
-        let backupable_index = peer.backupable_index();
-        for preparation in self.preparations.extract_if(.., |preparation| {
-            preparation.epoch_version != epoch_version || preparation.index <= backupable_index
-        }) {
-            if preparation.epoch_version != epoch_version {
-                let _ = preparation.sender.send(Err(crate::Error::EpochNotMatch(
-                    "region changed during preparation".to_owned(),
-                    vec![region.clone()],
-                )));
-                continue;
-            }
-            let _ = preparation.sender.send(Ok(()));
-        }
-        ctx.export_batch
-            .snapshot_gauge
-            .regions
-            .entry(peer.region_id)
-            .or_default();
-    }
-
-    /// Waits for preprocessing to cover the normal lease/ReadIndex result.
-    pub(crate) fn prepare_backup(
-        &mut self,
-        peer: &Peer,
-        peer_id: u64,
-        requested: BackupRegion,
-        index: u64,
-        preparation: oneshot::Sender<Result<()>>,
-    ) {
-        let region = peer.get_preprocessed_region();
-        if peer_id != peer.peer_id() || !peer.is_leader() {
-            let _ = preparation.send(Err(crate::Error::NotLeader(peer.region_id, None)));
-            return;
-        }
-        if !requested.matches(region) {
-            let _ = preparation.send(Err(crate::Error::EpochNotMatch(
-                "region changed during backup read".into(),
-                vec![region.clone()],
-            )));
-            return;
-        }
-        self.preparations.push(Preparation {
-            epoch_version: requested.epoch_version,
-            index,
-            sender: preparation,
-        });
-        self.schedule();
-    }
-
-    fn fail_preparations(&mut self, peer: &Peer, error: impl ToString) {
-        let message = error.to_string();
-        for preparation in self.preparations.drain(..) {
-            let error = crate::Error::ExportNotReady {
-                region_id: peer.region_id,
-                peer_id: peer.peer.id,
-                message: message.clone(),
-            };
-            let _ = preparation.sender.send(Err(error));
-        }
-    }
-}
-
-impl PeerFsm {
-    pub(crate) fn handle_raft_ready(
-        &mut self,
-        ctx: &mut RaftContext,
-        store_meta: Option<&mut StoreMeta>,
-    ) {
-        self.peer
-            .handle_raft_ready(ctx, store_meta, &mut self.export);
-        self.export.prepare_publication(&mut self.peer, ctx);
-    }
-
-    pub(crate) fn destroy_export(&mut self) {
-        self.export.fail_preparations(
-            &self.peer,
-            crate::Error::RegionNotFound(self.peer.region_id, None),
-        );
-    }
 }
 
 /// Checks keyspace policy for a complete preprocessed shard range without
@@ -164,6 +44,14 @@ pub fn is_export_enabled(
 }
 
 impl Peer {
+    /// Queues background publication after Raft progress. The worker delivers
+    /// these hints only after the batch becomes visible in rfengine.
+    pub(crate) fn schedule_export(&self, ctx: &mut RaftContext) {
+        if self.is_leader() && self.export_enabled(&ctx.global.backup_policy) {
+            ctx.export_batch.regions.entry(self.region_id).or_default();
+        }
+    }
+
     /// Committed prefix whose metadata and range-version changes are
     /// preprocessed. Publication reads it only after this Raft batch
     /// becomes visible in rfengine.
@@ -252,13 +140,6 @@ impl RegenerateSnapshotGauge {
         }
         self.bytes = self.bytes.saturating_add(other.bytes);
     }
-}
-
-/// Output accumulated by one raft worker, delivered after its writes are
-/// visible.
-#[derive(Default)]
-pub struct Longing {
-    pub(crate) snapshot_gauge: RegenerateSnapshotGauge,
 }
 
 /// Raft-log backup progress and replay baseline for one Region range version.
@@ -404,10 +285,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::store::{
-        raft_log_backup::{
-            exporting::BackupRegion,
-            testing::state::{export_region as initial_region, *},
-        },
+        raft_log_backup::testing::state::{export_region as initial_region, *},
         tests::new_test_peer_env,
     };
 
@@ -479,7 +357,6 @@ pub(super) mod tests {
         let mut env = export_peer(&region);
         let old = state((10, b"old"), 40, &[(FileType::Sst, 123, 35)]);
         old.write(env.ctx.persist.unclassified_writes(), 103, &region);
-        let old_reply = env.prepare(BackupRegion::from_region(&region));
 
         // A version change replaces the entire interval before delayed results arrive.
         let mut region = region;
@@ -518,10 +395,7 @@ pub(super) mod tests {
         }
         assert_eq!(RegionState::current(&env.ctx, 103).unwrap(), empty);
 
-        // An empty state can acquire a snapshot, while old-version preparations fail.
-        let reply = env.prepare(BackupRegion::from_region(&region));
-        env.prepare_publication();
-        // Publication now establishes the new epoch's snapshot before backup completes.
+        // Publication establishes a snapshot for the new epoch.
         assert!(
             !RegionState::current(&env.ctx, 103)
                 .unwrap()
@@ -543,11 +417,6 @@ pub(super) mod tests {
             .into(),
         );
         env.persist_batch();
-        assert!(matches!(
-            receive_preparation(old_reply),
-            Err(crate::Error::EpochNotMatch(_, _))
-        ));
-        receive_preparation(reply).unwrap();
         let renewed = RegionState::load(&env.ctx.global.engines.raft, 103).unwrap();
         assert_eq!(renewed.epoch_version, region.get_region_epoch().version);
         assert_eq!(renewed.get_initial_snapshot().index, 30);
@@ -607,34 +476,6 @@ pub(super) mod tests {
         drop(raft);
         let recovered = open_raft(dir.path());
         assert_state(RegionState::load(&recovered, 103).unwrap(), expected);
-    }
-
-    #[test]
-    fn test_preparation_waits_for_preprocessing() {
-        let region = initial_region(1, 211, 103);
-        let mut env = export_peer(&region);
-        let index = env.peer.peer.get_store().commit_index();
-        env.peer.peer.last_applying_idx = index - 1;
-        let requested = BackupRegion::from_region(&region);
-        let mut reply = env.prepare(requested.clone());
-        env.prepare_publication();
-        env.persist_batch();
-        assert!(reply.try_recv().unwrap().is_none());
-
-        // Reaching the confirmed index releases the preparation immediately.
-        env.peer.peer.last_applying_idx = index;
-        env.peer.export.schedule();
-        env.prepare_publication();
-        receive_preparation(reply).unwrap();
-
-        // Validation failures are delivered before the batch becomes visible.
-        let mut stale = requested.clone();
-        stale.epoch_version += 1;
-        let stale_reply = env.prepare(stale);
-        assert!(matches!(
-            receive_preparation(stale_reply),
-            Err(crate::Error::EpochNotMatch(_, _))
-        ));
     }
 
     /// Builds a snapshot baseline and its published dependency tail.

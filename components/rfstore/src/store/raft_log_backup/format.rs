@@ -78,7 +78,7 @@ impl SegmentMeta {
     }
 
     /// Reads one immutable metadata object through DFS.
-    pub async fn read(dfs: &dyn Dfs, id: u64) -> Result<Self> {
+    pub async fn read<D: Dfs + ?Sized>(dfs: &D, id: u64) -> Result<Self> {
         let data = dfs
             .read_file(
                 id,

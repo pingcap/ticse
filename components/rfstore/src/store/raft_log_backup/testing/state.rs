@@ -1,15 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use futures::channel::oneshot;
-
-use crate::{
-    Result,
-    store::{
-        PeerFsm, RaftContext,
-        raft_log_backup::exporting::{BackupRegion, RegionState},
-    },
-};
+use crate::store::{PeerFsm, RaftContext, raft_log_backup::exporting::RegionState};
 
 /// Compares state independently of dependency serialization order.
 pub fn assert_state(mut actual: RegionState, mut expected: RegionState) {
@@ -21,14 +13,6 @@ pub fn assert_state(mut actual: RegionState, mut expected: RegionState) {
     assert_eq!(actual, expected);
 }
 
-/// Reads a preparation reply that must already be available.
-pub fn receive_preparation(mut reply: oneshot::Receiver<Result<()>>) -> Result<()> {
-    reply
-        .try_recv()
-        .unwrap()
-        .expect("preparation must have completed synchronously")
-}
-
 /// An enabled export Peer backed by the repository's normal peer harness.
 pub struct ExportPeer {
     pub peer: PeerFsm,
@@ -38,24 +22,6 @@ pub struct ExportPeer {
 }
 
 impl ExportPeer {
-    /// Requests preparation at the fixture Peer's committed index.
-    pub fn prepare(&mut self, requested: BackupRegion) -> oneshot::Receiver<Result<()>> {
-        let (sender, receiver) = oneshot::channel();
-        let peer_id = self.peer.peer_id();
-        let index = self.peer.peer.get_store().commit_index();
-        self.peer
-            .export
-            .prepare_backup(&self.peer.peer, peer_id, requested, index, sender);
-        receiver
-    }
-
-    /// Runs publication preparation at the current preprocessing boundary.
-    pub fn prepare_publication(&mut self) {
-        self.peer
-            .export
-            .prepare_publication(&mut self.peer.peer, &mut self.ctx);
-    }
-
     /// Makes the current Raft batch durable.
     pub fn persist_batch(&mut self) {
         if !self.ctx.persist.is_empty() {

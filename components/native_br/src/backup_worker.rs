@@ -481,6 +481,9 @@ impl BackupRunner {
             self.pd_client.clone(),
             RaftLogBackupClientConfig {
                 timeout: self.config.timeout.0,
+                backup_delay: self.config.backup_delay.0,
+                backup_ts_wait_timeout: self.config.backup_ts_wait_timeout.0,
+                backup_ts_ttl: self.config.backup_ts_ttl.0,
                 ..Default::default()
             },
         )?;

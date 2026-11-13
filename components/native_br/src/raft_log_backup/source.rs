@@ -73,21 +73,28 @@ pub(super) fn replay_interval(region: &RegionMeta) -> Option<(u64, RangeInclusiv
     (index < state.exported_index).then(|| (region.region_id, index + 1..=state.exported_index))
 }
 
-/// Archive listing and segment metadata reads through one DFS backend.
-pub struct BackupStorage<'a> {
-    dfs: &'a dyn Dfs,
-}
-
-impl<'a> BackupStorage<'a> {
-    /// Borrows the DFS backend used by this archive.
-    pub fn new(dfs: &'a dyn Dfs) -> Self {
-        Self { dfs }
-    }
-
+/// Archive listing and segment metadata reads extending a DFS backend.
+pub trait BackupStorageExt: Dfs {
     /// Streams decoded segment metadata with at most `concurrency` concurrent
     /// DFS reads.
     /// Panics if `concurrency` cannot be converted to a nonzero `usize`.
-    pub fn read_segment_metadata<C>(
+    fn read_segment_metadata<C>(
+        &self,
+        concurrency: C,
+    ) -> impl Stream<Item = Result<SegmentMeta>> + Send + '_
+    where
+        C: TryInto<NonZeroUsize>,
+        C::Error: std::fmt::Debug;
+
+    /// Streams objects under `prefix` using paginated DFS listing.
+    fn stream_objects<'s>(
+        &'s self,
+        prefix: impl Into<String>,
+    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's;
+}
+
+impl<T: Dfs + ?Sized> BackupStorageExt for T {
+    fn read_segment_metadata<C>(
         &self,
         concurrency: C,
     ) -> impl Stream<Item = Result<SegmentMeta>> + Send + '_
@@ -98,11 +105,10 @@ impl<'a> BackupStorage<'a> {
         let concurrency = concurrency
             .try_into()
             .expect("metadata concurrency must be a nonzero usize");
-        self.dfs
-            .enumerate(FileType::RaftLogSegmentMeta)
+        self.enumerate(FileType::RaftLogSegmentMeta)
             .err_into::<Error>()
             .map_ok(move |segment_meta_id| async move {
-                SegmentMeta::read(self.dfs, segment_meta_id)
+                SegmentMeta::read(self, segment_meta_id)
                     .await
                     .map_err(|source| {
                         super::archive_read_error(format!("segment {segment_meta_id}"), source)
@@ -111,7 +117,7 @@ impl<'a> BackupStorage<'a> {
             .try_buffer_unordered(concurrency.get())
     }
 
-    pub(super) fn list_objects<'s>(
+    fn stream_objects<'s>(
         &'s self,
         prefix: impl Into<String>,
     ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's {
@@ -122,7 +128,6 @@ impl<'a> BackupStorage<'a> {
                     return Ok::<_, Error>(None);
                 };
                 let (objects, _, next) = self
-                    .dfs
                     .list(&cursor, Some(&prefix), Some(LIST_PAGE_SIZE))
                     .await?;
                 Ok(Some((

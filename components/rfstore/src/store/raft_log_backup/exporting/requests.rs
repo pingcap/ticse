@@ -3,44 +3,22 @@
 use std::collections::{HashMap, HashSet};
 
 use futures::channel::oneshot;
-use kvproto::metapb;
+use kvproto::{
+    metapb,
+    raft_cmdpb::{CmdType, RaftCmdRequest, Request},
+};
 use raftstore::RegionInfoAccessor;
 use serde::{Deserialize, Serialize};
 use tikv_util::box_err;
+use trace_event::types::TraceContext;
 
 use crate::{
     Error, RaftRouter, RaftStoreRouter, Result,
-    store::{CasualMessage, StoreMsg},
+    store::{Callback, StoreMsg},
 };
 
-/// One locally selected Region and range version submitted to a Peer.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BackupRegion {
-    /// Region ID assigned by PD.
-    pub region_id: u64,
-    /// Range version from the Region epoch.
-    pub epoch_version: u64,
-}
-
-impl BackupRegion {
-    /// Captures the Region identity and range version used by a backup request.
-    pub fn from_region(region: &metapb::Region) -> Self {
-        Self {
-            region_id: region.get_id(),
-            epoch_version: region.get_region_epoch().get_version(),
-        }
-    }
-
-    /// Returns whether the request still identifies this Region and range
-    /// version.
-    pub fn matches(&self, region: &metapb::Region) -> bool {
-        self.region_id == region.get_id()
-            && self.epoch_version == region.get_region_epoch().get_version()
-    }
-}
-
 /// Store-side backup request over encoded, half-open ranges.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RangeRequest {
     /// PD cluster ID expected by the Store.
     pub cluster_id: u64,
@@ -50,11 +28,19 @@ pub struct RangeRequest {
     /// Refreshes the initial snapshot from current durable metadata.
     #[serde(default)]
     pub force_generate_initial_snapshot: bool,
+    /// Installs the Store-wide transaction boundary before snapshot reads.
+    pub backup_ts: Option<u64>,
+    /// Old-marker drain timeout, using the lightweight backup default if
+    /// absent.
+    pub backup_ts_wait_secs: Option<u64>,
+    /// Old-marker timestamp age limit, using the lightweight backup default if
+    /// absent.
+    pub backup_ts_ttl_secs: Option<u64>,
 }
 
 impl RangeRequest {
     /// Validates the request and selects each intersecting local leader once.
-    /// Backup admission rechecks the selected epoch and leadership because
+    /// Snapshot reads recheck the selected epoch and leadership because
     /// the accessor follows asynchronous Raft notifications.
     pub fn local_leader_regions(
         &self,
@@ -91,39 +77,29 @@ pub type BackupResults = Vec<(u64, Result<rfenginepb::RegionMeta>)>;
 /// Per-Region archive states returned after object publication completes.
 pub type FlushResults = HashMap<u64, std::result::Result<rfenginepb::RegionMeta, String>>;
 
-/// Waits for local Peers to finish preparation, then publishes them in one
-/// Store flush. Preparation failures remain local to their Regions.
+/// Confirms ordinary leader snapshot reads before publishing one Store flush.
+/// Read failures remain local to their Regions. The timestamp barrier belongs
+/// to the caller; successful reads do not wait for newer committed entries.
 pub async fn collect_region_states(
     router: RaftRouter,
-    requested_regions: Vec<BackupRegion>,
+    store_id: u64,
+    requested_regions: Vec<metapb::Region>,
     force_generate_initial_snapshot: bool,
 ) -> BackupResults {
-    let mut preparations = Vec::with_capacity(requested_regions.len());
-    for requested in requested_regions {
-        let (preparation, prepared) = oneshot::channel();
-        router.send_casual_msg(
-            requested.region_id,
-            CasualMessage::PrepareRaftLogBackup {
-                requested: requested.clone(),
-                preparation,
-            },
-        );
-        preparations.push(async move {
-            let result = prepared.await.unwrap_or_else(|err| {
-                Err(box_err!(
-                    "failed to prepare region {} export: {}",
-                    requested.region_id,
-                    err
-                ))
-            });
-            (requested, result)
-        });
-    }
-    // Wait for every preparation so Peer scheduling cannot fragment the flush.
-    let preparations = futures::future::join_all(preparations).await;
-    let regions = preparations
+    let reads = requested_regions.into_iter().map(|region| {
+        let router = router.clone();
+        let region_id = region.id;
+        let epoch_version = region.get_region_epoch().version;
+        async move {
+            let result = read_snapshot(router, store_id, region).await;
+            (region_id, epoch_version, result)
+        }
+    });
+    // Wait for every read so Peer scheduling cannot fragment the flush.
+    let reads = futures::future::join_all(reads).await;
+    let regions = reads
         .iter()
-        .filter_map(|(requested, result)| result.is_ok().then_some(requested.region_id))
+        .filter_map(|(region_id, _, result)| result.is_ok().then_some(*region_id))
         .collect::<Vec<_>>();
     let publication = if regions.is_empty() {
         None
@@ -136,13 +112,12 @@ pub async fn collect_region_states(
         });
         Some(published.await)
     };
-    preparations
+    reads
         .into_iter()
-        .map(|(requested, result)| {
-            let region_id = requested.region_id;
+        .map(|(region_id, epoch_version, result)| {
             let not_ready = |message| Error::ExportNotReady {
                 region_id,
-                // A publication may outlive the preparing Peer, so its failure
+                // A publication may outlive the reading Peer, so its failure
                 // identifies the Region and leaves the Peer unspecified.
                 peer_id: 0,
                 message,
@@ -150,7 +125,7 @@ pub async fn collect_region_states(
             let result = result.and_then(|()| {
                 let results = publication
                     .as_ref()
-                    .expect("successful preparations require a flush")
+                    .expect("successful reads require a flush")
                     .as_ref()
                     .map_err(|error| {
                         not_ready(format!("failed to wait for publication: {error}"))
@@ -166,7 +141,7 @@ pub async fn collect_region_states(
                     .map_err(|error| {
                         not_ready(format!("failed to publish Region {region_id}: {error}"))
                     })?;
-                if region_meta.epoch_version != requested.epoch_version {
+                if region_meta.epoch_version != epoch_version {
                     return Err(Error::EpochNotMatch(
                         "region changed during publication".into(),
                         Vec::new(),
@@ -177,6 +152,56 @@ pub async fn collect_region_states(
             (region_id, result)
         })
         .collect()
+}
+
+async fn read_snapshot(router: RaftRouter, store_id: u64, region: metapb::Region) -> Result<()> {
+    // RegionInfoAccessor can lag a membership change that removes the local Peer.
+    let peer = region
+        .peers
+        .iter()
+        .find(|peer| peer.store_id == store_id)
+        .ok_or(Error::RegionNotFound(region.id, None))?;
+    let region_id = region.id;
+    let peer_id = peer.id;
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(region_id);
+    request
+        .mut_header()
+        .set_region_epoch(region.get_region_epoch().clone());
+    request.mut_header().set_peer(peer.clone());
+    request.mut_requests().push(Request {
+        cmd_type: CmdType::Snap,
+        ..Default::default()
+    });
+    let (completion, completed) = oneshot::channel();
+    router.send_command(
+        request,
+        TraceContext::default(),
+        Callback::read(Box::new(move |response| {
+            let result = if response.response.get_header().has_error() {
+                Err(Error::ExportNotReady {
+                    region_id,
+                    peer_id,
+                    message: format!(
+                        "backup snapshot read failed: {:?}",
+                        response.response.get_header().get_error()
+                    ),
+                })
+            } else {
+                Ok(())
+            };
+            // The read only gates capture; uploading the archive must not pin its snapshot.
+            drop(response);
+            let _ = completion.send(result);
+        })),
+    );
+    completed.await.unwrap_or_else(|error| {
+        Err(Error::ExportNotReady {
+            region_id,
+            peer_id,
+            message: format!("failed to wait for backup snapshot read: {error}"),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -191,14 +216,14 @@ mod tests {
     #[rstest]
     #[case::reuse_snapshot(false)]
     #[case::force_snapshot(true)]
-    fn test_backup_publication_waits_for_all_preparations_and_carries_force_option(
+    fn test_backup_publication_waits_for_all_snapshot_reads_and_carries_force_option(
         #[case] force: bool,
     ) {
         let env = coordinator();
         let mut request = env.request(&[11, 13], force);
         request.expect_pending();
         for index in 0..2 {
-            env.preparation().complete(Ok(()));
+            env.snapshot_read().complete(Ok(()));
             request.expect_pending();
             if index == 0 {
                 env.store.try_recv().unwrap_err();
@@ -252,6 +277,7 @@ mod tests {
                 (b"f".to_vec(), b"t".to_vec()),
             ],
             force_generate_initial_snapshot: false,
+            ..Default::default()
         };
         let selected = request.local_leader_regions(&accessor).unwrap();
         assert_eq!(
@@ -269,6 +295,7 @@ mod tests {
                 cluster_id: 42,
                 ranges,
                 force_generate_initial_snapshot: false,
+                ..Default::default()
             };
             let selected = request.local_leader_regions(&accessor).unwrap();
             assert_eq!(
@@ -282,6 +309,7 @@ mod tests {
         let (peer_tx, peers) = crate::raft_router_peer_channel(8);
         let (store_tx, store) = tikv_util::mpsc::unbounded();
         RequestHarness {
+            store_id: 1,
             regions: IntoIterator::into_iter([11, 13])
                 .map(|id| (id, crate::store::initial_region(1, id, id)))
                 .collect(),
