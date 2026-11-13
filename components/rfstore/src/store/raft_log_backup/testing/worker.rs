@@ -21,8 +21,8 @@ use crate::{
         CasualMessage, PeerMsg, StoreMsg,
         raft_log_backup::{
             exporting::{
+                RegionState,
                 worker::{Runner, Target, Task},
-                write_region_state,
             },
             format::{SegmentMeta, decode_region_block},
         },
@@ -45,7 +45,7 @@ pub struct Exporter {
 }
 
 impl Exporter {
-    /// Emulates Peer processing after publication releases the Store slot.
+    /// Collects background proposals after publication releases the Store slot.
     pub fn publish(&mut self, regions: Vec<Target>) -> Updates {
         let cancellation = CancellationToken::new();
         let _publication_guard = cancellation.clone().drop_guard();
@@ -64,7 +64,6 @@ impl Exporter {
             let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupState {
                 peer_id,
                 update,
-                processed,
             }) = *message
             else {
                 panic!("expected export update")
@@ -75,9 +74,6 @@ impl Exporter {
                 .map(|dep| (dep.file_type, dep.file_id, dep.index))
                 .collect();
             updates.insert((region_id, peer_id, update.exported_index, refs));
-            if let Some(processed) = processed {
-                let _ = processed.send(());
-            }
         }
         let results = futures::executor::block_on(completed).unwrap();
         for (region, result) in results.iter() {
@@ -133,18 +129,18 @@ impl Exporter {
     /// Persists a baseline and source WAL history for a publication target.
     pub fn seed(&self, target: &Target, exported_index: u64, entries: &[Entry]) {
         let region = &target.region;
-        let mut state = rfenginepb::RegionState {
+        let mut state = RegionState::from(rfenginepb::RegionState {
             epoch_version: target.region.get_region_epoch().version,
             exported_index,
             ..Default::default()
-        };
+        });
         let mut meta = target.meta.clone();
         meta.data_sequence = exported_index;
         state.set_initial_snapshot(
             crate::store::raft_log_backup::exporting::new_initial_snapshot(region, &meta),
         );
         let mut wb = rfengine::WriteBatch::new();
-        write_region_state(&mut wb, target.peer_id, region, &state);
+        state.write(&mut wb, target.peer_id, region);
         for entry in entries {
             wb.append_raft_log(
                 target.peer_id,

@@ -3500,7 +3500,6 @@ impl StatusServer {
             .map(|region| exporting::BackupRegion::from_region(&region))
             .collect();
         let results = exporting::collect_region_states(
-            &ctx.rfengine,
             ctx.router.clone(),
             requested,
             request.force_generate_initial_snapshot,

@@ -10,21 +10,17 @@ use crate::{
     RaftRouter, RaftRouterReceiver, Result,
     store::{
         CasualMessage, PeerMsg, StoreMsg,
-        raft_log_backup::exporting::{
-            BackupRegion, BackupResults, BackupTarget, collect_region_states,
-        },
+        raft_log_backup::exporting::{BackupRegion, BackupResults, collect_region_states},
     },
 };
 
-/// Owns the real coordinator's WAL and message endpoints; tests choose delivery
-/// order.
+/// Owns the coordinator's Region identities and message endpoints; tests
+/// choose delivery order.
 pub struct RequestHarness {
-    pub regions: BTreeMap<u64, (Region, u64)>,
-    pub raft: rfengine::RfEngine,
+    pub regions: BTreeMap<u64, Region>,
     pub router: RaftRouter,
     pub peers: RaftRouterReceiver,
     pub store: tikv_util::mpsc::Receiver<StoreMsg>,
-    pub _dir: tempfile::TempDir,
 }
 
 impl RequestHarness {
@@ -32,10 +28,9 @@ impl RequestHarness {
     pub fn request(&self, ids: &[u64], force: bool) -> PendingRequest<'_> {
         PendingRequest(
             collect_region_states(
-                &self.raft,
                 self.router.clone(),
                 ids.iter()
-                    .map(|&region_id| BackupRegion::from_region(&self.regions[&region_id].0))
+                    .map(|&region_id| BackupRegion::from_region(&self.regions[&region_id]))
                     .collect(),
                 force,
             )
@@ -45,34 +40,13 @@ impl RequestHarness {
 
     /// Takes the next queued preparation without advancing the coordinator.
     pub fn preparation(&self) -> Preparation {
-        let (region, message) = self.peers.try_recv().unwrap();
-        let PeerMsg::CasualMessage(CasualMessage::PrepareRaftLogBackup {
-            preparation,
-            force_generate_initial_snapshot,
-            ..
-        }) = *message
+        let (_, message) = self.peers.try_recv().unwrap();
+        let PeerMsg::CasualMessage(CasualMessage::PrepareRaftLogBackup { preparation, .. }) =
+            *message
         else {
             panic!("expected preparation")
         };
-        Preparation {
-            region,
-            force: force_generate_initial_snapshot,
-            reply: preparation,
-            metadata: self.regions[&region].0.clone(),
-            peer_id: self.regions[&region].1,
-        }
-    }
-
-    /// Persists the progress a completed publication makes visible to callers.
-    pub fn progress(&self, region: u64, state: rfenginepb::RegionState) {
-        let (metadata, peer_id) = &self.regions[&region];
-        let mut metadata = metadata.clone();
-        metadata.mut_region_epoch().version = state.epoch_version;
-        let mut wb = rfengine::WriteBatch::new();
-        crate::store::raft_log_backup::exporting::write_region_state(
-            &mut wb, *peer_id, &metadata, &state,
-        );
-        self.raft.write(wb).unwrap();
+        Preparation { reply: preparation }
     }
 
     /// Takes the queued Store publication request.
@@ -93,36 +67,19 @@ impl RequestHarness {
     }
 }
 
-impl Drop for RequestHarness {
-    fn drop(&mut self) {
-        self.raft.stop_worker(true);
-    }
-}
-
 /// A captured request whose response delivery is controlled by the case.
 pub struct Preparation {
-    metadata: Region,
-    peer_id: u64,
-    pub region: u64,
-    pub force: bool,
-    reply: oneshot::Sender<Result<BackupTarget>>,
+    reply: oneshot::Sender<Result<()>>,
 }
 
 impl Preparation {
-    /// Delivers the successful result and releases the waiting coordinator.
-    pub fn complete(self, index: u64, snapshot_index: u64) {
-        self.reply
-            .send(Ok(BackupTarget {
-                region: self.metadata,
-                peer_id: self.peer_id,
-                index,
-                snapshot_index,
-            }))
-            .unwrap();
+    /// Delivers the preparation result and releases the waiting coordinator.
+    pub fn complete(self, result: Result<()>) {
+        self.reply.send(result).unwrap();
     }
 }
 
-/// A captured Store publication awaiting durable progress.
+/// A captured Store publication awaiting uploaded archive states.
 pub struct Flush {
     pub regions: Vec<u64>,
     pub force: bool,
@@ -130,13 +87,9 @@ pub struct Flush {
 }
 
 impl Flush {
-    /// Delivers the successful result and releases the waiting coordinator.
-    pub fn complete(self) {
-        self.completion
-            .send(Arc::new(
-                self.regions.into_iter().map(|id| (id, Ok(()))).collect(),
-            ))
-            .unwrap();
+    /// Delivers uploaded states and releases the waiting coordinator.
+    pub fn complete(self, results: crate::store::raft_log_backup::exporting::FlushResults) {
+        self.completion.send(Arc::new(results)).unwrap();
     }
 }
 

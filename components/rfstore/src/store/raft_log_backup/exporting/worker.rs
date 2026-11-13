@@ -16,16 +16,14 @@ use kvproto::metapb::Region;
 use pd_client::PdClient;
 use raft_proto::eraftpb::Entry;
 use rfenginepb::{
-    FileDependency, InitialSnapshot, RaftLogSegmentMeta, RaftLogSegmentRef, RegionState,
-    SnapshotPosition,
+    FileDependency, InitialSnapshot, RaftLogSegmentMeta, RaftLogSegmentRef, SnapshotPosition,
 };
 use tikv_util::{box_err, error, info, warn, worker::Runnable};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     super::format::{SegmentMeta, SegmentWriter},
-    FlushResults, load_region_state, new_initial_snapshot,
-    state::join_region_state,
+    FlushResults, RegionState, new_initial_snapshot,
 };
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
@@ -158,7 +156,7 @@ pub(crate) type Scheduler = tikv_util::worker::Scheduler<Task>;
 /// A Region's complete publication state and whether its initial snapshot was
 /// generated for this publication and still needs a segment position.
 struct RegionUpdate {
-    region_id: u64,
+    region: Region,
     peer_id: u64,
     state: RegionState,
     generated_initial_snapshot: bool,
@@ -187,19 +185,26 @@ impl Publication {
         {
             let mut writer = SegmentWriter::new(context.compression_type);
             for region in keyspace {
-                let encoded = context.encode_region(region, &mut writer);
-                let result = match encoded {
-                    Ok(Some(update)) => {
-                        updates.push(update);
-                        Ok(())
+                let encoded = context.prepare_region_state(region).and_then(|update| {
+                    if update.state.exported_index >= region.target_index
+                        && !update.generated_initial_snapshot
+                    {
+                        results.insert(
+                            region.region.id,
+                            Ok(update.state.into_region_meta(update.region)),
+                        );
+                        return Ok(None);
                     }
-                    Ok(None) => Ok(()),
+                    context.encode_region(region, update, &mut writer).map(Some)
+                });
+                match encoded {
+                    Ok(Some(update)) => updates.push(update),
+                    Ok(None) => {}
                     Err(error) => {
                         error!("failed to prepare raft log publication"; "region_id" => region.region.id, "err" => ?error);
-                        Err(error.to_string())
+                        results.insert(region.region.id, Err(error.to_string()));
                     }
-                };
-                results.insert(region.region.id, result);
+                }
             }
             let (data, mut metadata) = writer.finish(keyspace[0].meta.range.keyspace_id);
             if metadata.block_refs.is_empty() {
@@ -228,26 +233,23 @@ impl Publication {
         segment
     }
 
-    /// Proposes uploaded states and returns their results and batch
-    /// acknowledgments.
-    fn propose_updates(self, router: &RaftRouter) -> PendingPublication {
-        let mut pending = Vec::with_capacity(self.updates.len());
+    /// Replicates uploaded coverage in the background and returns archive
+    /// states.
+    fn propose_updates(mut self, router: &RaftRouter) -> FlushResults {
         for update in self.updates {
-            let (processed, receiver) = oneshot::channel();
-            pending.push((update.region_id, receiver));
             router.send_casual_msg(
-                update.region_id,
+                update.region.id,
                 CasualMessage::ProposeRaftLogBackupState {
                     peer_id: update.peer_id,
-                    update: update.state,
-                    processed: Some(processed),
+                    update: update.state.clone().into(),
                 },
             );
+            self.results.insert(
+                update.region.id,
+                Ok(update.state.into_region_meta(update.region)),
+            );
         }
-        PendingPublication {
-            results: self.results,
-            acknowledgments: pending,
-        }
+        self.results
     }
 
     /// Moves generated snapshots into archive order and replaces their states'
@@ -276,29 +278,6 @@ impl Publication {
     }
 }
 
-/// Publication results waiting for all dispatched Peer updates to become
-/// visible.
-struct PendingPublication {
-    results: FlushResults,
-    acknowledgments: Vec<(u64, oneshot::Receiver<()>)>,
-}
-
-impl PendingPublication {
-    async fn wait(mut self) -> FlushResults {
-        // All updates are already dispatched; awaiting receivers in order
-        // leaves Peer processing concurrent.
-        for (region_id, processed) in self.acknowledgments {
-            if let Err(error) = processed.await {
-                self.results.insert(
-                    region_id,
-                    Err(format!("publication update was dropped: {error}")),
-                );
-            }
-        }
-        self.results
-    }
-}
-
 /// Mutually exclusive causes of actual snapshot construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SnapshotReason {
@@ -319,29 +298,29 @@ impl SnapshotReason {
     }
 }
 
-/// Selects whether and why to construct a snapshot, after rejecting stale
-/// targets. Required baselines take precedence over a requested refresh.
-/// A reset persists an empty state at the new epoch; a control change clears
-/// state entirely. This distinction survives preprocessing and restart.
-fn snapshot_creation_reason(
-    current: Option<&RegionState>,
-    target: &Target,
-    truncated_index: Option<u64>,
-) -> Option<SnapshotReason> {
-    let Some(state) = current else {
-        return Some(SnapshotReason::Initial);
-    };
-    if state.epoch_version < target.region.get_region_epoch().version
-        || !state.has_initial_snapshot()
-    {
-        return Some(SnapshotReason::StateReset);
+impl RegionState {
+    /// Selects whether and why to construct a snapshot, after rejecting stale
+    /// targets. Required baselines take precedence over a requested refresh.
+    /// A reset persists an empty state at the new epoch; a control change
+    /// clears state entirely. This distinction survives preprocessing and
+    /// restart.
+    fn snapshot_creation_reason(
+        &self,
+        target: &Target,
+        truncated_index: Option<u64>,
+    ) -> Option<SnapshotReason> {
+        if self.epoch_version < target.region.get_region_epoch().version
+            || !self.has_initial_snapshot()
+        {
+            return Some(SnapshotReason::StateReset);
+        }
+        if truncated_index.is_some_and(|index| self.exported_index < index) {
+            return Some(SnapshotReason::LogGc);
+        }
+        (target.force_generate_initial_snapshot
+            && self.get_initial_snapshot().index < target.meta.data_sequence)
+            .then_some(SnapshotReason::ForcedRefresh)
     }
-    if truncated_index.is_some_and(|index| state.exported_index < index) {
-        return Some(SnapshotReason::LogGc);
-    }
-    (target.force_generate_initial_snapshot
-        && state.get_initial_snapshot().index < target.meta.data_sequence)
-        .then_some(SnapshotReason::ForcedRefresh)
 }
 
 #[derive(Clone)]
@@ -419,17 +398,12 @@ impl Runnable for Runner {
                             },
                             result = context.encode_and_upload(regions) => result,
                         };
-                        let pending = match result {
+                        let results = match result {
                             Ok(publication) => publication.propose_updates(&router),
-                            Err(results) => PendingPublication {
-                                results,
-                                acknowledgments: Vec::new(),
-                            },
+                            Err(results) => results,
                         };
-                        // Release the Store slot on success or failure, independently
-                        // of the dispatched Peers' remaining batch acknowledgments.
                         router.send_store(StoreMsg::RaftLogExportPublished);
-                        let results = Arc::new(pending.wait().await);
+                        let results = Arc::new(results);
                         for completion in flushes {
                             let _ = completion.send(results.clone());
                         }
@@ -456,15 +430,11 @@ impl PublishContext {
     fn encode_region(
         &self,
         target: &Target,
+        mut update: RegionUpdate,
         writer: &mut SegmentWriter,
-    ) -> Result<Option<RegionUpdate>> {
-        // Select the epoch's baseline and initial/reset/forced snapshot.
-        // Stale or covered targets can be skipped before reading entries.
-        let Some(mut update) = self.prepare_region_state(target)? else {
-            return Ok(None);
-        };
+    ) -> Result<RegionUpdate> {
         if update.state.exported_index >= target.target_index {
-            return Ok(Some(update));
+            return Ok(update);
         }
         let entries = self.fetch_region_entries(target, &mut update)?;
         let mut dependencies = BTreeMap::new();
@@ -472,16 +442,16 @@ impl PublishContext {
             record_dependencies(entry, &mut dependencies)?;
         }
         writer.append(target.region.id, entries)?;
-        join_region_state(
-            &mut update.state,
-            RegionState {
+        update.state.join(
+            rfenginepb::RegionState {
                 epoch_version: target.region.get_region_epoch().version,
                 exported_index: target.target_index,
                 dependency_objects: to_dependencies(dependencies).into(),
                 ..Default::default()
-            },
+            }
+            .into(),
         );
-        Ok(Some(update))
+        Ok(update)
     }
 
     /// Rebuilds the initial snapshot when the selected log range is compacted.
@@ -507,7 +477,7 @@ impl PublishContext {
                 Err(rfengine::Error::EntriesCompacted) if !regenerated_snapshot => {
                     let initial = self.initial_snapshot_state(target, SnapshotReason::LogGc)?;
                     let previous = std::mem::replace(&mut update.state, initial);
-                    join_region_state(&mut update.state, previous);
+                    update.state.join(previous);
                     update.generated_initial_snapshot = true;
                     regenerated_snapshot = true;
                 }
@@ -516,46 +486,50 @@ impl PublishContext {
         }
     }
 
-    /// Selects a complete update for this target, skipping stale targets and
-    /// covered ranges unless a fresh initial snapshot needs publication.
-    fn prepare_region_state(&self, target: &Target) -> Result<Option<RegionUpdate>> {
+    /// Selects complete coverage for the frozen Region, including an existing
+    /// baseline or a newly constructed snapshot.
+    fn prepare_region_state(&self, target: &Target) -> Result<RegionUpdate> {
         let epoch_version = target.region.get_region_epoch().version;
-        let previous_state = load_region_state(&self.raft, target.peer_id);
+        let previous_state = RegionState::load(&self.raft, target.peer_id);
         // A Region can change version after Store dispatch.
         if previous_state
             .as_ref()
             .is_some_and(|state| state.epoch_version > epoch_version)
         {
-            return Ok(None);
+            return Err(box_err!(
+                "Region {} changed during publication",
+                target.region.id
+            ));
         }
-        let snapshot_reason = snapshot_creation_reason(
-            previous_state.as_ref(),
-            target,
-            self.raft.get_truncated_index(target.peer_id),
-        );
+        let snapshot_reason =
+            previous_state
+                .as_ref()
+                .map_or(Some(SnapshotReason::Initial), |state| {
+                    state.snapshot_creation_reason(
+                        target,
+                        self.raft.get_truncated_index(target.peer_id),
+                    )
+                });
         let mut state = previous_state
             .filter(|state| state.epoch_version == epoch_version)
-            .unwrap_or_else(|| RegionState {
-                epoch_version,
-                ..Default::default()
+            .unwrap_or_else(|| {
+                rfenginepb::RegionState {
+                    epoch_version,
+                    ..Default::default()
+                }
+                .into()
             });
         if let Some(reason) = snapshot_reason {
             let mut initial = self.initial_snapshot_state(target, reason)?;
-            join_region_state(&mut initial, state);
+            initial.join(state);
             state = initial;
         }
-        // Repeated Store hints or backup requests can target a range already
-        // covered by a committed publication, including one committed after
-        // this target was captured. Keep its baseline when no refresh is needed.
-        if state.exported_index >= target.target_index && snapshot_reason.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(RegionUpdate {
-            region_id: target.region.id,
+        Ok(RegionUpdate {
+            region: target.region.clone(),
             peer_id: target.peer_id,
             state,
             generated_initial_snapshot: snapshot_reason.is_some(),
-        }))
+        })
     }
 
     /// Builds a preprocessed snapshot baseline and records its construction
@@ -579,12 +553,13 @@ impl PublishContext {
         NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
             .with_label_values(&[reason.as_str()])
             .inc();
-        Ok(RegionState {
+        Ok(rfenginepb::RegionState {
             epoch_version: target.region.get_region_epoch().version,
             exported_index: snapshot.index,
             initial_snapshot: Some(snapshot).into(),
             ..Default::default()
-        })
+        }
+        .into())
     }
 
     /// Returns the frozen publication after upload, or per-Region failures for
@@ -610,7 +585,7 @@ impl PublishContext {
                 let message = error.to_string();
                 let mut results = publication.results;
                 for update in publication.updates {
-                    results.insert(update.region_id, Err(message.clone()));
+                    results.insert(update.region.id, Err(message.clone()));
                 }
                 Err(results)
             }
@@ -682,75 +657,45 @@ mod tests {
     fn test_snapshot_reason_preserves_gc_boundary_and_refresh_noop() {
         let mut target = target(301, 501, 17, 30);
         target.meta.data_sequence = 10;
-        let state = RegionState {
+        let state: RegionState = rfenginepb::RegionState {
             epoch_version: target.region.get_region_epoch().version,
             exported_index: 10,
             initial_snapshot: Some(new_initial_snapshot(&target.region, &target.meta)).into(),
             ..Default::default()
-        };
+        }
+        .into();
         target.meta.data_sequence = 30;
         // Ordinary flush progress keeps the baseline, including when GC has
         // reached exactly its exported index.
         let mut truncated_index = Some(10);
         assert_eq!(
-            snapshot_creation_reason(Some(&state), &target, truncated_index),
+            state.snapshot_creation_reason(&target, truncated_index),
             None
         );
         target.force_generate_initial_snapshot = true;
         assert_eq!(
-            snapshot_creation_reason(Some(&state), &target, truncated_index),
+            state.snapshot_creation_reason(&target, truncated_index),
             Some(SnapshotReason::ForcedRefresh)
         );
         // A log gap makes reconstruction necessary independently of refresh.
         truncated_index = Some(11);
         assert_eq!(
-            snapshot_creation_reason(Some(&state), &target, truncated_index),
+            state.snapshot_creation_reason(&target, truncated_index),
             Some(SnapshotReason::LogGc)
         );
         // An already covered snapshot makes even a forced request a no-op.
         truncated_index = Some(10);
         target.meta.data_sequence = 10;
         assert_eq!(
-            snapshot_creation_reason(Some(&state), &target, truncated_index),
+            state.snapshot_creation_reason(&target, truncated_index),
             None
         );
         // Covered indexes from an older epoch do not provide the new baseline.
         target.region.mut_region_epoch().version += 1;
         assert_eq!(
-            snapshot_creation_reason(Some(&state), &target, truncated_index),
+            state.snapshot_creation_reason(&target, truncated_index),
             Some(SnapshotReason::StateReset)
         );
-    }
-
-    #[test]
-    fn test_flush_waits_for_peer_processing_after_releasing_store_slot() {
-        let mut exporter = exporter();
-        let target = target(301, 501, 17, 11);
-        exporter.seed(&target, 10, &[entry(11, 7, b"committed")]);
-        let cancellation = CancellationToken::new();
-        let _publication_guard = cancellation.clone().drop_guard();
-        let (completion, mut completed) = oneshot::channel();
-        exporter.runner.run(Task {
-            regions: vec![target],
-            cancellation,
-            flushes: vec![completion],
-        });
-
-        // Store scheduling can continue while the publication update is queued.
-        assert!(matches!(
-            exporter.store.recv_timeout(Duration::from_secs(3)).unwrap(),
-            StoreMsg::RaftLogExportPublished
-        ));
-        let (_, message) = exporter.peers.try_recv().unwrap();
-        let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupState { processed, .. }) =
-            *message
-        else {
-            panic!("expected publication update")
-        };
-        assert!(completed.try_recv().unwrap().is_none());
-        processed.unwrap().send(()).unwrap();
-        let results = futures::executor::block_on(completed).unwrap();
-        assert_eq!(results[&301], Ok(()));
     }
 
     #[test]

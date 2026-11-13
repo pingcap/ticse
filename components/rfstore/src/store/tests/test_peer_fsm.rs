@@ -89,7 +89,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     ctx.global
         .backup_policy
         .update([(1, Some(Duration::from_secs(300)))]);
-    let state = rfenginepb::RegionState {
+    let state = exporting::RegionState::from(rfenginepb::RegionState {
         epoch_version: region.get_region_epoch().version,
         exported_index: fsm.peer.get_store().commit_index(),
         initial_snapshot: Some(exporting::new_initial_snapshot(
@@ -98,8 +98,8 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         ))
         .into(),
         ..Default::default()
-    };
-    exporting::write_region_state(ctx.persist.unclassified_writes(), 103, &region, &state);
+    });
+    state.write(ctx.persist.unclassified_writes(), 103, &region);
     ctx.global
         .engines
         .raft
@@ -115,13 +115,11 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         vec![PeerMsg::CasualMessage(
             CasualMessage::PrepareRaftLogBackup {
                 requested: exporting::BackupRegion::from_region(&region),
-                force_generate_initial_snapshot: false,
                 preparation,
             },
         )],
     );
     fsm.export.prepare_publication(&mut fsm.peer, &mut ctx);
-    ctx.export_batch.notify();
     assert!(prepared.try_recv().unwrap().is_none());
     assert!(fsm.peer.has_pending_reads());
     peer_rx.try_recv().unwrap_err();
@@ -146,16 +144,13 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     fsm.peer.raft_group.step(response).unwrap();
     fsm.handle_raft_ready(&mut ctx, None);
     let (_, message) = peer_rx.try_recv().unwrap();
-    let PeerMsg::CasualMessage(CasualMessage::RaftLogBackupReadReady { ref target, .. }) = *message
+    let PeerMsg::CasualMessage(CasualMessage::RaftLogBackupReadReady { index, .. }) = *message
     else {
         panic!("expected confirmed backup read")
     };
-    assert!(target.index >= state.exported_index);
+    assert!(index >= state.exported_index);
     handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
     fsm.export.prepare_publication(&mut fsm.peer, &mut ctx);
-    assert!(prepared.try_recv().unwrap().is_none());
-    ctx.global.engines.raft.apply(&ctx.persist);
-    ctx.export_batch.notify();
     prepared.try_recv().unwrap().unwrap().unwrap();
 
     // The confirmed quorum renews the lease, so the next admission is local.
@@ -166,7 +161,6 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         vec![PeerMsg::CasualMessage(
             CasualMessage::PrepareRaftLogBackup {
                 requested: exporting::BackupRegion::from_region(&region),
-                force_generate_initial_snapshot: false,
                 preparation,
             },
         )],
@@ -186,7 +180,7 @@ fn test_follower_drops_publication_but_installs_committed_region_state() {
     let region = crate::store::raft_log_backup::testing::state::export_region(1, 211, 103);
     let (mut fsm, mut ctx, _dir) = new_test_peer_env(&region, None);
     fsm.peer.raft_group.raft.state = Follower;
-    let state = rfenginepb::RegionState {
+    let state = exporting::RegionState::from(rfenginepb::RegionState {
         epoch_version: region.get_region_epoch().version,
         exported_index: fsm.peer.get_store().commit_index(),
         initial_snapshot: Some(exporting::new_initial_snapshot(
@@ -195,8 +189,7 @@ fn test_follower_drops_publication_but_installs_committed_region_state() {
         ))
         .into(),
         ..Default::default()
-    };
-    let (processed, mut processing) = futures::channel::oneshot::channel();
+    });
     let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
     handle_peer_msgs(
         &mut fsm,
@@ -204,14 +197,12 @@ fn test_follower_drops_publication_but_installs_committed_region_state() {
         vec![PeerMsg::CasualMessage(
             CasualMessage::ProposeRaftLogBackupState {
                 peer_id: 103,
-                update: state.clone(),
-                processed: Some(processed),
+                update: state.clone().into(),
             },
         )],
     );
-    processing.try_recv().unwrap_err();
     assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
-    assert!(exporting::current_region_state(&ctx, 103).is_none());
+    assert!(exporting::RegionState::current(&ctx, 103).is_none());
 
     // A leader proposes the complete state through the normal command path.
     fsm.peer.raft_group.raft.state = Leader;
@@ -219,24 +210,19 @@ fn test_follower_drops_publication_but_installs_committed_region_state() {
     ctx.global
         .backup_policy
         .update([(1, Some(Duration::from_secs(300)))]);
-    let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
-    let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
-    ctx.global.router = RaftRouter::new(peer_tx, store_tx);
-    let (processed, mut processing) = futures::channel::oneshot::channel();
     handle_peer_msgs(
         &mut fsm,
         &mut ctx,
         vec![PeerMsg::CasualMessage(
             CasualMessage::ProposeRaftLogBackupState {
                 peer_id: 103,
-                update: state.clone(),
-                processed: Some(processed),
+                update: state.clone().into(),
             },
         )],
     );
     let mut entry = fsm.peer.raft_group.ready().take_entries().pop().unwrap();
     assert!(entry.index > state.exported_index);
-    assert!(exporting::current_region_state(&ctx, 103).is_none());
+    assert!(exporting::RegionState::current(&ctx, 103).is_none());
 
     // A command that commits after leadership loss still installs coverage,
     // even if the local policy has since been disabled.
@@ -246,31 +232,17 @@ fn test_follower_drops_publication_but_installs_committed_region_state() {
     fsm.peer
         .handle_raft_committed_entries(&mut ctx, vec![entry.clone()], None);
     assert!(
-        exporting::load_ready_region_state(&ctx.global.engines.raft, 103, state.exported_index)
+        exporting::RegionState::load_ready(&ctx.global.engines.raft, 103, state.exported_index)
             .is_none()
     );
-    assert_eq!(exporting::current_region_state(&ctx, 103).unwrap(), state);
-    let ApplyMsg::Apply { mut apply, .. } = ctx.apply_msgs.msgs.pop().unwrap() else {
-        panic!("expected command apply")
-    };
-    apply
-        .cbs
-        .pop()
-        .unwrap()
-        .cb
-        .invoke_with_response(Default::default());
-    let (_, message) = peer_rx.try_recv().unwrap();
-    handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
-    assert!(processing.try_recv().unwrap().is_none());
+    assert_eq!(exporting::RegionState::current(&ctx, 103).unwrap(), state);
     ctx.global
         .engines
         .raft
         .write(std::mem::take(ctx.persist.unclassified_writes()))
         .unwrap();
-    ctx.export_batch.notify();
-    assert_eq!(processing.try_recv().unwrap(), Some(()));
     assert_eq!(
-        exporting::load_ready_region_state(&ctx.global.engines.raft, 103, state.exported_index)
+        exporting::RegionState::load_ready(&ctx.global.engines.raft, 103, state.exported_index)
             .unwrap(),
         state
     );

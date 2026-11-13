@@ -1579,7 +1579,7 @@ pub(crate) struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist: PersistBatch,
-    pub(crate) export_batch: exporting::Batch,
+    pub(crate) export_batch: exporting::Longing,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
@@ -1772,7 +1772,7 @@ pub(crate) struct StoreFsm {
     pub(crate) tick_millis: u64,
     last_unreachable_report: HashMap<u64, Instant>,
     pub(crate) stopped: bool,
-    pub(crate) export_requests: exporting::PublicationRequests,
+    pub(crate) export_requests: exporting::RegenerateSnapshotGauge,
     export_flushes: Vec<futures::channel::oneshot::Sender<Arc<exporting::FlushResults>>>,
     export_target_size: usize,
     export_publication: Option<DropGuard>,
@@ -3465,7 +3465,7 @@ impl<'a> StoreMsgHandler<'a> {
             // data too.
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
         }
-        peer_fsm.destroy_export(&mut self.ctx.raft_ctx);
+        peer_fsm.destroy_export();
         if let Some(edge) = recovery_dependency {
             self.ctx
                 .defer_remove_dependent(DependencyRelease::new(edge, "peer_destroy"));

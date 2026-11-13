@@ -2424,8 +2424,11 @@ impl Peer {
             export.schedule();
         }
         self.handle_raft_committed_entries(ctx, committed_entries, new_role);
-        ctx.export_batch.requests.bytes =
-            ctx.export_batch.requests.bytes.saturating_add(export_bytes);
+        ctx.export_batch.snapshot_gauge.bytes = ctx
+            .export_batch
+            .snapshot_gauge
+            .bytes
+            .saturating_add(export_bytes);
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2859,7 +2862,11 @@ impl PreprocessRef<'_> {
                     let state = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
                         .get_region_state()
                         .expect("valid export state command");
-                    ctx.update_region_state(self.peer_id(), self.get_preprocessed_region(), state);
+                    ctx.update_region_state(
+                        self.peer_id(),
+                        self.get_preprocessed_region(),
+                        state.into(),
+                    );
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if barrier_reason.is_some() {
                         ctx.writes.require_barrier(BarrierReason::TxnFile);
@@ -3762,7 +3769,7 @@ impl Peer {
         if self.pending_truncate.is_none() {
             return;
         }
-        let state = exporting::current_region_state(ctx, self.peer_id());
+        let state = exporting::RegionState::current(ctx, self.peer_id());
         let export_index = self.export_fence(&ctx.global.backup_policy, state.as_ref());
         self.truncate_raft_log_to(ctx, applied_index.min(export_index), state.as_ref());
     }
@@ -3771,7 +3778,7 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         max_truncate_index: u64,
-        region_state: Option<&rfenginepb::RegionState>,
+        region_state: Option<&exporting::RegionState>,
     ) {
         if self.pending_truncate.is_none() {
             return;
@@ -3794,11 +3801,10 @@ impl Peer {
 
         ctx.persist.require_barrier(BarrierReason::LogTruncate);
         if let Some(state) = region_state {
-            exporting::write_region_state(
+            state.write(
                 ctx.persist.unclassified_writes(),
                 self.peer_id(),
                 self.region(),
-                state,
             );
         }
         self.mut_store()

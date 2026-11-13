@@ -565,8 +565,11 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   cross the existing main/aux result boundary to StoreFsm.
 - Store-wide batching amortizes publication across Regions. A backup flush waits
   for all local preparations so per-Peer scheduling cannot fragment its
-  publication. Preparation ends at preprocessed visibility; the caller retains
-  targets, checks coverage, and returns final errors. The traffic budget measures
+  publication. Preparation replies when preprocessing reaches the confirmed
+  index, or as soon as a failure is known. Store captures publication only after
+  the source batches are visible at the main/aux boundary, so preparation needs
+  no separate post-write notification queue. Prepared Regions share one flush,
+  whose uploaded archive states supply the response. The traffic budget measures
   new preprocessed commits except export-state commands, avoiding publication
   feedback from its own metadata; historical tails exposed by enable, restart,
   or leader change join the next publication.
@@ -602,10 +605,10 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   segment ID and zero-based entry ordinal, independently of Region identity or
   the snapshot's Raft index. Publication completion releases the Store slot
   independently of Peer installation, including when preparation or upload fails.
-  Each publication collects Peer batch acknowledgments, including automatic exports.
-  Store cancellation ends preparation and uploads; worker shutdown also ends
-  pending Peer acknowledgments. Slot release preserves those acknowledgments.
-  Each publication makes one upload attempt; failed flushes return to the caller.
+  Requests complete from the uploaded archive states independently of background
+  Peer installation. Store cancellation and worker shutdown end preparation and
+  uploads. Each publication makes one upload attempt; failed flushes return to
+  the caller.
 - Every proposed export state is complete and independently recoverable from
   already published objects. Only leaders start publication or propose its
   result; a result received after leadership loss is abandoned. A committed
@@ -619,18 +622,17 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata
   changes; advancing it beyond persisted data must not skip ordinary replay writes.
-- Backup admission reuses the normal leader lease/ReadIndex path to capture a
-  fixed target. Any complete state covering that target satisfies the request;
-  the state read itself requires no additional quorum round. Forced snapshot
-  requests also constrain the baseline index. Preparation rechecks peer and
-  range identity after the read completes. Leadership loss may fail an uncovered
-  request, which the caller retries.
-- Preparation and publication acknowledgments follow batch visibility. Apply
-  callbacks can precede rfengine batch application, so successful command
-  callbacks return to the Peer before acknowledgment. Final coverage checks
-  remain on the request future and can succeed despite a failed publication.
-  Log GC persists progress together with truncation. Offline replay treats
-  export-state commands as no-ops, preserving their indexes and terms.
+- Backup admission reuses the normal leader lease/ReadIndex path and waits for
+  preprocessing to cover the confirmed index. This wait
+  stays inside the Peer. Publication freezes the current preprocessed Region
+  and metadata after preparation, and owns force-refresh decisions. The caller
+  rejects another range version's publication and reports per-Region preparation
+  or publication failures.
+- Archive states become usable after their data and segment metadata objects
+  have been uploaded. Replicating that progress continues in the background to
+  support future exports and the log GC fence. Log GC persists progress together
+  with truncation. Offline replay treats export-state commands as no-ops,
+  preserving their indexes and terms.
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.

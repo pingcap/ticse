@@ -413,7 +413,7 @@ impl RaftWorker {
             persist_states(&mut self.ctx, &self.io_sender);
             self.store_fsm
                 .export_requests
-                .extend(mem::take(&mut self.ctx.export_batch.requests));
+                .extend(mem::take(&mut self.ctx.export_batch.snapshot_gauge));
             if !self.sent_aux_task.iter().any(|sent| *sent) {
                 self.store_fsm.publish_export(&self.ctx);
             }
@@ -897,7 +897,7 @@ fn maybe_send_apply(
 
 struct RaftAuxResult {
     peer_tick_schedule_updates: Vec<PeerTickScheduleUpdate>,
-    export_requests: exporting::PublicationRequests,
+    export_requests: exporting::RegenerateSnapshotGauge,
 }
 
 pub(crate) struct RaftAuxWorker {
@@ -959,7 +959,7 @@ impl RaftAuxWorker {
             self.result_tx
                 .send(RaftAuxResult {
                     peer_tick_schedule_updates: mem::take(&mut self.ctx.peer_tick_schedule_updates),
-                    export_requests: mem::take(&mut self.ctx.export_batch.requests),
+                    export_requests: mem::take(&mut self.ctx.export_batch.snapshot_gauge),
                 })
                 .unwrap();
             batch_end(&mut self.ctx, process_start.saturating_elapsed());
@@ -986,7 +986,6 @@ struct PersistUnit {
 
 fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
     if !ctx.persist.has_work() {
-        ctx.export_batch.notify();
         return;
     }
     let batch = mem::take(&mut ctx.persist);
@@ -995,7 +994,6 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     io_sender
         .send(Some(IoWorkerTask::PersistUnits(units)))
         .unwrap();
-    ctx.export_batch.notify();
 }
 
 /// Consume all writes and notifications together. A producer cannot recover a

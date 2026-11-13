@@ -837,7 +837,7 @@ impl ServerCluster {
                     .is_some_and(|shard| exporting::is_export_enabled(&shard.range, backup_policy))
                 {
                     let export_fence =
-                        exporting::load_ready_region_state(&raft, peer_id, truncated_idx)
+                        exporting::RegionState::load_ready(&raft, peer_id, truncated_idx)
                             .map_or(truncated_idx, |state| state.exported_index);
                     stats
                         .regions

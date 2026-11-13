@@ -233,8 +233,8 @@ impl ApplyMsg {
 
 pub enum StoreMsg {
     Tick,
-    /// Publishes local Regions and returns publication results after Peer
-    /// updates become visible. The caller retains its backup targets.
+    /// Publishes local Regions and returns their complete archive states
+    /// after the objects have been uploaded.
     FlushRaftLogBackup {
         regions: Vec<u64>,
         force_generate_initial_snapshot: bool,
@@ -791,25 +791,17 @@ pub enum CasualMessage {
     },
     PrepareRaftLogBackup {
         requested: exporting::BackupRegion,
-        force_generate_initial_snapshot: bool,
-        preparation: oneshot::Sender<crate::Result<exporting::BackupTarget>>,
+        preparation: oneshot::Sender<crate::Result<()>>,
     },
     RaftLogBackupReadReady {
-        target: exporting::BackupTarget,
-        preparation: oneshot::Sender<crate::Result<exporting::BackupTarget>>,
-    },
-    /// Returns a successful command callback to the Raft batch visibility
-    /// boundary.
-    RaftLogBackupStateApplied {
         peer_id: u64,
-        processed: oneshot::Sender<()>,
+        requested: exporting::BackupRegion,
+        index: u64,
+        preparation: oneshot::Sender<crate::Result<()>>,
     },
     ProposeRaftLogBackupState {
         peer_id: u64,
         update: rfenginepb::RegionState,
-        /// Acknowledges processing after batch visibility for an explicit
-        /// flush.
-        processed: Option<oneshot::Sender<()>>,
     },
 }
 
@@ -883,11 +875,8 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::PrepareRaftLogBackup { requested, .. } => {
                 write!(fmt, "prepare raft-log backup for {}", requested.region_id)
             }
-            CasualMessage::RaftLogBackupReadReady { target, .. } => {
-                write!(fmt, "backup read ready for {}", target.region.id)
-            }
-            CasualMessage::RaftLogBackupStateApplied { peer_id, .. } => {
-                write!(fmt, "backup state applied for {peer_id}")
+            CasualMessage::RaftLogBackupReadReady { requested, .. } => {
+                write!(fmt, "backup read ready for {}", requested.region_id)
             }
             CasualMessage::ProposeRaftLogBackupState { peer_id, .. } => {
                 write!(fmt, "update raft log export state for peer {peer_id}")

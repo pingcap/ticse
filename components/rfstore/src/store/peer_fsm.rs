@@ -914,7 +914,6 @@ impl<'a> PeerMsgHandler<'a> {
             // module. Use RaftLogBackup naming consistently; RaftLogExport is legacy.
             CasualMessage::PrepareRaftLogBackup {
                 requested,
-                force_generate_initial_snapshot,
                 preparation,
             } => {
                 if !self.fsm.peer.is_leader() {
@@ -922,42 +921,22 @@ impl<'a> PeerMsgHandler<'a> {
                         self.region_id(),
                         self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
                     );
-                    self.ctx
-                        .export_batch
-                        .complete_preparation(preparation, Err(error));
+                    let _ = preparation.send(Err(error));
                     return;
                 }
                 let region = self.fsm.peer.get_preprocessed_region().clone();
                 if !requested.matches(&region) {
-                    self.ctx.export_batch.complete_preparation(
-                        preparation,
-                        Err(Error::EpochNotMatch(
-                            format!("requested {requested:?}"),
-                            vec![region],
-                        )),
-                    );
+                    let _ = preparation.send(Err(Error::EpochNotMatch(
+                        format!("requested {requested:?}"),
+                        vec![region],
+                    )));
                     return;
                 }
                 let region_id = region.id;
-                let mut target = exporting::BackupTarget {
-                    region,
-                    peer_id: self.fsm.peer_id(),
-                    index: 0,
-                    snapshot_index: if force_generate_initial_snapshot {
-                        self.fsm
-                            .peer
-                            .get_store()
-                            .shard_meta
-                            .as_ref()
-                            .unwrap()
-                            .data_sequence
-                    } else {
-                        0
-                    },
-                };
+                let peer_id = self.fsm.peer_id();
                 let request = new_read_index_request(
                     region_id,
-                    target.region.get_region_epoch().clone(),
+                    region.get_region_epoch().clone(),
                     self.fsm.peer.peer.clone(),
                 );
                 let router = self.ctx.global.router.clone();
@@ -969,18 +948,20 @@ impl<'a> PeerMsgHandler<'a> {
                             let error = response.response.mut_header().take_error();
                             let _ = preparation.send(Err(Error::ExportNotReady {
                                 region_id,
-                                peer_id: target.peer_id,
+                                peer_id,
                                 message: format!("backup read failed: {error:?}"),
                             }));
                             return;
                         }
-                        target.index = response.response.get_responses()[0]
+                        let index = response.response.get_responses()[0]
                             .get_read_index()
                             .read_index;
                         router.send_casual_msg(
                             region_id,
                             CasualMessage::RaftLogBackupReadReady {
-                                target,
+                                peer_id,
+                                requested,
+                                index,
                                 preparation,
                             },
                         );
@@ -989,18 +970,20 @@ impl<'a> PeerMsgHandler<'a> {
                 );
             }
             CasualMessage::RaftLogBackupReadReady {
-                target,
+                peer_id,
+                requested,
+                index,
                 preparation,
             } => {
-                self.fsm
-                    .export
-                    .prepare_backup(&self.fsm.peer, self.ctx, target, preparation);
+                self.fsm.export.prepare_backup(
+                    &self.fsm.peer,
+                    peer_id,
+                    requested,
+                    index,
+                    preparation,
+                );
             }
-            CasualMessage::ProposeRaftLogBackupState {
-                peer_id,
-                update,
-                processed,
-            } => {
+            CasualMessage::ProposeRaftLogBackupState { peer_id, update } => {
                 if peer_id != self.fsm.peer_id()
                     || !self.fsm.peer.is_leader()
                     || !self.fsm.peer.export_enabled(&self.ctx.global.backup_policy)
@@ -1027,26 +1010,7 @@ impl<'a> PeerMsgHandler<'a> {
                 );
                 request.mut_header().set_peer(self.fsm.peer.peer.clone());
                 request.set_custom_request(builder.build());
-                let callback = processed.map_or(Callback::None, |processed| {
-                    let router = self.ctx.global.router.clone();
-                    let region_id = self.region_id();
-                    Callback::write(Box::new(move |response| {
-                        if response.response.get_header().has_error() {
-                            return;
-                        }
-                        // Apply may finish before preprocessing's raft_wb becomes visible.
-                        router.send_casual_msg(
-                            region_id,
-                            CasualMessage::RaftLogBackupStateApplied { peer_id, processed },
-                        );
-                    }))
-                });
-                self.propose_raft_command(request, TraceContext::default(), callback, None);
-            }
-            CasualMessage::RaftLogBackupStateApplied { peer_id, processed } => {
-                if peer_id == self.fsm.peer_id() {
-                    self.ctx.export_batch.processed.push(processed);
-                }
+                self.propose_raft_command(request, TraceContext::default(), Callback::None, None);
             }
         }
     }
@@ -3878,7 +3842,7 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
         let truncated_idx = self.peer.get_store().truncated_index();
-        let region_state = exporting::current_region_state(self.ctx, peer_id);
+        let region_state = exporting::RegionState::current(self.ctx, peer_id);
         let export_fence = self
             .peer
             .export_fence(&self.ctx.global.backup_policy, region_state.as_ref());
@@ -3950,11 +3914,10 @@ impl<'a> PeerMsgHandler<'a> {
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             if let Some(state) = &region_state {
-                exporting::write_region_state(
+                state.write(
                     self.ctx.persist.unclassified_writes(),
                     peer_id,
                     self.fsm.peer.region(),
-                    state,
                 );
             }
             // mem::take and mem::replace is a workaround for borrow checker.

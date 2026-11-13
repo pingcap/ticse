@@ -2,13 +2,12 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use futures::channel::oneshot;
-use rfenginepb::RegionState;
 
 use crate::{
     Result,
     store::{
         PeerFsm, RaftContext,
-        raft_log_backup::exporting::{BackupRegion, BackupTarget},
+        raft_log_backup::exporting::{BackupRegion, RegionState},
     },
 };
 
@@ -22,14 +21,12 @@ pub fn assert_state(mut actual: RegionState, mut expected: RegionState) {
     assert_eq!(actual, expected);
 }
 
-/// Reads a reply after its Raft batch has become visible.
-pub fn receive_preparation(
-    mut reply: oneshot::Receiver<Result<BackupTarget>>,
-) -> Result<BackupTarget> {
+/// Reads a preparation reply that must already be available.
+pub fn receive_preparation(mut reply: oneshot::Receiver<Result<()>>) -> Result<()> {
     reply
         .try_recv()
         .unwrap()
-        .expect("batch must send preparation synchronously")
+        .expect("preparation must have completed synchronously")
 }
 
 /// An enabled export Peer backed by the repository's normal peer harness.
@@ -41,34 +38,14 @@ pub struct ExportPeer {
 }
 
 impl ExportPeer {
-    /// Requests a backup boundary from the fixture Peer.
-    pub fn prepare(
-        &mut self,
-        requested: BackupRegion,
-        force: bool,
-    ) -> oneshot::Receiver<Result<BackupTarget>> {
+    /// Requests preparation at the fixture Peer's committed index.
+    pub fn prepare(&mut self, requested: BackupRegion) -> oneshot::Receiver<Result<()>> {
         let (sender, receiver) = oneshot::channel();
-        let mut region = self.peer.peer.get_preprocessed_region().clone();
-        region.mut_region_epoch().version = requested.epoch_version;
-        let target = BackupTarget {
-            region,
-            peer_id: self.peer.peer_id(),
-            index: self.peer.peer.get_store().commit_index(),
-            snapshot_index: if force {
-                self.peer
-                    .peer
-                    .get_store()
-                    .shard_meta
-                    .as_ref()
-                    .unwrap()
-                    .data_sequence
-            } else {
-                0
-            },
-        };
+        let peer_id = self.peer.peer_id();
+        let index = self.peer.peer.get_store().commit_index();
         self.peer
             .export
-            .prepare_backup(&self.peer.peer, &mut self.ctx, target, sender);
+            .prepare_backup(&self.peer.peer, peer_id, requested, index, sender);
         receiver
     }
 
@@ -79,7 +56,7 @@ impl ExportPeer {
             .prepare_publication(&mut self.peer.peer, &mut self.ctx);
     }
 
-    /// Makes the current Raft batch durable before releasing its replies.
+    /// Makes the current Raft batch durable.
     pub fn persist_batch(&mut self) {
         if !self.ctx.persist.is_empty() {
             self.ctx
@@ -89,7 +66,6 @@ impl ExportPeer {
                 .write(std::mem::take(self.ctx.persist.unclassified_writes()))
                 .unwrap();
         }
-        self.ctx.export_batch.notify();
     }
 }
 

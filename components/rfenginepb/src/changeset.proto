@@ -182,7 +182,6 @@ message RaftLogSegmentRef {
 
 message RaftLogSegmentMeta {
     uint32 version = 1;
-    reserved 2;
     uint32 checksum = 4;
     // Writer cluster/store IDs are for debugging and future use only.
     // Readers must not validate these IDs.
@@ -208,7 +207,6 @@ message RaftLogBackupResponse {
 
 message RegionMetaResult {
     uint64 region_id = 1;
-    reserved 3, 4;
     oneof result {
         RegionMeta region_meta = 2;
         // Serialized errorpb.Error, interpreted by the requesting operation.
