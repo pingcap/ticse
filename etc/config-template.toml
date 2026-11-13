@@ -522,6 +522,12 @@
 # report-store-size-with-keyspace-name = false
 
 [kvengine]
+## Startup cache replay workers; restart required. 0 selects one per eight
+## available CPU cores (rounded up), with a minimum of 1 and maximum of 4.
+## Explicit positive values override this default. Workers share the total
+## 32 MiB/s read rate and 64 MiB transient-memory limit.
+# cache-warmup-concurrency = 0
+
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true

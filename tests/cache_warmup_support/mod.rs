@@ -17,6 +17,7 @@ use std::time::Duration;
 use api_version::ApiV2;
 use kvengine::cache_warmup::CacheWarmupManifest;
 use test_cloud_server::{MajorCompactionTarget, ServerCluster, must_wait};
+use tikv_util::config::ReadableSize;
 
 pub fn key(i: usize) -> Vec<u8> {
     let mut key = ApiV2::get_keyspace_prefix_by_id(42);
@@ -24,9 +25,16 @@ pub fn key(i: usize) -> Vec<u8> {
     key
 }
 
-pub fn setup(nodes: Vec<u16>) -> (ServerCluster, u16, u64, CacheWarmupManifest) {
+pub fn setup(
+    nodes: Vec<u16>,
+    concurrency: usize,
+) -> (ServerCluster, u16, u64, CacheWarmupManifest) {
     let replica_count = nodes.len();
-    let cluster = ServerCluster::new(nodes, |_, _| {});
+    let cluster = ServerCluster::new(nodes, |_, conf| {
+        conf.kvengine.cache_warmup_concurrency = concurrency;
+        conf.rocksdb.writecf.block_size = ReadableSize(512);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize(512);
+    });
     let mut client = cluster.new_client();
     client.split_keyspace(42);
     client.put_kv(0..64, key, |_| vec![42; 1024]);

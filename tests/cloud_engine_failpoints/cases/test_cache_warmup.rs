@@ -13,7 +13,11 @@
 // limitations under the License.
 
 use std::{
-    sync::{Arc, Barrier, mpsc},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -26,7 +30,7 @@ mod support;
 
 #[test]
 fn test_cache_warmup_startup_timeout_allows_leader_return_during_blocked_read() {
-    let (mut cluster, node, region, _) = support::setup(alloc_node_id_vec(3));
+    let (mut cluster, node, region, _) = support::setup(alloc_node_id_vec(3), 1);
     let target = cluster.leader_of_region(region).unwrap();
     let source = cluster.get_other_peer(region).unwrap();
     cluster.transfer_leader(region, source.clone());
@@ -71,6 +75,39 @@ fn test_cache_warmup_startup_timeout_allows_leader_return_during_blocked_read() 
     cluster.stop_node(node);
     assert!(stopped.elapsed() < Duration::from_secs(5));
     release.wait();
+    drop(guard);
+    cluster.stop();
+}
+
+#[test]
+fn test_cache_warmup_other_worker_progresses_during_blocked_read() {
+    let (mut cluster, node, _, manifest) = support::setup(alloc_node_id_vec(1), 2);
+    assert!(manifest.capture.selected_filters > 1);
+    cluster.stop_node(node);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let blocked = AtomicBool::new(false);
+    let guard = FailpointGuard::new().cfg_callback("cache_warmup_before_read", move || {
+        if !blocked.swap(true, Ordering::SeqCst) {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+    });
+    cluster.start_node(node, |_, _| {});
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let engine = cluster.get_kvengine(node);
+    // Inspect the cache without issuing foreground reads that could fill it.
+    must_wait(
+        || engine.capture_cache_warmup().capture.selected_blocks > 0,
+        5,
+        || "other SSTs did not warm while one worker was blocked".to_owned(),
+    );
+    release_tx.send(()).unwrap();
     drop(guard);
     cluster.stop();
 }

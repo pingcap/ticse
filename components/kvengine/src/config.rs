@@ -281,6 +281,11 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
+    /// Startup cache replay workers. Zero selects one per eight CPU cores
+    /// (rounded up), between one and four. Changes require a restart.
+    #[online_config(skip)]
+    pub cache_warmup_concurrency: usize,
+
     /// Support multiple disks. files will be distributed to different dirs by
     /// hash.
     #[online_config(skip)]
@@ -357,6 +362,7 @@ impl Default for Config {
             columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
+            cache_warmup_concurrency: 0,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
             meta_pack: MetaPackConfig::default(),

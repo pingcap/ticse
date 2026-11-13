@@ -19,7 +19,7 @@ mod support;
 
 #[test]
 fn test_cache_warmup_restart_and_automatic_leader_return() {
-    let (mut cluster, node, region, manifest) = support::setup(alloc_node_id_vec(3));
+    let (mut cluster, node, region, manifest) = support::setup(alloc_node_id_vec(3), 2);
     let target = cluster.leader_of_region(region).unwrap();
     let source = cluster.get_other_peer(region).unwrap();
     let path = cluster.get_kvengine(node).opts.local_dirs[0].join("cache-warmup.json");

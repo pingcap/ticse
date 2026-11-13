@@ -27,7 +27,10 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use tikv_util::sys::thread::StdThreadBuildWrapper;
+use tikv_util::{
+    memory::{MemoryLimiter, MemoryLimiterGuard},
+    sys::{SysQuota, thread::StdThreadBuildWrapper},
+};
 
 use crate::{
     Engine, WRITE_CF,
@@ -360,7 +363,7 @@ impl Engine {
         manifest
     }
 
-    // Runs only on the one startup worker; admission observes its deadline
+    // Runs on the startup coordinator; admission observes its deadline
     // independently, without joining a blocked IO operation.
     fn replay_cache_warmup(
         &self,
@@ -381,7 +384,10 @@ impl Engine {
             started: state.started,
             timeout: state.timeout,
             report: state.report.clone(),
-            manifest_memory,
+            memory: MemoryLimiter::new((MAX_MEMORY_BYTES - manifest_memory) as u64, None),
+            scheduled_bytes: Mutex::new(0),
+            records: Vec::new(),
+            next: Mutex::new(0),
         };
         // Select live, local, decodable blocks that fit the actual cache,
         // including their index and filter dependencies. No IO or key resolution here.
@@ -431,10 +437,44 @@ impl Engine {
             .iter()
             .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
             .fold(0, u64::saturating_add);
-        replay.run(&manifest);
+        let concurrency =
+            warmup_concurrency(self.cache_warmup_concurrency, SysQuota::cpu_cores_quota()).min(
+                manifest
+                    .records
+                    .chunk_by(|a, b| a.source == b.source)
+                    .count(),
+            );
+        replay.records = manifest.records;
+        let replay = Arc::new(replay);
+        let mut workers = Vec::new();
+        for worker in 1..concurrency {
+            let replay = replay.clone();
+            match thread::Builder::new()
+                .name(format!("cache-warmup-{worker}"))
+                .spawn_wrapper(move || replay.run())
+            {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    warn!("start cache warmup worker failed"; "error" => %err);
+                    break;
+                }
+            }
+        }
+        replay.run();
+        for worker in workers {
+            worker.join().unwrap();
+        }
         replay.report.lock().worker_running = false;
         let result = replay.report.lock().clone();
         Ok(result)
+    }
+}
+
+fn warmup_concurrency(configured: usize, cpu_quota: f64) -> usize {
+    if configured == 0 {
+        ((cpu_quota / 8.0).ceil() as usize).clamp(1, 4)
+    } else {
+        configured
     }
 }
 
@@ -450,7 +490,10 @@ struct Replay {
     started: Instant,
     timeout: Duration,
     report: Arc<Mutex<WarmupReport>>,
-    manifest_memory: usize,
+    memory: MemoryLimiter,
+    scheduled_bytes: Mutex<u64>,
+    records: Vec<Record>,
+    next: Mutex<usize>,
 }
 
 impl Replay {
@@ -476,23 +519,36 @@ impl Replay {
     }
 
     fn memory_fits(&self, bytes: usize) -> bool {
-        bytes <= MAX_MEMORY_BYTES.saturating_sub(self.manifest_memory)
+        bytes as u64 <= self.memory.capacity()
     }
 
-    fn read(&mut self, file: &dyn File, offset: u64, length: usize) -> table::Result<Bytes> {
+    fn reserve_memory(&self, bytes: usize) -> table::Result<MemoryLimiterGuard> {
+        if !self.memory_fits(bytes) {
+            return Err(invalid("warmup memory budget exhausted"));
+        }
+        while !self.stopped() {
+            if let Ok(guard) = self.memory.acquire(bytes as u64) {
+                return Ok(guard);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err(invalid("warmup cancelled"))
+    }
+
+    fn read(&self, file: &dyn File, offset: u64, length: usize) -> table::Result<Bytes> {
         if offset
             .checked_add(length as u64)
             .is_none_or(|end| end > file.size())
         {
             return Err(table::Error::InvalidFileSize);
         }
-        let mut report = self.report.lock();
-        // Pace before each operation, including the first, without refunding
-        // failed reads or duplicates. Sleep in cancellable short intervals.
-        let due = Duration::from_secs_f64(
-            (report.read_bytes + length as u64) as f64 / READ_BYTES_PER_SECOND as f64,
-        );
-        drop(report);
+        // Reserve a distinct slot in the shared rate budget before waiting.
+        // Cancelled or failed operations do not refund their slot.
+        let due = {
+            let mut scheduled = self.scheduled_bytes.lock();
+            *scheduled += length as u64;
+            Duration::from_secs_f64(*scheduled as f64 / READ_BYTES_PER_SECOND as f64)
+        };
         while !self.stopped()
             && (self.started.elapsed() < due
                 || tikv_util::sys::memory_usage_reaches_high_water(&mut 0))
@@ -502,7 +558,7 @@ impl Replay {
         if self.stopped() {
             return Err(invalid("warmup cancelled"));
         }
-        report = self.report.lock();
+        let mut report = self.report.lock();
         report.read_bytes += length as u64;
         report.read_operations += 1;
         drop(report);
@@ -535,11 +591,19 @@ impl Replay {
         self.engine.cache.peek_warmup(&key).is_some()
     }
 
-    fn run(&mut self, manifest: &CacheWarmupManifest) {
-        for records in manifest.records.chunk_by(|a, b| a.source == b.source) {
-            if self.stopped() {
-                break;
-            }
+    fn run(&self) {
+        while !self.stopped() {
+            let records = {
+                let mut next = self.next.lock();
+                let pending = &self.records[*next..];
+                let Some(first) = pending.first() else { break };
+                let count = pending
+                    .iter()
+                    .take_while(|r| r.source == first.source)
+                    .count();
+                *next += count;
+                &pending[..count]
+            };
             let source = &records[0].source;
             let Some(table) = self.resolve(source) else {
                 self.report.lock().stale_blocks += records.len() as u64;
@@ -592,32 +656,12 @@ impl Replay {
             if self.stopped() || records.iter().all(|r| r.position.is_none()) {
                 continue;
             }
-            let index_len = table.current_index_size() as usize;
-            if !self.memory_fits(index_len + size_of::<Index>()) {
-                self.report.lock().failed_blocks += records.len() as u64;
-                continue;
-            }
-            let index = self
-                .read(file.as_ref(), table.index_offset() as u64, index_len)
-                .and_then(|raw| table.warmup_decode_index(raw));
-            let index = match index {
-                Ok(index) => index,
-                Err(_) => {
-                    self.report.lock().failed_blocks += records.len() as u64;
-                    continue;
-                }
-            };
-            let (index_key, index_item) = table.warmup_index_item(index.clone());
-            // The decoded index is usable even if the cache cannot retain it.
-            self.publish(source, index_key, index_item);
-            for record in records.iter().filter(|r| r.position.is_some()) {
-                if self.stopped() {
-                    break;
-                }
-                let result = self.replay_block(&table, file.as_ref(), &index, record);
-                if result.is_err() {
-                    self.report.lock().failed_blocks += 1;
-                }
+            if self
+                .replay_data(&table, file.as_ref(), source, records)
+                .is_err()
+            {
+                self.report.lock().failed_blocks +=
+                    records.iter().filter(|r| r.position.is_some()).count() as u64;
             }
         }
         if self.started.elapsed() >= self.timeout {
@@ -625,19 +669,74 @@ impl Replay {
         }
     }
 
+    fn replay_data(
+        &self,
+        table: &SsTable,
+        file: &dyn File,
+        source: &Source,
+        records: &[Record],
+    ) -> table::Result<()> {
+        let index_len = table.current_index_size() as usize;
+        let index_bytes = index_len + size_of::<Index>();
+        let mut index_memory = self.reserve_memory(index_bytes)?;
+        let read_index = || {
+            self.read(file, table.index_offset() as u64, index_len)
+                .and_then(|raw| table.warmup_decode_index(raw))
+        };
+        let mut index = read_index()?;
+        let block_bytes = records
+            .iter()
+            .filter_map(|record| {
+                let position = record.position?;
+                let (_, _, length) = table.warmup_block_location(&index, position).ok()?;
+                let bytes = length
+                    .saturating_mul(2)
+                    .saturating_add(record.decoded_len)
+                    .saturating_add(32);
+                self.memory_fits(index_bytes.saturating_add(bytes))
+                    .then_some(bytes)
+            })
+            .max()
+            .unwrap_or(0);
+        // Reserve the largest block once for this table. If other workers hold
+        // the budget, release the index before waiting so they can finish.
+        let _block_memory = match self.memory.acquire(block_bytes as u64) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                drop(index);
+                drop(index_memory);
+                index_memory = self.reserve_memory(index_bytes + block_bytes)?;
+                index = read_index()?;
+                None
+            }
+        };
+        let (index_key, index_item) = table.warmup_index_item(index.clone());
+        self.publish(source, index_key, index_item);
+        for record in records.iter().filter(|r| r.position.is_some()) {
+            if self.stopped() {
+                break;
+            }
+            if self.replay_block(table, file, &index, record).is_err() {
+                self.report.lock().failed_blocks += 1;
+            }
+        }
+        drop(index);
+        drop(index_memory);
+        Ok(())
+    }
+
     fn replay_filter(
-        &mut self,
+        &self,
         table: &SsTable,
         file: &dyn File,
         source: &Source,
     ) -> table::Result<Option<usize>> {
         let (key, offset, length) = table.warmup_filter_location();
+        let _memory;
         let item = if let Some(item @ CacheItem::Filter(_)) = self.engine.cache.peek_warmup(&key) {
             item
         } else {
-            if !self.memory_fits(length + size_of::<xorf::BinaryFuse8>()) {
-                return Err(invalid("warmup filter exceeds memory limit"));
-            }
+            _memory = self.reserve_memory(length + size_of::<xorf::BinaryFuse8>())?;
             let raw = self.read(file, offset as u64, length)?;
             table.warmup_decode_filter(raw)?
         };
@@ -651,7 +750,7 @@ impl Replay {
     }
 
     fn replay_block(
-        &mut self,
+        &self,
         table: &SsTable,
         file: &dyn File,
         index: &Index,

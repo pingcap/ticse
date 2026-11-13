@@ -85,6 +85,68 @@ fn populate(table: &SsTable) {
 }
 
 #[test]
+fn test_warmup_concurrency_defaults_and_override() {
+    for (cores, expected) in [(0.5, 1), (8.0, 1), (8.5, 2), (16.0, 2), (64.0, 4)] {
+        assert_eq!(warmup_concurrency(0, cores), expected);
+    }
+    let config: crate::config::Config =
+        serde_json::from_str(r#"{"cache-warmup-concurrency":6}"#).unwrap();
+    assert_eq!(warmup_concurrency(config.cache_warmup_concurrency, 8.0), 6);
+}
+
+#[test]
+fn test_warmup_workers_share_memory_and_read_rate() {
+    use std::sync::mpsc;
+
+    let (engine, _) = new_test_engine();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("read-budget");
+    std::fs::write(&path, vec![0; 1 << 20]).unwrap();
+    let file = LocalFile::open(701, path).unwrap();
+    let replay = Replay {
+        engine: engine.clone(),
+        started: Instant::now(),
+        timeout: Duration::from_secs(5),
+        report: Arc::new(Mutex::new(WarmupReport::default())),
+        memory: MemoryLimiter::new(2 << 20, None),
+        scheduled_bytes: Mutex::new(0),
+        records: Vec::new(),
+        next: Mutex::new(0),
+    };
+    let held = replay.memory.acquire(2 << 20).unwrap();
+    let mut releases = Vec::new();
+    let (tx, rx) = mpsc::channel();
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            let tx = tx.clone();
+            let replay = &replay;
+            let (release_tx, release_rx) = mpsc::channel();
+            releases.push(release_tx);
+            let file = &file;
+            scope.spawn(move || {
+                let _memory = replay.reserve_memory(1 << 20).unwrap();
+                tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                replay.read(file, 0, 1 << 20).unwrap();
+            });
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        drop(held);
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        assert_eq!(replay.memory.used(), 2 << 20);
+        for release in releases {
+            release.send(()).unwrap();
+        }
+    });
+    assert_eq!(replay.memory.used(), 0);
+    assert_eq!(replay.report.lock().read_operations, 2);
+    assert_eq!(replay.report.lock().read_bytes, 2 << 20);
+    assert!(replay.started.elapsed() >= Duration::from_millis(62));
+}
+
+#[test]
 fn test_startup_warmup_requires_majority_or_deadline() {
     let report = Arc::new(Mutex::new(WarmupReport {
         worker_running: true,

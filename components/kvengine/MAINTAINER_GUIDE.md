@@ -1840,9 +1840,13 @@ Why:
   transfers wait for 90% of planned data-block/filter cache weight or five minutes;
   incomplete worker exit does not release admission. Raft replication/elections
   do not wait. Reads run outside cache initialization; foreground values/initializers
-  win. The deadline also covers reading the manifest. One startup worker may
-  remain blocked in IO independently of transfer admission. Abrupt exits
-  do not save a new manifest.
+  win. Startup-only `cache-warmup-concurrency` selects the worker count; zero
+  uses one per eight available CPU cores (rounded up), capped at four. Workers
+  take whole SSTs from a shared queue and share the 32 MiB/s rate and 64 MiB
+  transient-memory budget. Index reservations are released before waiting for
+  a larger table reservation, avoiding hold-and-wait between workers. The
+  deadline covers manifest loading and is independent of blocked worker IO.
+  Abrupt exits do not save a new manifest.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
