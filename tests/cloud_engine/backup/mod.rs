@@ -4,7 +4,6 @@
 use std::{
     cmp, fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use engine_traits::{CF_DEFAULT, CF_WRITE, CfName};
@@ -22,10 +21,10 @@ use kvproto::{
 use rand::Rng;
 use security::SecurityConfig;
 use tempfile::Builder;
-use test_cloud_server::{ServerClusterBuilder, client::ClusterClient};
+use test_cloud_server::{ServerClusterBuilder, client::ClusterClient, must_wait};
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
-use tikv_util::config::{ReadableDuration, ReadableSize};
+use tikv_util::config::ReadableSize;
 use txn_types::TimeStamp;
 
 use crate::alloc_node_id;
@@ -86,10 +85,10 @@ fn assert_same_files(mut files1: Vec<kvproto::brpb::File>, mut files2: Vec<kvpro
 #[test]
 fn test_backup_and_import() {
     let node_id = alloc_node_id();
+    // Keep the normal GC grace period: backup snapshots can still reference
+    // SSTs that compaction has removed from the current shard version.
     let update_conf = |_, conf: &mut TikvConfig| {
         conf.backup.sst_max_size = ReadableSize::kb(32);
-        conf.raft_store.local_file_gc_timeout = ReadableDuration::millis(500);
-        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(200);
     };
     let pd1 = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
     let mut cluster1 = ServerClusterBuilder::new(vec![node_id], update_conf)
@@ -125,6 +124,13 @@ fn test_backup_and_import() {
         |i| format!("t_key{:08}", i).into_bytes(),
         |i| format!("val{:04}", i).repeat(i % 32 + 1).into_bytes(),
     );
+
+    // Probe absent TiDB keys in both split regions before backup takes their
+    // snapshots. PD metadata and local shard creation alone do not ensure that
+    // the new peers can serve reads.
+    for key in [b"t_".as_slice(), b"t_key".as_slice()] {
+        assert!(client1.get_key_version(key, u64::MAX).unwrap().is_none());
+    }
 
     // Push down backup request.
     let backup_ts = client1.get_ts();
@@ -208,6 +214,16 @@ fn test_backup_and_import() {
     cluster2.wait_pd_region_count(2);
     cluster2.wait_region_replicated(&[], 1);
     cluster2.wait_region_replicated(b"t_key", 1);
+    // A newly created peer can still reject snapshots with StaleCommand until
+    // its leader is ready. Check reads in both regions at the backup timestamp.
+    for key in [b"t_".as_slice(), b"t_key".as_slice()] {
+        assert!(
+            client2
+                .get_key_version(key, backup_ts.into_inner())
+                .unwrap()
+                .is_none()
+        );
+    }
 
     // Backup file should have same contents.
     let resps2 = backup(
@@ -230,10 +246,19 @@ fn test_backup_and_import() {
     let mut switch_mode_req = SwitchModeRequest::default();
     switch_mode_req.set_mode(SwitchMode::Normal);
     import_sst_client.switch_mode(&switch_mode_req).unwrap();
-    std::thread::sleep(Duration::from_secs(2));
+    // Wait for normal-mode importer cleanup without shortening the GC grace
+    // period for files used by the preceding backup and restore operations.
     let importer = cluster2.get_sst_importer(node2_id);
-    let ssts = importer.list_ssts().unwrap();
-    assert!(ssts.is_empty());
+    must_wait(
+        || importer.list_ssts().unwrap().is_empty(),
+        60,
+        || {
+            format!(
+                "imported SSTs were not collected: {:?}",
+                importer.list_ssts()
+            )
+        },
+    );
     cluster2.stop();
 }
 
