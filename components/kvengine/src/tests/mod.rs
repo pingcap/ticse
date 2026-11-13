@@ -3594,15 +3594,17 @@ fn test_txn_file_extra_cf_ignores_side_data(
     // The short side-data key z sorts after the seek key a and before zz.
     let mut chunk_builder = TxnChunkBuilder::new(8001, 64, None, TXN_FILE_FORMAT_V2);
     for key in [b"a".as_slice(), b"zz".as_slice()] {
-        chunk_builder.add_entry(
-            InnerKey::from_inner_buf(key),
-            OP_PUT,
-            PessimisticAction::SkipCheck,
-            b"value",
-        );
+        chunk_builder
+            .add_entry(
+                InnerKey::from_inner_buf(key),
+                OP_PUT,
+                PessimisticAction::SkipCheck,
+                b"value",
+            )
+            .unwrap();
     }
     let mut chunk_bytes = vec![];
-    chunk_builder.finish(&mut chunk_bytes);
+    chunk_builder.finish(&mut chunk_bytes).unwrap();
     let chunk = TxnChunk::new(
         Arc::new(InMemFile::new(8001, chunk_bytes.into())),
         BlockCache::None,

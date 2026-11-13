@@ -1048,7 +1048,6 @@ extern crate serde_derive;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-#[serde(deny_unknown_fields)]
 pub struct CompactionStreamingConfig {
     /// Default true. `false` downloads every input whole. How far each read
     /// stream reads ahead is set per stream in `kvengine::open_inputs`.

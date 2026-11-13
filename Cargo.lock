@@ -6404,6 +6404,7 @@ name = "native_br"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "async-stream 0.2.0",
  "async-trait",
  "bstr",
  "byteorder",
@@ -11406,6 +11407,7 @@ dependencies = [
 name = "tikv_util"
 version = "0.1.0"
 dependencies = [
+ "arc-swap 1.7.1",
  "async-speed-limit",
  "backtrace",
  "byteorder",
