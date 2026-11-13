@@ -145,16 +145,15 @@ struct PrefetchBuffer {
     /// Where each file's segments sit in `segments`, so a read can binary
     /// search within its own file. File ids are not ordered across the list.
     file_ranges: HashMap<u64, Range<usize>>,
-    /// Fixed `read-ahead-segments + 1` slots, plus one for coprocessor reads.
-    /// Segment `i` lives in slot `i % window.len()`, so the resident
-    /// segment count stays constant regardless of file size.
+    /// Fixed `read-ahead-segments + 1` slots. Segment `i` lives in slot
+    /// `i % window.len()`, so the resident segment count stays constant
+    /// regardless of file size.
     window: Vec<Slot>,
     /// Index into `segments`; `None` until the first read picks the start.
     cursor: Option<usize>,
     ftype: FileType,
     segment_fetcher: SegmentFetcher,
     metrics: StreamingMetrics,
-    window_start: Option<usize>,
 }
 
 /// Empties a slot and undoes its share of the in-flight gauge; its segment, if
@@ -188,25 +187,7 @@ impl Drop for PrefetchBuffer {
 }
 
 impl PrefetchBuffer {
-    #[cfg(test)]
     fn new(
-        segments: Vec<FileSegmentIdent>,
-        file_ranges: HashMap<u64, Range<usize>>,
-        read_ahead_segments: usize,
-        ftype: FileType,
-        segment_fetcher: SegmentFetcher,
-    ) -> Self {
-        Self::new_with_metrics(
-            segments,
-            file_ranges,
-            read_ahead_segments,
-            ftype,
-            segment_fetcher,
-            StreamingMetrics::Compaction,
-        )
-    }
-
-    fn new_with_metrics(
         segments: Vec<FileSegmentIdent>,
         file_ranges: HashMap<u64, Range<usize>>,
         read_ahead_segments: usize,
@@ -214,12 +195,8 @@ impl PrefetchBuffer {
         segment_fetcher: SegmentFetcher,
         metrics: StreamingMetrics,
     ) -> Self {
-        let retain_previous = matches!(metrics, StreamingMetrics::Coprocessor(_));
-        let mut window = Vec::with_capacity(read_ahead_segments + 1 + usize::from(retain_previous));
-        window.resize_with(
-            read_ahead_segments + 1 + usize::from(retain_previous),
-            || Slot::Empty,
-        );
+        let mut window = Vec::with_capacity(read_ahead_segments + 1);
+        window.resize_with(read_ahead_segments + 1, || Slot::Empty);
         Self {
             segments,
             file_ranges,
@@ -228,7 +205,6 @@ impl PrefetchBuffer {
             ftype,
             segment_fetcher,
             metrics,
-            window_start: None,
         }
     }
 
@@ -279,8 +255,9 @@ impl PrefetchBuffer {
         Ok(range.start + pos)
     }
 
-    /// Reads `[off, off + len)` from one segment. Coprocessor reads may revisit
-    /// the retained previous segment; other backward reads are errors.
+    /// Reads `[off, off + len)` of `file_id` from one segment. The cursor only
+    /// moves forward; skipping over segments is normal and cheap, moving
+    /// backwards is an error.
     async fn read(&mut self, file_id: u64, off: u64, len: usize) -> Result<Bytes> {
         let target_index = self.segment_index_of(file_id, off)?;
         match self.cursor {
@@ -290,36 +267,26 @@ impl PrefetchBuffer {
                 // `ConcatIterator::seek` rewinds its target table first, so
                 // that read is the table's block 0.
                 self.cursor = Some(target_index);
-                let window_start = match self.metrics {
-                    StreamingMetrics::Compaction => target_index,
-                    StreamingMetrics::Coprocessor(_) => target_index.saturating_sub(1),
-                };
-                self.window_start = Some(window_start);
-                for index in window_start..window_start + self.window.len() {
-                    self.spawn_fetch(index);
+                for i in 0..self.window.len() {
+                    self.spawn_fetch(target_index + i);
                 }
             }
             Some(cursor_index) if target_index < cursor_index => {
-                if !matches!(self.metrics, StreamingMetrics::Coprocessor(_))
-                    || target_index < self.window_start.unwrap()
-                {
-                    match self.metrics {
-                        StreamingMetrics::Compaction => {
-                            ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
-                                .with_label_values(&[self.ftype.suffix()])
-                                .inc()
-                        }
-                        StreamingMetrics::Coprocessor(req_type) => {
-                            ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
-                                .with_label_values(&[req_type])
-                                .inc()
-                        }
+                match self.metrics {
+                    StreamingMetrics::Compaction => ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
+                        .with_label_values(&[self.ftype.suffix()])
+                        .inc(),
+                    StreamingMetrics::Coprocessor(req_type) => {
+                        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+                            .with_label_values(&[req_type])
+                            .inc()
                     }
-                    return Err(Error::CompactionStreaming(format!(
-                        "backward read on file {file_id}: offset {off} is in segment {:?} but the cursor is at {:?}",
-                        self.segments[target_index], self.segments[cursor_index]
-                    )));
                 }
+                return Err(Error::CompactionStreaming(format!(
+                    "backward read on file {file_id}: offset {off} is in segment {:?} \
+                     but the cursor is at {:?}",
+                    self.segments[target_index], self.segments[cursor_index]
+                )));
             }
             Some(cursor_index) => self.skip_forward(cursor_index, target_index),
         }
@@ -345,17 +312,12 @@ impl PrefetchBuffer {
         // soon as it is exhausted and the merge stops at its end key, so
         // the tail of a level is often never read.
         let window_len = self.window.len();
-        let old_start = self.window_start.unwrap();
-        let new_start = match self.metrics {
-            StreamingMetrics::Compaction => target_index,
-            StreamingMetrics::Coprocessor(_) => target_index.saturating_sub(1).max(old_start),
-        };
-        // Only [old_start, window_end) can be in the window. The segment
+        // Only [cursor_index, window_end) can be in the window. The segment
         // at `cursor_index` was read, so it is not waste, and segments
         // past `window_end` were never fetched.
-        let window_end = (old_start + window_len).min(self.segments.len());
-        let released_end = new_start.min(window_end);
-        for passed_index in old_start..released_end {
+        let window_end = (cursor_index + window_len).min(self.segments.len());
+        let released_end = target_index.min(window_end);
+        for passed_index in cursor_index..released_end {
             let slot = &mut self.window[passed_index % window_len];
             // Only a finished download is waste; one still waiting for a
             // permit fetched nothing.
@@ -373,15 +335,14 @@ impl PrefetchBuffer {
             }
             clear_slot(slot, self.metrics);
         }
-        // Top the window back up from `new_start`.
-        // Slots through `window_end` keep their segments, and
+        // Top the window back up to [target_index, target_index + window_len).
+        // Slots for [target_index, window_end) keep their segments, and
         // `spawn_fetch` no-ops past the end of the level, so a far skip
         // costs O(window) instead of one spawn-and-abort per passed segment.
-        for index in new_start.max(window_end)..new_start + window_len {
+        for index in target_index.max(window_end)..target_index + window_len {
             self.spawn_fetch(index);
         }
         self.cursor = Some(target_index);
-        self.window_start = Some(new_start);
     }
 
     /// Waits for the segment at `index` and leaves it in the window, so a
@@ -449,8 +410,6 @@ pub struct StreamedInputs {
     /// The most segment bytes all read streams hold at once, summed over the
     /// streams from `max_consecutive_segments_bytes`.
     pub max_prefetched_bytes: u64,
-    /// Downloaded metadata tails retained by the opened files.
-    pub meta_bytes: u64,
     /// Per level, the most one key's versions can take in the output builder:
     /// the larger of a file's main-region and old-block estimates from
     /// `sst_layout`, max over the level's files, summed over the levels.
@@ -480,7 +439,6 @@ impl StreamedInputs {
         Self {
             files: HashMap::new(),
             max_prefetched_bytes: 0,
-            meta_bytes: 0,
             max_sst_block_uncompressed: 0,
             max_blob_block: 0,
             sst_entries: 0,
@@ -495,33 +453,17 @@ impl StreamedInputs {
     }
 }
 
-/// Opens snapshot inputs with Major read-ahead and one retained previous
-/// segment. Metadata and maximum window bytes are measured before snapshot
-/// admission.
+/// Opens a snapshot's streamed blob tables and measures their maximum window
+/// bytes, which the snapshot reserves before adding the files.
 pub async fn open_coprocessor_inputs(
     fetcher: &SegmentFetcher,
     segment_size: u64,
-    sst_levels: &[Vec<(u64, FileMeta)>],
+    bottom_ssts: &[(u64, FileMeta)],
     blob_tables: &[(u64, FileMeta)],
     opts: dfs::Options,
     req_type: &'static str,
 ) -> Result<StreamedInputs> {
     let mut inputs = StreamedInputs::unmeasured();
-    let metrics = StreamingMetrics::Coprocessor(req_type);
-    for metas in sst_levels {
-        open_sst_level(
-            fetcher,
-            segment_size,
-            major_sst_read_ahead_segments(metas[0].1.level),
-            metas,
-            false,
-            opts,
-            &mut inputs,
-            metrics,
-        )
-        .await?;
-    }
-    let bottom_ssts = sst_levels.last().map_or(&[][..], Vec::as_slice);
     open_blob_tables(
         fetcher,
         segment_size,
@@ -529,7 +471,7 @@ pub async fn open_coprocessor_inputs(
         blob_tables,
         opts,
         &mut inputs,
-        metrics,
+        StreamingMetrics::Coprocessor(req_type),
     )
     .await?;
     Ok(inputs)
@@ -572,7 +514,6 @@ pub async fn open_inputs(
             blobs_inlined,
             opts,
             &mut inputs,
-            StreamingMetrics::Compaction,
         )
         .await?;
         if !sized {
@@ -614,10 +555,12 @@ pub async fn open_inputs(
     Ok(Some(inputs))
 }
 
-/// Bounds each stream by its heaviest consecutive window: current + read-ahead,
-/// plus the previous segment for coprocessor reads. A hot key's old block can
-/// occupy a whole segment; windows of three over 4, 4, 1600, 4, 4, 1600 MiB
-/// hold at most 1608 MiB.
+/// The most bytes one read stream holds at once. Its `PrefetchBuffer` keeps
+/// the segment being read and the next `read_ahead_segments`, a window that
+/// slides forward over consecutive segments, so the heaviest run of
+/// `read_ahead_segments + 1` consecutive segments bounds it. A hot key's old
+/// block is one segment as large as the block, and counts once per window:
+/// with 2, segments of 4, 4, 1600, 4, 4, 1600 MiB give 1608 MiB.
 fn max_consecutive_segments_bytes(
     segments: &[FileSegmentIdent],
     read_ahead_segments: usize,
@@ -638,17 +581,13 @@ fn max_consecutive_segments_bytes(
 fn sst_read_ahead_segments(compaction_tp: &CompactionType, level: u8) -> usize {
     match compaction_tp {
         CompactionType::L1Plus(c) if usize::from(level) == c.level => 1,
-        CompactionType::Major(_) => major_sst_read_ahead_segments(level),
+        CompactionType::Major(_) => match level {
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        },
         // An L0 compaction streams only L1; an L1Plus, its lower level.
         _ => 2,
-    }
-}
-
-fn major_sst_read_ahead_segments(level: u8) -> usize {
-    match level {
-        1 => 1,
-        2 => 2,
-        _ => 4,
     }
 }
 
@@ -680,27 +619,25 @@ async fn open_sst_level(
     blobs_inlined: bool,
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
-    metrics: StreamingMetrics,
 ) -> Result<bool> {
     let mut files = files.to_vec();
     files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
-    let metas = download_metas(&files, FileType::Sst, opts, fetcher.dfs.clone(), metrics).await?;
+    let metas = download_metas(
+        &files,
+        FileType::Sst,
+        opts,
+        fetcher.dfs.clone(),
+        StreamingMetrics::Compaction,
+    )
+    .await?;
 
     let mut new_region = RegionSegments::default();
     let mut old_region = RegionSegments::default();
     let mut tails = Vec::with_capacity(files.len());
     let mut max_block = 0;
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
-        inputs.meta_bytes += meta.len() as u64;
         let meta_off = file_meta.table_meta_off as u64;
-        let Some(layout) = sst_layout(
-            *file_id,
-            &meta,
-            meta_off,
-            segment_size,
-            blobs_inlined,
-            matches!(metrics, StreamingMetrics::Compaction),
-        )?
+        let Some(layout) = sst_layout(*file_id, &meta, meta_off, segment_size, blobs_inlined)?
         else {
             return Ok(false);
         };
@@ -722,14 +659,8 @@ async fn open_sst_level(
         }
         tails.push((*file_id, meta_off, meta, new_region_end));
     }
-    let (files, max_prefetched_bytes) = sst_level_files_with_metrics(
-        fetcher,
-        read_ahead_segments,
-        new_region,
-        old_region,
-        tails,
-        metrics,
-    );
+    let (files, max_prefetched_bytes) =
+        sst_level_files(fetcher, read_ahead_segments, new_region, old_region, tails);
     inputs.max_prefetched_bytes += max_prefetched_bytes;
     // Summed over levels: a level's files do not overlap, so a key is in at
     // most one of them and one file's figure bounds what that key adds.
@@ -757,7 +688,6 @@ impl RegionSegments {
 /// Builds a level's two shared buffers and one `PrefetchedFile` per input
 /// over them. `tails` holds each file's id, meta offset, meta tail and main
 /// region end. Returns the files and both buffers' largest segments sum.
-#[cfg(test)]
 fn sst_level_files(
     fetcher: &SegmentFetcher,
     read_ahead_segments: usize,
@@ -765,50 +695,31 @@ fn sst_level_files(
     old_region: RegionSegments,
     tails: Vec<(u64, u64, Bytes, u64)>,
 ) -> (Vec<Arc<dyn File>>, u64) {
-    sst_level_files_with_metrics(
-        fetcher,
-        read_ahead_segments,
-        new_region,
-        old_region,
-        tails,
-        StreamingMetrics::Compaction,
-    )
-}
-
-fn sst_level_files_with_metrics(
-    fetcher: &SegmentFetcher,
-    read_ahead_segments: usize,
-    new_region: RegionSegments,
-    old_region: RegionSegments,
-    tails: Vec<(u64, u64, Bytes, u64)>,
-    metrics: StreamingMetrics,
-) -> (Vec<Arc<dyn File>>, u64) {
     // A hot row's old block is one segment as large as the block, so a deeper
     // old window would hold more of them; old blocks are read slowly anyway.
     let old_read_ahead_segments = read_ahead_segments.min(2);
     // The shared boundary segment counts in both buffers: each holds its own
     // copy of it.
-    let extra = usize::from(matches!(metrics, StreamingMetrics::Coprocessor(_)));
     let max_prefetched_bytes =
-        max_consecutive_segments_bytes(&new_region.segments, read_ahead_segments + extra)
-            + max_consecutive_segments_bytes(&old_region.segments, old_read_ahead_segments + extra);
-    let new_buffer = Arc::new(Mutex::new(PrefetchBuffer::new_with_metrics(
+        max_consecutive_segments_bytes(&new_region.segments, read_ahead_segments)
+            + max_consecutive_segments_bytes(&old_region.segments, old_read_ahead_segments);
+    let new_buffer = Arc::new(Mutex::new(PrefetchBuffer::new(
         new_region.segments,
         new_region.ranges,
         read_ahead_segments,
         FileType::Sst,
         fetcher.clone(),
-        metrics,
+        StreamingMetrics::Compaction,
     )));
     // Skip the old-region buffer entirely when no input has an old region.
     let old_buffer = (!old_region.segments.is_empty()).then(|| {
-        Arc::new(Mutex::new(PrefetchBuffer::new_with_metrics(
+        Arc::new(Mutex::new(PrefetchBuffer::new(
             old_region.segments,
             old_region.ranges,
             old_read_ahead_segments,
             FileType::Sst,
             fetcher.clone(),
-            metrics,
+            StreamingMetrics::Compaction,
         )))
     });
     let files = tails
@@ -845,7 +756,6 @@ async fn open_blob_tables(
     let mut min_input_blob_size = u32::MAX;
 
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
-        inputs.meta_bytes += meta.len() as u64;
         let meta_off = file_meta.table_meta_off as u64;
         let meta_file = InMemFile::new(*file_id, meta.clone());
         let footer_data = meta_file.read_footer(BlobTable::footer_size())?;
@@ -877,13 +787,11 @@ async fn open_blob_tables(
         // Tables times bottom SSTs range checks, once at open: tens of blob
         // tables against tens to hundreds of SSTs.
         let read_ahead_segments = blob_read_ahead_segments(file_meta, bottom_ssts);
-        inputs.max_prefetched_bytes += max_consecutive_segments_bytes(
-            &segments,
-            read_ahead_segments + usize::from(matches!(metrics, StreamingMetrics::Coprocessor(_))),
-        );
+        inputs.max_prefetched_bytes +=
+            max_consecutive_segments_bytes(&segments, read_ahead_segments);
         let size = meta_off + meta.len() as u64;
         let file = Arc::new(PrefetchedFile {
-            buffers: vec![Arc::new(Mutex::new(PrefetchBuffer::new_with_metrics(
+            buffers: vec![Arc::new(Mutex::new(PrefetchBuffer::new(
                 segments,
                 ranges,
                 read_ahead_segments,
@@ -916,15 +824,14 @@ struct SstLayout {
 }
 
 /// Parses an SST's meta tail into its prefetch layout and its reservation
-/// figures. Returns `None` when `require_old_kv_size` is set and the file
-/// predates that sizing property.
+/// figures; the tail holds both the index and the properties. `None` when the
+/// file predates `old_kv_size`.
 fn sst_layout(
     file_id: u64,
     meta: &Bytes,
     meta_off: u64,
     segment_size: u64,
     blobs_inlined: bool,
-    require_old_kv_size: bool,
 ) -> Result<Option<SstLayout>> {
     let meta_file = InMemFile::new(file_id, meta.clone());
     let footer_data = meta_file.read_footer(SsTable::footer_size())?;
@@ -948,10 +855,9 @@ fn sst_layout(
     // footer's offsets, so a truncated tail would panic or ask for a huge read.
     footer.validate_offsets(table_size)?;
     let props = sstable::read_sizing_properties(&meta_file, meta_off, &footer, table_size)?;
-    if require_old_kv_size && props.old_kv_size.is_none() {
+    let Some(old_kv_size) = props.old_kv_size else {
         return Ok(None);
-    }
-    let old_kv_size = props.old_kv_size.unwrap_or(0);
+    };
     let segments = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
     // The old region's total bounds one key's old block: versions share the key
     // as the block's common prefix, so each one's 16 bytes of framing fit in the
@@ -1126,6 +1032,8 @@ impl File for PrefetchedFile {
         let buffer = self.buffer_for_offset(off);
         let mut buffer = buffer.lock().await;
         let result = buffer.read(self.file_id, off, length).await;
+        // Fail fast like IA block loads: scan iterators have no path to surface
+        // a mid-scan read error to the coprocessor request.
         if matches!(buffer.metrics, StreamingMetrics::Coprocessor(_)) {
             return Ok(
                 result.unwrap_or_else(|err| panic!("coprocessor segment read failed: {}", err))
@@ -1223,6 +1131,7 @@ mod tests {
             read_ahead_segments,
             FileType::Sst,
             segment_fetcher,
+            StreamingMetrics::Compaction,
         )
     }
 
@@ -1321,89 +1230,28 @@ mod tests {
     }
 
     #[test]
-    fn test_coprocessor_window_retains_one_previous_segment() {
+    fn test_coprocessor_backward_read_is_an_error_and_counted() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fetcher = fetcher_over(&runtime, test_data());
         let (segments, ranges) = four_segments();
-        let mut buffer = PrefetchBuffer::new_with_metrics(
+        let mut buffer = PrefetchBuffer::new(
             segments,
             ranges,
             1,
-            FileType::Sst,
+            FileType::Blob,
             fetcher,
             StreamingMetrics::Coprocessor("analyze"),
         );
+        let backward_reads =
+            ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL.with_label_values(&["analyze"]);
+        let before = backward_reads.get();
         runtime.block_on(async {
             buffer.read(FILE_ID, 16, 4).await.unwrap();
-            assert_eq!(buffer.window_start, Some(0));
-            assert_eq!(
-                &buffer.read(FILE_ID, 0, 4).await.unwrap()[..],
-                &[0, 1, 2, 3]
-            );
-            buffer.read(FILE_ID, 16, 4).await.unwrap();
-            buffer.read(FILE_ID, 32, 4).await.unwrap();
-            assert_eq!(buffer.window_start, Some(1));
-            assert_eq!(
-                &buffer.read(FILE_ID, 16, 4).await.unwrap()[..],
-                &[16, 17, 18, 19]
-            );
-            assert!(
-                buffer
-                    .read(FILE_ID, 0, 4)
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("backward read")
-            );
+            let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
+            assert!(err.to_string().contains("backward read"), "{}", err);
         });
-    }
-
-    #[test]
-    fn test_coprocessor_far_skip_keeps_previous_segment_and_bounds_window() {
-        let _serial = metrics_test_lock();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fetcher = fetcher_over(&runtime, Bytes::from((0u8..128).collect::<Vec<_>>()));
-        let offsets: Vec<u64> = (0..=8).map(|i| i * SEGMENT_SIZE as u64).collect();
-        let mut segments = vec![];
-        let mut ranges = HashMap::new();
-        push_segments(FILE_ID, &offsets, &mut segments, &mut ranges);
-        let mut buffer = PrefetchBuffer::new_with_metrics(
-            segments,
-            ranges,
-            1,
-            FileType::Sst,
-            fetcher,
-            StreamingMetrics::Coprocessor("analyze"),
-        );
-        runtime.block_on(async {
-            buffer.read(FILE_ID, 0, 4).await.unwrap();
-            // Jump past the entire old window, reusing all three ring slots.
-            assert_eq!(
-                &buffer.read(FILE_ID, 96, 4).await.unwrap()[..],
-                &[96, 97, 98, 99]
-            );
-            assert_eq!(occupied_slot_count(&buffer), 3);
-            assert_eq!(
-                &buffer.read(FILE_ID, 80, 4).await.unwrap()[..],
-                &[80, 81, 82, 83]
-            );
-            // A retained read must not rewind the forward cursor.
-            assert_eq!(buffer.cursor, Some(6));
-            assert_eq!(
-                &buffer.read(FILE_ID, 112, 4).await.unwrap()[..],
-                &[112, 113, 114, 115]
-            );
-            assert_eq!(occupied_slot_count(&buffer), 2);
-            assert!(
-                buffer
-                    .read(FILE_ID, 80, 4)
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("backward read")
-            );
-        });
+        assert_eq!(backward_reads.get(), before + 1);
     }
 
     #[test]
@@ -1430,7 +1278,6 @@ mod tests {
         runtime.block_on(async {
             let mut buffer = buffer_with(1, fetcher.clone());
             buffer.cursor = Some(0);
-            buffer.window_start = Some(0);
             buffer.spawn_fetch(0);
             // Wait until the fetch has finished but is still unconsumed.
             loop {
@@ -1512,7 +1359,6 @@ mod tests {
                 .unwrap();
             let mut buffer = buffer_with(1, fetcher.clone());
             buffer.cursor = Some(0);
-            buffer.window_start = Some(0);
             buffer.spawn_fetch(1);
             let before = ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get();
             buffer.skip_forward(0, 3);
@@ -1650,7 +1496,6 @@ mod tests {
                 false,
                 dfs::Options::default(),
                 &mut inputs,
-                StreamingMetrics::Compaction,
             )
             .await
             .unwrap();
@@ -1673,103 +1518,6 @@ mod tests {
         });
     }
 
-    #[rstest::rstest]
-    #[case::with_old_kv_size(false)]
-    #[case::without_old_kv_size(true)]
-    fn test_coprocessor_seek_can_read_the_previous_block_segment(#[case] skip_old_kv_size: bool) {
-        let _serial = metrics_test_lock();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fs = Arc::new(InMemFs::new());
-        let file_id = 32;
-        let mut builder = new_table_builder_for_test(file_id);
-        if skip_old_kv_size {
-            builder.skip_old_kv_size();
-        }
-        for i in 0..1000 {
-            let key = format!("{i:08}");
-            let value_buf = Value::encode_buf(0u8, &[0], 1, key.as_bytes());
-            builder
-                .add(
-                    InnerKey::from_inner_buf(key.as_bytes()),
-                    &Value::decode(&value_buf),
-                    None,
-                )
-                .unwrap();
-        }
-        let mut bytes = Vec::with_capacity(builder.estimated_size());
-        let built = builder.finish(0, &mut bytes).unwrap();
-        runtime
-            .block_on(fs.create(file_id, Bytes::from(bytes), dfs::Options::default()))
-            .unwrap();
-        let fetcher = new_segment_fetcher_for_test(fs);
-        runtime.block_on(async {
-            let meta = FileMeta {
-                cf: WRITE_CF as i8,
-                level: 2,
-                file_type: FileType::Sst,
-                table_meta_off: built.meta_offset,
-                smallest: Bytes::from(built.smallest),
-                biggest: Bytes::from(built.biggest),
-                ..Default::default()
-            };
-            let mut inputs = StreamedInputs::unmeasured();
-            open_sst_level(
-                &fetcher,
-                SEGMENT_SIZE as u64,
-                2,
-                &[(file_id, meta)],
-                false,
-                dfs::Options::default(),
-                &mut inputs,
-                StreamingMetrics::Coprocessor("analyze"),
-            )
-            .await
-            .unwrap();
-            let file = inputs.file(file_id).unwrap().clone();
-            let table =
-                SsTable::new(file.clone(), BlockCache::None, EncryptionState::Disabled).unwrap();
-            let index = table.try_load_index(false).unwrap();
-            assert!(index.num_blocks() > 3);
-            let first = index.clone_block_key(2);
-            let next = index.clone_block_key(3);
-            let prefetched = file.as_any().downcast::<PrefetchedFile>().unwrap();
-            let buffer = prefetched.buffers[0].lock().await;
-            assert_eq!(
-                buffer
-                    .segment_index_of(file_id, index.get_block_addr(3).curr_off as u64)
-                    .unwrap(),
-                buffer
-                    .segment_index_of(file_id, index.get_block_addr(2).curr_off as u64)
-                    .unwrap()
-                    + 1
-            );
-            drop(buffer);
-            let before = ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
-                .with_label_values(&["analyze"])
-                .get();
-            let mut iter = crate::table::AsyncMergeIterator::new(
-                vec![table.new_iterator(false, false)],
-                false,
-                false,
-            );
-            iter.seek_async(first.as_ref()).await;
-            while iter.valid() && iter.key() < next.as_ref() {
-                next_all_version_async!(iter);
-            }
-            assert_eq!(iter.key(), next.as_ref());
-            // The next range begins at a block's first key. Seek probes the
-            // preceding block even though the scan is already at that key.
-            iter.seek_async(next.as_ref()).await;
-            assert_eq!(iter.key(), next.as_ref());
-            assert_eq!(
-                ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
-                    .with_label_values(&["analyze"])
-                    .get(),
-                before
-            );
-        });
-    }
-
     #[test]
     fn test_read_refetches_an_empty_slot_on_demand() {
         let _serial = metrics_test_lock();
@@ -1779,7 +1527,6 @@ mod tests {
             let mut buffer = buffer_with(1, fetcher.clone());
             // Cursor parked on segment 0 with nothing spawned.
             buffer.cursor = Some(0);
-            buffer.window_start = Some(0);
             let data = buffer.read(FILE_ID, 0, 4).await.unwrap();
             assert_eq!(&data[..], &[0, 1, 2, 3]);
         });
@@ -1793,7 +1540,6 @@ mod tests {
         runtime.block_on(async {
             let mut buffer = buffer_with(1, fetcher.clone());
             buffer.cursor = Some(0);
-            buffer.window_start = Some(0);
             // Plant a fetch that never finishes: a real one can complete before
             // `abort()` lands, which would make this test race.
             let handle = tokio::spawn(std::future::pending::<Result<ResidentSegment>>());
@@ -1838,7 +1584,6 @@ mod tests {
                 false,
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
-                StreamingMetrics::Compaction,
             )
             .await
             .err()
@@ -1889,6 +1634,7 @@ mod tests {
                     1,
                     FileType::Sst,
                     fetcher.clone(),
+                    StreamingMetrics::Compaction,
                 )))],
                 new_region_end: u64::MAX,
                 file_id: FILE_ID,
@@ -1910,7 +1656,6 @@ mod tests {
         runtime.block_on(async {
             let mut buffer = buffer_with(1, fetcher.clone());
             buffer.cursor = Some(0);
-            buffer.window_start = Some(0);
             buffer.spawn_fetch(0);
             let Slot::InFlight(handle) = &buffer.window[0] else {
                 unreachable!("spawn_fetch(0) always fills slot 0");
@@ -1974,7 +1719,6 @@ mod tests {
                 false,
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
-                StreamingMetrics::Compaction,
             )
             .await
             .err();
@@ -2146,7 +1890,6 @@ mod tests {
             meta_off,
             SEGMENT_SIZE as u64,
             false,
-            true,
         )
         .unwrap()
         .unwrap();
@@ -2221,7 +1964,6 @@ mod tests {
             meta_off,
             SEGMENT_SIZE as u64,
             blobs_inlined,
-            true,
         )
         .unwrap()
         .unwrap();

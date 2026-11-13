@@ -850,23 +850,17 @@ impl Shard {
         let inputs = open_coprocessor_inputs(
             &streaming.segment_fetcher,
             streaming.segment_size,
-            &plan.sst_levels,
+            &plan.bottom_ssts,
             &plan.blob_tables,
             opts,
             streaming.req_type,
         )
         .await?;
-        let measured = inputs.meta_bytes + inputs.max_prefetched_bytes;
         let guard = streaming
             .memory_limiter
-            .acquire(measured)
+            .acquire(inputs.max_prefetched_bytes)
             .map_err(Error::MemoryLimitExceeded)?;
-        for (id, meta) in plan
-            .sst_levels
-            .iter()
-            .flatten()
-            .chain(plan.blob_tables.iter())
-        {
+        for (id, meta) in &plan.blob_tables {
             change_set.add_file(
                 *id,
                 inputs.file(*id).unwrap().clone(),

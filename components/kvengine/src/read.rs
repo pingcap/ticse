@@ -3,7 +3,7 @@
 
 use core::panic;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
@@ -123,19 +123,6 @@ fn plan_coprocessor_streaming(
     {
         return Err("ranges_not_monotonic");
     }
-    let mut levels = BTreeMap::<u8, Vec<(u64, FileMeta)>>::new();
-    let mut data_size = 0;
-    for table in snapshot.get_table_creates() {
-        let meta = FileMeta::from_table(table);
-        if meta.get_cf() != WRITE_CF as i32 || meta.level == 0 {
-            continue;
-        }
-        if !meta.can_stream_for_compaction() {
-            return Err("has_unstreamable_file");
-        }
-        data_size += meta.table_meta_off as u64;
-        levels.entry(meta.level).or_default().push((table.id, meta));
-    }
     let blob_tables: Vec<_> = snapshot
         .get_blob_creates()
         .iter()
@@ -144,7 +131,7 @@ fn plan_coprocessor_streaming(
             meta.can_stream_for_compaction() && blob_overlaps_coprocessor_ranges(meta, ranges)
         })
         .collect();
-    data_size += blob_tables
+    let data_size = blob_tables
         .iter()
         .map(|(_, meta)| meta.table_meta_off as u64)
         .sum::<u64>();
@@ -154,8 +141,21 @@ fn plan_coprocessor_streaming(
     if data_size < min_streamed_input_size {
         return Err("below_min_size");
     }
+    // SSTs stay whole: region buckets keep a request's SST bytes small. The
+    // bottom write-CF level only sizes blob read-ahead, as in a Major.
+    let write_ssts = || {
+        snapshot
+            .get_table_creates()
+            .iter()
+            .filter(|table| table.cf == WRITE_CF as i32 && table.level > 0)
+    };
+    let bottom_level = write_ssts().map(|table| table.level).max();
+    let bottom_ssts = write_ssts()
+        .filter(|table| Some(table.level) == bottom_level)
+        .map(|table| (table.id, FileMeta::from_table(table)))
+        .collect();
     Ok(SnapshotStreamPlan {
-        sst_levels: levels.into_values().collect(),
+        bottom_ssts,
         blob_tables,
         data_size,
     })
@@ -5848,7 +5848,7 @@ mod tests {
     const TERM: u64 = 11;
 
     #[test]
-    fn test_coprocessor_streaming_plan_requires_all_write_ssts_and_filters_blobs() {
+    fn test_coprocessor_streaming_plan_streams_only_overlapping_blobs() {
         let mut snapshot = kvenginepb::Snapshot::default();
         snapshot.mut_table_creates().push(TableCreate {
             id: 1,
@@ -5879,9 +5879,16 @@ mod tests {
             ..Default::default()
         });
         let ranges = vec![(b"a".to_vec(), b"m".to_vec())];
-        let plan = super::plan_coprocessor_streaming(&snapshot, &ranges, 330).unwrap();
-        assert_eq!(plan.data_size, 330);
-        assert_eq!(plan.sst_levels.len(), 2);
+        let plan = super::plan_coprocessor_streaming(&snapshot, &ranges, 30).unwrap();
+        assert_eq!(plan.data_size, 30);
+        // SSTs are not streamed; the bottom level only sizes blob read-ahead.
+        assert_eq!(
+            plan.bottom_ssts
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
         assert_eq!(
             plan.blob_tables
                 .iter()
@@ -5900,16 +5907,19 @@ mod tests {
         assert_eq!(
             super::estimate_tables_size_from_snapshot(&filtered, PrepareType::SstOnly)
                 - plan.data_size as usize,
-            0
+            300
         );
         assert_eq!(
-            super::plan_coprocessor_streaming(&snapshot, &ranges, 331).unwrap_err(),
+            super::plan_coprocessor_streaming(&snapshot, &ranges, 31).unwrap_err(),
             "below_min_size"
         );
         // Request ends are exclusive; blob maximum keys are inclusive.
-        for (start, end, expected_blob_ids) in
-            [("a", "b", vec![]), ("c", "d", vec![3]), ("d", "", vec![4])]
-        {
+        assert_eq!(
+            super::plan_coprocessor_streaming(&snapshot, &[(b"a".to_vec(), b"b".to_vec())], 0)
+                .unwrap_err(),
+            "no_streamable_input"
+        );
+        for (start, end, expected_blob_ids) in [("c", "d", vec![3]), ("d", "", vec![4])] {
             let ranges = vec![(start.as_bytes().to_vec(), end.as_bytes().to_vec())];
             let plan = super::plan_coprocessor_streaming(&snapshot, &ranges, 0).unwrap();
             assert_eq!(
@@ -5921,11 +5931,6 @@ mod tests {
                 "request range [{start}, {end})"
             );
         }
-        let mut blob_only = snapshot.clone();
-        blob_only.clear_table_creates();
-        let blob_plan = super::plan_coprocessor_streaming(&blob_only, &ranges, 0).unwrap();
-        assert!(blob_plan.sst_levels.is_empty());
-        assert_eq!(blob_plan.data_size, 30);
         assert_eq!(
             super::plan_coprocessor_streaming(
                 &snapshot,
@@ -5949,11 +5954,6 @@ mod tests {
             )
             .unwrap_err(),
             "ranges_not_monotonic"
-        );
-        snapshot.mut_table_creates()[1].meta_offset = 0;
-        assert_eq!(
-            super::plan_coprocessor_streaming(&snapshot, &ranges, 0).unwrap_err(),
-            "has_unstreamable_file"
         );
     }
 
@@ -6102,13 +6102,13 @@ mod tests {
                 let inputs = block_on(open_coprocessor_inputs(
                     &settings.segment_fetcher,
                     settings.segment_size,
-                    &plan.sst_levels,
+                    &plan.bottom_ssts,
                     &plan.blob_tables,
                     dfs::Options::default(),
                     "checksum",
                 ))
                 .unwrap();
-                let expected_memory = inputs.meta_bytes + inputs.max_prefetched_bytes;
+                let expected_memory = inputs.max_prefetched_bytes;
                 drop(first_guard);
                 assert_eq!(memory_limiter.used(), expected_memory);
                 let clone = snapshot.clone();
@@ -6129,6 +6129,8 @@ mod tests {
         let _enter = runtime.enter();
         let (mut ctx, mut change_set, _) = coprocessor_streaming_blob_snapshot();
         // Reject the second admission, then the first, without leaking a charge.
+        // Whole-file SSTs would fail the first admission, so drop them.
+        change_set.mut_snapshot().clear_table_creates();
         let limited = MemoryLimiter::new(0, None);
         ctx.coprocessor_streaming.as_mut().unwrap().memory_limiter = limited.clone();
         for include_l0 in [false, true] {

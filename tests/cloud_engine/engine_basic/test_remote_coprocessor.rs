@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
+    KvEnginePerKeyspaceConfig, STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
     compaction::prefetch::SegmentFetcher,
     context::{CoprocessorStreaming, IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{Dfs, new_dfs_from_config},
@@ -14,10 +14,7 @@ use kvengine::{
         manager::IaManager,
         util::{IaCapacity, IaManagerOptionsBuilder},
     },
-    metrics::{
-        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL,
-        ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL,
-    },
+    metrics::ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL,
     table::{
         columnar::ColumnarMetaCache,
         fts::{FtsCache, FtsDeltaCache},
@@ -149,7 +146,7 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
     if !ia {
         options.disable_ia();
     }
-    let mut test = DagTest::with_worker_options(&product, options);
+    let mut test = DagTest::with_worker_options(&product, options, false);
     test.insert_rows(1000);
     test.perform_major_compaction();
     let start_ts = test.get_ts();
@@ -464,10 +461,11 @@ fn test_checksum(#[case] enable_ia: bool) {
 #[test]
 fn test_coprocessor_streaming_analyze_and_checksum_match_whole_file_reads() {
     let product = ProductTable::new();
-    let mut dag_test = DagTest::new(&product);
+    let mut dag_test = DagTest::with_worker_options(&product, TikvWorkerOptions::default(), true);
     dag_test.insert_rows(1000);
     dag_test.perform_major_compaction();
     let start_ts = dag_test.get_ts().into_inner();
+    // Adjacent ranges that share a boundary still count as ascending.
     let mut ranges = vec![
         dag_test.get_key_range(10, 15),
         dag_test.get_key_range(15, 20),
@@ -494,6 +492,7 @@ fn test_coprocessor_streaming_analyze_and_checksum_match_whole_file_reads() {
     checksum_request.set_ranges(ranges.clone().into());
     checksum_request.set_data(tipb::ChecksumRequest::default().write_to_bytes().unwrap());
 
+    // Whole-file reads give the expected results.
     let snapshot = dag_test.fetch_snapshot(start_ts, snapshot_ranges.clone());
     let whole_analyze = dag_test.execute(snapshot, analyze_request.clone()).unwrap();
     let snapshot = dag_test.fetch_snapshot(start_ts, snapshot_ranges.clone());
@@ -512,9 +511,7 @@ fn test_coprocessor_streaming_analyze_and_checksum_match_whole_file_reads() {
         memory_limiter: dag_test.mem_limiter.clone(),
         plan: None,
     });
-    let analyze_backward_before = ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
-        .with_label_values(&["analyze"])
-        .get();
+    // A streamed snapshot holds its window reservation until dropped.
     let streamed_snapshot = dag_test.get_snap_access(start_ts, snapshot_ranges.clone());
     assert!(!streamed_snapshot.core.is_sync());
     assert!(dag_test.mem_limiter.used() > 0);
@@ -522,29 +519,8 @@ fn test_coprocessor_streaming_analyze_and_checksum_match_whole_file_reads() {
     assert_eq!(dag_test.mem_limiter.used(), 0);
     let snapshot = dag_test.fetch_snapshot(start_ts, snapshot_ranges.clone());
     let streamed_analyze = dag_test.execute(snapshot, analyze_request).unwrap();
-    assert_eq!(
-        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
-            .with_label_values(&["analyze"])
-            .get(),
-        analyze_backward_before
-    );
-    dag_test
-        .snap_ctx
-        .coprocessor_streaming
-        .as_mut()
-        .unwrap()
-        .req_type = "checksum";
-    let checksum_backward_before = ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
-        .with_label_values(&["checksum"])
-        .get();
     let snapshot = dag_test.fetch_snapshot(start_ts, snapshot_ranges);
     let streamed_checksum = dag_test.execute(snapshot, checksum_request).unwrap();
-    assert_eq!(
-        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
-            .with_label_values(&["checksum"])
-            .get(),
-        checksum_backward_before
-    );
     let mut whole_result = tipb::AnalyzeColumnsResp::default();
     whole_result
         .merge_from_bytes(whole_analyze.get_data())
@@ -565,7 +541,7 @@ fn test_coprocessor_streaming_analyze_and_checksum_match_whole_file_reads() {
 #[test]
 fn test_coprocessor_streaming_rejects_non_monotonic_ranges() {
     let product = ProductTable::new();
-    let mut dag_test = DagTest::new(&product);
+    let mut dag_test = DagTest::with_worker_options(&product, TikvWorkerOptions::default(), true);
     dag_test.insert_rows(1000);
     dag_test.perform_major_compaction();
     let start_ts = dag_test.get_ts().into_inner();
@@ -2995,10 +2971,15 @@ pub(crate) struct DagTest<'a> {
 
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
-        Self::with_worker_options(table, TikvWorkerOptions::default())
+        Self::with_worker_options(table, TikvWorkerOptions::default(), false)
     }
 
-    fn with_worker_options(table: &'a ProductTable, worker_options: TikvWorkerOptions) -> Self {
+    /// `enable_blob` moves every row value into blob tables at compaction.
+    fn with_worker_options(
+        table: &'a ProductTable,
+        worker_options: TikvWorkerOptions,
+        enable_blob: bool,
+    ) -> Self {
         let node_id = alloc_node_id();
 
         let (ctx, dfs_cfg) = DagTestContext::new();
@@ -3010,6 +2991,17 @@ impl<'a> DagTest<'a> {
             conf.security = security_conf.clone();
             conf.rocksdb.writecf.write_buffer_size = ReadableSize(MEM_TABLE_SIZE as u64);
             conf.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE as u64);
+            if enable_blob {
+                conf.kvengine.blob_table_build_options.min_blob_size = 1;
+                conf.kvengine
+                    .blob_table_build_options
+                    .target_blob_table_size = 1;
+                conf.kvengine.per_keyspace_configs = vec![KvEnginePerKeyspaceConfig {
+                    keyspace: KEYSPACE_ID,
+                    split_size_factor: 1.0,
+                    enable_blob: true,
+                }];
+            }
         })
         .pd(pd)
         .build();

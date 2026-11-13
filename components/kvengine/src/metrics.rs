@@ -941,7 +941,7 @@ lazy_static! {
     pub static ref ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "kv_engine_coprocessor_streaming_backward_read_total",
-            "Coprocessor reads before the retained previous segment",
+            "Coprocessor segment reads behind the prefetch cursor",
             &["req_type"]
         )
         .unwrap();

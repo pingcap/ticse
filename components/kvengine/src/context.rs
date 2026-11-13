@@ -72,10 +72,11 @@ pub struct CoprocessorStreaming {
     pub plan: Option<SnapshotStreamPlan>,
 }
 
-/// The files whose data bytes are replaced by bounded prefetch windows.
+/// The blob tables whose data bytes are replaced by bounded prefetch windows.
+/// `bottom_ssts` only size their read-ahead.
 #[derive(Clone, Debug)]
 pub struct SnapshotStreamPlan {
-    pub sst_levels: Vec<Vec<(u64, FileMeta)>>,
+    pub bottom_ssts: Vec<(u64, FileMeta)>,
     pub blob_tables: Vec<(u64, FileMeta)>,
     pub data_size: u64,
 }

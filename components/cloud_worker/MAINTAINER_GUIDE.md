@@ -1481,8 +1481,8 @@ If you merge the runtimes:
 - HTTP Analyze/checksum, including batch items, enable `[coprocessor-streaming]`
   per request. They share the compaction `SegmentFetcher` and DFS semaphore;
   DAG and gRPC retain their existing preparation paths.
-- Whole-file admission is held for the request. Streaming metadata and windows
-  have a separate guard owned by `SnapAccessCore`, so batch preparation task
+- Whole-file admission is held for the request. Streaming windows have a
+  separate guard owned by `SnapAccessCore`, so batch preparation task
   completion cannot release the budget while scanning continues.
 
 ### Native BR restore metadata
