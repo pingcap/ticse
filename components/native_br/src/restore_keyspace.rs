@@ -1448,10 +1448,11 @@ pub(crate) struct OnlineSnapshotShard<M = Vec<u8>> {
 }
 
 /// Captured bytes retained within an online pack's shared memory budget, or
-/// spilled to its temporary directory when that budget cannot fit them.
+/// spilled to its temporary directory when that budget cannot fit them. A spill
+/// file is removed when its capture is discarded or consumed.
 pub(crate) enum OnlinePackMemTableData {
     Memory(Vec<u8>),
-    File(PathBuf),
+    File(tempfile::TempPath),
 }
 
 /// An online pack capture backed by retained bytes or a local spill file.
@@ -2906,7 +2907,7 @@ impl BackupCluster {
                 OnlinePackMemTableData::Memory(data) => Ok(data),
                 OnlinePackMemTableData::File(path) => {
                     let data = box_try!(fs::read(&path));
-                    box_try!(fs::remove_file(path));
+                    box_try!(path.close());
                     Ok(data)
                 }
             },

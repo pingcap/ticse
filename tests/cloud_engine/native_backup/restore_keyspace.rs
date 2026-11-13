@@ -2681,7 +2681,10 @@ fn test_online_packed_backup_batch_restores_directly_across_keyspaces(
             backup
         },
     )
-    .unwrap();
+    .unwrap()
+    .into_iter()
+    .map(|result| result.result.unwrap())
+    .collect::<Vec<_>>();
     assert_eq!(reporter.cache_paths.lock().unwrap().len(), 2);
     assert!(
         std::fs::read_dir(work_parent.path())
@@ -2897,7 +2900,9 @@ fn test_online_packed_backup_restores_blob_in_source_cluster(runtime: Runtime, m
         std::convert::identity,
     )
     .unwrap()
-    .remove(0);
+    .remove(0)
+    .result
+    .unwrap();
     let content_dfs = new_dfs_from_config(dfs.cfg.clone());
     let blobs = backup
         .packed_content

@@ -27,7 +27,9 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
+    v1x::{
+        Backup, BackupStatusResponse, PackKeyspaceResult, PackedBackupView, S3Override, TaskState,
+    },
 };
 use collections::HashMap;
 use futures::executor::block_on;
@@ -2037,20 +2039,25 @@ fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
 
 #[test]
 fn test_online_pack_batch_retries_only_holes_after_split() {
-    run_online_pack_batch_hole_retry(true, 1);
+    run_online_pack_batch_hole_retry(true, 1, false);
 }
 
 #[test]
 fn test_online_pack_batch_retries_only_holes_after_leader_transfer() {
-    run_online_pack_batch_hole_retry(false, 1);
+    run_online_pack_batch_hole_retry(false, 1, false);
 }
 
 #[test]
 fn test_online_pack_batch_preserves_captures_when_dense_holes_trigger_coarse_scans() {
-    run_online_pack_batch_hole_retry(true, 3);
+    run_online_pack_batch_hole_retry(true, 3, false);
 }
 
-fn run_online_pack_batch_hole_retry(split: bool, regions_per_keyspace: usize) {
+#[test]
+fn test_online_pack_batch_isolates_merge_failure_to_one_keyspace() {
+    run_online_pack_batch_hole_retry(true, 2, true);
+}
+
+fn run_online_pack_batch_hole_retry(split: bool, regions_per_keyspace: usize, merge_source: bool) {
     use native_br::{
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
         packing::{PackConfig, ReportPackBackupStepTrait},
@@ -2121,7 +2128,10 @@ fn run_online_pack_batch_hole_retry(split: bool, regions_per_keyspace: usize) {
         });
     let _failure = FailpointGuard::new().cfg(
         "online_snapshot_batch_region",
-        &format!("{regions_per_keyspace}*return"),
+        &format!(
+            "{}*return",
+            regions_per_keyspace * if merge_source { 2 } else { 1 }
+        ),
     );
     let (at_hole, _pause) = cfg_notify_once("online_snapshot_batch_before_hole_discovery");
     let config = RestoreConfig {
@@ -2151,47 +2161,96 @@ fn run_online_pack_batch_hole_retry(split: bool, regions_per_keyspace: usize) {
             .unwrap()
             .unwrap()
     });
-    // Change both sources after half of the captures fail. Successful parent
-    // snapshots must survive broader scans even when they have since split.
-    for id in [1, 2] {
-        if split {
-            for region in 0..regions_per_keyspace {
-                client.split(&i_to_keyspace_key(id)(region * 8 + 4));
+    if merge_source {
+        // A merge invalidates only this keyspace's pre-T capture baseline.
+        client.merge(&i_to_keyspace_key(1)(0), &i_to_keyspace_key(1)(8));
+        cluster.wait_keys_merged(&i_to_keyspace_key(1)(0), &i_to_keyspace_key(1)(8));
+    } else {
+        // Completed parent snapshots survive splits in broader retry scans.
+        for id in [1, 2] {
+            if split {
+                for region in 0..regions_per_keyspace {
+                    client.split(&i_to_keyspace_key(id)(region * 8 + 4));
+                }
+            } else {
+                let region = cluster
+                    .get_pd_client()
+                    .get_region(&i_to_keyspace_key(id)(0))
+                    .unwrap();
+                let peer = region
+                    .get_peers()
+                    .iter()
+                    .find(|peer| peer.get_store_id() != initial_store)
+                    .unwrap()
+                    .clone();
+                cluster.transfer_leader(region.get_id(), peer);
             }
-        } else {
-            let region = cluster
-                .get_pd_client()
-                .get_region(&i_to_keyspace_key(id)(0))
-                .unwrap();
-            let peer = region
-                .get_peers()
-                .iter()
-                .find(|peer| peer.get_store_id() != initial_store)
-                .unwrap()
-                .clone();
-            cluster.transfer_leader(region.get_id(), peer);
         }
     }
     resume.send(()).unwrap();
-    let backups = backup.join().unwrap().unwrap();
-    assert_eq!(backups.len(), 2);
-    assert_eq!(
-        backups
-            .iter()
-            .map(|backup| backup.packed_content.get_shards().len())
-            .sum::<usize>(),
-        (if split { 3 } else { 2 }) * regions_per_keyspace
-    );
+    let outcomes = backup.join().unwrap().unwrap();
+    assert_eq!(outcomes.len(), 2);
+    if merge_source {
+        assert!(
+            outcomes[0]
+                .result
+                .as_ref()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("merge")
+        );
+        assert_eq!(
+            outcomes[1]
+                .result
+                .as_ref()
+                .unwrap()
+                .packed_content
+                .get_shards()
+                .len(),
+            regions_per_keyspace
+        );
+        assert_eq!(
+            region_count.load(Ordering::SeqCst),
+            3 * regions_per_keyspace
+        );
+    } else {
+        let backups = outcomes
+            .into_iter()
+            .map(|result| result.result.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            backups
+                .iter()
+                .map(|backup| backup.packed_content.get_shards().len())
+                .sum::<usize>(),
+            (if split { 3 } else { 2 }) * regions_per_keyspace
+        );
+        assert_eq!(
+            region_count.load(Ordering::SeqCst),
+            (if split { 4 } else { 3 }) * regions_per_keyspace
+        );
+    }
     assert_eq!(request_count.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        region_count.load(Ordering::SeqCst),
-        (if split { 4 } else { 3 }) * regions_per_keyspace
-    );
     drop(_pause);
     drop(_failure);
     drop(_counters);
     cluster.stop();
     oss.shutdown();
+}
+
+fn wait_online_pack_results(api: &NativeBrSvcClient, id: u64) -> Vec<PackKeyspaceResult> {
+    TryWaiter::timeout(60)
+        .interval_dur(Duration::from_millis(100))
+        .try_wait_result(|| {
+            let task = block_on(api.get_task_status(id)).unwrap();
+            match task.state() {
+                TaskState::Done { info } => Ok(serde_json::from_value(info.clone()).unwrap()),
+                TaskState::Error { error } => panic!("online pack setup failed: {}", error),
+                _ => Err("packing"),
+            }
+        })
+        .unwrap()
 }
 
 #[test]
@@ -2242,19 +2301,16 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     let no_source_file_refs =
         FailpointGuard::new().cfg("online_snapshot_source_file_refs_request", "return");
     block_on(api.online_pack_backup(100, &["ks1", "ks2"])).unwrap();
-    let packed = TryWaiter::timeout(60)
-        .interval_dur(Duration::from_millis(100))
-        .try_wait_result(|| {
-            let task = block_on(api.get_task_status(100)).unwrap();
-            match task.state() {
-                TaskState::Done { info } => {
-                    Ok(serde_json::from_value::<Vec<PackedBackupView>>(info.clone()).unwrap())
-                }
-                TaskState::Error { error } => panic!("online pack failed: {}", error),
-                _ => Err("packing"),
-            }
+    let packed = wait_online_pack_results(&api, 100)
+        .into_iter()
+        .map(|result| match result {
+            PackKeyspaceResult::Succeeded { backup, .. } => backup,
+            PackKeyspaceResult::Failed {
+                keyspace_name,
+                error,
+            } => panic!("{}: {}", keyspace_name, error),
         })
-        .unwrap();
+        .collect::<Vec<_>>();
     drop(no_source_file_refs);
     assert_eq!(packed.len(), 2);
     assert_eq!(packed[0].backup_ts, packed[1].backup_ts);
@@ -2317,22 +2373,24 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
         }
     }
 
-    // Failure after publication leaves a readable manifest and its shared files.
-    let publication_failure =
-        FailpointGuard::new().cfg("online_pack_after_manifest_publication", "return");
-    block_on(api.online_pack_backup(102, &["ks1", "ks2"])).unwrap();
-    TryWaiter::timeout(60)
-        .interval_dur(Duration::from_millis(100))
-        .must_wait(
-            || {
-                matches!(
-                    block_on(api.get_task_status(102)).unwrap().state(),
-                    TaskState::Error { .. }
-                )
-            },
-            || "publication failure was not reported".to_owned(),
-        );
-    drop(publication_failure);
+    // A failed middle source must not discard earlier success or stop later
+    // sources.
+    let materialization_failure = FailpointGuard::new().cfg(
+        "online_pack_before_keyspace_materialization",
+        "1*off->1*return",
+    );
+    block_on(api.online_pack_backup(102, &["ks1", "ks2", "ks3"])).unwrap();
+    let results = wait_online_pack_results(&api, 102);
+    drop(materialization_failure);
+    assert!(
+        matches!(&results[0], PackKeyspaceResult::Succeeded { keyspace_name, .. } if keyspace_name == "ks1")
+    );
+    assert!(
+        matches!(&results[1], PackKeyspaceResult::Failed { keyspace_name, error } if keyspace_name == "ks2" && error.contains("injected"))
+    );
+    assert!(
+        matches!(&results[2], PackKeyspaceResult::Succeeded { keyspace_name, .. } if keyspace_name == "ks3")
+    );
     let (objects, _) = dfs
         .list_objects("", Some("packed_backup/online/"), Some(1000))
         .unwrap();
@@ -2340,7 +2398,7 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
         .into_iter()
         .filter(|o| o.key.ends_with(".packed.meta"))
         .collect::<Vec<_>>();
-    assert_eq!(manifests.len(), 3);
+    assert_eq!(manifests.len(), 4);
     for object in manifests {
         let path = object.key.clone();
         let bytes = runtime
@@ -2374,24 +2432,30 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     let keyspaces = names.iter().map(String::as_str).collect::<Vec<_>>();
     assert!(serde_json::to_vec(&keyspaces).unwrap().len() > u16::MAX as usize);
     block_on(api.online_pack_backup(103, &keyspaces)).unwrap();
-    TryWaiter::timeout(30)
-        .interval_dur(Duration::from_millis(100))
-        .must_wait(
-            || {
-                let task = block_on(api.get_task_status(103)).unwrap();
-                match task.state() {
-                    TaskState::Error { error } => {
-                        assert!(error.contains("keyspace not found"), "{}", error);
-                        true
-                    }
-                    state => {
-                        assert!(!state.is_done(), "unexpected success: {:?}", state);
-                        false
-                    }
-                }
-            },
-            || "large JSON request did not reach source discovery".to_owned(),
-        );
+    let results = wait_online_pack_results(&api, 103);
+    assert_eq!(results.len(), keyspaces.len());
+    assert!(results.iter().all(|result| matches!(result, PackKeyspaceResult::Failed { error, .. } if error.contains("keyspace not found"))));
+
+    // Invalid input for one source does not prevent a later valid source.
+    block_on(api.online_pack_backup(104, &["missing", "ks2"])).unwrap();
+    let results = wait_online_pack_results(&api, 104);
+    assert!(
+        matches!(&results[0], PackKeyspaceResult::Failed { keyspace_name, .. } if keyspace_name == "missing")
+    );
+    assert!(
+        matches!(&results[1], PackKeyspaceResult::Succeeded { keyspace_name, .. } if keyspace_name == "ks2")
+    );
+
+    // Publication is final even if a post-publication check fails.
+    let after_publication =
+        FailpointGuard::new().cfg("online_pack_after_manifest_publication", "return");
+    block_on(api.online_pack_backup(105, &["ks1", "ks2"])).unwrap();
+    assert!(
+        wait_online_pack_results(&api, 105)
+            .iter()
+            .all(|result| matches!(result, PackKeyspaceResult::Succeeded { .. }))
+    );
+    drop(after_publication);
     cluster.stop();
     drop(control);
     drop(dfs);

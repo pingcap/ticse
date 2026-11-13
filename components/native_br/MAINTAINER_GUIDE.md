@@ -391,8 +391,8 @@ captures, including Store preparation, independently of metadata requests.
 The client buffers and decodes at most two Region payloads at a time.
 Completed memtable allocations stay in memory
 within the request's `online-pack-memtable-memory-limit` (default 1 GiB);
-captures that do not fit spill to the job's temporary directory. Zero spills
-every capture. The budget excludes receive/decode buffers and engine memory.
+captures that do not fit own temporary spill files until materialization or discard.
+Zero spills every capture. The budget excludes receive/decode buffers and engine memory.
 Receive admission applies backpressure to active Store response bodies,
 independently of the Store capture limit. Waiting for a receive slot is bounded
 by the attempt deadline without consuming a Store's active receive timeout. Once
@@ -415,6 +415,13 @@ prefix. The filename uses the full shared PD TSO, so keyspace-local listings
 sort by backup time. Its `safe_ts` equals `backup_ts`: it promises that point in
 time only.
 Timestamp truncation and schema preparation remain restore-time operations.
+The batch returns one outcome per input keyspace. Preparation, GC leases,
+capture validation, materialization, and publication failures belong to that
+source; later sources continue. Successful manifest publication is final even
+if a post-publication check fails. Common setup failures may affect all sources.
+Each Store batch checks only its sources' guards. Lost guards interrupt the batch;
+completed Regions survive, unfinished Regions retry, and healthy later batches run.
+Retry discovery isolates topology errors per source and bounds metadata concurrency.
 
 Capture groups Regions across source keyspaces by leader Store into bounded
 streaming requests. A Region is retained only after its explicit completion

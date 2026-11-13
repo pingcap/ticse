@@ -2371,6 +2371,21 @@ pub mod v1x {
                 })
                 .await
                 .unwrap()
+                .map(|results| {
+                    results
+                        .into_iter()
+                        .map(|source| match source.result {
+                            Ok(backup) => PackKeyspaceResult::Succeeded {
+                                keyspace_name: source.keyspace_name,
+                                backup,
+                            },
+                            Err(err) => PackKeyspaceResult::Failed {
+                                keyspace_name: source.keyspace_name,
+                                error: err.to_string(),
+                            },
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .map_err(Error::from)
             }
             .await;
@@ -2643,7 +2658,7 @@ pub mod v1x {
         max_throughput: ReadableSize,
     }
 
-    #[derive(Serialize, Debug, Deserialize)]
+    #[derive(Clone, Serialize, Debug, Deserialize)]
     pub struct PackedBackupView {
         pub cluster_id: u64,
         pub backup_ts: u64,
@@ -2653,6 +2668,20 @@ pub mod v1x {
         pub engine_size: u64,
         pub keyspace_size: u64,
         pub path: String,
+    }
+
+    /// An online-pack batch reports one independent outcome for every source.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    pub enum PackKeyspaceResult {
+        Succeeded {
+            keyspace_name: String,
+            backup: PackedBackupView,
+        },
+        Failed {
+            keyspace_name: String,
+            error: String,
+        },
     }
 
     #[derive(Deserialize)]

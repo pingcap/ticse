@@ -22,7 +22,6 @@ use cloud_server::status_server::{
 use futures::{StreamExt, TryStreamExt, stream};
 use http::Request;
 use hyper::Body;
-use itertools::Itertools;
 use kvengine::{
     dfs::{Dfs, FileType},
     read::ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION,
@@ -1068,22 +1067,25 @@ fn prepare_online_pack_sources(
     runtime: Arc<Runtime>,
     config: &RestoreConfig,
     deadline: RestoreDeadline,
-) -> Result<Vec<PreparedOnlinePackSource>> {
+) -> Vec<Result<PreparedOnlinePackSource>> {
     let mut ids = HashSet::new();
-    let mut sources = Vec::with_capacity(names.len());
+    let mut sources: Vec<Result<KeyspaceMeta>> = Vec::with_capacity(names.len());
     for name in names {
-        deadline.remaining("online pack source discovery")?;
-        let keyspace = pd_client.load_keyspace(name.clone())?;
-        if keyspace.get_name() != name
-            || keyspace.get_state() != kvproto::keyspacepb::KeyspaceState::Enabled
-            || ApiV2::is_default_keyspace(keyspace.get_id())
-            || !ids.insert(keyspace.get_id())
-        {
-            return Err(box_err!(
-                "online pack requires unique ENABLED non-default keyspaces"
-            ));
-        }
-        sources.push(keyspace);
+        let source = (|| {
+            deadline.remaining("online pack source discovery")?;
+            let keyspace = pd_client.load_keyspace(name.clone())?;
+            if keyspace.get_name() != name
+                || keyspace.get_state() != kvproto::keyspacepb::KeyspaceState::Enabled
+                || ApiV2::is_default_keyspace(keyspace.get_id())
+                || !ids.insert(keyspace.get_id())
+            {
+                return Err(box_err!(
+                    "online pack requires unique ENABLED non-default keyspaces"
+                ));
+            }
+            Ok(keyspace)
+        })();
+        sources.push(source);
     }
     // Drain blocking guard installations before dropping successful guards on
     // failure. Dropping their JoinHandles would leave detached work.
@@ -1094,6 +1096,7 @@ fn prepare_online_pack_sources(
                 let mut pd_control = pd_control.clone();
                 let runtime = runtime.clone();
                 async move {
+                    let keyspace = keyspace?;
                     deadline
                         .run(
                             "online pack source boundaries",
@@ -1146,8 +1149,6 @@ fn prepare_online_pack_sources(
             .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
             .collect::<Vec<Result<_>>>()
             .await
-            .into_iter()
-            .collect()
     })
 }
 
@@ -1163,6 +1164,13 @@ fn validate_captured_source_versions<M>(
         .collect::<Vec<_>>();
     captured.sort_unstable_by(|left, right| left.start_key.cmp(right.start_key));
     validate_source_region_version_transition(baseline, &captured)
+}
+
+/// One source's outcome in an online pack batch. Errors do not invalidate
+/// successful manifests for other keyspaces in the same batch.
+pub struct OnlinePackResult<T> {
+    pub keyspace_name: String,
+    pub result: Result<T>,
 }
 
 /// Packs live keyspaces at one common timestamp without reconstructing WAL or
@@ -1183,7 +1191,7 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
     pd_client: Arc<dyn PdClient>,
     master_key: Option<MasterKey>,
     mut summarize: impl FnMut(PackedBackupMeta) -> T,
-) -> Result<Vec<T>> {
+) -> Result<Vec<OnlinePackResult<T>>> {
     if names.is_empty() || !cfg.backup_name.is_empty() {
         return Err(box_err!(
             "online pack requires keyspaces and no backup_name"
@@ -1203,129 +1211,190 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
     let deadline = RestoreDeadline::after(config.online_snapshot_attempt_timeout.0)?;
-    let sources = prepare_online_pack_sources(
+    let prepared = prepare_online_pack_sources(
         names,
         pd_client.clone(),
         pd_control.clone(),
         runtime.clone(),
         &config,
         deadline,
-    )?;
-    deadline.remaining("online pack timestamp selection")?;
-    let backup_ts = runtime
-        .block_on(deadline.run("online pack timestamp selection", async {
-            Ok(pd_client.get_tso().await?)
-        }))?
-        .into_inner();
-    let mut leases = Vec::new();
-    let result = (|| {
-        // Protect later keyspaces while earlier ones are materialized.
+    );
+    // Pending cells retain the input order while each phase filters failed
+    // sources out of the shared work without discarding their errors.
+    let mut outcomes: Vec<Option<Result<T>>> = (0..names.len()).map(|_| None).collect();
+    let mut ready = Vec::new();
+    for (index, source) in prepared.into_iter().enumerate() {
+        match source {
+            Ok(source) => ready.push((index, source)),
+            Err(err) => outcomes[index] = Some(Err(err)),
+        }
+    }
+    if !ready.is_empty() {
+        let backup_ts = runtime
+            .block_on(deadline.run("online pack timestamp selection", async {
+                Ok(pd_client.get_tso().await?)
+            }))?
+            .into_inner();
         let lease_results = runtime.block_on(async {
-            stream::iter(&sources)
-                .map(|source| {
-                    deadline.run(
-                        "online pack GC lease acquisition",
-                        KeyspaceSafePointLease::acquire(
-                            pd_client.clone(),
-                            source.keyspace.get_id(),
-                            format!("online-pack-{backup_ts}"),
-                            backup_ts,
-                        ),
-                    )
+            stream::iter(ready)
+                .map(|(index, source)| {
+                    let pd_client = pd_client.clone();
+                    async move {
+                        let lease = deadline
+                            .run(
+                                "online pack GC lease acquisition",
+                                KeyspaceSafePointLease::acquire(
+                                    pd_client,
+                                    source.keyspace.get_id(),
+                                    format!("online-pack-{backup_ts}"),
+                                    backup_ts,
+                                ),
+                            )
+                            .await;
+                        (index, source, lease)
+                    }
                 })
                 .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
                 .collect::<Vec<_>>()
                 .await
         });
-        // Partition every result so all successful leases reach cleanup below.
-        let (acquired, errors): (Vec<_>, Vec<_>) = lease_results.into_iter().partition_result();
-        leases = acquired;
-        if let Some(err) = errors.into_iter().next() {
-            return Err(err);
-        }
-        let security_manager = pd_client.get_security_mgr();
-        let client = box_try!(security_manager.http_client(hyper::Client::builder()));
-        reporter.report_step(PackBackupStep::CaptureOnlineSnapshot);
-        // Drain capture futures before releasing scheduling guards and GC
-        // leases, including on partial failure.
-        let captures = runtime.block_on(batch::capture_online_pack_sources(
-            sources,
-            &leases,
-            &pd_control,
-            &config,
-            batch::CaptureContext {
-                pd_client: pd_client.clone(),
-                security_manager: &security_manager,
-                client: &client,
-                branch_ts: backup_ts,
-                timeout: config.timeout_restore_snapshot.0,
-                deadline,
-                buffer: batch::CaptureBuffer::new(
-                    work_dir.path().join("captures"),
-                    config.online_pack_memtable_memory_limit.0,
-                )?,
-            },
-        ))?;
-        let mut backups = Vec::with_capacity(captures.len());
-        for ((keyspace, snapshots), safe_point) in captures.into_iter().zip(&leases) {
-            let path = crate::backup::packed_backup_prefixed(
-                &dfs.get_prefix(),
-                &format!("online/{}/{backup_ts:020}.packed.meta", keyspace.get_id()),
-            );
-            deadline.remaining("online pack materialization")?;
-            safe_point.check_healthy()?;
-            let keyspace_work_path = work_dir.path().join(keyspace.get_id().to_string());
-            let packed = materialize_online_pack(
-                snapshots,
-                &keyspace,
-                backup_ts,
-                &config,
-                pd_client.clone(),
-                dfs.clone(),
-                keyspace_work_path.clone(),
-                master_key.clone(),
-                &runtime,
-                reporter.as_ref(),
-                deadline,
-            )?;
-            // Reclaim this engine's cache before processing later keyspaces.
-            // Pending capture spills remain owned by the job directory.
-            box_try!(std::fs::remove_dir_all(keyspace_work_path));
-            safe_point.check_healthy()?;
-            if pd_client.load_keyspace_by_id(keyspace.get_id())? != keyspace {
-                return Err(box_err!(
-                    "source keyspace metadata changed during online pack"
-                ));
+        let mut indices = Vec::new();
+        let mut sources = Vec::new();
+        let mut leases = Vec::new();
+        for (index, source, lease) in lease_results {
+            match lease {
+                Ok(lease) => {
+                    indices.push(index);
+                    sources.push(source);
+                    leases.push(lease);
+                }
+                Err(err) => outcomes[index] = Some(Err(err)),
             }
-            let packed = PackedBackupMeta {
-                copyable_path: format!("{}/{path}", dfs.get_storage_name()),
-                packed_content: packed,
-            };
-            reporter.report_step(PackBackupStep::CreateMeta);
-            let data = box_try!(packed.packed_content.write_to_bytes());
-            // A timed-out PUT may still publish. Shared cluster files must
-            // remain available even when the publication outcome is unknown.
-            runtime.block_on(async {
-                tokio::time::timeout(
-                    deadline.remaining("online pack manifest publication")?,
-                    dfs.put_object(path.clone(), data.into(), path.clone()),
-                )
-                .await
-                .map_err(|err| -> Error { box_err!(err) })??;
-                Result::Ok(())
-            })?;
-            fail::fail_point!("online_pack_after_manifest_publication", |_| {
-                Err(box_err!("injected online pack publication failure"))
-            });
-            deadline.remaining("online pack publication completion")?;
-            backups.push(summarize(packed));
         }
-        Ok(backups)
-    })();
-    for lease in leases {
-        runtime.block_on(lease.close());
+        let result = (|| -> Result<()> {
+            let security_manager = pd_client.get_security_mgr();
+            let client = box_try!(security_manager.http_client(hyper::Client::builder()));
+            reporter.report_step(PackBackupStep::CaptureOnlineSnapshot);
+            let captures = runtime.block_on(batch::capture_online_pack_sources(
+                sources,
+                &leases,
+                &pd_control,
+                &config,
+                batch::CaptureContext {
+                    pd_client: pd_client.clone(),
+                    security_manager: &security_manager,
+                    client: &client,
+                    branch_ts: backup_ts,
+                    timeout: config.timeout_restore_snapshot.0,
+                    deadline,
+                    buffer: batch::CaptureBuffer::new(
+                        work_dir.path().join("captures"),
+                        config.online_pack_memtable_memory_limit.0,
+                    )?,
+                    discovery_limit: tokio::sync::Semaphore::new(
+                        ONLINE_SNAPSHOT_REQUEST_CONCURRENCY,
+                    ),
+                },
+            ));
+            for ((index, (keyspace, snapshots)), safe_point) in
+                indices.iter().copied().zip(captures).zip(&leases)
+            {
+                let keyspace_work_path = work_dir.path().join(keyspace.get_id().to_string());
+                let result = (|| -> Result<()> {
+                    let snapshots = snapshots?;
+                    deadline.remaining("online pack materialization")?;
+                    safe_point.check_healthy()?;
+                    fail::fail_point!("online_pack_before_keyspace_materialization", |_| {
+                        Err(box_err!("injected keyspace materialization failure"))
+                    });
+                    let packed = materialize_online_pack(
+                        snapshots,
+                        &keyspace,
+                        backup_ts,
+                        &config,
+                        pd_client.clone(),
+                        dfs.clone(),
+                        keyspace_work_path.clone(),
+                        master_key.clone(),
+                        &runtime,
+                        reporter.as_ref(),
+                        deadline,
+                    )?;
+                    box_try!(std::fs::remove_dir_all(&keyspace_work_path));
+                    safe_point.check_healthy()?;
+                    if pd_client.load_keyspace_by_id(keyspace.get_id())? != keyspace {
+                        return Err(box_err!(
+                            "source keyspace metadata changed during online pack"
+                        ));
+                    }
+                    let path = crate::backup::packed_backup_prefixed(
+                        &dfs.get_prefix(),
+                        &format!("online/{}/{backup_ts:020}.packed.meta", keyspace.get_id()),
+                    );
+                    let packed = PackedBackupMeta {
+                        copyable_path: format!("{}/{path}", dfs.get_storage_name()),
+                        packed_content: packed,
+                    };
+                    reporter.report_step(PackBackupStep::CreateMeta);
+                    let data = box_try!(packed.packed_content.write_to_bytes());
+                    // A timed-out PUT may still publish. Never delete shared
+                    // cluster files when its publication outcome is uncertain.
+                    runtime.block_on(async {
+                        tokio::time::timeout(
+                            deadline.remaining("online pack manifest publication")?,
+                            dfs.put_object(path.clone(), data.into(), path.clone()),
+                        )
+                        .await
+                        .map_err(|err| -> Error { box_err!(err) })??;
+                        Result::Ok(())
+                    })?;
+                    info!("online pack manifest published";
+                        "path" => &packed.copyable_path, "keyspace" => &keyspace.name,
+                        "backup_ts" => backup_ts);
+                    outcomes[index] = Some(Ok(summarize(packed)));
+                    // Publication is this keyspace's success boundary. Later
+                    // failures must neither change it nor stop other sources.
+                    fail::fail_point!("online_pack_after_manifest_publication", |_| {
+                        Err(box_err!("injected online pack publication failure"))
+                    });
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    warn!("online pack keyspace failed"; "keyspace" => &keyspace.name, "err" => ?err);
+                    if outcomes[index].is_none() {
+                        outcomes[index] = Some(Err(err));
+                    }
+                }
+                if keyspace_work_path.exists() {
+                    if let Err(err) = std::fs::remove_dir_all(&keyspace_work_path) {
+                        warn!("failed to clean online pack cache"; "path" => ?keyspace_work_path, "err" => ?err);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        // Drain every acquired lease after capture and materialization finish,
+        // including common setup failures that precede per-source results.
+        for lease in leases {
+            runtime.block_on(lease.close());
+        }
+        if let Err(err) = result {
+            for index in indices {
+                if outcomes[index].is_none() {
+                    outcomes[index] = Some(Err(box_err!("{}", err)));
+                }
+            }
+        }
     }
-    result
+    Ok(names
+        .iter()
+        .cloned()
+        .zip(outcomes)
+        .map(|(keyspace_name, result)| OnlinePackResult {
+            keyspace_name,
+            result: result.expect("every online pack source has an outcome"),
+        })
+        .collect())
 }
 
 /// Creates a near-current branch from live source Region leader snapshots and
@@ -1663,6 +1732,8 @@ mod tests {
             &config,
             RestoreDeadline::after(Duration::from_secs(10)).unwrap(),
         )
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
         assert_eq!(
             observed_peak.load(Ordering::SeqCst),
