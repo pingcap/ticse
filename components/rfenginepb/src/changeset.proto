@@ -115,7 +115,7 @@ message FileDependency {
 
 // Raft-group-scoped export state. Its storage or message envelope supplies the
 // Region identity.
-message RegionExportState {
+message RegionState {
     InitialSnapshot initial_snapshot = 1;
     uint64 exported_index = 2;
     repeated FileDependency dependency_objects = 3;
@@ -128,13 +128,13 @@ message InitialSnapshot {
     uint64 index = 1;
     oneof data {
         bytes snapshot_data = 2;
-        SegmentPosition in_segment = 3;
+        SnapshotPosition in_segment = 3;
     }
 }
 
-// An entry ordinal within one immutable segment.
-message SegmentPosition {
-    uint64 id = 1;
+// A snapshot ordinal within one immutable segment metadata object.
+message SnapshotPosition {
+    uint64 segment_meta_id = 1;
     uint64 index = 2;
 }
 
@@ -147,9 +147,15 @@ message RaftEntryRecord {
     bytes data = 6;
 }
 
-message RaftEntrySegmentRegionBlock {
+message RaftLogSegmentBlock {
+    uint32 version = 1;
+    repeated RaftEntryRecord entries = 2;
+    uint32 checksum = 3;
+}
+
+message RaftLogSegmentBlockRef {
     uint64 region_id = 1;
-    // Byte range of the independently compressed block in the data object.
+    // Byte range of the independently compressed block in the segment object.
     uint64 compressed_offset = 2;
     uint64 compressed_length = 3;
     // Inclusive Raft index range of this Region block.
@@ -165,57 +171,56 @@ message RaftEntrySegmentRegionBlock {
     uint64 last_payload_index = 8;
 }
 
-message RaftEntrySegmentData {
+message RaftLogSegmentRef {
     uint32 keyspace_id = 1;
-    uint64 id = 2;
+    uint64 segment_id = 2;
     // Uses rfengine CompressionType values.
     uint32 compression_type = 3;
     // Blocks are ordered by (entry_type, region_id) and stored contiguously.
-    repeated RaftEntrySegmentRegionBlock region_blocks = 4;
+    repeated RaftLogSegmentBlockRef block_refs = 4;
 }
 
-message RaftEntrySegment {
+message RaftLogSegmentMeta {
     uint32 version = 1;
-    uint64 segment_id = 2;
-    repeated RaftEntryRecord entries = 3;
+    reserved 2;
     uint32 checksum = 4;
     // Writer cluster/store IDs are for debugging and future use only.
     // Readers must not validate these IDs.
     uint64 cluster_id = 5;
-    repeated RaftEntrySegmentData segment_data = 6;
+    repeated RaftLogSegmentRef segment_refs = 6;
     uint64 store_id = 7;
     // Inline snapshots addressed by their zero-based entry ordinal.
     repeated InitialSnapshot initial_snapshots = 8;
 }
 
-message RaftGroupBackupMeta {
+message RaftLogBackupMeta {
     uint64 cluster_id = 1;
     uint64 backup_ts = 2;
-    repeated RegionExport regions = 3;
+    repeated RegionMeta regions = 3;
     // Earliest MVCC timestamp retained throughout Region capture.
     uint64 safe_ts = 4;
 }
 
 // Store RPC response. Every requested Region has a result, including failures.
-message RaftGroupBackupResponse {
-    repeated RegionExportResult results = 1;
+message RaftLogBackupResponse {
+    repeated RegionMetaResult results = 1;
 }
 
-message RegionExportResult {
+message RegionMetaResult {
     uint64 region_id = 1;
     reserved 3, 4;
     oneof result {
-        RegionExport export = 2;
+        RegionMeta region_meta = 2;
         // Serialized errorpb.Error, interpreted by the requesting operation.
         bytes error = 5;
     }
 }
 
 // One backup Region and its captured export state.
-message RegionExport {
+message RegionMeta {
     uint64 region_id = 1;
     uint64 epoch_version = 2;
     bytes start_key = 3;
     bytes end_key = 4;
-    RegionExportState state = 5;
+    RegionState state = 5;
 }

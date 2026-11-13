@@ -1148,7 +1148,7 @@ Storage engine operations.
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
 - Optional backup_ts waits are coordinated via ConcurrencyManager.
-- [Raft-group backup](../rfstore/src/store/raft_group_backup/mod.rs) is independent
+- [Raft-log backup](../rfstore/src/store/raft_log_backup/mod.rs) is independent
   of ordinary lightweight backup. Normal commit progress after the captured
   target must not delay completion.
 - WAL progress is returned asynchronously via rfengine callbacks.

@@ -103,12 +103,10 @@ fn test_rfstore_online_config() {
     resource_controller
         .set_transfer_leader_limiter(TransferLeaderLimiter::new(cfg.resource_control.clone()));
 
-    let backup_policy = Arc::new(
-        rfstore::store::raft_group_backup::policy::BackupPolicy::new(
-            dfs.get_runtime().handle(),
-            pd_client.clone(),
-        ),
-    );
+    let backup_policy = Arc::new(rfstore::store::raft_log_backup::policy::BackupPolicy::new(
+        dfs.get_runtime().handle(),
+        pd_client.clone(),
+    ));
     system
         .spawn(
             store,

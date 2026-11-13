@@ -189,12 +189,10 @@ impl Simulator for NodeCluster {
         let txn_file_lock_resolve_limiter =
             TxnFileLockResolveLimiter::new(rf_store_cfg.txn_file_lock_active_resolve.concurrency);
 
-        let backup_policy = Arc::new(
-            rfstore::store::raft_group_backup::policy::BackupPolicy::new(
-                engines.kv.get_dfs().get_runtime().handle(),
-                self.pd_client.clone(),
-            ),
-        );
+        let backup_policy = Arc::new(rfstore::store::raft_log_backup::policy::BackupPolicy::new(
+            engines.kv.get_dfs().get_runtime().handle(),
+            self.pd_client.clone(),
+        ));
         node.start(
             engines,
             Box::new(simulate_trans.clone()),

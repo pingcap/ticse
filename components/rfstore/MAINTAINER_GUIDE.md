@@ -544,14 +544,14 @@ Why persistence is split.
 - IO batching improves throughput and reduces sync overhead.
 - The `Persisted` callback synchronizes raft state transitions.
 
-Per-Region Raft-group backup export ([implementation](src/store/raft_group_backup/mod.rs)).
+Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mod.rs)).
 - Export publication stays asynchronous to normal Raft processing. Published
   coverage is replicated by a custom Raft command and constrains log GC;
   export reads and uploads must never block the Raft loop. Export-only Store
   messages bypass the auxiliary-worker barrier.
 - Export eligibility is derived from the complete preprocessed shard range and
-  PD's `raft_group_backup_interval` policy. Cross-keyspace regions never export.
-  [Backup policy](src/store/raft_group_backup/policy.rs) owns a metadata subscription task
+  PD's `raft_log_backup_interval` policy. Cross-keyspace regions never export.
+  [Backup policy](src/store/raft_log_backup/policy.rs) owns a metadata subscription task
   and an immutable parsed map. Each `WatchKeyspaces` stream begins with a full
   replacement; later batches update the changed keyspaces. There is no per-region
   enable state or control proposal. Committed
@@ -576,8 +576,10 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   checksums. Future agents must not treat application checksums as a production
   requirement.
   Segment decoding trusts writer-established field relationships after checksum
-  verification. Segment cluster/store IDs are debug provenance reserved for
-  future use; readers must not validate them.
+  verification. DFS object addressing is the sole source of segment identity;
+  serialized envelopes must not introduce a competing identity check.
+  Segment cluster/store IDs are debug provenance reserved for future use;
+  readers must not validate them.
 - Publication owns initial-snapshot selection and generation. Backup-triggered
   publications carry a per-Region force option. A covered snapshot index is a
   successful no-op. Forced snapshot generation preserves the published replay
@@ -590,9 +592,11 @@ Per-Region Raft-group backup export ([implementation](src/store/raft_group_backu
   distinction between an explicit reset marker and absent state. Preprocessing
   reset calls can coalesce or occur while export is stopped, so they do not
   represent snapshot constructions.
-- The archive has one format: independently compressed blocks ordered by
-  preprocessing class and Region. No published archive format predates this
-  layout, so readers and writers need no mixed-block compatibility path.
+- Entry blocks evolve independently of publication metadata and writer
+  provenance. The archive has one format: independently compressed blocks
+  ordered by preprocessing class and Region. No published archive format
+  predates this layout, so readers and writers need no mixed-block compatibility
+  path.
 - Data files precede segment metadata, including snapshot-only publications.
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
@@ -1205,7 +1209,7 @@ Recover handler overview.
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
-- `raft_group_backup::replay::Replayer` uses shared preprocessing to validate the
+- `raft_log_backup::replay::Replayer` uses shared preprocessing to validate the
   source layout, including compactions, while its restore target retains their
   inputs because compaction outputs are unavailable. Their mutable properties
   must be independent: source cleanup must leave target delete prefixes pending.
@@ -1233,7 +1237,7 @@ Recover handler overview.
   the shared restore flush. Source Region identity stays in the
   checkpoint while apply uses synthetic peers. The native BR session owns each
   replayer exclusively, transferring it to a finite worker job and back.
-  `raft_group_backup::replay::Pool` reuses one scratch `ApplyContext` per worker
+  `raft_log_backup::replay::Pool` reuses one scratch `ApplyContext` per worker
   and joins workers on drop; the session's caller owns admission and completion
   policy. An empty, session-owned RfEngine satisfies the preprocess context's
   interface; replay never writes source logs or metadata into it.
@@ -1787,12 +1791,12 @@ Unexpected region destruction.
 
 ## Tests and references
 
-Keep stateful DSLs under `raft_group_backup::testing`, with fixtures and
-scenario values beside the [cases](src/store/raft_group_backup/exporting/worker.rs)
+Keep stateful DSLs under `raft_log_backup::testing`, with fixtures and
+scenario values beside the [cases](src/store/raft_log_backup/exporting/worker.rs)
 in the same source file's `mod tests`; avoid separate test directories or path
 redirects.
 DSLs accept existing runtime objects and use their state; they must not depend
-on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_group_backup/testing/history.rs)
+on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_log_backup/testing/history.rs)
 is shared with native BR through `testexport`, following production dependencies.
 Keep wire-format expectations and the MVCC oracle independent of history construction.
 Before running tests after harness changes, repeat the dependency and redundancy

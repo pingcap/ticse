@@ -9,7 +9,7 @@ mod load_data;
 pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
-pub mod raft_group_backup;
+pub mod raft_log_backup;
 mod remote_cop;
 mod remote_cop_batch;
 mod schema_manager;
@@ -923,7 +923,7 @@ fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
         Ok(data) => match toml::from_slice::<Config>(&data) {
             Ok(config) => {
                 if let Err(err) = br_manager.update_config(config) {
-                    error!("invalid raft-group backup config"; "err" => err);
+                    error!("invalid raft-log backup config"; "err" => err);
                 }
             }
             Err(e) => error!("failed to parse config file {:?}", e),

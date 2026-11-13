@@ -589,8 +589,8 @@ pub enum FileType {
     FtsPackedFile = 6,
     FtsDedicatedFile = 7,
     EncryptionDict = 8,
-    RaftLogSegment = 9,
-    RaftLogSegmentData = 10,
+    RaftLogSegmentMeta = 9,
+    RaftLogSegment = 10,
 }
 
 impl FileType {
@@ -607,19 +607,9 @@ impl FileType {
             FileType::VectorIndex => "vec/",
             FileType::FtsPackedFile | FileType::FtsDedicatedFile => "fts/",
             FileType::EncryptionDict => "encdict/",
+            FileType::RaftLogSegmentMeta => "raft_log/segment_meta/",
             FileType::RaftLogSegment => "raft_log/segments/",
-            FileType::RaftLogSegmentData => "raft_log/segment_data/",
         }
-    }
-
-    /// Builds an object key relative to the DFS namespace.
-    fn rel_file_key(self, file_id: u64) -> String {
-        let partition = fingerprint64(&file_id.to_le_bytes()) as u8;
-        format!(
-            "{}{partition:02x}/{file_id:016x}.{}",
-            self.prefix(),
-            self.suffix()
-        )
     }
 
     /// Builds an object key within the given DFS namespace.
@@ -664,8 +654,8 @@ impl FileType {
             6 => Some(FileType::FtsPackedFile),
             7 => Some(FileType::FtsDedicatedFile),
             8 => Some(FileType::EncryptionDict),
-            9 => Some(FileType::RaftLogSegment),
-            10 => Some(FileType::RaftLogSegmentData),
+            9 => Some(FileType::RaftLogSegmentMeta),
+            10 => Some(FileType::RaftLogSegment),
             _ => None,
         }
     }
@@ -681,8 +671,8 @@ impl FileType {
             FileType::FtsPackedFile => "ftspack",
             FileType::FtsDedicatedFile => "ftsded",
             FileType::EncryptionDict => "encdict",
+            FileType::RaftLogSegmentMeta => "meta",
             FileType::RaftLogSegment => "segment",
-            FileType::RaftLogSegmentData => "data",
         }
     }
 
@@ -697,8 +687,8 @@ impl FileType {
             FileType::FtsPackedFile => PackedFileFooter::footer_size(),
             FileType::FtsDedicatedFile => DedicatedFileFooter::footer_size(),
             FileType::EncryptionDict => unimplemented!(), // TODO
+            FileType::RaftLogSegmentMeta => unimplemented!(),
             FileType::RaftLogSegment => unimplemented!(),
-            FileType::RaftLogSegmentData => unimplemented!(),
         }
     }
 }
@@ -720,8 +710,8 @@ pub fn get_file_type_from_key(key: &str) -> &'static str {
         FileType::Columnar,
         FileType::VectorIndex,
         FileType::EncryptionDict,
+        FileType::RaftLogSegmentMeta,
         FileType::RaftLogSegment,
-        FileType::RaftLogSegmentData,
     ] {
         let suffix = file_type.suffix();
         if key.ends_with(&format!(".{}", suffix)) {
@@ -830,8 +820,8 @@ impl LocalFs {
             FileType::FtsPackedFile => self.local_ftspack_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_ftsdedicated_file_path(file_id),
             FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
+            FileType::RaftLogSegmentMeta => self.dir.join(format!("{:016x}.meta", file_id)),
             FileType::RaftLogSegment => self.dir.join(format!("{:016x}.segment", file_id)),
-            FileType::RaftLogSegmentData => self.dir.join(format!("{:016x}.data", file_id)),
         }
     }
 }
@@ -1211,15 +1201,15 @@ mod tests {
     fn check_enumeration(fs: &dyn Dfs) {
         fs.get_runtime().block_on(async {
             assert!(
-                fs.enumerate(FileType::RaftLogSegment)
+                fs.enumerate(FileType::RaftLogSegmentMeta)
                     .try_collect::<Vec<_>>()
                     .await
                     .unwrap()
                     .is_empty()
             );
-            let segments = fs.enumerate(FileType::RaftLogSegment);
+            let segments = fs.enumerate(FileType::RaftLogSegmentMeta);
             let expected = vec![0, 3, 9, u64::MAX];
-            for value in 0..=FileType::RaftLogSegmentData as u8 {
+            for value in 0..=FileType::RaftLogSegment as u8 {
                 let file_type = FileType::from_u8(value).unwrap();
                 for &id in expected.iter().rev() {
                     fs.create(
@@ -1233,7 +1223,7 @@ mod tests {
             }
             // Enumeration observes files created before its first poll.
             assert_eq!(segments.try_collect::<Vec<_>>().await.unwrap(), expected);
-            for value in 0..=FileType::RaftLogSegmentData as u8 {
+            for value in 0..=FileType::RaftLogSegment as u8 {
                 let file_type = FileType::from_u8(value).unwrap();
                 let ids = fs
                     .enumerate(file_type)

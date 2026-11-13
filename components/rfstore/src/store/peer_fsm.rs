@@ -92,7 +92,7 @@ use crate::{
         notify_req_region_removed,
         peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
-        raft_group_backup::exporting,
+        raft_log_backup::exporting,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
         write_engine_meta, write_engine_meta_diff,
@@ -910,9 +910,9 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
             // TODO: Group these operations under one CasualMessage variant carrying
-            // a raft_group_backup-owned message enum, and move their dispatch into that
-            // module. Use RaftGroupBackup naming consistently; RaftLogExport is legacy.
-            CasualMessage::PrepareRaftGroupBackup {
+            // a raft_log_backup-owned message enum, and move their dispatch into that
+            // module. Use RaftLogBackup naming consistently; RaftLogExport is legacy.
+            CasualMessage::PrepareRaftLogBackup {
                 requested,
                 force_generate_initial_snapshot,
                 preparation,
@@ -979,7 +979,7 @@ impl<'a> PeerMsgHandler<'a> {
                             .read_index;
                         router.send_casual_msg(
                             region_id,
-                            CasualMessage::RaftGroupBackupReadReady {
+                            CasualMessage::RaftLogBackupReadReady {
                                 target,
                                 preparation,
                             },
@@ -988,7 +988,7 @@ impl<'a> PeerMsgHandler<'a> {
                     None,
                 );
             }
-            CasualMessage::RaftGroupBackupReadReady {
+            CasualMessage::RaftLogBackupReadReady {
                 target,
                 preparation,
             } => {
@@ -996,7 +996,7 @@ impl<'a> PeerMsgHandler<'a> {
                     .export
                     .prepare_backup(&self.fsm.peer, self.ctx, target, preparation);
             }
-            CasualMessage::ProposeRaftGroupBackupState {
+            CasualMessage::ProposeRaftLogBackupState {
                 peer_id,
                 update,
                 processed,
@@ -1015,7 +1015,7 @@ impl<'a> PeerMsgHandler<'a> {
                     return;
                 }
                 let mut builder = CustomBuilder::new();
-                builder.set_export_state(&update);
+                builder.set_region_state(&update);
                 let mut request = RaftCmdRequest::default();
                 request.mut_header().set_region_id(self.region_id());
                 request.mut_header().set_region_epoch(
@@ -1037,13 +1037,13 @@ impl<'a> PeerMsgHandler<'a> {
                         // Apply may finish before preprocessing's raft_wb becomes visible.
                         router.send_casual_msg(
                             region_id,
-                            CasualMessage::RaftGroupBackupStateApplied { peer_id, processed },
+                            CasualMessage::RaftLogBackupStateApplied { peer_id, processed },
                         );
                     }))
                 });
                 self.propose_raft_command(request, TraceContext::default(), callback, None);
             }
-            CasualMessage::RaftGroupBackupStateApplied { peer_id, processed } => {
+            CasualMessage::RaftLogBackupStateApplied { peer_id, processed } => {
                 if peer_id == self.fsm.peer_id() {
                     self.ctx.export_batch.processed.push(processed);
                 }
@@ -3878,10 +3878,10 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
         let truncated_idx = self.peer.get_store().truncated_index();
-        let export_state = exporting::current_export_state(self.ctx, peer_id);
+        let region_state = exporting::current_region_state(self.ctx, peer_id);
         let export_fence = self
             .peer
-            .export_fence(&self.ctx.global.backup_policy, export_state.as_ref());
+            .export_fence(&self.ctx.global.backup_policy, region_state.as_ref());
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
@@ -3949,8 +3949,8 @@ impl<'a> PeerMsgHandler<'a> {
 
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
-            if let Some(state) = &export_state {
-                exporting::write_export_state(
+            if let Some(state) = &region_state {
+                exporting::write_region_state(
                     self.ctx.persist.unclassified_writes(),
                     peer_id,
                     self.fsm.peer.region(),

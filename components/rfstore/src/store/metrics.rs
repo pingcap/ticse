@@ -101,33 +101,33 @@ lazy_static! {
 lazy_static! {
     pub static ref STORE_APPLY_LOG_HISTOGRAM_STATIC: AutoFlushHistogram =
         auto_flush_from!(STORE_APPLY_LOG_HISTOGRAM, AutoFlushHistogram);
-    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_REPLAY_DURATION_SECONDS: Histogram =
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_REPLAY_DURATION_SECONDS: Histogram =
         register_histogram!(
-            "native_br_restore_raft_group_backup_region_replay_duration_seconds",
+            "native_br_restore_raft_log_backup_region_replay_duration_seconds",
             "Duration of one successfully completed Region replay, including snapshot-only replay",
             exponential_buckets(0.001, 2.0, 20).unwrap()
         )
         .unwrap();
-    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_ENTRY_COUNT: Histogram = register_histogram!(
-        "native_br_restore_raft_group_backup_region_entry_count",
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_ENTRY_COUNT: Histogram = register_histogram!(
+        "native_br_restore_raft_log_backup_region_entry_count",
         "Committed Raft log entries consumed in one successfully completed Region replay",
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_WRITTEN_BYTES: Histogram = register_histogram!(
-        "native_br_restore_raft_group_backup_region_written_bytes",
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_WRITTEN_BYTES: Histogram = register_histogram!(
+        "native_br_restore_raft_log_backup_region_written_bytes",
         "Applier-accounted write bytes per completed Region replay, including txn-file sizes",
         exponential_buckets(1024.0, 2.0, 30).unwrap()
     )
     .unwrap();
-    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_WRITTEN_KEYS: Histogram = register_histogram!(
-        "native_br_restore_raft_group_backup_region_written_keys",
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_WRITTEN_KEYS: Histogram = register_histogram!(
+        "native_br_restore_raft_log_backup_region_written_keys",
         "Applier-accounted key writes per completed Region replay, including estimated txn-file entries",
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref NATIVE_BR_RAFT_GROUP_BACKUP_REGION_RAFT_BYTES: Histogram = register_histogram!(
-        "native_br_restore_raft_group_backup_region_raft_bytes",
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_RAFT_BYTES: Histogram = register_histogram!(
+        "native_br_restore_raft_log_backup_region_raft_bytes",
         "Serialized entry bytes consumed in one successfully completed Region replay",
         exponential_buckets(1024.0, 2.0, 30).unwrap()
     )

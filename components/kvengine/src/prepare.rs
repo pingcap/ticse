@@ -891,8 +891,8 @@ impl EngineCore {
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
                 FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
-                FileType::RaftLogSegment | FileType::RaftLogSegmentData => {
-                    unreachable!("RaftLogSegment not supported")
+                FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {
+                    unreachable!("RaftLogSegmentMeta not supported")
                 }
                 FileType::VectorIndex => {
                     let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
@@ -1425,7 +1425,7 @@ impl EngineCore {
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
             FileType::FtsPackedFile => self.local_fts_packed_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_fts_dedicated_file_path(file_id),
-            FileType::RaftLogSegment | FileType::RaftLogSegmentData => {
+            FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {
                 panic!("Raft log segments are not kvengine files")
             }
         }

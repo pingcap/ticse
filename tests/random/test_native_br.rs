@@ -35,7 +35,7 @@ use native_br::{
     error::Error,
     gc::GcService,
     limiter::ThroughputLimiter,
-    raft_group_backup::{self, RaftGroupBackupClient, RaftGroupBackupClientConfig},
+    raft_log_backup::{self, RaftLogBackupClient, RaftLogBackupClientConfig},
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
 };
@@ -57,7 +57,7 @@ use tokio::{runtime::Runtime, sync::Semaphore};
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, ON_DEMAND_BACKUP_COUNTER,
-    ONLINE_SNAPSHOT_RESTORE_COUNTER, RAFT_GROUP_BACKUP_COUNTER, RAFT_GROUP_BACKUP_RESTORE_COUNTER,
+    ONLINE_SNAPSHOT_RESTORE_COUNTER, RAFT_LOG_BACKUP_COUNTER, RAFT_LOG_BACKUP_RESTORE_COUNTER,
     RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
 };
 
@@ -70,12 +70,12 @@ const DFS_WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ON_DEMAND_BACKUP_RETRY_TIMES: usize = 2;
 const ONLINE_SNAPSHOT_CAPTURE_STEP: &str = "capture online snapshot";
 const ONLINE_SNAPSHOT_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const RAFT_GROUP_BACKUP_HISTORY_LIMIT: usize = 100;
-const RAFT_GROUP_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
+const RAFT_LOG_BACKUP_HISTORY_LIMIT: usize = 100;
+const RAFT_LOG_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
 static ONLINE_SNAPSHOT_RESTORE_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug)]
-enum RaftGroupBackupEvent {
+enum RaftLogBackupEvent {
     Start,
     Stop,
     Backup,
@@ -83,9 +83,9 @@ enum RaftGroupBackupEvent {
     Restore,
 }
 
-impl RaftGroupBackupEvent {
+impl RaftLogBackupEvent {
     fn choose(running: bool, has_backups: bool, can_restore: bool) -> Self {
-        use RaftGroupBackupEvent::*;
+        use RaftLogBackupEvent::*;
         let weights = if running {
             [
                 (Start, 0),
@@ -112,7 +112,7 @@ impl RaftGroupBackupEvent {
 
 /// Shared source context; restores use independent targets while source events
 /// and the ordinary write workloads continue.
-struct RaftGroupBackupWorkload {
+struct RaftLogBackupWorkload {
     keyspace_id: u32,
     pd_client: Arc<TestPdClient>,
     keyspace_manager: KeyspaceManager,
@@ -122,15 +122,15 @@ struct RaftGroupBackupWorkload {
     runtime: Runtime,
 }
 
-impl RaftGroupBackupWorkload {
+impl RaftLogBackupWorkload {
     fn gc_service(&self) -> GcService {
         GcService::Keyspace {
-            name: "random_raft_group_backup",
+            name: "random_raft_log_backup",
             keyspace_id: self.keyspace_id,
         }
     }
 
-    fn backup(&self, client: &RaftGroupBackupClient, refresh_snapshot: bool) -> KeyspaceBackup {
+    fn backup(&self, client: &RaftLogBackupClient, refresh_snapshot: bool) -> KeyspaceBackup {
         let lock = self.keyspace_manager.get_keyspace_lock(self.keyspace_id);
         let guard = self.runtime.block_on(lock.mutex_lock());
         let backup_ts = self
@@ -153,13 +153,13 @@ impl RaftGroupBackupWorkload {
                 refresh_snapshot,
             ))
             .unwrap();
-        let prefix = format!("{}/raft_group_backup/", self.dfs.get_prefix());
+        let prefix = format!("{}/raft_log_backup/", self.dfs.get_prefix());
         expected.backup_name = Some(path.strip_prefix(&prefix).unwrap().to_owned());
         self.runtime
             .block_on(self.gc_service().update(self.pd_client.as_ref(), backup_ts))
             .unwrap();
-        RAFT_GROUP_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        info!("random raft-group backup published";
+        RAFT_LOG_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        info!("random raft-log backup published";
             "keyspace_id" => self.keyspace_id, "backup_ts" => backup_ts,
             "backup_name" => expected.backup_name(), "refresh_snapshot" => refresh_snapshot);
         expected
@@ -183,12 +183,12 @@ impl RaftGroupBackupWorkload {
         ));
         let _target_lock_guard = target_lock_guard.unwrap();
         assert_ne!(target_keyspace_id, self.keyspace_id);
-        let restored = raft_group_backup::restore_keyspace(
+        let restored = raft_log_backup::restore_keyspace(
             self.keyspace_id,
             target_keyspace_id,
             &backup_name,
             None,
-            raft_group_backup::RestoreContext {
+            raft_log_backup::RestoreContext {
                 dfs: self.dfs.clone(),
                 config: self.restore_config.clone(),
                 pd_client: self.pd_client.clone(),
@@ -203,7 +203,7 @@ impl RaftGroupBackupWorkload {
         assert_eq!(restored.keyspace_id, self.keyspace_id);
         assert_eq!(restored.target_keyspace_id, target_keyspace_id);
         let tag = format!(
-            "raft-group backup[{}->{target_keyspace_id}][{backup_name}]",
+            "raft-log backup[{}->{target_keyspace_id}][{backup_name}]",
             self.keyspace_id
         );
         self.keyspace_manager
@@ -218,8 +218,8 @@ impl RaftGroupBackupWorkload {
         )
         .unwrap_or_else(|err| panic!("{} verify after restore: {:?}", tag, err));
         assert_eq!(verified_records, expected_records);
-        RAFT_GROUP_BACKUP_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        info!("raft-group backup restore success";
+        RAFT_LOG_BACKUP_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        info!("raft-log backup restore success";
             "source_keyspace" => self.keyspace_id, "target_keyspace" => target_keyspace_id,
             "backup_name" => backup_name, "records" => verified_records,
             "restore_bytes" => restored.restore_bytes);
@@ -228,7 +228,7 @@ impl RaftGroupBackupWorkload {
 
 /// Drives one source's export lifecycle and bounded backup history. Restore
 /// admission is shared across sources so slow restores do not stall capture.
-pub(crate) fn spawn_raft_group_backup_restore(
+pub(crate) fn spawn_raft_log_backup_restore(
     keyspace_id: u32,
     pd_client: Arc<TestPdClient>,
     client: ClusterKeyspaceClient,
@@ -241,7 +241,7 @@ pub(crate) fn spawn_raft_group_backup_restore(
     timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let workload = Arc::new(RaftGroupBackupWorkload {
+        let workload = Arc::new(RaftLogBackupWorkload {
             keyspace_id,
             pd_client,
             keyspace_manager,
@@ -251,16 +251,16 @@ pub(crate) fn spawn_raft_group_backup_restore(
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .enable_all()
-                .thread_name("raft-group-backup-restore")
+                .thread_name("raft-log-backup-restore")
                 .build()
                 .unwrap(),
         });
         let runtime = &workload.runtime;
         let _runtime_guard = runtime.enter();
-        let backup_client = RaftGroupBackupClient::new(
+        let backup_client = RaftLogBackupClient::new(
             workload.pd_client.clone(),
-            RaftGroupBackupClientConfig {
-                timeout: RAFT_GROUP_BACKUP_TIMEOUT,
+            RaftLogBackupClientConfig {
+                timeout: RAFT_LOG_BACKUP_TIMEOUT,
                 ..Default::default()
             },
         )
@@ -271,7 +271,7 @@ pub(crate) fn spawn_raft_group_backup_restore(
                     workload.pd_client.patch_keyspace_config(
                         keyspace_id,
                         std::collections::HashMap::from([(
-                            rfstore::store::raft_group_backup::policy::RAFT_GROUP_BACKUP_INTERVAL
+                            rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL
                                 .to_owned(),
                             enabled.then(|| "5m".to_owned()),
                         )]),
@@ -302,36 +302,36 @@ pub(crate) fn spawn_raft_group_backup_restore(
             let can_restore = !backups.is_empty()
                 && restore_client.is_some()
                 && restore_permits.available_permits() > 0;
-            let event = RaftGroupBackupEvent::choose(running, !backups.is_empty(), can_restore);
-            info!("random raft-group backup event";
+            let event = RaftLogBackupEvent::choose(running, !backups.is_empty(), can_restore);
+            info!("random raft-log backup event";
                 "keyspace_id" => keyspace_id, "event" => ?event,
                 "running" => running, "history_len" => backups.len());
             match event {
-                RaftGroupBackupEvent::Start => {
+                RaftLogBackupEvent::Start => {
                     runtime
                         .block_on(gc.pin(workload.pd_client.as_ref()))
                         .unwrap();
                     set_export_policy(true);
                     running = true;
                 }
-                RaftGroupBackupEvent::Stop => {
+                RaftLogBackupEvent::Stop => {
                     set_export_policy(false);
                     runtime
                         .block_on(gc.remove(workload.pd_client.as_ref()))
                         .unwrap();
                     running = false;
                 }
-                RaftGroupBackupEvent::Backup | RaftGroupBackupEvent::BackupWithSnapshotRefresh => {
+                RaftLogBackupEvent::Backup | RaftLogBackupEvent::BackupWithSnapshotRefresh => {
                     let expected = workload.backup(
                         &backup_client,
-                        matches!(event, RaftGroupBackupEvent::BackupWithSnapshotRefresh),
+                        matches!(event, RaftLogBackupEvent::BackupWithSnapshotRefresh),
                     );
-                    if backups.len() == RAFT_GROUP_BACKUP_HISTORY_LIMIT {
+                    if backups.len() == RAFT_LOG_BACKUP_HISTORY_LIMIT {
                         backups.pop_front();
                     }
                     backups.push_back(expected);
                 }
-                RaftGroupBackupEvent::Restore => {
+                RaftLogBackupEvent::Restore => {
                     // Another source can take the last permit after event selection.
                     let Ok(permit) = restore_permits.clone().try_acquire_owned() else {
                         continue;
@@ -360,13 +360,13 @@ pub(crate) fn spawn_raft_group_backup_restore(
         if let Some(task) = restore_task {
             task.join().unwrap();
         }
-        info!("raft-group backup workload exit";
+        info!("raft-log backup workload exit";
             "keyspace_id" => keyspace_id,
-            "starts" => event_counts[RaftGroupBackupEvent::Start as usize],
-            "stops" => event_counts[RaftGroupBackupEvent::Stop as usize],
-            "backups" => event_counts[RaftGroupBackupEvent::Backup as usize],
-            "snapshot_refreshes" => event_counts[RaftGroupBackupEvent::BackupWithSnapshotRefresh as usize],
-            "restores" => event_counts[RaftGroupBackupEvent::Restore as usize]);
+            "starts" => event_counts[RaftLogBackupEvent::Start as usize],
+            "stops" => event_counts[RaftLogBackupEvent::Stop as usize],
+            "backups" => event_counts[RaftLogBackupEvent::Backup as usize],
+            "snapshot_refreshes" => event_counts[RaftLogBackupEvent::BackupWithSnapshotRefresh as usize],
+            "restores" => event_counts[RaftLogBackupEvent::Restore as usize]);
     })
 }
 
@@ -925,17 +925,17 @@ pub(crate) fn check_br(online_snapshot_restore_ratio: f64) {
     }
 }
 
-pub(crate) fn check_raft_group_backup_restore() {
-    let backup_count = RAFT_GROUP_BACKUP_COUNTER.load(Ordering::SeqCst);
-    let restore_count = RAFT_GROUP_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
+pub(crate) fn check_raft_log_backup_restore() {
+    let backup_count = RAFT_LOG_BACKUP_COUNTER.load(Ordering::SeqCst);
+    let restore_count = RAFT_LOG_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
     assert!(
         backup_count > 1,
-        "raft-group backup count too small: {}",
+        "raft-log backup count too small: {}",
         backup_count
     );
     assert!(
         restore_count > 0,
-        "raft-group backup restore was not exercised"
+        "raft-log backup restore was not exercised"
     );
 }
 

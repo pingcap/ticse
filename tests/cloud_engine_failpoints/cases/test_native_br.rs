@@ -44,7 +44,7 @@ use native_br::{
     common::send_request_to_store,
     online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
     packing::CopiedPackedBackup,
-    raft_group_backup::{RestoreContext, restore_keyspace},
+    raft_log_backup::{RestoreContext, restore_keyspace},
     restore::RestoreConfig,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
@@ -1130,8 +1130,8 @@ fn test_native_br_service_x(
 }
 
 #[test]
-fn test_worker_schedules_raft_group_backup_from_pd_config() {
-    use cloud_worker::native_br::v1x::RestoredRaftGroupBackupView;
+fn test_worker_schedules_raft_log_backup_from_pd_config() {
+    use cloud_worker::native_br::v1x::RestoredRaftLogBackupView;
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -1160,17 +1160,14 @@ fn test_worker_schedules_raft_group_backup_from_pd_config() {
     }
     let set_interval = |keyspace, seconds: Option<u64>| {
         runtime
-            .block_on(
-                pd_client.patch_keyspace_config(
-                    keyspace,
-                    std::collections::HashMap::from([(
-                        rfstore::store::raft_group_backup::policy::RAFT_GROUP_BACKUP_INTERVAL
-                            .to_owned(),
-                        seconds.map(|n| format!("{n}s")),
-                    )]),
-                    None,
-                ),
-            )
+            .block_on(pd_client.patch_keyspace_config(
+                keyspace,
+                std::collections::HashMap::from([(
+                    rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL.to_owned(),
+                    seconds.map(|n| format!("{n}s")),
+                )]),
+                None,
+            ))
             .unwrap();
     };
     // Give the first manifest a nonzero history boundary to preserve.
@@ -1181,10 +1178,10 @@ fn test_worker_schedules_raft_group_backup_from_pd_config() {
         .block_on(pd_client.advance_gc_safe_point(1, 100.into()))
         .unwrap();
     let dfs = cluster.get_dfs().unwrap();
-    let manifest_prefix = format!("{}/raft_group_backup/", dfs.get_prefix());
+    let manifest_prefix = format!("{}/raft_log_backup/", dfs.get_prefix());
     let backups = |keyspace: u32| {
         let suffix = format!("_{keyspace:016X}.meta");
-        dfs.list_objects("", Some("raft_group_backup/"), None)
+        dfs.list_objects("", Some("raft_log_backup/"), None)
             .unwrap()
             .0
             .into_iter()
@@ -1217,7 +1214,7 @@ fn test_worker_schedules_raft_group_backup_from_pd_config() {
         },
     );
     let mut config = cluster.tikv_worker_configs()[&worker_id].clone();
-    config.native_br.raft_group_backup_enabled = true;
+    config.native_br.raft_log_backup_enabled = true;
     set_interval(1, Some(2));
     let mut worker = cloud_worker::CloudWorker::new(config, None, 2, cluster.get_pure_pd_client());
     worker.start();
@@ -1228,7 +1225,7 @@ fn test_worker_schedules_raft_group_backup_from_pd_config() {
     );
     let backup_name = backups(1)[0].clone();
     let manifest =
-        native_br::raft_group_backup::load_backup_meta(dfs.as_ref(), &backup_name).unwrap();
+        native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), &backup_name).unwrap();
     assert_eq!(manifest.safe_ts, 100);
     assert!(manifest.safe_ts <= manifest.backup_ts);
     let mut expected = client.dump_ref_store();
@@ -1264,7 +1261,7 @@ fn test_worker_schedules_raft_group_backup_from_pd_config() {
     )
     .unwrap();
     runtime
-        .block_on(br_client.restore_raft_group_backup(1, 1, "ks5", &backup_name))
+        .block_on(br_client.restore_raft_log_backup(1, 1, "ks5", &backup_name))
         .unwrap();
     let restored = TryWaiter::timeout(100).must_wait_result(
         || {
@@ -1277,7 +1274,7 @@ fn test_worker_schedules_raft_group_backup_from_pd_config() {
             let TaskState::Done { info } = task.state() else {
                 return Err(task.state().state_string());
             };
-            Ok(serde_json::from_value::<RestoredRaftGroupBackupView>(info.clone()).unwrap())
+            Ok(serde_json::from_value::<RestoredRaftLogBackupView>(info.clone()).unwrap())
         },
         || "worker restore did not finish".into(),
     );
@@ -1300,7 +1297,7 @@ fn test_worker_schedules_raft_group_backup_from_pd_config() {
 #[case::reuse_snapshot([false, false])]
 #[case::force_snapshot([true, true])]
 #[case::refresh_after_log_tail([false, true])]
-fn test_raft_group_backup_publishes_once_per_store_for_all_regions(
+fn test_raft_log_backup_publishes_once_per_store_for_all_regions(
     #[case] snapshot_schedule: [bool; 2],
 ) {
     const SOURCE_KEYSPACE_ID: u32 = 1;
@@ -1369,14 +1366,14 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions(
         .block_on(pd_client.patch_keyspace_config(
             SOURCE_KEYSPACE_ID,
             std::collections::HashMap::from([(
-                rfstore::store::raft_group_backup::policy::RAFT_GROUP_BACKUP_INTERVAL.to_owned(),
+                rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL.to_owned(),
                 Some("5m".to_owned()),
             )]),
             None,
         ))
         .unwrap();
     runtime
-        .block_on(backup_worker.instant_raft_group_backup(SOURCE_KEYSPACE_ID, false))
+        .block_on(backup_worker.instant_raft_log_backup(SOURCE_KEYSPACE_ID, false))
         .unwrap();
 
     // A partial Region range returns a full export on its leader Store.
@@ -1385,7 +1382,7 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions(
     runtime.block_on(async {
         let security_mgr = pd_client.get_security_mgr();
         let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
-        let request = rfstore::store::raft_group_backup::exporting::RangeRequest {
+        let request = rfstore::store::raft_log_backup::exporting::RangeRequest {
             cluster_id: pd_client.get_cluster_id().unwrap(),
             ranges: vec![(encode_bytes(&source_key(1)), encode_bytes(&source_key(2)))],
             force_generate_initial_snapshot: false,
@@ -1395,7 +1392,7 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions(
             .unwrap()
         {
             let uri = security_mgr
-                .build_uri(format!("{}/raft-group-backup/backup", store.status_address))
+                .build_uri(format!("{}/raft-log-backup/backup", store.status_address))
                 .unwrap();
             let request = hyper::Request::post(uri)
                 .body(hyper::Body::from(serde_json::to_vec(&request).unwrap()))
@@ -1405,23 +1402,23 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions(
                     .await
                     .unwrap();
             assert!(status.is_success());
-            let response: rfenginepb::RaftGroupBackupResponse =
+            let response: rfenginepb::RaftLogBackupResponse =
                 protobuf::parse_from_bytes(&body).unwrap();
             if store.id != stores[0] {
                 assert!(response.results.is_empty());
                 continue;
             }
             assert_eq!(response.results.len(), 1);
-            let export = response.results[0].get_export();
-            assert_eq!(export.region_id, region.id);
-            assert_eq!(export.start_key, encode_bytes(&region.raw_start));
-            assert_eq!(export.end_key, encode_bytes(&region.raw_end));
+            let region_meta = response.results[0].get_region_meta();
+            assert_eq!(region_meta.region_id, region.id);
+            assert_eq!(region_meta.start_key, encode_bytes(&region.raw_start));
+            assert_eq!(region_meta.end_key, encode_bytes(&region.raw_end));
         }
     });
     let dfs = cluster.get_dfs().unwrap();
     let read_segments = || {
         block_on(
-            native_br::raft_group_backup::BackupStorage::new(dfs.as_ref())
+            native_br::raft_log_backup::BackupStorage::new(dfs.as_ref())
                 .read_segment_metadata(4usize)
                 .try_collect::<Vec<_>>(),
         )
@@ -1429,7 +1426,7 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions(
     };
     let mut previous = read_segments()
         .into_iter()
-        .map(|segment| segment.segment_id)
+        .map(|segment| segment.segment_meta_id)
         .collect::<HashSet<_>>();
     let mut backups = Vec::with_capacity(2);
 
@@ -1442,13 +1439,13 @@ fn test_raft_group_backup_publishes_once_per_store_for_all_regions(
         let backup = runtime
             .block_on(
                 backup_worker
-                    .instant_raft_group_backup(SOURCE_KEYSPACE_ID, force_generate_initial_snapshot),
+                    .instant_raft_log_backup(SOURCE_KEYSPACE_ID, force_generate_initial_snapshot),
             )
             .unwrap();
         let mut counts = HashMap::default();
         for segment in read_segments() {
-            if previous.insert(segment.segment_id) {
-                *counts.entry(segment.store_id).or_insert(0usize) += 1;
+            if previous.insert(segment.segment_meta_id) {
+                *counts.entry(segment.metadata.store_id).or_insert(0usize) += 1;
             }
         }
         assert_eq!(counts.len(), stores.len(), "round {round}: {counts:?}");

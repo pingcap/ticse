@@ -236,7 +236,7 @@ pub enum RestoreStep {
     CaptureOnlineSnapshot,
     RemoveTiFlashReplicas,
     LoadBackupMeta,
-    ReplayRaftGroupBackup,
+    ReplayRaftLogBackup,
     ExtractBackupShards,
     ResolveLocks,
     FlushShards,
@@ -252,12 +252,12 @@ pub enum RestoreStep {
 pub trait ReportRestoreStepTrait: Send + Sync {
     fn report_step(&self, step: RestoreStep);
 
-    /// Initializes raft-group backup replay progress before reading any
+    /// Initializes raft-log backup replay progress before reading any
     /// segments.
-    fn start_replay_segments(&self, _total: u64) {}
+    fn start_replay_segment_metas(&self, _total: u64) {}
 
     /// Records one segment when its last trace reference is released.
-    fn finish_replay_segment(&self) {}
+    fn finish_replay_segment_meta(&self) {}
 
     fn report_pending_restore_data_size(&self, _data_size: i64) {}
 }

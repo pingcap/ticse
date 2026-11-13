@@ -39,7 +39,7 @@ use crate::{
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
     pd_meta::{PdMetaProvider, PdMetaWatchCache},
-    raft_group_backup::{self, RaftGroupBackupClient, RaftGroupBackupClientConfig},
+    raft_log_backup::{self, RaftLogBackupClient, RaftLogBackupClientConfig},
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
@@ -55,7 +55,7 @@ pub struct InstantBackupResult {
 /// Manifest identity and timestamp of a successfully published Raft-group
 /// backup.
 #[derive(Debug)]
-pub struct RaftGroupBackupResult {
+pub struct RaftLogBackupResult {
     pub name: String,
     pub backup_ts: u64,
 }
@@ -63,21 +63,21 @@ pub struct RaftGroupBackupResult {
 #[derive(Clone)]
 enum BackupOutput {
     Normal(Arc<InstantBackupResult>),
-    RaftGroup(Arc<RaftGroupBackupResult>),
+    RaftGroup(Arc<RaftLogBackupResult>),
 }
 
 impl BackupOutput {
     fn into_normal(self) -> Arc<InstantBackupResult> {
         match self {
             Self::Normal(result) => result,
-            Self::RaftGroup(_) => unreachable!("raft-group backup result for normal backup"),
+            Self::RaftGroup(_) => unreachable!("raft-log backup result for normal backup"),
         }
     }
 
-    fn into_raft_group(self) -> Arc<RaftGroupBackupResult> {
+    fn into_raft_group(self) -> Arc<RaftLogBackupResult> {
         match self {
             Self::RaftGroup(result) => result,
-            Self::Normal(_) => unreachable!("normal result for raft-group backup"),
+            Self::Normal(_) => unreachable!("normal result for raft-log backup"),
         }
     }
 }
@@ -161,16 +161,16 @@ impl BackupWorker {
         self.handle.instant_backup().await
     }
 
-    /// Creates one self-contained raft-group backup for `keyspace_id` and
+    /// Creates one self-contained raft-log backup for `keyspace_id` and
     /// returns its manifest name and timestamp. The force option refreshes
     /// snapshots from durable metadata without forcing a data flush.
-    pub async fn instant_raft_group_backup(
+    pub async fn instant_raft_log_backup(
         &self,
         keyspace_id: u32,
         force_generate_initial_snapshot: bool,
-    ) -> Result<Arc<RaftGroupBackupResult>> {
+    ) -> Result<Arc<RaftLogBackupResult>> {
         self.handle
-            .instant_raft_group_backup(keyspace_id, force_generate_initial_snapshot)
+            .instant_raft_log_backup(keyspace_id, force_generate_initial_snapshot)
             .await
     }
 
@@ -245,14 +245,14 @@ impl BackupWorkerHandle {
             .map(BackupOutput::into_normal)
     }
 
-    /// Creates a self-contained Raft-group backup for one keyspace.
+    /// Creates a self-contained Raft-log backup for one keyspace.
     /// The force option refreshes snapshots from durable metadata without
     /// forcing a data flush.
-    pub async fn instant_raft_group_backup(
+    pub async fn instant_raft_log_backup(
         &self,
         keyspace_id: u32,
         force_generate_initial_snapshot: bool,
-    ) -> Result<Arc<RaftGroupBackupResult>> {
+    ) -> Result<Arc<RaftLogBackupResult>> {
         self.request_backup(InstantBackupType::RaftGroup {
             keyspace_id,
             force_generate_initial_snapshot,
@@ -278,7 +278,7 @@ struct BackupRunner {
 
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful lightweight backup.
-    last_raft_group_backup_ts: u64,
+    last_raft_log_backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<Arc<dyn PdMetaProvider>>,
 
@@ -317,7 +317,7 @@ impl BackupRunner {
             batch_interval,
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
-            last_raft_group_backup_ts: 0,
+            last_raft_log_backup_ts: 0,
             last_backup_meta: None,
             pd_meta_provider,
             pending_reqs: vec![],
@@ -429,7 +429,7 @@ impl BackupRunner {
         let backup_ts = batch.backup_ts;
         let last_backup_ts = match batch.backup_type {
             InstantBackupType::Normal => self.last_backup_ts,
-            InstantBackupType::RaftGroup { .. } => self.last_raft_group_backup_ts,
+            InstantBackupType::RaftGroup { .. } => self.last_raft_log_backup_ts,
         };
         if last_backup_ts > 0
             && IncrementalBackupFile::from_backup_ts(last_backup_ts).name()
@@ -472,14 +472,14 @@ impl BackupRunner {
         force_generate_initial_snapshot: bool,
     ) -> Result<String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("raft-group-backup")
+            .thread_name("raft-log-backup")
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
-        let client = RaftGroupBackupClient::new(
+        let client = RaftLogBackupClient::new(
             self.pd_client.clone(),
-            RaftGroupBackupClientConfig {
+            RaftLogBackupClientConfig {
                 timeout: self.config.timeout.0,
                 ..Default::default()
             },
@@ -516,10 +516,10 @@ impl BackupRunner {
                         }))
                     }
                     CompletedBackup::RaftGroup { path, keyspace_id } => {
-                        info!("raft-group backup succeeded"; "path" => ?path);
-                        self.last_raft_group_backup_ts = backup_ts;
-                        BackupOutput::RaftGroup(Arc::new(RaftGroupBackupResult {
-                            name: raft_group_backup::backup_name(backup_ts, keyspace_id),
+                        info!("raft-log backup succeeded"; "path" => ?path);
+                        self.last_raft_log_backup_ts = backup_ts;
+                        BackupOutput::RaftGroup(Arc::new(RaftLogBackupResult {
+                            name: raft_log_backup::backup_name(backup_ts, keyspace_id),
                             backup_ts,
                         }))
                     }

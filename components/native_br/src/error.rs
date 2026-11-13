@@ -54,11 +54,11 @@ impl PdMetaWatchCacheError {
     }
 }
 
-/// Raft-group backup failures classified by archive integrity, decoding, backup
+/// Raft-log backup failures classified by archive integrity, decoding, backup
 /// completeness, and replay API state. Messages retain diagnostic context;
 /// decode failures also retain the underlying source.
 #[derive(Debug, thiserror::Error)]
-pub enum RaftGroupBackupError {
+pub enum RaftLogBackupError {
     /// Archive names, identities, metadata, or byte ranges violate the format.
     #[error("invalid archive: {0}")]
     InvalidArchive(String),
@@ -150,8 +150,8 @@ pub enum Error {
     MvccError(#[from] tikv::storage::mvcc::Error),
     #[error("Backup error {0}")]
     BackupError(String),
-    #[error("raft group backup: {0}")]
-    RaftGroupBackup(#[from] RaftGroupBackupError),
+    #[error("raft log backup: {0}")]
+    RaftLogBackup(#[from] RaftLogBackupError),
     #[error("Backup error on stores {0:?}")]
     BackupErrorOnStores(Vec<Error>, Vec<kvproto::metapb::Store>),
     #[error("No snapshot available error {0}")]

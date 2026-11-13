@@ -1797,7 +1797,7 @@ impl ShardMeta {
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
                 FileType::EncryptionDict => {}
-                FileType::RaftLogSegment | FileType::RaftLogSegmentData => {}
+                FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {}
             }
         }
         if let Some(retained_l0s) = retained_l0s {

@@ -35,7 +35,7 @@ Backup 和 replay 的设计输入是任意 Region 集合, 可以跨 keyspace, �
 
 Cluster identity 由最上层 API 使用已有 backup metadata 验证. Replay task 与 snapshot 的 wire representation 只携带执行所需的状态. Source cluster identity 如参与 in-place restore 或 encryption policy, 由 API 通过可信的 runtime context 提供.
 
-已有的 `RaftGroupBackupMeta` 本身就是 checkpoint. 原始 backup meta, intermediate checkpoint, resumed input 和 final output 使用这个完整对象. 其中 `RegionExport` 提供 Region identity, `RegionExportState` 同时记录 snapshot 和待 replay 的 log tail. Backup operation 负责选定 backup timestamp, Region 集合及各 Region 的目标 index.
+已有的 `RaftLogBackupMeta` 本身就是 checkpoint. 原始 backup meta, intermediate checkpoint, resumed input 和 final output 使用这个完整对象. 其中 `RegionMeta` 提供 Region identity, `RegionState` 同时记录 snapshot 和待 replay 的 log tail. Backup operation 负责选定 backup timestamp, Region 集合及各 Region 的目标 index.
 
 Replay 始终细化同一份 backup meta: 保留 `backup_ts`, Region identity 和各 `state.exported_index`, 只推进已持久化的 snapshot 及其恢复引用. 已完成与尚未完成的 Region 可以共存于同一份 checkpoint, 无需等待所有 Region 一起 flush.
 
@@ -55,11 +55,11 @@ Replay 始终细化同一份 backup meta: 保留 `backup_ts`, Region identity �
 | A 完成后的 checkpoint | 100 / 100 | 20 / 70 |
 | Final output | 100 / 100 | 70 / 70 |
 
-当前本地执行接口为 [`ReplaySession`](../../components/native_br/src/raft_group_backup/replay.rs).
-Session 从空状态开始, 持有者可以随时提交新 Region 的 `RegionExport` 加载任务,
+当前本地执行接口为 [`ReplaySession`](../../components/native_br/src/raft_log_backup/replay.rs).
+Session 从空状态开始, 持有者可以随时提交新 Region 的 `RegionMeta` 加载任务,
 与 replay batch 共用 completion 协议. 加载完成后对应 Region 才接受 replay inputs,
 通过 `regions()` 读取 consumed progress 和最近一次成功 flush 的 export state.
-[`SegmentDownloader`](../../components/native_br/src/raft_group_backup/source.rs)
+[`SegmentDownloader`](../../components/native_br/src/raft_log_backup/source.rs)
 独立负责 segment 寻址和文件读取; driver 控制 download futures 与 batch admission.
 每个 Region 独占其 replayer, 在有限 worker job 中完成 decoding 和 apply,
 按 FIFO 接续已提交的输入. EOF 与最终目标检查属于具体 restore operation.
@@ -69,7 +69,7 @@ Session 从空状态开始, 持有者可以随时提交新 Region 的 `RegionExp
 
 当 snapshot 已覆盖目标时, 该 Region 可直接从 snapshot 加载. 存在待 replay 的 tail 时, 依据 segment index 中的 Region Raft index range 选择文件并校验连续覆盖. Final output 就是所有 Region 均已完成的 checkpoint, 保留 unresolved locks, 原 engine 关闭后仍可加载. Replay 过程中的全局 metadata 无需另设 checkpoint wrapper 或独立的 `required_index`.
 
-Source exporter 的 `join_export_state` 用于汇总持续增长的 export progress, 会取更大的 `exported_index`. Backup checkpoint 更新保持已选定的目标, 只接受可用的恢复进度; 两者各自维护对应的语义.
+Source exporter 的 `join_region_state` 用于汇总持续增长的 export progress, 会取更大的 `exported_index`. Backup checkpoint 更新保持已选定的目标, 只接受可用的恢复进度; 两者各自维护对应的语义.
 
 Consumer 的 runtime context 提供 source/target keyspace, restore cutoff, 已在 API 边界验证的 source identity, PD control 和 engine 资源. 当前 keyspace restore 从通用 backup meta 中选择所需 Region, 完成 replay 后由 adapter 解码各 state 的 snapshot 为完整 `ChangeSet`, 再交给 `BackupCluster` 加载并校验该 operation 的 coverage. ExportState 的 replay target 和 dependencies 留在 backup/replay 层, cluster 只消费 snapshot. Snapshot 本身保留 unresolved locks, 后续沿用 lock resolution 和 restore pipeline.
 

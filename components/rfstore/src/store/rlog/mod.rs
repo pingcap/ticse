@@ -403,7 +403,7 @@ impl<'a> CustomRaftLog<'a> {
     }
 
     /// Complete, already published backup coverage carried by this command.
-    pub fn get_export_state(&self) -> crate::Result<rfenginepb::RegionExportState> {
+    pub fn get_region_state(&self) -> crate::Result<rfenginepb::RegionState> {
         Ok(protobuf::parse_from_bytes(&self.data[HEADER_SIZE..])?)
     }
 
@@ -828,7 +828,7 @@ impl CustomBuilder {
     }
 
     /// Encodes a complete state after its objects have been published.
-    pub fn set_export_state(&mut self, state: &rfenginepb::RegionExportState) {
+    pub fn set_region_state(&mut self, state: &rfenginepb::RegionState) {
         assert_eq!(self.buf.len(), HEADER_SIZE);
         assert!(state.has_initial_snapshot());
         assert!(state.exported_index >= state.get_initial_snapshot().index);
@@ -901,7 +901,7 @@ pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
 }
 
 /// Whether a custom payload only updates published backup coverage.
-pub fn is_export_state(data: &[u8]) -> bool {
+pub fn is_region_state(data: &[u8]) -> bool {
     data[0] == CustomRaftLogType::UpdateExportState as u8
 }
 

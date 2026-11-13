@@ -46,7 +46,7 @@ use rand::prelude::*;
 use rfstore::{
     RaftStoreRouter,
     store::{
-        Callback, CustomBuilder, StoreMsg, cmd_resp::message_error, raft_group_backup::exporting,
+        Callback, CustomBuilder, StoreMsg, cmd_resp::message_error, raft_log_backup::exporting,
     },
 };
 use security::{SecurityConfig, SecurityManager};
@@ -100,8 +100,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
-    backup_policies:
-        Arc<DashMap<u16, Arc<rfstore::store::raft_group_backup::policy::BackupPolicy>>>,
+    backup_policies: Arc<DashMap<u16, Arc<rfstore::store::raft_log_backup::policy::BackupPolicy>>>,
     tmp_dir: TempDir,
     env: Arc<Environment>,
     pd_client: Arc<dyn PdClientExt>,
@@ -838,7 +837,7 @@ impl ServerCluster {
                     .is_some_and(|shard| exporting::is_export_enabled(&shard.range, backup_policy))
                 {
                     let export_fence =
-                        exporting::load_ready_export_state(&raft, peer_id, truncated_idx)
+                        exporting::load_ready_region_state(&raft, peer_id, truncated_idx)
                             .map_or(truncated_idx, |state| state.exported_index);
                     stats
                         .regions

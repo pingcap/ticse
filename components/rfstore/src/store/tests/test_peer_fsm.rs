@@ -55,7 +55,7 @@ use txn_types::{Key, Lock, LockType, PessimisticLock, TimeStamp};
 use super::*;
 use crate::{
     Error, RaftRouter,
-    store::{initial_region, raft_group_backup::exporting, *},
+    store::{initial_region, raft_log_backup::exporting, *},
 };
 
 #[derive(Default)]
@@ -73,10 +73,9 @@ fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
 
 #[test]
 fn test_backup_waits_for_read_index_even_with_published_coverage() {
-    let _group = crate::store::raft_group_backup::testing::state::ThreadGroupGuard::enter(
-        Default::default(),
-    );
-    let mut region = crate::store::raft_group_backup::testing::state::export_region(1, 211, 103);
+    let _group =
+        crate::store::raft_log_backup::testing::state::ThreadGroupGuard::enter(Default::default());
+    let mut region = crate::store::raft_log_backup::testing::state::export_region(1, 211, 103);
     append_peer(&mut region, 2, 104);
     append_peer(&mut region, 3, 105);
     let (mut fsm, mut ctx, _dir) = new_test_peer_env(&region, None);
@@ -90,7 +89,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     ctx.global
         .backup_policy
         .update([(1, Some(Duration::from_secs(300)))]);
-    let state = rfenginepb::RegionExportState {
+    let state = rfenginepb::RegionState {
         epoch_version: region.get_region_epoch().version,
         exported_index: fsm.peer.get_store().commit_index(),
         initial_snapshot: Some(exporting::new_initial_snapshot(
@@ -100,7 +99,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         .into(),
         ..Default::default()
     };
-    exporting::write_export_state(ctx.persist.unclassified_writes(), 103, &region, &state);
+    exporting::write_region_state(ctx.persist.unclassified_writes(), 103, &region, &state);
     ctx.global
         .engines
         .raft
@@ -114,7 +113,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         &mut fsm,
         &mut ctx,
         vec![PeerMsg::CasualMessage(
-            CasualMessage::PrepareRaftGroupBackup {
+            CasualMessage::PrepareRaftLogBackup {
                 requested: exporting::BackupRegion::from_region(&region),
                 force_generate_initial_snapshot: false,
                 preparation,
@@ -147,8 +146,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     fsm.peer.raft_group.step(response).unwrap();
     fsm.handle_raft_ready(&mut ctx, None);
     let (_, message) = peer_rx.try_recv().unwrap();
-    let PeerMsg::CasualMessage(CasualMessage::RaftGroupBackupReadReady { ref target, .. }) =
-        *message
+    let PeerMsg::CasualMessage(CasualMessage::RaftLogBackupReadReady { ref target, .. }) = *message
     else {
         panic!("expected confirmed backup read")
     };
@@ -166,7 +164,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         &mut fsm,
         &mut ctx,
         vec![PeerMsg::CasualMessage(
-            CasualMessage::PrepareRaftGroupBackup {
+            CasualMessage::PrepareRaftLogBackup {
                 requested: exporting::BackupRegion::from_region(&region),
                 force_generate_initial_snapshot: false,
                 preparation,
@@ -177,19 +175,18 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     let (_, message) = peer_rx.try_recv().unwrap();
     assert!(matches!(
         *message,
-        PeerMsg::CasualMessage(CasualMessage::RaftGroupBackupReadReady { .. })
+        PeerMsg::CasualMessage(CasualMessage::RaftLogBackupReadReady { .. })
     ));
 }
 
 #[test]
-fn test_follower_drops_publication_but_installs_committed_export_state() {
-    let _group = crate::store::raft_group_backup::testing::state::ThreadGroupGuard::enter(
-        Default::default(),
-    );
-    let region = crate::store::raft_group_backup::testing::state::export_region(1, 211, 103);
+fn test_follower_drops_publication_but_installs_committed_region_state() {
+    let _group =
+        crate::store::raft_log_backup::testing::state::ThreadGroupGuard::enter(Default::default());
+    let region = crate::store::raft_log_backup::testing::state::export_region(1, 211, 103);
     let (mut fsm, mut ctx, _dir) = new_test_peer_env(&region, None);
     fsm.peer.raft_group.raft.state = Follower;
-    let state = rfenginepb::RegionExportState {
+    let state = rfenginepb::RegionState {
         epoch_version: region.get_region_epoch().version,
         exported_index: fsm.peer.get_store().commit_index(),
         initial_snapshot: Some(exporting::new_initial_snapshot(
@@ -205,7 +202,7 @@ fn test_follower_drops_publication_but_installs_committed_export_state() {
         &mut fsm,
         &mut ctx,
         vec![PeerMsg::CasualMessage(
-            CasualMessage::ProposeRaftGroupBackupState {
+            CasualMessage::ProposeRaftLogBackupState {
                 peer_id: 103,
                 update: state.clone(),
                 processed: Some(processed),
@@ -214,7 +211,7 @@ fn test_follower_drops_publication_but_installs_committed_export_state() {
     );
     processing.try_recv().unwrap_err();
     assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
-    assert!(exporting::current_export_state(&ctx, 103).is_none());
+    assert!(exporting::current_region_state(&ctx, 103).is_none());
 
     // A leader proposes the complete state through the normal command path.
     fsm.peer.raft_group.raft.state = Leader;
@@ -230,7 +227,7 @@ fn test_follower_drops_publication_but_installs_committed_export_state() {
         &mut fsm,
         &mut ctx,
         vec![PeerMsg::CasualMessage(
-            CasualMessage::ProposeRaftGroupBackupState {
+            CasualMessage::ProposeRaftLogBackupState {
                 peer_id: 103,
                 update: state.clone(),
                 processed: Some(processed),
@@ -239,20 +236,20 @@ fn test_follower_drops_publication_but_installs_committed_export_state() {
     );
     let mut entry = fsm.peer.raft_group.ready().take_entries().pop().unwrap();
     assert!(entry.index > state.exported_index);
-    assert!(exporting::current_export_state(&ctx, 103).is_none());
+    assert!(exporting::current_region_state(&ctx, 103).is_none());
 
     // A command that commits after leadership loss still installs coverage,
     // even if the local policy has since been disabled.
     fsm.peer.raft_group.raft.state = Follower;
     ctx.global.backup_policy.update([(1, None)]);
-    assert!(crate::store::peer::is_export_state_entry(&entry));
+    assert!(crate::store::peer::is_region_state_entry(&entry));
     fsm.peer
         .handle_raft_committed_entries(&mut ctx, vec![entry.clone()], None);
     assert!(
-        exporting::load_ready_export_state(&ctx.global.engines.raft, 103, state.exported_index)
+        exporting::load_ready_region_state(&ctx.global.engines.raft, 103, state.exported_index)
             .is_none()
     );
-    assert_eq!(exporting::current_export_state(&ctx, 103).unwrap(), state);
+    assert_eq!(exporting::current_region_state(&ctx, 103).unwrap(), state);
     let ApplyMsg::Apply { mut apply, .. } = ctx.apply_msgs.msgs.pop().unwrap() else {
         panic!("expected command apply")
     };
@@ -273,7 +270,7 @@ fn test_follower_drops_publication_but_installs_committed_export_state() {
     ctx.export_batch.notify();
     assert_eq!(processing.try_recv().unwrap(), Some(()));
     assert_eq!(
-        exporting::load_ready_export_state(&ctx.global.engines.raft, 103, state.exported_index)
+        exporting::load_ready_region_state(&ctx.global.engines.raft, 103, state.exported_index)
             .unwrap(),
         state
     );
@@ -4097,11 +4094,11 @@ fn test_preprocess_restore_shard_respects_scene() {
                     "{case_name}"
                 );
                 assert!(!ctx.writes.is_empty(), "{}", case_name);
-                let state: rfenginepb::RegionExportState = protobuf::parse_from_bytes(
+                let state: rfenginepb::RegionState = protobuf::parse_from_bytes(
                     ctx.writes
                         .get_state(
                             preprocess_ref.peer.id,
-                            crate::store::peer_storage::RAFT_LOG_EXPORT_STATE_KEY,
+                            crate::store::peer_storage::RAFT_LOG_REGION_STATE_KEY,
                         )
                         .unwrap(),
                 )
@@ -4174,13 +4171,13 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         for peer_id in [fsm.peer.peer_id(), 1001] {
             let state = wb.get_state(
                 peer_id,
-                crate::store::peer_storage::RAFT_LOG_EXPORT_STATE_KEY,
+                crate::store::peer_storage::RAFT_LOG_REGION_STATE_KEY,
             );
             if peer_id == 1001 && child_exists {
                 assert!(state.is_none());
                 continue;
             }
-            let state: rfenginepb::RegionExportState =
+            let state: rfenginepb::RegionState =
                 protobuf::parse_from_bytes(state.unwrap()).unwrap();
             assert_eq!(state.epoch_version, 2);
             assert!(!state.has_initial_snapshot());

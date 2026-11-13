@@ -159,8 +159,8 @@ fn test_random_all_impl(options: RandomTestOptions) {
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
-    let raft_group_backup_keyspaces = if enable_raft_log_export {
-        let count = env_param("RAFT_GROUP_BACKUP_KEYSPACE_COUNT", 10);
+    let raft_log_backup_keyspaces = if enable_raft_log_export {
+        let count = env_param("RAFT_LOG_BACKUP_KEYSPACE_COUNT", 10);
         assert!(count > 0);
         keyspace_manager
             .get_all_keyspaces()
@@ -170,7 +170,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
     } else {
         Vec::new()
     };
-    info!("selected raft-group backup sources"; "keyspaces" => ?raft_group_backup_keyspaces);
+    info!("selected raft-log backup sources"; "keyspaces" => ?raft_log_backup_keyspaces);
 
     let load_data_config = {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
@@ -264,11 +264,11 @@ fn test_random_all_impl(options: RandomTestOptions) {
             ));
         }
         if enable_raft_log_export {
-            let restore_concurrency = env_param("RAFT_GROUP_BACKUP_RESTORE_CONCURRENCY", 1);
+            let restore_concurrency = env_param("RAFT_LOG_BACKUP_RESTORE_CONCURRENCY", 1);
             assert!(restore_concurrency > 0);
             let restore_permits = Arc::new(tokio::sync::Semaphore::new(restore_concurrency));
-            for keyspace_id in raft_group_backup_keyspaces {
-                handles.push(spawn_raft_group_backup_restore(
+            for keyspace_id in raft_log_backup_keyspaces {
+                handles.push(spawn_raft_log_backup_restore(
                     keyspace_id,
                     cluster.get_pd_client(),
                     runtime.block_on(cluster.new_keyspace_client()),
@@ -422,7 +422,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
     cluster.wait_for_destroy_range(Duration::from_secs(30));
 
     if enable_raft_log_export {
-        check_raft_group_backup_restore();
+        check_raft_log_backup_restore();
     }
 
     // Verify.
@@ -919,9 +919,9 @@ struct WorkloadStats {
     backup_count: usize,
     on_demand_backup_count: usize,
     backup_tolerated_err_count: usize,
-    raft_group_backup_count: usize,
-    raft_group_backup_restore_count: usize,
-    raft_group_backup_snapshot_counts: BTreeMap<&'static str, u64>,
+    raft_log_backup_count: usize,
+    raft_log_backup_restore_count: usize,
+    raft_log_backup_snapshot_counts: BTreeMap<&'static str, u64>,
     restore_count: usize,
     online_snapshot_restore_count: usize,
     restore_tolerated_err_count: usize,
@@ -949,10 +949,9 @@ impl WorkloadStats {
         let backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
         let on_demand_backup_count = ON_DEMAND_BACKUP_COUNTER.load(Ordering::SeqCst);
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
-        let raft_group_backup_count = RAFT_GROUP_BACKUP_COUNTER.load(Ordering::SeqCst);
-        let raft_group_backup_restore_count =
-            RAFT_GROUP_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
-        let raft_group_backup_snapshot_counts =
+        let raft_log_backup_count = RAFT_LOG_BACKUP_COUNTER.load(Ordering::SeqCst);
+        let raft_log_backup_restore_count = RAFT_LOG_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
+        let raft_log_backup_snapshot_counts =
             ["initial", "state_reset", "log_gc", "forced_refresh"]
                 .iter()
                 .map(|&reason| {
@@ -1003,9 +1002,9 @@ impl WorkloadStats {
             backup_count,
             on_demand_backup_count,
             backup_tolerated_err_count,
-            raft_group_backup_count,
-            raft_group_backup_restore_count,
-            raft_group_backup_snapshot_counts,
+            raft_log_backup_count,
+            raft_log_backup_restore_count,
+            raft_log_backup_snapshot_counts,
             restore_count,
             online_snapshot_restore_count,
             restore_tolerated_err_count,

@@ -90,7 +90,7 @@ use crate::{
             ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
             STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
         },
-        raft_group_backup::exporting,
+        raft_log_backup::exporting,
     },
 };
 
@@ -2411,7 +2411,7 @@ impl Peer {
                     as usize;
             committed_entries.iter().fold(0usize, |size, entry| {
                 // Coverage commands must not feed the publication traffic budget.
-                if is_export_state_entry(entry) {
+                if is_region_state_entry(entry) {
                     return size;
                 }
                 size.saturating_add(region_id_size)
@@ -2454,7 +2454,7 @@ impl Peer {
             export.schedule();
             self.mut_store().preprocessed_region = None;
             PreprocessContext::from_raft_context(ctx)
-                .reset_export_state(self.peer_id(), self.get_preprocessed_region());
+                .reset_region_state(self.peer_id(), self.get_preprocessed_region());
             self.set_encryption_state(self.get_store().get_encryption_state());
             // The peer may change from learner to voter after snapshot persisted.
             let peer = self
@@ -2746,7 +2746,7 @@ pub enum PreprocessScene<'a> {
 
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
-    /// Preprocesses one committed raft-group backup entry in `RaftGroupReplay`.
+    /// Preprocesses one committed raft-log backup entry in `RaftGroupReplay`.
     /// Ignored commands retain their index/term as empty entries for normal
     /// apply. Unsupported topology changes fail the offline restore.
     pub fn preprocess_raft_group_entry(
@@ -2774,7 +2774,7 @@ impl PreprocessRef<'_> {
                     // absent from the ChangeSet and cannot be replayed safely.
                     if cs.has_truncate_ts() {
                         return Err(box_err!(
-                            "raft-group backup replay does not support truncate_ts, region {}, index {}, term {}",
+                            "raft-log backup replay does not support truncate_ts, region {}, index {}, term {}",
                             self.region_id(),
                             entry.index,
                             entry.term
@@ -2787,7 +2787,7 @@ impl PreprocessRef<'_> {
                         || cs.has_restore_shard()
                     {
                         return Err(box_err!(
-                            "raft-group backup replay contains a topology change set: {:?}",
+                            "raft-log backup replay contains a topology change set: {:?}",
                             cs
                         ));
                     }
@@ -2802,7 +2802,7 @@ impl PreprocessRef<'_> {
         // A duplicated property still needs its unpersisted memtable side
         // effects, as in recovery. Other rejected commands become no-ops.
         if reason != RejectedReason::Duplicated {
-            warn!("{} raft-group backup replay skipped rejected command", self.tag();
+            warn!("{} raft-log backup replay skipped rejected command", self.tag();
                 "log_index" => entry.index,
                 "log_term" => entry.term,
                 "reason" => ?reason,
@@ -2855,11 +2855,11 @@ impl PreprocessRef<'_> {
                     if !matches!(preprocess_result, PreprocessResult::Ok) {
                         return preprocess_result;
                     }
-                } else if rlog::is_export_state(custom_req.get_data()) {
+                } else if rlog::is_region_state(custom_req.get_data()) {
                     let state = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
-                        .get_export_state()
+                        .get_region_state()
                         .expect("valid export state command");
-                    ctx.update_export_state(self.peer_id(), self.get_preprocessed_region(), state);
+                    ctx.update_region_state(self.peer_id(), self.get_preprocessed_region(), state);
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if barrier_reason.is_some() {
                         ctx.writes.require_barrier(BarrierReason::TxnFile);
@@ -2906,7 +2906,7 @@ impl PreprocessRef<'_> {
         }
         let region = self.get_preprocessed_region();
         if previous_version != region.get_region_epoch().version {
-            ctx.reset_export_state(self.peer_id(), region);
+            ctx.reset_region_state(self.peer_id(), region);
         }
         PreprocessResult::Ok
     }
@@ -3407,7 +3407,7 @@ impl PreprocessRef<'_> {
                     region_version,
                     keyspace_id,
                 );
-                ctx.reset_export_state(new_peer_id, new_region);
+                ctx.reset_region_state(new_peer_id, new_region);
             }
             if ctx
                 .raft
@@ -3762,7 +3762,7 @@ impl Peer {
         if self.pending_truncate.is_none() {
             return;
         }
-        let state = exporting::current_export_state(ctx, self.peer_id());
+        let state = exporting::current_region_state(ctx, self.peer_id());
         let export_index = self.export_fence(&ctx.global.backup_policy, state.as_ref());
         self.truncate_raft_log_to(ctx, applied_index.min(export_index), state.as_ref());
     }
@@ -3771,7 +3771,7 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         max_truncate_index: u64,
-        export_state: Option<&rfenginepb::RegionExportState>,
+        region_state: Option<&rfenginepb::RegionState>,
     ) {
         if self.pending_truncate.is_none() {
             return;
@@ -3793,8 +3793,8 @@ impl Peer {
         }
 
         ctx.persist.require_barrier(BarrierReason::LogTruncate);
-        if let Some(state) = export_state {
-            exporting::write_export_state(
+        if let Some(state) = region_state {
+            exporting::write_region_state(
                 ctx.persist.unclassified_writes(),
                 self.peer_id(),
                 self.region(),
@@ -4937,7 +4937,7 @@ impl Peer {
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
-                || rlog::is_export_state(data)
+                || rlog::is_region_state(data)
             {
                 ctx.insert(ProposalContext::PRE_PROCESS);
             } else if self.has_encryption_key() {
@@ -5857,9 +5857,9 @@ pub fn needs_preprocess(entry: &Entry) -> bool {
 
 /// Recognizes backup coverage commands without decoding ordinary write
 /// payloads.
-pub(crate) fn is_export_state_entry(entry: &Entry) -> bool {
+pub(crate) fn is_region_state_entry(entry: &Entry) -> bool {
     get_preprocess_cmd(entry).is_some_and(|cmd| {
-        cmd.has_custom_request() && rlog::is_export_state(cmd.get_custom_request().get_data())
+        cmd.has_custom_request() && rlog::is_region_state(cmd.get_custom_request().get_data())
     })
 }
 

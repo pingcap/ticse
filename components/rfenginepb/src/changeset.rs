@@ -3888,7 +3888,7 @@ impl ::protobuf::reflect::ProtobufValue for FileDependency {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RegionExportState {
+pub struct RegionState {
     // message fields
     pub initial_snapshot: ::protobuf::SingularPtrField<InitialSnapshot>,
     pub exported_index: u64,
@@ -3899,14 +3899,14 @@ pub struct RegionExportState {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RegionExportState {
-    fn default() -> &'a RegionExportState {
-        <RegionExportState as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RegionState {
+    fn default() -> &'a RegionState {
+        <RegionState as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RegionExportState {
-    pub fn new() -> RegionExportState {
+impl RegionState {
+    pub fn new() -> RegionState {
         ::std::default::Default::default()
     }
 
@@ -3999,7 +3999,7 @@ impl RegionExportState {
     }
 }
 
-impl ::protobuf::Message for RegionExportState {
+impl ::protobuf::Message for RegionState {
     fn is_initialized(&self) -> bool {
         for v in &self.initial_snapshot {
             if !v.is_initialized() {
@@ -4116,8 +4116,8 @@ impl ::protobuf::Message for RegionExportState {
         Self::descriptor_static()
     }
 
-    fn new() -> RegionExportState {
-        RegionExportState::new()
+    fn new() -> RegionState {
+        RegionState::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -4130,26 +4130,26 @@ impl ::protobuf::Message for RegionExportState {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<InitialSnapshot>>(
                     "initial_snapshot",
-                    |m: &RegionExportState| { &m.initial_snapshot },
-                    |m: &mut RegionExportState| { &mut m.initial_snapshot },
+                    |m: &RegionState| { &m.initial_snapshot },
+                    |m: &mut RegionState| { &mut m.initial_snapshot },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "exported_index",
-                    |m: &RegionExportState| { &m.exported_index },
-                    |m: &mut RegionExportState| { &mut m.exported_index },
+                    |m: &RegionState| { &m.exported_index },
+                    |m: &mut RegionState| { &mut m.exported_index },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileDependency>>(
                     "dependency_objects",
-                    |m: &RegionExportState| { &m.dependency_objects },
-                    |m: &mut RegionExportState| { &mut m.dependency_objects },
+                    |m: &RegionState| { &m.dependency_objects },
+                    |m: &mut RegionState| { &mut m.dependency_objects },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "epoch_version",
-                    |m: &RegionExportState| { &m.epoch_version },
-                    |m: &mut RegionExportState| { &mut m.epoch_version },
+                    |m: &RegionState| { &m.epoch_version },
+                    |m: &mut RegionState| { &mut m.epoch_version },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RegionExportState>(
-                    "RegionExportState",
+                ::protobuf::reflect::MessageDescriptor::new::<RegionState>(
+                    "RegionState",
                     fields,
                     file_descriptor_proto()
                 )
@@ -4157,18 +4157,18 @@ impl ::protobuf::Message for RegionExportState {
         }
     }
 
-    fn default_instance() -> &'static RegionExportState {
-        static mut instance: ::protobuf::lazy::Lazy<RegionExportState> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RegionState {
+        static mut instance: ::protobuf::lazy::Lazy<RegionState> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RegionExportState,
+            ptr: 0 as *const RegionState,
         };
         unsafe {
-            instance.get(RegionExportState::new)
+            instance.get(RegionState::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RegionExportState {
+impl ::protobuf::Clear for RegionState {
     fn clear(&mut self) {
         self.initial_snapshot.clear();
         self.exported_index = 0;
@@ -4178,7 +4178,7 @@ impl ::protobuf::Clear for RegionExportState {
     }
 }
 
-impl ::protobuf::PbPrint for RegionExportState {
+impl ::protobuf::PbPrint for RegionState {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -4193,7 +4193,7 @@ impl ::protobuf::PbPrint for RegionExportState {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RegionExportState {
+impl ::std::fmt::Debug for RegionState {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -4205,7 +4205,7 @@ impl ::std::fmt::Debug for RegionExportState {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RegionExportState {
+impl ::protobuf::reflect::ProtobufValue for RegionState {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -4231,7 +4231,7 @@ impl<'a> ::std::default::Default for &'a InitialSnapshot {
 #[derive(Clone,PartialEq)]
 pub enum InitialSnapshot_oneof_data {
     SnapshotData(::std::vec::Vec<u8>),
-    InSegment(SegmentPosition),
+    InSegment(SnapshotPosition),
 }
 
 impl ::protobuf::PbPrint for InitialSnapshot_oneof_data {
@@ -4312,13 +4312,13 @@ impl InitialSnapshot {
         }
     }
 
-    // .rfpb.SegmentPosition in_segment = 3;
+    // .rfpb.SnapshotPosition in_segment = 3;
 
 
-    pub fn get_in_segment(&self) -> &SegmentPosition {
+    pub fn get_in_segment(&self) -> &SnapshotPosition {
         match self.data {
             ::std::option::Option::Some(InitialSnapshot_oneof_data::InSegment(ref v)) => v,
-            _ => SegmentPosition::default_instance(),
+            _ => SnapshotPosition::default_instance(),
         }
     }
     pub fn clear_in_segment(&mut self) {
@@ -4333,15 +4333,15 @@ impl InitialSnapshot {
     }
 
     // Param is passed by value, moved
-    pub fn set_in_segment(&mut self, v: SegmentPosition) {
+    pub fn set_in_segment(&mut self, v: SnapshotPosition) {
         self.data = ::std::option::Option::Some(InitialSnapshot_oneof_data::InSegment(v))
     }
 
     // Mutable pointer to the field.
-    pub fn mut_in_segment(&mut self) -> &mut SegmentPosition {
+    pub fn mut_in_segment(&mut self) -> &mut SnapshotPosition {
         if let ::std::option::Option::Some(InitialSnapshot_oneof_data::InSegment(_)) = self.data {
         } else {
-            self.data = ::std::option::Option::Some(InitialSnapshot_oneof_data::InSegment(SegmentPosition::new()));
+            self.data = ::std::option::Option::Some(InitialSnapshot_oneof_data::InSegment(SnapshotPosition::new()));
         }
         match self.data {
             ::std::option::Option::Some(InitialSnapshot_oneof_data::InSegment(ref mut v)) => v,
@@ -4350,14 +4350,14 @@ impl InitialSnapshot {
     }
 
     // Take field
-    pub fn take_in_segment(&mut self) -> SegmentPosition {
+    pub fn take_in_segment(&mut self) -> SnapshotPosition {
         if self.has_in_segment() {
             match self.data.take() {
                 ::std::option::Option::Some(InitialSnapshot_oneof_data::InSegment(v)) => v,
                 _ => panic!(),
             }
         } else {
-            SegmentPosition::new()
+            SnapshotPosition::new()
         }
     }
 }
@@ -4494,7 +4494,7 @@ impl ::protobuf::Message for InitialSnapshot {
                     InitialSnapshot::has_snapshot_data,
                     InitialSnapshot::get_snapshot_data,
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_message_accessor::<_, SegmentPosition>(
+                fields.push(::protobuf::reflect::accessor::make_singular_message_accessor::<_, SnapshotPosition>(
                     "in_segment",
                     InitialSnapshot::has_in_segment,
                     InitialSnapshot::get_in_segment,
@@ -4558,39 +4558,39 @@ impl ::protobuf::reflect::ProtobufValue for InitialSnapshot {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct SegmentPosition {
+pub struct SnapshotPosition {
     // message fields
-    pub id: u64,
+    pub segment_meta_id: u64,
     pub index: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a SegmentPosition {
-    fn default() -> &'a SegmentPosition {
-        <SegmentPosition as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a SnapshotPosition {
+    fn default() -> &'a SnapshotPosition {
+        <SnapshotPosition as ::protobuf::Message>::default_instance()
     }
 }
 
-impl SegmentPosition {
-    pub fn new() -> SegmentPosition {
+impl SnapshotPosition {
+    pub fn new() -> SnapshotPosition {
         ::std::default::Default::default()
     }
 
-    // uint64 id = 1;
+    // uint64 segment_meta_id = 1;
 
 
-    pub fn get_id(&self) -> u64 {
-        self.id
+    pub fn get_segment_meta_id(&self) -> u64 {
+        self.segment_meta_id
     }
-    pub fn clear_id(&mut self) {
-        self.id = 0;
+    pub fn clear_segment_meta_id(&mut self) {
+        self.segment_meta_id = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_id(&mut self, v: u64) {
-        self.id = v;
+    pub fn set_segment_meta_id(&mut self, v: u64) {
+        self.segment_meta_id = v;
     }
 
     // uint64 index = 2;
@@ -4609,7 +4609,7 @@ impl SegmentPosition {
     }
 }
 
-impl ::protobuf::Message for SegmentPosition {
+impl ::protobuf::Message for SnapshotPosition {
     fn is_initialized(&self) -> bool {
         true
     }
@@ -4623,7 +4623,7 @@ impl ::protobuf::Message for SegmentPosition {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
-                    self.id = tmp;
+                    self.segment_meta_id = tmp;
                 },
                 2 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
@@ -4644,8 +4644,8 @@ impl ::protobuf::Message for SegmentPosition {
     #[allow(unused_variables)]
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
-        if self.id != 0 {
-            my_size += ::protobuf::rt::value_size(1, self.id, ::protobuf::wire_format::WireTypeVarint);
+        if self.segment_meta_id != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.segment_meta_id, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.index != 0 {
             my_size += ::protobuf::rt::value_size(2, self.index, ::protobuf::wire_format::WireTypeVarint);
@@ -4656,8 +4656,8 @@ impl ::protobuf::Message for SegmentPosition {
     }
 
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        if self.id != 0 {
-            os.write_uint64(1, self.id)?;
+        if self.segment_meta_id != 0 {
+            os.write_uint64(1, self.segment_meta_id)?;
         }
         if self.index != 0 {
             os.write_uint64(2, self.index)?;
@@ -4692,8 +4692,8 @@ impl ::protobuf::Message for SegmentPosition {
         Self::descriptor_static()
     }
 
-    fn new() -> SegmentPosition {
-        SegmentPosition::new()
+    fn new() -> SnapshotPosition {
+        SnapshotPosition::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -4705,17 +4705,17 @@ impl ::protobuf::Message for SegmentPosition {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "id",
-                    |m: &SegmentPosition| { &m.id },
-                    |m: &mut SegmentPosition| { &mut m.id },
+                    "segment_meta_id",
+                    |m: &SnapshotPosition| { &m.segment_meta_id },
+                    |m: &mut SnapshotPosition| { &mut m.segment_meta_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "index",
-                    |m: &SegmentPosition| { &m.index },
-                    |m: &mut SegmentPosition| { &mut m.index },
+                    |m: &SnapshotPosition| { &m.index },
+                    |m: &mut SnapshotPosition| { &mut m.index },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<SegmentPosition>(
-                    "SegmentPosition",
+                ::protobuf::reflect::MessageDescriptor::new::<SnapshotPosition>(
+                    "SnapshotPosition",
                     fields,
                     file_descriptor_proto()
                 )
@@ -4723,31 +4723,31 @@ impl ::protobuf::Message for SegmentPosition {
         }
     }
 
-    fn default_instance() -> &'static SegmentPosition {
-        static mut instance: ::protobuf::lazy::Lazy<SegmentPosition> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static SnapshotPosition {
+        static mut instance: ::protobuf::lazy::Lazy<SnapshotPosition> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const SegmentPosition,
+            ptr: 0 as *const SnapshotPosition,
         };
         unsafe {
-            instance.get(SegmentPosition::new)
+            instance.get(SnapshotPosition::new)
         }
     }
 }
 
-impl ::protobuf::Clear for SegmentPosition {
+impl ::protobuf::Clear for SnapshotPosition {
     fn clear(&mut self) {
-        self.id = 0;
+        self.segment_meta_id = 0;
         self.index = 0;
         self.unknown_fields.clear();
     }
 }
 
-impl ::protobuf::PbPrint for SegmentPosition {
+impl ::protobuf::PbPrint for SnapshotPosition {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self.id, "id", buf);
+        ::protobuf::PbPrint::fmt(&self.segment_meta_id, "segment_meta_id", buf);
         ::protobuf::PbPrint::fmt(&self.index, "index", buf);
         if old_len < buf.len() {
           buf.push(' ');
@@ -4755,17 +4755,17 @@ impl ::protobuf::PbPrint for SegmentPosition {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for SegmentPosition {
+impl ::std::fmt::Debug for SnapshotPosition {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
-        ::protobuf::PbPrint::fmt(&self.id, "id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.segment_meta_id, "segment_meta_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.index, "index", &mut s);
         write!(f, "{}", s)
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for SegmentPosition {
+impl ::protobuf::reflect::ProtobufValue for SnapshotPosition {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -5141,7 +5141,272 @@ impl ::protobuf::reflect::ProtobufValue for RaftEntryRecord {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RaftEntrySegmentRegionBlock {
+pub struct RaftLogSegmentBlock {
+    // message fields
+    pub version: u32,
+    pub entries: ::protobuf::RepeatedField<RaftEntryRecord>,
+    pub checksum: u32,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a RaftLogSegmentBlock {
+    fn default() -> &'a RaftLogSegmentBlock {
+        <RaftLogSegmentBlock as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl RaftLogSegmentBlock {
+    pub fn new() -> RaftLogSegmentBlock {
+        ::std::default::Default::default()
+    }
+
+    // uint32 version = 1;
+
+
+    pub fn get_version(&self) -> u32 {
+        self.version
+    }
+    pub fn clear_version(&mut self) {
+        self.version = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_version(&mut self, v: u32) {
+        self.version = v;
+    }
+
+    // repeated .rfpb.RaftEntryRecord entries = 2;
+
+
+    pub fn get_entries(&self) -> &[RaftEntryRecord] {
+        &self.entries
+    }
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_entries(&mut self, v: ::protobuf::RepeatedField<RaftEntryRecord>) {
+        self.entries = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_entries(&mut self) -> &mut ::protobuf::RepeatedField<RaftEntryRecord> {
+        &mut self.entries
+    }
+
+    // Take field
+    pub fn take_entries(&mut self) -> ::protobuf::RepeatedField<RaftEntryRecord> {
+        ::std::mem::replace(&mut self.entries, ::protobuf::RepeatedField::new())
+    }
+
+    // uint32 checksum = 3;
+
+
+    pub fn get_checksum(&self) -> u32 {
+        self.checksum
+    }
+    pub fn clear_checksum(&mut self) {
+        self.checksum = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_checksum(&mut self, v: u32) {
+        self.checksum = v;
+    }
+}
+
+impl ::protobuf::Message for RaftLogSegmentBlock {
+    fn is_initialized(&self) -> bool {
+        for v in &self.entries {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.version = tmp;
+                },
+                2 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.entries)?;
+                },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.checksum = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.version != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.version, ::protobuf::wire_format::WireTypeVarint);
+        }
+        for value in &self.entries {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
+        if self.checksum != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.checksum, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.version != 0 {
+            os.write_uint32(1, self.version)?;
+        }
+        for v in &self.entries {
+            os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
+        if self.checksum != 0 {
+            os.write_uint32(3, self.checksum)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
+    }
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> RaftLogSegmentBlock {
+        RaftLogSegmentBlock::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "version",
+                    |m: &RaftLogSegmentBlock| { &m.version },
+                    |m: &mut RaftLogSegmentBlock| { &mut m.version },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftEntryRecord>>(
+                    "entries",
+                    |m: &RaftLogSegmentBlock| { &m.entries },
+                    |m: &mut RaftLogSegmentBlock| { &mut m.entries },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "checksum",
+                    |m: &RaftLogSegmentBlock| { &m.checksum },
+                    |m: &mut RaftLogSegmentBlock| { &mut m.checksum },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<RaftLogSegmentBlock>(
+                    "RaftLogSegmentBlock",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static RaftLogSegmentBlock {
+        static mut instance: ::protobuf::lazy::Lazy<RaftLogSegmentBlock> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const RaftLogSegmentBlock,
+        };
+        unsafe {
+            instance.get(RaftLogSegmentBlock::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for RaftLogSegmentBlock {
+    fn clear(&mut self) {
+        self.version = 0;
+        self.entries.clear();
+        self.checksum = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for RaftLogSegmentBlock {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.version, "version", buf);
+        ::protobuf::PbPrint::fmt(&self.entries, "entries", buf);
+        ::protobuf::PbPrint::fmt(&self.checksum, "checksum", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for RaftLogSegmentBlock {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = ::std::string::String::new();
+        ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
+        ::protobuf::PbPrint::fmt(&self.entries, "entries", &mut s);
+        ::protobuf::PbPrint::fmt(&self.checksum, "checksum", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for RaftLogSegmentBlock {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct RaftLogSegmentBlockRef {
     // message fields
     pub region_id: u64,
     pub compressed_offset: u64,
@@ -5156,14 +5421,14 @@ pub struct RaftEntrySegmentRegionBlock {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RaftEntrySegmentRegionBlock {
-    fn default() -> &'a RaftEntrySegmentRegionBlock {
-        <RaftEntrySegmentRegionBlock as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RaftLogSegmentBlockRef {
+    fn default() -> &'a RaftLogSegmentBlockRef {
+        <RaftLogSegmentBlockRef as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RaftEntrySegmentRegionBlock {
-    pub fn new() -> RaftEntrySegmentRegionBlock {
+impl RaftLogSegmentBlockRef {
+    pub fn new() -> RaftLogSegmentBlockRef {
         ::std::default::Default::default()
     }
 
@@ -5288,7 +5553,7 @@ impl RaftEntrySegmentRegionBlock {
     }
 }
 
-impl ::protobuf::Message for RaftEntrySegmentRegionBlock {
+impl ::protobuf::Message for RaftLogSegmentBlockRef {
     fn is_initialized(&self) -> bool {
         true
     }
@@ -5449,8 +5714,8 @@ impl ::protobuf::Message for RaftEntrySegmentRegionBlock {
         Self::descriptor_static()
     }
 
-    fn new() -> RaftEntrySegmentRegionBlock {
-        RaftEntrySegmentRegionBlock::new()
+    fn new() -> RaftLogSegmentBlockRef {
+        RaftLogSegmentBlockRef::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -5463,46 +5728,46 @@ impl ::protobuf::Message for RaftEntrySegmentRegionBlock {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "region_id",
-                    |m: &RaftEntrySegmentRegionBlock| { &m.region_id },
-                    |m: &mut RaftEntrySegmentRegionBlock| { &mut m.region_id },
+                    |m: &RaftLogSegmentBlockRef| { &m.region_id },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.region_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "compressed_offset",
-                    |m: &RaftEntrySegmentRegionBlock| { &m.compressed_offset },
-                    |m: &mut RaftEntrySegmentRegionBlock| { &mut m.compressed_offset },
+                    |m: &RaftLogSegmentBlockRef| { &m.compressed_offset },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.compressed_offset },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "compressed_length",
-                    |m: &RaftEntrySegmentRegionBlock| { &m.compressed_length },
-                    |m: &mut RaftEntrySegmentRegionBlock| { &mut m.compressed_length },
+                    |m: &RaftLogSegmentBlockRef| { &m.compressed_length },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.compressed_length },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "first_index",
-                    |m: &RaftEntrySegmentRegionBlock| { &m.first_index },
-                    |m: &mut RaftEntrySegmentRegionBlock| { &mut m.first_index },
+                    |m: &RaftLogSegmentBlockRef| { &m.first_index },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.first_index },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "last_index",
-                    |m: &RaftEntrySegmentRegionBlock| { &m.last_index },
-                    |m: &mut RaftEntrySegmentRegionBlock| { &mut m.last_index },
+                    |m: &RaftLogSegmentBlockRef| { &m.last_index },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.last_index },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "entry_type",
-                    |m: &RaftEntrySegmentRegionBlock| { &m.entry_type },
-                    |m: &mut RaftEntrySegmentRegionBlock| { &mut m.entry_type },
+                    |m: &RaftLogSegmentBlockRef| { &m.entry_type },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.entry_type },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "first_payload_index",
-                    |m: &RaftEntrySegmentRegionBlock| { &m.first_payload_index },
-                    |m: &mut RaftEntrySegmentRegionBlock| { &mut m.first_payload_index },
+                    |m: &RaftLogSegmentBlockRef| { &m.first_payload_index },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.first_payload_index },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "last_payload_index",
-                    |m: &RaftEntrySegmentRegionBlock| { &m.last_payload_index },
-                    |m: &mut RaftEntrySegmentRegionBlock| { &mut m.last_payload_index },
+                    |m: &RaftLogSegmentBlockRef| { &m.last_payload_index },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.last_payload_index },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RaftEntrySegmentRegionBlock>(
-                    "RaftEntrySegmentRegionBlock",
+                ::protobuf::reflect::MessageDescriptor::new::<RaftLogSegmentBlockRef>(
+                    "RaftLogSegmentBlockRef",
                     fields,
                     file_descriptor_proto()
                 )
@@ -5510,18 +5775,18 @@ impl ::protobuf::Message for RaftEntrySegmentRegionBlock {
         }
     }
 
-    fn default_instance() -> &'static RaftEntrySegmentRegionBlock {
-        static mut instance: ::protobuf::lazy::Lazy<RaftEntrySegmentRegionBlock> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RaftLogSegmentBlockRef {
+        static mut instance: ::protobuf::lazy::Lazy<RaftLogSegmentBlockRef> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RaftEntrySegmentRegionBlock,
+            ptr: 0 as *const RaftLogSegmentBlockRef,
         };
         unsafe {
-            instance.get(RaftEntrySegmentRegionBlock::new)
+            instance.get(RaftLogSegmentBlockRef::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RaftEntrySegmentRegionBlock {
+impl ::protobuf::Clear for RaftLogSegmentBlockRef {
     fn clear(&mut self) {
         self.region_id = 0;
         self.compressed_offset = 0;
@@ -5535,7 +5800,7 @@ impl ::protobuf::Clear for RaftEntrySegmentRegionBlock {
     }
 }
 
-impl ::protobuf::PbPrint for RaftEntrySegmentRegionBlock {
+impl ::protobuf::PbPrint for RaftLogSegmentBlockRef {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -5554,7 +5819,7 @@ impl ::protobuf::PbPrint for RaftEntrySegmentRegionBlock {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RaftEntrySegmentRegionBlock {
+impl ::std::fmt::Debug for RaftLogSegmentBlockRef {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -5570,32 +5835,32 @@ impl ::std::fmt::Debug for RaftEntrySegmentRegionBlock {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RaftEntrySegmentRegionBlock {
+impl ::protobuf::reflect::ProtobufValue for RaftLogSegmentBlockRef {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RaftEntrySegmentData {
+pub struct RaftLogSegmentRef {
     // message fields
     pub keyspace_id: u32,
-    pub id: u64,
+    pub segment_id: u64,
     pub compression_type: u32,
-    pub region_blocks: ::protobuf::RepeatedField<RaftEntrySegmentRegionBlock>,
+    pub block_refs: ::protobuf::RepeatedField<RaftLogSegmentBlockRef>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RaftEntrySegmentData {
-    fn default() -> &'a RaftEntrySegmentData {
-        <RaftEntrySegmentData as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RaftLogSegmentRef {
+    fn default() -> &'a RaftLogSegmentRef {
+        <RaftLogSegmentRef as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RaftEntrySegmentData {
-    pub fn new() -> RaftEntrySegmentData {
+impl RaftLogSegmentRef {
+    pub fn new() -> RaftLogSegmentRef {
         ::std::default::Default::default()
     }
 
@@ -5614,19 +5879,19 @@ impl RaftEntrySegmentData {
         self.keyspace_id = v;
     }
 
-    // uint64 id = 2;
+    // uint64 segment_id = 2;
 
 
-    pub fn get_id(&self) -> u64 {
-        self.id
+    pub fn get_segment_id(&self) -> u64 {
+        self.segment_id
     }
-    pub fn clear_id(&mut self) {
-        self.id = 0;
+    pub fn clear_segment_id(&mut self) {
+        self.segment_id = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_id(&mut self, v: u64) {
-        self.id = v;
+    pub fn set_segment_id(&mut self, v: u64) {
+        self.segment_id = v;
     }
 
     // uint32 compression_type = 3;
@@ -5644,35 +5909,35 @@ impl RaftEntrySegmentData {
         self.compression_type = v;
     }
 
-    // repeated .rfpb.RaftEntrySegmentRegionBlock region_blocks = 4;
+    // repeated .rfpb.RaftLogSegmentBlockRef block_refs = 4;
 
 
-    pub fn get_region_blocks(&self) -> &[RaftEntrySegmentRegionBlock] {
-        &self.region_blocks
+    pub fn get_block_refs(&self) -> &[RaftLogSegmentBlockRef] {
+        &self.block_refs
     }
-    pub fn clear_region_blocks(&mut self) {
-        self.region_blocks.clear();
+    pub fn clear_block_refs(&mut self) {
+        self.block_refs.clear();
     }
 
     // Param is passed by value, moved
-    pub fn set_region_blocks(&mut self, v: ::protobuf::RepeatedField<RaftEntrySegmentRegionBlock>) {
-        self.region_blocks = v;
+    pub fn set_block_refs(&mut self, v: ::protobuf::RepeatedField<RaftLogSegmentBlockRef>) {
+        self.block_refs = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_region_blocks(&mut self) -> &mut ::protobuf::RepeatedField<RaftEntrySegmentRegionBlock> {
-        &mut self.region_blocks
+    pub fn mut_block_refs(&mut self) -> &mut ::protobuf::RepeatedField<RaftLogSegmentBlockRef> {
+        &mut self.block_refs
     }
 
     // Take field
-    pub fn take_region_blocks(&mut self) -> ::protobuf::RepeatedField<RaftEntrySegmentRegionBlock> {
-        ::std::mem::replace(&mut self.region_blocks, ::protobuf::RepeatedField::new())
+    pub fn take_block_refs(&mut self) -> ::protobuf::RepeatedField<RaftLogSegmentBlockRef> {
+        ::std::mem::replace(&mut self.block_refs, ::protobuf::RepeatedField::new())
     }
 }
 
-impl ::protobuf::Message for RaftEntrySegmentData {
+impl ::protobuf::Message for RaftLogSegmentRef {
     fn is_initialized(&self) -> bool {
-        for v in &self.region_blocks {
+        for v in &self.block_refs {
             if !v.is_initialized() {
                 return false;
             }
@@ -5696,7 +5961,7 @@ impl ::protobuf::Message for RaftEntrySegmentData {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
-                    self.id = tmp;
+                    self.segment_id = tmp;
                 },
                 3 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
@@ -5706,7 +5971,7 @@ impl ::protobuf::Message for RaftEntrySegmentData {
                     self.compression_type = tmp;
                 },
                 4 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.region_blocks)?;
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.block_refs)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -5723,13 +5988,13 @@ impl ::protobuf::Message for RaftEntrySegmentData {
         if self.keyspace_id != 0 {
             my_size += ::protobuf::rt::value_size(1, self.keyspace_id, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.id != 0 {
-            my_size += ::protobuf::rt::value_size(2, self.id, ::protobuf::wire_format::WireTypeVarint);
+        if self.segment_id != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.segment_id, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.compression_type != 0 {
             my_size += ::protobuf::rt::value_size(3, self.compression_type, ::protobuf::wire_format::WireTypeVarint);
         }
-        for value in &self.region_blocks {
+        for value in &self.block_refs {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
@@ -5742,13 +6007,13 @@ impl ::protobuf::Message for RaftEntrySegmentData {
         if self.keyspace_id != 0 {
             os.write_uint32(1, self.keyspace_id)?;
         }
-        if self.id != 0 {
-            os.write_uint64(2, self.id)?;
+        if self.segment_id != 0 {
+            os.write_uint64(2, self.segment_id)?;
         }
         if self.compression_type != 0 {
             os.write_uint32(3, self.compression_type)?;
         }
-        for v in &self.region_blocks {
+        for v in &self.block_refs {
             os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -5783,8 +6048,8 @@ impl ::protobuf::Message for RaftEntrySegmentData {
         Self::descriptor_static()
     }
 
-    fn new() -> RaftEntrySegmentData {
-        RaftEntrySegmentData::new()
+    fn new() -> RaftLogSegmentRef {
+        RaftLogSegmentRef::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -5797,26 +6062,26 @@ impl ::protobuf::Message for RaftEntrySegmentData {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "keyspace_id",
-                    |m: &RaftEntrySegmentData| { &m.keyspace_id },
-                    |m: &mut RaftEntrySegmentData| { &mut m.keyspace_id },
+                    |m: &RaftLogSegmentRef| { &m.keyspace_id },
+                    |m: &mut RaftLogSegmentRef| { &mut m.keyspace_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "id",
-                    |m: &RaftEntrySegmentData| { &m.id },
-                    |m: &mut RaftEntrySegmentData| { &mut m.id },
+                    "segment_id",
+                    |m: &RaftLogSegmentRef| { &m.segment_id },
+                    |m: &mut RaftLogSegmentRef| { &mut m.segment_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "compression_type",
-                    |m: &RaftEntrySegmentData| { &m.compression_type },
-                    |m: &mut RaftEntrySegmentData| { &mut m.compression_type },
+                    |m: &RaftLogSegmentRef| { &m.compression_type },
+                    |m: &mut RaftLogSegmentRef| { &mut m.compression_type },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftEntrySegmentRegionBlock>>(
-                    "region_blocks",
-                    |m: &RaftEntrySegmentData| { &m.region_blocks },
-                    |m: &mut RaftEntrySegmentData| { &mut m.region_blocks },
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftLogSegmentBlockRef>>(
+                    "block_refs",
+                    |m: &RaftLogSegmentRef| { &m.block_refs },
+                    |m: &mut RaftLogSegmentRef| { &mut m.block_refs },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RaftEntrySegmentData>(
-                    "RaftEntrySegmentData",
+                ::protobuf::reflect::MessageDescriptor::new::<RaftLogSegmentRef>(
+                    "RaftLogSegmentRef",
                     fields,
                     file_descriptor_proto()
                 )
@@ -5824,69 +6089,67 @@ impl ::protobuf::Message for RaftEntrySegmentData {
         }
     }
 
-    fn default_instance() -> &'static RaftEntrySegmentData {
-        static mut instance: ::protobuf::lazy::Lazy<RaftEntrySegmentData> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RaftLogSegmentRef {
+        static mut instance: ::protobuf::lazy::Lazy<RaftLogSegmentRef> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RaftEntrySegmentData,
+            ptr: 0 as *const RaftLogSegmentRef,
         };
         unsafe {
-            instance.get(RaftEntrySegmentData::new)
+            instance.get(RaftLogSegmentRef::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RaftEntrySegmentData {
+impl ::protobuf::Clear for RaftLogSegmentRef {
     fn clear(&mut self) {
         self.keyspace_id = 0;
-        self.id = 0;
+        self.segment_id = 0;
         self.compression_type = 0;
-        self.region_blocks.clear();
+        self.block_refs.clear();
         self.unknown_fields.clear();
     }
 }
 
-impl ::protobuf::PbPrint for RaftEntrySegmentData {
+impl ::protobuf::PbPrint for RaftLogSegmentRef {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", buf);
-        ::protobuf::PbPrint::fmt(&self.id, "id", buf);
+        ::protobuf::PbPrint::fmt(&self.segment_id, "segment_id", buf);
         ::protobuf::PbPrint::fmt(&self.compression_type, "compression_type", buf);
-        ::protobuf::PbPrint::fmt(&self.region_blocks, "region_blocks", buf);
+        ::protobuf::PbPrint::fmt(&self.block_refs, "block_refs", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RaftEntrySegmentData {
+impl ::std::fmt::Debug for RaftLogSegmentRef {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", &mut s);
-        ::protobuf::PbPrint::fmt(&self.id, "id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.segment_id, "segment_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.compression_type, "compression_type", &mut s);
-        ::protobuf::PbPrint::fmt(&self.region_blocks, "region_blocks", &mut s);
+        ::protobuf::PbPrint::fmt(&self.block_refs, "block_refs", &mut s);
         write!(f, "{}", s)
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RaftEntrySegmentData {
+impl ::protobuf::reflect::ProtobufValue for RaftLogSegmentRef {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RaftEntrySegment {
+pub struct RaftLogSegmentMeta {
     // message fields
     pub version: u32,
-    pub segment_id: u64,
-    pub entries: ::protobuf::RepeatedField<RaftEntryRecord>,
     pub checksum: u32,
     pub cluster_id: u64,
-    pub segment_data: ::protobuf::RepeatedField<RaftEntrySegmentData>,
+    pub segment_refs: ::protobuf::RepeatedField<RaftLogSegmentRef>,
     pub store_id: u64,
     pub initial_snapshots: ::protobuf::RepeatedField<InitialSnapshot>,
     // special fields
@@ -5894,14 +6157,14 @@ pub struct RaftEntrySegment {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RaftEntrySegment {
-    fn default() -> &'a RaftEntrySegment {
-        <RaftEntrySegment as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RaftLogSegmentMeta {
+    fn default() -> &'a RaftLogSegmentMeta {
+        <RaftLogSegmentMeta as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RaftEntrySegment {
-    pub fn new() -> RaftEntrySegment {
+impl RaftLogSegmentMeta {
+    pub fn new() -> RaftLogSegmentMeta {
         ::std::default::Default::default()
     }
 
@@ -5918,46 +6181,6 @@ impl RaftEntrySegment {
     // Param is passed by value, moved
     pub fn set_version(&mut self, v: u32) {
         self.version = v;
-    }
-
-    // uint64 segment_id = 2;
-
-
-    pub fn get_segment_id(&self) -> u64 {
-        self.segment_id
-    }
-    pub fn clear_segment_id(&mut self) {
-        self.segment_id = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_segment_id(&mut self, v: u64) {
-        self.segment_id = v;
-    }
-
-    // repeated .rfpb.RaftEntryRecord entries = 3;
-
-
-    pub fn get_entries(&self) -> &[RaftEntryRecord] {
-        &self.entries
-    }
-    pub fn clear_entries(&mut self) {
-        self.entries.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_entries(&mut self, v: ::protobuf::RepeatedField<RaftEntryRecord>) {
-        self.entries = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_entries(&mut self) -> &mut ::protobuf::RepeatedField<RaftEntryRecord> {
-        &mut self.entries
-    }
-
-    // Take field
-    pub fn take_entries(&mut self) -> ::protobuf::RepeatedField<RaftEntryRecord> {
-        ::std::mem::replace(&mut self.entries, ::protobuf::RepeatedField::new())
     }
 
     // uint32 checksum = 4;
@@ -5990,29 +6213,29 @@ impl RaftEntrySegment {
         self.cluster_id = v;
     }
 
-    // repeated .rfpb.RaftEntrySegmentData segment_data = 6;
+    // repeated .rfpb.RaftLogSegmentRef segment_refs = 6;
 
 
-    pub fn get_segment_data(&self) -> &[RaftEntrySegmentData] {
-        &self.segment_data
+    pub fn get_segment_refs(&self) -> &[RaftLogSegmentRef] {
+        &self.segment_refs
     }
-    pub fn clear_segment_data(&mut self) {
-        self.segment_data.clear();
+    pub fn clear_segment_refs(&mut self) {
+        self.segment_refs.clear();
     }
 
     // Param is passed by value, moved
-    pub fn set_segment_data(&mut self, v: ::protobuf::RepeatedField<RaftEntrySegmentData>) {
-        self.segment_data = v;
+    pub fn set_segment_refs(&mut self, v: ::protobuf::RepeatedField<RaftLogSegmentRef>) {
+        self.segment_refs = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_segment_data(&mut self) -> &mut ::protobuf::RepeatedField<RaftEntrySegmentData> {
-        &mut self.segment_data
+    pub fn mut_segment_refs(&mut self) -> &mut ::protobuf::RepeatedField<RaftLogSegmentRef> {
+        &mut self.segment_refs
     }
 
     // Take field
-    pub fn take_segment_data(&mut self) -> ::protobuf::RepeatedField<RaftEntrySegmentData> {
-        ::std::mem::replace(&mut self.segment_data, ::protobuf::RepeatedField::new())
+    pub fn take_segment_refs(&mut self) -> ::protobuf::RepeatedField<RaftLogSegmentRef> {
+        ::std::mem::replace(&mut self.segment_refs, ::protobuf::RepeatedField::new())
     }
 
     // uint64 store_id = 7;
@@ -6056,14 +6279,9 @@ impl RaftEntrySegment {
     }
 }
 
-impl ::protobuf::Message for RaftEntrySegment {
+impl ::protobuf::Message for RaftLogSegmentMeta {
     fn is_initialized(&self) -> bool {
-        for v in &self.entries {
-            if !v.is_initialized() {
-                return false;
-            }
-        };
-        for v in &self.segment_data {
+        for v in &self.segment_refs {
             if !v.is_initialized() {
                 return false;
             }
@@ -6087,16 +6305,6 @@ impl ::protobuf::Message for RaftEntrySegment {
                     let tmp = is.read_uint32()?;
                     self.version = tmp;
                 },
-                2 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint64()?;
-                    self.segment_id = tmp;
-                },
-                3 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.entries)?;
-                },
                 4 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
@@ -6112,7 +6320,7 @@ impl ::protobuf::Message for RaftEntrySegment {
                     self.cluster_id = tmp;
                 },
                 6 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.segment_data)?;
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.segment_refs)?;
                 },
                 7 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
@@ -6139,20 +6347,13 @@ impl ::protobuf::Message for RaftEntrySegment {
         if self.version != 0 {
             my_size += ::protobuf::rt::value_size(1, self.version, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.segment_id != 0 {
-            my_size += ::protobuf::rt::value_size(2, self.segment_id, ::protobuf::wire_format::WireTypeVarint);
-        }
-        for value in &self.entries {
-            let len = value.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
-        };
         if self.checksum != 0 {
             my_size += ::protobuf::rt::value_size(4, self.checksum, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.cluster_id != 0 {
             my_size += ::protobuf::rt::value_size(5, self.cluster_id, ::protobuf::wire_format::WireTypeVarint);
         }
-        for value in &self.segment_data {
+        for value in &self.segment_refs {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
@@ -6172,21 +6373,13 @@ impl ::protobuf::Message for RaftEntrySegment {
         if self.version != 0 {
             os.write_uint32(1, self.version)?;
         }
-        if self.segment_id != 0 {
-            os.write_uint64(2, self.segment_id)?;
-        }
-        for v in &self.entries {
-            os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
-            os.write_raw_varint32(v.get_cached_size())?;
-            v.write_to_with_cached_sizes(os)?;
-        };
         if self.checksum != 0 {
             os.write_uint32(4, self.checksum)?;
         }
         if self.cluster_id != 0 {
             os.write_uint64(5, self.cluster_id)?;
         }
-        for v in &self.segment_data {
+        for v in &self.segment_refs {
             os.write_tag(6, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -6229,8 +6422,8 @@ impl ::protobuf::Message for RaftEntrySegment {
         Self::descriptor_static()
     }
 
-    fn new() -> RaftEntrySegment {
-        RaftEntrySegment::new()
+    fn new() -> RaftLogSegmentMeta {
+        RaftLogSegmentMeta::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -6243,46 +6436,36 @@ impl ::protobuf::Message for RaftEntrySegment {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "version",
-                    |m: &RaftEntrySegment| { &m.version },
-                    |m: &mut RaftEntrySegment| { &mut m.version },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "segment_id",
-                    |m: &RaftEntrySegment| { &m.segment_id },
-                    |m: &mut RaftEntrySegment| { &mut m.segment_id },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftEntryRecord>>(
-                    "entries",
-                    |m: &RaftEntrySegment| { &m.entries },
-                    |m: &mut RaftEntrySegment| { &mut m.entries },
+                    |m: &RaftLogSegmentMeta| { &m.version },
+                    |m: &mut RaftLogSegmentMeta| { &mut m.version },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "checksum",
-                    |m: &RaftEntrySegment| { &m.checksum },
-                    |m: &mut RaftEntrySegment| { &mut m.checksum },
+                    |m: &RaftLogSegmentMeta| { &m.checksum },
+                    |m: &mut RaftLogSegmentMeta| { &mut m.checksum },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "cluster_id",
-                    |m: &RaftEntrySegment| { &m.cluster_id },
-                    |m: &mut RaftEntrySegment| { &mut m.cluster_id },
+                    |m: &RaftLogSegmentMeta| { &m.cluster_id },
+                    |m: &mut RaftLogSegmentMeta| { &mut m.cluster_id },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftEntrySegmentData>>(
-                    "segment_data",
-                    |m: &RaftEntrySegment| { &m.segment_data },
-                    |m: &mut RaftEntrySegment| { &mut m.segment_data },
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftLogSegmentRef>>(
+                    "segment_refs",
+                    |m: &RaftLogSegmentMeta| { &m.segment_refs },
+                    |m: &mut RaftLogSegmentMeta| { &mut m.segment_refs },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "store_id",
-                    |m: &RaftEntrySegment| { &m.store_id },
-                    |m: &mut RaftEntrySegment| { &mut m.store_id },
+                    |m: &RaftLogSegmentMeta| { &m.store_id },
+                    |m: &mut RaftLogSegmentMeta| { &mut m.store_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<InitialSnapshot>>(
                     "initial_snapshots",
-                    |m: &RaftEntrySegment| { &m.initial_snapshots },
-                    |m: &mut RaftEntrySegment| { &mut m.initial_snapshots },
+                    |m: &RaftLogSegmentMeta| { &m.initial_snapshots },
+                    |m: &mut RaftLogSegmentMeta| { &mut m.initial_snapshots },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RaftEntrySegment>(
-                    "RaftEntrySegment",
+                ::protobuf::reflect::MessageDescriptor::new::<RaftLogSegmentMeta>(
+                    "RaftLogSegmentMeta",
                     fields,
                     file_descriptor_proto()
                 )
@@ -6290,42 +6473,38 @@ impl ::protobuf::Message for RaftEntrySegment {
         }
     }
 
-    fn default_instance() -> &'static RaftEntrySegment {
-        static mut instance: ::protobuf::lazy::Lazy<RaftEntrySegment> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RaftLogSegmentMeta {
+        static mut instance: ::protobuf::lazy::Lazy<RaftLogSegmentMeta> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RaftEntrySegment,
+            ptr: 0 as *const RaftLogSegmentMeta,
         };
         unsafe {
-            instance.get(RaftEntrySegment::new)
+            instance.get(RaftLogSegmentMeta::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RaftEntrySegment {
+impl ::protobuf::Clear for RaftLogSegmentMeta {
     fn clear(&mut self) {
         self.version = 0;
-        self.segment_id = 0;
-        self.entries.clear();
         self.checksum = 0;
         self.cluster_id = 0;
-        self.segment_data.clear();
+        self.segment_refs.clear();
         self.store_id = 0;
         self.initial_snapshots.clear();
         self.unknown_fields.clear();
     }
 }
 
-impl ::protobuf::PbPrint for RaftEntrySegment {
+impl ::protobuf::PbPrint for RaftLogSegmentMeta {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.version, "version", buf);
-        ::protobuf::PbPrint::fmt(&self.segment_id, "segment_id", buf);
-        ::protobuf::PbPrint::fmt(&self.entries, "entries", buf);
         ::protobuf::PbPrint::fmt(&self.checksum, "checksum", buf);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", buf);
-        ::protobuf::PbPrint::fmt(&self.segment_data, "segment_data", buf);
+        ::protobuf::PbPrint::fmt(&self.segment_refs, "segment_refs", buf);
         ::protobuf::PbPrint::fmt(&self.store_id, "store_id", buf);
         ::protobuf::PbPrint::fmt(&self.initial_snapshots, "initial_snapshots", buf);
         if old_len < buf.len() {
@@ -6334,48 +6513,46 @@ impl ::protobuf::PbPrint for RaftEntrySegment {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RaftEntrySegment {
+impl ::std::fmt::Debug for RaftLogSegmentMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
-        ::protobuf::PbPrint::fmt(&self.segment_id, "segment_id", &mut s);
-        ::protobuf::PbPrint::fmt(&self.entries, "entries", &mut s);
         ::protobuf::PbPrint::fmt(&self.checksum, "checksum", &mut s);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
-        ::protobuf::PbPrint::fmt(&self.segment_data, "segment_data", &mut s);
+        ::protobuf::PbPrint::fmt(&self.segment_refs, "segment_refs", &mut s);
         ::protobuf::PbPrint::fmt(&self.store_id, "store_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.initial_snapshots, "initial_snapshots", &mut s);
         write!(f, "{}", s)
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RaftEntrySegment {
+impl ::protobuf::reflect::ProtobufValue for RaftLogSegmentMeta {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RaftGroupBackupMeta {
+pub struct RaftLogBackupMeta {
     // message fields
     pub cluster_id: u64,
     pub backup_ts: u64,
-    pub regions: ::protobuf::RepeatedField<RegionExport>,
+    pub regions: ::protobuf::RepeatedField<RegionMeta>,
     pub safe_ts: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RaftGroupBackupMeta {
-    fn default() -> &'a RaftGroupBackupMeta {
-        <RaftGroupBackupMeta as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RaftLogBackupMeta {
+    fn default() -> &'a RaftLogBackupMeta {
+        <RaftLogBackupMeta as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RaftGroupBackupMeta {
-    pub fn new() -> RaftGroupBackupMeta {
+impl RaftLogBackupMeta {
+    pub fn new() -> RaftLogBackupMeta {
         ::std::default::Default::default()
     }
 
@@ -6409,10 +6586,10 @@ impl RaftGroupBackupMeta {
         self.backup_ts = v;
     }
 
-    // repeated .rfpb.RegionExport regions = 3;
+    // repeated .rfpb.RegionMeta regions = 3;
 
 
-    pub fn get_regions(&self) -> &[RegionExport] {
+    pub fn get_regions(&self) -> &[RegionMeta] {
         &self.regions
     }
     pub fn clear_regions(&mut self) {
@@ -6420,17 +6597,17 @@ impl RaftGroupBackupMeta {
     }
 
     // Param is passed by value, moved
-    pub fn set_regions(&mut self, v: ::protobuf::RepeatedField<RegionExport>) {
+    pub fn set_regions(&mut self, v: ::protobuf::RepeatedField<RegionMeta>) {
         self.regions = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_regions(&mut self) -> &mut ::protobuf::RepeatedField<RegionExport> {
+    pub fn mut_regions(&mut self) -> &mut ::protobuf::RepeatedField<RegionMeta> {
         &mut self.regions
     }
 
     // Take field
-    pub fn take_regions(&mut self) -> ::protobuf::RepeatedField<RegionExport> {
+    pub fn take_regions(&mut self) -> ::protobuf::RepeatedField<RegionMeta> {
         ::std::mem::replace(&mut self.regions, ::protobuf::RepeatedField::new())
     }
 
@@ -6450,7 +6627,7 @@ impl RaftGroupBackupMeta {
     }
 }
 
-impl ::protobuf::Message for RaftGroupBackupMeta {
+impl ::protobuf::Message for RaftLogBackupMeta {
     fn is_initialized(&self) -> bool {
         for v in &self.regions {
             if !v.is_initialized() {
@@ -6563,8 +6740,8 @@ impl ::protobuf::Message for RaftGroupBackupMeta {
         Self::descriptor_static()
     }
 
-    fn new() -> RaftGroupBackupMeta {
-        RaftGroupBackupMeta::new()
+    fn new() -> RaftLogBackupMeta {
+        RaftLogBackupMeta::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -6577,26 +6754,26 @@ impl ::protobuf::Message for RaftGroupBackupMeta {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "cluster_id",
-                    |m: &RaftGroupBackupMeta| { &m.cluster_id },
-                    |m: &mut RaftGroupBackupMeta| { &mut m.cluster_id },
+                    |m: &RaftLogBackupMeta| { &m.cluster_id },
+                    |m: &mut RaftLogBackupMeta| { &mut m.cluster_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "backup_ts",
-                    |m: &RaftGroupBackupMeta| { &m.backup_ts },
-                    |m: &mut RaftGroupBackupMeta| { &mut m.backup_ts },
+                    |m: &RaftLogBackupMeta| { &m.backup_ts },
+                    |m: &mut RaftLogBackupMeta| { &mut m.backup_ts },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionExport>>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionMeta>>(
                     "regions",
-                    |m: &RaftGroupBackupMeta| { &m.regions },
-                    |m: &mut RaftGroupBackupMeta| { &mut m.regions },
+                    |m: &RaftLogBackupMeta| { &m.regions },
+                    |m: &mut RaftLogBackupMeta| { &mut m.regions },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "safe_ts",
-                    |m: &RaftGroupBackupMeta| { &m.safe_ts },
-                    |m: &mut RaftGroupBackupMeta| { &mut m.safe_ts },
+                    |m: &RaftLogBackupMeta| { &m.safe_ts },
+                    |m: &mut RaftLogBackupMeta| { &mut m.safe_ts },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RaftGroupBackupMeta>(
-                    "RaftGroupBackupMeta",
+                ::protobuf::reflect::MessageDescriptor::new::<RaftLogBackupMeta>(
+                    "RaftLogBackupMeta",
                     fields,
                     file_descriptor_proto()
                 )
@@ -6604,18 +6781,18 @@ impl ::protobuf::Message for RaftGroupBackupMeta {
         }
     }
 
-    fn default_instance() -> &'static RaftGroupBackupMeta {
-        static mut instance: ::protobuf::lazy::Lazy<RaftGroupBackupMeta> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RaftLogBackupMeta {
+        static mut instance: ::protobuf::lazy::Lazy<RaftLogBackupMeta> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RaftGroupBackupMeta,
+            ptr: 0 as *const RaftLogBackupMeta,
         };
         unsafe {
-            instance.get(RaftGroupBackupMeta::new)
+            instance.get(RaftLogBackupMeta::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RaftGroupBackupMeta {
+impl ::protobuf::Clear for RaftLogBackupMeta {
     fn clear(&mut self) {
         self.cluster_id = 0;
         self.backup_ts = 0;
@@ -6625,7 +6802,7 @@ impl ::protobuf::Clear for RaftGroupBackupMeta {
     }
 }
 
-impl ::protobuf::PbPrint for RaftGroupBackupMeta {
+impl ::protobuf::PbPrint for RaftLogBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -6640,7 +6817,7 @@ impl ::protobuf::PbPrint for RaftGroupBackupMeta {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RaftGroupBackupMeta {
+impl ::std::fmt::Debug for RaftLogBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -6652,36 +6829,36 @@ impl ::std::fmt::Debug for RaftGroupBackupMeta {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RaftGroupBackupMeta {
+impl ::protobuf::reflect::ProtobufValue for RaftLogBackupMeta {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RaftGroupBackupResponse {
+pub struct RaftLogBackupResponse {
     // message fields
-    pub results: ::protobuf::RepeatedField<RegionExportResult>,
+    pub results: ::protobuf::RepeatedField<RegionMetaResult>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RaftGroupBackupResponse {
-    fn default() -> &'a RaftGroupBackupResponse {
-        <RaftGroupBackupResponse as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RaftLogBackupResponse {
+    fn default() -> &'a RaftLogBackupResponse {
+        <RaftLogBackupResponse as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RaftGroupBackupResponse {
-    pub fn new() -> RaftGroupBackupResponse {
+impl RaftLogBackupResponse {
+    pub fn new() -> RaftLogBackupResponse {
         ::std::default::Default::default()
     }
 
-    // repeated .rfpb.RegionExportResult results = 1;
+    // repeated .rfpb.RegionMetaResult results = 1;
 
 
-    pub fn get_results(&self) -> &[RegionExportResult] {
+    pub fn get_results(&self) -> &[RegionMetaResult] {
         &self.results
     }
     pub fn clear_results(&mut self) {
@@ -6689,22 +6866,22 @@ impl RaftGroupBackupResponse {
     }
 
     // Param is passed by value, moved
-    pub fn set_results(&mut self, v: ::protobuf::RepeatedField<RegionExportResult>) {
+    pub fn set_results(&mut self, v: ::protobuf::RepeatedField<RegionMetaResult>) {
         self.results = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_results(&mut self) -> &mut ::protobuf::RepeatedField<RegionExportResult> {
+    pub fn mut_results(&mut self) -> &mut ::protobuf::RepeatedField<RegionMetaResult> {
         &mut self.results
     }
 
     // Take field
-    pub fn take_results(&mut self) -> ::protobuf::RepeatedField<RegionExportResult> {
+    pub fn take_results(&mut self) -> ::protobuf::RepeatedField<RegionMetaResult> {
         ::std::mem::replace(&mut self.results, ::protobuf::RepeatedField::new())
     }
 }
 
-impl ::protobuf::Message for RaftGroupBackupResponse {
+impl ::protobuf::Message for RaftLogBackupResponse {
     fn is_initialized(&self) -> bool {
         for v in &self.results {
             if !v.is_initialized() {
@@ -6778,8 +6955,8 @@ impl ::protobuf::Message for RaftGroupBackupResponse {
         Self::descriptor_static()
     }
 
-    fn new() -> RaftGroupBackupResponse {
-        RaftGroupBackupResponse::new()
+    fn new() -> RaftLogBackupResponse {
+        RaftLogBackupResponse::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -6790,13 +6967,13 @@ impl ::protobuf::Message for RaftGroupBackupResponse {
         unsafe {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionExportResult>>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionMetaResult>>(
                     "results",
-                    |m: &RaftGroupBackupResponse| { &m.results },
-                    |m: &mut RaftGroupBackupResponse| { &mut m.results },
+                    |m: &RaftLogBackupResponse| { &m.results },
+                    |m: &mut RaftLogBackupResponse| { &mut m.results },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RaftGroupBackupResponse>(
-                    "RaftGroupBackupResponse",
+                ::protobuf::reflect::MessageDescriptor::new::<RaftLogBackupResponse>(
+                    "RaftLogBackupResponse",
                     fields,
                     file_descriptor_proto()
                 )
@@ -6804,25 +6981,25 @@ impl ::protobuf::Message for RaftGroupBackupResponse {
         }
     }
 
-    fn default_instance() -> &'static RaftGroupBackupResponse {
-        static mut instance: ::protobuf::lazy::Lazy<RaftGroupBackupResponse> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RaftLogBackupResponse {
+        static mut instance: ::protobuf::lazy::Lazy<RaftLogBackupResponse> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RaftGroupBackupResponse,
+            ptr: 0 as *const RaftLogBackupResponse,
         };
         unsafe {
-            instance.get(RaftGroupBackupResponse::new)
+            instance.get(RaftLogBackupResponse::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RaftGroupBackupResponse {
+impl ::protobuf::Clear for RaftLogBackupResponse {
     fn clear(&mut self) {
         self.results.clear();
         self.unknown_fields.clear();
     }
 }
 
-impl ::protobuf::PbPrint for RaftGroupBackupResponse {
+impl ::protobuf::PbPrint for RaftLogBackupResponse {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -6834,7 +7011,7 @@ impl ::protobuf::PbPrint for RaftGroupBackupResponse {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RaftGroupBackupResponse {
+impl ::std::fmt::Debug for RaftLogBackupResponse {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -6843,46 +7020,46 @@ impl ::std::fmt::Debug for RaftGroupBackupResponse {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RaftGroupBackupResponse {
+impl ::protobuf::reflect::ProtobufValue for RaftLogBackupResponse {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RegionExportResult {
+pub struct RegionMetaResult {
     // message fields
     pub region_id: u64,
     // message oneof groups
-    pub result: ::std::option::Option<RegionExportResult_oneof_result>,
+    pub result: ::std::option::Option<RegionMetaResult_oneof_result>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RegionExportResult {
-    fn default() -> &'a RegionExportResult {
-        <RegionExportResult as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RegionMetaResult {
+    fn default() -> &'a RegionMetaResult {
+        <RegionMetaResult as ::protobuf::Message>::default_instance()
     }
 }
 
 #[derive(Clone,PartialEq)]
-pub enum RegionExportResult_oneof_result {
-    Export(RegionExport),
+pub enum RegionMetaResult_oneof_result {
+    RegionMeta(RegionMeta),
     Error(::std::vec::Vec<u8>),
 }
 
-impl ::protobuf::PbPrint for RegionExportResult_oneof_result {
+impl ::protobuf::PbPrint for RegionMetaResult_oneof_result {
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         match self {
-            RegionExportResult_oneof_result::Export(v) => ::protobuf::PbPrint::fmt(v, name, buf),
-            RegionExportResult_oneof_result::Error(v) => ::protobuf::PbPrint::fmt(v, name, buf),
+            RegionMetaResult_oneof_result::RegionMeta(v) => ::protobuf::PbPrint::fmt(v, name, buf),
+            RegionMetaResult_oneof_result::Error(v) => ::protobuf::PbPrint::fmt(v, name, buf),
         }
     }
 }
 
-impl RegionExportResult {
-    pub fn new() -> RegionExportResult {
+impl RegionMetaResult {
+    pub fn new() -> RegionMetaResult {
         ::std::default::Default::default()
     }
 
@@ -6901,52 +7078,52 @@ impl RegionExportResult {
         self.region_id = v;
     }
 
-    // .rfpb.RegionExport export = 2;
+    // .rfpb.RegionMeta region_meta = 2;
 
 
-    pub fn get_export(&self) -> &RegionExport {
+    pub fn get_region_meta(&self) -> &RegionMeta {
         match self.result {
-            ::std::option::Option::Some(RegionExportResult_oneof_result::Export(ref v)) => v,
-            _ => RegionExport::default_instance(),
+            ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(ref v)) => v,
+            _ => RegionMeta::default_instance(),
         }
     }
-    pub fn clear_export(&mut self) {
+    pub fn clear_region_meta(&mut self) {
         self.result = ::std::option::Option::None;
     }
 
-    pub fn has_export(&self) -> bool {
+    pub fn has_region_meta(&self) -> bool {
         match self.result {
-            ::std::option::Option::Some(RegionExportResult_oneof_result::Export(..)) => true,
+            ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(..)) => true,
             _ => false,
         }
     }
 
     // Param is passed by value, moved
-    pub fn set_export(&mut self, v: RegionExport) {
-        self.result = ::std::option::Option::Some(RegionExportResult_oneof_result::Export(v))
+    pub fn set_region_meta(&mut self, v: RegionMeta) {
+        self.result = ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(v))
     }
 
     // Mutable pointer to the field.
-    pub fn mut_export(&mut self) -> &mut RegionExport {
-        if let ::std::option::Option::Some(RegionExportResult_oneof_result::Export(_)) = self.result {
+    pub fn mut_region_meta(&mut self) -> &mut RegionMeta {
+        if let ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(_)) = self.result {
         } else {
-            self.result = ::std::option::Option::Some(RegionExportResult_oneof_result::Export(RegionExport::new()));
+            self.result = ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(RegionMeta::new()));
         }
         match self.result {
-            ::std::option::Option::Some(RegionExportResult_oneof_result::Export(ref mut v)) => v,
+            ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(ref mut v)) => v,
             _ => panic!(),
         }
     }
 
     // Take field
-    pub fn take_export(&mut self) -> RegionExport {
-        if self.has_export() {
+    pub fn take_region_meta(&mut self) -> RegionMeta {
+        if self.has_region_meta() {
             match self.result.take() {
-                ::std::option::Option::Some(RegionExportResult_oneof_result::Export(v)) => v,
+                ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(v)) => v,
                 _ => panic!(),
             }
         } else {
-            RegionExport::new()
+            RegionMeta::new()
         }
     }
 
@@ -6955,7 +7132,7 @@ impl RegionExportResult {
 
     pub fn get_error(&self) -> &[u8] {
         match self.result {
-            ::std::option::Option::Some(RegionExportResult_oneof_result::Error(ref v)) => v,
+            ::std::option::Option::Some(RegionMetaResult_oneof_result::Error(ref v)) => v,
             _ => &[],
         }
     }
@@ -6965,24 +7142,24 @@ impl RegionExportResult {
 
     pub fn has_error(&self) -> bool {
         match self.result {
-            ::std::option::Option::Some(RegionExportResult_oneof_result::Error(..)) => true,
+            ::std::option::Option::Some(RegionMetaResult_oneof_result::Error(..)) => true,
             _ => false,
         }
     }
 
     // Param is passed by value, moved
     pub fn set_error(&mut self, v: ::std::vec::Vec<u8>) {
-        self.result = ::std::option::Option::Some(RegionExportResult_oneof_result::Error(v))
+        self.result = ::std::option::Option::Some(RegionMetaResult_oneof_result::Error(v))
     }
 
     // Mutable pointer to the field.
     pub fn mut_error(&mut self) -> &mut ::std::vec::Vec<u8> {
-        if let ::std::option::Option::Some(RegionExportResult_oneof_result::Error(_)) = self.result {
+        if let ::std::option::Option::Some(RegionMetaResult_oneof_result::Error(_)) = self.result {
         } else {
-            self.result = ::std::option::Option::Some(RegionExportResult_oneof_result::Error(::std::vec::Vec::new()));
+            self.result = ::std::option::Option::Some(RegionMetaResult_oneof_result::Error(::std::vec::Vec::new()));
         }
         match self.result {
-            ::std::option::Option::Some(RegionExportResult_oneof_result::Error(ref mut v)) => v,
+            ::std::option::Option::Some(RegionMetaResult_oneof_result::Error(ref mut v)) => v,
             _ => panic!(),
         }
     }
@@ -6991,7 +7168,7 @@ impl RegionExportResult {
     pub fn take_error(&mut self) -> ::std::vec::Vec<u8> {
         if self.has_error() {
             match self.result.take() {
-                ::std::option::Option::Some(RegionExportResult_oneof_result::Error(v)) => v,
+                ::std::option::Option::Some(RegionMetaResult_oneof_result::Error(v)) => v,
                 _ => panic!(),
             }
         } else {
@@ -7000,9 +7177,9 @@ impl RegionExportResult {
     }
 }
 
-impl ::protobuf::Message for RegionExportResult {
+impl ::protobuf::Message for RegionMetaResult {
     fn is_initialized(&self) -> bool {
-        if let Some(RegionExportResult_oneof_result::Export(ref v)) = self.result {
+        if let Some(RegionMetaResult_oneof_result::RegionMeta(ref v)) = self.result {
             if !v.is_initialized() {
                 return false;
             }
@@ -7025,13 +7202,13 @@ impl ::protobuf::Message for RegionExportResult {
                     if wire_type != ::protobuf::wire_format::WireTypeLengthDelimited {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
-                    self.result = ::std::option::Option::Some(RegionExportResult_oneof_result::Export(is.read_message()?));
+                    self.result = ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(is.read_message()?));
                 },
                 5 => {
                     if wire_type != ::protobuf::wire_format::WireTypeLengthDelimited {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
-                    self.result = ::std::option::Option::Some(RegionExportResult_oneof_result::Error(is.read_bytes()?));
+                    self.result = ::std::option::Option::Some(RegionMetaResult_oneof_result::Error(is.read_bytes()?));
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -7050,11 +7227,11 @@ impl ::protobuf::Message for RegionExportResult {
         }
         if let ::std::option::Option::Some(ref v) = self.result {
             match v {
-                &RegionExportResult_oneof_result::Export(ref v) => {
+                &RegionMetaResult_oneof_result::RegionMeta(ref v) => {
                     let len = v.compute_size();
                     my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
                 },
-                &RegionExportResult_oneof_result::Error(ref v) => {
+                &RegionMetaResult_oneof_result::Error(ref v) => {
                     my_size += ::protobuf::rt::bytes_size(5, &v);
                 },
             };
@@ -7070,12 +7247,12 @@ impl ::protobuf::Message for RegionExportResult {
         }
         if let ::std::option::Option::Some(ref v) = self.result {
             match v {
-                &RegionExportResult_oneof_result::Export(ref v) => {
+                &RegionMetaResult_oneof_result::RegionMeta(ref v) => {
                     os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
                     os.write_raw_varint32(v.get_cached_size())?;
                     v.write_to_with_cached_sizes(os)?;
                 },
-                &RegionExportResult_oneof_result::Error(ref v) => {
+                &RegionMetaResult_oneof_result::Error(ref v) => {
                     os.write_bytes(5, v)?;
                 },
             };
@@ -7110,8 +7287,8 @@ impl ::protobuf::Message for RegionExportResult {
         Self::descriptor_static()
     }
 
-    fn new() -> RegionExportResult {
-        RegionExportResult::new()
+    fn new() -> RegionMetaResult {
+        RegionMetaResult::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -7124,21 +7301,21 @@ impl ::protobuf::Message for RegionExportResult {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "region_id",
-                    |m: &RegionExportResult| { &m.region_id },
-                    |m: &mut RegionExportResult| { &mut m.region_id },
+                    |m: &RegionMetaResult| { &m.region_id },
+                    |m: &mut RegionMetaResult| { &mut m.region_id },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_message_accessor::<_, RegionExport>(
-                    "export",
-                    RegionExportResult::has_export,
-                    RegionExportResult::get_export,
+                fields.push(::protobuf::reflect::accessor::make_singular_message_accessor::<_, RegionMeta>(
+                    "region_meta",
+                    RegionMetaResult::has_region_meta,
+                    RegionMetaResult::get_region_meta,
                 ));
                 fields.push(::protobuf::reflect::accessor::make_singular_bytes_accessor::<_>(
                     "error",
-                    RegionExportResult::has_error,
-                    RegionExportResult::get_error,
+                    RegionMetaResult::has_error,
+                    RegionMetaResult::get_error,
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RegionExportResult>(
-                    "RegionExportResult",
+                ::protobuf::reflect::MessageDescriptor::new::<RegionMetaResult>(
+                    "RegionMetaResult",
                     fields,
                     file_descriptor_proto()
                 )
@@ -7146,18 +7323,18 @@ impl ::protobuf::Message for RegionExportResult {
         }
     }
 
-    fn default_instance() -> &'static RegionExportResult {
-        static mut instance: ::protobuf::lazy::Lazy<RegionExportResult> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RegionMetaResult {
+        static mut instance: ::protobuf::lazy::Lazy<RegionMetaResult> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RegionExportResult,
+            ptr: 0 as *const RegionMetaResult,
         };
         unsafe {
-            instance.get(RegionExportResult::new)
+            instance.get(RegionMetaResult::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RegionExportResult {
+impl ::protobuf::Clear for RegionMetaResult {
     fn clear(&mut self) {
         self.region_id = 0;
         self.result = ::std::option::Option::None;
@@ -7166,7 +7343,7 @@ impl ::protobuf::Clear for RegionExportResult {
     }
 }
 
-impl ::protobuf::PbPrint for RegionExportResult {
+impl ::protobuf::PbPrint for RegionMetaResult {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -7179,7 +7356,7 @@ impl ::protobuf::PbPrint for RegionExportResult {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RegionExportResult {
+impl ::std::fmt::Debug for RegionMetaResult {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -7189,33 +7366,33 @@ impl ::std::fmt::Debug for RegionExportResult {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RegionExportResult {
+impl ::protobuf::reflect::ProtobufValue for RegionMetaResult {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RegionExport {
+pub struct RegionMeta {
     // message fields
     pub region_id: u64,
     pub epoch_version: u64,
     pub start_key: ::std::vec::Vec<u8>,
     pub end_key: ::std::vec::Vec<u8>,
-    pub state: ::protobuf::SingularPtrField<RegionExportState>,
+    pub state: ::protobuf::SingularPtrField<RegionState>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RegionExport {
-    fn default() -> &'a RegionExport {
-        <RegionExport as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RegionMeta {
+    fn default() -> &'a RegionMeta {
+        <RegionMeta as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RegionExport {
-    pub fn new() -> RegionExport {
+impl RegionMeta {
+    pub fn new() -> RegionMeta {
         ::std::default::Default::default()
     }
 
@@ -7301,11 +7478,11 @@ impl RegionExport {
         ::std::mem::replace(&mut self.end_key, ::std::vec::Vec::new())
     }
 
-    // .rfpb.RegionExportState state = 5;
+    // .rfpb.RegionState state = 5;
 
 
-    pub fn get_state(&self) -> &RegionExportState {
-        self.state.as_ref().unwrap_or_else(|| RegionExportState::default_instance())
+    pub fn get_state(&self) -> &RegionState {
+        self.state.as_ref().unwrap_or_else(|| RegionState::default_instance())
     }
     pub fn clear_state(&mut self) {
         self.state.clear();
@@ -7316,13 +7493,13 @@ impl RegionExport {
     }
 
     // Param is passed by value, moved
-    pub fn set_state(&mut self, v: RegionExportState) {
+    pub fn set_state(&mut self, v: RegionState) {
         self.state = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_state(&mut self) -> &mut RegionExportState {
+    pub fn mut_state(&mut self) -> &mut RegionState {
         if self.state.is_none() {
             self.state.set_default();
         }
@@ -7330,12 +7507,12 @@ impl RegionExport {
     }
 
     // Take field
-    pub fn take_state(&mut self) -> RegionExportState {
-        self.state.take().unwrap_or_else(|| RegionExportState::new())
+    pub fn take_state(&mut self) -> RegionState {
+        self.state.take().unwrap_or_else(|| RegionState::new())
     }
 }
 
-impl ::protobuf::Message for RegionExport {
+impl ::protobuf::Message for RegionMeta {
     fn is_initialized(&self) -> bool {
         for v in &self.state {
             if !v.is_initialized() {
@@ -7453,8 +7630,8 @@ impl ::protobuf::Message for RegionExport {
         Self::descriptor_static()
     }
 
-    fn new() -> RegionExport {
-        RegionExport::new()
+    fn new() -> RegionMeta {
+        RegionMeta::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -7467,31 +7644,31 @@ impl ::protobuf::Message for RegionExport {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "region_id",
-                    |m: &RegionExport| { &m.region_id },
-                    |m: &mut RegionExport| { &mut m.region_id },
+                    |m: &RegionMeta| { &m.region_id },
+                    |m: &mut RegionMeta| { &mut m.region_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "epoch_version",
-                    |m: &RegionExport| { &m.epoch_version },
-                    |m: &mut RegionExport| { &mut m.epoch_version },
+                    |m: &RegionMeta| { &m.epoch_version },
+                    |m: &mut RegionMeta| { &mut m.epoch_version },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "start_key",
-                    |m: &RegionExport| { &m.start_key },
-                    |m: &mut RegionExport| { &mut m.start_key },
+                    |m: &RegionMeta| { &m.start_key },
+                    |m: &mut RegionMeta| { &mut m.start_key },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "end_key",
-                    |m: &RegionExport| { &m.end_key },
-                    |m: &mut RegionExport| { &mut m.end_key },
+                    |m: &RegionMeta| { &m.end_key },
+                    |m: &mut RegionMeta| { &mut m.end_key },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionExportState>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionState>>(
                     "state",
-                    |m: &RegionExport| { &m.state },
-                    |m: &mut RegionExport| { &mut m.state },
+                    |m: &RegionMeta| { &m.state },
+                    |m: &mut RegionMeta| { &mut m.state },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RegionExport>(
-                    "RegionExport",
+                ::protobuf::reflect::MessageDescriptor::new::<RegionMeta>(
+                    "RegionMeta",
                     fields,
                     file_descriptor_proto()
                 )
@@ -7499,18 +7676,18 @@ impl ::protobuf::Message for RegionExport {
         }
     }
 
-    fn default_instance() -> &'static RegionExport {
-        static mut instance: ::protobuf::lazy::Lazy<RegionExport> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RegionMeta {
+        static mut instance: ::protobuf::lazy::Lazy<RegionMeta> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RegionExport,
+            ptr: 0 as *const RegionMeta,
         };
         unsafe {
-            instance.get(RegionExport::new)
+            instance.get(RegionMeta::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RegionExport {
+impl ::protobuf::Clear for RegionMeta {
     fn clear(&mut self) {
         self.region_id = 0;
         self.epoch_version = 0;
@@ -7521,7 +7698,7 @@ impl ::protobuf::Clear for RegionExport {
     }
 }
 
-impl ::protobuf::PbPrint for RegionExport {
+impl ::protobuf::PbPrint for RegionMeta {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -7537,7 +7714,7 @@ impl ::protobuf::PbPrint for RegionExport {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RegionExport {
+impl ::std::fmt::Debug for RegionMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -7550,7 +7727,7 @@ impl ::std::fmt::Debug for RegionExport {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RegionExport {
+impl ::protobuf::reflect::ProtobufValue for RegionMeta {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -7604,49 +7781,49 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     y\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySp\
     aceBackupMeta:\x028\x01:\0\"K\n\x0eFileDependency\x12\x13\n\tfile_type\
     \x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\x04B\0\x12\
-    \x0f\n\x05index\x18\x03\x20\x01(\x04B\0:\0\"\xaf\x01\n\x11RegionExportSt\
-    ate\x121\n\x10initial_snapshot\x18\x01\x20\x01(\x0b2\x15.rfpb.InitialSna\
-    pshotB\0\x12\x18\n\x0eexported_index\x18\x02\x20\x01(\x04B\0\x122\n\x12d\
-    ependency_objects\x18\x03\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\
-    \x17\n\repoch_version\x18\x05\x20\x01(\x04B\0:\0\"v\n\x0fInitialSnapshot\
-    \x12\x0f\n\x05index\x18\x01\x20\x01(\x04B\0\x12\x19\n\rsnapshot_data\x18\
-    \x02\x20\x01(\x0cH\0B\0\x12-\n\nin_segment\x18\x03\x20\x01(\x0b2\x15.rfp\
-    b.SegmentPositionH\0B\0B\x06\n\x04data:\0\"2\n\x0fSegmentPosition\x12\
-    \x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\
-    \x04B\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\x01\
-    \x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\n\
-    \x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01(\
-    \rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04d\
-    ata\x18\x06\x20\x01(\x0cB\0:\0\"\xee\x01\n\x1bRaftEntrySegmentRegionBloc\
-    k\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x1b\n\x11compressed_o\
-    ffset\x18\x02\x20\x01(\x04B\0\x12\x1b\n\x11compressed_length\x18\x03\x20\
-    \x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x04\x20\x01(\x04B\0\x12\x14\n\
-    \nlast_index\x18\x05\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x06\x20\
-    \x01(\rB\0\x12\x1d\n\x13first_payload_index\x18\x07\x20\x01(\x04B\0\x12\
-    \x1c\n\x12last_payload_index\x18\x08\x20\x01(\x04B\0:\0\"\x95\x01\n\x14R\
-    aftEntrySegmentData\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12\
-    \x0c\n\x02id\x18\x02\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\
-    \x03\x20\x01(\rB\0\x12:\n\rregion_blocks\x18\x04\x20\x03(\x0b2!.rfpb.Raf\
-    tEntrySegmentRegionBlockB\0:\0\"\x8d\x02\n\x10RaftEntrySegment\x12\x11\n\
-    \x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\x01(\
-    \x04B\0\x12(\n\x07entries\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftEntryRecord\
-    B\0\x12\x12\n\x08checksum\x18\x04\x20\x01(\rB\0\x12\x14\n\ncluster_id\
-    \x18\x05\x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x06\x20\x03(\x0b2\
-    \x1a.rfpb.RaftEntrySegmentDataB\0\x12\x12\n\x08store_id\x18\x07\x20\x01(\
+    \x0f\n\x05index\x18\x03\x20\x01(\x04B\0:\0\"\xa9\x01\n\x0bRegionState\
+    \x121\n\x10initial_snapshot\x18\x01\x20\x01(\x0b2\x15.rfpb.InitialSnapsh\
+    otB\0\x12\x18\n\x0eexported_index\x18\x02\x20\x01(\x04B\0\x122\n\x12depe\
+    ndency_objects\x18\x03\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x17\
+    \n\repoch_version\x18\x05\x20\x01(\x04B\0:\0\"w\n\x0fInitialSnapshot\x12\
+    \x0f\n\x05index\x18\x01\x20\x01(\x04B\0\x12\x19\n\rsnapshot_data\x18\x02\
+    \x20\x01(\x0cH\0B\0\x12.\n\nin_segment\x18\x03\x20\x01(\x0b2\x16.rfpb.Sn\
+    apshotPositionH\0B\0B\x06\n\x04data:\0\"@\n\x10SnapshotPosition\x12\x19\
+    \n\x0fsegment_meta_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\
+    \x20\x01(\x04B\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\
+    \x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\
+    \x0e\n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\
+    \x01(\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\
+    \x04data\x18\x06\x20\x01(\x0cB\0:\0\"h\n\x13RaftLogSegmentBlock\x12\x11\
+    \n\x07version\x18\x01\x20\x01(\rB\0\x12(\n\x07entries\x18\x02\x20\x03(\
+    \x0b2\x15.rfpb.RaftEntryRecordB\0\x12\x12\n\x08checksum\x18\x03\x20\x01(\
+    \rB\0:\0\"\xe9\x01\n\x16RaftLogSegmentBlockRef\x12\x13\n\tregion_id\x18\
+    \x01\x20\x01(\x04B\0\x12\x1b\n\x11compressed_offset\x18\x02\x20\x01(\x04\
+    B\0\x12\x1b\n\x11compressed_length\x18\x03\x20\x01(\x04B\0\x12\x15\n\x0b\
+    first_index\x18\x04\x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\x05\x20\
+    \x01(\x04B\0\x12\x14\n\nentry_type\x18\x06\x20\x01(\rB\0\x12\x1d\n\x13fi\
+    rst_payload_index\x18\x07\x20\x01(\x04B\0\x12\x1c\n\x12last_payload_inde\
+    x\x18\x08\x20\x01(\x04B\0:\0\"\x92\x01\n\x11RaftLogSegmentRef\x12\x15\n\
+    \x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\
+    \x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x03\x20\x01(\rB\0\x122\n\
+    \nblock_refs\x18\x04\x20\x03(\x0b2\x1c.rfpb.RaftLogSegmentBlockRefB\0:\0\
+    \"\xcc\x01\n\x12RaftLogSegmentMeta\x12\x11\n\x07version\x18\x01\x20\x01(\
+    \rB\0\x12\x12\n\x08checksum\x18\x04\x20\x01(\rB\0\x12\x14\n\ncluster_id\
+    \x18\x05\x20\x01(\x04B\0\x12/\n\x0csegment_refs\x18\x06\x20\x03(\x0b2\
+    \x17.rfpb.RaftLogSegmentRefB\0\x12\x12\n\x08store_id\x18\x07\x20\x01(\
     \x04B\0\x122\n\x11initial_snapshots\x18\x08\x20\x03(\x0b2\x15.rfpb.Initi\
-    alSnapshotB\0:\0\"|\n\x13RaftGroupBackupMeta\x12\x14\n\ncluster_id\x18\
-    \x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\x04B\0\x12%\n\
-    \x07regions\x18\x03\x20\x03(\x0b2\x12.rfpb.RegionExportB\0\x12\x11\n\x07\
-    safe_ts\x18\x04\x20\x01(\x04B\0:\0\"H\n\x17RaftGroupBackupResponse\x12+\
-    \n\x07results\x18\x01\x20\x03(\x0b2\x18.rfpb.RegionExportResultB\0:\0\"p\
-    \n\x12RegionExportResult\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\
-    \x12&\n\x06export\x18\x02\x20\x01(\x0b2\x12.rfpb.RegionExportH\0B\0\x12\
-    \x11\n\x05error\x18\x05\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\x90\x01\
-    \n\x0cRegionExport\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\
-    \n\repoch_version\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\
-    \x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12(\n\x05\
-    state\x18\x05\x20\x01(\x0b2\x17.rfpb.RegionExportStateB\0:\0B\0b\x06prot\
-    o3\
+    alSnapshotB\0:\0\"x\n\x11RaftLogBackupMeta\x12\x14\n\ncluster_id\x18\x01\
+    \x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\x04B\0\x12#\n\x07\
+    regions\x18\x03\x20\x03(\x0b2\x10.rfpb.RegionMetaB\0\x12\x11\n\x07safe_t\
+    s\x18\x04\x20\x01(\x04B\0:\0\"D\n\x15RaftLogBackupResponse\x12)\n\x07res\
+    ults\x18\x01\x20\x03(\x0b2\x16.rfpb.RegionMetaResultB\0:\0\"q\n\x10Regio\
+    nMetaResult\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12)\n\x0bregio\
+    n_meta\x18\x02\x20\x01(\x0b2\x10.rfpb.RegionMetaH\0B\0\x12\x11\n\x05erro\
+    r\x18\x05\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\x88\x01\n\nRegionMeta\
+    \x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\
+    \x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
+    \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12\"\n\x05state\x18\x05\
+    \x20\x01(\x0b2\x11.rfpb.RegionStateB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

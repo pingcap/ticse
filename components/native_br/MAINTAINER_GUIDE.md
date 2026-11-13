@@ -36,7 +36,7 @@ object storage via HTTP and gRPC entrypoints.
             +----+-------------------------------+
             | S3-compatible object storage       |
             | - backup/*.meta                    |
-            | - Raft-group backup manifests      |
+            | - Raft-log backup manifests      |
             | - store_backup/... (rlog/WAL data) |
             | - archive/* (packaged cold data)   |
             +----+-------------------------------+
@@ -511,14 +511,14 @@ Important invariants:
   and kvengine setup. Do not issue a second KMS decrypt from later helper
   paths.
 
-### Raft-group backup and restore
+### Raft-log backup and restore
 
-The [Raft-group backup developer guide](../../doc/features/raft_group_backup.md)
+The [Raft-log backup developer guide](../../doc/features/raft_log_backup.md)
 covers Region snapshots, committed-log publication, and the shared restore
 pipeline. Architectural requirements for the replay/restore boundary:
 
-- Callers coordinate Raft-group backup directly through `native_br`, independently
-  of cloud-worker HTTP tasks. [The client](src/raft_group_backup/client/mod.rs) owns
+- Callers coordinate Raft-log backup directly through `native_br`, independently
+  of cloud-worker HTTP tasks. [The client](src/raft_log_backup/client/mod.rs) owns
   authentication and request policy; `BackupWorker` retains batching and
   timestamp ordering. Manifests record `safe_ts` from the effective PD GC state
   after Region capture, so they promise only history retained throughout capture.
@@ -526,14 +526,14 @@ pipeline. Architectural requirements for the replay/restore boundary:
   after publication succeeds. Standalone callers own continuity between backups.
   One retry budget covers transport failures and incomplete coverage. Disabling
   retries preserves Store errors for callers that require immediate feedback.
-- Use the `raft_group_backup` namespace consistently across Rust APIs, HTTP
+- Use the `raft_log_backup` namespace consistently across Rust APIs, HTTP
   routes, configuration, metrics, failpoints, and manifest paths. Keep producers
   and consumers aligned when changing these external names.
 - Backup and replay must support arbitrary Region sets across keyspaces. The
   current single-keyspace backup scope is a collection policy, never a restore
   restriction. Keyspace selection and coverage checks belong to the requested
   keyspace restore operation, while replay operates on individual Region epochs.
-- Replay exchanges `RegionExport` checkpoint states, preserving source identities
+- Replay exchanges `RegionMeta` checkpoint states, preserving source identities
   and captured targets. Keep this representation for future serialization.
   `ReplaySession` starts empty; callers submit snapshot loads
   for new Regions, then preprocessing and tail batches through the same
@@ -550,15 +550,15 @@ pipeline. Architectural requirements for the replay/restore boundary:
   readers and object addressing are independent of stored cluster IDs.
 
 Restore replays directly in the keyspace pipeline's temporary KVEngine
-([implementation](src/raft_group_backup/restore.rs)):
-- Raft-group backup is an explicit backup type. Ordinary backup requests do
+([implementation](src/raft_log_backup/restore.rs)):
+- Raft-log backup is an explicit backup type. Ordinary backup requests do
   not request Raft-group export or return export positions.
 - A backup captures a fixed Raft index through leader lease validation or
   ReadIndex after `backup_ts`. Later commits
   and membership-only epoch changes must not delay completion; Region logs need
   not become idle. Adding another completion condition requires explicit
   approval from a non-agent developer.
-- [Range requests](src/raft_group_backup/client/range_request.rs) discover leaders
+- [Range requests](src/raft_log_backup/client/range_request.rs) discover leaders
   on Stores to tolerate topology changes independently of PD's leader view. The
   worker and Store protocols must be upgraded together. Publication still
   requires exact, gap-free Region coverage.
@@ -599,7 +599,7 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   segments. Log tails use DFS's ordered ID enumeration. Metadata byte statistics
   come from bytes already downloaded, keeping storage inventory out of the
   discovery interface.
-- [Reference collection](src/raft_group_backup/stats.rs) keeps one inclusive replay
+- [Reference collection](src/raft_log_backup/stats.rs) keeps one inclusive replay
   envelope per Region across the backup set. It conservatively retains exports
   between disjoint intervals; rare holes justify this precision tradeoff and
   keep selection simple and independent of the replay path.
@@ -622,7 +622,7 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   outputs are unavailable; backup retention keeps their inputs. Unexpected
   topology or encryption state fails closed. Workers finish before the session
   releases its empty preprocess RfEngine and temporary directory.
-- [`RaftGroupBackupError`](src/error.rs) variants must describe reusable failure
+- [`RaftLogBackupError`](src/error.rs) variants must describe reusable failure
   classes or a specific condition that a caller explicitly needs to identify.
   Preserve diagnostic context and decode causes within those classes. Validation
   and internal encoding establish invariants; restore still requires complete,
@@ -640,7 +640,7 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   and `BackupCluster::flush_shards`. The engine stays open across this boundary,
   preserving tail writes, empty-entry progress, and lock-only transaction-file
   references. Final flush uses the established restore path.
-- The Raft-group backup timestamp is the MVCC cutoff; each region's exported
+- The Raft-log backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.
 
@@ -1263,11 +1263,11 @@ Assess them by the data-loss, visibility, or resource-retention failures they
 detect; repeating internal rules and counters does not establish restore
 correctness. Exercise the durable producer/consumer boundary directly, keep
 case bodies focused on data history, and remove narrower cases subsumed by
-those paths. Keep stateful DSLs directly under `raft_group_backup::testing`;
+those paths. Keep stateful DSLs directly under `raft_log_backup::testing`;
 keep unit cases and their fixtures in the same source file, inside `mod tests`.
-The [restore cases](src/raft_group_backup/restore.rs) supply scenario values and
+The [restore cases](src/raft_log_backup/restore.rs) supply scenario values and
 resources. The DSL accepts topology and the existing `RestoreContext`; its
-dependencies follow production layering. Replay uses rfstore's [history DSL](../rfstore/src/store/raft_group_backup/testing/history.rs)
+dependencies follow production layering. Replay uses rfstore's [history DSL](../rfstore/src/store/raft_log_backup/testing/history.rs)
 through `testexport`. Verify durable output with the independent
 [`SnapshotTestData::verify_snapshots`](../kvengine/src/test_engine.rs) oracle.
 Use complete archive objects and observed reads to test selection; missing or

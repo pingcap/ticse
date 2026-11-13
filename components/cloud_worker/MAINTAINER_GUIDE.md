@@ -929,11 +929,11 @@ model: cluster backup requests are routed to one designated cloud worker. Its
 `BackupWorker` owns periodic and instant backups, including instant requests
 made while a client temporarily enables DFS workers.
 
-[Raft-group backup scheduling](src/raft_group_backup/mod.rs) consumes the
-[backup config cache](../rfstore/src/store/raft_group_backup/policy.rs), which
-subscribes to PD's `WatchKeyspaces`. A positive `raft_group_backup_interval` string enables
+[Raft-log backup scheduling](src/raft_log_backup/mod.rs) consumes the
+[backup config cache](../rfstore/src/store/raft_log_backup/policy.rs), which
+subscribes to PD's `WatchKeyspaces`. A positive `raft_log_backup_interval` string enables
 export and periodic backup; zero or absence disables both. The designated backup
-worker enables the startup-only `native-br.raft-group-backup-enabled` setting
+worker enables the startup-only `native-br.raft-log-backup-enabled` setting
 (default false) and schedules from that view without issuing Region control requests.
 Changes preserve per-keyspace request serialization and GC renewal deadlines;
 removal drains in-flight work before releasing protection. Backup execution
@@ -982,7 +982,7 @@ The key correctness points are in the restore state machine.
   keyspace. It is selected only by the explicit
   `restore_mode=online_snapshot` query parameter and rejects backup/PiTR
   parameters.
-- **RaftGroupBackup**: restore a managed export's manifest through the v1x
+- **RaftLogBackup**: restore a managed export's manifest through the v1x
   task API. The source keyspace is selected by ID because these
   manifests retain Region identities rather than PD keyspace-name metadata.
 

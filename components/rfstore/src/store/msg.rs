@@ -38,7 +38,7 @@ use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 use uuid::Uuid;
 
-use super::{Peer, RaftApplyState, raft_group_backup::exporting};
+use super::{Peer, RaftApplyState, raft_log_backup::exporting};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
     util::KeysInfoFormatter,
@@ -235,7 +235,7 @@ pub enum StoreMsg {
     Tick,
     /// Publishes local Regions and returns publication results after Peer
     /// updates become visible. The caller retains its backup targets.
-    FlushRaftGroupBackup {
+    FlushRaftLogBackup {
         regions: Vec<u64>,
         force_generate_initial_snapshot: bool,
         completion: oneshot::Sender<Arc<exporting::FlushResults>>,
@@ -789,24 +789,24 @@ pub enum CasualMessage {
         current_size: u64,
         callback: Callback,
     },
-    PrepareRaftGroupBackup {
+    PrepareRaftLogBackup {
         requested: exporting::BackupRegion,
         force_generate_initial_snapshot: bool,
         preparation: oneshot::Sender<crate::Result<exporting::BackupTarget>>,
     },
-    RaftGroupBackupReadReady {
+    RaftLogBackupReadReady {
         target: exporting::BackupTarget,
         preparation: oneshot::Sender<crate::Result<exporting::BackupTarget>>,
     },
     /// Returns a successful command callback to the Raft batch visibility
     /// boundary.
-    RaftGroupBackupStateApplied {
+    RaftLogBackupStateApplied {
         peer_id: u64,
         processed: oneshot::Sender<()>,
     },
-    ProposeRaftGroupBackupState {
+    ProposeRaftLogBackupState {
         peer_id: u64,
-        update: rfenginepb::RegionExportState,
+        update: rfenginepb::RegionState,
         /// Acknowledges processing after batch visibility for an explicit
         /// flush.
         processed: Option<oneshot::Sender<()>>,
@@ -880,16 +880,16 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
             }
-            CasualMessage::PrepareRaftGroupBackup { requested, .. } => {
-                write!(fmt, "prepare raft-group backup for {}", requested.region_id)
+            CasualMessage::PrepareRaftLogBackup { requested, .. } => {
+                write!(fmt, "prepare raft-log backup for {}", requested.region_id)
             }
-            CasualMessage::RaftGroupBackupReadReady { target, .. } => {
+            CasualMessage::RaftLogBackupReadReady { target, .. } => {
                 write!(fmt, "backup read ready for {}", target.region.id)
             }
-            CasualMessage::RaftGroupBackupStateApplied { peer_id, .. } => {
+            CasualMessage::RaftLogBackupStateApplied { peer_id, .. } => {
                 write!(fmt, "backup state applied for {peer_id}")
             }
-            CasualMessage::ProposeRaftGroupBackupState { peer_id, .. } => {
+            CasualMessage::ProposeRaftLogBackupState { peer_id, .. } => {
                 write!(fmt, "update raft log export state for peer {peer_id}")
             }
         }

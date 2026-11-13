@@ -245,7 +245,7 @@ mod tests {
         let base = Arc::new(crate::dfs::InMemFs::new());
         let dir = tempfile::tempdir().unwrap();
         let overlay = Arc::new(crate::dfs::LocalFs::new(dir.path()));
-        let opts = Options::default().with_type(FileType::RaftLogSegment);
+        let opts = Options::default().with_type(FileType::RaftLogSegmentMeta);
         base.get_runtime().block_on(async {
             for id in [9, 1] {
                 base.create(id, Bytes::from_static(b"base"), opts)

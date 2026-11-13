@@ -66,7 +66,7 @@ use rfengine::{
     Error, RAFT_TRUNCATED_STATE_KEY, RfEngine, WriteBatch, load_store_ident, raft_state_key,
 };
 use rfenginepb::{
-    RaftGroupBackupResponse, RegionExportResult, RegionExportResult_oneof_result as ExportResult,
+    RaftLogBackupResponse, RegionMetaResult, RegionMetaResult_oneof_result as RegionResult,
 };
 use rfstore::{
     RaftRouter, RaftStoreRouter,
@@ -74,7 +74,7 @@ use rfstore::{
         Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg,
         TERM_KEY,
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
-        raft_group_backup::exporting,
+        raft_log_backup::exporting,
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
     },
@@ -3471,7 +3471,7 @@ impl StatusServer {
         ))
     }
 
-    fn raft_group_backup_regions(
+    fn raft_log_backup_regions(
         request: &exporting::RangeRequest,
         ctx: &StatusContext,
     ) -> std::result::Result<(u64, Vec<metapb::Region>), Response<Body>> {
@@ -3482,7 +3482,7 @@ impl StatusServer {
         Ok((store_id, regions))
     }
 
-    async fn create_raft_group_backup(
+    async fn create_raft_log_backup(
         req: Request<Body>,
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
@@ -3491,7 +3491,7 @@ impl StatusServer {
             Ok(request) => request,
             Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
         };
-        let (store_id, regions) = match Self::raft_group_backup_regions(&request, &ctx) {
+        let (store_id, regions) = match Self::raft_log_backup_regions(&request, &ctx) {
             Ok(selected) => selected,
             Err(response) => return Ok(response),
         };
@@ -3499,20 +3499,20 @@ impl StatusServer {
             .into_iter()
             .map(|region| exporting::BackupRegion::from_region(&region))
             .collect();
-        let results = exporting::collect_export_states(
+        let results = exporting::collect_region_states(
             &ctx.rfengine,
             ctx.router.clone(),
             requested,
             request.force_generate_initial_snapshot,
         )
         .await;
-        let mut response = RaftGroupBackupResponse::new();
+        let mut response = RaftLogBackupResponse::new();
         for (region_id, result) in results {
-            let mut region_result = RegionExportResult::new();
+            let mut region_result = RegionMetaResult::new();
             region_result.region_id = region_id;
             region_result.result = Some(match result {
-                Ok(export) => ExportResult::Export(export),
-                Err(error) => ExportResult::Error(
+                Ok(region_meta) => RegionResult::RegionMeta(region_meta),
+                Err(error) => RegionResult::Error(
                     kvproto::errorpb::Error::from(error)
                         .write_to_bytes()
                         .unwrap(),
@@ -3520,7 +3520,7 @@ impl StatusServer {
             });
             response.results.push(region_result);
         }
-        info!("{}: raft-group backup finished", store_id;
+        info!("{}: raft-log backup finished", store_id;
             "region_count" => response.results.len());
         Ok(Response::builder()
             .body(Body::from(response.write_to_bytes().unwrap()))
@@ -4675,8 +4675,8 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 Self::backup_rfengine(req, ctx).await
                             }
-                            (Method::POST, "/raft-group-backup/backup") => {
-                                Self::create_raft_group_backup(req, ctx).await
+                            (Method::POST, "/raft-log-backup/backup") => {
+                                Self::create_raft_log_backup(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await

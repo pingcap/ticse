@@ -83,7 +83,7 @@ use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
-        raft_group_backup::exporting,
+        raft_log_backup::exporting,
         worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
 };
@@ -165,7 +165,7 @@ impl RaftBatchSystem {
         mut resource_controller: ResourceController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
-        backup_policy: Arc<crate::store::raft_group_backup::policy::BackupPolicy>,
+        backup_policy: Arc<crate::store::raft_log_backup::policy::BackupPolicy>,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -1247,7 +1247,7 @@ pub(crate) struct GlobalContext {
     pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) raft_log_export_scheduler: exporting::worker::Scheduler,
-    pub(crate) backup_policy: Arc<crate::store::raft_group_backup::policy::BackupPolicy>,
+    pub(crate) backup_policy: Arc<crate::store::raft_log_backup::policy::BackupPolicy>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
@@ -1875,7 +1875,7 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
-            StoreMsg::FlushRaftGroupBackup {
+            StoreMsg::FlushRaftLogBackup {
                 regions,
                 force_generate_initial_snapshot,
                 completion,

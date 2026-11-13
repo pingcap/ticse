@@ -49,7 +49,7 @@ mod persistence_wal_recovery;
 pub(crate) use persist::{BarrierReason, PersistBatch};
 
 use self::fair_metrics::PersistKind;
-use super::{raft_group_backup::exporting, recovery_dependency::DependencyRelease, *};
+use super::{raft_log_backup::exporting, recovery_dependency::DependencyRelease, *};
 use crate::{
     RaftRouter, RaftRouterReceiver,
     store::metrics::{
@@ -568,7 +568,7 @@ impl RaftWorker {
             // Export scheduling messages do not inspect Peer state.
             if !matches!(
                 msg,
-                StoreMsg::RaftLogExportPublished | StoreMsg::FlushRaftGroupBackup { .. }
+                StoreMsg::RaftLogExportPublished | StoreMsg::FlushRaftLogBackup { .. }
             ) {
                 self.sync_aux_worker();
             }

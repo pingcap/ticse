@@ -35,8 +35,8 @@ use native_br::{
     error::{Error, Result},
 };
 use pd_client::{RpcClient, util::get_all_stores_except_tiflash};
-use rfstore::store::raft_group_backup::format::{
-    RAFT_ENTRY_SEGMENT_DATA_OBJECT_PREFIX, RAFT_ENTRY_SEGMENT_OBJECT_PREFIX,
+use rfstore::store::raft_log_backup::format::{
+    RAFT_LOG_SEGMENT_META_OBJECT_PREFIX, RAFT_LOG_SEGMENT_OBJECT_PREFIX,
 };
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, error, info};
@@ -250,8 +250,8 @@ struct Stats {
     in_used_file_stat: HashMap<FileType, ObjectStat>,
     wal_stat: ObjectStat,
     rlog_stat: ObjectStat,
+    segment_meta_stat: ObjectStat,
     segment_stat: ObjectStat,
-    segment_data_stat: ObjectStat,
     meta_stat: ObjectStat,
     pack_stat: ObjectStat,
     // S3 storage classes stats
@@ -275,8 +275,8 @@ impl Stats {
         }
         self.wal_stat.append(stats.wal_stat);
         self.rlog_stat.append(stats.rlog_stat);
+        self.segment_meta_stat.append(stats.segment_meta_stat);
         self.segment_stat.append(stats.segment_stat);
-        self.segment_data_stat.append(stats.segment_data_stat);
         self.meta_stat.append(stats.meta_stat);
         self.pack_stat.append(stats.pack_stat);
         self.intelligent_tiering_stat
@@ -424,11 +424,11 @@ impl StatsWorker {
         }
         info!("finished: wal files valid, {}", stats.wal_stat);
         info!("finished: rlog files valid, {}", stats.rlog_stat);
-        info!("finished: segment files valid, {}", stats.segment_stat);
         info!(
-            "finished: segment data files valid, {}",
-            stats.segment_data_stat
+            "finished: segment metadata files valid, {}",
+            stats.segment_meta_stat
         );
+        info!("finished: segment files valid, {}", stats.segment_stat);
         info!("finished: meta files valid, {}", stats.meta_stat);
         info!("finished: pack files valid, {}", stats.pack_stat);
         info!(
@@ -468,9 +468,8 @@ impl StatsWorker {
         let mut start_after = "".to_string();
         let start_time = Instant::now();
         let dfs_prefix = self.dfs.get_prefix();
-        let segment_prefix = format!("{}/{}", dfs_prefix, RAFT_ENTRY_SEGMENT_OBJECT_PREFIX);
-        let segment_data_prefix =
-            format!("{}/{}", dfs_prefix, RAFT_ENTRY_SEGMENT_DATA_OBJECT_PREFIX);
+        let segment_meta_prefix = format!("{}/{}", dfs_prefix, RAFT_LOG_SEGMENT_META_OBJECT_PREFIX);
+        let segment_prefix = format!("{}/{}", dfs_prefix, RAFT_LOG_SEGMENT_OBJECT_PREFIX);
         info!("stats files with prefix: {}", prefix);
         loop {
             info!("loop start: {}{}", prefix, start_after);
@@ -503,10 +502,10 @@ impl StatsWorker {
                     stats.wal_stat.add(duration, size);
                 } else if obj.key.ends_with(".rlog") {
                     stats.rlog_stat.add(duration, size);
+                } else if obj.key.starts_with(&segment_meta_prefix) && obj.key.ends_with(".meta") {
+                    stats.segment_meta_stat.add(duration, size);
                 } else if obj.key.starts_with(&segment_prefix) && obj.key.ends_with(".segment") {
                     stats.segment_stat.add(duration, size);
-                } else if obj.key.starts_with(&segment_data_prefix) && obj.key.ends_with(".data") {
-                    stats.segment_data_stat.add(duration, size);
                 } else if obj.key.ends_with(".meta") {
                     stats.meta_stat.add(duration, size);
                 } else if obj.key.ends_with(".pack") {
@@ -563,12 +562,12 @@ impl StatsWorker {
             prefix, stats.rlog_stat
         );
         info!(
-            "finished: segment files with prefix {} valid, {}",
-            prefix, stats.segment_stat
+            "finished: segment metadata files with prefix {} valid, {}",
+            prefix, stats.segment_meta_stat
         );
         info!(
-            "finished: segment data files with prefix {} valid, {}",
-            prefix, stats.segment_data_stat
+            "finished: segment files with prefix {} valid, {}",
+            prefix, stats.segment_stat
         );
         info!(
             "finished: meta files with prefix {} valid, {}",

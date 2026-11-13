@@ -176,7 +176,7 @@ impl Node {
         health_controller: HealthController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
-        backup_policy: Arc<rfstore::store::raft_group_backup::policy::BackupPolicy>,
+        backup_policy: Arc<rfstore::store::raft_log_backup::policy::BackupPolicy>,
     ) -> Result<()> {
         let store_id = self.id();
         if let Some(first_region) = self.check_or_prepare_bootstrap_cluster(&engines, store_id)? {
@@ -390,7 +390,7 @@ impl Node {
         health_controller: HealthController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
-        backup_policy: Arc<rfstore::store::raft_group_backup::policy::BackupPolicy>,
+        backup_policy: Arc<rfstore::store::raft_log_backup::policy::BackupPolicy>,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);

@@ -580,10 +580,6 @@ impl S3FsCore {
         }
     }
 
-    pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
-        file_type.rel_file_key(file_id)
-    }
-
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
         file_type.file_key(&self.prefix, file_id)
     }
@@ -3799,60 +3795,6 @@ mod tests {
 
     const GCS_ENDPOINT: &str = "https://storage.googleapis.com";
     const AWS_ENDPOINT: &str = "https://s3.us-west-2.amazonaws.com";
-
-    #[test]
-    fn test_file_keys_preserve_layout_for_all_file_types() {
-        let mut core = core_for(AWS_ENDPOINT, "us-west-2");
-        let dfs = crate::dfs::InMemFs::new();
-        for namespace in ["prefix", "", "nested/prefix/"] {
-            core.prefix = namespace.to_owned();
-            for id in [0, 1, 256, u64::MAX] {
-                let sst_key = core.rel_file_key(id, FileType::Sst);
-                let partition = sst_key.split('/').next().unwrap();
-                for (file_type, directory, suffix) in [
-                    (FileType::Sst, "", "sst"),
-                    (FileType::Blob, "blob/", "blob"),
-                    (FileType::TxnChunk, "txn/", "txn"),
-                    (FileType::Schema, "schema/", "schema"),
-                    (FileType::Columnar, "col/", "col"),
-                    (FileType::VectorIndex, "vec/", "vec"),
-                    (FileType::FtsPackedFile, "fts/", "ftspack"),
-                    (FileType::FtsDedicatedFile, "fts/", "ftsded"),
-                    (FileType::EncryptionDict, "encdict/", "encdict"),
-                    (FileType::RaftLogSegment, "raft_log/segments/", "segment"),
-                    (
-                        FileType::RaftLogSegmentData,
-                        "raft_log/segment_data/",
-                        "data",
-                    ),
-                ] {
-                    let relative_key = format!("{directory}{partition}/{id:016x}.{suffix}");
-                    assert_eq!(core.rel_file_key(id, file_type), relative_key);
-                    assert_eq!(
-                        core.file_key(id, file_type),
-                        format!("{namespace}/{relative_key}")
-                    );
-                    assert_eq!(file_type.file_id_from_key(&relative_key).unwrap(), Some(id));
-                    assert_eq!(
-                        file_type
-                            .file_id_from_key(&format!("{namespace}/{relative_key}"))
-                            .unwrap(),
-                        Some(id)
-                    );
-                    assert_eq!(file_type.file_id_from_key("not-a-file").unwrap(), None);
-                    for invalid in ["invalid", "1", "000000000000000A", "+000000000000001"] {
-                        file_type
-                            .file_id_from_key(&format!("{invalid}.{suffix}"))
-                            .unwrap_err();
-                    }
-                    assert_eq!(
-                        Dfs::file_key(&dfs, id, file_type),
-                        format!("{}/{relative_key}", dfs.get_prefix())
-                    );
-                }
-            }
-        }
-    }
 
     #[test]
     fn test_copy_object_headers_differ_by_provider() {

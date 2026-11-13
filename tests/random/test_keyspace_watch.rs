@@ -7,7 +7,7 @@ use futures::TryStreamExt;
 use kvproto::metapb;
 use pd_client::{PdClient, pd_control::PdScheduleConfig};
 use rand::{Rng, prelude::SliceRandom};
-use rfstore::store::raft_group_backup::policy::{BackupPolicy, RAFT_GROUP_BACKUP_INTERVAL};
+use rfstore::store::raft_log_backup::policy::{BackupPolicy, RAFT_LOG_BACKUP_INTERVAL};
 use security::SecurityManager;
 use test_cloud_server::tidb::{PdServerMode, PdServers};
 use tikv_util::{config::ReadableDuration, store::new_peer};
@@ -83,7 +83,7 @@ fn test_random_keyspace_watch() {
                 let meta = image.iter().find(|meta| meta.get_id() == keyspace).unwrap();
                 assert_eq!(
                     meta.config
-                        .get(RAFT_GROUP_BACKUP_INTERVAL)
+                        .get(RAFT_LOG_BACKUP_INTERVAL)
                         .map(String::as_str),
                     previous
                 );
@@ -102,7 +102,7 @@ fn test_random_keyspace_watch() {
             pd.patch_keyspace_config(
                 keyspace,
                 HashMap::from([(
-                    RAFT_GROUP_BACKUP_INTERVAL.to_owned(),
+                    RAFT_LOG_BACKUP_INTERVAL.to_owned(),
                     value.map(str::to_owned),
                 )]),
                 None,
@@ -119,7 +119,7 @@ fn test_random_keyspace_watch() {
                         meta.get_id() == keyspace
                             && meta
                                 .config
-                                .get(RAFT_GROUP_BACKUP_INTERVAL)
+                                .get(RAFT_LOG_BACKUP_INTERVAL)
                                 .map(String::as_str)
                                 == value
                     }) {
