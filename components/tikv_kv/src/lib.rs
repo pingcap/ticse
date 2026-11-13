@@ -187,8 +187,7 @@ fn assert_unversioned_key(key: &Key) {
     );
 }
 
-/// Recognizes timestamp suffixes only at legacy request and read boundaries.
-/// Default CF also supports ordinary KV entries without a timestamp suffix.
+/// Recognizes timestamp suffixes at the legacy request decoding boundary.
 fn legacy_version(cf: CfName, key: &Key) -> Option<(&[u8], TimeStamp)> {
     if cf != CF_DEFAULT && cf != CF_WRITE {
         return None;

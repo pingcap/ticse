@@ -29,7 +29,7 @@ use super::SnapContext;
 use crate::{
     DummySnapshotExt, Engine, Error as EngineError, ErrorInner as EngineErrorInner, Iterator,
     Modify, OnAppliedCb, Result as EngineResult, Snapshot, TrackerToken, WriteData, WriteEvent,
-    assert_unversioned_key, legacy_version,
+    assert_unversioned_key,
 };
 
 type Tree = BTreeMap<Key, Value>;
@@ -374,14 +374,7 @@ impl Snapshot for BTreeEngineSnapshot {
     fn get_cf(&self, cf: CfName, key: &Key) -> EngineResult<Option<Value>> {
         let tree_cf = self.inner_engine.get_cf(cf);
         let tree = tree_cf.read().unwrap();
-        let v = match legacy_version(cf, key) {
-            Some((prefix, ts)) => tree.get_version(&Key::from_encoded_slice(prefix), ts),
-            None => tree.data.get(key),
-        };
-        match v {
-            None => Ok(None),
-            Some(v) => Ok(Some(v.clone())),
-        }
+        Ok(tree.data.get(key).cloned())
     }
 
     fn get_cf_opt(&self, _: ReadOptions, cf: CfName, key: &Key) -> EngineResult<Option<Value>> {
@@ -861,6 +854,36 @@ pub mod tests {
     }
 
     #[test]
+    fn test_point_reads_do_not_decode_versioned_keys() {
+        let mut engine = BTreeEngine::default();
+        let key = Key::from_raw(b"key");
+        let ts = 20.into();
+        for cf in [CF_DEFAULT, CF_WRITE] {
+            write_modifies(
+                &engine,
+                vec![Modify::PutVersion(cf, key.clone(), ts, b"version".to_vec())],
+            )
+            .unwrap();
+            engine.put_unversioned(cf, key.clone(), b"fixture".to_vec());
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            assert_eq!(
+                snapshot.get_cf(cf, &key).unwrap(),
+                Some(b"fixture".to_vec())
+            );
+            assert_eq!(
+                snapshot.get_version(cf, &key, ts),
+                Some(b"version".to_vec())
+            );
+            assert!(
+                snapshot
+                    .get_cf(cf, &key.clone().append_ts(ts))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn test_fixture_deletion_preserves_versions_and_old_snapshots() {
         let mut engine = BTreeEngine::default();
         let key = Key::from_raw(b"key");
@@ -917,17 +940,7 @@ pub mod tests {
             assert_eq!(old.get(&key).unwrap().unwrap(), b"raw-old");
             assert_eq!(new.get(&key).unwrap().unwrap(), b"raw-new");
 
-            // Encoded reads and iteration expose the same exact versions.
-            assert_eq!(
-                old.get_cf(CF_WRITE, &key.clone().append_ts(40.into()))
-                    .unwrap(),
-                old.get_version(CF_WRITE, &key, 40.into())
-            );
-            assert!(
-                new.get_cf(CF_WRITE, &key.clone().append_ts(40.into()))
-                    .unwrap()
-                    .is_none()
-            );
+            // Only iteration retains the timestamp-suffixed key format.
             assert!(old_iter.seek_to_first().unwrap());
             assert_eq!(
                 old_iter.key(),
@@ -976,11 +989,7 @@ pub mod tests {
             ));
             write_modifies(&engine, vec![Modify::from(request)]).unwrap();
             let snap = engine.snapshot(Default::default()).unwrap();
-            assert_eq!(snap.get_version(CF_WRITE, &key, ts), Some(value.clone()));
-            assert_eq!(
-                snap.get_cf(CF_WRITE, &key.clone().append_ts(ts)).unwrap(),
-                Some(value)
-            );
+            assert_eq!(snap.get_version(CF_WRITE, &key, ts), Some(value));
 
             write_modifies(
                 &engine,
@@ -988,11 +997,7 @@ pub mod tests {
             )
             .unwrap();
             let new = engine.snapshot(Default::default()).unwrap();
-            assert!(
-                new.get_cf(CF_WRITE, &key.clone().append_ts(ts))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(new.get_version(CF_WRITE, &key, ts).is_none());
             assert!(snap.get_version(CF_WRITE, &key, ts).is_some());
         }
     }
