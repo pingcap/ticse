@@ -131,12 +131,17 @@ fn restore_cluster(
     }
 
     let pd = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
+    // Restoring stores requires an already bootstrapped PD. Otherwise the first
+    // store can create an empty full-range region before restored peers report
+    // their heartbeats, and reads can be routed to that empty region.
+    pd.test_client().unwrap().set_bootstrap(true);
     let mut cluster = ServerClusterBuilder::new(nodes, |node_id, conf: &mut TikvConfig| {
         conf.storage.data_dir = get_storage_path(node_id).to_str().unwrap().to_string();
         conf.dfs = dfs_config.clone();
     })
     .pd(pd)
     .build();
+    cluster.wait_pd_region_count(3);
     cluster.wait_region_replicated(&[], 3);
 
     let mut client = cluster.new_client();
