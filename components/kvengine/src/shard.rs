@@ -646,12 +646,8 @@ impl Shard {
         let mut task_count = 0;
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
-        let streaming_guard = if let Some(streaming) = ctx
-            .coprocessor_streaming
-            .as_ref()
-            .filter(|streaming| streaming.plan.is_some())
-        {
-            Some(
+        let streaming_guard = match ctx.coprocessor_streaming.as_ref() {
+            Some(streaming) if streaming.plan.is_some() => Some(
                 Self::prepare_streamed_snapshot_files(
                     ctx,
                     streaming,
@@ -661,9 +657,8 @@ impl Shard {
                     &encryption_state,
                 )
                 .await?,
-            )
-        } else {
-            None
+            ),
+            _ => None,
         };
         for (&id, fm) in &ids {
             if fm.is_schema_file() {
@@ -838,6 +833,8 @@ impl Shard {
         Ok((shard, streaming_guard))
     }
 
+    /// Opens the planned blob tables by segment, reserves their prefetch
+    /// windows, and removes them from `ids` so they are not downloaded whole.
     async fn prepare_streamed_snapshot_files(
         ctx: &SnapCtx,
         streaming: &CoprocessorStreaming,
@@ -846,6 +843,7 @@ impl Shard {
         ids: &mut HashMap<u64, FileMeta>,
         encryption_state: &EncryptionState,
     ) -> Result<MemoryLimiterGuard> {
+        // Safe: the caller only calls this when `plan` is set.
         let plan = streaming.plan.as_ref().unwrap();
         let inputs = open_coprocessor_inputs(
             &streaming.segment_fetcher,
@@ -861,9 +859,11 @@ impl Shard {
             .acquire(inputs.max_prefetched_bytes)
             .map_err(Error::MemoryLimitExceeded)?;
         for (id, meta) in &plan.blob_tables {
+            // Safe: `open_coprocessor_inputs` opened every planned blob table.
+            let file = inputs.file(*id).unwrap().clone();
             change_set.add_file(
                 *id,
-                inputs.file(*id).unwrap().clone(),
+                file,
                 meta,
                 ctx.block_cache.clone(),
                 ctx.vector_index_cache.clone(),

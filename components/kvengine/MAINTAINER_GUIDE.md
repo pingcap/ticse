@@ -584,8 +584,8 @@ Why:
   through `compaction::prefetch`; SSTs stay whole because region buckets keep
   a request's SST bytes small. Range order must be strictly ascending and
   non-overlapping, otherwise the snapshot uses whole-file reads. Coprocessor
-  and compaction windows are both forward-only. A backward read or segment
-  read failure fails a compaction but panics a coprocessor request.
+  and compaction windows are both forward-only. A coprocessor request panics
+  on any segment read failure, including a backward read.
 - Reserve memtables and whole-file inputs before loading. After streaming
   metadata opens, reserve the measured prefetch windows. The second
   guard belongs to `SnapAccessCore`, including across task handoff and clones.

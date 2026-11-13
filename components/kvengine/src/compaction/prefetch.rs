@@ -55,14 +55,18 @@ enum Slot {
     Ready(ResidentSegment),
 }
 
+/// Which metrics a prefetch buffer reports to. Coprocessor buffers report
+/// resident, fetched, wait and backward-read metrics by `req_type`; the
+/// in-flight, wasted-bytes and metadata-time metrics stay compaction-only.
 #[derive(Clone, Copy)]
 enum StreamingMetrics {
     Compaction,
     Coprocessor(&'static str),
 }
 
-/// A downloaded segment stays charged until its bytes leave the prefetch
-/// buffer.
+/// A downloaded segment, counted in the resident-bytes gauge from the moment
+/// its download finishes until it is dropped, read or not. Dropping a finished
+/// `JoinHandle` drops its output too, so every release path gives it back.
 struct ResidentSegment(Bytes, StreamingMetrics);
 
 impl ResidentSegment {
@@ -108,8 +112,10 @@ impl SegmentFetcher {
         }
     }
 
-    /// Streamed inputs bypass IA caching and per-keyspace rate limits.
-    /// Shared download permits and bounded prefetch windows control their IO.
+    /// A streamed input is read once, so the segment is neither looked up in
+    /// nor admitted to the IA cache, and it takes no per-keyspace permit. It is
+    /// not rate-limited by `remote-read-max-throughput` either — the permits
+    /// and the prefetch windows are the whole bound.
     async fn fetch_segment(
         &self,
         ident: FileSegmentIdent,
@@ -1034,10 +1040,8 @@ impl File for PrefetchedFile {
         let result = buffer.read(self.file_id, off, length).await;
         // Fail fast like IA block loads: scan iterators have no path to surface
         // a mid-scan read error to the coprocessor request.
-        if matches!(buffer.metrics, StreamingMetrics::Coprocessor(_)) {
-            return Ok(
-                result.unwrap_or_else(|err| panic!("coprocessor segment read failed: {}", err))
-            );
+        if let (Err(err), StreamingMetrics::Coprocessor(_)) = (&result, buffer.metrics) {
+            panic!("coprocessor segment read failed: {}", err);
         }
         result
     }
@@ -1230,27 +1234,35 @@ mod tests {
     }
 
     #[test]
-    fn test_coprocessor_backward_read_is_an_error_and_counted() {
+    fn test_coprocessor_backward_read_panics_and_is_counted() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fetcher = fetcher_over(&runtime, test_data());
         let (segments, ranges) = four_segments();
-        let mut buffer = PrefetchBuffer::new(
-            segments,
-            ranges,
-            1,
-            FileType::Blob,
-            fetcher,
-            StreamingMetrics::Coprocessor("analyze"),
-        );
+        let file = PrefetchedFile {
+            buffers: vec![Arc::new(Mutex::new(PrefetchBuffer::new(
+                segments,
+                ranges,
+                1,
+                FileType::Blob,
+                fetcher,
+                StreamingMetrics::Coprocessor("analyze"),
+            )))],
+            new_region_end: u64::MAX,
+            file_id: FILE_ID,
+            size: 84,
+            meta: Bytes::from(vec![0u8; 20]),
+            meta_off: 64,
+        };
         let backward_reads =
             ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL.with_label_values(&["analyze"]);
         let before = backward_reads.get();
-        runtime.block_on(async {
-            buffer.read(FILE_ID, 16, 4).await.unwrap();
-            let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
-            assert!(err.to_string().contains("backward read"), "{}", err);
-        });
+        runtime.block_on(file.read_async(16, 4)).unwrap();
+        // A compaction buffer would return `Err` here; a coprocessor one panics.
+        let backward_read = runtime.block_on(futures::FutureExt::catch_unwind(
+            std::panic::AssertUnwindSafe(file.read_async(0, 4)),
+        ));
+        assert!(backward_read.is_err());
         assert_eq!(backward_reads.get(), before + 1);
     }
 

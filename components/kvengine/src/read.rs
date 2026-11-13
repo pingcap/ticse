@@ -113,13 +113,15 @@ fn plan_coprocessor_streaming(
     ranges: &[(Vec<u8>, Vec<u8>)],
     min_streamed_input_size: u64,
 ) -> std::result::Result<SnapshotStreamPlan, &'static str> {
+    // Streamed blob windows only move forward, so the scan must visit keys in
+    // ascending order: each range non-empty and ending at or before the next.
     if ranges.is_empty()
         || ranges
             .iter()
             .any(|(start, end)| !end.is_empty() && start >= end)
         || ranges
             .windows(2)
-            .any(|pair| pair[0].1.is_empty() || pair[0].0 >= pair[1].0 || pair[0].1 > pair[1].0)
+            .any(|pair| pair[0].1.is_empty() || pair[0].1 > pair[1].0)
     {
         return Err("ranges_not_monotonic");
     }
@@ -381,6 +383,7 @@ impl SnapAccess {
                 .as_ref()
                 .and_then(|s| s.plan.as_ref())
             {
+                // Streamed blob data is reserved later, as prefetch windows.
                 tables_size -= plan.data_size as usize;
             }
         }
