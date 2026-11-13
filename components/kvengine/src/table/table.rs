@@ -647,6 +647,8 @@ pub enum Error {
     InvalidFileName,
     #[error("Invalid file size")]
     InvalidFileSize,
+    #[error("contents exceed file-format length, count or offset limits")]
+    FormatLimitExceeded,
     #[error("Invalid magic number")]
     InvalidMagicNumber,
     #[error("IO error: {0}")]

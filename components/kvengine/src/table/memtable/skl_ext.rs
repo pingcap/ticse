@@ -283,10 +283,12 @@ mod tests {
         for i in keys {
             let key = kb.i_to_key(i);
             let val = new_val(i);
-            batch_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, val.as_bytes());
+            batch_builder
+                .add_entry(InnerKey::from_outer_key(&key), OP_PUT, val.as_bytes())
+                .unwrap();
         }
         let mut data_buf = vec![];
-        batch_builder.finish(&mut data_buf);
+        batch_builder.finish(&mut data_buf).unwrap();
         data_buf.into()
     }
 
