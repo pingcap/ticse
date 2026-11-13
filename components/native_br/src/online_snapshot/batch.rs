@@ -52,11 +52,11 @@ use super::{
     validate_source_region_descendants, wait_while_schedule_guards_healthy,
 };
 use crate::{
-    error::{Error, Result},
+    error::{Error, Result, SharedError},
     restore::RestoreConfig,
     restore_keyspace::{
         OnlinePackMemTableData, OnlinePackSnapshotShard, OnlineSnapshotShard, RestoreDeadline,
-        RestoreScheduleGuardState, SCAN_REGION_BATCH_SIZE, check_schedule_guards, scan_regions,
+        RestoreScheduleGuardState, SCAN_REGION_BATCH_SIZE, scan_regions,
     },
 };
 
@@ -363,13 +363,7 @@ impl CaptureContext<'_> {
                 break;
             }
             if let Err(err) = self.deadline.remaining("batched online snapshot capture") {
-                let sources = pending
-                    .iter()
-                    .map(|region| region.source)
-                    .collect::<HashSet<_>>();
-                for source in sources {
-                    last_errors[source] = Some(box_err!("{}", err));
-                }
+                record_source_errors(&pending, err, &mut last_errors);
                 break;
             }
             let mut deferred = Vec::new();
@@ -385,13 +379,7 @@ impl CaptureContext<'_> {
                     })
                     .await
                 {
-                    let sources = pending
-                        .iter()
-                        .map(|region| region.source)
-                        .collect::<HashSet<_>>();
-                    for source in sources {
-                        last_errors[source] = Some(box_err!("{}", err));
-                    }
+                    record_source_errors(&pending, err, &mut last_errors);
                     break;
                 }
                 let mut by_source: HashMap<usize, Vec<PendingCapture>> = HashMap::new();
@@ -442,10 +430,7 @@ impl CaptureContext<'_> {
                     snapshots[source].push(snapshot);
                 }
                 if let Some(error) = error {
-                    let sources = holes.iter().map(|hole| hole.source).collect::<HashSet<_>>();
-                    for source in sources {
-                        last_errors[source] = Some(box_err!("{}", error));
-                    }
+                    record_source_errors(&holes, error, &mut last_errors);
                 }
                 pending.extend(holes);
             }
@@ -733,6 +718,22 @@ impl CaptureContext<'_> {
     }
 }
 
+/// Records one shared error for each source represented by the Regions.
+fn record_source_errors(
+    regions: &[PendingCapture],
+    error: Error,
+    last_errors: &mut [Option<Error>],
+) {
+    let error = SharedError::from(error);
+    let sources = regions
+        .iter()
+        .map(|region| region.source)
+        .collect::<HashSet<_>>();
+    for source in sources {
+        last_errors[source] = Some(error.clone().into());
+    }
+}
+
 fn discard_unhealthy_sources(
     buffer: &CaptureBuffer,
     guards: &[RestoreScheduleGuardState],
@@ -741,7 +742,7 @@ fn discard_unhealthy_sources(
 ) {
     for (source, guard) in guards.iter().enumerate() {
         if failures[source].is_none() {
-            if let Err(err) = check_schedule_guards(std::slice::from_ref(guard)) {
+            if let Err(err) = guard.check_healthy() {
                 failures[source] = Some(err);
                 buffer.discard_snapshots(&mut snapshots[source]);
             }

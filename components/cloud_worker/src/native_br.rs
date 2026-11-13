@@ -2658,7 +2658,7 @@ pub mod v1x {
         max_throughput: ReadableSize,
     }
 
-    #[derive(Clone, Serialize, Debug, Deserialize)]
+    #[derive(Serialize, Debug, Deserialize)]
     pub struct PackedBackupView {
         pub cluster_id: u64,
         pub backup_ts: u64,
@@ -2671,7 +2671,7 @@ pub mod v1x {
     }
 
     /// An online-pack batch reports one independent outcome for every source.
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[derive(Debug, Serialize, Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case")]
     pub enum PackKeyspaceResult {
         Succeeded {

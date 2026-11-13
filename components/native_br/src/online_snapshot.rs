@@ -1379,10 +1379,9 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
             runtime.block_on(lease.close());
         }
         if let Err(err) = result {
+            // Common setup errors occur before the per-source loop.
             for index in indices {
-                if outcomes[index].is_none() {
-                    outcomes[index] = Some(Err(box_err!("{}", err)));
-                }
+                outcomes[index] = Some(Err(box_err!("{}", err)));
             }
         }
     }
