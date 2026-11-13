@@ -1937,16 +1937,18 @@ mod tests {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in start..end {
             let key = engine.key_builder().i_to_key(i);
-            chunk_builder.add_entry(
-                InnerKey::from_outer_key(&key),
-                OP_PUT,
-                PessimisticAction::SkipCheck,
-                &key,
-            );
+            chunk_builder
+                .add_entry(
+                    InnerKey::from_outer_key(&key),
+                    OP_PUT,
+                    PessimisticAction::SkipCheck,
+                    &key,
+                )
+                .unwrap();
         }
 
         let mut buf = vec![];
-        chunk_builder.finish(&mut buf);
+        chunk_builder.finish(&mut buf).unwrap();
         let runtime = engine.fs.get_runtime();
         let fs = engine.fs.clone();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
