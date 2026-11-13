@@ -1096,68 +1096,38 @@ impl Delegate {
             let row_size: usize;
             match entry {
                 Some(TxnEntry::Prewrite {
-                    default,
+                    key,
                     lock,
                     old_value,
                 }) => {
-                    if !observed_range.contains_encoded_key(&lock.0) {
+                    if !observed_range.contains_encoded_key(key.as_encoded()) {
                         continue;
                     }
-                    let lock_type = txn_types::decode_lock_type(&lock.1).unwrap();
-                    if !matches!(lock_type, LockType::Put | LockType::Delete) {
-                        // CDC only emits prewrite rows for locks that may
-                        // carry a user-visible data change. Plain `Lock`,
-                        // pessimistic locks, and shared-lock wrappers are all
-                        // lock-mode metadata on the lock CF path.
-                        //
-                        // Intentionally do not distinguish shared pessimistic
-                        // holders from shared prewrite holders here: neither
-                        // stage contains row data, and shared-lock
-                        // transactions later publish at most a write-CF
-                        // `WriteType::Lock` marker rather than a downstream row
-                        // mutation.
-                        debug!(
-                            "cdc skip lock record";
-                            "lock" => ?lock_type,
-                            "key" => log_wrappers::Value::key(&lock.0),
-                        );
+                    if decode_lock(key.into_encoded(), *lock, &mut row, &mut _has_value) {
                         continue;
                     }
-                    let l = txn_types::parse_lock(&lock.1)
-                        .unwrap()
-                        .left()
-                        .expect("only put/delete lock should be here");
-                    if decode_lock(lock.0, l, &mut row, &mut _has_value) {
-                        continue;
-                    }
-                    decode_default(default.1, &mut row, &mut _has_value);
                     row.old_value = old_value.finalized().unwrap_or_default();
                     row_size = row.key.len() + row.value.len() + row.old_value.len();
                 }
                 Some(TxnEntry::Commit {
-                    default,
-                    write,
+                    key,
+                    start_ts,
+                    commit_ts,
+                    value,
                     old_value,
                 }) => {
-                    if !observed_range.contains_encoded_key(&write.0) {
+                    if !observed_range.contains_encoded_key(key.as_encoded()) {
                         continue;
                     }
-                    if decode_write(write.0, &write.1, &mut row, &mut _has_value, false) {
-                        continue;
-                    }
-                    decode_default(default.1, &mut row, &mut _has_value);
-
-                    // This type means the row is self-contained, it has,
-                    //   1. start_ts
-                    //   2. commit_ts
-                    //   3. key
-                    //   4. value
-                    if row.get_type() == EventLogType::Rollback {
-                        // We dont need to send rollbacks to downstream,
-                        // because downstream does not needs rollback to clean
-                        // prewrite as it drops all previous stashed data.
-                        continue;
-                    }
+                    row.key = key.into_raw().unwrap();
+                    row.start_ts = start_ts.into_inner();
+                    row.commit_ts = commit_ts.into_inner();
+                    row.op_type = if value.is_empty() {
+                        EventRowOpType::Delete
+                    } else {
+                        EventRowOpType::Put
+                    } as _;
+                    row.value = value;
                     set_event_row_type(&mut row, EventLogType::Committed);
                     row.old_value = old_value.finalized().unwrap_or_default();
                     row_size = row.key.len() + row.value.len() + row.old_value.len();
@@ -1543,10 +1513,8 @@ fn make_overlapped_rollback(key: Key, row: &mut EventRow) {
     set_event_row_type(row, EventLogType::Rollback);
 }
 
-/// Decodes the write record and store its information in `row`. This may be
-/// called both when doing incremental scan of observing apply events. There's
-/// different behavior for the two case, distinguished by the `is_apply`
-/// parameter.
+/// Decodes a legacy write-CF record into a CDC row. Observed apply events set
+/// `is_apply` so rewritten records emit only their overlapped rollback.
 fn decode_write(
     key: Vec<u8>,
     value: &[u8],
@@ -1865,22 +1833,104 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_to_grpc_events_skips_shared_lock_prewrite() {
-        let key = Key::from_raw(b"k1").into_encoded();
-        let events = Delegate::convert_to_grpc_events(
-            1,
-            RequestId(1),
-            vec![Some(TxnEntry::Prewrite {
-                default: (vec![], vec![]),
-                lock: (key, shared_lock_value(10)),
-                old_value: txn_types::OldValue::None,
-            })],
-            false,
-            &ObservedRange::default(),
+    fn test_scan_events_preserve_explicit_versions_and_long_values() {
+        let key = Key::from_raw(b"a\0");
+        let range = ObservedRange::new(
+            key.clone().into_encoded(),
+            Key::from_raw(b"b").into_encoded(),
         )
         .unwrap();
+        for (len, event_count) in [
+            (0, 1),
+            (128, 1),
+            (txn_types::SHORT_VALUE_MAX_LEN - 1, 1),
+            (txn_types::SHORT_VALUE_MAX_LEN, 1),
+            (txn_types::SHORT_VALUE_MAX_LEN + 1, 1),
+            // The key and old value add five bytes to the row size.
+            (CDC_EVENT_MAX_BYTES - 6, 1),
+            (CDC_EVENT_MAX_BYTES - 5, 2),
+            (65536, 2),
+        ] {
+            let value = vec![b'v'; len];
+            let entry = TxnEntry::Commit {
+                key: key.clone(),
+                start_ts: 10.into(),
+                commit_ts: TimeStamp::max(),
+                value: value.clone(),
+                old_value: txn_types::OldValue::value(b"old".to_vec()),
+            };
+            let outside = TxnEntry::Commit {
+                key: Key::from_raw(b"b"),
+                start_ts: 10.into(),
+                commit_ts: 20.into(),
+                value: vec![],
+                old_value: txn_types::OldValue::None,
+            };
+            let events = Delegate::convert_to_grpc_events(
+                1,
+                RequestId(1),
+                vec![Some(entry), Some(outside), None],
+                false,
+                &range,
+            )
+            .unwrap();
+            assert_eq!(events.len(), event_count);
+            let mut rows = Vec::new();
+            for event in &events {
+                let CdcEvent::Event(event) = event else {
+                    unreachable!()
+                };
+                assert_eq!(event.region_id, 1);
+                assert_eq!(event.request_id, 1);
+                rows.extend(event.get_entries().get_entries().iter());
+            }
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].key, b"a\0");
+            assert_eq!(rows[0].start_ts, 10);
+            assert_eq!(rows[0].commit_ts, u64::MAX);
+            assert_eq!(rows[0].value, value);
+            assert_eq!(rows[0].old_value, b"old");
+            assert_eq!(rows[0].txn_source, 0);
+            assert_eq!(rows[0].get_type(), EventLogType::Committed);
+            assert_eq!(
+                rows[0].get_op_type(),
+                if len == 0 {
+                    EventRowOpType::Delete
+                } else {
+                    EventRowOpType::Put
+                }
+            );
+            assert_eq!(rows[1].get_type(), EventLogType::Initialized);
+        }
+    }
 
-        assert!(events.is_empty());
+    #[test]
+    fn test_convert_to_grpc_events_skips_non_data_prewrite() {
+        for lock_type in [LockType::Lock, LockType::Pessimistic, LockType::Shared] {
+            let lock = Lock::new(
+                lock_type,
+                b"primary".to_vec(),
+                10.into(),
+                100,
+                None,
+                TimeStamp::zero(),
+                0,
+                TimeStamp::zero(),
+            );
+            let events = Delegate::convert_to_grpc_events(
+                1,
+                RequestId(1),
+                vec![Some(TxnEntry::Prewrite {
+                    key: Key::from_raw(b"k1"),
+                    lock: Box::new(lock),
+                    old_value: txn_types::OldValue::None,
+                })],
+                false,
+                &ObservedRange::default(),
+            )
+            .unwrap();
+            assert!(events.is_empty());
+        }
     }
 
     #[test]

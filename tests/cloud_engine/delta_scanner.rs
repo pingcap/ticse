@@ -28,7 +28,7 @@ use test_cloud_server::{
 };
 use tikv::storage::txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner};
 use tikv_util::config::ReadableSize;
-use txn_types::{Key, OldValue, parse_non_shared_lock};
+use txn_types::{Key, OldValue, SHORT_VALUE_MAX_LEN};
 
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
@@ -63,15 +63,7 @@ fn normalize_key(raw: &[u8]) -> Vec<u8> {
 }
 
 fn raw_key_for_entry(entry: &TxnEntry) -> Vec<u8> {
-    match entry {
-        TxnEntry::Commit { .. } => entry.to_key().unwrap().into_raw().unwrap(),
-        TxnEntry::Prewrite {
-            lock: (lock_key, _),
-            ..
-        } => Key::from_encoded_slice(lock_key.as_slice())
-            .into_raw()
-            .unwrap(),
-    }
+    entry.key().to_raw().unwrap()
 }
 
 // Additional aggregation used by randomized test to validate old_value per
@@ -143,19 +135,11 @@ fn add_entry_seq(agg: &mut HashMap<Vec<u8>, SeqAgg>, entry: &TxnEntry) {
             }
         }
         TxnEntry::Prewrite {
-            lock: (_raw_k, lock_bytes),
-            default: (_k, v),
-            ..
+            lock, old_value, ..
         } => {
-            let l = parse_non_shared_lock(lock_bytes).expect("parse lock bytes");
-            if let Some(sv) = l.short_value {
-                e.prewrite_vals.push(sv);
-            } else {
-                e.prewrite_vals.push(v.clone());
-            }
-            if let TxnEntry::Prewrite { old_value, .. } = entry {
-                e.prewrite_old_opt.push(old_value_to_opt(old_value));
-            }
+            e.prewrite_vals
+                .push(lock.short_value.clone().unwrap_or_default());
+            e.prewrite_old_opt.push(old_value_to_opt(old_value));
         }
     }
 }
@@ -378,11 +362,17 @@ fn delta_scanner_multi_versions_same_key() {
     let mut client = RecordingClient::new(client);
     let node_id = cluster.get_nodes()[0];
 
-    // Pick one key and write multiple committed versions
+    // Write versions spanning the legacy short-value boundary.
     let k = i_to_key(100);
-    for i in 0..3usize {
-        let val = i_to_val(i + 1);
-        client.put_commit(k.clone(), val);
+    for (i, &len) in [
+        SHORT_VALUE_MAX_LEN - 1,
+        SHORT_VALUE_MAX_LEN,
+        SHORT_VALUE_MAX_LEN + 1,
+    ]
+    .iter()
+    .enumerate()
+    {
+        client.put_commit(k.clone(), vec![i as u8 + 1; len]);
     }
 
     let region_id = client.get_region_id(b"xkey");
@@ -406,7 +396,24 @@ fn delta_scanner_multi_versions_same_key() {
         scanner.init().unwrap();
 
         let mut actual_seqs: HashMap<Vec<u8>, SeqAgg> = HashMap::new();
+        let mut previous_commit_ts = txn_types::TimeStamp::max();
         while let Some(entry) = scanner.next_entry().unwrap() {
+            let TxnEntry::Commit {
+                start_ts,
+                commit_ts,
+                ..
+            } = &entry
+            else {
+                panic!("expected committed version");
+            };
+            assert_eq!(
+                normalize_key(&entry.key().to_raw().unwrap()),
+                normalize_key(&k)
+            );
+            assert!(*start_ts > txn_types::TimeStamp::zero());
+            assert!(start_ts < commit_ts);
+            assert!(*commit_ts < previous_commit_ts);
+            previous_commit_ts = *commit_ts;
             add_entry_seq(&mut actual_seqs, &entry);
         }
 
@@ -426,14 +433,13 @@ fn delta_scanner_versions_and_lock_on_same_key() {
 
     let k = i_to_key(200);
 
-    // Write two committed versions
-    for i in 0..2usize {
-        let val = i_to_val(i + 1);
-        client.put_commit(k.clone(), val);
+    // Write boundary and long values so the lock also observes a long old value.
+    for len in [SHORT_VALUE_MAX_LEN, SHORT_VALUE_MAX_LEN + 1] {
+        client.put_commit(k.clone(), vec![b'v'; len]);
     }
 
-    // Create an uncommitted prewrite (lock) on the same key
-    client.prewrite_put(k.clone(), i_to_val(99));
+    // Keep a full long value in the uncommitted lock on the same key.
+    client.prewrite_put(k.clone(), vec![b'l'; SHORT_VALUE_MAX_LEN * 2 + 1]);
 
     let region_id = client.get_region_id(b"xkey");
     wait_region_ready(&cluster, node_id, region_id);

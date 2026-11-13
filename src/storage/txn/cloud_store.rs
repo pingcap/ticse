@@ -9,8 +9,7 @@ use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
 use tikv_util::{Either, txn_debug};
 use txn_types::{
-    Key, Lock, LockType, OldValue, ReadLockAction, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value,
-    ValueEntry, Write, WriteType, is_short_value,
+    Key, Lock, LockType, OldValue, ReadLockAction, TimeStamp, TsSet, Value, ValueEntry,
 };
 
 use crate::storage::{
@@ -804,33 +803,15 @@ impl DeltaEntry {
                 value,
                 encoded_key,
                 old_value,
-            } => {
-                let write_key = encoded_key.clone().append_ts(user_meta.commit_ts.into());
-                let write_ty = if value.is_empty() {
-                    WriteType::Delete
-                } else {
-                    WriteType::Put
-                };
-                let default_key = encoded_key.append_ts(user_meta.start_ts.into());
-                if value.len() < SHORT_VALUE_MAX_LEN {
-                    let write_record = Write::new(write_ty, user_meta.start_ts.into(), Some(value));
-                    TxnEntry::Commit {
-                        default: (vec![], vec![]),
-                        write: (write_key.into_encoded(), write_record.as_ref().to_bytes()),
-                        old_value,
-                    }
-                } else {
-                    let write_record = Write::new(write_ty, user_meta.start_ts.into(), None);
-                    let default_value = value;
-                    TxnEntry::Commit {
-                        default: (default_key.into_encoded(), default_value),
-                        write: (write_key.into_encoded(), write_record.as_ref().to_bytes()),
-                        old_value,
-                    }
-                }
-            }
+            } => TxnEntry::Commit {
+                key: encoded_key,
+                start_ts: user_meta.start_ts.into(),
+                commit_ts: user_meta.commit_ts.into(),
+                value,
+                old_value,
+            },
             DeltaEntry::Lock {
-                mut lock,
+                lock,
                 raw_key,
                 old_value,
             } => {
@@ -840,20 +821,9 @@ impl DeltaEntry {
                     lock,
                     log_wrappers::Value::key(&raw_key)
                 );
-                let encoded_key = Key::from_raw(&raw_key).into_encoded();
-                if lock.short_value.as_ref().map(|v| v.len()).unwrap_or(0) > SHORT_VALUE_MAX_LEN {
-                    let val = lock.short_value.take().unwrap();
-                    let default_key = Key::from_raw(&raw_key).append_ts(lock.ts);
-                    return TxnEntry::Prewrite {
-                        default: (default_key.into_encoded(), val),
-                        lock: (encoded_key, lock.to_bytes()),
-                        old_value,
-                    };
-                }
-
                 TxnEntry::Prewrite {
-                    default: (vec![], vec![]),
-                    lock: (encoded_key, lock.to_bytes()),
+                    key: Key::from_raw(&raw_key),
+                    lock: Box::new(lock),
                     old_value,
                 }
             }
@@ -1870,33 +1840,11 @@ impl super::TxnEntryScanner for CloudStoreScanner {
                 ))
                 .into());
             };
-            let write_key = key.append_ts(TimeStamp::new(user_meta.commit_ts));
-            let write_type = if val.is_empty() {
-                WriteType::Delete
-            } else {
-                WriteType::Put
-            };
-            let (write, default_key, default_val) = if is_short_value(&val) {
-                (
-                    Write::new(write_type, user_meta.start_ts.into(), Some(val)),
-                    vec![],
-                    vec![],
-                )
-            } else {
-                let default_key = write_key
-                    .clone()
-                    .truncate_ts()
-                    .unwrap()
-                    .append_ts(user_meta.start_ts.into());
-                (
-                    Write::new(write_type, user_meta.start_ts.into(), None),
-                    default_key.into_encoded(),
-                    val,
-                )
-            };
             Ok(Some(TxnEntry::Commit {
-                default: (default_key, default_val),
-                write: (write_key.into_encoded(), write.as_ref().to_bytes()),
+                key,
+                start_ts: user_meta.start_ts.into(),
+                commit_ts: user_meta.commit_ts.into(),
+                value: val,
                 old_value: OldValue::None,
             }))
         })
@@ -1951,7 +1899,7 @@ mod tests {
             YatpPoolBuilder, set_task_meta,
         },
     };
-    use txn_types::{LockType, TimeStamp};
+    use txn_types::{LockType, SHORT_VALUE_MAX_LEN, TimeStamp};
     use yatp::{queue::Extras, task::future::TaskCell};
 
     use super::*;
@@ -1961,6 +1909,69 @@ mod tests {
     };
 
     mod scan_with_concurrent_resolves;
+
+    #[test]
+    fn test_delta_entries_preserve_full_values_and_timestamps() {
+        for raw in [b"".as_slice(), b"x\0\0\x01key\0"] {
+            let key = Key::from_raw(raw);
+            for len in [
+                0,
+                SHORT_VALUE_MAX_LEN - 1,
+                SHORT_VALUE_MAX_LEN,
+                SHORT_VALUE_MAX_LEN + 1,
+            ] {
+                let value = vec![b'v'; len];
+                let entry = DeltaEntry::Version {
+                    user_meta: UserMeta::new(10, u64::MAX),
+                    value: value.clone(),
+                    encoded_key: key.clone(),
+                    old_value: OldValue::None,
+                }
+                .into_txn_entry();
+                assert_eq!(entry.key(), &key);
+                let TxnEntry::Commit {
+                    start_ts,
+                    commit_ts,
+                    value: scanned_value,
+                    ..
+                } = &entry
+                else {
+                    unreachable!()
+                };
+                assert_eq!(*commit_ts, TimeStamp::max());
+                assert_eq!(*start_ts, 10.into());
+                assert_eq!(scanned_value, &value);
+                assert_eq!(entry.into_kvpair().unwrap(), (raw.to_vec(), value.clone()));
+
+                let lock = Lock::new(
+                    if len == 0 {
+                        LockType::Delete
+                    } else {
+                        LockType::Put
+                    },
+                    raw.to_vec(),
+                    10.into(),
+                    100,
+                    if len == 0 { None } else { Some(value.clone()) },
+                    TimeStamp::zero(),
+                    0,
+                    TimeStamp::zero(),
+                );
+                let entry = DeltaEntry::Lock {
+                    lock,
+                    raw_key: raw.to_vec(),
+                    old_value: OldValue::None,
+                }
+                .into_txn_entry();
+                assert_eq!(entry.key(), &key);
+                let TxnEntry::Prewrite { lock, .. } = entry else {
+                    unreachable!()
+                };
+                assert_eq!(lock.ts, 10.into());
+                assert_eq!(lock.short_value.unwrap_or_default(), value);
+            }
+        }
+    }
 
     #[test]
     fn test_nextgen_scanned_bytes_uses_total_versions_size() {

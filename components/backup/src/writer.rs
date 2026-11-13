@@ -21,6 +21,7 @@ use tikv_util::{
     self, box_err,
     time::{Instant, Limiter},
 };
+use txn_types::{Write, WriteType, is_short_value};
 
 use crate::{Error, Result, backup_file_name, metrics::*};
 
@@ -246,14 +247,31 @@ impl BackupWriter {
         for e in entries {
             let mut value_in_default = false;
             match &e {
-                TxnEntry::Commit { default, write, .. } => {
-                    // Default may be empty if value is small.
-                    if !default.0.is_empty() {
-                        self.default.write(&default.0, &default.1)?;
+                TxnEntry::Commit {
+                    key,
+                    start_ts,
+                    commit_ts,
+                    value,
+                    ..
+                } => {
+                    // Encode legacy CF records only at the SST output boundary.
+                    let write_type = if value.is_empty() {
+                        WriteType::Delete
+                    } else {
+                        WriteType::Put
+                    };
+                    let write = Write::new(write_type, *start_ts, None);
+                    let mut write = write.as_ref();
+                    if is_short_value(value) {
+                        write.short_value = Some(value);
+                    } else {
+                        let default_key = key.clone().append_ts(*start_ts);
+                        self.default.write(default_key.as_encoded(), value)?;
                         value_in_default = true;
                     }
-                    assert!(!write.0.is_empty());
-                    self.write.write(&write.0, &write.1)?;
+                    let write_key = key.clone().append_ts(*commit_ts);
+                    self.write
+                        .write(write_key.as_encoded(), &write.to_bytes())?;
                 }
                 TxnEntry::Prewrite { .. } => {
                     return Err(Error::Other("prewrite is not supported".into()));
@@ -331,7 +349,7 @@ mod tests {
     use kvproto::encryptionpb;
     use tempfile::TempDir;
     use tikv_util::store::new_peer;
-    use txn_types::OldValue;
+    use txn_types::{Key, OldValue};
 
     use super::*;
 
@@ -390,6 +408,22 @@ mod tests {
         writer.write(vec![].into_iter(), false).unwrap();
         assert!(writer.save(&storage).await.unwrap().is_empty());
 
+        let key_a = Key::from_raw(b"a\0");
+        let key_b = Key::from_raw(b"b");
+        let short_write = Write::new(WriteType::Put, 10.into(), Some(b"a".to_vec()))
+            .as_ref()
+            .to_bytes();
+        let long_write = Write::new(WriteType::Put, 10.into(), None)
+            .as_ref()
+            .to_bytes();
+        let delete_write = Write::new(WriteType::Delete, 11.into(), Some(vec![]))
+            .as_ref()
+            .to_bytes();
+        let long_value = vec![b'a'; txn_types::SHORT_VALUE_MAX_LEN + 1];
+        let write_key_a = keys::data_key(key_a.clone().append_ts(20.into()).as_encoded());
+        let write_key_b = keys::data_key(key_b.clone().append_ts(21.into()).as_encoded());
+        let default_key_a = keys::data_key(key_a.clone().append_ts(10.into()).as_encoded());
+
         // Test write only txn.
         let mut writer = BackupWriter::new(
             "foo1",
@@ -407,22 +441,30 @@ mod tests {
         writer
             .write(
                 vec![TxnEntry::Commit {
-                    default: (vec![], vec![]),
-                    write: (vec![b'a'], vec![b'a']),
+                    key: key_a.clone(),
+                    start_ts: 10.into(),
+                    commit_ts: 20.into(),
+                    value: b"a".to_vec(),
                     old_value: OldValue::None,
                 }]
                 .into_iter(),
-                false,
+                true,
             )
             .unwrap();
         let files = writer.save(&storage).await.unwrap();
         assert_eq!(files.len(), 1);
+        assert_eq!(files[0].get_total_kvs(), 1);
+        assert_eq!(files[0].get_total_bytes(), 3);
+        assert_eq!(
+            files[0].get_crc64xor(),
+            checksum_crc64_xor(0, crc64fast::Digest::new(), b"a\0", b"a")
+        );
         check_sst(
             &[(
                 engine_traits::CF_WRITE,
                 &temp.path().join(files[0].get_name()),
             )],
-            &[(engine_traits::CF_WRITE, &[(&keys::data_key(b"a"), b"a")])],
+            &[(engine_traits::CF_WRITE, &[(&write_key_a, &short_write)])],
         );
 
         // Test write and default.
@@ -443,22 +485,41 @@ mod tests {
             .write(
                 vec![
                     TxnEntry::Commit {
-                        default: (vec![b'a'], vec![b'a']),
-                        write: (vec![b'a'], vec![b'a']),
+                        key: key_a,
+                        start_ts: 10.into(),
+                        commit_ts: 20.into(),
+                        value: long_value.clone(),
                         old_value: OldValue::None,
                     },
                     TxnEntry::Commit {
-                        default: (vec![], vec![]),
-                        write: (vec![b'b'], vec![]),
+                        key: key_b,
+                        start_ts: 11.into(),
+                        commit_ts: 21.into(),
+                        value: vec![],
                         old_value: OldValue::None,
                     },
                 ]
                 .into_iter(),
-                false,
+                true,
             )
             .unwrap();
         let files = writer.save(&storage).await.unwrap();
         assert_eq!(files.len(), 2);
+        assert_eq!(files.iter().map(|f| f.get_total_kvs()).sum::<u64>(), 2);
+        assert_eq!(
+            files.iter().map(|f| f.get_total_bytes()).sum::<u64>(),
+            (long_value.len() + 3) as u64
+        );
+        let expected_checksum = checksum_crc64_xor(
+            checksum_crc64_xor(0, crc64fast::Digest::new(), b"a\0", &long_value),
+            crc64fast::Digest::new(),
+            b"b",
+            b"",
+        );
+        assert_eq!(
+            files.iter().fold(0, |sum, f| sum ^ f.get_crc64xor()),
+            expected_checksum
+        );
         check_sst(
             &[
                 (
@@ -471,12 +532,97 @@ mod tests {
                 ),
             ],
             &[
-                (engine_traits::CF_DEFAULT, &[(&keys::data_key(b"a"), b"a")]),
+                (engine_traits::CF_DEFAULT, &[(&default_key_a, &long_value)]),
                 (
                     engine_traits::CF_WRITE,
-                    &[(&keys::data_key(b"a"), b"a"), (&keys::data_key(b"b"), &[])],
+                    &[(&write_key_a, &long_write), (&write_key_b, &delete_write)],
                 ),
             ],
         );
+
+        // Check legacy output on both sides of the short-value boundary.
+        for len in [
+            0,
+            128,
+            txn_types::SHORT_VALUE_MAX_LEN - 1,
+            txn_types::SHORT_VALUE_MAX_LEN,
+            txn_types::SHORT_VALUE_MAX_LEN + 1,
+            65536,
+        ] {
+            let key = Key::from_raw(b"boundary\0");
+            let value = vec![b'v'; len];
+            let mut writer = BackupWriter::new(
+                &format!("boundary-{len}"),
+                None,
+                0,
+                Limiter::new(f64::INFINITY),
+                144 * 1024 * 1024,
+                {
+                    let mut ci = CipherInfo::default();
+                    ci.set_cipher_type(encryptionpb::EncryptionMethod::Plaintext);
+                    ci
+                },
+            )
+            .unwrap();
+            writer
+                .write(
+                    vec![TxnEntry::Commit {
+                        key: key.clone(),
+                        start_ts: 128.into(),
+                        commit_ts: txn_types::TimeStamp::max(),
+                        value: value.clone(),
+                        old_value: OldValue::None,
+                    }]
+                    .into_iter(),
+                    true,
+                )
+                .unwrap();
+            let files = writer.save(&storage).await.unwrap();
+            let inline = len <= txn_types::SHORT_VALUE_MAX_LEN;
+            assert_eq!(files.len(), if inline { 1 } else { 2 });
+            assert_eq!(files.iter().map(|f| f.get_total_kvs()).sum::<u64>(), 1);
+            assert_eq!(
+                files.iter().map(|f| f.get_total_bytes()).sum::<u64>(),
+                (b"boundary\0".len() + len) as u64
+            );
+            assert_eq!(
+                files.iter().fold(0, |sum, f| sum ^ f.get_crc64xor()),
+                checksum_crc64_xor(0, crc64fast::Digest::new(), b"boundary\0", &value)
+            );
+
+            let write_key = keys::data_key(
+                key.clone()
+                    .append_ts(txn_types::TimeStamp::max())
+                    .as_encoded(),
+            );
+            let default_key = keys::data_key(key.append_ts(128.into()).as_encoded());
+            let write = Write::new(
+                if len == 0 {
+                    WriteType::Delete
+                } else {
+                    WriteType::Put
+                },
+                128.into(),
+                if inline { Some(value.clone()) } else { None },
+            )
+            .as_ref()
+            .to_bytes();
+            let write_path = temp.path().join(files.last().unwrap().get_name());
+            if inline {
+                check_sst(
+                    &[(CF_WRITE, &write_path)],
+                    &[(CF_WRITE, &[(&write_key, &write)])],
+                );
+            } else {
+                let default_path = temp.path().join(files[0].get_name());
+                check_sst(
+                    &[(CF_DEFAULT, &default_path), (CF_WRITE, &write_path)],
+                    &[
+                        (CF_DEFAULT, &[(&default_key, &value)]),
+                        (CF_WRITE, &[(&write_key, &write)]),
+                    ],
+                );
+            }
+        }
     }
 }
