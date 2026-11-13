@@ -1262,7 +1262,7 @@ mod tests {
         let backward_read = runtime.block_on(futures::FutureExt::catch_unwind(
             std::panic::AssertUnwindSafe(file.read_async(0, 4)),
         ));
-        assert!(backward_read.is_err());
+        backward_read.unwrap_err();
         assert_eq!(backward_reads.get(), before + 1);
     }
 
