@@ -545,7 +545,12 @@ Key usage points.
 It bridges storage requests to rfstore via Raft commands.
 
 ### Purpose
-- Convert Storage write and read calls into Raft commands.
+- Convert Storage write and read calls into Raft commands. MVCC modifications
+  carry an unversioned `Key` and a separate timestamp (`PutVersion` / `DeleteVersion`);
+  lock records use `PutLock` / `DeleteLock` with no CF argument. Generic fixture
+  KV writes live only on BTreeEngine. All point modifications reject timestamp
+  suffixes. Generic Raft requests own timestamp encoding/decoding; BTreeEngine
+  writes never infer versions from keys.
 - Provide async write and snapshot APIs for Storage.
 - Track write progress and provide proposed and committed events.
 
