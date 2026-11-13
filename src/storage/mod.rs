@@ -7120,10 +7120,11 @@ mod tests {
                 expect_ok_callback(tx, 0),
             )
             .unwrap();
-        // The transaction should be waiting for lock released so cb won't be called.
+        // Wait for the scheduler to reach the lock manager before checking the
+        // callback. A fixed delay does not guarantee progress on a busy runner.
+        let msg = msg_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The transaction should still be waiting for the lock to be released.
         rx.recv_timeout(Duration::from_millis(500)).unwrap_err();
-
-        let msg = msg_rx.try_recv().unwrap();
         // Check msg validation.
         match msg {
             Msg::WaitFor {
