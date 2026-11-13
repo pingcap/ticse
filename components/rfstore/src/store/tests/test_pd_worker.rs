@@ -26,12 +26,13 @@ use concurrency_manager::ConcurrencyManager;
 use futures::executor::block_on;
 use health_controller::HealthController;
 use kvproto::pdpb::RegionHeartbeatResponse;
-use pd_client::{Error, PdClient, PdFuture};
+use pd_client::{Error, PdClient, PdFuture, keyspace::init_keyspace_manager};
 use raftstore::store::SplitConfigManager;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::CollectorRegHandle;
 use security::GetSecurityManager;
 use tempfile::TempDir;
+use test_pd_client::TestPdClient;
 use tikv_util::{box_err, time::Instant};
 use tokio::sync::Mutex;
 use txn_types::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
@@ -92,6 +93,12 @@ impl TestPdRunnerSuite {
         rf_store_cfg: Config,
         enable_safe_point_v2: bool,
     ) -> TestPdRunnerSuite {
+        // GC metrics resolve keyspace names even without storage-size data.
+        init_keyspace_manager(
+            Arc::new(TestPdClient::new(1, false)),
+            &pd_client::Config::default(),
+        );
+
         let (peer_sender, _) = crate::raft_router_peer_channel(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
