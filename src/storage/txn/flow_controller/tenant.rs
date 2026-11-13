@@ -670,6 +670,9 @@ impl TenantStoreLimiter {
             started: Instant::now(),
             outcome: "cancelled",
         };
+        if region_ready > observation.started {
+            self.state.lock().policy.observe_region_wait(region_ready);
+        }
         let result = self
             .acquire_inner(keyspace, bytes, region_ready, deadline)
             .await;

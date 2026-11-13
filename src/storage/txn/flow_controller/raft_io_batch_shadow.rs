@@ -19,6 +19,7 @@ use prometheus::{
 };
 use rfengine::{RaftIoBatchObserver, RaftIoBatchWindow, RaftIoInFlightBatch};
 
+use super::raft_io_recovery::{Health, Recovery, RecoveryLoad};
 use crate::storage::config::{
     TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER, TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
 };
@@ -137,6 +138,7 @@ pub(super) struct Load {
     pub safety_rate: f64,
     /// Whether WAL reuse margin permits a performance-cap increase.
     pub recovery_allowed: bool,
+    pub recovery: RecoveryLoad,
     pub min_rate: f64,
 }
 
@@ -194,6 +196,7 @@ pub(super) struct Safety {
     /// Guard and rotation stalls are a poor sample of the healthy path.
     pub wal: bool,
     pub wal_epoch: Option<u32>,
+    pub wal_snapshot: Option<rfengine::WalPressureSnapshot>,
     pub learning_blocked: bool,
 }
 
@@ -379,11 +382,11 @@ struct LearningSparse {
 }
 
 struct Evidence {
-    seconds: u64,
     overloaded: bool,
     severe_batch: bool,
     moderate_batch: Option<bool>,
     healthy: bool,
+    recovery_health: Health,
     stalled_batch: Option<u64>,
 }
 
@@ -443,7 +446,7 @@ struct Decisions {
     min_anchor_rate_ratio: f64,
     other_rate_floor: f64,
     cap: f64,
-    probe_from: Option<f64>,
+    recovery: Recovery,
     next_change: u64,
     last_stalled_batch: Option<u64>,
     last_cut_factor: f64,
@@ -465,7 +468,7 @@ impl Default for Decisions {
             min_anchor_rate_ratio: TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
             other_rate_floor: 0.0,
             cap: f64::INFINITY,
-            probe_from: None,
+            recovery: Recovery::default(),
             next_change: 0,
             last_stalled_batch: None,
             last_cut_factor: 0.0,
@@ -486,6 +489,7 @@ impl Decisions {
     fn clear_streaks(&mut self) {
         self.bad = 0;
         self.healthy = 0;
+        self.recovery.clear_window();
         self.grant_history = None;
         self.moderate = Moderate::default();
     }
@@ -556,7 +560,7 @@ impl Decisions {
     // Count source seconds independently of the batch histogram. Sparse
     // foreground writes can establish spare capacity if the queue stays quiet.
     fn observe_idle(&mut self, second: u64, load: &Load, io_quiet: bool) -> bool {
-        let stable_cap = self.probe_from.unwrap_or(self.cap);
+        let stable_cap = self.recovery.probe_from().unwrap_or(self.cap);
         if !stable_cap.is_finite()
             || !io_quiet
             || load.queued
@@ -577,12 +581,38 @@ impl Decisions {
             bytes_left: 0.0,
         });
         self.cap = f64::INFINITY;
-        self.probe_from = None;
+        self.recovery.release();
         self.clear_streaks();
         true
     }
 
+    fn recover(&mut self, second: u64, load: &Load, health: Health) -> bool {
+        if self.recovery.observed(second) {
+            return false;
+        }
+        let next = self
+            .recovery
+            .observe(second, self.cap, load, health, self.next_change);
+        self.healthy = self.recovery.healthy_seconds();
+        self.recovery.record_decision();
+        if let Some(next) = next {
+            self.cap = next;
+            self.next_change = second + CUT_INTERVAL;
+            true
+        } else {
+            false
+        }
+    }
+
     fn evaluate(&mut self, second: u64, load: &Load, evidence: Evidence) -> &'static str {
+        self.recovery.observe_wal(second, load.recovery.wal);
+        if evidence.recovery_health == Health::Pressure
+            && let Some(previous) = self.recovery.rollback()
+        {
+            self.cap = previous;
+            self.next_change = second + ROLLBACK_DELAY;
+            return "would_rollback";
+        }
         let competition = self.competition(load);
         let cohort = competition.cohort();
         self.other_rate_floor = load.min_rate.max(competition.bypass_budget(load) / 0.9);
@@ -593,7 +623,7 @@ impl Decisions {
             && self.cap < load.safety_rate
             && competing
             && !evidence.healthy
-            && self.probe_from.is_none()
+            && self.recovery.probe_from().is_none()
         {
             self.moderate.observe(second, qualified && load.queued)
         } else {
@@ -622,17 +652,7 @@ impl Decisions {
             if second < self.next_change {
                 return "cooldown";
             }
-            if let Some(previous) = self.probe_from.take()
-                && previous < load.safety_rate
-            {
-                self.cap = previous;
-                self.next_change = second + ROLLBACK_DELAY;
-                self.last_stalled_batch = evidence.stalled_batch;
-                self.moderate = Moderate::default();
-                return "would_rollback";
-            }
             // A new attribution needs fresh grant history before making a cut.
-            // Rolling back a probe only restores the previous stable rate.
             if cohort != self.limited_cohort && self.grant_history_seconds() < INITIAL_GRANT_SECONDS
             {
                 return "awaiting_grant_history";
@@ -667,45 +687,20 @@ impl Decisions {
         }
 
         self.bad = 0;
-        if !evidence.healthy
-            || (self.cap.is_infinite() && !load.queued && load.demand <= load.min_rate)
-        {
-            self.healthy = 0;
-            return if evidence.overloaded {
-                "no_competition"
-            } else {
-                "neutral"
-            };
+        if self.recover(second, load, evidence.recovery_health) {
+            return "would_probe";
         }
-
-        let safety_binding = self.cap >= load.safety_rate;
-        if self.cap.is_finite() && safety_binding && load.queued {
-            self.healthy = 0;
-            return "safety_binding";
+        if self.recovery.reason == "wal_eligibility" {
+            "wal_recovery_blocked"
+        } else if evidence.overloaded {
+            "no_competition"
+        } else if load.safety_rate.is_finite() {
+            "safety_binding"
+        } else if evidence.healthy {
+            "healthy"
+        } else {
+            "neutral"
         }
-        if !load.queued && (safety_binding || load.demand < self.cap * REARM_RATE_RATIO) {
-            // A budget with spare capacity should not earn an upward probe.
-            self.healthy = 0;
-            return "healthy";
-        }
-        self.healthy = (self.healthy + evidence.seconds).min(HEALTHY_SECONDS);
-        if self.cap.is_infinite() || self.healthy < HEALTHY_SECONDS || second < self.next_change {
-            return "healthy";
-        }
-        self.probe_from = None;
-        self.moderate = Moderate::default();
-        // WAL margin gates only a probe that raises the effective budget.
-        // Idle release above is not a capacity probe and must remain possible.
-        if !load.recovery_allowed
-            && (self.cap * 1.05).min(load.safety_rate) > self.cap.min(load.safety_rate)
-        {
-            return "wal_recovery_blocked";
-        }
-        self.healthy = 0;
-        self.probe_from = Some(self.cap);
-        self.cap *= 1.05;
-        self.next_change = second + CUT_INTERVAL;
-        "would_probe"
     }
 }
 
@@ -723,6 +718,7 @@ pub(super) struct Shadow {
     high_jitter_multiplier: f64,
     sparse: Sparse,
     learning_sparse: LearningSparse,
+    recovery_windows: [RaftIoBatchWindow; MAX_SPARSE_WINDOWS as usize],
     decisions: Decisions,
 }
 
@@ -762,6 +758,7 @@ impl Shadow {
             high_jitter_multiplier: TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER,
             sparse: Sparse::default(),
             learning_sparse: LearningSparse::default(),
+            recovery_windows: [RaftIoBatchWindow::default(); MAX_SPARSE_WINDOWS as usize],
             decisions: Decisions::default(),
         }
     }
@@ -809,6 +806,7 @@ impl Shadow {
     /// Starts a fresh control episode while retaining the learned baseline.
     pub fn reset_decisions(&mut self) {
         self.decisions.reset();
+        self.recovery_windows.fill(RaftIoBatchWindow::default());
         self.sparse = Sparse::default();
         self.learning_sparse = LearningSparse::default();
         self.context.invalid = true;
@@ -868,6 +866,27 @@ impl Shadow {
             self.sparse = Sparse::default();
             self.learning_sparse = LearningSparse::default();
             self.decisions.reset();
+            self.recovery_windows.fill(RaftIoBatchWindow::default());
+            self.publish_decisions();
+        }
+
+        let wal_risk = self
+            .decisions
+            .recovery
+            .observe_wal(snapshot.second, safety.and_then(|s| s.wal_snapshot));
+        let stalled_probe = self.baseline.as_ref().is_some_and(|baseline| {
+            snapshot.inflight.as_ref().is_some_and(|batch| {
+                batch.ordinary && batch.age > baseline.high(self.high_jitter_multiplier) * 4
+            })
+        });
+        if (wal_risk || stalled_probe)
+            && let Some(previous) = self.decisions.recovery.rollback()
+        {
+            self.decisions.cap = previous;
+            self.decisions.next_change = snapshot.second + ROLLBACK_DELAY;
+            DECISIONS
+                .with_label_values(&["probe_safety_rollback"])
+                .inc();
             self.publish_decisions();
         }
 
@@ -956,6 +975,7 @@ impl Shadow {
     fn skip(&mut self, reason: &'static str) -> &'static str {
         self.sparse = Sparse::default();
         self.learning_sparse = LearningSparse::default();
+        self.recovery_windows.fill(RaftIoBatchWindow::default());
         self.decisions.clear_streaks();
         self.decisions.idle_seconds = 0;
         reason
@@ -1026,10 +1046,10 @@ impl Shadow {
         }
         let baseline = self.baseline.as_ref().expect("baseline ready above");
 
-        if self.decisions.released_cap.is_some() {
-            return "idle_released";
-        }
         let high = baseline.high(self.high_jitter_multiplier);
+        self.decisions
+            .recovery
+            .observe_wal(second, load.recovery.wal);
         let stalled = context
             .oldest
             .filter(|(_, age)| *age > high * 4)
@@ -1040,6 +1060,57 @@ impl Shadow {
         if self.decisions.observe_idle(second, &load, io_quiet) {
             self.sparse = Sparse::default();
             return "would_release";
+        }
+        self.recovery_windows.rotate_left(1);
+        self.recovery_windows[MAX_SPARSE_WINDOWS as usize - 1] = window;
+        let mut recovery_block = RaftIoBatchWindow::default();
+        for source in &self.recovery_windows {
+            recovery_block.merge(*source);
+        }
+        let recovered_p95 = (recovery_block.batches() >= MIN_BATCHES)
+            .then(|| recovery_block.p95())
+            .flatten();
+        let queue_pressure = window.busy_seconds() >= BUSY_FRACTION
+            && window.selected_queue_age > high * QUEUE_AGE_MULTIPLIER;
+        let recovery_health = if stalled.is_some()
+            || queue_pressure
+            || (recovered_p95.is_some_and(|p| p > high)
+                && (window.busy_seconds() >= BUSY_FRACTION || window.backlogged_batches != 0))
+        {
+            Health::Pressure
+        } else if recovered_p95.is_none()
+            || !selection_queue_quiet(&window)
+            || window.selected_queue_age > high * 4
+        {
+            Health::Unknown
+        } else if window.selected_queue_age > high * 2 {
+            Health::QueueAge
+        } else if recovered_p95.is_some_and(|p| p > baseline.low)
+            || window.p95().is_some_and(|p| p > baseline.low)
+        {
+            Health::Neutral
+        } else if window.busy_seconds() >= BUSY_FRACTION {
+            Health::Relaxed
+        } else {
+            Health::Strict
+        };
+        // A pressure window can revoke an unverified probe without waiting for
+        // a completed-batch quorum or re-attribution to the original offenders.
+        if recovery_health == Health::Pressure
+            && let Some(previous) = self.decisions.recovery.rollback()
+        {
+            self.decisions.cap = previous;
+            self.decisions.next_change = second + ROLLBACK_DELAY;
+            return "would_rollback";
+        }
+        if self.decisions.recover(second, &load, recovery_health) {
+            self.decisions.bad = 0;
+            return "would_probe";
+        }
+        if self.decisions.released_cap.is_some() {
+            // Released, nonbinding traffic can teach a reference, but only
+            // rearm_on_offer may reinstall the remembered cap before grant.
+            return "idle_released";
         }
         let competition = self.decisions.competition(&load);
         if self.sparse.seconds != 0 && self.sparse.competition != competition {
@@ -1082,7 +1153,6 @@ impl Shadow {
         let persist_overloaded =
             (busy || backed_up) && (stalled.is_some() || p95.is_some_and(|p| p > high));
         let evidence = Evidence {
-            seconds: window_seconds,
             overloaded: queue_overloaded || persist_overloaded,
             // A long in-flight age alone does not choose the faster cut.
             severe_batch: p95.is_some_and(|p| p >= high * 2),
@@ -1093,6 +1163,20 @@ impl Shadow {
                 && selection_queue_quiet(&window)
                 && stalled.is_none()
                 && p95.is_some_and(|p| p <= baseline.low),
+            recovery_health: if queue_overloaded || persist_overloaded || stalled.is_some() {
+                Health::Pressure
+            } else if !selection_queue_quiet(&window) || window.selected_queue_age > high * 4 {
+                Health::Unknown
+            } else if window.selected_queue_age > high * 2 || p95.is_some_and(|p| p > baseline.low)
+            {
+                Health::Neutral
+            } else if p95.is_none() {
+                Health::Unknown
+            } else if busy {
+                Health::Relaxed
+            } else {
+                Health::Strict
+            },
             stalled_batch: stalled,
         };
         let decision = self.decisions.evaluate(second, &load, evidence);
@@ -1111,6 +1195,13 @@ impl Shadow {
     }
 
     fn publish_decisions(&self) {
+        for (field, value) in self
+            .decisions
+            .recovery
+            .metrics(self.second.unwrap_or_default(), self.decisions.cap)
+        {
+            set(field, value);
+        }
         for (field, value) in [
             ("baseline_windows", self.learned_windows as f64),
             (
@@ -1231,28 +1322,38 @@ mod tests {
             bypass_budget: 5.0,
             safety_rate: f64::INFINITY,
             recovery_allowed: true,
+            recovery: RecoveryLoad {
+                io_enabled: true,
+                wal: Some(rfengine::WalPressureSnapshot {
+                    current_epoch_id: 2,
+                    compacted_epoch_id: 1,
+                    epoch_rotate_len: 4,
+                    wait_events: 0,
+                }),
+                ..RecoveryLoad::default()
+            },
             min_rate: 1.0,
         }
     }
 
     fn high(stalled_batch: Option<u64>) -> Evidence {
         Evidence {
-            seconds: 1,
             overloaded: true,
             severe_batch: false,
             moderate_batch: None,
             healthy: false,
+            recovery_health: Health::Pressure,
             stalled_batch,
         }
     }
 
     fn healthy() -> Evidence {
         Evidence {
-            seconds: 1,
             overloaded: false,
             severe_batch: false,
             moderate_batch: None,
             healthy: true,
+            recovery_health: Health::Strict,
             stalled_batch: None,
         }
     }
@@ -1594,20 +1695,18 @@ mod tests {
         let replacement = Cohort::Pair([2, 3]);
         let mut decisions = Decisions {
             cap: 94.5,
-            probe_from: Some(90.0),
+            recovery: {
+                let mut recovery = Recovery::default();
+                recovery.begin_probe(0, 90.0, false);
+                recovery
+            },
             anchor: Some(100.0),
             limited_cohort: Some(original),
             ..Decisions::default()
         };
         let load = multi_load(replacement);
-        for second in 1..BAD_WINDOWS {
-            assert_eq!(
-                decide(&mut decisions, second, &load, high(None)),
-                "high_evidence"
-            );
-        }
         assert_eq!(
-            decide(&mut decisions, BAD_WINDOWS, &load, high(None)),
+            decide(&mut decisions, 1, &load, high(None)),
             "would_rollback"
         );
         assert_eq!(decisions.cap, 90.0);
@@ -1621,7 +1720,7 @@ mod tests {
             ..Decisions::default()
         };
         let mut load = mixed_load();
-        load.safety_rate = 100.0;
+        load.safety_rate = f64::INFINITY;
         load.grant = 90.0;
         load.demand = 60.0;
         load.queued = true;
@@ -1634,13 +1733,11 @@ mod tests {
         );
         assert_eq!(decisions.cap, 94.5);
 
-        for second in HEALTHY_SECONDS + 1..HEALTHY_SECONDS + CUT_INTERVAL {
-            decisions.evaluate(second, &load, high(None));
-        }
         assert_eq!(
-            decisions.evaluate(HEALTHY_SECONDS + CUT_INTERVAL, &load, high(None)),
+            decisions.evaluate(HEALTHY_SECONDS + 1, &load, high(None)),
             "would_rollback"
         );
+        assert_eq!(decisions.next_change, HEALTHY_SECONDS + 1 + ROLLBACK_DELAY);
         assert_eq!(decisions.cap, 90.0);
     }
 
@@ -1785,12 +1882,12 @@ mod tests {
         assert_eq!(decisions.moderate.qualified(), 0);
 
         decisions.cap = 105.0;
-        decisions.probe_from = Some(100.0);
+        decisions.recovery.begin_probe(0, 100.0, false);
         for second in 7..=12 {
             assert_eq!(decisions.evaluate(second, &load, moderate(true)), "neutral");
         }
         assert_eq!(decisions.cap, 105.0);
-        assert_eq!(decisions.probe_from, Some(100.0));
+        assert_eq!(decisions.recovery.probe_from(), Some(100.0));
         assert_eq!(decisions.moderate.qualified(), 0);
     }
 
@@ -1835,7 +1932,10 @@ mod tests {
         assert_eq!(decisions.evaluate(1, &load, healthy()), "safety_binding");
         load.queued = false;
         for second in 2..=HEALTHY_SECONDS + 1 {
-            assert_eq!(decisions.evaluate(second, &load, healthy()), "healthy");
+            assert_eq!(
+                decisions.evaluate(second, &load, healthy()),
+                "safety_binding"
+            );
         }
         assert_eq!(decisions.cap, 90.0);
         assert_eq!(decisions.healthy, 0);
@@ -1855,6 +1955,7 @@ mod tests {
                 wal: false,
 
                 wal_epoch: Some(1),
+                wal_snapshot: None,
 
                 learning_blocked: false,
             }),
@@ -1879,6 +1980,7 @@ mod tests {
             memory: false,
             wal: false,
             wal_epoch: Some(1),
+            wal_snapshot: None,
             learning_blocked: false,
         };
         for safety in [
@@ -1888,6 +1990,7 @@ mod tests {
             },
             Safety {
                 wal_epoch: Some(2),
+                wal_snapshot: None,
                 ..before
             },
         ] {
@@ -1948,7 +2051,7 @@ mod tests {
     fn test_sparse_high_p95_still_releases_a_quiet_cap_and_rearms_on_offer() {
         let mut shadow = baseline_ready_shadow();
         shadow.decisions.cap = 1_000_000.0;
-        shadow.decisions.probe_from = Some(900_000.0);
+        shadow.decisions.recovery.begin_probe(0, 900_000.0, false);
         let mut load = mixed_load();
         load.demand = 1_000.0;
         load.recovery_allowed = false;
@@ -1975,7 +2078,7 @@ mod tests {
             Some(900_000.0)
         );
         assert_eq!(shadow.cap(), 900_000.0);
-        assert!(shadow.decisions.probe_from.is_none());
+        assert!(shadow.decisions.recovery.probe_from().is_none());
         assert!(shadow.context.invalid);
     }
 
@@ -2508,5 +2611,81 @@ mod tests {
             "would_cut"
         );
         assert_eq!(decisions.cap, 81.0);
+    }
+    #[test]
+    fn test_sparse_recovery_counts_source_seconds_and_requires_real_samples() {
+        for batches in [1, 16] {
+            let mut shadow = baseline_ready_shadow();
+            let mut load = mixed_load();
+            load.grant = 90.0;
+            load.queued = true;
+            let mut probes = 0;
+            for second in 1..=20 {
+                let result = shadow.evaluate(
+                    second,
+                    learning_window(batches, Duration::from_millis(1)),
+                    WindowContext::default(),
+                    load,
+                );
+                probes += usize::from(result == "would_probe");
+            }
+            assert_eq!(probes > 0, batches == 16);
+        }
+    }
+
+    #[test]
+    fn test_queue_neutral_window_cannot_earn_a_fast_probe() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.decisions.cap = f64::INFINITY;
+        let mut load = mixed_load();
+        load.grant = 100.0;
+        load.demand = 100.0;
+        for second in 1..=30 {
+            shadow.evaluate(
+                second,
+                learning_window(128, Duration::from_millis(1)),
+                WindowContext::default(),
+                load,
+            );
+        }
+        shadow.decisions.cap = 50.0;
+        load.grant = 50.0;
+        load.demand = 100.0;
+        let mut probe = None;
+        for second in 31..=40 {
+            let mut window = learning_window(128, Duration::from_millis(1));
+            if second == 34 {
+                window.selected_queue_age = shadow
+                    .baseline
+                    .as_ref()
+                    .unwrap()
+                    .high(shadow.high_jitter_multiplier)
+                    * 3;
+            }
+            if shadow.evaluate(second, window, WindowContext::default(), load) == "would_probe" {
+                probe = Some(shadow.cap());
+            }
+        }
+        assert_eq!(probe, Some(52.5));
+    }
+    #[test]
+    fn test_wait_event_rolls_back_probe_before_a_batch_window_completes() {
+        let mut shadow = Shadow::new(Arc::default());
+        let now = Instant::now();
+        let mut safety = Safety {
+            memory: false,
+            wal: false,
+            wal_epoch: Some(2),
+            learning_blocked: false,
+            wal_snapshot: mixed_load().recovery.wal,
+        };
+        shadow.sample(now, Some(safety), mixed_load);
+        shadow.decisions.cap = 105.0;
+        shadow.decisions.recovery.begin_probe(0, 100.0, false);
+        safety.wal_snapshot.as_mut().unwrap().wait_events = 1;
+        shadow.sample(now + POLL_INTERVAL, Some(safety), mixed_load);
+        assert_eq!(shadow.cap(), 100.0);
+        assert!(shadow.decisions.recovery.probe_from().is_none());
+        assert_eq!(shadow.decisions.next_change, ROLLBACK_DELAY);
     }
 }

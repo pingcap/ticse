@@ -166,14 +166,12 @@ arms. Those IO-only arms never installed an IO cap because the old WAL veto
 skipped physical pressure evaluation. These results justify retiring that
 actuator, not claiming the IO replacement has already passed validation.
 
-The policy retains one eligibility decision: after observing headroom at least
-three continuously for five seconds, a performance controller may probe a
-higher effective budget. Lower headroom resets that qualification. This rule
-does not calculate a rate, convert epochs to bytes, seed a cap from grants or
-lower an unlimited budget. It does not block the first IO cut, idle IO-cap
-release, or recovery from a memory emergency. Raft IO recovery consumes this
-eligibility result; an increase that remains hidden behind
-another tighter cap does not raise the effective budget.
+Normal probe eligibility requires headroom at least three continuously for
+five seconds. Lower headroom resets that qualification. Raft IO recovery also
+has the bounded, single-use headroom-two exception described below. Neither
+path calculates a rate from epochs, seeds a cap, or lowers an unlimited budget.
+These eligibility checks do not block the first IO cut, idle IO-cap release,
+or recovery from a memory emergency.
 
 Unhealthy WAL and rotation windows remain ineligible for healthy-baseline
 learning. A ready IO baseline can evaluate their physical batch latency;
@@ -277,10 +275,75 @@ remembered cap before grant and immediately triggers tenant classification.
 This check grants no admission credit. Any existing admission debt is kept,
 and memory protection continues to set its own ceiling.
 
-With returning demand, ten healthy IO seconds still qualify a 5% upward
-probe when the IO cap binds and the WAL margin permits a higher effective
-budget. Three new bad windows roll back the probe, with cuts spaced by at
-least five seconds and another probe held back for 20 seconds.
+With returning demand, recovery uses one unverified probe at a time. The
+contraction anchor/floor, default unlimited cap, burst accounting contract, ten-source-second observation
+period and memory budget are unchanged. The configured burst window remains
+**5 ms**.
+
+A separate `healthy_rate` is the high-water mark of non-overlapping ten-second
+healthy grant medians observed in the last five minutes. Collection requires
+normal WAL margin, no memory/Region wait evidence and no Store admission queue.
+The IO cap must be disabled/unlimited, or both offered and granted rates must
+stay below 90% of it. Bound grants never replace this reference. Low-demand
+blocks cannot refresh an older high value's timestamp. This is a previously
+served workload, not a capacity estimate; it never changes the contraction
+floor. A fingerprint of the active tenant roster and heavy offered-demand roles
+invalidates the reference when the workload changes. Active means recent local
+traffic or queued work, using the same traffic window as pressure attribution;
+it does not require external tenant metadata. Demand magnitudes alone are not
+hashed. Generation and mode/feedback resets discard recovery history.
+
+When the finite IO cap is actually enabled, demand/queued work persists, and
+grant reaches at least 90% of that cap in every source second of the validation
+window, recovery may probe upward. Below 80% of a valid reference, ten strictly
+healthy seconds permit 15%; otherwise the step is 5%. The larger step never
+uses relaxed high-busy or low-WAL-margin eligibility. It cannot cross the
+reference in one step, and no step bypasses memory protection. Missing or
+expired references explicitly select 5%, without a default numeric capacity.
+
+The small step accepts eight healthy seconds out of ten, including the last
+two; the other seconds may be neutral, never explicit pressure or missing
+observations. Busy alone need not veto this step if persist latency and queues
+remain healthy. Recovery uses a rolling ordinary histogram with at least 64
+batches in at most five source seconds. Insufficient samples do not prove
+health. Queue ages between two and four high thresholds are neutral; the
+measurement remains a per-second maximum, not a unit percentile.
+
+Normal WAL eligibility still requires headroom >=3 for five seconds. Headroom
+>=2 for ten seconds can instead permit one small probe when a real compacted
+epoch advance was observed within ten seconds. Each epoch advance can be used
+only once. High margin permits normal probes but never resurrects a consumed
+event. Static epochs neither prove stalled reclamation nor grant another ticket.
+The engine publishes sleep-start events from all its WAL writers. A new guard/
+unsafe-rotation wait, headroom <=1, a drop in headroom during the probe, or an
+aged in-flight ordinary batch revokes an unverified probe at the observation
+cadence, without waiting for cooldown.
+Confirmed IO pressure also rolls back the unverified step. Writer safety is
+unchanged; the event observer is not an engine-liveness guarantee.
+
+A probe retains its original rollback point until a fresh full window verifies
+both health and exercised grants. Lower demand, a binding memory budget or
+observed Region waits suspend validation rather than count as failure. A finite
+memory budget above the IO cap can validate a probe if actual grant follows;
+it still bounds the next step and cannot teach the healthy-rate reference. Upstream
+quota controls outside this Store are not individually observable; the local
+proof is demand plus actual grant, and no claim is made about detecting every
+external limiter. Region delay and ten seconds after its ready time cannot
+qualify recovery. Unverified probes expose their age and cannot be stacked.
+Demand exit can still release the cap using the existing idle path, remembering
+the pre-probe rate. Rollback holds subsequent probes for 20 seconds and permits
+only a small step until one small probe succeeds (or a fresh independent
+nonbinding reference is established); another fast probe still needs strict
+health and a valid reference. Health observation overlaps the five-second
+change cooldown; it is not an additional fifteen-second period.
+
+`tikv_tenant_store_limiter_raft_io_recovery_decisions_total{reason}` reports
+qualification/action reasons with no keyspace labels. Shadow-state fields
+include `healthy_rate_bytes_per_sec`, `healthy_rate_age_seconds`,
+`reference_supports_fast_probe`, `probe_unverified`, `probe_age_seconds`,
+`probe_from_bytes_per_sec`, `probe_step_ratio`, `recovery_small_after_rollback`
+and recovery success/rollback counts. Queue-age run starts/continuations denote
+source windows, never a claim that an individual unit was an outlier.
 
 ## Bounds, observability and limitations
 
@@ -300,9 +363,9 @@ capacity otherwise follows policy rate updates. `burst_window_updated` counts
 only actual online window changes, not initialization or same-value updates.
 Other Legacy policy gauges may still retain their last observed values.
 WAL fields expose source availability, current/compacted epochs, effective
-ring length and reuse headroom. `wal_recovery_blocked` reports only the shared
-performance-probe eligibility; it does not mean that grants or idle release
-are blocked. WAL action/rate gauges and `wal_protection` decisions are removed.
+ring length and reuse headroom. The policy field `wal_recovery_blocked` reports
+normal headroom-three eligibility, before the IO controller's single-use ticket
+exception. It does not mean grants or idle release are blocked. WAL action/rate gauges and `wal_protection` decisions are removed.
 `wal_learning_blocked` identifies an excluded cold-baseline window;
 `wal_recovery_blocked` in IO decisions identifies a denied upward probe.
 Raw engine diagnostics distinguish `raft_engine_wal_write_bytes_total` stages

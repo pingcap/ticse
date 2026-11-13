@@ -77,6 +77,9 @@ pub struct WalPressureSnapshot {
     pub compacted_epoch_id: u32,
     /// Effective WAL ring length used by the opened engine.
     pub epoch_rotate_len: usize,
+    /// Cumulative guard/unsafe-rotation sleep starts across this engine's
+    /// writers.
+    pub wait_events: u64,
 }
 
 impl WalPressureSnapshot {
@@ -84,6 +87,7 @@ impl WalPressureSnapshot {
         current_epoch: &AtomicU32,
         compacted_epoch: &AtomicU32,
         epoch_rotate_len: usize,
+        wait_events: &AtomicU64,
     ) -> Self {
         let compacted_epoch_id = compacted_epoch.load(Ordering::SeqCst);
         let current_epoch_id = current_epoch.load(Ordering::SeqCst);
@@ -91,6 +95,7 @@ impl WalPressureSnapshot {
             current_epoch_id,
             compacted_epoch_id,
             epoch_rotate_len,
+            wait_events: wait_events.load(Ordering::Relaxed),
         }
     }
 
@@ -124,6 +129,7 @@ pub struct WalPressureObserver {
     current_epoch_id: Arc<AtomicU32>,
     compacted_epoch: Arc<AtomicU32>,
     epoch_rotate_len: usize,
+    wait_events: Arc<AtomicU64>,
 }
 
 impl WalPressureObserver {
@@ -136,6 +142,7 @@ impl WalPressureObserver {
             &self.current_epoch_id,
             &self.compacted_epoch,
             self.epoch_rotate_len,
+            &self.wait_events,
         )
     }
 }
@@ -224,6 +231,7 @@ pub struct RfEngineCore {
 
     /// Tracks the epoch ID that has been compacted.
     pub(crate) compacted_epoch: Arc<AtomicU32>,
+    wal_wait_events: Arc<AtomicU64>,
 
     /// The number of WAL files whose raft entries can be kept in memory.
     /// Calculated from the rlog memory limit and the WAL file size.
@@ -312,13 +320,15 @@ impl RfEngineCore {
         let manifest = Manifest::open(dir, engine_id.clone())?;
         let (service_tx, service_rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
+        let wal_wait_events = Arc::new(AtomicU64::new(0));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
         let writer_type = if cfg.cli_mode {
             WriterType::CliMode
         } else {
             WriterType::Sync
         };
-        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
+        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type)
+            .with_wait_observer(wal_wait_events.clone());
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
@@ -328,7 +338,8 @@ impl RfEngineCore {
                 cfg,
                 compacted_epoch.clone(),
                 writer_type,
-            );
+            )
+            .with_wait_observer(wal_wait_events.clone());
             WalWriterExt::DoubleWriter(DoubleWriter::new(
                 writer,
                 secondary_writer,
@@ -356,6 +367,7 @@ impl RfEngineCore {
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
+            wal_wait_events: wal_wait_events.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             dfs_statistics: Arc::default(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
@@ -373,7 +385,8 @@ impl RfEngineCore {
             {
                 debug_assert!(en.is_async_wal_enabled());
                 let mut async_wal_writer =
-                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
+                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async)
+                        .with_wait_observer(wal_wait_events.clone());
                 async_wal_writer.open_file(async_epoch_id, async_offset)?;
                 Some(async_wal_writer)
             } else {
@@ -606,6 +619,7 @@ impl RfEngineCore {
             &self.current_epoch_id,
             &self.compacted_epoch,
             self.epoch_rotate_len,
+            &self.wal_wait_events,
         )
     }
 
@@ -617,6 +631,7 @@ impl RfEngineCore {
             current_epoch_id: self.current_epoch_id.clone(),
             compacted_epoch: self.compacted_epoch.clone(),
             epoch_rotate_len: self.epoch_rotate_len,
+            wait_events: self.wal_wait_events.clone(),
         }
     }
 
@@ -1536,6 +1551,10 @@ mod tests {
             assert_eq!(engine.pending_compaction_wals() as u32, pending);
             assert_eq!(observer.snapshot(), pressure);
         }
+
+        engine.wal_wait_events.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(observer.snapshot().wait_events, 1);
+        assert_eq!(engine.wal_pressure_snapshot().wait_events, 1);
 
         // An old compaction sample paired with much newer current progress
         // stays conservative instead of wrapping the legacy byte-sized API.

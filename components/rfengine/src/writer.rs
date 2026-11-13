@@ -11,7 +11,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -345,6 +345,7 @@ pub(crate) struct WalWriter {
     compression_threshold: usize,
     byte_counters: WalWriteByteCounters,
     phase_metrics: WalWritePhaseMetrics,
+    wait_events: Arc<AtomicU64>,
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
@@ -384,6 +385,7 @@ impl WalWriter {
             compression_threshold,
             byte_counters: WalWriteByteCounters::new(writer_type),
             phase_metrics: WalWritePhaseMetrics::new(writer_type),
+            wait_events: Arc::default(),
             file_off: 0,
             compacted_epoch,
             writer_type,
@@ -391,6 +393,13 @@ impl WalWriter {
             epoch_rotate_len,
             max_batch_size,
         }
+    }
+
+    /// All writers of an engine publish sleep starts before blocking. This
+    /// observation does not change guard or overwrite-safety decisions.
+    pub(crate) fn with_wait_observer(mut self, events: Arc<AtomicU64>) -> Self {
+        self.wait_events = events;
+        self
     }
 
     pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
@@ -486,6 +495,7 @@ impl WalWriter {
             let rotation_wait_started = Instant::now();
             while !self.safe_to_rotate() {
                 let throttle_once_duration = Duration::from_secs(1);
+                self.wait_events.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(throttle_once_duration);
                 throttle_sleep += throttle_once_duration;
                 warn!("epoch {} is not safe to rotate", self.epoch_id);
@@ -506,6 +516,7 @@ impl WalWriter {
         }
         if let Some(duration) = self.need_throttle() {
             RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
+            self.wait_events.fetch_add(1, Ordering::Relaxed);
             let guard_started = Instant::now();
             std::thread::sleep(duration);
             let guard_actual = guard_started.saturating_elapsed();
@@ -992,6 +1003,37 @@ mod tests {
         },
         writer::Version::V2,
     };
+
+    #[test]
+    fn test_wal_guard_publishes_wait_events_without_changing_throttle_decision() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, AtomicU64},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(512 * 1024);
+        cfg.epoch_rotate_len = 4;
+        cfg.write_throttle_duration = tikv_util::config::ReadableDuration::millis(1);
+        let compacted = Arc::new(AtomicU32::new(1));
+        let events = Arc::new(AtomicU64::new(0));
+        let mut writer = super::WalWriter::new(
+            dir.path(),
+            &cfg,
+            compacted.clone(),
+            super::WriterType::CliMode,
+        )
+        .with_wait_observer(events.clone());
+        writer.open_file(4, 0).unwrap();
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 1, 1, b"k", b"value");
+        writer.write_batch(&wb.into_vector(), false).unwrap();
+        assert_eq!(events.load(SeqCst), 1);
+        compacted.store(2, SeqCst);
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 1, 1, b"k", b"next-value");
+        writer.write_batch(&wb.into_vector(), false).unwrap();
+        assert_eq!(events.load(SeqCst), 1);
+    }
 
     #[test]
     fn test_wal_bytes_distinguish_compression_alignment_and_reused_eof() {

@@ -12,9 +12,12 @@ use std::{
 
 use rfengine::WalPressureSnapshot;
 
-use super::raft_io_batch_shadow::{
-    Cohort as RaftIoCohort, Load as RaftIoLoad, MultiAttribution as RaftIoMultiAttribution,
-    Safety as RaftIoSafety,
+use super::{
+    raft_io_batch_shadow::{
+        Cohort as RaftIoCohort, Load as RaftIoLoad, MultiAttribution as RaftIoMultiAttribution,
+        Safety as RaftIoSafety,
+    },
+    raft_io_recovery::RecoveryLoad,
 };
 
 const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
@@ -377,6 +380,7 @@ pub struct Policy {
     growth_healthy_since: Option<Instant>,
     growth_idle_since: Option<Instant>,
     wal_pressure: Option<WalPressureSnapshot>,
+    region_limited_until: Option<Instant>,
     wal_recovery_healthy_since: Option<Instant>,
     raft_io_rate_control_enabled: bool,
     raft_io_rate_limit: f64,
@@ -437,6 +441,7 @@ impl Policy {
             growth_healthy_since: None,
             growth_idle_since: None,
             wal_pressure: None,
+            region_limited_until: None,
             wal_recovery_healthy_since: None,
             raft_io_rate_control_enabled: false,
             raft_io_rate_limit: f64::INFINITY,
@@ -450,6 +455,16 @@ impl Policy {
             exits: 0,
             trial_failures: 0,
         }
+    }
+
+    /// Region waits precede the Store ledger. Exclude their duration and the
+    /// next full validation window from IO recovery evidence.
+    pub fn observe_region_wait(&mut self, ready: Instant) {
+        let until = ready + Duration::from_secs(10);
+        self.region_limited_until = Some(
+            self.region_limited_until
+                .map_or(until, |old| old.max(until)),
+        );
     }
 
     fn window_tick(&self, now: Instant) -> u64 {
@@ -829,6 +844,8 @@ impl Policy {
         let (mut active, mut grant, mut demand, mut dominant, mut other_load) =
             (0, 0.0, 0.0, 0.0, 0.0);
         let mut dominant_load = 0.0;
+        let mut workload = 0xcbf29ce484222325u64;
+        let mut max_offered: f64 = 0.0;
         let mut dominant_granting = None;
         let mut candidates = RaftIoCandidates::default();
         for (&keyspace, tenant) in &self.tenants {
@@ -839,6 +856,10 @@ impl Policy {
             if !current {
                 continue;
             }
+            max_offered = max_offered.max(rates.offered());
+            // Use the same recent-traffic/queued definition as attribution;
+            // grant rates never determine the recovery reference identity.
+            workload = (workload ^ u64::from(keyspace)).wrapping_mul(0x100000001b3);
             active += 1;
             demand += rates.offered();
             candidates.observe(RaftIoCandidate {
@@ -868,6 +889,19 @@ impl Policy {
             multi: candidates.attribution(grant, min_rate),
             bypass_budget: other_load,
             safety_rate: self.memory_rate,
+            recovery: RecoveryLoad {
+                io_enabled: self.raft_io_rate_control_enabled,
+                workload: candidates
+                    .largest
+                    .iter()
+                    .flatten()
+                    .filter(|writer| writer.demand >= max_offered * 0.5)
+                    .fold(workload, |signature, writer| {
+                        signature ^ u64::from(writer.keyspace).wrapping_mul(0x9e3779b97f4a7c15)
+                    }),
+                wal: self.wal_pressure,
+                upstream_limited: self.region_limited_until.is_some_and(|until| now < until),
+            },
             recovery_allowed: self.wal_recovery_allowed(),
             queued: self.has_pending(),
             min_rate,
@@ -886,6 +920,7 @@ impl Policy {
                 .wal_pressure
                 .is_some_and(|wal| wal.reuse_headroom() <= 1),
             wal_epoch: self.wal_pressure.map(|wal| wal.current_epoch_id),
+            wal_snapshot: self.wal_pressure,
             // Memory throttling cannot establish a healthy IO baseline.
             learning_blocked: self.memory_rate.is_finite(),
         }

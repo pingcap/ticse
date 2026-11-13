@@ -22,6 +22,7 @@ fn wal(current: u32, compacted: u32) -> WalPressureSnapshot {
         current_epoch_id: current,
         compacted_epoch_id: compacted,
         epoch_rotate_len: 4,
+        wait_events: 0,
     }
 }
 

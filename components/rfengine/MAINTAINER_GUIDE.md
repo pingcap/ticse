@@ -1034,7 +1034,13 @@ For live pressure sampling, `RfEngineCore::wal_pressure_snapshot` reads the
 published epochs and effective WAL ring length without taking the writer lock.
 It can lag an in-progress rotation or conservatively overstate backlog when
 epochs advance between its atomic loads. Its reuse headroom is an observation,
-not a substitute for the writer's overwrite safety checks.
+not a substitute for the writer's overwrite safety checks. `wait_events` is an
+engine-local cumulative counter incremented before every guard or unsafe-rotation
+sleep, shared by sync, secondary sync and async writers. It lets admission
+withdraw an unverified recovery probe without waiting for the sleep to finish;
+it does not change throttling, rotation or durability. Epochs and the event
+counter are independently sampled, so consumers must not infer an atomic writer
+state or liveness from this snapshot.
 Long-lived consumers should retain `wal_pressure_observer`, which shares only
 the epoch counters, rather than the engine. It does not retain engine resources
 and can return the last published values after shutdown without proving liveness.
