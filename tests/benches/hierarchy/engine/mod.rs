@@ -2,22 +2,21 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use criterion::{BatchSize, Bencher, Criterion, black_box};
-use kvproto::kvrpcpb::Context;
+use engine_traits::CF_DEFAULT;
 use test_util::KvGenerator;
-use tikv::storage::kv::{Engine, Snapshot};
+use tikv::storage::kv::{BTreeEngine, Engine, Snapshot};
 use txn_types::{Key, Value};
 
 use super::{BenchConfig, DEFAULT_ITERATIONS, DEFAULT_KV_GENERATOR_SEED, EngineFactory};
 
-fn bench_engine_put<E: Engine, F: EngineFactory<E>>(
+fn bench_engine_put<F: EngineFactory<BTreeEngine>>(
     bencher: &mut Bencher<'_>,
     config: &BenchConfig<F>,
 ) {
     let engine = config.engine_factory.build();
-    let ctx = Context::default();
     bencher.iter_batched(
         || {
-            let test_kvs: Vec<(Key, Value)> = KvGenerator::with_seed(
+            KvGenerator::with_seed(
                 config.key_length,
                 config.value_length,
                 DEFAULT_KV_GENERATOR_SEED,
@@ -25,19 +24,18 @@ fn bench_engine_put<E: Engine, F: EngineFactory<E>>(
             .generate(DEFAULT_ITERATIONS)
             .iter()
             .map(|(key, value)| (Key::from_raw(key), value.clone()))
-            .collect();
-            (test_kvs, &ctx)
+            .collect::<Vec<(Key, Value)>>()
         },
-        |(test_kvs, ctx)| {
+        |test_kvs| {
             for (key, value) in test_kvs {
-                black_box(engine.put(ctx, key, value)).unwrap();
+                engine.put_unversioned(CF_DEFAULT, black_box(key), black_box(value));
             }
         },
         BatchSize::SmallInput,
     );
 }
 
-fn bench_engine_snapshot<E: Engine, F: EngineFactory<E>>(
+fn bench_engine_snapshot<F: EngineFactory<BTreeEngine>>(
     bencher: &mut Bencher<'_>,
     config: &BenchConfig<F>,
 ) {
@@ -50,7 +48,7 @@ fn bench_engine_snapshot<E: Engine, F: EngineFactory<E>>(
 }
 
 // exclude snapshot
-fn bench_engine_get<E: Engine, F: EngineFactory<E>>(
+fn bench_engine_get<F: EngineFactory<BTreeEngine>>(
     bencher: &mut Bencher<'_>,
     config: &BenchConfig<F>,
 ) {
@@ -79,7 +77,7 @@ fn bench_engine_get<E: Engine, F: EngineFactory<E>>(
     );
 }
 
-pub fn bench_engine<E: Engine, F: EngineFactory<E>>(c: &mut Criterion, configs: &[BenchConfig<F>]) {
+pub fn bench_engine<F: EngineFactory<BTreeEngine>>(c: &mut Criterion, configs: &[BenchConfig<F>]) {
     let mut group = c.benchmark_group("engine");
     for config in configs {
         group.bench_with_input(
@@ -87,7 +85,13 @@ pub fn bench_engine<E: Engine, F: EngineFactory<E>>(c: &mut Criterion, configs: 
             config,
             bench_engine_get,
         );
-        group.bench_with_input(format!("put/{:?}", config), config, bench_engine_put);
+        // Fixture insertion bypasses Engine write dispatch; keep a separate
+        // series from the old generic put benchmark.
+        group.bench_with_input(
+            format!("fixture_put/{:?}", config),
+            config,
+            bench_engine_put,
+        );
         group.bench_with_input(
             format!("snapshot/{:?}", config),
             config,
