@@ -2762,20 +2762,11 @@ impl TikvConfig {
             .adjust_cpu_limited_worker_counts(cpu_cores_quota);
     }
 
-    pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
-        self.log.validate()?;
-        self.validate_impl(true)
-    }
-
-    /// Runs the same validation and normalization without updating live
+    /// Validates and normalizes the configuration without updating live
     /// metrics. Filesystem access is read-only; initialization remains the
     /// caller's job.
-    pub fn validate_for_reload(&mut self) -> Result<(), Box<dyn Error>> {
+    pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.log.validate()?;
-        self.validate_impl(false)
-    }
-
-    fn validate_impl(&mut self, publish_metrics: bool) -> Result<(), Box<dyn Error>> {
         self.readpool.validate()?;
         self.storage.validate()?;
         if self.readpool.unified.keyspace_fairness.enabled
@@ -2870,11 +2861,7 @@ impl TikvConfig {
         self.rocksdb.validate()?;
         self.raftdb.validate()?;
         self.rfengine.validate(&self.raft_store.raftdb_path)?;
-        if publish_metrics {
-            self.server.validate()?;
-        } else {
-            self.server.validate_without_metrics()?;
-        }
+        self.server.validate()?;
         self.pd.validate()?;
         self.coprocessor.validate()?;
         self.raft_store.validate(
@@ -3543,7 +3530,7 @@ pub fn check_critical_config_for_reload(config: &TikvConfig) -> Result<(), &'sta
     {
         previous.compatible_adjust();
         previous.adjust_cpu_limited_worker_counts();
-        let _ = previous.validate_for_reload();
+        let _ = previous.validate();
         config
             .check_critical_cfg_with(&previous)
             .map_err(|_| "persisted configuration is incompatible")?;
@@ -4035,7 +4022,7 @@ mod tests {
     #[test]
     fn test_reload_critical_config_is_fallible_and_preserves_old_validation_policy() {
         let (mut config, dir) = super::TikvConfig::with_tmp().unwrap();
-        config.validate_for_reload().unwrap();
+        config.validate().unwrap();
         let path = dir.path().join(super::LAST_CONFIG_FILE);
         std::fs::write(&path, "secret = [").unwrap();
         assert_eq!(

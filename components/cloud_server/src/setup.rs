@@ -439,7 +439,6 @@ pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
     if let Err(e) = normalize_and_validate_config(config) {
         fatal!("invalid configuration: {}", e);
     }
-    config.server.record_compression_metrics();
     // Initialize the global throttling level exactly once for the live server
     // config. Compatibility validation of `last_tikv.toml` must not mutate this
     // process-wide threshold.
@@ -450,6 +449,7 @@ pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
     if let Err(e) = check_critical_config(config) {
         fatal!("critical config check failed: {}", e);
     }
+    config.server.record_compression_metrics();
 
     if persist {
         if let Err(e) = persist_config(config) {
@@ -466,7 +466,7 @@ pub fn normalize_and_validate_config(
 ) -> Result<(), Box<dyn std::error::Error>> {
     config.compatible_adjust();
     config.adjust_cpu_limited_worker_counts();
-    config.validate_for_reload()
+    config.validate()
 }
 
 #[derive(Debug, PartialEq)]
@@ -698,6 +698,71 @@ mod tests {
         assert_eq!(memory_usage_throttling_level(), before);
         assert!(!dir.path().join("not-created").exists());
         assert!(!dir.path().join("last_tikv.toml").exists());
+    }
+
+    #[test]
+    fn test_startup_publishes_only_current_compression_metrics() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "setup::tests::test_startup_compression_metrics_child",
+                "--nocapture",
+            ])
+            .env("CSE_STARTUP_COMPRESSION_METRICS_TEST", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn test_startup_compression_metrics_child() {
+        use tikv::server::{
+            config::GrpcCompressionType,
+            metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT},
+        };
+
+        if std::env::var_os("CSE_STARTUP_COMPRESSION_METRICS_TEST").is_none() {
+            return;
+        }
+
+        // Isolate process-wide gauges from concurrent startup tests.
+        GRPC_COMPRESSION_TYPE_FOR_MSG.set(123);
+        GRPC_COMPRESSION_TYPE_FOR_RAFT.set(124);
+        let (mut previous, _dir) = TikvConfig::with_tmp().unwrap();
+        previous.server.grpc_compression_type = GrpcCompressionType::Deflate;
+        previous.server.raft_client_grpc_compression_type = GrpcCompressionType::Gzip;
+        normalize_and_validate_config(&mut previous).unwrap();
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_MSG.get(), 123);
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_RAFT.get(), 124);
+        persist_config(&previous).unwrap();
+
+        // A failure after server validation must not publish candidate settings.
+        let mut invalid = previous.clone();
+        invalid.memory_usage_limit = Some(ReadableSize(u64::MAX));
+        invalid.validate().unwrap_err();
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_MSG.get(), 123);
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_RAFT.get(), 124);
+
+        // Startup must publish the current settings, not last_tikv.toml's.
+        let mut current = previous.clone();
+        current.server.grpc_compression_type = GrpcCompressionType::Gzip;
+        current.server.raft_client_grpc_compression_type = GrpcCompressionType::None;
+        validate_and_persist_config(&mut current, false);
+        let expected_msg = current.server.grpc_compression_type as i64;
+        let expected_raft = current.server.raft_client_grpc_compression_type as i64;
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_MSG.get(), expected_msg);
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_RAFT.get(), expected_raft);
+
+        // Neither compatibility-check path may overwrite the active metrics.
+        check_critical_config(&current).unwrap();
+        tikv::config::check_critical_config_for_reload(&current).unwrap();
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_MSG.get(), expected_msg);
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_RAFT.get(), expected_raft);
     }
 
     lazy_static! {

@@ -317,8 +317,11 @@ Candidate resolution lives in `src/config_reload.rs`: reuse startup parsing,
 overrides, and validation, never `prepare` or `init_config` (which initialize and
 persist). Retain parsed CLI defaults, the pre-environment TLS settings, and the
 pre-validation memory throttling threshold alongside the validated config.
-Complete comparison (`tikv::config::reload`) must precede the partial online diff;
-only canonical field paths, never comparison values, are diagnostic output.
+Validation never publishes compression metrics; startup publishes the active
+settings after the persisted-config compatibility check, not while validating
+candidates or historical settings. Complete comparison (`tikv::config::reload`)
+must precede the partial online diff; only canonical field paths, never comparison
+values, are diagnostic output.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.

@@ -476,15 +476,8 @@ impl Config {
             .0
     }
 
-    /// Validates the configuration and returns an error if it is misconfigured.
+    /// Validates and normalizes the configuration without publishing metrics.
     pub fn validate(&mut self) -> Result<()> {
-        self.validate_without_metrics()?;
-        self.record_compression_metrics();
-        Ok(())
-    }
-
-    /// Validates a candidate without publishing process-wide metric values.
-    pub fn validate_without_metrics(&mut self) -> Result<()> {
         box_try!(config::check_addr(&self.addr));
         if !self.advertise_addr.is_empty() {
             box_try!(config::check_addr(&self.advertise_addr));
@@ -602,7 +595,8 @@ impl Config {
         Ok(())
     }
 
-    /// Publishes startup compression metrics after candidate validation.
+    /// Publishes compression metrics from the active configuration, never a
+    /// candidate or historical configuration.
     pub fn record_compression_metrics(&self) {
         GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type as i64);
         GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.raft_client_grpc_compression_type as i64);

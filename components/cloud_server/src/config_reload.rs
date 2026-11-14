@@ -305,7 +305,7 @@ mod tests {
         adjust_dfs_config(&mut cold);
         cold.compatible_adjust();
         cold.adjust_cpu_limited_worker_counts();
-        cold.validate_for_reload().unwrap();
+        cold.validate().unwrap();
         assert!(
             resolved
                 .changed_fields(&cold, &context.startup)
