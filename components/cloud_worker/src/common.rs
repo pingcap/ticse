@@ -24,6 +24,74 @@ use std::{
 
 use http::{Response, StatusCode, header};
 use hyper::Body;
+use tikv_util::memory::{MemoryLimiter, MemoryLimiterGuard};
+
+/// One monotonic upload charge, including endpoint attribution. Payload owners
+/// must drop before this reservation; never wait for quota with a partial
+/// build.
+pub(crate) struct UploadMemoryReservation {
+    // Fields drop in declaration order: attribution remains charged until the
+    // underlying quota has actually been released.
+    guard: MemoryLimiterGuard,
+    metric: UploadReservedBytes,
+    endpoint: &'static str,
+}
+
+struct UploadReservedBytes {
+    bytes: usize,
+    gauge: prometheus::IntGauge,
+}
+
+impl UploadMemoryReservation {
+    pub(crate) fn new(
+        limiter: &MemoryLimiter,
+        endpoint: &'static str,
+    ) -> Result<Self, Response<Body>> {
+        let guard = limiter
+            .acquire(0)
+            .map_err(|_| Self::reject(endpoint, "memory_receive"))?;
+        Ok(Self {
+            guard,
+            metric: UploadReservedBytes {
+                bytes: 0,
+                gauge: crate::metrics::UPLOAD_RESERVED_BYTES.with_label_values(&[endpoint]),
+            },
+            endpoint,
+        })
+    }
+
+    pub(crate) fn try_grow_to(
+        &mut self,
+        total: Option<usize>,
+        reason: &'static str,
+    ) -> Result<(), Response<Body>> {
+        let total = total
+            .filter(|&n| n <= i64::MAX as usize)
+            .ok_or_else(|| Self::reject(self.endpoint, reason))?;
+        if total <= self.metric.bytes {
+            return Ok(());
+        }
+        self.guard
+            .try_grow_to(total as u64)
+            .map_err(|_| Self::reject(self.endpoint, reason))?;
+        self.metric.gauge.add((total - self.metric.bytes) as i64);
+        self.metric.bytes = total;
+        Ok(())
+    }
+
+    pub(crate) fn reject(endpoint: &'static str, reason: &'static str) -> Response<Body> {
+        crate::metrics::UPLOAD_REJECTIONS_COUNTER_VEC
+            .with_label_values(&[endpoint, reason])
+            .inc();
+        make_response(StatusCode::SERVICE_UNAVAILABLE, reason)
+    }
+}
+
+impl Drop for UploadReservedBytes {
+    fn drop(&mut self) {
+        self.gauge.sub(self.bytes as i64);
+    }
+}
 
 pub(crate) fn get_param<T: FromStr>(
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,

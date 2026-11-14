@@ -1574,6 +1574,194 @@ impl TxnChunkBuilder {
         self.file_format_version >= TXN_FILE_FORMAT_V2
     }
 
+    fn memory_usage(&self) -> Result<usize> {
+        format::memory_sum(&[
+            self.data_buf.capacity(),
+            self.block.tmp_keys.memory_usage(),
+            self.block.tmp_vals.memory_usage(),
+            self.block.tmp_ops.capacity(),
+            self.block.tmp_pessimistic_actions.capacity(),
+            self.block_keys.memory_usage(),
+            self.block_offsets.capacity() * std::mem::size_of::<u32>(),
+            self.idx_buf.capacity(),
+            self.biggest_key.capacity(),
+            self.hash_idx_builder.key_hashes.capacity() * std::mem::size_of::<(u64, KeyAddr)>(),
+            self.check_constraint_blocks.data.capacity(),
+        ])
+    }
+
+    // Uncompressed block bound, deliberately ignoring prefix savings. Include
+    // offsets, key lengths, both op bytes, header, terminal offset and checksum.
+    fn block_encoded_bound(&self, key_len: usize, val_len: usize, entries: usize) -> Result<usize> {
+        format::memory_sum(&[
+            self.block.tmp_keys.size(),
+            self.block.tmp_vals.size(),
+            key_len,
+            val_len,
+            entries.checked_mul(8).ok_or(Error::FormatLimitExceeded)?,
+            14,
+        ])
+    }
+
+    fn flush_memory_growth(
+        &self,
+        block_size: usize,
+        first_key_len: usize,
+        last_key_len: usize,
+    ) -> Result<usize> {
+        format::memory_sum(&[
+            format::vec_growth(
+                &self.data_buf,
+                format::memory_sum(&[self.data_buf.len(), block_size])?,
+            )?,
+            self.block_keys.append_memory_growth(first_key_len)?,
+            format::vec_growth(
+                &self.block_offsets,
+                format::memory_sum(&[self.block_offsets.len(), 1])?,
+            )?,
+            format::vec_growth(&self.biggest_key, last_key_len)?,
+            format::vec_growth(
+                &self.check_constraint_blocks.data,
+                format::memory_sum(&[self.check_constraint_blocks.len(), 1])?,
+            )?,
+        ])
+    }
+
+    /// Conservative peak heap bytes for adding one entry, including retained
+    /// capacities and reallocation overlap. Constant-time in the entry count;
+    /// callers must also retain and charge their input. Check before mutation.
+    pub fn add_entry_memory_peak(&self, inner_key: InnerKey<'_>, val_len: usize) -> Result<usize> {
+        let key = inner_key.deref();
+        let key_len = key.len();
+        u16::try_from(self.block_offsets.len()).map_err(|_| Error::FormatLimitExceeded)?;
+        u16::try_from(self.block.length()).map_err(|_| Error::FormatLimitExceeded)?;
+        u16::try_from(key_len).map_err(|_| Error::FormatLimitExceeded)?;
+        let entries = format::memory_sum(&[self.block.length(), 1])?;
+        let hashes = format::memory_sum(&[self.hash_idx_builder.key_hashes.len(), 1])?;
+        let first_key_len = if self.block.length() == 0 {
+            key_len
+        } else {
+            self.block.tmp_keys.get_entry(0).len()
+        };
+        // Match add_entry's prefix and flush decision without scanning buffered
+        // entries. Otherwise a hypothetical flush would grow the charge on each
+        // row even when all buffers already cover the actual operation.
+        let common_prefix_len = if self.block.length() == 0 {
+            key_len
+        } else {
+            key_diff_idx(self.block.tmp_keys.get_entry(0), key)
+        };
+        let kv_size = format::memory_sum(&[
+            self.block.kv_size,
+            key_len,
+            val_len,
+            1 + usize::from(self.store_pessimistic_action()),
+        ])?;
+        let block_size = entries
+            .checked_mul(common_prefix_len)
+            .and_then(|prefix_bytes| kv_size.checked_sub(prefix_bytes))
+            .ok_or(Error::FormatLimitExceeded)?;
+        let flush_growth = if block_size >= self.target_block_size {
+            self.flush_memory_growth(
+                self.block_encoded_bound(key_len, val_len, entries)?,
+                first_key_len,
+                key_len,
+            )?
+        } else {
+            0
+        };
+        format::memory_sum(&[
+            self.memory_usage()?,
+            self.block.tmp_keys.append_memory_growth(key_len)?,
+            self.block.tmp_vals.append_memory_growth(val_len)?,
+            format::vec_growth(&self.block.tmp_ops, entries)?,
+            format::vec_growth(&self.block.tmp_pessimistic_actions, entries)?,
+            format::vec_growth(&self.hash_idx_builder.key_hashes, hashes)?,
+            flush_growth,
+        ])
+    }
+
+    /// Conservative peak heap bytes for finish into an empty output Vec.
+    /// Includes a pending block, index construction, stable-sort scratch, hash
+    /// serialization, properties/bitmap copies, and separate encrypted output.
+    /// Input memory is owned and charged separately by the caller.
+    pub fn finish_memory_peak(&self) -> Result<usize> {
+        let pending = usize::from(self.block.length() > 0);
+        let blocks = format::memory_sum(&[self.block_offsets.len(), pending])?;
+        let block_size = if pending > 0 {
+            self.block_encoded_bound(0, 0, self.block.length())?
+        } else {
+            0
+        };
+        let first_key_len = if pending > 0 {
+            self.block.tmp_keys.get_entry(0).len()
+        } else {
+            0
+        };
+        let last_key_len = if pending > 0 {
+            self.block.tmp_keys.get_last().len()
+        } else {
+            self.biggest_key.len()
+        };
+        let data_size = format::memory_sum(&[self.data_buf.len(), block_size])?;
+        let index_size = format::memory_sum(&[
+            self.idx_buf.len(),
+            self.block_keys.size(),
+            first_key_len,
+            last_key_len,
+            blocks.checked_mul(8).ok_or(Error::FormatLimitExceeded)?,
+            16,
+        ])?;
+        let entries = self.hash_idx_builder.key_hashes.len();
+        let buckets = (entries
+            .checked_next_power_of_two()
+            .ok_or(Error::FormatLimitExceeded)?
+            / 4)
+        .max(2);
+        let hash_size = format::memory_sum(&[
+            entries.checked_mul(12).ok_or(Error::FormatLimitExceeded)?,
+            buckets.checked_mul(4).ok_or(Error::FormatLimitExceeded)?,
+            12,
+        ])?;
+        // All fixed property names, framing, counts, encryption header, CRC.
+        let props_size = format::memory_sum(&[512, blocks])?;
+        let output_size = format::memory_sum(&[
+            data_size,
+            index_size,
+            hash_size,
+            props_size,
+            TXN_FILE_CHUNK_FOOTER_SIZE,
+            16,
+        ])?;
+        let flush_growth = if pending > 0 {
+            self.flush_memory_growth(block_size, first_key_len, last_key_len)?
+        } else {
+            0
+        };
+        format::memory_sum(&[
+            self.memory_usage()?,
+            flush_growth,
+            format::vec_growth(&self.idx_buf, index_size)?,
+            entries
+                .checked_mul(std::mem::size_of::<(u64, KeyAddr)>())
+                .ok_or(Error::FormatLimitExceeded)?,
+            hash_size,
+            props_size
+                .checked_mul(4)
+                .ok_or(Error::FormatLimitExceeded)?,
+            blocks, // marshall() bitmap clone
+            output_size
+                .checked_mul(2)
+                .ok_or(Error::FormatLimitExceeded)?,
+            // AES-CTR EVP context/workspace; one block is encrypted at a time.
+            if self.encryption_key.is_some() {
+                16 * 1024
+            } else {
+                0
+            },
+        ])
+    }
+
     /// Appends an entry with checked lengths and addresses. Final file offsets
     /// are checked by `finish`. Discard the builder on error.
     pub fn add_entry(
@@ -1813,7 +2001,11 @@ impl TxnChunkBuilder {
                     self.data_buf.len() as u32
                 };
                 let data = &self.data_buf[start as usize..end as usize];
+                #[cfg(test)]
+                tests::record_memory_peak();
                 encryption_key.encrypt(data, self.chunk_id, start, output);
+                #[cfg(test)]
+                tests::record_memory_peak();
             }
         } else {
             output.extend_from_slice(&self.data_buf);
@@ -2120,6 +2312,175 @@ impl BlockBitmap {
 
 #[cfg(test)]
 mod tests {
+    // Test-only phase measurement, not allocator interception. Each checkpoint
+    // charges all bytes allocated since the previous one before subtracting
+    // frees, so even allocations freed inside the phase contribute to its peak
+    // bound. Cipher calls are separate phases: their native EVP contexts are
+    // freed per block, not retained for the entire file.
+    #[derive(Clone, Copy)]
+    struct AllocationPeak {
+        allocated: tikv_jemalloc_ctl::thread::ThreadLocal<u64>,
+        deallocated: tikv_jemalloc_ctl::thread::ThreadLocal<u64>,
+        last_allocated: u64,
+        last_deallocated: u64,
+        live: u64,
+        peak: u64,
+    }
+
+    thread_local! {
+        static ALLOCATION_PEAK: std::cell::Cell<Option<AllocationPeak>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn start_memory_peak(retained: u64) {
+        let allocated = tikv_jemalloc_ctl::thread::allocatedp::read().unwrap();
+        let deallocated = tikv_jemalloc_ctl::thread::deallocatedp::read().unwrap();
+        ALLOCATION_PEAK.with(|state| {
+            state.set(Some(AllocationPeak {
+                allocated,
+                deallocated,
+                last_allocated: allocated.get(),
+                last_deallocated: deallocated.get(),
+                live: retained,
+                peak: retained,
+            }))
+        });
+    }
+
+    pub(super) fn record_memory_peak() {
+        ALLOCATION_PEAK.with(|state| {
+            if let Some(mut peak) = state.get() {
+                let allocated = peak.allocated.get();
+                let deallocated = peak.deallocated.get();
+                let before_frees = peak.live + allocated - peak.last_allocated;
+                peak.peak = peak.peak.max(before_frees);
+                peak.live = before_frees - (deallocated - peak.last_deallocated);
+                peak.last_allocated = allocated;
+                peak.last_deallocated = deallocated;
+                state.set(Some(peak));
+            }
+        });
+    }
+
+    fn take_memory_peak() -> u64 {
+        record_memory_peak();
+        ALLOCATION_PEAK.with(|state| state.take().unwrap().peak)
+    }
+
+    #[test]
+    fn test_txn_memory_sizing_covers_nonflushing_rows_without_growth() {
+        use super::*;
+
+        for version in [TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2] {
+            let mut builder = TxnChunkBuilder::new(1, usize::MAX, None, version);
+            builder
+                .add_entry(
+                    InnerKey::from_inner_buf(b"a"),
+                    OP_PUT,
+                    PessimisticAction::SkipCheck,
+                    b"",
+                )
+                .unwrap();
+            let retained = builder.memory_usage().unwrap();
+            let key = InnerKey::from_inner_buf(b"b");
+            assert_eq!(builder.add_entry_memory_peak(key, 0).unwrap(), retained);
+            builder
+                .add_entry(key, OP_PUT, PessimisticAction::SkipCheck, b"")
+                .unwrap();
+            assert_eq!(builder.memory_usage().unwrap(), retained);
+        }
+    }
+
+    #[test]
+    fn test_txn_memory_bounds_cover_measured_allocations() {
+        use super::*;
+
+        let allocated_bytes = tikv_jemalloc_ctl::thread::allocatedp::read().unwrap();
+        let deallocated_bytes = tikv_jemalloc_ctl::thread::deallocatedp::read().unwrap();
+        // Count every allocation within a phase before subtracting frees to
+        // bound transient peaks, including sort/index scratch and reallocation.
+        // Encryption checkpoints separate the short-lived cipher contexts.
+        // Measurement is independent of quota and intercepts no allocations.
+        for encrypted in [false, true] {
+            for version in [TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2] {
+                for (count, key_len, value_len, block_size) in [
+                    (4097, 8, 0, 65536),            // Tiny entries and vector growth.
+                    (2049, 4096, 1, 65536),         // Long common prefixes.
+                    (1, 8, 2 * 1024 * 1024, 65536), // Oversized block.
+                    (2049, 8, 17, 1),               // Block index and bitmap growth.
+                ] {
+                    let encryption_key = encrypted.then(crate::tests::generate_encryption_key);
+                    let mut key = vec![b'k'; key_len];
+                    let value = vec![b'v'; value_len];
+                    // A test thread can free harness-owned allocations made on
+                    // another thread, so its cumulative net may be negative.
+                    let initial_live =
+                        i128::from(allocated_bytes.get()) - i128::from(deallocated_bytes.get());
+                    let mut builder = TxnChunkBuilder::new(1, block_size, encryption_key, version);
+                    for i in 0..count as u32 {
+                        key[key_len - 4..].copy_from_slice(&i.to_be_bytes());
+                        let retained = builder.memory_usage().unwrap();
+                        let bound = builder
+                            .add_entry_memory_peak(InnerKey::from_inner_buf(&key), value.len())
+                            .unwrap();
+                        let before = allocated_bytes.get();
+                        builder
+                            .add_entry(
+                                InnerKey::from_inner_buf(&key),
+                                OP_INSERT,
+                                PessimisticAction::DoConstraintCheck,
+                                &value,
+                            )
+                            .unwrap();
+                        let allocated = (allocated_bytes.get() - before) as usize;
+                        assert!(
+                            retained + allocated <= bound,
+                            "add: retained={} allocated={} bound={}",
+                            retained,
+                            allocated,
+                            bound
+                        );
+                        assert!(builder.memory_usage().unwrap() <= bound);
+                    }
+                    let retained = builder.memory_usage().unwrap();
+                    let bound = builder.finish_memory_peak().unwrap();
+                    let mut output = vec![];
+                    let retained_allocations = u64::try_from(
+                        i128::from(allocated_bytes.get())
+                            - i128::from(deallocated_bytes.get())
+                            - initial_live,
+                    )
+                    .unwrap();
+                    start_memory_peak(retained_allocations);
+                    let before = allocated_bytes.get();
+                    builder.finish(&mut output).unwrap();
+                    let allocated = (allocated_bytes.get() - before) as usize;
+                    let measured_peak = take_memory_peak() as usize;
+                    assert!(
+                        allocated > 0,
+                        "allocator measurement must observe finalization"
+                    );
+                    assert!(
+                        measured_peak <= bound,
+                        "finish: retained={} measured_peak={} bound={} encrypted={} count={} key_len={} value_len={} block_size={}",
+                        retained,
+                        measured_peak,
+                        bound,
+                        encrypted,
+                        count,
+                        key_len,
+                        value_len,
+                        block_size
+                    );
+                    assert!(builder.memory_usage().unwrap() + output.capacity() <= bound);
+                }
+            }
+        }
+        let builder = TxnChunkBuilder::default();
+        builder
+            .add_entry_memory_peak(InnerKey::from_inner_buf(b"k"), usize::MAX)
+            .unwrap_err();
+    }
+
     #[test]
     fn test_txn_finish_uses_encoded_section_lengths() {
         use super::*;

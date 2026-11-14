@@ -5573,6 +5573,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tidb_query_common",
  "tidb_query_datatype",
+ "tikv-jemalloc-ctl",
  "tikv_alloc",
  "tikv_util",
  "tipb",

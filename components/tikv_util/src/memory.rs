@@ -278,6 +278,19 @@ pub struct MemoryLimiterGuard {
 }
 
 impl MemoryLimiterGuard {
+    /// Grow to a high-water byte charge without releasing existing admission.
+    /// Failure preserves the original charge. Already-covered operations do not
+    /// touch the shared counter, even if other work has charged above capacity.
+    pub fn try_grow_to(&mut self, total: u64) -> Result<(), u64> {
+        if total <= self.request {
+            return Ok(());
+        }
+        let mut additional = self.limiter.acquire(total - self.request)?;
+        self.request = total;
+        additional.request = 0;
+        Ok(())
+    }
+
     /// Transfer part of this reservation without releasing or reacquiring
     /// quota.
     pub fn split(&mut self, bytes: u64) -> Self {
@@ -492,6 +505,53 @@ mod tests {
             let _guard = limiter.acquire(0).unwrap();
             assert_eq!(limiter.used(), 0);
         }
+        assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_growth_is_monotonic_and_failure_atomic() {
+        let limiter = MemoryLimiter::new(100, None);
+        let mut guard = limiter.acquire(20).unwrap();
+        guard.try_grow_to(60).unwrap();
+        assert_eq!(limiter.used(), 60);
+        let other = limiter.acquire(40).unwrap();
+        assert_eq!(guard.try_grow_to(61), Err(1));
+        assert_eq!(limiter.used(), 100);
+        let forced = limiter.charge(1);
+        guard.try_grow_to(60).unwrap();
+        guard.try_grow_to(0).unwrap();
+        assert_eq!(limiter.used(), 101);
+        drop((forced, other));
+        guard.try_grow_to(100).unwrap();
+        assert_eq!(limiter.used(), 100);
+        drop(guard);
+        assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_concurrent_growth_never_exceeds_capacity() {
+        let limiter = MemoryLimiter::new(100, None);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let limiter = limiter.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut guard = limiter.acquire(1).unwrap();
+                    barrier.wait();
+                    let admitted = guard.try_grow_to(30).is_ok();
+                    barrier.wait();
+                    assert!(limiter.used() <= limiter.capacity());
+                    barrier.wait();
+                    admitted
+                })
+            })
+            .collect();
+        let admitted = threads
+            .into_iter()
+            .map(|thread| usize::from(thread.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(admitted, 3);
         assert_eq!(limiter.used(), 0);
     }
 

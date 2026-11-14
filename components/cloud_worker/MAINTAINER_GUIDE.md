@@ -907,9 +907,16 @@ Reasoning:
 - Txn uploads check entry lengths and u16 block/key addresses on insertion, then
   actual encoded section lengths and u32 file offsets during finalization.
   A format error aborts the upload without publishing a file. These limits are
-  independent of memory admission; upload payload memory is not charged to the
-  shared limiter.
-  Rejections are counted by endpoint and bounded
+  independent of memory admission.
+- Txn receive, per-entry build, and finish reserve shared memory before payload
+  allocations. Builder sizing includes retained capacities and transient peaks;
+  one monotonic reservation holds its high-water charge through DFS retries,
+  even after a disconnect. Body and builder drop at their last use. Failure
+  stops body consumption and returns `503`, without waiting for quota.
+  `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
+  `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
+  This accounts application payloads, not connection buffers or an RSS ceiling.
+- Rejections are counted by endpoint and bounded
   `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
   txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 

@@ -92,6 +92,13 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref UPLOAD_RESERVED_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_upload_reserved_bytes",
+        "High-water upload memory reservations held through DFS completion",
+        &["endpoint"]
+    )
+    .unwrap();
+
     pub static ref UPLOAD_REJECTIONS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_upload_rejections_total",
         "Rejected uploads by endpoint and bounded reason (no keyspace labels)",
