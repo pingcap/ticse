@@ -196,7 +196,7 @@ impl ReloadContext {
         let before = config.clone();
         self.command_line.apply(&mut config);
         override_stages.push((before, config.clone(), OverrideSource::CommandLine));
-        config.logger_compatible_adjust_for_reload();
+        config.logger_compatible_adjust();
         let startup = StartupEffectiveSettings::new(&config, &config.security);
 
         let before = config.clone();
@@ -573,13 +573,16 @@ mod tests {
             diagnostics
                 .contains("storage.max-ts.action-on-invalid-update is set to an invalid value")
         );
+        // Reload retains startup compatibility warnings, including log paths.
+        assert!(
+            diagnostics.contains("override log.file.filename with log-file, \"private-log-file\"")
+        );
         for secret in [
             "environment-secret",
             "environment-cipher",
             "file-secret",
             "file-cipher",
             "secret-invalid-value",
-            "private-log-file",
         ] {
             assert!(!diagnostics.contains(secret));
         }

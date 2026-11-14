@@ -3068,19 +3068,6 @@ impl TikvConfig {
     // As the init of `logger` is very early, this adjust needs to be separated and
     // called immediately after parsing the command line.
     pub fn logger_compatible_adjust(&mut self) {
-        self.adjust_logger_compatibility(true);
-    }
-
-    /// Applies startup logging precedence without emitting file-supplied
-    /// values.
-    pub fn logger_compatible_adjust_for_reload(&mut self) {
-        self.adjust_logger_compatibility(false);
-    }
-
-    fn adjust_logger_compatibility(&mut self, diagnostics: bool) {
-        macro_rules! eprintln {
-            ($($args:tt)*) => { if diagnostics { std::eprintln!($($args)*); } };
-        }
         let default_tikv_cfg = TikvConfig::default();
         let default_log_cfg = LogConfig::default();
         if self.log_level != default_tikv_cfg.log_level {
