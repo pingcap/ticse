@@ -664,7 +664,7 @@ dependencies = [
  "chrono",
  "cloud",
  "fail 0.5.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-util",
  "grpcio",
  "http 0.2.9",
@@ -1256,7 +1256,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cloud",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-util",
  "kvproto",
  "oauth2",
@@ -1278,7 +1278,7 @@ dependencies = [
  "base64 0.21.7",
  "bytes",
  "dyn-clone",
- "futures 0.3.28",
+ "futures 0.3.32",
  "getrandom 0.2.16",
  "http-types",
  "log",
@@ -1306,7 +1306,7 @@ dependencies = [
  "async-lock",
  "async-trait",
  "azure_core",
- "futures 0.3.28",
+ "futures 0.3.32",
  "log",
  "oauth2",
  "pin-project",
@@ -1347,7 +1347,7 @@ dependencies = [
  "azure_storage",
  "azure_svc_blobstorage",
  "bytes",
- "futures 0.3.28",
+ "futures 0.3.32",
  "log",
  "serde",
  "serde_derive",
@@ -1365,7 +1365,7 @@ checksum = "76051e5bb67cea1055abe5e530a0878feac7e0ab4cbbcb4a6adc953a58993389"
 dependencies = [
  "azure_core",
  "bytes",
- "futures 0.3.28",
+ "futures 0.3.32",
  "log",
  "once_cell",
  "serde",
@@ -1415,7 +1415,7 @@ dependencies = [
  "external_storage",
  "external_storage_export",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-util",
  "grpcio",
  "hex 0.4.3",
@@ -1832,7 +1832,7 @@ dependencies = [
  "crossbeam",
  "engine_traits",
  "fail 0.5.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "getset",
  "grpcio",
  "keys",
@@ -1947,7 +1947,7 @@ dependencies = [
  "bytes",
  "cloud_encryption",
  "farmhash",
- "futures 0.3.28",
+ "futures 0.3.32",
  "hex 0.4.3",
  "kvengine",
  "kvproto",
@@ -2243,7 +2243,7 @@ dependencies = [
  "file_system",
  "flate2",
  "fs2",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-timer",
  "grpcio",
  "grpcio-health",
@@ -2346,7 +2346,7 @@ dependencies = [
  "file_system",
  "flate2",
  "fs2",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "hex 0.4.3",
  "http 0.2.9",
@@ -2457,7 +2457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.48.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2468,7 +2468,7 @@ dependencies = [
  "crossbeam",
  "crossbeam-skiplist",
  "fail 0.5.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "kvproto",
  "lazy_static",
  "mockall",
@@ -2859,7 +2859,7 @@ dependencies = [
  "colored",
  "encryption_conf_change",
  "engine_traits",
- "futures 0.3.28",
+ "futures 0.3.32",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper 0.14.26",
@@ -3407,7 +3407,7 @@ dependencies = [
  "error_code",
  "fail 0.5.0",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-util",
  "hex 0.4.3",
  "kvproto",
@@ -3676,7 +3676,7 @@ dependencies = [
  "fail 0.5.0",
  "ffi-support",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-executor",
  "futures-io",
  "futures-util",
@@ -3716,7 +3716,7 @@ dependencies = [
  "external_storage",
  "ffi-support",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-executor",
  "futures-io",
  "futures-util",
@@ -4044,9 +4044,9 @@ checksum = "3a471a38ef8ed83cd6e40aa59c1ffe17db6855c18e3604d9c4ed8c08ebc28678"
 
 [[package]]
 name = "futures"
-version = "0.3.28"
+version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23342abe12aba583913b2e62f22225ff9c950774065e4bfb61a19cd9770fec40"
+checksum = "8b147ee9d1f6d097cef9ce628cd2ee62288d963e16fb287bd9286455b241382d"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -5386,7 +5386,7 @@ dependencies = [
  "bytes",
  "chrono",
  "either",
- "futures 0.3.28",
+ "futures 0.3.32",
  "home",
  "http 0.2.9",
  "http-body 0.4.5",
@@ -5454,7 +5454,7 @@ dependencies = [
  "async-trait",
  "backoff",
  "derivative",
- "futures 0.3.28",
+ "futures 0.3.32",
  "hashbrown 0.14.5",
  "json-patch",
  "k8s-openapi",
@@ -5516,7 +5516,7 @@ dependencies = [
  "filetime",
  "fs2",
  "fslock",
- "futures 0.3.28",
+ "futures 0.3.32",
  "gcp",
  "hex 0.4.3",
  "http 0.2.9",
@@ -5603,7 +5603,7 @@ version = "0.0.2"
 source = "git+https://github.com/pingcap/kvproto.git?rev=d80b6c5e7821b55f78092caead501ab0f00102da#d80b6c5e7821b55f78092caead501ab0f00102da"
 dependencies = [
  "bytes",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "protobuf 2.8.0",
  "protobuf-build",
@@ -5956,7 +5956,7 @@ dependencies = [
  "cloud_encryption",
  "dashmap 5.5.3",
  "encryption",
- "futures 0.3.28",
+ "futures 0.3.32",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper 0.14.26",
@@ -6453,7 +6453,7 @@ dependencies = [
  "etcd-client",
  "fail 0.5.0",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "hex 0.4.3",
  "http 0.2.9",
@@ -6844,15 +6844,14 @@ checksum = "624a8340c38c1b80fd549087862da4ba43e08858af025b236e509b6649fc13d5"
 
 [[package]]
 name = "openssl"
-version = "0.10.72"
+version = "0.10.82"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fedfea7d58a1f73118430a55da6a286e7b044961736ce96a16a17068ea25e5da"
+checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
 dependencies = [
  "bitflags 2.13.0",
  "cfg-if 1.0.0",
  "foreign-types",
  "libc",
- "once_cell",
  "openssl-macros",
  "openssl-sys",
 ]
@@ -6885,9 +6884,9 @@ dependencies = [
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.107"
+version = "0.9.118"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8288979acd84749c744a9014b4382d42b8f7b2592847b5afb2ed29e5d16ede07"
+checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
 dependencies = [
  "cc",
  "libc",
@@ -7042,7 +7041,7 @@ dependencies = [
  "dashmap 5.5.3",
  "error_code",
  "fail 0.5.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "hex 0.4.3",
  "http 0.2.9",
@@ -7902,7 +7901,7 @@ dependencies = [
  "fail 0.5.0",
  "file_system",
  "fs2",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-util",
  "getset",
  "grpcio-health",
@@ -8224,7 +8223,7 @@ dependencies = [
  "collections",
  "dashmap 5.5.3",
  "engine_traits",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "grpcio-health",
  "http 0.2.9",
@@ -8323,7 +8322,7 @@ dependencies = [
  "concurrency_manager",
  "engine_traits",
  "fail 0.5.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "kvproto",
  "lazy_static",
@@ -8393,7 +8392,7 @@ version = "0.0.1"
 dependencies = [
  "collections",
  "crossbeam",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "kvproto",
  "lazy_static",
@@ -8439,7 +8438,7 @@ dependencies = [
  "fail 0.5.0",
  "file_system",
  "fslock",
- "futures 0.3.28",
+ "futures 0.3.32",
  "kvengine",
  "kvproto",
  "lazy_static",
@@ -8512,7 +8511,7 @@ dependencies = [
  "fail 0.5.0",
  "file_system",
  "fs2",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-util",
  "grpcio",
  "health_controller",
@@ -8632,7 +8631,7 @@ version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97eeab2f3c0a199bc4be135c36c924b6590b88c377d416494288c14f2db30199"
 dependencies = [
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-timer",
  "rstest_macros",
  "rustc_version 0.4.0",
@@ -8664,7 +8663,7 @@ dependencies = [
  "base64 0.13.0",
  "bytes",
  "crc32fast",
- "futures 0.3.28",
+ "futures 0.3.32",
  "http 0.2.9",
  "http 1.4.0",
  "http-body-util",
@@ -8691,7 +8690,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dirs-next",
- "futures 0.3.28",
+ "futures 0.3.32",
  "http-body-util",
  "hyper 0.14.26",
  "hyper 1.10.1",
@@ -8710,7 +8709,7 @@ source = "git+https://github.com/tikv/rusoto?branch=cse#b114f3b2fb4f022e0906d621
 dependencies = [
  "async-trait",
  "chrono",
- "futures 0.3.28",
+ "futures 0.3.32",
  "http 0.2.9",
  "rusoto_core",
  "serde",
@@ -8724,7 +8723,7 @@ source = "git+https://github.com/tikv/rusoto?branch=cse#b114f3b2fb4f022e0906d621
 dependencies = [
  "async-trait",
  "bytes",
- "futures 0.3.28",
+ "futures 0.3.32",
  "rusoto_core",
  "xml-rs",
 ]
@@ -8738,7 +8737,7 @@ dependencies = [
  "bytes",
  "chrono",
  "digest 0.9.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "hex 0.4.3",
  "hmac 0.10.1",
  "http 0.2.9",
@@ -8971,7 +8970,7 @@ dependencies = [
  "base64 0.13.0",
  "bytes",
  "chrono",
- "futures 0.3.28",
+ "futures 0.3.32",
  "kvenginepb",
  "log_wrappers",
  "serde",
@@ -9885,7 +9884,7 @@ dependencies = [
  "external_storage_export",
  "fail 0.5.0",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-util",
  "grpcio",
  "keys",
@@ -10132,6 +10131,17 @@ name = "syn"
 version = "2.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17b6f705963418cdb9927482fa304bc562ece2fdd4f616084c50b7023b435a40"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10483,7 +10493,7 @@ dependencies = [
  "fail 0.5.0",
  "file_system",
  "filetime",
- "futures 0.3.28",
+ "futures 0.3.32",
  "glob",
  "grpcio",
  "health_controller",
@@ -10547,7 +10557,7 @@ dependencies = [
  "api_version",
  "collections",
  "concurrency_manager",
- "futures 0.3.28",
+ "futures 0.3.32",
  "kvproto",
  "protobuf 2.8.0",
  "resource_metering",
@@ -10568,7 +10578,7 @@ version = "0.0.1"
 dependencies = [
  "collections",
  "fail 0.5.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "kvproto",
  "pd_client",
@@ -10587,7 +10597,7 @@ dependencies = [
  "cloud_encryption",
  "collections",
  "fail 0.5.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "hex 0.4.3",
  "http 0.2.9",
@@ -10624,7 +10634,7 @@ dependencies = [
  "engine_traits",
  "fail 0.5.0",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "grpcio-health",
  "keys",
@@ -10679,7 +10689,7 @@ dependencies = [
  "encryption",
  "engine_traits",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "glob",
  "grpcio",
  "health_controller",
@@ -10752,7 +10762,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "collections",
- "futures 0.3.28",
+ "futures 0.3.32",
  "kvproto",
  "pd_client",
  "raftstore",
@@ -10822,7 +10832,7 @@ dependencies = [
  "external_storage_export",
  "fail 0.5.0",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "grpcio-health",
  "health_controller",
@@ -11007,7 +11017,7 @@ dependencies = [
  "byteorder",
  "derive_more",
  "error_code",
- "futures 0.3.28",
+ "futures 0.3.32",
  "kvproto",
  "lazy_static",
  "log_wrappers",
@@ -11080,7 +11090,7 @@ dependencies = [
  "codec",
  "collections",
  "fail 0.5.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "itertools 0.10.5",
  "kvengine",
  "kvproto",
@@ -11175,7 +11185,7 @@ dependencies = [
  "farmhash",
  "file_system",
  "flate2",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-executor",
  "futures-timer",
  "futures-util",
@@ -11305,7 +11315,7 @@ dependencies = [
  "derive-new",
  "either",
  "fail 0.4.0",
- "futures 0.3.28",
+ "futures 0.3.32",
  "lazy_static",
  "log",
  "pin-project",
@@ -11418,7 +11428,7 @@ dependencies = [
  "error_code",
  "fail 0.5.0",
  "file_system",
- "futures 0.3.28",
+ "futures 0.3.32",
  "into_other",
  "keys",
  "kvengine",
@@ -11464,7 +11474,7 @@ dependencies = [
  "error_code",
  "fail 0.5.0",
  "fs2",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-util",
  "gag",
  "grpcio",
@@ -11637,7 +11647,7 @@ name = "tipb"
 version = "0.0.1"
 source = "git+https://github.com/pingcap/tipb.git#59b678398b175538bba2599a1aefd3b4ecb1fd3d"
 dependencies = [
- "futures 0.3.28",
+ "futures 0.3.32",
  "grpcio",
  "protobuf 2.8.0",
  "protobuf-build",
@@ -11655,20 +11665,19 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.43.1"
+version = "1.51.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "492a604e2fd7f814268a378409e6c92b5525d747d10db9a229723f55a417958c"
+checksum = "a13e32eacd0222f9658be2ccbd83b718bfd9bfb0d54b5921913c184cb86124a5"
 dependencies = [
- "backtrace",
  "bytes",
  "libc",
  "mio 1.2.1",
  "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "tokio-macros",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11693,13 +11702,13 @@ dependencies = [
 
 [[package]]
 name = "tokio-macros"
-version = "2.5.0"
+version = "2.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e06d43f1345a3bcd39f6a56dbb7dcab2ba47e68e8ac134855e7e2bdbaf8cab8"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.104",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -11730,7 +11739,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac1bec5c0a4aa71e3459802c7a12e8912c2091ce2151004f9ce95cc5d1c6124e"
 dependencies = [
- "futures 0.3.28",
+ "futures 0.3.32",
  "openssl",
  "pin-project",
  "tokio",
@@ -12150,7 +12159,7 @@ version = "1.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
 dependencies = [
- "cfg-if 1.0.0",
+ "cfg-if 0.1.10",
  "rand 0.8.5",
  "static_assertions",
 ]
@@ -12857,7 +12866,7 @@ dependencies = [
  "either",
  "event-listener 5.4.1",
  "flate2",
- "futures 0.3.28",
+ "futures 0.3.32",
  "futures-channel",
  "futures-core",
  "futures-executor",
