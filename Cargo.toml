@@ -494,6 +494,7 @@ azure_storage = { version = "0.18", features = [
     "enable_reqwest",
     "hmac_openssl",
 ], default-features = false }
+azure_storage_blob = { version = "1.1", default-features = false, features = ["tokio"] }
 azure_storage_blobs = { version = "0.18", features = [
     "enable_reqwest",
     "hmac_openssl",
