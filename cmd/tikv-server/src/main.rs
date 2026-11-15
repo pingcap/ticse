@@ -234,7 +234,7 @@ fn main() {
         process::exit(0);
     }
 
-    let mut tikv = TikvServer::new_with_overrides(config, overrides);
+    let mut tikv = TikvServer::new(config, overrides);
     tikv.run();
     signal_handler::wait_for_signal();
     tikv.stop();

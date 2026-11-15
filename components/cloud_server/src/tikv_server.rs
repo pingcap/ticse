@@ -115,6 +115,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    config_reload,
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -177,7 +178,7 @@ pub struct CdcCreationContext<'a> {
 /// A complete TiKV server.
 pub struct TikvServer {
     config: TikvConfig,
-    reload_context: Arc<crate::config_reload::ReloadContext>,
+    reload_context: Arc<config_reload::ReloadContext>,
     cfg_controller: Option<ConfigController>,
     security_mgr: Arc<SecurityManager>,
     pd_client: Arc<dyn PdClient>,
@@ -230,18 +231,14 @@ impl TikvServer {
 }
 
 impl TikvServer {
-    pub fn new(config: TikvConfig) -> TikvServer {
-        Self::new_with_overrides(config, crate::setup::CommandLineOverrides::default())
-    }
-
     /// Starts with already-applied CLI overrides, retaining them for candidate
     /// resolution. Programmatic callers need not parse process arguments.
-    pub fn new_with_overrides(
+    pub fn new(
         mut config: TikvConfig,
         overrides: crate::setup::CommandLineOverrides,
     ) -> TikvServer {
         let (security_mgr, env, pd, dfs) = Self::prepare(&mut config);
-        Self::setup_with_overrides(config, security_mgr, env, pd, dfs, overrides)
+        Self::setup(config, security_mgr, env, pd, dfs, overrides)
     }
 
     #[allow(clippy::type_complexity)]
@@ -299,18 +296,15 @@ impl TikvServer {
         let pd_client =
             TikvServer::connect_to_pd_cluster(config, env.clone(), Arc::clone(&security_mgr));
 
-        crate::config_reload::apply_environment_overrides(config);
-        let builtin = crate::config_reload::uses_builtin_dfs(config);
-        crate::config_reload::adjust_dfs_config(config);
-        if builtin {
-            info!("disable IA because builtin DFS is used");
-        }
+        config_reload::apply_environment_overrides(config);
+        let builtin = config_reload::adjust_dfs_config(config);
 
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn Dfs> = match dfs_conf.backend.to_ascii_lowercase().as_str() {
             "azure" => kvengine::dfs::new_dfs_from_config(dfs_conf.clone()),
             _ => {
                 if builtin {
+                    info!("using builtin DFS with IA disabled");
                     let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
                     Arc::new(builtin_dfs)
                 } else if dfs_conf.s3_endpoint == "memory" {
@@ -324,24 +318,9 @@ impl TikvServer {
         (security_mgr, env, pd_client, dfs)
     }
 
+    /// Constructs the server with prepared dependencies, retaining
+    /// already-applied CLI overrides for candidate resolution.
     pub fn setup(
-        config: TikvConfig,
-        security_mgr: Arc<SecurityManager>,
-        env: Arc<Environment>,
-        pd_client: Arc<dyn PdClient>,
-        dfs: Arc<dyn Dfs>,
-    ) -> TikvServer {
-        Self::setup_with_overrides(
-            config,
-            security_mgr,
-            env,
-            pd_client,
-            dfs,
-            crate::setup::CommandLineOverrides::default(),
-        )
-    }
-
-    fn setup_with_overrides(
         config: TikvConfig,
         security_mgr: Arc<SecurityManager>,
         env: Arc<Environment>,
@@ -350,7 +329,7 @@ impl TikvServer {
         overrides: crate::setup::CommandLineOverrides,
     ) -> TikvServer {
         let mut reload_context =
-            crate::config_reload::ReloadContext::new(&config, security_mgr.config(), overrides);
+            config_reload::ReloadContext::new(&config, security_mgr.config(), overrides);
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();

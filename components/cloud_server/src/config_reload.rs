@@ -46,13 +46,16 @@ pub fn uses_builtin_dfs(config: &TikvConfig) -> bool {
 }
 
 /// Applies only DFS-dependent calculations, without constructing a DFS client.
-pub fn adjust_dfs_config(config: &mut TikvConfig) {
+/// Returns whether builtin DFS is selected.
+pub fn adjust_dfs_config(config: &mut TikvConfig) -> bool {
     if config.dfs.zstd_compression_level.is_empty() {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_owned();
     }
-    if uses_builtin_dfs(config) {
+    let builtin = uses_builtin_dfs(config);
+    if builtin {
         config.kvengine.ia = IaConfig::disabled();
     }
+    builtin
 }
 
 /// Settings consumed before later overrides or default materialization.
@@ -550,7 +553,7 @@ mod tests {
     fn test_dfs_dependency_uses_effective_backend_before_disabling_ia() {
         let mut config = TikvConfig::default();
         assert!(uses_builtin_dfs(&config));
-        adjust_dfs_config(&mut config);
+        assert!(adjust_dfs_config(&mut config));
         assert_eq!(config.kvengine.ia, IaConfig::disabled());
         assert_eq!(config.dfs.zstd_compression_level, "3");
         for backend in ["azure", "AZURE"] {
@@ -558,11 +561,12 @@ mod tests {
             config.dfs.backend = backend.into();
             let ia = config.kvengine.ia.clone();
             assert!(!uses_builtin_dfs(&config));
-            adjust_dfs_config(&mut config);
+            assert!(!adjust_dfs_config(&mut config));
             assert_eq!(config.kvengine.ia, ia);
         }
         config.dfs.s3_endpoint = "memory".into();
         assert!(!uses_builtin_dfs(&config));
+        assert!(!adjust_dfs_config(&mut config));
     }
 
     #[test]
