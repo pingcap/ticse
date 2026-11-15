@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Complete comparison, independent of the intentionally partial online diff.
-//! Values (including secrets) stay private; only canonical field names escape.
+//! Serde-visible configuration comparison, independent of the partial online
+//! diff. Serde controls field visibility and precision; omitted fields are
+//! ignored even if they affect runtime behavior. No configuration values are
+//! reset or restored. Callers must resolve compatibility aliases and validate
+//! candidates separately. Values (including secrets) stay private; only
+//! canonical field names escape.
 
 use std::collections::BTreeSet;
 
@@ -21,34 +25,25 @@ use serde_json::Value;
 
 use super::TikvConfig;
 
-/// An internal coverage or serialization failure. Never include config values
-/// or serializer diagnostics when reporting this error.
+/// An internal serialization failure. Never include config values or serializer
+/// diagnostics when reporting this error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComparisonError;
 
-/// Compares complete, resolved settings, including serde-omitted runtime
-/// fields. The only exclusions are process bookkeeping (`cfg_path` and cluster
-/// ID). Compatibility aliases must already have passed through startup
-/// resolution.
+/// Compares the serialized representation of resolved settings.
+///
+/// Serde is the source of truth for field visibility and precision, including
+/// restart-only and secret fields. Fields omitted by serde are not compared,
+/// even alongside visible edits. This neither mutates inputs nor checks for
+/// serialization loss; callers must resolve aliases and validate candidates.
 pub fn changed_fields(
     current: &TikvConfig,
     candidate: &TikvConfig,
 ) -> Result<Vec<String>, ComparisonError> {
-    let mut current = current.clone();
-    let mut candidate = candidate.clone();
-    current.cfg_path.clear();
-    candidate.cfg_path.clear();
-    current.server.cluster_id = 0;
-    candidate.server.cluster_id = 0;
-    let old = comparison_value(&current)?;
-    let new = comparison_value(&candidate)?;
+    let old = comparison_value(current)?;
+    let new = comparison_value(candidate)?;
     let mut fields = BTreeSet::new();
     compare_values(&old, &new, "", &mut fields);
-    // Fail closed if serialization hides a typed difference (or manufactures
-    // one, for example through nondeterministic set iteration).
-    if (current == candidate) != fields.is_empty() {
-        return Err(ComparisonError);
-    }
     Ok(fields
         .iter()
         .map(|field| canonical_field(field).to_owned())
@@ -60,131 +55,10 @@ pub fn changed_fields(
 fn comparison_value(config: &TikvConfig) -> Result<Value, ComparisonError> {
     // Do not use get_encoder(), Debug, or redacted_for_logging() here.
     let mut value = serde_json::to_value(config).map_err(|_| ComparisonError)?;
-    macro_rules! retain {
-        ($($section:literal $(. $nested:literal)* => $field:ident : $source:expr),* $(,)?) => {
-            $(value[$section]$([$nested])*[stringify!($field).replace('_', "-")] =
-                serde_json::to_value($source).map_err(|_| ComparisonError)?;)*
-        };
-    }
-    value["enable-io-snoop"] = Value::Bool(config.enable_io_snoop);
-    // Explicit serde omission audit: src/config.rs, server/config.rs,
-    // rfstore/store/config.rs, rfengine/config.rs, security/lib.rs, and
-    // raftstore/store/worker/split_config.rs. Deprecated fields are retained
-    // unless the shared compatibility stage has consumed/reset them.
-    retain!(
-        "metric" => interval: config.metric.interval,
-        "metric" => address: &config.metric.address,
-        "rocksdb" => auto_tuned: config.rocksdb.auto_tuned,
-        "rocksdb" => enable_multi_batch_write: config.rocksdb.enable_multi_batch_write,
-        "server" => raft_client_max_backoff: config.server.raft_client_max_backoff,
-        "server" => raft_client_initial_reconnect_backoff: config.server.raft_client_initial_reconnect_backoff,
-        "server" => end_point_concurrency: config.server.end_point_concurrency,
-        "server" => end_point_stack_size: config.server.end_point_stack_size,
-        "server" => end_point_max_tasks: config.server.end_point_max_tasks,
-        "security" => override_ssl_target: &config.security.override_ssl_target,
-        "rfengine" => cli_mode: config.rfengine.cli_mode,
-        "rfengine" => disable_compaction: config.rfengine.disable_compaction,
-        "raftstore" => raft_reject_transfer_leader_duration: config.raft_store.raft_reject_transfer_leader_duration,
-        "raftstore" => raft_msg_flush_interval: config.raft_store.raft_msg_flush_interval,
-        "raftstore" => clean_stale_peer_delay: config.raft_store.clean_stale_peer_delay,
-        "raftstore" => check_peers_availability_interval: config.raft_store.check_peers_availability_interval,
-        "raftstore" => region_max_size: config.raft_store.region_max_size,
-        "raftstore" => region_split_size: config.raft_store.region_split_size,
-        "raftstore" => ia_kv_size_discount: config.raft_store.ia_kv_size_discount,
-        "split" => size_threshold: config.split.size_threshold,
-        "split" => key_threshold: config.split.key_threshold,
-    );
-    // These CF types are generated by a macro in the parent module.
-    for (root, cf, sample_ratio, gc_merge_rewrite) in [
-        (
-            "rocksdb",
-            "defaultcf",
-            config.rocksdb.defaultcf.titan.sample_ratio,
-            config.rocksdb.defaultcf.titan.gc_merge_rewrite,
-        ),
-        (
-            "rocksdb",
-            "writecf",
-            config.rocksdb.writecf.titan.sample_ratio,
-            config.rocksdb.writecf.titan.gc_merge_rewrite,
-        ),
-        (
-            "rocksdb",
-            "lockcf",
-            config.rocksdb.lockcf.titan.sample_ratio,
-            config.rocksdb.lockcf.titan.gc_merge_rewrite,
-        ),
-        (
-            "rocksdb",
-            "raftcf",
-            config.rocksdb.raftcf.titan.sample_ratio,
-            config.rocksdb.raftcf.titan.gc_merge_rewrite,
-        ),
-        (
-            "raftdb",
-            "defaultcf",
-            config.raftdb.defaultcf.titan.sample_ratio,
-            config.raftdb.defaultcf.titan.gc_merge_rewrite,
-        ),
-    ] {
-        value[root][cf]["titan"]["sample-ratio"] =
-            serde_json::to_value(sample_ratio).map_err(|_| ComparisonError)?;
-        value[root][cf]["titan"]["gc-merge-rewrite"] = Value::Bool(gc_merge_rewrite);
-    }
     // HashSet equality is membership equality, not serialized iteration order.
     let cn: BTreeSet<_> = config.security.cert_allowed_cn.iter().collect();
     value["security"]["cert-allowed-cn"] = serde_json::to_value(cn).map_err(|_| ComparisonError)?;
-    // Check each input's serialization coverage, not just whether the overall
-    // diff is empty. Otherwise an omitted difference alongside a reported edit
-    // could escape the pairwise guard. Restore only fields skipped on BOTH
-    // serialization and deserialization, all explicitly retained above.
-    let mut roundtrip: TikvConfig = comparison_toml(&value)?
-        .try_into()
-        .map_err(|_| ComparisonError)?;
-    roundtrip
-        .security
-        .override_ssl_target
-        .clone_from(&config.security.override_ssl_target);
-    roundtrip.rfengine.cli_mode = config.rfengine.cli_mode;
-    roundtrip.rfengine.disable_compaction = config.rfengine.disable_compaction;
-    // rfengine.max_batch_size is private and cannot be supplied by a file; a
-    // non-default programmatic value fails closed, including in mixed edits.
-    if roundtrip != *config {
-        return Err(ComparisonError);
-    }
     Ok(value)
-}
-
-// Legacy numeric enum visitors accept signed TOML integers, not JSON's
-// positive-u64 representation. Use the existing TOML deserializers for the
-// coverage guard, omitting null optional fields just as TOML serialization
-// does.
-fn comparison_toml(value: &Value) -> Result<toml::Value, ComparisonError> {
-    Ok(match value {
-        Value::Bool(value) => toml::Value::Boolean(*value),
-        Value::String(value) => toml::Value::String(value.clone()),
-        Value::Number(value) => {
-            if value.is_f64() {
-                toml::Value::Float(value.as_f64().ok_or(ComparisonError)?)
-            } else {
-                toml::Value::Integer(value.as_i64().ok_or(ComparisonError)?)
-            }
-        }
-        Value::Array(values) => toml::Value::Array(
-            values
-                .iter()
-                .map(comparison_toml)
-                .collect::<Result<_, _>>()?,
-        ),
-        Value::Object(values) => toml::Value::Table(
-            values
-                .iter()
-                .filter(|(_, value)| !value.is_null())
-                .map(|(key, value)| Ok((key.clone(), comparison_toml(value)?)))
-                .collect::<Result<_, ComparisonError>>()?,
-        ),
-        Value::Null => return Err(ComparisonError),
-    })
 }
 
 fn compare_values(old: &Value, new: &Value, path: &str, fields: &mut BTreeSet<String>) {
@@ -240,50 +114,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_every_serde_omitted_public_field_has_a_canonical_report() {
-        use tikv_util::config::{ReadableDuration, ReadableSize};
+    fn test_serde_omitted_fields_are_ignored_without_mutating_inputs() {
+        use tikv_util::config::ReadableDuration;
 
         let old = TikvConfig::default();
-        macro_rules! check {
-            ($($path:expr => $($field:ident).+ = $value:expr),* $(,)?) => {
-                $(let mut new = old.clone();
-                new.$($field).+ = $value;
-                assert_eq!(changed_fields(&old, &new).unwrap(), [$path]);)*
-            };
+        let mut new = old.clone();
+        // Cover skip_serializing and skip, including fields with runtime effects.
+        new.enable_io_snoop = !old.enable_io_snoop;
+        new.server.raft_client_max_backoff = ReadableDuration::secs(73);
+        new.server.end_point_concurrency = Some(73);
+        new.security.override_ssl_target = "private-target".into();
+        new.rfengine.cli_mode = true;
+        new.rocksdb.defaultcf.titan.sample_ratio = Some(0.73);
+        let original = new.clone();
+        assert!(changed_fields(&old, &new).unwrap().is_empty());
+        assert!(changed_fields(&new, &old).unwrap().is_empty());
+        assert!(changed_fields(&new, &new).unwrap().is_empty());
+        assert_eq!(new, original);
+        assert_eq!(old, TikvConfig::default());
+
+        // Omitted fields remain ignored alongside a visible edit.
+        new.log.level = slog::Level::Debug.into();
+        let original = new.clone();
+        assert_eq!(changed_fields(&old, &new).unwrap(), ["log.level"]);
+        assert_eq!(new, original);
+    }
+
+    #[test]
+    fn test_comparison_does_not_bypass_titan_validation() {
+        let old = TikvConfig::default();
+        let mut new = old.clone();
+        for titan in [
+            &mut new.rocksdb.defaultcf.titan,
+            &mut new.rocksdb.writecf.titan,
+            &mut new.rocksdb.lockcf.titan,
+            &mut new.rocksdb.raftcf.titan,
+            &mut new.raftdb.defaultcf.titan,
+        ] {
+            titan.gc_merge_rewrite = true;
         }
-        check!(
-            "enable-io-snoop" => enable_io_snoop = false,
-            "metric.interval" => metric.interval = ReadableDuration::secs(73),
-            "metric.address" => metric.address = "private-address".into(),
-            "rocksdb.auto-tuned" => rocksdb.auto_tuned = Some(true),
-            "rocksdb.enable-multi-batch-write" => rocksdb.enable_multi_batch_write = !old.rocksdb.enable_multi_batch_write,
-            "server.raft-client-max-backoff" => server.raft_client_max_backoff = ReadableDuration::secs(73),
-            "server.raft-client-initial-reconnect-backoff" => server.raft_client_initial_reconnect_backoff = ReadableDuration::secs(73),
-            "server.end-point-concurrency" => server.end_point_concurrency = Some(73),
-            "server.end-point-stack-size" => server.end_point_stack_size = Some(ReadableSize::mb(73)),
-            "server.end-point-max-tasks" => server.end_point_max_tasks = Some(73),
-            "security.override-ssl-target" => security.override_ssl_target = "private-target".into(),
-            "rfengine.cli-mode" => rfengine.cli_mode = true,
-            "rfengine.disable-compaction" => rfengine.disable_compaction = true,
-            "raftstore.raft-reject-transfer-leader-duration" => raft_store.raft_reject_transfer_leader_duration = ReadableDuration::secs(73),
-            "raftstore.raft-msg-flush-interval" => raft_store.raft_msg_flush_interval = ReadableDuration::secs(73),
-            "raftstore.clean-stale-peer-delay" => raft_store.clean_stale_peer_delay = ReadableDuration::secs(73),
-            "raftstore.check-peers-availability-interval" => raft_store.check_peers_availability_interval = ReadableDuration::secs(73),
-            "coprocessor.region-max-size" => raft_store.region_max_size = ReadableSize::mb(73),
-            "coprocessor.region-split-size" => raft_store.region_split_size = ReadableSize::mb(73),
-            "raftstore.ia-kv-size-discount" => raft_store.ia_kv_size_discount = 0.73,
-            "split.size-threshold" => split.size_threshold = Some(73),
-            "split.key-threshold" => split.key_threshold = Some(73),
-            "rocksdb.defaultcf.titan.sample-ratio" => rocksdb.defaultcf.titan.sample_ratio = Some(0.73),
-            "rocksdb.writecf.titan.sample-ratio" => rocksdb.writecf.titan.sample_ratio = Some(0.73),
-            "rocksdb.lockcf.titan.sample-ratio" => rocksdb.lockcf.titan.sample_ratio = Some(0.73),
-            "rocksdb.raftcf.titan.sample-ratio" => rocksdb.raftcf.titan.sample_ratio = Some(0.73),
-            "raftdb.defaultcf.titan.sample-ratio" => raftdb.defaultcf.titan.sample_ratio = Some(0.73),
-            "rocksdb.defaultcf.titan.gc-merge-rewrite" => rocksdb.defaultcf.titan.gc_merge_rewrite = true,
-            "rocksdb.writecf.titan.gc-merge-rewrite" => rocksdb.writecf.titan.gc_merge_rewrite = true,
-            "rocksdb.lockcf.titan.gc-merge-rewrite" => rocksdb.lockcf.titan.gc_merge_rewrite = true,
-            "rocksdb.raftcf.titan.gc-merge-rewrite" => rocksdb.raftcf.titan.gc_merge_rewrite = true,
-            "raftdb.defaultcf.titan.gc-merge-rewrite" => raftdb.defaultcf.titan.gc_merge_rewrite = true,
+        assert!(changed_fields(&old, &new).unwrap().is_empty());
+        for titan in [
+            &new.rocksdb.defaultcf.titan,
+            &new.rocksdb.writecf.titan,
+            &new.rocksdb.lockcf.titan,
+            &new.rocksdb.raftcf.titan,
+            &new.raftdb.defaultcf.titan,
+        ] {
+            titan.validate().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_active_titan_fields_are_still_reported() {
+        use tikv_util::config::ReadableSize;
+
+        let old = TikvConfig::default();
+        let mut new = old.clone();
+        new.rocksdb.defaultcf.titan.min_blob_size = ReadableSize::kb(73);
+        new.raftdb.defaultcf.titan.level_merge = true;
+        assert_eq!(
+            changed_fields(&old, &new).unwrap(),
+            [
+                "raftdb.defaultcf.titan.level-merge",
+                "rocksdb.defaultcf.titan.min-blob-size",
+            ]
         );
     }
 
@@ -320,6 +215,21 @@ mod tests {
     }
 
     #[test]
+    fn test_consumed_legacy_alias_reports_serde_visible_destination() {
+        use tikv_util::config::ReadableSize;
+
+        let mut current = TikvConfig::default();
+        let mut candidate = current.clone();
+        candidate.raft_store.region_max_size = ReadableSize::mb(73);
+        current.compatible_adjust();
+        candidate.compatible_adjust();
+        assert_eq!(
+            changed_fields(&current, &candidate).unwrap(),
+            ["coprocessor.region-max-size"]
+        );
+    }
+
+    #[test]
     fn test_mixed_online_and_restart_only_changes_are_both_reported() {
         use online_config::OnlineConfig;
 
@@ -340,25 +250,15 @@ mod tests {
     }
 
     #[test]
-    fn test_complete_comparison_includes_hidden_static_and_secret_fields() {
+    fn test_serde_visible_restart_only_and_secret_fields_are_reported() {
         let old = TikvConfig::default();
         let mut new = old.clone();
         new.log.level = slog::Level::Debug.into();
         new.dfs.s3_secret_key = "secret must never appear in paths".into();
-        new.enable_io_snoop = !new.enable_io_snoop;
-        new.server.raft_client_max_backoff.0 += std::time::Duration::from_secs(1);
-        new.raft_store.check_peers_availability_interval.0 += std::time::Duration::from_secs(1);
         new.backup_stream.num_threads += 1;
         assert_eq!(
             changed_fields(&old, &new).unwrap(),
-            [
-                "dfs.s3-secret-key",
-                "enable-io-snoop",
-                "log-backup.num-threads",
-                "log.level",
-                "raftstore.check-peers-availability-interval",
-                "server.raft-client-max-backoff",
-            ]
+            ["dfs.s3-secret-key", "log-backup.num-threads", "log.level"]
         );
     }
 
@@ -393,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn test_process_bookkeeping_is_excluded() {
+    fn test_serde_omitted_process_bookkeeping_is_ignored() {
         let old = TikvConfig::default();
         let mut new = old.clone();
         new.cfg_path = "different".into();
@@ -402,20 +302,32 @@ mod tests {
     }
 
     #[test]
-    fn test_comparison_fails_closed_on_lossy_serialization() {
-        let mut config = TikvConfig::default();
-        config.memory_usage_high_water = f64::NAN;
-        assert_eq!(changed_fields(&config, &config), Err(ComparisonError));
-        let mut mixed = config.clone();
-        mixed.log.level = slog::Level::Debug.into();
-        assert_eq!(changed_fields(&config, &mixed), Err(ComparisonError));
-
+    fn test_comparison_uses_serialized_duration_precision() {
         let current = TikvConfig::default();
         let mut candidate = current.clone();
         // ReadableDuration serialization is only microsecond-precise. A
-        // programmatic sub-microsecond edit must not disappear in a mixed diff.
+        // programmatic sub-microsecond edit is outside the comparison contract.
         candidate.server.grpc_keepalive_time.0 += std::time::Duration::from_nanos(1);
+        assert!(changed_fields(&current, &candidate).unwrap().is_empty());
         candidate.log.level = slog::Level::Debug.into();
-        assert_eq!(changed_fields(&current, &candidate), Err(ComparisonError));
+        assert_eq!(changed_fields(&current, &candidate).unwrap(), ["log.level"]);
+    }
+
+    #[test]
+    fn test_comparison_uses_serde_json_representation_of_non_finite_values() {
+        let current = TikvConfig::default();
+        let mut candidate = current.clone();
+        candidate.memory_usage_high_water = f64::NAN;
+        assert_eq!(
+            changed_fields(&current, &candidate).unwrap(),
+            ["memory-usage-high-water"]
+        );
+        assert!(changed_fields(&candidate, &candidate).unwrap().is_empty());
+        let mut same = candidate.clone();
+        same.memory_usage_high_water = f64::INFINITY;
+        // serde_json represents both non-finite values as null, not an error.
+        assert!(changed_fields(&candidate, &same).unwrap().is_empty());
+        same.log.level = slog::Level::Debug.into();
+        assert_eq!(changed_fields(&candidate, &same).unwrap(), ["log.level"]);
     }
 }

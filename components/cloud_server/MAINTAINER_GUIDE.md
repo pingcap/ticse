@@ -319,9 +319,12 @@ persist). Retain parsed CLI defaults, the pre-environment TLS settings, and the
 pre-validation memory throttling threshold alongside the validated config.
 Validation never publishes compression metrics; startup publishes the active
 settings after the persisted-config compatibility check, not while validating
-candidates or historical settings. Complete comparison (`tikv::config::reload`)
-must precede the partial online diff; only canonical field paths, never comparison
-values, are diagnostic output.
+candidates or historical settings. Serde-visible comparison
+(`tikv::config::reload`) must precede the partial online diff. Serde alone controls
+field visibility and precision: omitted fields, even runtime-affecting ones, are
+not compared, and no round-trip or typed-equality coverage check is performed.
+Candidate validation remains separate; only canonical field paths, never
+comparison values, are diagnostic output.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.

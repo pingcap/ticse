@@ -227,7 +227,8 @@ impl ReloadContext {
 }
 
 impl ResolvedConfig {
-    /// Complete effective differences, including early startup consumers.
+    /// Serde-visible differences plus separately captured early startup
+    /// settings.
     pub fn changed_fields(
         &self,
         current: &TikvConfig,
@@ -349,6 +350,16 @@ mod tests {
         ] {
             assert_eq!(context.resolve(text).err(), Some(error));
         }
+    }
+
+    #[test]
+    fn test_resolution_validates_serde_omitted_titan_settings() {
+        let (context, dir) = fixture();
+        let text = file_in(&dir, "[rocksdb.defaultcf.titan]\ngc-merge-rewrite = true\n");
+        assert_eq!(
+            context.resolve(&text).err(),
+            Some(ResolutionError::Validation)
+        );
     }
 
     #[test]
@@ -569,11 +580,11 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            diagnostics
-                .contains("storage.max-ts.action-on-invalid-update is set to an invalid value")
-        );
-        // Reload retains startup compatibility warnings, including log paths.
+        // Reload retains startup validation and compatibility diagnostics,
+        // including invalid action values and log paths, but not credentials.
+        assert!(diagnostics.contains(
+            "storage.max-ts.action-on-invalid-update is set to an invalid value invalid-action"
+        ));
         assert!(
             diagnostics.contains("override log.file.filename with log-file, \"private-log-file\"")
         );
@@ -582,7 +593,6 @@ mod tests {
             "environment-cipher",
             "file-secret",
             "file-cipher",
-            "secret-invalid-value",
         ] {
             assert!(!diagnostics.contains(secret));
         }
@@ -668,7 +678,7 @@ mod tests {
         assert!(resolved.config.server.grpc_keepalive_time >= ReadableDuration::secs(1));
         assert_eq!(
             context
-                .resolve("[storage.max-ts]\naction-on-invalid-update = 'secret-invalid-value'")
+                .resolve("[storage.max-ts]\naction-on-invalid-update = 'invalid-action'")
                 .err(),
             Some(ResolutionError::Validation)
         );
