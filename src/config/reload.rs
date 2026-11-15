@@ -57,16 +57,20 @@ fn comparison_value(config: &TikvConfig) -> Result<Value, ComparisonError> {
     serde_json::to_value(config).map_err(|_| ComparisonError)
 }
 
+/// Whether an object-valued setting must be compared as a whole to avoid
+/// exposing caller-controlled map keys.
+fn is_atomic_setting(path: &str) -> bool {
+    matches!(
+        path,
+        "server.labels" | "security.master-key.encryption-context"
+    )
+}
+
 fn compare_values(old: &Value, new: &Value, path: &str, fields: &mut BTreeSet<String>) {
     if old == new {
         return;
     }
-    // Maps are single settings. Never disclose caller-controlled keys, even
-    // when adding the first entry to a skip_serializing_if(empty) map.
-    if !matches!(
-        path,
-        "server.labels" | "security.master-key.encryption-context"
-    ) {
+    if !is_atomic_setting(path) {
         if let (Value::Object(old), Value::Object(new)) = (old, new) {
             for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
                 let child = if path.is_empty() {
@@ -108,6 +112,27 @@ pub fn canonical_field(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_only_explicit_map_settings_are_atomic() {
+        assert!(is_atomic_setting("server.labels"));
+        assert!(is_atomic_setting("security.master-key.encryption-context"));
+        for path in [
+            "",
+            "server",
+            "security.master-key",
+            "log.file",
+            "server.labels-extra",
+            "server.labels.entry",
+            "security.master-key.encryption-context.entry",
+        ] {
+            assert!(
+                !is_atomic_setting(path),
+                "unexpected atomic setting: {}",
+                path
+            );
+        }
+    }
 
     #[test]
     fn test_serde_omitted_fields_are_ignored_without_mutating_inputs() {
