@@ -18,8 +18,6 @@
 
 use std::{collections::BTreeSet, path::PathBuf};
 
-use kvengine::ia::util::IaConfig;
-use security::SecurityConfig;
 use serde::Serialize;
 use tikv::config::{
     TikvConfig, check_critical_config_for_reload,
@@ -30,63 +28,18 @@ use crate::setup::{
     CommandLineOverrides, configured_memory_usage_throttling_level, normalize_and_validate_config,
 };
 
-const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
-
-/// Applies the existing readers; no environment values are retained separately.
-pub fn apply_environment_overrides(config: &mut TikvConfig) {
-    config.dfs.override_from_env();
-    config.security.override_from_env();
-}
-
-/// Whether startup constructs builtin DFS, after environment overrides.
-pub fn uses_builtin_dfs(config: &TikvConfig) -> bool {
-    !config.dfs.backend.eq_ignore_ascii_case("azure")
-        && config.dfs.s3_bucket.is_empty()
-        && config.dfs.s3_endpoint.is_empty()
-}
-
-/// Applies only DFS-dependent calculations, without constructing a DFS client.
-/// Returns whether builtin DFS is selected.
-pub fn adjust_dfs_config(config: &mut TikvConfig) -> bool {
-    if config.dfs.zstd_compression_level.is_empty() {
-        config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_owned();
-    }
-    let builtin = uses_builtin_dfs(config);
-    if builtin {
-        config.kvengine.ia = IaConfig::disabled();
-    }
-    builtin
-}
-
-/// Settings consumed before later overrides or default materialization.
+/// Settings consumed before validation materializes defaults.
 /// These are effective settings, not environment/resource snapshots.
 #[derive(Clone)]
 pub struct StartupEffectiveSettings {
-    tls: EarlyTlsSettings,
     memory_throttling_level: u64,
 }
 
-#[derive(Clone)]
-struct EarlyTlsSettings {
-    ca_path: String,
-    cert_path: String,
-    key_path: String,
-    override_ssl_target: String,
-    cert_allowed_cn: BTreeSet<String>,
-}
-
 impl StartupEffectiveSettings {
-    /// Captures TLS from the actual security manager and the configured (not
-    /// validated) memory limit. Only TLS-consumed fields participate below.
-    pub fn new(config: &TikvConfig, early_security: &SecurityConfig) -> Self {
+    /// Captures the throttling threshold from the configured (not validated)
+    /// memory limit.
+    pub fn new(config: &TikvConfig) -> Self {
         Self {
-            tls: EarlyTlsSettings {
-                ca_path: early_security.ca_path.clone(),
-                cert_path: early_security.cert_path.clone(),
-                key_path: early_security.key_path.clone(),
-                override_ssl_target: early_security.override_ssl_target.clone(),
-                cert_allowed_cn: early_security.cert_allowed_cn.iter().cloned().collect(),
-            },
             memory_throttling_level: configured_memory_usage_throttling_level(
                 config.memory_usage_limit,
             ),
@@ -96,24 +49,9 @@ impl StartupEffectiveSettings {
     /// Reports only originating field names, never captured values.
     pub fn changed_fields(&self, candidate: &Self) -> Vec<String> {
         let mut fields = Vec::new();
-        macro_rules! tls {
-            ($($field:ident),* $(,)?) => {
-                $(if self.tls.$field != candidate.tls.$field {
-                    fields.push(format!("security.{}", stringify!($field).replace('_', "-")));
-                })*
-            };
-        }
-        tls!(
-            ca_path,
-            cert_path,
-            key_path,
-            override_ssl_target,
-            cert_allowed_cn
-        );
         if self.memory_throttling_level != candidate.memory_throttling_level {
             fields.push("memory-usage-limit".to_owned());
         }
-        fields.sort();
         fields
     }
 }
@@ -169,15 +107,11 @@ pub struct ResolvedConfig {
 impl ReloadContext {
     /// Must run before startup validation fills defaults. The configured path
     /// remains the mount path (not a canonicalized ConfigMap projection).
-    pub fn new(
-        config: &TikvConfig,
-        early_security: &SecurityConfig,
-        command_line: CommandLineOverrides,
-    ) -> Self {
+    pub fn new(config: &TikvConfig, command_line: CommandLineOverrides) -> Self {
         Self {
             config_path: PathBuf::from(&config.cfg_path),
             command_line,
-            startup: StartupEffectiveSettings::new(config, early_security),
+            startup: StartupEffectiveSettings::new(config),
         }
     }
 
@@ -200,12 +134,12 @@ impl ReloadContext {
         self.command_line.apply(&mut config);
         override_stages.push((before, config.clone(), OverrideSource::CommandLine));
         config.logger_compatible_adjust();
-        let startup = StartupEffectiveSettings::new(&config, &config.security);
 
         let before = config.clone();
-        apply_environment_overrides(&mut config);
+        config.override_from_env();
         override_stages.push((before, config.clone(), OverrideSource::Environment));
-        adjust_dfs_config(&mut config);
+        config.adjust_dfs_config();
+        let startup = StartupEffectiveSettings::new(&config);
 
         // Observe the existing validation reader on a clone. Actual validation
         // invokes it at its original position; there is no duplicate env mapping.
@@ -280,6 +214,7 @@ fn supplied_fields(value: &toml::Value, path: &str, fields: &mut BTreeSet<String
 mod tests {
     use std::{path::Path, process::Command};
 
+    use kvengine::ia::util::IaConfig;
     use tikv_util::config::{ReadableDuration, ReadableSize};
 
     use super::*;
@@ -287,8 +222,7 @@ mod tests {
     fn fixture() -> (ReloadContext, tempfile::TempDir) {
         let (mut config, dir) = TikvConfig::with_tmp().unwrap();
         config.cfg_path = dir.path().join("published.toml").display().to_string();
-        let context =
-            ReloadContext::new(&config, &config.security, CommandLineOverrides::default());
+        let context = ReloadContext::new(&config, CommandLineOverrides::default());
         (context, dir)
     }
 
@@ -309,8 +243,8 @@ mod tests {
         let resolved = context.resolve(&text).unwrap();
         let mut cold = TikvConfig::from_toml_str(&text, &context.config_path, None).unwrap();
         cold.logger_compatible_adjust();
-        apply_environment_overrides(&mut cold);
-        adjust_dfs_config(&mut cold);
+        cold.override_from_env();
+        cold.adjust_dfs_config();
         cold.compatible_adjust();
         cold.adjust_cpu_limited_worker_counts();
         cold.validate().unwrap();
@@ -550,26 +484,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dfs_dependency_uses_effective_backend_before_disabling_ia() {
-        let mut config = TikvConfig::default();
-        assert!(uses_builtin_dfs(&config));
-        assert!(adjust_dfs_config(&mut config));
-        assert_eq!(config.kvengine.ia, IaConfig::disabled());
-        assert_eq!(config.dfs.zstd_compression_level, "3");
-        for backend in ["azure", "AZURE"] {
-            let mut config = TikvConfig::default();
-            config.dfs.backend = backend.into();
-            let ia = config.kvengine.ia.clone();
-            assert!(!uses_builtin_dfs(&config));
-            assert!(!adjust_dfs_config(&mut config));
-            assert_eq!(config.kvengine.ia, ia);
-        }
-        config.dfs.s3_endpoint = "memory".into();
-        assert!(!uses_builtin_dfs(&config));
-        assert!(!adjust_dfs_config(&mut config));
-    }
-
-    #[test]
     fn test_resolution_uses_subprocess_environment() {
         let dir = tempfile::tempdir().unwrap();
         let cert = dir.path().join("cert");
@@ -649,8 +563,12 @@ mod tests {
             dir.join("data").display().to_string()
         );
         let file = TikvConfig::from_toml_str(&text, Path::new("mounted.toml"), None).unwrap();
-        let context = ReloadContext::new(&file, &file.security, CommandLineOverrides::default());
+        let context = ReloadContext::new(&file, CommandLineOverrides::default());
         let resolved = context.resolve(&text).unwrap();
+        let cert = dir.join("cert").display().to_string();
+        assert_eq!(resolved.config.security.ca_path, cert);
+        assert_eq!(resolved.config.security.cert_path, cert);
+        assert_eq!(resolved.config.security.key_path, cert);
         assert_eq!(resolved.config.dfs.s3_endpoint, "memory");
         assert_ne!(resolved.config.kvengine.ia, IaConfig::disabled());
         assert!(resolved.config.rfengine.enable_compact_rate_limiter);
@@ -659,6 +577,8 @@ mod tests {
             "dfs.s3-bucket",
             "dfs.s3-secret-key",
             "security.ca-path",
+            "security.cert-path",
+            "security.key-path",
             "security.master-key.cipher-text",
             "security.master-key.region",
             "rfengine.enable-compact-rate-limiter",
@@ -681,20 +601,27 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // TLS retains its file settings before the same environment masks them.
-        let early_tls = context
-            .resolve(&text.replace("file-ca", "different-file-ca"))
+        // Environment-masked TLS file changes do not change startup behavior.
+        for field in ["file-ca", "file-cert", "file-key"] {
+            let masked_tls = context
+                .resolve(&text.replace(field, "another-file-path"))
+                .unwrap();
+            assert!(
+                masked_tls
+                    .changed_fields(&resolved.config, &resolved.startup)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Unmasked TLS settings are compared through the effective config.
+        let changed_tls = context
+            .resolve(&text.replace("[security]\n", "[security]\ncert-allowed-cn = ['client']\n"))
             .unwrap();
-        assert!(
-            changed_fields(&resolved.config, &early_tls.config)
-                .unwrap()
-                .is_empty()
-        );
         assert_eq!(
-            early_tls
+            changed_tls
                 .changed_fields(&resolved.config, &resolved.startup)
                 .unwrap(),
-            ["security.ca-path"]
+            ["security.cert-allowed-cn"]
         );
         // Numeric startup helpers reuse the fixed process resource readers.
         assert_eq!(

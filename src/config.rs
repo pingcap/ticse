@@ -18,7 +18,7 @@ use std::{
 };
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
-use kvengine::{KvEngineConfig, dfs::DFSConfig};
+use kvengine::{KvEngineConfig, dfs::DFSConfig, ia::util::IaConfig};
 #[cfg(test)]
 use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
@@ -100,6 +100,7 @@ pub const LAST_CONFIG_FILE: &str = "last_tikv.toml";
 const TMP_CONFIG_FILE: &str = "tmp_tikv.toml";
 const MAX_BLOCK_SIZE: usize = 32 * MIB as usize;
 const ALIBABA_CLOUD_REGION_ID: &str = "ALIBABA_CLOUD_REGION_ID";
+const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
 fn memory_limit_for_cf(is_raft_db: bool, cf: &str, total_mem: u64) -> ReadableSize {
     let (ratio, min, max) = match (is_raft_db, cf) {
@@ -2734,6 +2735,34 @@ impl Default for TikvConfig {
 }
 
 impl TikvConfig {
+    /// Applies DFS and security environment overrides before initialization.
+    /// Validation-dependent environment defaults remain part of validation.
+    pub fn override_from_env(&mut self) {
+        self.dfs.override_from_env();
+        self.security.override_from_env();
+    }
+
+    /// Whether startup constructs builtin DFS, after environment overrides.
+    fn uses_builtin_dfs(&self) -> bool {
+        !self.dfs.backend.eq_ignore_ascii_case("azure")
+            && self.dfs.s3_bucket.is_empty()
+            && self.dfs.s3_endpoint.is_empty()
+    }
+
+    /// Applies DFS-dependent defaults without constructing a DFS client.
+    /// Call after environment overrides. Returns whether builtin DFS is
+    /// selected.
+    pub fn adjust_dfs_config(&mut self) -> bool {
+        if self.dfs.zstd_compression_level.is_empty() {
+            self.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_owned();
+        }
+        let builtin = self.uses_builtin_dfs();
+        if builtin {
+            self.kvengine.ia = IaConfig::disabled();
+        }
+        builtin
+    }
+
     pub fn infer_raft_db_path(&self, data_dir: Option<&str>) -> Result<String, Box<dyn Error>> {
         if self.raft_store.raftdb_path.is_empty() {
             let data_dir = data_dir.unwrap_or(&self.storage.data_dir);
@@ -4046,6 +4075,34 @@ mod tests {
     use crate::server::config::{
         RpcWorkerSwitches, ServerConfigManager, TxnProtocolAdmissionConfig,
     };
+
+    #[test]
+    fn test_dfs_dependency_uses_effective_backend_before_disabling_ia() {
+        let mut config = TikvConfig::default();
+        assert!(config.uses_builtin_dfs());
+        assert!(config.adjust_dfs_config());
+        assert_eq!(config.kvengine.ia, IaConfig::disabled());
+        assert_eq!(config.dfs.zstd_compression_level, "3");
+        for backend in ["azure", "AZURE"] {
+            let mut config = TikvConfig::default();
+            config.dfs.backend = backend.into();
+            let ia = config.kvengine.ia.clone();
+            assert!(!config.uses_builtin_dfs());
+            assert!(!config.adjust_dfs_config());
+            assert_eq!(config.kvengine.ia, ia);
+        }
+        for (bucket, endpoint) in [("bucket", ""), ("", "memory")] {
+            let mut config = TikvConfig::default();
+            config.dfs.s3_bucket = bucket.into();
+            config.dfs.s3_endpoint = endpoint.into();
+            config.dfs.zstd_compression_level = "5".into();
+            let ia = config.kvengine.ia.clone();
+            assert!(!config.uses_builtin_dfs());
+            assert!(!config.adjust_dfs_config());
+            assert_eq!(config.kvengine.ia, ia);
+            assert_eq!(config.dfs.zstd_compression_level, "5");
+        }
+    }
 
     #[test]
     fn test_case_macro() {

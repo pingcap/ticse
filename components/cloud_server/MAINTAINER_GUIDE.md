@@ -228,7 +228,8 @@ Key steps.
 - Initialize logging (`setup::initial_logger`).
 - Print build version and resource quota.
 - Check critical environment variables and set panic hooks.
-- Build `SecurityManager` for TLS and certificate validation.
+- Apply environment overrides before building `SecurityManager`, so TLS consumers
+  and the effective security config use the same certificate paths.
 - Build gRPC environment with thread count from CPU quota.
 - Connect to PD and fetch the cluster id.
 - Choose DFS implementation based on config.
@@ -315,8 +316,9 @@ It is created during init_config and passed to status server and modules.
 
 Candidate resolution lives in `src/config_reload.rs`: reuse startup parsing,
 overrides, and validation, never `prepare` or `init_config` (which initialize and
-persist). Retain parsed CLI defaults, the pre-environment TLS settings, and the
-pre-validation memory throttling threshold alongside the validated config.
+persist). Retain parsed CLI defaults and the pre-validation memory throttling
+threshold alongside the validated config. TLS uses the environment-overridden
+security config and is compared through the validated config.
 Validation never publishes compression metrics; startup publishes the active
 settings after the persisted-config compatibility check, not while validating
 candidates or historical settings. Serde-visible comparison

@@ -268,9 +268,11 @@ impl TikvServer {
 
         let _m = Monitor::default();
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
-        // It is okay use pd config and security config before `init_config`,
-        // because these configs must be provided by command line, and only
-        // used during startup process.
+        // TLS consumers must retain the environment-overridden paths, just like
+        // the effective config used by validation and reload comparison.
+        config.override_from_env();
+        // PD and security settings are needed before full config validation to
+        // establish the startup connection to PD.
         let security_mgr = Arc::new(
             SecurityManager::new(&config.security)
                 .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
@@ -296,8 +298,7 @@ impl TikvServer {
         let pd_client =
             TikvServer::connect_to_pd_cluster(config, env.clone(), Arc::clone(&security_mgr));
 
-        config_reload::apply_environment_overrides(config);
-        let builtin = config_reload::adjust_dfs_config(config);
+        let builtin = config.adjust_dfs_config();
 
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn Dfs> = match dfs_conf.backend.to_ascii_lowercase().as_str() {
@@ -328,8 +329,7 @@ impl TikvServer {
         dfs: Arc<dyn Dfs>,
         overrides: crate::setup::CommandLineOverrides,
     ) -> TikvServer {
-        let mut reload_context =
-            config_reload::ReloadContext::new(&config, security_mgr.config(), overrides);
+        let mut reload_context = config_reload::ReloadContext::new(&config, overrides);
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
