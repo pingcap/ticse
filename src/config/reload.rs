@@ -54,11 +54,7 @@ pub fn changed_fields(
 
 fn comparison_value(config: &TikvConfig) -> Result<Value, ComparisonError> {
     // Do not use get_encoder(), Debug, or redacted_for_logging() here.
-    let mut value = serde_json::to_value(config).map_err(|_| ComparisonError)?;
-    // HashSet equality is membership equality, not serialized iteration order.
-    let cn: BTreeSet<_> = config.security.cert_allowed_cn.iter().collect();
-    value["security"]["cert-allowed-cn"] = serde_json::to_value(cn).map_err(|_| ComparisonError)?;
-    Ok(value)
+    serde_json::to_value(config).map_err(|_| ComparisonError)
 }
 
 fn compare_values(old: &Value, new: &Value, path: &str, fields: &mut BTreeSet<String>) {
@@ -284,7 +280,12 @@ mod tests {
             ]
         );
         let mut same = new.clone();
-        same.security.cert_allowed_cn.insert("another-cn".into());
+        // Equal sets may have different capacities and insertion orders.
+        same.security.cert_allowed_cn =
+            collections::HashSet::with_capacity_and_hasher(64, Default::default());
+        same.security
+            .cert_allowed_cn
+            .extend(["another-cn".into(), "private-cn".into()]);
         new.security.cert_allowed_cn.insert("another-cn".into());
         assert!(changed_fields(&new, &same).unwrap().is_empty());
         same.pd.endpoints = vec!["a".into(), "b".into()];
