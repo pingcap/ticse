@@ -370,6 +370,7 @@ pub struct Config {
 
     // Server labels to specify some attributes about this server.
     #[online_config(skip)]
+    #[serde(serialize_with = "tikv_util::config::serialize_atomic")]
     pub labels: HashMap<String, String>,
 
     // deprecated. use readpool.coprocessor.xx_concurrency.

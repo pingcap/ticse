@@ -846,6 +846,7 @@ pub struct MasterKeyConfig {
     pub vendor: String,
     pub endpoint: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(serialize_with = "tikv_util::config::serialize_atomic")]
     pub encryption_context: BTreeMap<String, String>,
 }
 
