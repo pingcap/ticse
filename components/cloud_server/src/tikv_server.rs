@@ -123,7 +123,7 @@ use crate::{
     server::Server,
     service::{DiagnosticsService, ImportSstService},
     setup::{
-        initial_logger, initial_metric, report_advertise_addr_probe_failures,
+        CommandLineOverrides, initial_logger, initial_metric, report_advertise_addr_probe_failures,
         validate_and_persist_config,
     },
     status_server::StatusServer,
@@ -233,10 +233,7 @@ impl TikvServer {
 impl TikvServer {
     /// Starts with already-applied CLI overrides, retaining them for candidate
     /// resolution. Programmatic callers need not parse process arguments.
-    pub fn new(
-        mut config: TikvConfig,
-        overrides: crate::setup::CommandLineOverrides,
-    ) -> TikvServer {
+    pub fn new(mut config: TikvConfig, overrides: CommandLineOverrides) -> TikvServer {
         let (security_mgr, env, pd, dfs) = Self::prepare(&mut config);
         Self::setup(config, security_mgr, env, pd, dfs, overrides)
     }
@@ -327,7 +324,7 @@ impl TikvServer {
         env: Arc<Environment>,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
-        overrides: crate::setup::CommandLineOverrides,
+        overrides: CommandLineOverrides,
     ) -> TikvServer {
         let mut reload_context = config_reload::ReloadContext::new(&config, overrides);
         // Initialize and check config

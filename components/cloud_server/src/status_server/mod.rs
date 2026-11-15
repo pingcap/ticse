@@ -116,6 +116,7 @@ use txn_types::{TimeStamp, TsSet};
 
 use self::authorization::is_authorized;
 use crate::{
+    config_reload,
     server::Result,
     status_server::metrics::{
         DFS_FILE_READ_ACTIVE, DFS_FILE_READ_IN_FLIGHT_BYTES, DFS_FILE_READ_REQUESTED_BYTES,
@@ -380,7 +381,7 @@ pub struct StatusServer {
     addr: Option<SocketAddr>,
     server_config: Arc<VersionTrack<ServerConfig>>,
     cfg_controller: ConfigController,
-    reload_context: Option<Arc<crate::config_reload::ReloadContext>>,
+    reload_context: Option<Arc<config_reload::ReloadContext>>,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
@@ -446,13 +447,13 @@ impl StatusServer {
     }
 
     /// Retains startup inputs without enabling a reload route.
-    pub fn set_reload_context(&mut self, context: Arc<crate::config_reload::ReloadContext>) {
+    pub fn set_reload_context(&mut self, context: Arc<config_reload::ReloadContext>) {
         self.reload_context = Some(context);
     }
 
     /// Startup resolution evidence, absent for standalone status-server
     /// callers.
-    pub fn reload_context(&self) -> Option<&crate::config_reload::ReloadContext> {
+    pub fn reload_context(&self) -> Option<&config_reload::ReloadContext> {
         self.reload_context.as_deref()
     }
 
