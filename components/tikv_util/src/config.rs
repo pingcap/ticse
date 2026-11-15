@@ -43,21 +43,6 @@ pub enum ConfigError {
 
 const SIDECAR_RESERVED_CPU_CORES: f64 = 1.0;
 
-/// Serde newtype name used to mark a whole-field configuration comparison.
-pub const CONFIG_ATOMIC_MARKER: &str = "__config_atomic";
-
-/// Marks a setting as atomic for configuration comparison.
-///
-/// Use with `#[serde(serialize_with = "...")]`. JSON and TOML serialize the
-/// newtype's inner value unchanged; deserialization also remains unchanged.
-pub fn serialize_atomic<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
-where
-    T: ?Sized + Serialize,
-    S: Serializer,
-{
-    serializer.serialize_newtype_struct(CONFIG_ATOMIC_MARKER, value)
-}
-
 /// Serializes a hash set as a sequence sorted by element order, without cloning
 /// elements or changing the set. Use with `#[serde(serialize_with = "...")]`;
 /// deserialization remains unchanged.
@@ -1822,45 +1807,6 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
-
-    #[test]
-    fn test_serialize_atomic_preserves_json_and_toml_representation() {
-        #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
-        #[serde(default)]
-        struct Settings {
-            #[serde(serialize_with = "serialize_atomic")]
-            labels: std::collections::HashMap<String, String>,
-            #[serde(
-                serialize_with = "serialize_atomic",
-                skip_serializing_if = "std::collections::BTreeMap::is_empty"
-            )]
-            context: std::collections::BTreeMap<String, String>,
-        }
-
-        for populated in [false, true] {
-            let mut settings = Settings::default();
-            let expected = if populated {
-                settings.labels.insert("zone".into(), "east".into());
-                settings.context.insert("key".into(), "value".into());
-                serde_json::json!({
-                    "labels": {"zone": "east"},
-                    "context": {"key": "value"},
-                })
-            } else {
-                serde_json::json!({"labels": {}})
-            };
-            let json = serde_json::to_value(&settings).unwrap();
-            assert_eq!(json, expected);
-            assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), settings);
-            let toml = toml::to_string(&settings).unwrap();
-            assert!(!toml.contains(CONFIG_ATOMIC_MARKER));
-            assert_eq!(toml::from_str::<Settings>(&toml).unwrap(), settings);
-            assert_eq!(
-                serde_json::to_value(toml::from_str::<Settings>(&toml).unwrap()).unwrap(),
-                expected
-            );
-        }
-    }
 
     #[test]
     fn test_serialize_hash_set_sorted_preserves_membership() {

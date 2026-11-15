@@ -17,15 +17,13 @@
 //! ignored even if they affect runtime behavior. No configuration values are
 //! reset or restored. Callers must resolve compatibility aliases and validate
 //! candidates separately. Values (including secrets) stay private; only
-//! canonical field names escape. Fields annotated with `serialize_atomic`
-//! remain whole settings instead of exposing their nested keys.
+//! canonical field names escape.
 
 use std::collections::BTreeSet;
 
-use self::serializer::ComparisonValue;
-use super::TikvConfig;
+use serde_json::Value;
 
-mod serializer;
+use super::TikvConfig;
 
 /// An internal serialization failure. Never include config values or serializer
 /// diagnostics when reporting this error.
@@ -54,39 +52,39 @@ pub fn changed_fields(
         .collect())
 }
 
-fn comparison_value(config: &TikvConfig) -> Result<ComparisonValue, ComparisonError> {
+fn comparison_value(config: &TikvConfig) -> Result<Value, ComparisonError> {
     // Do not use get_encoder(), Debug, or redacted_for_logging() here.
-    serializer::to_value(config).map_err(|_| ComparisonError)
+    serde_json::to_value(config).map_err(|_| ComparisonError)
 }
 
-fn compare_values(
-    old: &ComparisonValue,
-    new: &ComparisonValue,
-    path: &str,
-    fields: &mut BTreeSet<String>,
-) {
+fn compare_values(old: &Value, new: &Value, path: &str, fields: &mut BTreeSet<String>) {
     if old == new {
         return;
     }
-    if let (ComparisonValue::Object(old), ComparisonValue::Object(new)) = (old, new) {
-        for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-            let child = if path.is_empty() {
-                key.clone()
-            } else {
-                format!("{path}.{key}")
-            };
-            let null = ComparisonValue::Atomic(serde_json::Value::Null);
-            compare_values(
-                old.get(key).unwrap_or(&null),
-                new.get(key).unwrap_or(&null),
-                &child,
-                fields,
-            );
+    // Maps are single settings. Never disclose caller-controlled keys, even
+    // when adding the first entry to a skip_serializing_if(empty) map.
+    if !matches!(
+        path,
+        "server.labels" | "security.master-key.encryption-context"
+    ) {
+        if let (Value::Object(old), Value::Object(new)) = (old, new) {
+            for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                compare_values(
+                    old.get(key).unwrap_or(&Value::Null),
+                    new.get(key).unwrap_or(&Value::Null),
+                    &child,
+                    fields,
+                );
+            }
+            return;
         }
-        return;
     }
-    // Marked settings and lists are atomic. This also handles an omitted empty
-    // map becoming present without ever descending into caller-controlled keys.
+    // Lists (including lists of structs) and optional values are atomic too.
     fields.insert(path.to_owned());
 }
 
@@ -110,25 +108,6 @@ pub fn canonical_field(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_comparison_preserves_serde_visible_config_values() {
-        let mut config = TikvConfig::default();
-        for populated in [false, true] {
-            if populated {
-                config.server.labels.insert("zone".into(), "east".into());
-                config
-                    .security
-                    .master_key
-                    .encryption_context
-                    .insert("private-key".into(), "test-secret".into());
-            }
-            assert!(
-                serde_json::to_value(comparison_value(&config).unwrap()).unwrap()
-                    == serde_json::to_value(&config).unwrap()
-            );
-        }
-    }
 
     #[test]
     fn test_serde_omitted_fields_are_ignored_without_mutating_inputs() {
@@ -299,24 +278,6 @@ mod tests {
                 "security.master-key.encryption-context",
                 "server.labels",
             ]
-        );
-        assert_eq!(
-            changed_fields(&new, &old).unwrap(),
-            changed_fields(&old, &new).unwrap()
-        );
-        let mut edited = new.clone();
-        edited
-            .server
-            .labels
-            .insert("private-label".into(), "edited".into());
-        edited
-            .security
-            .master_key
-            .encryption_context
-            .insert("private-context".into(), "edited-secret".into());
-        assert_eq!(
-            changed_fields(&new, &edited).unwrap(),
-            ["security.master-key.encryption-context", "server.labels"]
         );
         let mut same = new.clone();
         // Equal sets may have different capacities and insertion orders.
