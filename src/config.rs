@@ -3486,10 +3486,6 @@ pub fn check_critical_config(config: &TikvConfig) -> Result<(), String> {
 }
 
 fn get_last_config(data_dir: &str) -> Option<TikvConfig> {
-    // Preserve startup's historical handling of a missing persisted file.
-    if !Path::new(data_dir).join(LAST_CONFIG_FILE).exists() {
-        return None;
-    }
     load_last_config(data_dir).unwrap_or_else(|e| {
         panic!(
             "invalid auto generated configuration file {}, err {}",
@@ -3519,6 +3515,8 @@ pub fn check_critical_config_for_reload(config: &TikvConfig) -> Result<(), &'sta
     {
         previous.compatible_adjust();
         previous.adjust_cpu_limited_worker_counts();
+        // Best-effort normalization: old configs need not pass current validation
+        // rules.
         let _ = previous.validate();
         config
             .check_critical_cfg_with(&previous)
