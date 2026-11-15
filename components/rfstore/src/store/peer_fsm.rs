@@ -906,7 +906,7 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            CasualMessage::ProposeRaftLogBackupState { peer_id, update } => {
+            CasualMessage::ProposeRaftLogBackupRegionState { peer_id, update } => {
                 if peer_id != self.fsm.peer_id()
                     || !self.fsm.peer.is_leader()
                     || !self.fsm.peer.export_enabled(&self.ctx.global.backup_policy)
@@ -921,7 +921,7 @@ impl<'a> PeerMsgHandler<'a> {
                     return;
                 }
                 let mut builder = CustomBuilder::new();
-                builder.set_region_state(&update);
+                builder.set_raft_log_backup_region_state(&update);
                 let mut request = RaftCmdRequest::default();
                 request.mut_header().set_region_id(self.region_id());
                 request.mut_header().set_region_epoch(
@@ -3765,10 +3765,12 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
         let truncated_idx = self.peer.get_store().truncated_index();
-        let region_state = exporting::RegionState::current(self.ctx, peer_id);
-        let export_fence = self
-            .peer
-            .export_fence(&self.ctx.global.backup_policy, region_state.as_ref());
+        let raft_log_backup_region_state =
+            exporting::RaftLogBackupRegionState::current(self.ctx, peer_id);
+        let export_fence = self.peer.export_fence(
+            &self.ctx.global.backup_policy,
+            raft_log_backup_region_state.as_ref(),
+        );
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
@@ -3836,13 +3838,6 @@ impl<'a> PeerMsgHandler<'a> {
 
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
-            if let Some(state) = &region_state {
-                state.write(
-                    self.ctx.persist.unclassified_writes(),
-                    peer_id,
-                    self.fsm.peer.region(),
-                );
-            }
             // mem::take and mem::replace is a workaround for borrow checker.
             let mut raft_wb = std::mem::take(self.ctx.persist.unclassified_writes());
             self.peer.mut_store().truncate_raft_log(

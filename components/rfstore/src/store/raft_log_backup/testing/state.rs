@@ -1,10 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use crate::store::{PeerFsm, RaftContext, raft_log_backup::exporting::RegionState};
+use crate::store::{PeerFsm, RaftContext, raft_log_backup::exporting::RaftLogBackupRegionState};
 
 /// Compares state independently of dependency serialization order.
-pub fn assert_state(mut actual: RegionState, mut expected: RegionState) {
+pub fn assert_state(mut actual: RaftLogBackupRegionState, mut expected: RaftLogBackupRegionState) {
     for state in [&mut actual, &mut expected] {
         state
             .dependency_objects

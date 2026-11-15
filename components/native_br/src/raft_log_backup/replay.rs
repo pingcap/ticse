@@ -411,11 +411,13 @@ impl ReplaySession {
                 ReplayWork::Preprocess(input) => {
                     let first = input.block.first_index;
                     let last = input.block.last_index;
-                    input.decode().and_then(|entries| {
-                        replayer
+                    match input.decode() {
+                        Ok(entries) => replayer
                             .preprocess_block(entries, first, last)
-                            .map_err(Error::from)
-                    })
+                            .await
+                            .map_err(Error::from),
+                        Err(err) => Err(err),
+                    }
                 }
                 ReplayWork::Tail(input) => input
                     .decode()

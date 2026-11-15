@@ -47,7 +47,7 @@ use crate::{
 // so that we can force the follower peer to sync the snapshot first.
 pub const RAFT_INIT_LOG_TERM: u64 = 5;
 pub const RAFT_INIT_LOG_INDEX: u64 = 5;
-pub(crate) const RAFT_LOG_REGION_STATE_KEY: &[u8] = &[9];
+pub(crate) const RAFT_LOG_BACKUP_REGION_STATE_KEY: &[u8] = &[9];
 
 /// The initial region epoch version.
 pub const INIT_EPOCH_VER: u64 = 1;

@@ -836,9 +836,12 @@ impl ServerCluster {
                     .get_shard(shard_id)
                     .is_some_and(|shard| exporting::is_export_enabled(&shard.range, backup_policy))
                 {
-                    let export_fence =
-                        exporting::RegionState::load_ready(&raft, peer_id, truncated_idx)
-                            .map_or(truncated_idx, |state| state.exported_index);
+                    let export_fence = exporting::RaftLogBackupRegionState::load_ready(
+                        &raft,
+                        peer_id,
+                        truncated_idx,
+                    )
+                    .map_or(truncated_idx, |state| state.exported_index);
                     stats
                         .regions
                         .get_mut(&shard_id)

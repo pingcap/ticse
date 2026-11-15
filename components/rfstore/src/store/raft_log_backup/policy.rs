@@ -5,7 +5,6 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use arc_swap::ArcSwap;
 use futures::TryStreamExt;
 use kvproto::keyspacepb::KeyspaceMeta;
 use pd_client::PdClient;
@@ -19,27 +18,20 @@ pub const RAFT_LOG_BACKUP_INTERVAL: &str = "raft_log_backup_interval";
 pub type BackupIntervals = HashMap<u32, Duration>;
 
 struct PolicyState {
-    intervals: ArcSwap<BackupIntervals>,
     changes: watch::Sender<Arc<BackupIntervals>>,
 }
 impl Default for PolicyState {
     fn default() -> Self {
-        let intervals = Arc::new(HashMap::new());
-        let (changes, _) = watch::channel(intervals.clone());
-        Self {
-            intervals: ArcSwap::from(intervals),
-            changes,
-        }
+        let (changes, _) = watch::channel(Arc::new(HashMap::new()));
+        Self { changes }
     }
 }
 impl PolicyState {
     fn replace(&self, intervals: BackupIntervals) {
-        if **self.intervals.load() == intervals {
+        if **self.changes.borrow() == intervals {
             return;
         }
-        let intervals = Arc::new(intervals);
-        self.intervals.store(intervals.clone());
-        self.changes.send_replace(intervals);
+        self.changes.send_replace(Arc::new(intervals));
     }
 
     fn apply(&self, keyspaces: Vec<KeyspaceMeta>, initial: bool) {
@@ -47,7 +39,7 @@ impl PolicyState {
         let mut intervals = if initial {
             HashMap::new()
         } else {
-            (**self.intervals.load()).clone()
+            (**self.changes.borrow()).clone()
         };
         for meta in keyspaces {
             match backup_interval(&meta) {
@@ -100,7 +92,7 @@ impl BackupPolicy {
 
     /// Checks export policy with an allocation-free immutable map lookup.
     pub fn export_enabled(&self, id: u32) -> bool {
-        self.state.intervals.load().contains_key(&id)
+        self.state.changes.borrow().contains_key(&id)
     }
 
     /// Subscribes to parsed intervals and future policy changes.
@@ -131,7 +123,7 @@ fn backup_interval(meta: &KeyspaceMeta) -> Option<Duration> {
 #[cfg(test)]
 impl BackupPolicy {
     pub(crate) fn update(&self, updates: impl IntoIterator<Item = (u32, Option<Duration>)>) {
-        let mut intervals = (**self.state.intervals.load()).clone();
+        let mut intervals = (**self.state.changes.borrow()).clone();
         for (id, interval) in updates {
             if let Some(interval) = interval {
                 intervals.insert(id, interval);

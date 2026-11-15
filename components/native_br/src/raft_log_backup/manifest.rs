@@ -239,7 +239,7 @@ mod tests {
             epoch_version: epoch,
             start_key: range.start.to_vec(),
             end_key: range.end.to_vec(),
-            state: Some(rfenginepb::RegionState {
+            state: Some(rfenginepb::RaftLogBackupRegionState {
                 exported_index: index,
                 ..Default::default()
             })

@@ -41,7 +41,7 @@ pub enum CustomRaftLogType {
     SharedLockLockPut = 14,
     SharedLockLockDelete = 15,
     SharedLockModifies = 16,
-    UpdateExportState = 17,
+    UpdateRaftLogBackupRegionState = 17,
     // Note: Please make sure tiflash proxy is updated if you add a new type.
 }
 
@@ -63,7 +63,7 @@ impl From<u8> for CustomRaftLogType {
             14 => CustomRaftLogType::SharedLockLockPut,
             15 => CustomRaftLogType::SharedLockLockDelete,
             16 => CustomRaftLogType::SharedLockModifies,
-            17 => CustomRaftLogType::UpdateExportState,
+            17 => CustomRaftLogType::UpdateRaftLogBackupRegionState,
             _ => panic!("unexpected custom raft log type: {:?}", v),
         }
     }
@@ -403,7 +403,9 @@ impl<'a> CustomRaftLog<'a> {
     }
 
     /// Complete, already published backup coverage carried by this command.
-    pub fn get_region_state(&self) -> crate::Result<rfenginepb::RegionState> {
+    pub fn get_raft_log_backup_region_state(
+        &self,
+    ) -> crate::Result<rfenginepb::RaftLogBackupRegionState> {
         Ok(protobuf::parse_from_bytes(&self.data[HEADER_SIZE..])?)
     }
 
@@ -632,7 +634,9 @@ impl<'a> CustomRaftLog<'a> {
             CustomRaftLogType::SwitchMemTable => f.write_str("SwitchMemTable"),
             CustomRaftLogType::TriggerTrimOverBound => f.write_str("TriggerTrimOverBound"),
             CustomRaftLogType::TxnFileRef => f.write_str("TxnFileRef"),
-            CustomRaftLogType::UpdateExportState => f.write_str("UpdateExportState"),
+            CustomRaftLogType::UpdateRaftLogBackupRegionState => {
+                f.write_str("UpdateRaftLogBackupRegionState")
+            }
         }
     }
 
@@ -709,7 +713,7 @@ impl<'a> CustomRaftLog<'a> {
             }
             CustomRaftLogType::SwitchMemTable
             | CustomRaftLogType::TriggerTrimOverBound
-            | CustomRaftLogType::UpdateExportState => AffectMemtable::None,
+            | CustomRaftLogType::UpdateRaftLogBackupRegionState => AffectMemtable::None,
             _ => AffectMemtable::Write,
         }
     }
@@ -828,12 +832,15 @@ impl CustomBuilder {
     }
 
     /// Encodes a complete state after its objects have been published.
-    pub fn set_region_state(&mut self, state: &rfenginepb::RegionState) {
+    pub fn set_raft_log_backup_region_state(
+        &mut self,
+        state: &rfenginepb::RaftLogBackupRegionState,
+    ) {
         assert_eq!(self.buf.len(), HEADER_SIZE);
         assert!(state.has_initial_snapshot());
         assert!(state.exported_index >= state.get_initial_snapshot().index);
         self.buf.extend_from_slice(&state.write_to_bytes().unwrap());
-        self.set_type(CustomRaftLogType::UpdateExportState);
+        self.set_type(CustomRaftLogType::UpdateRaftLogBackupRegionState);
     }
 
     pub fn set_txn_file(&mut self, txn_file_ref: &kvenginepb::TxnFileRef) {
@@ -901,8 +908,8 @@ pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
 }
 
 /// Whether a custom payload only updates published backup coverage.
-pub fn is_region_state(data: &[u8]) -> bool {
-    data[0] == CustomRaftLogType::UpdateExportState as u8
+pub fn is_raft_log_backup_region_state(data: &[u8]) -> bool {
+    data[0] == CustomRaftLogType::UpdateRaftLogBackupRegionState as u8
 }
 
 pub fn is_txn_file_ref(data: &[u8]) -> bool {

@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     super::format::{SegmentMeta, SegmentWriter},
-    FlushResults, RegionState, new_initial_snapshot,
+    FlushResults, RaftLogBackupRegionState, new_initial_snapshot,
 };
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
@@ -158,7 +158,7 @@ pub(crate) type Scheduler = tikv_util::worker::Scheduler<Task>;
 struct RegionUpdate {
     region: Region,
     peer_id: u64,
-    state: RegionState,
+    state: RaftLogBackupRegionState,
     generated_initial_snapshot: bool,
 }
 
@@ -185,18 +185,20 @@ impl Publication {
         {
             let mut writer = SegmentWriter::new(context.compression_type);
             for region in keyspace {
-                let encoded = context.prepare_region_state(region).and_then(|update| {
-                    if update.state.exported_index >= region.target_index
-                        && !update.generated_initial_snapshot
-                    {
-                        results.insert(
-                            region.region.id,
-                            Ok(update.state.into_region_meta(update.region)),
-                        );
-                        return Ok(None);
-                    }
-                    context.encode_region(region, update, &mut writer).map(Some)
-                });
+                let encoded = context
+                    .prepare_raft_log_backup_region_state(region)
+                    .and_then(|update| {
+                        if update.state.exported_index >= region.target_index
+                            && !update.generated_initial_snapshot
+                        {
+                            results.insert(
+                                region.region.id,
+                                Ok(update.state.into_region_meta(update.region)),
+                            );
+                            return Ok(None);
+                        }
+                        context.encode_region(region, update, &mut writer).map(Some)
+                    });
                 match encoded {
                     Ok(Some(update)) => updates.push(update),
                     Ok(None) => {}
@@ -239,7 +241,7 @@ impl Publication {
         for update in self.updates {
             router.send_casual_msg(
                 update.region.id,
-                CasualMessage::ProposeRaftLogBackupState {
+                CasualMessage::ProposeRaftLogBackupRegionState {
                     peer_id: update.peer_id,
                     update: update.state.clone().into(),
                 },
@@ -298,12 +300,11 @@ impl SnapshotReason {
     }
 }
 
-impl RegionState {
+impl RaftLogBackupRegionState {
     /// Selects whether and why to construct a snapshot, after rejecting stale
     /// targets. Required baselines take precedence over a requested refresh.
-    /// A reset persists an empty state at the new epoch; a control change
-    /// clears state entirely. This distinction survives preprocessing and
-    /// restart.
+    /// An explicit range-version reset leaves an empty state; absent state
+    /// has a separate cause. This distinction survives persistence and restart.
     fn snapshot_creation_reason(
         &self,
         target: &Target,
@@ -443,7 +444,7 @@ impl PublishContext {
         }
         writer.append(target.region.id, entries)?;
         update.state.join(
-            rfenginepb::RegionState {
+            rfenginepb::RaftLogBackupRegionState {
                 epoch_version: target.region.get_region_epoch().version,
                 exported_index: target.target_index,
                 dependency_objects: to_dependencies(dependencies).into(),
@@ -488,9 +489,9 @@ impl PublishContext {
 
     /// Selects complete coverage for the frozen Region, including an existing
     /// baseline or a newly constructed snapshot.
-    fn prepare_region_state(&self, target: &Target) -> Result<RegionUpdate> {
+    fn prepare_raft_log_backup_region_state(&self, target: &Target) -> Result<RegionUpdate> {
         let epoch_version = target.region.get_region_epoch().version;
-        let previous_state = RegionState::load(&self.raft, target.peer_id);
+        let previous_state = RaftLogBackupRegionState::load(&self.raft, target.peer_id);
         // A Region can change version after Store dispatch.
         if previous_state
             .as_ref()
@@ -513,7 +514,7 @@ impl PublishContext {
         let mut state = previous_state
             .filter(|state| state.epoch_version == epoch_version)
             .unwrap_or_else(|| {
-                rfenginepb::RegionState {
+                rfenginepb::RaftLogBackupRegionState {
                     epoch_version,
                     ..Default::default()
                 }
@@ -538,7 +539,7 @@ impl PublishContext {
         &self,
         target: &Target,
         reason: SnapshotReason,
-    ) -> Result<RegionState> {
+    ) -> Result<RaftLogBackupRegionState> {
         if !target.meta.initial_flushed()
             || target.meta.seq.max(target.meta.data_sequence) > target.target_index
         {
@@ -553,7 +554,7 @@ impl PublishContext {
         NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
             .with_label_values(&[reason.as_str()])
             .inc();
-        Ok(rfenginepb::RegionState {
+        Ok(rfenginepb::RaftLogBackupRegionState {
             epoch_version: target.region.get_region_epoch().version,
             exported_index: snapshot.index,
             initial_snapshot: Some(snapshot).into(),
@@ -657,7 +658,7 @@ mod tests {
     fn test_snapshot_reason_preserves_gc_boundary_and_refresh_noop() {
         let mut target = target(301, 501, 17, 30);
         target.meta.data_sequence = 10;
-        let state: RegionState = rfenginepb::RegionState {
+        let state: RaftLogBackupRegionState = rfenginepb::RaftLogBackupRegionState {
             epoch_version: target.region.get_region_epoch().version,
             exported_index: 10,
             initial_snapshot: Some(new_initial_snapshot(&target.region, &target.meta)).into(),
@@ -730,8 +731,10 @@ mod tests {
         publication.propose_updates(&exporter.runner.router);
         for ordinal in 0..2 {
             let (id, message) = exporter.peers.recv_timeout(Duration::from_secs(3)).unwrap();
-            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupState { update, .. }) =
-                *message
+            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupRegionState {
+                update,
+                ..
+            }) = *message
             else {
                 panic!("expected snapshot progress")
             };

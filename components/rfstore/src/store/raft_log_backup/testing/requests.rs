@@ -13,7 +13,7 @@ use crate::{
     RaftRouter, RaftRouterReceiver, Result,
     store::{
         Callback, PeerMsg, StoreMsg, cmd_resp,
-        raft_log_backup::exporting::{BackupResults, collect_region_states},
+        raft_log_backup::exporting::{BackupResults, collect_raft_log_backup_region_states},
     },
 };
 
@@ -31,7 +31,7 @@ impl RequestHarness {
     /// Starts a request for the supplied Regions at their current epochs.
     pub fn request(&self, ids: &[u64], force: bool) -> PendingRequest<'_> {
         PendingRequest(
-            collect_region_states(
+            collect_raft_log_backup_region_states(
                 self.router.clone(),
                 self.store_id,
                 ids.iter()

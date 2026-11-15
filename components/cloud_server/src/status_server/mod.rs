@@ -3520,7 +3520,7 @@ impl StatusServer {
             request.backup_ts_ttl_secs,
         )
         .await;
-        let results = exporting::collect_region_states(
+        let results = exporting::collect_raft_log_backup_region_states(
             ctx.router.clone(),
             store_id,
             regions,

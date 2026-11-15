@@ -16,7 +16,8 @@ use rfenginepb::{FileDependency, InitialSnapshot};
 use crate::store::{
     Peer, RaftContext,
     peer::PreprocessContext,
-    peer_storage::{RAFT_LOG_REGION_STATE_KEY, encode_snap_data},
+    peer_storage::{RAFT_LOG_BACKUP_REGION_STATE_KEY, encode_snap_data},
+    raft_log_backup,
 };
 
 /// Captures an initial-flushed Region snapshot for raft-log backup replay.
@@ -31,7 +32,7 @@ pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapsho
 /// allocating keyspace boundary buffers.
 pub fn is_export_enabled(
     range: &kvengine::ShardRange,
-    config: &crate::store::raft_log_backup::policy::BackupPolicy,
+    config: &raft_log_backup::policy::BackupPolicy,
 ) -> bool {
     if range.outer_end.is_empty() || !config.export_enabled(range.keyspace_id) {
         return false;
@@ -61,10 +62,7 @@ impl Peer {
 
     /// Queries current keyspace policy for the complete preprocessed shard
     /// range.
-    pub fn export_enabled(
-        &self,
-        config: &crate::store::raft_log_backup::policy::BackupPolicy,
-    ) -> bool {
+    pub fn export_enabled(&self, config: &raft_log_backup::policy::BackupPolicy) -> bool {
         let Some(meta) = self.get_store().shard_meta.as_ref() else {
             return false;
         };
@@ -73,8 +71,8 @@ impl Peer {
 
     pub(crate) fn export_fence(
         &self,
-        config: &crate::store::raft_log_backup::policy::BackupPolicy,
-        state: Option<&RegionState>,
+        config: &raft_log_backup::policy::BackupPolicy,
+        state: Option<&RaftLogBackupRegionState>,
     ) -> u64 {
         if !self.export_enabled(config) {
             return u64::MAX;
@@ -93,20 +91,20 @@ impl Peer {
 impl PreprocessContext<'_> {
     /// Installs committed publication coverage in the same batch as metadata
     /// preprocessing. Local policy changes do not affect committed commands.
-    pub(crate) fn update_region_state(
+    pub(crate) fn update_raft_log_backup_region_state(
         &mut self,
         peer_id: u64,
         region: &Region,
-        mut state: RegionState,
+        mut state: RaftLogBackupRegionState,
     ) {
         if state.epoch_version != region.get_region_epoch().version {
             return;
         }
         let current = self
             .writes
-            .get_state(peer_id, RAFT_LOG_REGION_STATE_KEY)
-            .and_then(RegionState::decode)
-            .or_else(|| RegionState::load(self.raft, peer_id));
+            .get_state(peer_id, RAFT_LOG_BACKUP_REGION_STATE_KEY)
+            .and_then(RaftLogBackupRegionState::decode)
+            .or_else(|| RaftLogBackupRegionState::load(self.raft, peer_id));
         if let Some(mut current) = current.filter(|s| s.epoch_version == state.epoch_version) {
             current.join(state);
             state = current;
@@ -115,8 +113,8 @@ impl PreprocessContext<'_> {
     }
 
     /// Starts a new export interval in the triggering event's write batch.
-    pub(crate) fn reset_region_state(&mut self, peer_id: u64, region: &Region) {
-        let state = RegionState::from(rfenginepb::RegionState {
+    pub(crate) fn reset_raft_log_backup_region_state(&mut self, peer_id: u64, region: &Region) {
+        let state = RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
             epoch_version: region.get_region_epoch().version,
             ..Default::default()
         });
@@ -144,35 +142,35 @@ impl RegenerateSnapshotGauge {
 
 /// Raft-log backup progress and replay baseline for one Region range version.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct RegionState(rfenginepb::RegionState);
+pub struct RaftLogBackupRegionState(rfenginepb::RaftLogBackupRegionState);
 
-impl From<rfenginepb::RegionState> for RegionState {
-    fn from(state: rfenginepb::RegionState) -> Self {
+impl From<rfenginepb::RaftLogBackupRegionState> for RaftLogBackupRegionState {
+    fn from(state: rfenginepb::RaftLogBackupRegionState) -> Self {
         Self(state)
     }
 }
 
-impl From<RegionState> for rfenginepb::RegionState {
-    fn from(state: RegionState) -> Self {
+impl From<RaftLogBackupRegionState> for rfenginepb::RaftLogBackupRegionState {
+    fn from(state: RaftLogBackupRegionState) -> Self {
         state.0
     }
 }
 
-impl Deref for RegionState {
-    type Target = rfenginepb::RegionState;
+impl Deref for RaftLogBackupRegionState {
+    type Target = rfenginepb::RaftLogBackupRegionState;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl DerefMut for RegionState {
+impl DerefMut for RaftLogBackupRegionState {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
-impl RegionState {
+impl RaftLogBackupRegionState {
     /// Combines published coverage with the Region identity frozen for export.
     pub fn into_region_meta(self, region: Region) -> rfenginepb::RegionMeta {
         rfenginepb::RegionMeta {
@@ -187,7 +185,7 @@ impl RegionState {
 
     /// Loads the state visible in rfengine for this Peer.
     pub fn load(raft: &rfengine::RfEngine, peer_id: u64) -> Option<Self> {
-        let data = raft.get_state(peer_id, RAFT_LOG_REGION_STATE_KEY)?;
+        let data = raft.get_state(peer_id, RAFT_LOG_BACKUP_REGION_STATE_KEY)?;
         Self::decode(&data)
     }
 
@@ -202,7 +200,10 @@ impl RegionState {
 
     /// Reads pending batch writes before the state visible in rfengine.
     pub(crate) fn current(ctx: &RaftContext, peer_id: u64) -> Option<Self> {
-        if let Some(data) = ctx.persist.get_state(peer_id, RAFT_LOG_REGION_STATE_KEY) {
+        if let Some(data) = ctx
+            .persist
+            .get_state(peer_id, RAFT_LOG_BACKUP_REGION_STATE_KEY)
+        {
             return Self::decode(data);
         }
         Self::load(&ctx.global.engines.raft, peer_id)
@@ -265,15 +266,14 @@ impl RegionState {
         changed
     }
 
-    /// Saves the state in a Raft batch, including a batch that truncates the
-    /// logs covered by it.
+    /// Saves the state in the committed-entry preprocessing batch.
     pub fn write(&self, wb: &mut rfengine::WriteBatch, peer_id: u64, region: &Region) {
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
         wb.set_state(
             peer_id,
             region.id,
             keyspace_id,
-            RAFT_LOG_REGION_STATE_KEY,
+            RAFT_LOG_BACKUP_REGION_STATE_KEY,
             &self.write_to_bytes().unwrap(),
         );
     }
@@ -325,7 +325,7 @@ pub(super) mod tests {
             .raft
             .write(std::mem::take(ctx.persist.unclassified_writes()))
             .unwrap();
-        let stored = RegionState::load(&ctx.global.engines.raft, 103);
+        let stored = RaftLogBackupRegionState::load(&ctx.global.engines.raft, 103);
         let policies = &ctx.global.backup_policy;
         assert!(!peer.peer.export_enabled(policies));
         assert_eq!(peer.peer.export_fence(policies, Some(&published)), u64::MAX);
@@ -336,7 +336,10 @@ pub(super) mod tests {
         policies.update([(1, None)]);
         assert_eq!(peer.peer.export_fence(policies, Some(&published)), u64::MAX);
         policies.update([(1, Some(std::time::Duration::from_secs(60)))]);
-        assert_eq!(RegionState::load(&ctx.global.engines.raft, 103), stored);
+        assert_eq!(
+            RaftLogBackupRegionState::load(&ctx.global.engines.raft, 103),
+            stored
+        );
         assert_eq!(peer.peer.export_fence(policies, Some(&published)), 40);
 
         // Topology alone changes eligibility, with no new PD event or peer control.
@@ -367,8 +370,9 @@ pub(super) mod tests {
         meta.data_sequence = 30;
         meta.seq = 30;
         env.peer.peer.last_applying_idx = 30;
-        PreprocessContext::from_raft_context(&mut env.ctx).reset_region_state(103, &region);
-        let empty = RegionState::current(&env.ctx, 103).unwrap();
+        PreprocessContext::from_raft_context(&mut env.ctx)
+            .reset_raft_log_backup_region_state(103, &region);
+        let empty = RaftLogBackupRegionState::current(&env.ctx, 103).unwrap();
         assert_eq!(empty.epoch_version, region.get_region_epoch().version);
         assert!(!empty.has_initial_snapshot());
         assert_eq!(
@@ -377,10 +381,10 @@ pub(super) mod tests {
                 .export_fence(&env.ctx.global.backup_policy, Some(&old)),
             env.peer.peer.get_store().truncated_index()
         );
-        PreprocessContext::from_raft_context(&mut env.ctx).update_region_state(
+        PreprocessContext::from_raft_context(&mut env.ctx).update_raft_log_backup_region_state(
             103,
             &region,
-            rfenginepb::RegionState {
+            rfenginepb::RaftLogBackupRegionState {
                 epoch_version: old.epoch_version,
                 exported_index: 50,
                 ..old.clone().into()
@@ -391,20 +395,23 @@ pub(super) mod tests {
             let mut incoming = old.clone();
             incoming.epoch_version = epoch_version;
             PreprocessContext::from_raft_context(&mut env.ctx)
-                .update_region_state(103, &region, incoming);
+                .update_raft_log_backup_region_state(103, &region, incoming);
         }
-        assert_eq!(RegionState::current(&env.ctx, 103).unwrap(), empty);
+        assert_eq!(
+            RaftLogBackupRegionState::current(&env.ctx, 103).unwrap(),
+            empty
+        );
 
         // Publication establishes a snapshot for the new epoch.
         assert!(
-            !RegionState::current(&env.ctx, 103)
+            !RaftLogBackupRegionState::current(&env.ctx, 103)
                 .unwrap()
                 .has_initial_snapshot()
         );
-        PreprocessContext::from_raft_context(&mut env.ctx).update_region_state(
+        PreprocessContext::from_raft_context(&mut env.ctx).update_raft_log_backup_region_state(
             103,
             &region,
-            rfenginepb::RegionState {
+            rfenginepb::RaftLogBackupRegionState {
                 epoch_version: region.get_region_epoch().version,
                 exported_index: 30,
                 initial_snapshot: Some(new_initial_snapshot(
@@ -417,7 +424,7 @@ pub(super) mod tests {
             .into(),
         );
         env.persist_batch();
-        let renewed = RegionState::load(&env.ctx.global.engines.raft, 103).unwrap();
+        let renewed = RaftLogBackupRegionState::load(&env.ctx.global.engines.raft, 103).unwrap();
         assert_eq!(renewed.epoch_version, region.get_region_epoch().version);
         assert_eq!(renewed.get_initial_snapshot().index, 30);
         assert!(renewed.dependency_objects.is_empty());
@@ -425,10 +432,10 @@ pub(super) mod tests {
         // Conf changes preserve range-version progress.
         region.mut_region_epoch().conf_ver += 1;
         env.peer.peer.mut_store().preprocessed_region = Some(region.clone());
-        PreprocessContext::from_raft_context(&mut env.ctx).update_region_state(
+        PreprocessContext::from_raft_context(&mut env.ctx).update_raft_log_backup_region_state(
             103,
             &region,
-            rfenginepb::RegionState {
+            rfenginepb::RaftLogBackupRegionState {
                 epoch_version: region.get_region_epoch().version,
                 exported_index: 35,
                 ..renewed.clone().into()
@@ -436,7 +443,9 @@ pub(super) mod tests {
             .into(),
         );
         assert_eq!(
-            RegionState::current(&env.ctx, 103).unwrap().exported_index,
+            RaftLogBackupRegionState::current(&env.ctx, 103)
+                .unwrap()
+                .exported_index,
             35
         );
     }
@@ -475,7 +484,10 @@ pub(super) mod tests {
         raft.stop_worker(true);
         drop(raft);
         let recovered = open_raft(dir.path());
-        assert_state(RegionState::load(&recovered, 103).unwrap(), expected);
+        assert_state(
+            RaftLogBackupRegionState::load(&recovered, 103).unwrap(),
+            expected,
+        );
     }
 
     /// Builds a snapshot baseline and its published dependency tail.
@@ -483,8 +495,8 @@ pub(super) mod tests {
         snapshot: (u64, &[u8]),
         exported_index: u64,
         dependencies: &[(FileType, u64, u64)],
-    ) -> RegionState {
-        let mut state = rfenginepb::RegionState::new();
+    ) -> RaftLogBackupRegionState {
+        let mut state = rfenginepb::RaftLogBackupRegionState::new();
         let region = initial_region(13, 211, 103);
         state.epoch_version = region.get_region_epoch().version;
         let mut meta = ShardMeta::default();

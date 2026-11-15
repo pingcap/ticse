@@ -21,7 +21,7 @@ use crate::{
         CasualMessage, PeerMsg, StoreMsg,
         raft_log_backup::{
             exporting::{
-                RegionState,
+                RaftLogBackupRegionState,
                 worker::{Runner, Target, Task},
             },
             format::{SegmentMeta, decode_region_block},
@@ -61,7 +61,7 @@ impl Exporter {
         };
         let mut updates = BTreeSet::new();
         while let Ok((region_id, message)) = self.peers.try_recv() {
-            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupState {
+            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupRegionState {
                 peer_id,
                 update,
             }) = *message
@@ -129,7 +129,7 @@ impl Exporter {
     /// Persists a baseline and source WAL history for a publication target.
     pub fn seed(&self, target: &Target, exported_index: u64, entries: &[Entry]) {
         let region = &target.region;
-        let mut state = RegionState::from(rfenginepb::RegionState {
+        let mut state = RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
             epoch_version: target.region.get_region_epoch().version,
             exported_index,
             ..Default::default()

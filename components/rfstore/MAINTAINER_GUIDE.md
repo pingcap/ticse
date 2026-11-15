@@ -615,8 +615,7 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   preprocessing and its rfengine batch. Progress joins within one `epoch.version`
   because overlapping publications may have been built from older state.
   Topology changes replace progress with an empty interval in the same batch;
-  delayed commands from another version are no-ops. Snapshot reception also
-  resets progress, since it does not prove archive coverage.
+  delayed commands from another version are no-ops.
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata
   changes; advancing it beyond persisted data must not skip ordinary replay writes.
@@ -627,9 +626,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   decisions, and the caller rejects another range version's publication.
 - Archive states become usable after their data and segment metadata objects
   have been uploaded. Replicating that progress continues in the background to
-  support future exports and the log GC fence. Log GC persists progress together
-  with truncation. Offline replay treats export-state commands as no-ops,
-  preserving their indexes and terms.
+  support future exports and the log GC fence. Progress persistence belongs to
+  committed-entry preprocessing. Offline replay treats export-state commands as
+  no-ops, preserving their indexes and terms.
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.
@@ -1215,7 +1214,11 @@ Recover handler overview.
   Retained inputs can hide a source-accepted ingest. Replay rewrites conflicting
   SSTs as WRITE-only L0s under new IDs, preserving data/index bytes. Their
   synthetic version follows the ingest index; ordering against delayed source
-  flushes remains unresolved, as documented at the rewrite call site.
+  flushes remains unresolved, as documented at the rewrite call site. Only
+  conflicting SSTs undergo rewrite on the DFS runtime. The Region awaits each
+  result before advancing its target layout, releasing the replay worker without
+  holding its thread-local context. The Region future owns cancellation of these
+  tasks; they retain only the engine and rewrite inputs.
   This boundary requires careful review: hard-limit switches happen during writes,
   and a flush record can follow later writes in another batch. Replay loads the
   retained SST snapshot first, then passes entries above its data sequence to

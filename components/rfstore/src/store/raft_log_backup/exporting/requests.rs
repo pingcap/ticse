@@ -80,7 +80,7 @@ pub type FlushResults = HashMap<u64, std::result::Result<rfenginepb::RegionMeta,
 /// Confirms ordinary leader snapshot reads before publishing one Store flush.
 /// Read failures remain local to their Regions. The timestamp barrier belongs
 /// to the caller; successful reads do not wait for newer committed entries.
-pub async fn collect_region_states(
+pub async fn collect_raft_log_backup_region_states(
     router: RaftRouter,
     store_id: u64,
     requested_regions: Vec<metapb::Region>,
@@ -322,7 +322,7 @@ mod tests {
     fn published(region_id: u64, epoch: u64, index: u64) -> rfenginepb::RegionMeta {
         let mut region = crate::store::initial_region(1, region_id, region_id);
         region.mut_region_epoch().version = epoch;
-        super::super::RegionState::from(rfenginepb::RegionState {
+        super::super::RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
             epoch_version: epoch,
             exported_index: index,
             initial_snapshot: Some(rfenginepb::InitialSnapshot::default()).into(),
