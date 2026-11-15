@@ -2765,6 +2765,8 @@ impl TikvConfig {
     /// Validates and normalizes the configuration without updating live
     /// metrics. Filesystem access is read-only; initialization remains the
     /// caller's job.
+    /// Validation may log configuration values, including for rejected reload
+    /// candidates.
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.log.validate()?;
         self.readpool.validate()?;

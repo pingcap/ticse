@@ -1000,14 +1000,18 @@ impl MaxTsConfig {
                 "storage.max-ts.max-drift {:?} is smaller than or equal to storage.max-ts.cache-sync-interval {:?}",
                 self.max_drift, self.cache_sync_interval,
             );
-            error!("storage.max-ts.max-drift must exceed storage.max-ts.cache-sync-interval");
+            error!("{}", msg);
             return Err(msg.into());
         }
 
         if let Err(e) = concurrency_manager::ActionOnInvalidMaxTs::try_from(
             self.action_on_invalid_update.as_str(),
         ) {
-            error!("storage.max-ts.action-on-invalid-update is set to an invalid value");
+            error!(
+                "storage.max-ts.action-on-invalid-update is set to an invalid value {}, \
+                change to action panic",
+                self.action_on_invalid_update,
+            );
             return Err(e.into());
         }
 

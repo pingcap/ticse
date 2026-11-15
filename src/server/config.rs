@@ -482,7 +482,10 @@ impl Config {
         if !self.advertise_addr.is_empty() {
             box_try!(config::check_addr(&self.advertise_addr));
         } else {
-            info!("no advertise-addr is specified, falling back to default addr");
+            info!(
+                "no advertise-addr is specified, falling back to default addr";
+                "addr" => %self.addr
+            );
             self.advertise_addr = self.addr.clone();
         }
         if box_try!(config::check_addr(&self.advertise_addr)) {
@@ -504,12 +507,16 @@ impl Config {
                     ));
                 }
             } else if !status_addr_unspecified {
-                info!("no advertise-status-addr is specified, falling back to status-addr");
+                info!(
+                    "no advertise-status-addr is specified, falling back to status-addr";
+                    "status-addr" => %self.status_addr
+                );
                 self.advertise_status_addr = self.status_addr.clone();
             } else {
                 info!(
                     "no advertise-status-addr is specified, and we can't falling back to \
-                    status-addr because it is invalid as advertise-status-addr"
+                    status-addr because it is invalid as advertise-status-addr";
+                    "status-addr" => %self.status_addr
                 );
             }
         }
