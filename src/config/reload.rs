@@ -17,7 +17,7 @@
 //! ignored even if they affect runtime behavior. No configuration values are
 //! reset or restored. Callers must resolve compatibility aliases and validate
 //! candidates separately. Values (including secrets) stay private; only
-//! canonical field names escape.
+//! serialized field names escape.
 
 use std::collections::BTreeSet;
 
@@ -36,6 +36,7 @@ pub struct ComparisonError;
 /// restart-only and secret fields. Fields omitted by serde are not compared,
 /// even alongside visible edits. This neither mutates inputs nor checks for
 /// serialization loss; callers must resolve aliases and validate candidates.
+/// Paths retain their serialized names without legacy-name normalization.
 pub fn changed_fields(
     current: &TikvConfig,
     candidate: &TikvConfig,
@@ -44,12 +45,7 @@ pub fn changed_fields(
     let new = comparison_value(candidate)?;
     let mut fields = BTreeSet::new();
     compare_values(&old, &new, "", &mut fields);
-    Ok(fields
-        .iter()
-        .map(|field| canonical_field(field).to_owned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect())
+    Ok(fields.into_iter().collect())
 }
 
 fn comparison_value(config: &TikvConfig) -> Result<Value, ComparisonError> {
@@ -90,23 +86,6 @@ fn compare_values(old: &Value, new: &Value, path: &str, fields: &mut BTreeSet<St
     }
     // Lists (including lists of structs) and optional values are atomic too.
     fields.insert(path.to_owned());
-}
-
-/// Maps consumed legacy names to the fields that receive their effective value.
-/// Other names already come from serde, not Rust identifiers.
-pub fn canonical_field(path: &str) -> &str {
-    match path {
-        "log-level" => "log.level",
-        "log-file" => "log.file.filename",
-        "log-format" => "log.format",
-        "log-rotation-size" => "log.file.max-size",
-        "raftstore.region-max-size" => "coprocessor.region-max-size",
-        "raftstore.region-split-size" => "coprocessor.region-split-size",
-        "raftstore.skip-store-size-metrics-threshold" => {
-            "raftstore.skip-storage-size-metrics-threshold"
-        }
-        _ => path,
-    }
 }
 
 #[cfg(test)]

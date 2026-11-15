@@ -323,8 +323,10 @@ candidates or historical settings. Serde-visible comparison
 (`tikv::config::reload`) must precede the partial online diff. Serde alone controls
 field visibility and precision: omitted fields, even runtime-affecting ones, are
 not compared, and no round-trip or typed-equality coverage check is performed.
-Candidate validation remains separate; only canonical field paths, never
-comparison values, are diagnostic output.
+Candidate validation remains separate; diagnostics expose field paths, never
+comparison values. Override diagnostics match names literally rather than
+duplicating compatibility migrations, so legacy names may be missing or retain
+their old spelling; effective config resolution still applies compatibility.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.

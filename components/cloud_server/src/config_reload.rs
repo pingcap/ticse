@@ -23,7 +23,7 @@ use security::SecurityConfig;
 use serde::Serialize;
 use tikv::config::{
     TikvConfig, check_critical_config_for_reload,
-    reload::{ComparisonError, canonical_field, changed_fields},
+    reload::{ComparisonError, changed_fields},
 };
 
 use crate::setup::{
@@ -90,7 +90,7 @@ impl StartupEffectiveSettings {
         }
     }
 
-    /// Reports only originating canonical fields, never captured values.
+    /// Reports only originating field names, never captured values.
     pub fn changed_fields(&self, candidate: &Self) -> Vec<String> {
         let mut fields = Vec::new();
         macro_rules! tls {
@@ -247,6 +247,10 @@ fn observe_overrides(
     source: OverrideSource,
     overrides: &mut BTreeSet<OverrideDiagnostic>,
 ) -> Result<(), ComparisonError> {
+    // Match names literally instead of duplicating compatibility migrations.
+    // Legacy names may yield missing diagnostics or retain their old spelling,
+    // since these snapshots can precede adjustment. Effective config resolution
+    // still runs the normal compatibility adjustments independently.
     for field in changed_fields(before, after)? {
         if supplied.contains(&field) {
             overrides.insert(OverrideDiagnostic { field, source });
@@ -256,7 +260,7 @@ fn observe_overrides(
 }
 
 fn supplied_fields(value: &toml::Value, path: &str, fields: &mut BTreeSet<String>) {
-    fields.insert(canonical_field(path).to_owned());
+    fields.insert(path.to_owned());
     if let toml::Value::Table(table) = value {
         for (key, value) in table {
             let path = if path.is_empty() {
@@ -461,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn test_override_diagnostics_use_canonical_supplied_fields() {
+    fn test_override_diagnostics_match_supplied_names_without_legacy_normalization() {
         let (mut context, dir) = fixture();
         let mut app = clap::App::new("test");
         for name in [
@@ -497,7 +501,7 @@ mod tests {
             resolved.overrides,
             [
                 OverrideDiagnostic {
-                    field: "log.level".into(),
+                    field: "log-level".into(),
                     source: OverrideSource::CommandLine
                 },
                 OverrideDiagnostic {
@@ -515,6 +519,25 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // Current names still identify the effective field.
+        let modern = context
+            .resolve(&text.replace("log-level = 'error'", "[log]\nlevel = 'error'"))
+            .unwrap();
+        assert_eq!(
+            modern.overrides,
+            [
+                OverrideDiagnostic {
+                    field: "log.level".into(),
+                    source: OverrideSource::CommandLine
+                },
+                resolved.overrides[1].clone(),
+            ]
+        );
+        // Resetting an already-default legacy field produces no diff, so its
+        // override diagnostic is absent even though the CLI still takes effect.
+        let legacy_default = context.resolve(&text.replace("'error'", "'info'")).unwrap();
+        assert_eq!(legacy_default.overrides, [resolved.overrides[1].clone()]);
+        assert_eq!(legacy_default.config.log.level, slog::Level::Debug.into());
         let omitted = context.resolve(&file_in(&dir, "")).unwrap();
         assert!(omitted.overrides.is_empty());
         assert_eq!(
