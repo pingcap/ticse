@@ -620,7 +620,12 @@ impl FdCache {
                 Ok(v.file.clone())
             }
             GuardResult::Guard(holder) => {
-                let file = Arc::new(std::fs::File::open(path).table_ctx(file_id, "FdCache::get")?);
+                let file = match std::fs::File::open(path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(table::Error::LocalFileMissing(file_id));
+                    }
+                    result => Arc::new(result.table_ctx(file_id, "FdCache::get")?),
+                };
                 let fd = Arc::new(CachedFd::new(file, now_ns));
                 let _ = holder.insert(fd.clone());
                 Ok(fd.file.clone())

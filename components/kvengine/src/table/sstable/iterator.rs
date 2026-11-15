@@ -808,3 +808,7 @@ mod tests {
         assert_eq!(iterator.idx, 2); // Should point to the last entry
     }
 }
+
+#[cfg(test)]
+#[path = "retry_evaluation.rs"]
+mod retry_evaluation;

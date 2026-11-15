@@ -671,6 +671,10 @@ pub enum Error {
     FormatLimitExceeded,
     #[error("Invalid magic number")]
     InvalidMagicNumber,
+    /// A missing local backing file; retry requires separate retirement
+    /// evidence.
+    #[error("local file {0} is missing")]
+    LocalFileMissing(u64),
     #[error("IO error: {0}")]
     Io(String),
     #[error("EOF")]
