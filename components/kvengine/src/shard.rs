@@ -127,7 +127,7 @@ pub enum ApproxSplitKey {
 }
 
 pub struct Shard {
-    // Shared with captured read views; never reset or reused by a replacement shard.
+    // Shared with captured read views; a replacement shard gets its own flag.
     pub(crate) retired_read_view: Arc<AtomicBool>,
     pub engine_id: u64,
     pub id: u64,

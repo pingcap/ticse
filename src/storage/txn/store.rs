@@ -11,7 +11,7 @@ use crate::storage::{
 
 /// Runs the canonical per-key BatchGet loop with caller-owned cooperative
 /// reschedule checkpoints while preserving request order and one statistics
-/// entry per key.
+/// entry per processed key. A routing error aborts the complete batch.
 pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
     store: &S,
     keys: &[Key],
@@ -33,8 +33,20 @@ pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
         } else {
             store.get(key, &mut key_statistics)
         };
-        results.push(result);
         statistics.push(key_statistics);
+        // Routing errors invalidate the entire attempt. Returning them inside
+        // per-key results would hide the Region error from the RPC retry path.
+        if matches!(
+            &result,
+            Err(Error(box ErrorInner::Engine(tikv_kv::Error(
+                box tikv_kv::ErrorInner::Request(_),
+            )))) | Err(Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::Kv(
+                tikv_kv::Error(box tikv_kv::ErrorInner::Request(_)),
+            )))))
+        ) {
+            return Err(result.unwrap_err());
+        }
+        results.push(result);
         let processed_keys = index + 1;
         if checkpoint_keys != 0
             && processed_keys < keys.len()

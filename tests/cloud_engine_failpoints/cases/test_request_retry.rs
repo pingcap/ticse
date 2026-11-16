@@ -16,7 +16,7 @@ use std::{
     fs,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -24,7 +24,7 @@ use std::{
 };
 
 use kvengine::table::{get_local_dir, sstable::new_filename};
-use kvproto::kvrpcpb::{GetRequest, ScanRequest};
+use kvproto::kvrpcpb::{BatchGetRequest, GetRequest, ScanRequest};
 use protobuf::Message;
 use test_cloud_server::{ServerCluster, alloc_node_id, must_wait};
 use tikv_util::config::{ReadableDuration, ReadableSize};
@@ -42,6 +42,7 @@ fn value(i: usize) -> Vec<u8> {
 
 enum ReadRequest {
     Get,
+    BatchGet,
     Scan { reversed: bool },
     Dag,
 }
@@ -50,13 +51,17 @@ enum ReadRequest {
 // peer's files without waiting for the periodic GC timer.
 fn run_retired_read_retry(request: ReadRequest) {
     let cop = matches!(request, ReadRequest::Dag);
-    let scan = !matches!(request, ReadRequest::Get);
+    let scan = matches!(request, ReadRequest::Scan { .. } | ReadRequest::Dag);
+    let batch = matches!(request, ReadRequest::BatchGet);
     let reversed = matches!(request, ReadRequest::Scan { reversed: true });
     let key: fn(usize) -> Vec<u8> = if cop { row_key } else { key };
     let value: fn(usize) -> Vec<u8> = if cop { row_value } else { value };
     let count = if cop { 3000 } else { 100 };
     let nodes = (0..3).map(|_| alloc_node_id()).collect();
     let mut cluster = ServerCluster::new(nodes, |_, cfg| {
+        // The blocking failpoint must not occupy a gRPC completion queue:
+        // that queue also receives the Raft messages needed to remove the peer.
+        cfg.storage.enable_get_in_read_pool = true;
         cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::hours(1);
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::hours(1);
         cfg.storage.block_cache.capacity = Some(ReadableSize(0).into());
@@ -119,7 +124,13 @@ fn run_retired_read_retry(request: ReadRequest) {
     } else {
         "cloud_store_before_fallible_get"
     };
+    let get_calls = AtomicUsize::new(0);
     let guard = FailpointGuard::new().cfg_callback(hook, move || {
+        // The first batch key has already produced a value when the second
+        // lookup pauses; a Region error must discard that buffered value too.
+        if batch && get_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return;
+        }
         if !fired_in_hook.swap(true, Ordering::SeqCst) {
             hit_tx.send(()).unwrap();
             resume_rx
@@ -140,6 +151,17 @@ fn run_retired_read_retry(request: ReadRequest) {
             assert!(
                 response.get_data().is_empty(),
                 "failed DAG exposed partial rows"
+            );
+        } else if batch {
+            let response = rpc.kv_batch_get(&batch_request(context, read_ts)).unwrap();
+            assert!(
+                response.get_region_error().has_region_not_found(),
+                "{:?}",
+                response
+            );
+            assert!(
+                response.get_pairs().is_empty(),
+                "failed batch exposed partial keys"
             );
         } else if scan {
             let mut req = ScanRequest::default();
@@ -197,6 +219,19 @@ fn run_retired_read_retry(request: ReadRequest) {
             response
         );
         assert_eq!(response.get_data(), expected_cop_data.unwrap());
+    } else if batch {
+        let response = rpc.kv_batch_get(&batch_request(context, read_ts)).unwrap();
+        assert!(
+            !response.has_region_error() && !response.has_error(),
+            "{:?}",
+            response
+        );
+        assert_eq!(response.get_pairs().len(), 100);
+        for (i, pair) in response.get_pairs().iter().enumerate() {
+            assert!(!pair.has_error(), "{:?}", pair);
+            assert_eq!(pair.get_key(), key(i));
+            assert_eq!(pair.get_value(), value(i));
+        }
     } else if scan {
         let mut req = ScanRequest::default();
         req.set_context(context);
@@ -335,4 +370,17 @@ fn cop_request(context: kvproto::kvrpcpb::Context, ts: u64) -> kvproto::coproces
 #[test]
 fn test_retired_dag_request_discards_partial_output_and_retries() {
     run_retired_read_retry(ReadRequest::Dag);
+}
+
+fn batch_request(context: kvproto::kvrpcpb::Context, ts: u64) -> BatchGetRequest {
+    let mut request = BatchGetRequest::default();
+    request.set_context(context);
+    request.set_version(ts);
+    request.set_keys((0..100).map(key).collect::<Vec<_>>().into());
+    request
+}
+
+#[test]
+fn test_retired_batch_get_discards_partial_keys_and_retries() {
+    run_retired_read_retry(ReadRequest::BatchGet);
 }
