@@ -1486,9 +1486,13 @@ Invariants:
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
 - Memory admission belongs to the upload caller, not the encoder. The worker
-  estimates total memory as twice its input buffer capacity before building and
-  retains the high-water reservation through DFS completion. This heuristic is
-  independent of format limits and is not a guaranteed peak heap bound.
+  streams complete entries into the builder and validates the trailing CRC32
+  before finalization/publication. Its heuristic combines twice cumulative encoded
+  entry bytes with receive/previous-key capacities, the current fragment and
+  reallocation overlap; a monotonic high-water reservation lasts through DFS
+  completion. This is independent of format limits, not a peak heap bound.
+  `finish` still retains builder data/indexes while materializing separate output;
+  finalization can remain the overall memory peak.
 
 ### 21.3 TxnChunkManager
 

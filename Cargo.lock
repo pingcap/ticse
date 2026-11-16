@@ -2388,6 +2388,7 @@ dependencies = [
  "tidb_query_datatype",
  "tikv",
  "tikv-client",
+ "tikv-jemalloc-ctl",
  "tikv_util",
  "tipb",
  "tokio",

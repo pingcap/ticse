@@ -234,6 +234,119 @@ fn reserved() -> f64 {
 }
 
 #[test]
+fn test_txn_chunk_streaming_http_uploads_and_declared_length_admission() {
+    use bytes::BufMut;
+
+    let fixture = Fixture::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_txn_chunk_before_body_read", move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+    // A huge declared length consumes admission but no payload memory until
+    // bytes arrive. Disconnecting the incomplete HTTP body recovers its permit.
+    let absent = fixture.connect_with_length("POST", "keyspace_id=1", 1_000_000_000);
+    fixture.wait_for(|| reads.load(Ordering::SeqCst) == 1);
+    assert_eq!(reserved(), 0.0);
+    drop(absent);
+    fixture.response(fixture.connect("GET", "keyspace_id=1"), StatusCode::OK);
+
+    for version in [1, 2] {
+        let mut data = Vec::new();
+        for i in 0..20 {
+            let key = format!("key{i:04}");
+            data.put_u16_le(key.len() as u16);
+            data.extend_from_slice(key.as_bytes());
+            data.push(kvengine::table::OP_PUT);
+            if version == 2 {
+                data.push((i % 3) as u8);
+            }
+            data.put_u32_le(100);
+            data.extend_from_slice(&[42; 100]);
+        }
+        data.put_u32_le(kvengine::table::ChecksumType::Crc32.checksum(&data));
+        for chunked in [false, true] {
+            fixture.response(fixture.post_data(&data, version, chunked), StatusCode::OK);
+            fixture.wait_for(|| reserved() == 0.0);
+            let mut mismatch = data.clone();
+            *mismatch.last_mut().unwrap() ^= 1;
+            fixture.response(
+                fixture.post_data(&mismatch, version, chunked),
+                StatusCode::BAD_REQUEST,
+            );
+            fixture.wait_for(|| reserved() == 0.0);
+        }
+    }
+}
+
+#[test]
+fn test_txn_chunk_disconnect_during_reception_retains_partial_work_until_stopped() {
+    use bytes::BufMut;
+
+    let fixture = Fixture::new();
+    // WorkerLimiter has a minimum of two slots; hold one to leave exactly one
+    // for the incomplete upload.
+    let _other_permit = fixture
+        .runtime
+        .block_on(
+            fixture
+                .worker
+                .as_ref()
+                .unwrap()
+                .acquire_worker_permit(WorkerType::TxnChunk, 1),
+        )
+        .unwrap();
+    let (arrival, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let upload_count = uploads.clone();
+    let entry_guard =
+        FailpointGuard::new().cfg_callback("worker_txn_chunk_after_parse_batch", move || {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            arrival.send(release).unwrap();
+            tokio::task::block_in_place(|| {
+                let _ = wait.blocking_recv();
+            });
+        });
+    let _upload_guard =
+        FailpointGuard::new().cfg_callback("worker_txn_chunk_before_upload", move || {
+            upload_count.fetch_add(1, Ordering::SeqCst);
+        });
+    let mut data = Vec::new();
+    data.put_u16_le(3);
+    data.extend_from_slice(b"key");
+    data.push(kvengine::table::OP_PUT);
+    data.put_u32_le(100);
+    data.extend_from_slice(&[42; 100]);
+    // Supply enough lookahead to decode the entry, but leave the HTTP body open.
+    data.extend_from_slice(&[0; 4]);
+    let mut stream = fixture.connect_with_length("POST", "keyspace_id=1", data.len() + 100);
+    fixture.runtime.block_on(stream.write_all(&data)).unwrap();
+    let release = fixture.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), arrived.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let held = reserved();
+    assert!(held > 0.0);
+    drop(stream);
+    // Hyper may not observe the disconnect until the worker polls the remaining
+    // body. In either case the partial builder must retain memory and admission.
+    assert_eq!(reserved(), held);
+    fixture.response(
+        fixture.connect("GET", "keyspace_id=1"),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    // Disable the blocking callback before checking recovery with a new upload.
+    drop(entry_guard);
+    release.send(()).unwrap();
+    fixture.wait_for(|| reserved() == 0.0);
+    assert_eq!(uploads.load(Ordering::SeqCst), 0);
+    fixture.response(fixture.post(true), StatusCode::OK);
+}
+
+#[test]
 fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     use bytes::BufMut;
 
@@ -250,16 +363,24 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
             fixture.wait_for(|| reserved() == 0.0);
         }
     }
-    // An unaffordable declared length is rejected without polling the body.
+    // Declared lengths do not reserve the whole request. Reception, not the
+    // header, causes a memory rejection when actual bytes exceed the budget.
     let before_receive = rejected("memory_receive");
+    let mut large = vec![];
+    large.put_u16_le(8);
+    large.extend_from_slice(b"key00001");
+    large.push(kvengine::table::OP_PUT);
+    large.put_u32_le(5000);
+    large.extend_from_slice(&[42; 5000]);
+    large.put_u32_le(kvengine::table::ChecksumType::Crc32.checksum(&large));
     fixture.response(
-        fixture.connect_with_length("POST", "keyspace_id=1", 5000),
+        fixture.post_data(&large, 1, false),
         StatusCode::SERVICE_UNAVAILABLE,
     );
     assert_eq!(rejected("memory_receive"), before_receive + 1.0);
     fixture.wait_for(|| reserved() == 0.0);
-    // One-byte fragments grow the input capacity to 2048. Reception fits the
-    // budget, but the 4096-byte build estimate does not.
+    // The incomplete value fits during reception, but its builder estimate plus
+    // receive storage does not. No second full-request allocation is required.
     let before = rejected("memory_build");
     let mut data = vec![];
     data.put_u16_le(8);
@@ -384,7 +505,7 @@ fn test_txn_chunk_global_wait_timeout_releases_partial_keyspace_permits() {
     assert_eq!(rejected("wait_timeout"), timeout_before + 2.0);
     assert_eq!(waiting(), 0.0);
     assert_eq!(reads.load(Ordering::SeqCst), 4);
-    assert_eq!(metadata.load(Ordering::SeqCst), 0);
+    assert_eq!(metadata.load(Ordering::SeqCst), 4);
     for holder in holders {
         fixture.complete_upload(holder);
     }
@@ -503,7 +624,7 @@ fn test_txn_chunk_admission_gates_body_and_rejects_before_metadata() {
     assert_eq!(rejected("wait_timeout"), timeout_before + 1.0);
     assert_eq!(waiting(), 0.0);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
-    assert_eq!(metadata.load(Ordering::SeqCst), 0);
+    assert_eq!(metadata.load(Ordering::SeqCst), 2);
 
     // Body errors release admission. GET does metadata work without reading its
     // declared but absent body, and its legacy JSON response is unchanged.
@@ -511,7 +632,7 @@ fn test_txn_chunk_admission_gates_body_and_rejects_before_metadata() {
     let response = fixture.response(fixture.connect("GET", "keyspace_id=1"), StatusCode::OK);
     assert!(response.contains("{\"available\":true}"));
     assert_eq!(reads.load(Ordering::SeqCst), 2);
-    assert_eq!(metadata.load(Ordering::SeqCst), 1);
+    assert_eq!(metadata.load(Ordering::SeqCst), 3);
     fixture.response(
         fixture.connect("GET", "keyspace_id=999"),
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -556,7 +677,12 @@ fn test_txn_chunk_disconnect_keeps_worker_metadata_and_upload_admitted() {
                 .unwrap()
         });
         let held = reserved();
-        assert!(held > 0.0);
+        // Metadata now precedes all body polling and payload reservation.
+        if stage == "worker_txn_chunk_before_keyspace_info" {
+            assert_eq!(held, 0.0);
+        } else {
+            assert!(held > 0.0);
+        }
         drop((first, second));
         fixture.wait_for(|| disconnected.load(Ordering::SeqCst) == 2);
         assert_eq!(reserved(), held);

@@ -868,8 +868,8 @@ and store them in DFS for later commit.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
-5. Worker validates checksum and parses entries.
-6. Worker builds a `TxnChunk` file with target block size.
+5. Worker allocates a chunk id, then receives and builds entries incrementally.
+6. Worker validates the trailing checksum at EOF and finalizes the `TxnChunk`.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
 
@@ -899,22 +899,33 @@ Reasoning:
 ### Integrity checks
 
 - The request body includes a trailing CRC32 checksum.
-- The worker verifies checksum before parsing.
+- The worker parses complete entries incrementally, withholding the last four
+  unconsumed bytes as the candidate checksum. Original entry bytes feed CRC32
+  exactly once. Only successful EOF framing and checksum validation permit
+  finalization and DFS publication; checksum-only empty requests remain valid.
 - Checksum mismatch returns `400`.
-- After CRC verification, txn fields are decoded with checked slices; truncated
-  fields, unsupported operations/actions and descending inner keys return `400`
-  without publishing a file. Sorted keys are required by block prefix encoding.
+- Checked decoding distinguishes incomplete and invalid fields. Unsupported
+  operations/actions and descending inner keys can return `400` before EOF.
+  A reusable owned previous inner key preserves ordering across buffer reuse;
+  equal keys remain valid. Sorted keys are required by block prefix encoding.
 - Txn uploads check entry lengths and u16 block/key addresses on insertion, then
   actual encoded section lengths and u32 file offsets during finalization.
   A format error aborts the upload without publishing a file. These limits are
   independent of memory admission.
-- Txn receive reserves shared memory before payload allocations. After checksum
-  validation, building reserves twice the input buffer capacity as a total-memory
-  estimate, like non-streaming compaction. This heuristic is not a peak heap bound;
-  indexes and transient allocations can exceed it. One monotonic reservation
-  retains any higher receive charge through DFS retries, even after a disconnect.
-  Body and builder drop at their last use. Admission failure stops work and returns
-  `503`, without waiting for quota.
+- Txn receive copies transport fragments in bounded windows, compacting consumed
+  bytes once per batch. Receive storage follows the largest incomplete entry and
+  the window, not total request length; a large value still requires contiguous
+  buffering. Declared lengths check framing, never authorize preallocation.
+- Before receive/previous-key growth and builder insertion, shared memory admission
+  charges `2 * cumulative encoded entry bytes + receive capacity + current fragment
+  length + previous-key capacity`, including old/new storage overlap on growth.
+  This heuristic is not a peak heap bound: builder indexes, allocation slack and
+  temporaries can exceed it. Finalization still retains builder data/indexes while
+  allocating a separate output, and can remain the overall peak.
+  One monotonic reservation retains the high-water charge through DFS retries,
+  even after a disconnect. Receive storage drops before finalization and the
+  builder before upload. Admission failure stops body polling and returns `503`
+  without waiting for quota.
   `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
   `memory_receive` and `memory_build` attribute rejections.
   This accounts application payloads, not connection buffers or an RSS ceiling.

@@ -871,10 +871,14 @@ Design rationale:
 
 - Handles transaction chunk file creation for file-based transactions.
 - Integrates with DFS and local caching.
-- Dedicated txn admission precedes body reads. Receive buffers and an input-based
-  build estimate reserve the shared memory budget; the worker retains the
-  high-water charge and permits through DFS completion, including after an HTTP
-  disconnect. See the [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
+- Dedicated txn admission precedes metadata and body polling. Uploads parse and
+  build incrementally, validating the trailing CRC32 before finalization and
+  publication. Shared memory charges combine a cumulative-entry build heuristic
+  with receive/previous-key storage, current fragments and reallocation overlap.
+  Finalization still materializes separate output alongside builder data/indexes,
+  so this is not a peak heap bound. The worker retains the high-water charge and
+  permits through DFS completion, including after an HTTP disconnect. See the
+  [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
 Design rationale:
 - Large transaction artifacts should not block CSE node resources.
