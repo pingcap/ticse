@@ -7307,6 +7307,144 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_cancel_snapshot_drops_file_preparation_and_quota() {
+        use std::time::Duration;
+
+        use tokio::sync::Semaphore;
+
+        use crate::columnar_cancel::{Cancellation, cancellable};
+
+        struct PendingReadDfs {
+            inner: InMemFs,
+            started: Semaphore,
+            dropped: Semaphore,
+            gate: Semaphore,
+        }
+
+        #[async_trait::async_trait]
+        impl Dfs for PendingReadDfs {
+            async fn exists(&self, id: u64, opts: dfs::Options) -> dfs::Result<bool> {
+                self.inner.exists(id, opts).await
+            }
+
+            async fn size(&self, id: u64, opts: dfs::Options) -> dfs::Result<u64> {
+                self.inner.size(id, opts).await
+            }
+
+            async fn read_file(&self, _id: u64, _opts: dfs::Options) -> dfs::Result<Bytes> {
+                tikv_util::defer! { self.dropped.add_permits(1) }
+                self.started.add_permits(1);
+                let _permit = self.gate.acquire().await;
+                Err(dfs::Error::Other("test read released".to_owned()))
+            }
+
+            async fn create(&self, id: u64, data: Bytes, opts: dfs::Options) -> dfs::Result<()> {
+                self.inner.create(id, data, opts).await
+            }
+
+            async fn remove(&self, id: u64, len: Option<u64>, opts: dfs::Options) {
+                self.inner.remove(id, len, opts).await;
+            }
+
+            async fn permanently_remove(&self, id: u64, opts: dfs::Options) -> dfs::Result<()> {
+                self.inner.permanently_remove(id, opts).await
+            }
+
+            fn get_runtime(&self) -> &tokio::runtime::Runtime {
+                self.inner.get_runtime()
+            }
+
+            fn get_prefix(&self) -> String {
+                self.inner.get_prefix()
+            }
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dfs = Arc::new(PendingReadDfs {
+            inner: InMemFs::new(),
+            started: Semaphore::new(0),
+            dropped: Semaphore::new(0),
+            gate: Semaphore::new(0),
+        });
+        // Release any abandoned reads if the regression assertions fail.
+        tikv_util::defer! { dfs.gate.close() }
+        let mut snap_ctx = SnapCtx {
+            dfs: dfs.clone(),
+            master_key: MasterKey::new(&[1u8; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager: TxnChunkManager::new(
+                vec![],
+                dfs.clone(),
+                BlockCache::None,
+                None,
+                with_pool_size(2),
+                TxnChunkManagerConfig::default(),
+            ),
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            prepare_on_caller: false,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(128)),
+            strict_file_memory_quota_wait_timeout: Duration::from_secs(3),
+        };
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.set_shard_id(1);
+        change_set.set_shard_ver(1);
+        for id in [1, 2] {
+            let mut l0 = kvenginepb::L0Create::default();
+            l0.set_id(id);
+            l0.set_size(64);
+            change_set.mut_snapshot().mut_l0_creates().push(l0);
+        }
+        let snapshot_data = change_set.write_to_bytes().unwrap();
+
+        for prepare_on_caller in [false, true] {
+            snap_ctx.prepare_on_caller = prepare_on_caller;
+            // A replacement construction must not overlap abandoned reads.
+            for _ in 0..2 {
+                let token = Cancellation::default();
+                let _scope = token.enter();
+                let mut snapshot = Box::pin(cancellable(SnapAccess::construct_snapshot(
+                    "test-cancel-snapshot",
+                    &snap_ctx,
+                    &[],
+                    &snapshot_data,
+                    MemoryLimiter::new(u64::MAX, None),
+                )));
+                runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        tokio::select! {
+                            _ = &mut snapshot => panic!("snapshot completed before cancellation"),
+                            permits = dfs.started.acquire_many(2) => permits.unwrap().forget(),
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(snap_ctx.strict_file_memory_quota.in_use(), 128);
+                    token.cancel();
+                    assert!(snapshot.await.is_err());
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        dfs.dropped.acquire_many(2).await.unwrap().forget();
+                        while snap_ctx.strict_file_memory_quota.in_use() != 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("cancelled snapshot must release pending reads and quota");
+                });
+            }
+        }
+    }
+
     // Regression for shard.rs::from_change_set: when every per-file prefetch
     // fails with MemoryLimitExceeded, the typed variant must survive so
     // cop-worker returns HTTP 503 (retryable) instead of 500 (terminal).
