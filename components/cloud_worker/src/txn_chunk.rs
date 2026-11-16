@@ -43,6 +43,10 @@ const TXN_CHUNK_API_V1: u32 = 1;
 // is used for pessimistic txn mutation.
 const TXN_CHUNK_API_V2: u32 = 2;
 
+// Estimate total memory from input capacity, like compaction.
+// This multiplier is a heuristic, not a guaranteed peak heap bound.
+const TXN_CHUNK_MEMORY_ESTIMATE_FACTOR: usize = 2;
+
 pub fn is_valid_txn_chunk_api_version(v: u32) -> bool {
     matches!(v, TXN_CHUNK_API_V1 | TXN_CHUNK_API_V2)
 }
@@ -304,6 +308,17 @@ pub(crate) async fn create_txn_chunk(
             "checksum mismatch",
         ));
     }
+    // Use capacity to include receive-buffer slack.
+    let estimated_memory = match body
+        .capacity()
+        .checked_mul(TXN_CHUNK_MEMORY_ESTIMATE_FACTOR)
+    {
+        Some(size) => size,
+        None => return Ok(UploadMemoryReservation::reject("txn_chunk", "memory_build")),
+    };
+    if let Err(response) = memory.try_grow_to(estimated_memory, "memory_build") {
+        return Ok(response);
+    }
     let file_format = api_version_to_txn_file_format_version(api_version);
     let mut txn_chunk_builder = TxnChunkBuilder::new(
         chunk_id,
@@ -328,19 +343,6 @@ pub(crate) async fn create_txn_chunk(
                 "out-of-order transaction keys",
             ));
         }
-        let peak = match txn_chunk_builder.add_entry_memory_peak(inner_key, entry.value.len()) {
-            Ok(peak) => peak,
-            Err(e) => return Ok(reject_upload("txn_chunk", "format_limit", e.to_string())),
-        };
-        let total = match body.capacity().checked_add(peak) {
-            Some(total) => total,
-            None => {
-                return Ok(UploadMemoryReservation::reject("txn_chunk", "memory_build"));
-            }
-        };
-        if let Err(response) = memory.try_grow_to(total, "memory_build") {
-            return Ok(response);
-        }
         if let Err(e) = txn_chunk_builder.add_entry(inner_key, entry.op, entry.action, entry.value)
         {
             return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
@@ -348,13 +350,6 @@ pub(crate) async fn create_txn_chunk(
         previous_key = Some(inner_key);
     }
     drop(body);
-    let peak = match txn_chunk_builder.finish_memory_peak() {
-        Ok(peak) => peak,
-        Err(e) => return Ok(reject_upload("txn_chunk", "format_limit", e.to_string())),
-    };
-    if let Err(response) = memory.try_grow_to(peak, "memory_finish") {
-        return Ok(response);
-    }
     let mut txn_chunk_buf = vec![];
     if let Err(e) = txn_chunk_builder.finish(&mut txn_chunk_buf) {
         return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
@@ -592,38 +587,37 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_upload_memory_rejections_never_publish_and_budget_recovers() {
+    fn test_txn_upload_build_memory_rejection_never_publishes_and_budget_recovers() {
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         dfs.get_runtime().block_on(async {
-            // These budgets isolate receive, add and finish with the same tiny
-            // valid request, then demonstrate recovery using the same limiter.
-            for (budget, reason) in [
-                (1, "memory_receive"),
-                (300, "memory_build"),
-                (3000, "memory_finish"),
-            ] {
+            for api_version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
+                let body = request_data(api_version);
+                let budget = (body.capacity() * 2 - 1) as u64;
+                let reason = "memory_build";
                 let counter = crate::metrics::UPLOAD_REJECTIONS_COUNTER_VEC
                     .with_label_values(&["txn_chunk", reason]);
                 let before = counter.get();
                 let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
                 let mut memory =
                     crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
-                let response = match super::read_body(request_data(1).into(), &mut memory).await {
-                    Ok(body) => super::create_txn_chunk(
-                        155,
-                        dfs.clone(),
-                        body,
-                        &KeyspaceInfo {
-                            encryption_key: None,
-                        },
-                        TARGET_BLOCK_SIZE_DEF,
-                        1,
-                        &mut memory,
-                    )
-                    .await
-                    .unwrap(),
-                    Err(response) => response,
-                };
+                // Isolate build admission: the input fits, but twice its
+                // capacity exceeds the budget by one byte.
+                memory
+                    .try_grow_to(body.capacity(), "memory_receive")
+                    .unwrap();
+                let response = super::create_txn_chunk(
+                    155,
+                    dfs.clone(),
+                    body,
+                    &KeyspaceInfo {
+                        encryption_key: None,
+                    },
+                    TARGET_BLOCK_SIZE_DEF,
+                    api_version,
+                    &mut memory,
+                )
+                .await
+                .unwrap();
                 assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
                 assert!(counter.get() > before);
                 assert_eq!(
@@ -639,6 +633,50 @@ mod tests {
                 assert_eq!(limiter.used(), 0);
                 let entire_budget = limiter.acquire(budget).unwrap();
                 drop(entire_budget);
+            }
+        });
+    }
+
+    #[test]
+    fn test_txn_upload_reserves_twice_input_capacity_or_receive_high_water() {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        dfs.get_runtime().block_on(async {
+            for api_version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
+                for encrypted in [false, true] {
+                    for receive_charge in [1024, 4096] {
+                        let encryption_key = encrypted.then(|| {
+                            cloud_encryption::MasterKey::new(&[42; 32]).generate_encryption_key()
+                        });
+                        let mut body = Vec::with_capacity(1024);
+                        body.extend_from_slice(&request_data(api_version));
+                        assert!(body.capacity() > body.len());
+                        let expected = (body.capacity() * 2).max(receive_charge) as u64;
+                        // The exact estimate must suffice; it is a total charge,
+                        // not extra quota on top of the retained input.
+                        let limiter = tikv_util::memory::MemoryLimiter::new(expected, None);
+                        let mut memory =
+                            crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk")
+                                .unwrap();
+                        memory
+                            .try_grow_to(receive_charge, "memory_receive")
+                            .unwrap();
+                        let response = super::create_txn_chunk(
+                            155,
+                            dfs.clone(),
+                            body,
+                            &KeyspaceInfo { encryption_key },
+                            TARGET_BLOCK_SIZE_DEF,
+                            api_version,
+                            &mut memory,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(response.status(), http::StatusCode::OK);
+                        assert_eq!(limiter.used(), expected);
+                        drop(memory);
+                        assert_eq!(limiter.used(), 0);
+                    }
+                }
             }
         });
     }

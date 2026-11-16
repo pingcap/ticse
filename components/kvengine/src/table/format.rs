@@ -14,31 +14,6 @@
 
 use super::{Error, Result};
 
-/// Checked heap sizing, intentionally independent of on-disk u32 limits.
-pub(super) fn memory_sum(values: &[usize]) -> Result<usize> {
-    values
-        .iter()
-        .try_fold(0usize, |sum, &value| sum.checked_add(value))
-        .ok_or(Error::FormatLimitExceeded)
-}
-
-/// Additional allocation bound for a sequence of Vec appends up to `len`.
-/// The caller separately charges the retained capacity. Doubling can leave
-/// capacity below twice the required length; another factor of two covers all
-/// intermediate allocations (including old/new reallocation overlap). The
-/// eight-element floor covers RawVec's minimum nonzero capacity on our
-/// toolchain.
-pub(super) fn vec_growth<T>(buf: &Vec<T>, len: usize) -> Result<usize> {
-    if len <= buf.capacity() {
-        return Ok(0);
-    }
-    len.max(buf.capacity())
-        .max(8)
-        .checked_mul(4)
-        .and_then(|n| n.checked_mul(std::mem::size_of::<T>()))
-        .ok_or(Error::FormatLimitExceeded)
-}
-
 /// Returns a size as usize for buffer calculations, rejecting arithmetic
 /// overflow (`None`) and values above u32::MAX.
 pub(super) fn checked_u32_size(value: Option<usize>) -> Result<usize> {

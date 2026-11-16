@@ -16,7 +16,6 @@ use crate::table::{
     SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
     blobtable::BlobRef,
     compression::{lz4_compress_append, zstd_compress_append},
-    format,
 };
 
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
@@ -93,18 +92,6 @@ pub(crate) struct EntrySlice {
 
 #[allow(dead_code)]
 impl EntrySlice {
-    pub(crate) fn memory_usage(&self) -> usize {
-        self.buf.capacity() + self.end_offs.capacity() * std::mem::size_of::<u32>()
-    }
-
-    /// Additional allocations while appending one entry, retaining old backing.
-    pub(crate) fn append_memory_growth(&self, len: usize) -> Result<usize> {
-        format::memory_sum(&[
-            format::vec_growth(&self.buf, format::checked_u32_sum(&[self.buf.len(), len])?)?,
-            format::vec_growth(&self.end_offs, format::memory_sum(&[self.length(), 1])?)?,
-        ])
-    }
-
     /// Appends an entry only if its cumulative end offset fits in u32.
     /// Format errors leave the entry slice unchanged.
     pub(crate) fn try_append(&mut self, data: &[u8]) -> Result<()> {

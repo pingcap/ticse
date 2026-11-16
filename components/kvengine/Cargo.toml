@@ -134,7 +134,6 @@ rcgen = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 test_util = { workspace = true }
-tikv-jemalloc-ctl = { workspace = true }
 tikv_alloc = { workspace = true, features = ["jemalloc"] }
 zipf = { workspace = true }
 

@@ -258,20 +258,22 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     );
     assert_eq!(rejected("memory_receive"), before_receive + 1.0);
     fixture.wait_for(|| reserved() == 0.0);
-    let before = rejected("memory_finish");
+    // One-byte fragments grow the input capacity to 2048. Reception fits the
+    // budget, but the 4096-byte build estimate does not.
+    let before = rejected("memory_build");
     let mut data = vec![];
     data.put_u16_le(8);
     data.extend_from_slice(b"key00001");
     data.push(kvengine::table::OP_PUT);
-    data.put_u32_le(100);
-    data.extend_from_slice(&[42; 100]);
+    data.put_u32_le(1200);
+    data.extend_from_slice(&[42; 1200]);
     data.put_u32_le(kvengine::table::ChecksumType::Crc32.checksum(&data));
     let response = fixture.response(
         fixture.post_data(&data, 1, true),
         StatusCode::SERVICE_UNAVAILABLE,
     );
-    assert!(response.ends_with("memory_finish"), "{}", response);
-    assert_eq!(rejected("memory_finish"), before + 1.0);
+    assert!(response.ends_with("memory_build"), "{}", response);
+    assert_eq!(rejected("memory_build"), before + 1.0);
     fixture.wait_for(|| reserved() == 0.0);
     fixture.response(fixture.post(true), StatusCode::OK);
 }

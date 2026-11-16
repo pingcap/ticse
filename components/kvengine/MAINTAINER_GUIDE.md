@@ -1485,11 +1485,10 @@ Invariants:
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
-- `add_entry_memory_peak` and `finish_memory_peak` are pre-allocation heap bounds,
-  not encoded-size estimates. Upload callers charge their input separately and
-  retain the high-water reservation through DFS completion. Keep these bounds
-  beside allocation changes, including Vec growth, stable-sort scratch and the
-  separate encrypted output; sizing never scans accumulated entries.
+- Memory admission belongs to the upload caller, not the encoder. The worker
+  estimates total memory as twice its input buffer capacity before building and
+  retains the high-water reservation through DFS completion. This heuristic is
+  independent of format limits and is not a guaranteed peak heap bound.
 
 ### 21.3 TxnChunkManager
 
