@@ -717,11 +717,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                     .flow_control
                                     .tenant_aware_raft_io_rate_control_enabled,
                             ),
-                            high_jitter_multiplier: Some(
-                                config
-                                    .flow_control
-                                    .tenant_aware_raft_io_high_jitter_multiplier,
-                            ),
                             min_anchor_rate_ratio: Some(
                                 config
                                     .flow_control
@@ -3179,25 +3174,23 @@ mod tests {
                 enabled
             );
         }
-        let raft_io_high_jitter =
-            "storage.flow-control.tenant-aware-raft-io-high-jitter-multiplier";
         let raft_io_min_ratio = "storage.flow-control.tenant-aware-raft-io-min-anchor-rate-ratio";
-        let update_tuning = |multiplier: &str, ratio: &str| {
-            config_controller.update(std::collections::HashMap::from([
-                (raft_io_high_jitter.to_owned(), multiplier.to_owned()),
-                (raft_io_min_ratio.to_owned(), ratio.to_owned()),
-            ]))
-        };
-        update_tuning("1.5", "0.6").unwrap();
-        assert!(update_tuning("2.0", "0.0").is_err());
+        config_controller
+            .update_config(raft_io_min_ratio, "0.6")
+            .unwrap();
+        assert!(
+            config_controller
+                .update_config(raft_io_min_ratio, "0.0")
+                .is_err()
+        );
         assert_eq!(
             scheduler
                 .inner
                 .tenant_store_limiter
                 .as_ref()
                 .unwrap()
-                .raft_io_tuning(),
-            (1.5, 0.6)
+                .raft_io_min_anchor_rate_ratio(),
+            0.6
         );
         assert_eq!(
             other_scheduler
@@ -3205,19 +3198,28 @@ mod tests {
                 .tenant_store_limiter
                 .as_ref()
                 .unwrap()
-                .raft_io_tuning(),
-            (3.0, 0.7)
+                .raft_io_min_anchor_rate_ratio(),
+            0.7
         );
-        // Retired callback-feedback keys cannot enable another actuator,
-        // including when they arrive in an otherwise valid online batch.
-        for key in [
-            "storage.flow-control.tenant-aware-backend-ready-rate-control-enabled",
-            "storage.flow-control.tenant-aware-backend-ready-latency-target",
+        // Reject retired keys before applying any part of an online batch.
+        for (key, value) in [
+            (
+                "storage.flow-control.tenant-aware-raft-io-high-jitter-multiplier",
+                "1.6",
+            ),
+            (
+                "storage.flow-control.tenant-aware-backend-ready-rate-control-enabled",
+                "true",
+            ),
+            (
+                "storage.flow-control.tenant-aware-backend-ready-latency-target",
+                "5ms",
+            ),
         ] {
             assert!(
                 config_controller
                     .update(std::collections::HashMap::from([
-                        (key.to_owned(), "true".to_owned()),
+                        (key.to_owned(), value.to_owned()),
                         (
                             "storage.flow-control.tenant-aware-raft-io-rate-control-enabled"
                                 .to_owned(),

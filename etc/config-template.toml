@@ -493,10 +493,6 @@
 ## setting removes the Raft IO cap and keeps batch observation active.
 # tenant-aware-raft-io-rate-control-enabled = false
 
-## Online multiplier on learned healthy Raft IO batch jitter, from 1.25 to 4.0
-## inclusive. The high threshold is max(2 * baseline, baseline + multiplier * jitter).
-# tenant-aware-raft-io-high-jitter-multiplier = 3.0
-
 ## Online minimum fraction of the grant rate at the first Raft IO cut, from
 ## 0.10 to 1.0 inclusive. Store minimum and bypass demand can raise this floor.
 # tenant-aware-raft-io-min-anchor-rate-ratio = 0.70

@@ -33,8 +33,7 @@ use super::{
     tenant_policy::{EXIT_STATES, Grant, Policy, Pressure, Snapshot},
 };
 use crate::storage::config::{
-    TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER, TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
-    validate_tenant_raft_io_tuning,
+    TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO, validate_tenant_raft_io_min_anchor_rate_ratio,
 };
 
 lazy_static! {
@@ -124,7 +123,6 @@ struct State {
     policy: Policy,
     wal_pressure_source: Option<WalPressureObserver>,
     raft_io_batch_shadow: Option<Box<RaftIoBatchShadow>>,
-    raft_io_high_jitter_multiplier: f64,
     raft_io_min_anchor_rate_ratio: f64,
     desired: Mode,
     managed: bool,
@@ -141,7 +139,6 @@ struct State {
 #[derive(Clone, Copy, Default)]
 pub struct RaftIoControlUpdate {
     pub enabled: Option<bool>,
-    pub high_jitter_multiplier: Option<f64>,
     pub min_anchor_rate_ratio: Option<f64>,
 }
 
@@ -186,7 +183,6 @@ impl TenantStoreLimiter {
                 policy,
                 wal_pressure_source: None,
                 raft_io_batch_shadow: None,
-                raft_io_high_jitter_multiplier: TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER,
                 raft_io_min_anchor_rate_ratio: TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
                 desired: mode,
                 managed: mode == Mode::Enforce,
@@ -242,10 +238,7 @@ impl TenantStoreLimiter {
         let mut state = self.state.lock();
         assert!(state.raft_io_batch_shadow.is_none());
         let mut shadow = Box::new(RaftIoBatchShadow::new(source));
-        shadow.update_tuning(
-            Some(state.raft_io_high_jitter_multiplier),
-            Some(state.raft_io_min_anchor_rate_ratio),
-        );
+        shadow.update_min_anchor_rate_ratio(state.raft_io_min_anchor_rate_ratio);
         state.raft_io_batch_shadow = Some(shadow);
     }
 
@@ -261,12 +254,8 @@ impl TenantStoreLimiter {
     }
 
     #[cfg(test)]
-    pub fn raft_io_tuning(&self) -> (f64, f64) {
-        let state = self.state.lock();
-        (
-            state.raft_io_high_jitter_multiplier,
-            state.raft_io_min_anchor_rate_ratio,
-        )
+    pub fn raft_io_min_anchor_rate_ratio(&self) -> f64 {
+        self.state.lock().raft_io_min_anchor_rate_ratio
     }
 
     /// Publishes intent. New requests wait during ledger handoff; old receipts
@@ -286,10 +275,9 @@ impl TenantStoreLimiter {
     ) -> Result<(), String> {
         let mode = mode.map(Mode::parse).transpose()?;
         let raft_io = raft_io.unwrap_or_default();
-        validate_tenant_raft_io_tuning(
-            raft_io.high_jitter_multiplier,
-            raft_io.min_anchor_rate_ratio,
-        )?;
+        if let Some(ratio) = raft_io.min_anchor_rate_ratio {
+            validate_tenant_raft_io_min_anchor_rate_ratio(ratio)?;
+        }
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
         {
             return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
@@ -318,17 +306,11 @@ impl TenantStoreLimiter {
                 }
                 state.policy.set_raft_io_rate_limit(f64::INFINITY);
             }
-            if let Some(multiplier) = raft_io.high_jitter_multiplier {
-                state.raft_io_high_jitter_multiplier = multiplier;
-            }
             if let Some(ratio) = raft_io.min_anchor_rate_ratio {
                 state.raft_io_min_anchor_rate_ratio = ratio;
-            }
-            if let Some(shadow) = &mut state.raft_io_batch_shadow {
-                shadow.update_tuning(
-                    raft_io.high_jitter_multiplier,
-                    raft_io.min_anchor_rate_ratio,
-                );
+                if let Some(shadow) = &mut state.raft_io_batch_shadow {
+                    shadow.update_min_anchor_rate_ratio(ratio);
+                }
             }
             if io_control_changed {
                 self.publish_policy(state.policy.snapshot());

@@ -81,18 +81,13 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             let raft_io_rate_control = flow_control
                 .remove("tenant_aware_raft_io_rate_control_enabled")
                 .map(bool::from);
-            let raft_io_high_jitter_multiplier = flow_control
-                .remove("tenant_aware_raft_io_high_jitter_multiplier")
-                .map(f64::from);
             let raft_io_min_anchor_rate_ratio = flow_control
                 .remove("tenant_aware_raft_io_min_anchor_rate_ratio")
                 .map(f64::from);
             let raft_io = (raft_io_rate_control.is_some()
-                || raft_io_high_jitter_multiplier.is_some()
                 || raft_io_min_anchor_rate_ratio.is_some())
             .then_some(RaftIoControlUpdate {
                 enabled: raft_io_rate_control,
-                high_jitter_multiplier: raft_io_high_jitter_multiplier,
                 min_anchor_rate_ratio: raft_io_min_anchor_rate_ratio,
             });
             if mode.is_some() || burst.is_some() || raft_io.is_some() {

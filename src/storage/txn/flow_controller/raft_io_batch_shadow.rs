@@ -20,15 +20,14 @@ use prometheus::{
 use rfengine::{RaftIoBatchObserver, RaftIoBatchWindow, RaftIoInFlightBatch};
 
 use super::raft_io_recovery::{Health, Recovery, RecoveryLoad};
-use crate::storage::config::{
-    TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER, TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
-};
+use crate::storage::config::TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_POLL_GAP: Duration = Duration::from_millis(400);
 const WARMUP_SECONDS: u64 = 5;
 const MIN_BATCHES: u64 = 64;
 const BASELINE_WINDOWS: usize = 30;
+const HIGH_JITTER_MULTIPLIER: f64 = 1.6;
 const MAX_SPARSE_WINDOWS: u64 = 5;
 const BUSY_FRACTION: f64 = 0.9;
 const QUEUE_AGE_MULTIPLIER: u32 = 4;
@@ -363,8 +362,8 @@ impl Baseline {
         }
     }
 
-    fn high(&self, jitter_multiplier: f64) -> Duration {
-        (self.learned * 2).max(self.learned + self.jitter.mul_f64(jitter_multiplier))
+    fn high(&self) -> Duration {
+        (self.learned * 2).max(self.learned + self.jitter.mul_f64(HIGH_JITTER_MULTIPLIER))
     }
 }
 
@@ -715,7 +714,6 @@ pub(super) struct Shadow {
     baseline_samples: [Duration; BASELINE_WINDOWS],
     learned_windows: usize,
     baseline: Option<Baseline>,
-    high_jitter_multiplier: f64,
     sparse: Sparse,
     learning_sparse: LearningSparse,
     recovery_windows: [RaftIoBatchWindow; MAX_SPARSE_WINDOWS as usize],
@@ -755,7 +753,6 @@ impl Shadow {
             baseline_samples: [Duration::ZERO; BASELINE_WINDOWS],
             learned_windows: 0,
             baseline: None,
-            high_jitter_multiplier: TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER,
             sparse: Sparse::default(),
             learning_sparse: LearningSparse::default(),
             recovery_windows: [RaftIoBatchWindow::default(); MAX_SPARSE_WINDOWS as usize],
@@ -813,25 +810,9 @@ impl Shadow {
         self.publish_decisions();
     }
 
-    /// Applies validated tuning without changing the current rate limit.
-    pub fn update_tuning(
-        &mut self,
-        high_jitter_multiplier: Option<f64>,
-        min_anchor_rate_ratio: Option<f64>,
-    ) {
-        if let Some(multiplier) = high_jitter_multiplier
-            && multiplier != self.high_jitter_multiplier
-        {
-            self.high_jitter_multiplier = multiplier;
-            // Do not combine windows judged against different thresholds.
-            self.sparse = Sparse::default();
-            self.decisions.clear_streaks();
-            self.decisions.idle_seconds = 0;
-            self.context.invalid = true;
-        }
-        if let Some(ratio) = min_anchor_rate_ratio {
-            self.decisions.min_anchor_rate_ratio = ratio;
-        }
+    /// Updates the floor used by future cuts without changing the current cap.
+    pub fn update_min_anchor_rate_ratio(&mut self, ratio: f64) {
+        self.decisions.min_anchor_rate_ratio = ratio;
         self.publish_decisions();
     }
 
@@ -875,9 +856,10 @@ impl Shadow {
             .recovery
             .observe_wal(snapshot.second, safety.and_then(|s| s.wal_snapshot));
         let stalled_probe = self.baseline.as_ref().is_some_and(|baseline| {
-            snapshot.inflight.as_ref().is_some_and(|batch| {
-                batch.ordinary && batch.age > baseline.high(self.high_jitter_multiplier) * 4
-            })
+            snapshot
+                .inflight
+                .as_ref()
+                .is_some_and(|batch| batch.ordinary && batch.age > baseline.high() * 4)
         });
         if (wal_risk || stalled_probe)
             && let Some(previous) = self.decisions.recovery.rollback()
@@ -1046,7 +1028,7 @@ impl Shadow {
         }
         let baseline = self.baseline.as_ref().expect("baseline ready above");
 
-        let high = baseline.high(self.high_jitter_multiplier);
+        let high = baseline.high();
         self.decisions
             .recovery
             .observe_wal(second, load.recovery.wal);
@@ -1218,11 +1200,7 @@ impl Shadow {
             ),
             (
                 "high_seconds",
-                seconds(
-                    self.baseline
-                        .as_ref()
-                        .map(|b| b.high(self.high_jitter_multiplier)),
-                ),
+                seconds(self.baseline.as_ref().map(Baseline::high)),
             ),
             (
                 "baseline_jitter_seconds",
@@ -1256,7 +1234,7 @@ impl Shadow {
                 "moderate_qualified_windows",
                 self.decisions.moderate.qualified() as f64,
             ),
-            ("high_jitter_multiplier", self.high_jitter_multiplier),
+            ("high_jitter_multiplier", HIGH_JITTER_MULTIPLIER),
             (
                 "min_anchor_rate_ratio",
                 self.decisions.min_anchor_rate_ratio,
@@ -1458,46 +1436,12 @@ mod tests {
         observations[26..].fill(Duration::from_millis(3));
         let baseline = Baseline::learn(&mut observations);
         assert_eq!(baseline.learned, Duration::from_millis(2));
-        assert_eq!(
-            baseline.high(TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER),
-            Duration::from_millis(5)
-        );
-        assert_eq!(baseline.low, Duration::from_millis(3));
-    }
+        assert_eq!(baseline.high(), Duration::from_millis(4));
 
-    #[test]
-    fn test_raft_io_batch_shadow_retunes_threshold_without_relearning_or_resetting_cap() {
-        let mut shadow = Shadow::new(Arc::default());
-        let mut observations = [Duration::from_millis(2); BASELINE_WINDOWS];
         observations[26..].fill(Duration::from_millis(4));
-        shadow.baseline = Some(Baseline::learn(&mut observations));
-        shadow.learned_windows = BASELINE_WINDOWS;
-        shadow.sparse.seconds = 2;
-        shadow.decisions.cap = 90.0;
-        shadow.decisions.anchor = Some(100.0);
-        shadow.decisions.bad = 2;
-        shadow.decisions.healthy = 8;
-        shadow.decisions.next_change = 6;
-        shadow
-            .decisions
-            .observe_grant(1, Some(GrantSource::Single(1)));
-
-        shadow.update_tuning(Some(1.5), None);
-        let baseline = shadow.baseline.as_ref().unwrap();
-        assert_eq!(
-            baseline.high(shadow.high_jitter_multiplier),
-            Duration::from_millis(5)
-        );
+        let baseline = Baseline::learn(&mut observations);
+        assert_eq!(baseline.high(), Duration::from_micros(5200));
         assert_eq!(baseline.low, Duration::from_millis(4));
-        assert_eq!(shadow.learned_windows, BASELINE_WINDOWS);
-        assert_eq!(shadow.sparse.seconds, 0);
-        assert!(shadow.context.invalid);
-        assert_eq!(shadow.decisions.bad, 0);
-        assert_eq!(shadow.decisions.healthy, 0);
-        assert!(shadow.decisions.grant_history.is_none());
-        assert_eq!(shadow.cap(), 90.0);
-        assert_eq!(shadow.decisions.anchor, Some(100.0));
-        assert_eq!(shadow.decisions.next_change, 6);
     }
 
     #[test]
@@ -1511,7 +1455,7 @@ mod tests {
         load.bypass_budget = 58.5;
         assert_eq!(shadow.decisions.evaluate(1, &load, high(None)), "at_floor");
 
-        shadow.update_tuning(None, Some(0.60));
+        shadow.update_min_anchor_rate_ratio(0.60);
         assert_eq!(shadow.cap(), 70.0);
         assert_eq!(shadow.decisions.bad, BAD_WINDOWS);
         assert_eq!(shadow.decisions.rate_floor(100.0), 66.0);
@@ -2655,12 +2599,7 @@ mod tests {
         for second in 31..=40 {
             let mut window = learning_window(128, Duration::from_millis(1));
             if second == 34 {
-                window.selected_queue_age = shadow
-                    .baseline
-                    .as_ref()
-                    .unwrap()
-                    .high(shadow.high_jitter_multiplier)
-                    * 3;
+                window.selected_queue_age = shadow.baseline.as_ref().unwrap().high() * 3;
             }
             if shadow.evaluate(second, window, WindowContext::default(), load) == "would_probe" {
                 probe = Some(shadow.cap());

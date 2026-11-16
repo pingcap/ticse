@@ -17,7 +17,6 @@ same-version workload comparison, with scheduler and Raft IO fairness enabled.
 tenant-aware-mode = "legacy"
 tenant-aware-burst-window = "20ms"
 tenant-aware-raft-io-rate-control-enabled = false
-tenant-aware-raft-io-high-jitter-multiplier = 3.0
 tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
 tenant-aware-metrics-keyspaces = []
 ```
@@ -209,9 +208,9 @@ takes precedence.
 
 The Store derives the high threshold from its healthy batch baseline `H` and
 jitter `J`, which is the gap between a high healthy window and `H`.
-The threshold is `max(2 × H, H + multiplier × J)`.
-`tenant-aware-raft-io-high-jitter-multiplier` ranges from 1.25 to 4.0 inclusive.
-Lowering it can detect sustained pressure earlier when jitter sets the threshold.
+The threshold is `max(2 × H, H + 1.6 × J)`. The coefficient is fixed in code.
+Remove the retired `tenant-aware-raft-io-high-jitter-multiplier` key from
+deployment configurations.
 
 Three consecutive bad windows provide pressure evidence. A busy IO worker can
 also qualify when an ordinary persisted unit spent more than four times the

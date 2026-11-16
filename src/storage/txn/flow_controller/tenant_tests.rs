@@ -178,31 +178,21 @@ fn test_invalid_io_tuning_keeps_mode_burst_and_existing_receipt_atomic() {
     let before = state.policy.snapshot();
     drop(state);
 
-    for update in [
-        RaftIoControlUpdate {
-            enabled: Some(true),
-            min_anchor_rate_ratio: Some(0.0),
-            ..Default::default()
-        },
-        RaftIoControlUpdate {
-            enabled: Some(true),
-            high_jitter_multiplier: Some(f64::NAN),
-            ..Default::default()
-        },
-    ] {
-        controller
-            .update_config(Some("legacy"), Some(Duration::from_millis(5)), Some(update))
-            .unwrap_err();
-        assert_eq!(controller.mode(), "enforce");
-        assert_eq!(controller.burst_window(), Duration::from_millis(20));
-        assert!(!controller.raft_io_rate_control_enabled());
-        let state = controller.state.lock();
-        let after = state.policy.snapshot();
-        assert_eq!(before.inflight_bytes, after.inflight_bytes);
-        assert_eq!(before.inflight_requests, after.inflight_requests);
-        assert_eq!(before.balance, after.balance);
-    }
+    let update = RaftIoControlUpdate {
+        enabled: Some(true),
+        min_anchor_rate_ratio: Some(0.0),
+    };
+    controller
+        .update_config(Some("legacy"), Some(Duration::from_millis(5)), Some(update))
+        .unwrap_err();
+    assert_eq!(controller.mode(), "enforce");
+    assert_eq!(controller.burst_window(), Duration::from_millis(20));
+    assert!(!controller.raft_io_rate_control_enabled());
     let mut state = controller.state.lock();
+    let after = state.policy.snapshot();
+    assert_eq!(before.inflight_bytes, after.inflight_bytes);
+    assert_eq!(before.inflight_requests, after.inflight_requests);
+    assert_eq!(before.balance, after.balance);
     state.policy.refund(grant, now);
     assert!(state.policy.drained());
 }

@@ -120,18 +120,11 @@ const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.15;
 pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 
-pub(super) const TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER: f64 = 3.0;
 pub(super) const TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO: f64 = 0.70;
 
-/// Validates Raft IO tuning for both loaded configuration and online updates.
-pub(super) fn validate_tenant_raft_io_tuning(
-    high_jitter_multiplier: Option<f64>,
-    min_anchor_rate_ratio: Option<f64>,
-) -> Result<(), String> {
-    if high_jitter_multiplier.is_some_and(|multiplier| !(1.25..=4.0).contains(&multiplier)) {
-        return Err("storage.flow-control.tenant-aware-raft-io-high-jitter-multiplier must be between 1.25 and 4.0 inclusive".to_owned());
-    }
-    if min_anchor_rate_ratio.is_some_and(|ratio| !(0.10..=1.0).contains(&ratio)) {
+/// Validates the Raft IO anchor ratio for startup and online updates.
+pub(super) fn validate_tenant_raft_io_min_anchor_rate_ratio(ratio: f64) -> Result<(), String> {
+    if !(0.10..=1.0).contains(&ratio) {
         return Err("storage.flow-control.tenant-aware-raft-io-min-anchor-rate-ratio must be between 0.10 and 1.0 inclusive".to_owned());
     }
     Ok(())
@@ -695,9 +688,6 @@ pub struct FlowControlConfig {
     /// Applies the local physical Raft IO rate cap in enforce mode.
     /// Requires the startup Raft IO batch observer.
     pub tenant_aware_raft_io_rate_control_enabled: bool,
-    /// Multiplier on the learned healthy jitter when setting the Raft IO high
-    /// latency threshold. The threshold is at least twice the healthy baseline.
-    pub tenant_aware_raft_io_high_jitter_multiplier: f64,
     /// Fraction of the actual grant rate at the first Raft IO cut that bounds
     /// how far this feedback can lower its rate cap.
     pub tenant_aware_raft_io_min_anchor_rate_ratio: f64,
@@ -748,8 +738,6 @@ impl Default for FlowControlConfig {
             tenant_aware_burst_window: ReadableDuration::millis(20),
             tenant_aware_wal_rate_control_enabled: false,
             tenant_aware_raft_io_rate_control_enabled: false,
-            tenant_aware_raft_io_high_jitter_multiplier:
-                TENANT_RAFT_IO_DEFAULT_HIGH_JITTER_MULTIPLIER,
             tenant_aware_raft_io_min_anchor_rate_ratio:
                 TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
             tenant_aware_metrics_keyspaces: Vec::new(),
@@ -793,9 +781,8 @@ impl FlowControlConfig {
             );
         }
         let mut metric_keyspaces = std::collections::HashSet::new();
-        validate_tenant_raft_io_tuning(
-            Some(self.tenant_aware_raft_io_high_jitter_multiplier),
-            Some(self.tenant_aware_raft_io_min_anchor_rate_ratio),
+        validate_tenant_raft_io_min_anchor_rate_ratio(
+            self.tenant_aware_raft_io_min_anchor_rate_ratio,
         )?;
         if self.tenant_aware_metrics_keyspaces.len() > 128
             || !self
@@ -1108,7 +1095,6 @@ mod tests {
         assert!(!defaults.tenant_aware_raft_io_rate_control_enabled);
         config.tenant_aware_wal_rate_control_enabled = false;
         config.tenant_aware_raft_io_rate_control_enabled = true;
-        config.tenant_aware_raft_io_high_jitter_multiplier = 1.25;
         config.tenant_aware_raft_io_min_anchor_rate_ratio = 0.10;
         for mode in ["legacy", "observe", "enforce"] {
             config.tenant_aware_mode = mode.to_owned();
@@ -1138,18 +1124,12 @@ mod tests {
             config.tenant_aware_burst_window = ReadableDuration(burst);
             config.validate().unwrap_err();
         }
-        for multiplier in [1.24, 4.01, f64::INFINITY, f64::NAN] {
-            let mut config = valid.clone();
-            config.tenant_aware_raft_io_high_jitter_multiplier = multiplier;
-            config.validate().unwrap_err();
-        }
         for ratio in [0.09, 1.01, f64::INFINITY, f64::NAN] {
             let mut config = valid.clone();
             config.tenant_aware_raft_io_min_anchor_rate_ratio = ratio;
             config.validate().unwrap_err();
         }
         let mut config = valid.clone();
-        config.tenant_aware_raft_io_high_jitter_multiplier = 4.0;
         config.tenant_aware_raft_io_min_anchor_rate_ratio = 1.0;
         config.validate().unwrap();
         for keyspaces in [vec![1, 1], (0..129).collect()] {
