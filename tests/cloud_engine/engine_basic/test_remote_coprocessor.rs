@@ -499,6 +499,78 @@ fn test_remote_coprocessor_offloads_heavy_response_decode() {
     );
 }
 
+// A DAG that the store offloads to its worker reports the offload in its
+// execution details: the dispatch measured by the store and the handling
+// measured by the worker. A DAG executed locally reports neither.
+#[test]
+fn test_remote_dag_reports_remote_coprocessor_details() {
+    let worker_ids = alloc_node_id_vec(1);
+    let worker_url = tikv_worker_cop_url(worker_ids[0]);
+    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
+        conf.kvengine.remote_coprocessor_addr = worker_url.clone();
+        // Offload every eligible DAG, including one that reads only memtables.
+        conf.kvengine.remote_coprocessor_min_blocks_size = 0;
+    })
+    .pd_server_cnt(1)
+    .build_ext();
+    let mut worker_options = TikvWorkerOptions::default();
+    worker_options.coprocessor_fairness.enabled = true;
+    cluster.start_tikv_workers(worker_ids, worker_options);
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let table = ProductTable::new();
+    let mut row_cache = RowCache::new(&table);
+    row_cache.add_rows(&[(1, Some("a"), 1), (2, Some("b"), 2), (3, Some("c"), 3)]);
+    Insert::new(&mut client, false).execute(row_cache);
+    let mut range = table.get_record_range_all();
+    encode_key_range(&mut range);
+
+    // A full scan is offloaded to the worker.
+    let req = DagSelect::from(&table)
+        .key_ranges(vec![range.clone()])
+        .start_ts(client.get_ts())
+        .build();
+    let resp = client.simple_cop_request(req);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    let mut select = tipb::SelectResponse::default();
+    select.merge_from_bytes(resp.get_data()).unwrap();
+    assert_eq!(
+        DagChunkSpliter::new(select.take_chunks().into(), 3).count(),
+        3
+    );
+    let details = resp.get_exec_details_v2();
+    assert!(details.has_remote_coprocessor_details(), "{:?}", details);
+    let remote = details.get_remote_coprocessor_details();
+    assert!(remote.get_request_bytes() > 0, "{:?}", remote);
+    assert!(remote.get_response_bytes() > 0, "{:?}", remote);
+    assert!(remote.get_prepare_wall_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_dispatch_wall_nanos() > 0, "{:?}", remote);
+    assert_eq!(remote.get_attempts(), 1, "{:?}", remote);
+    assert!(remote.has_worker_pool_task_details(), "{:?}", remote);
+    assert!(
+        remote.get_worker_pool_task_details().get_poll_count() > 0,
+        "{:?}",
+        remote
+    );
+
+    // A DAG with a limit is not offloaded, so it has no remote details.
+    let req = DagSelect::from(&table)
+        .limit(1)
+        .key_ranges(vec![range])
+        .start_ts(client.get_ts())
+        .build();
+    let resp = client.simple_cop_request(req);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    assert!(
+        !resp.get_exec_details_v2().has_remote_coprocessor_details(),
+        "{:?}",
+        resp.get_exec_details_v2()
+    );
+}
+
 #[rstest]
 #[case(false)]
 #[case::ia(true)]

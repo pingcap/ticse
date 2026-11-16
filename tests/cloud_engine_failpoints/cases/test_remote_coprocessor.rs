@@ -2568,7 +2568,8 @@ fn test_http_worker_admission_keeps_keyspaces_separate() {
         assert!(
             response
                 .get_exec_details_v2()
-                .get_read_pool_task_details()
+                .get_remote_coprocessor_details()
+                .get_worker_pool_task_details()
                 .get_fair_queue_enabled()
         );
     }

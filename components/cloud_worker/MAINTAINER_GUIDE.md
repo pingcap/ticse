@@ -496,10 +496,10 @@ includes idle groups until cleanup. Response details and finished logs report
 cumulative queue wait, poll wall and poll CPU durations through scan completion.
 Pool metrics also include encoding. `process_duration` remains scan-stage wall
 time, including rescheduling and asynchronous IO waits.
-The response uses the existing `ExecDetailsV2.read_pool_task_details` field.
-The originating CSE node can overwrite it with its own read-pool details, so use
-worker logs and metrics for worker attribution. A separate protobuf field is
-deferred.
+The response reports the worker's pool task and stage durations in
+`ExecDetailsV2.remote_coprocessor_details`, and leaves the top-level
+`read_pool_task_details` to the originating CSE node, which also adds its
+dispatch measurements (sizes, prepare and dispatch time, attempts) there.
 
 ### Timeouts, response size, and DFS cache
 

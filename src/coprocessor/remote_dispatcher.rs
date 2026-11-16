@@ -51,7 +51,7 @@ use tikv_util::{
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
-    time::Instant,
+    time::{Instant, duration_to_ns},
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
 use txn_types::{TimeStamp, TsSet};
@@ -1222,7 +1222,9 @@ impl RemoteDagDispatcher {
         Ok(output)
     }
 
-    async fn dispatch(&self, req_body: Bytes, deadline: Deadline) -> Result<Vec<u8>> {
+    /// Sends the request body to the worker, retrying retryable errors until
+    /// the deadline. Returns the response body and the number of attempts.
+    async fn dispatch(&self, req_body: Bytes, deadline: Deadline) -> Result<(Vec<u8>, u64)> {
         let mut remote_service_unavailable_backoff =
             ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
         // Remote network failures use a shorter backoff so TiKV can quickly
@@ -1233,7 +1235,9 @@ impl RemoteDagDispatcher {
             usize::MAX,
         );
         let mut retry_state = RemoteDispatchRetryState::default();
+        let mut attempts = 0;
         loop {
+            attempts += 1;
             match remote_request(
                 &self.remote_ctx,
                 &self.worker_addr,
@@ -1243,7 +1247,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok(data),
+                Ok(data) => return Ok((data, attempts)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1286,6 +1290,7 @@ impl RemoteDagDispatcher {
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
+        let prepare_start = Instant::now();
         let met_uncacheable_lock = self.check_locks()?;
         // Exporting the memtable rows reads the snapshot, so it yields at
         // cooperative checkpoints. Encoding then only copies the exported
@@ -1302,10 +1307,15 @@ impl RequestHandler for RemoteDagDispatcher {
             let body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
             (Bytes::from(body), met_newer_ts)
         };
+        let request_bytes = req_body.len() as u64;
+        let dispatch_start = Instant::now();
+        let prepare_duration = dispatch_start.saturating_duration_since(prepare_start);
         let ret = self.dispatch(req_body, self.deadline).await;
         match ret {
-            Ok(data) => {
+            Ok((data, attempts)) => {
+                let dispatch_duration = dispatch_start.saturating_elapsed();
                 let memory_size = data.capacity();
+                let response_bytes = data.len() as u64;
                 let mut resp = self
                     .run_codec(RpcTaskType::ClientDecode, data)
                     .await?
@@ -1323,6 +1333,13 @@ impl RequestHandler for RemoteDagDispatcher {
                     self.snap.get_write_sequence(),
                     met_uncacheable_lock || met_newer_ts,
                 );
+                // The worker fills its own `worker_*` fields; add the dispatch side.
+                let remote_details = resp.mut_exec_details_v2().mut_remote_coprocessor_details();
+                remote_details.set_request_bytes(request_bytes);
+                remote_details.set_response_bytes(response_bytes);
+                remote_details.set_prepare_wall_nanos(duration_to_ns(prepare_duration));
+                remote_details.set_dispatch_wall_nanos(duration_to_ns(dispatch_duration));
+                remote_details.set_attempts(attempts);
                 let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());

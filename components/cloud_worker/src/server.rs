@@ -74,7 +74,7 @@ use tikv_util::{
     http_response, info,
     memory::{MemoryLimiter, MemoryLimiterGuard},
     metrics::{dump, dump_to},
-    time::Instant,
+    time::{Instant, duration_to_ns},
     warn,
 };
 use tipb::DagRequest;
@@ -1567,16 +1567,27 @@ async fn handle_remote_coprocessor_internal(
         // Include the current scan poll. Encoding below belongs to this task
         // too, but cannot be included in a response already being serialized.
         tikv::read_pool::sync_read_pool_metrics_to_current_tracker(false);
+        let exec_details = response.mut_exec_details_v2();
+        // TiKV reports its own read-pool task in the top-level field when it
+        // relays this response, so the worker task belongs to the remote details.
+        exec_details.clear_read_pool_task_details();
+        let remote_details = exec_details.mut_remote_coprocessor_details();
+        remote_details.set_worker_handle_wall_nanos(duration_to_ns(handle_duration));
+        remote_details.set_worker_admission_wait_nanos(duration_to_ns(permit_wait_duration));
+        remote_details.set_worker_snapshot_wall_nanos(duration_to_ns(snap_duration));
+        remote_details.set_worker_prefetch_wall_nanos(duration_to_ns(prefetch_duration));
+        remote_details.set_worker_process_wall_nanos(duration_to_ns(process_duration));
         with_tls_tracker(|tracker| {
             if let Some(details) = tracker.read_pool_task_details() {
-                response
-                    .mut_exec_details_v2()
-                    .set_read_pool_task_details(details);
+                remote_details.set_worker_pool_task_details(details);
             }
         });
         // process_duration includes queue and asynchronous IO waits. Report
         // cumulative queue wait and active poll times separately.
-        let pool_details = response.get_exec_details_v2().get_read_pool_task_details();
+        let pool_details = response
+            .get_exec_details_v2()
+            .get_remote_coprocessor_details()
+            .get_worker_pool_task_details();
         let queue_wait_duration = Duration::from_nanos(pool_details.get_total_queue_wait_nanos());
         let poll_wall_duration = Duration::from_nanos(pool_details.get_poll_wall_nanos());
         let poll_cpu_duration = Duration::from_nanos(pool_details.get_poll_cpu_nanos());
