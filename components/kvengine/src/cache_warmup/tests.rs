@@ -213,6 +213,13 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
                 .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
                 .sum();
             assert!(resident_weight >= quick.planned_weight - quick.planned_weight / 10);
+
+            // Foreground reads can populate the cache before warmup reaches it.
+            populate(&table);
+            let cached = replay(&engine, manifest).unwrap();
+            assert_eq!(cached.read_operations, 0);
+            assert_eq!(cached.failed_blocks, 0);
+            assert!(cached.mostly_warmed());
         }
     }
 }
@@ -447,6 +454,10 @@ fn test_corrupt_warmup_data_and_index_leave_local_file_intact() {
         .warmup_block_location(&index, manifest.records[0].position.unwrap())
         .unwrap();
     file.write_at(&[255; 4], offset as u64).unwrap();
+    // Reopen with an empty cache so replay reads the damaged file.
+    drop(table);
+    drop(engine);
+    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
     let report = replay(&engine, manifest).unwrap();
     assert!(report.failed_blocks > 0);
     assert!(path.exists());

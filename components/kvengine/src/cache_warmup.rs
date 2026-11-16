@@ -666,11 +666,13 @@ impl Replay {
         let index_len = table.current_index_size() as usize;
         let index_bytes = index_len + size_of::<Index>();
         let mut index_memory = self.reserve_memory(index_bytes)?;
-        let read_index = || {
-            self.read(file, table.index_offset() as u64, index_len)
-                .and_then(|raw| table.warmup_decode_index(raw))
+        let load_index = || match table.warmup_cached_index() {
+            Some(index) => Ok(index),
+            None => self
+                .read(file, table.index_offset() as u64, index_len)
+                .and_then(|raw| table.warmup_decode_index(raw)),
         };
-        let mut index = read_index()?;
+        let mut index = load_index()?;
         let block_bytes = records
             .iter()
             .filter_map(|record| {
@@ -693,7 +695,7 @@ impl Replay {
                 drop(index);
                 drop(index_memory);
                 index_memory = self.reserve_memory(index_bytes + block_bytes)?;
-                index = read_index()?;
+                index = load_index()?;
                 None
             }
         };
@@ -751,17 +753,24 @@ impl Replay {
         if key != record.key {
             return Err(invalid("warmup block identity mismatch"));
         }
-        let memory = length
-            .saturating_mul(2)
-            .saturating_add(record.decoded_len)
-            .saturating_add(table.current_index_size() as usize)
-            .saturating_add(size_of::<Index>() + 32);
-        if !self.memory_fits(memory) {
-            return Err(invalid("warmup memory budget exhausted"));
-        }
+        let block = if let Some(CacheItem::Block(block)) = self.engine.cache.peek_warmup(&key) {
+            if block.len() != record.decoded_len {
+                return Err(table::Error::InvalidFileSize);
+            }
+            block
+        } else {
+            let memory = length
+                .saturating_mul(2)
+                .saturating_add(record.decoded_len)
+                .saturating_add(table.current_index_size() as usize)
+                .saturating_add(size_of::<Index>() + 32);
+            if !self.memory_fits(memory) {
+                return Err(invalid("warmup memory budget exhausted"));
+            }
+            let raw = self.read(file, offset as u64, length)?;
+            table.warmup_decode_block(raw, key, offset, record.decoded_len)?
+        };
         let weight = BlockCache::warmup_payload_weight(record.decoded_len);
-        let raw = self.read(file, offset as u64, length)?;
-        let block = table.warmup_decode_block(raw, key, offset, record.decoded_len)?;
         if self.publish(&record.source, key, CacheItem::Block(block)) {
             self.report.lock().warmed_weight += weight;
         }
