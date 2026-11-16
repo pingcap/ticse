@@ -245,10 +245,9 @@ impl Engine {
     }
 
     /// Captures resident WRITE_CF L1+ blocks and filters without disk reads or
-    /// updating access accounting. Snapshot time and metadata memory are
-    /// bounded so shutdown does not scan an unbounded working set.
+    /// updating access accounting. Metadata memory is bounded; shutdown waits
+    /// for the in-memory scan to finish.
     pub fn capture_cache_warmup(&self) -> CacheWarmupManifest {
-        let deadline = Instant::now() + Duration::from_secs(1);
         let mut manifest = CacheWarmupManifest {
             version: MANIFEST_VERSION,
             engine: self.get_engine_id(),
@@ -259,18 +258,10 @@ impl Engine {
         // Only selected files enter this set, keeping it bounded by record count.
         let mut files = HashSet::new();
         'capture: for (_, shard) in self.shards.pin().iter() {
-            if Instant::now() >= deadline {
-                manifest.capture.limit_reached = true;
-                break;
-            }
             manifest.capture.shards += 1;
             let data = shard.get_data();
             for (level, tables) in data.cfs[WRITE_CF].levels.iter().enumerate() {
                 for (table_slot, table) in tables.tables.iter().enumerate() {
-                    if Instant::now() >= deadline {
-                        manifest.capture.limit_reached = true;
-                        break 'capture;
-                    }
                     manifest.capture.tables += 1;
                     if files.contains(&table.id()) || table.warmup_local_file().is_none() {
                         continue;
@@ -314,7 +305,7 @@ impl Engine {
                     let index_weight = BlockCache::warmup_weight(&index_key, &index_item);
                     let mut index_captured = false;
                     for position in 0..index.num_blocks() {
-                        if manifest.records.len() == MAX_RECORDS || Instant::now() >= deadline {
+                        if manifest.records.len() == MAX_RECORDS {
                             manifest.capture.limit_reached = true;
                             break 'capture;
                         }

@@ -1836,8 +1836,8 @@ Why:
   cache rejection does not skip data replay. Only resident manifest items count
   toward progress. Filter-only records do not require an index read. There is
   no fixed cumulative IO or cache
-  fill quota. Capture bounds snapshot time and metadata memory, not a fixed
-  shard/table cohort. Missing/invalid/empty hints skip warmup. Voluntary leader
+  fill quota. Capture bounds metadata memory; shutdown waits for the in-memory
+  scan without a time cutoff. Missing/invalid/empty hints skip warmup. Voluntary leader
   transfers wait for 90% of planned data-block/filter cache weight or five minutes;
   incomplete worker exit does not release admission. Raft replication/elections
   do not wait. Reads run outside cache initialization; foreground values/initializers
