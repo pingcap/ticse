@@ -174,12 +174,12 @@ TIKV_COMPOSE_IMAGE_CONTEXT ?= $(BIN_PATH)/compose-tikv-image
 export CARGO_BUILD_PIPELINING=true
 
 # All supported aarch64 Linux CPUs have LSE atomics. Use them directly to avoid
-# LL/SC retry loops when shared reference counts are contended. Keep outline
-# atomics disabled to avoid __aarch64_* linker errors with older GCC versions.
+# LL/SC retry loops when shared reference counts are contended. LSE emits
+# integer atomics directly without outline helper calls.
 # See: https://github.com/rust-lang/rust/issues/93166
 #      https://bugzilla.redhat.com/show_bug.cgi?id=1830472
 ifeq ($(TIKV_BUILD_RUSTC_TARGET),aarch64-unknown-linux-gnu)
-export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=+lse,-outline-atomics
+export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=+lse
 endif
 
 # Almost all the rules in this Makefile are PHONY
