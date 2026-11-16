@@ -84,13 +84,10 @@ use super::{
 use crate::{
     RaftRouter,
     errors::*,
-    store::{
-        metrics::{
-            COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC,
-            ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
-            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
-        },
-        raft_log_backup::exporting,
+    store::metrics::{
+        COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
+        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+        record_txn_file_split_denied,
     },
 };
 
@@ -2835,7 +2832,6 @@ impl PreprocessRef<'_> {
             };
         }
         *self.preprocessed_index = entry.index;
-        let previous_version = self.get_preprocessed_region().get_region_epoch().version;
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
@@ -2848,11 +2844,7 @@ impl PreprocessRef<'_> {
                     let state = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
                         .get_raft_log_backup_region_state()
                         .expect("valid export state command");
-                    ctx.update_raft_log_backup_region_state(
-                        self.peer_id(),
-                        self.get_preprocessed_region(),
-                        state.into(),
-                    );
+                    self.update_raft_log_backup_region_state(ctx, state.into());
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if barrier_reason.is_some() {
                         ctx.writes.require_barrier(BarrierReason::TxnFile);
@@ -2896,10 +2888,6 @@ impl PreprocessRef<'_> {
             }
         } else if entry.entry_type != eraftpb::EntryType::EntryNormal {
             self.preprocess_conf_change(ctx, entry);
-        }
-        let region = self.get_preprocessed_region();
-        if previous_version != region.get_region_epoch().version {
-            ctx.reset_raft_log_backup_region_state(self.peer_id(), region);
         }
         PreprocessResult::Ok
     }
@@ -3400,7 +3388,6 @@ impl PreprocessRef<'_> {
                     region_version,
                     keyspace_id,
                 );
-                ctx.reset_raft_log_backup_region_state(new_peer_id, new_region);
             }
             if ctx
                 .raft
@@ -3755,8 +3742,7 @@ impl Peer {
         if self.pending_truncate.is_none() {
             return;
         }
-        let state = exporting::RaftLogBackupRegionState::current(ctx, self.peer_id());
-        let export_index = self.export_fence(&ctx.global.backup_policy, state.as_ref());
+        let export_index = self.export_fence(&ctx.global.backup_policy);
         self.truncate_raft_log_to(ctx, applied_index.min(export_index));
     }
 

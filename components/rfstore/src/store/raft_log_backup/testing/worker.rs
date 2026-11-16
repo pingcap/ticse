@@ -126,8 +126,9 @@ pub fn read_archive(dfs: &dyn Dfs, segment_meta_id: u64) -> BTreeMap<(u32, u64),
 }
 
 impl Exporter {
-    /// Persists a baseline and source WAL history for a publication target.
-    pub fn seed(&self, target: &Target, exported_index: u64, entries: &[Entry]) {
+    /// Seeds the metadata baseline and source WAL history for a publication
+    /// target.
+    pub fn seed(&self, target: &mut Target, exported_index: u64, entries: &[Entry]) {
         let region = &target.region;
         let mut state = RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
             epoch_version: target.region.get_region_epoch().version,
@@ -140,7 +141,7 @@ impl Exporter {
             crate::store::raft_log_backup::exporting::new_initial_snapshot(region, &meta),
         );
         let mut wb = rfengine::WriteBatch::new();
-        state.write(&mut wb, target.peer_id, region);
+        target.meta.raft_log_backup_region_state = Some(Arc::new(state.into()));
         for entry in entries {
             wb.append_raft_log(
                 target.peer_id,
@@ -157,4 +158,11 @@ impl Drop for Exporter {
     fn drop(&mut self) {
         self.raft.stop_worker(true);
     }
+}
+
+/// Opens a test WAL with compaction disabled so cases control retained history.
+pub fn open_raft(path: &std::path::Path) -> rfengine::RfEngine {
+    let mut config = rfengine::RfEngineConfig::default();
+    config.disable_compaction = true;
+    rfengine::RfEngine::open(path, &config, None, None).unwrap()
 }

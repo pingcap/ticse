@@ -858,7 +858,10 @@ mod tests {
     use super::*;
     use crate::store::{
         peer_storage::decode_snap_data,
-        raft_log_backup::{exporting::open_raft, format::tests::entry, testing::history::History},
+        raft_log_backup::{
+            format::tests::entry,
+            testing::{history::History, worker::open_raft},
+        },
     };
 
     fn lock_filter_snapshot(cfs: &[usize], split: bool) -> (kvenginepb::ChangeSet, bytes::Bytes) {

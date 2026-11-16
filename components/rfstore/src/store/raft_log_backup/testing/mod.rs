@@ -7,9 +7,6 @@
 pub(crate) mod requests;
 
 #[cfg(test)]
-pub(crate) mod state;
-
-#[cfg(test)]
 pub(crate) mod worker;
 
 pub mod history;

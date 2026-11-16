@@ -92,7 +92,6 @@ use crate::{
         notify_req_region_removed,
         peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
-        raft_log_backup::exporting,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
         write_engine_meta, write_engine_meta_diff,
@@ -3765,12 +3764,7 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
         let truncated_idx = self.peer.get_store().truncated_index();
-        let raft_log_backup_region_state =
-            exporting::RaftLogBackupRegionState::current(self.ctx, peer_id);
-        let export_fence = self.peer.export_fence(
-            &self.ctx.global.backup_policy,
-            raft_log_backup_region_state.as_ref(),
-        );
+        let export_fence = self.peer.export_fence(&self.ctx.global.backup_policy);
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.

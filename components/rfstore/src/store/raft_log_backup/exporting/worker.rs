@@ -300,26 +300,21 @@ impl SnapshotReason {
     }
 }
 
-impl RaftLogBackupRegionState {
-    /// Selects whether and why to construct a snapshot, after rejecting stale
-    /// targets. Required baselines take precedence over a requested refresh.
-    /// An explicit range-version reset leaves an empty state; absent state
-    /// has a separate cause. This distinction survives persistence and restart.
-    fn snapshot_creation_reason(
-        &self,
-        target: &Target,
-        truncated_index: Option<u64>,
-    ) -> Option<SnapshotReason> {
-        if self.epoch_version < target.region.get_region_epoch().version
-            || !self.has_initial_snapshot()
-        {
+impl Target {
+    /// Required baselines take precedence over a requested refresh. Version
+    /// changes invalidate the baseline; metadata recovery retains its coverage.
+    fn snapshot_creation_reason(&self, truncated_index: Option<u64>) -> Option<SnapshotReason> {
+        let Some(state) = &self.meta.raft_log_backup_region_state else {
+            return Some(SnapshotReason::Initial);
+        };
+        if state.epoch_version < self.region.get_region_epoch().version {
             return Some(SnapshotReason::StateReset);
         }
-        if truncated_index.is_some_and(|index| self.exported_index < index) {
+        if truncated_index.is_some_and(|index| state.exported_index < index) {
             return Some(SnapshotReason::LogGc);
         }
-        (target.force_generate_initial_snapshot
-            && self.get_initial_snapshot().index < target.meta.data_sequence)
+        (self.force_generate_initial_snapshot
+            && state.get_initial_snapshot().index < self.meta.data_sequence)
             .then_some(SnapshotReason::ForcedRefresh)
     }
 }
@@ -491,40 +486,22 @@ impl PublishContext {
     /// baseline or a newly constructed snapshot.
     fn prepare_raft_log_backup_region_state(&self, target: &Target) -> Result<RegionUpdate> {
         let epoch_version = target.region.get_region_epoch().version;
-        let previous_state = RaftLogBackupRegionState::load(&self.raft, target.peer_id);
-        // A Region can change version after Store dispatch.
-        if previous_state
-            .as_ref()
-            .is_some_and(|state| state.epoch_version > epoch_version)
-        {
-            return Err(box_err!(
-                "Region {} changed during publication",
-                target.region.id
-            ));
-        }
         let snapshot_reason =
-            previous_state
-                .as_ref()
-                .map_or(Some(SnapshotReason::Initial), |state| {
-                    state.snapshot_creation_reason(
-                        target,
-                        self.raft.get_truncated_index(target.peer_id),
-                    )
-                });
-        let mut state = previous_state
-            .filter(|state| state.epoch_version == epoch_version)
-            .unwrap_or_else(|| {
-                rfenginepb::RaftLogBackupRegionState {
-                    epoch_version,
-                    ..Default::default()
-                }
-                .into()
-            });
-        if let Some(reason) = snapshot_reason {
+            target.snapshot_creation_reason(self.raft.get_truncated_index(target.peer_id));
+        let previous = target
+            .meta
+            .raft_log_backup_region_state
+            .as_ref()
+            .filter(|state| state.epoch_version == epoch_version);
+        let state = if let Some(reason) = snapshot_reason {
             let mut initial = self.initial_snapshot_state(target, reason)?;
-            initial.join(state);
-            state = initial;
-        }
+            if let Some(previous) = previous {
+                initial.join((**previous).clone().into());
+            }
+            initial
+        } else {
+            (**previous.unwrap()).clone().into()
+        };
         Ok(RegionUpdate {
             region: target.region.clone(),
             peer_id: target.peer_id,
@@ -665,36 +642,31 @@ mod tests {
             ..Default::default()
         }
         .into();
+        target.meta.raft_log_backup_region_state = Some(Arc::new(state.into()));
         target.meta.data_sequence = 30;
         // Ordinary flush progress keeps the baseline, including when GC has
         // reached exactly its exported index.
         let mut truncated_index = Some(10);
-        assert_eq!(
-            state.snapshot_creation_reason(&target, truncated_index),
-            None
-        );
+        assert_eq!(target.snapshot_creation_reason(truncated_index), None);
         target.force_generate_initial_snapshot = true;
         assert_eq!(
-            state.snapshot_creation_reason(&target, truncated_index),
+            target.snapshot_creation_reason(truncated_index),
             Some(SnapshotReason::ForcedRefresh)
         );
         // A log gap makes reconstruction necessary independently of refresh.
         truncated_index = Some(11);
         assert_eq!(
-            state.snapshot_creation_reason(&target, truncated_index),
+            target.snapshot_creation_reason(truncated_index),
             Some(SnapshotReason::LogGc)
         );
         // An already covered snapshot makes even a forced request a no-op.
         truncated_index = Some(10);
         target.meta.data_sequence = 10;
-        assert_eq!(
-            state.snapshot_creation_reason(&target, truncated_index),
-            None
-        );
+        assert_eq!(target.snapshot_creation_reason(truncated_index), None);
         // Covered indexes from an older epoch do not provide the new baseline.
         target.region.mut_region_epoch().version += 1;
         assert_eq!(
-            state.snapshot_creation_reason(&target, truncated_index),
+            target.snapshot_creation_reason(truncated_index),
             Some(SnapshotReason::StateReset)
         );
     }
@@ -762,10 +734,10 @@ mod tests {
         let mut exporter = exporter();
         let dfs = exporter.dfs.clone();
         let segment_meta_id = SEGMENT_META_ID;
-        let a = target(301, 501, 17, 15);
-        let b = target(307, 503, 17, 22);
-        let c = target(311, 509, 29, 32);
-        let caught_up = target(317, 523, 17, 50);
+        let mut a = target(301, 501, 17, 15);
+        let mut b = target(307, 503, 17, 22);
+        let mut c = target(311, 509, 29, 32);
+        let mut caught_up = target(317, 523, 17, 50);
 
         // Retain original flush outputs alongside ingest files and txn chunks.
         let (_, mut committed) = History::new(&a.region, 11, 7)
@@ -786,10 +758,10 @@ mod tests {
         .concat();
         let b_entries = vec![entry(21, 17, b"b-old"), entry(22, 19, b"b-new")];
         let c_entries = vec![entry(31, 21, b"c-old"), entry(32, 23, b"c-new")];
-        exporter.seed(&a, 10, &history);
-        exporter.seed(&b, 20, &b_entries);
-        exporter.seed(&c, 30, &c_entries);
-        exporter.seed(&caught_up, 50, &[]);
+        exporter.seed(&mut a, 10, &history);
+        exporter.seed(&mut b, 20, &b_entries);
+        exporter.seed(&mut c, 30, &c_entries);
+        exporter.seed(&mut caught_up, 50, &[]);
 
         let updates = exporter.publish(vec![c, caught_up, a, b]);
         let files = references(&[
@@ -807,10 +779,6 @@ mod tests {
                 (307, 503, 22, BTreeSet::new()),
                 (311, 509, 32, BTreeSet::new()),
             ])
-        );
-        assert_eq!(
-            exporter.publish(vec![target(317, 523, 17, 50)]),
-            BTreeSet::new()
         );
 
         // Exporting an existing inline baseline's tail does not archive that snapshot
@@ -842,7 +810,7 @@ mod tests {
 
     fn exporter() -> Exporter {
         let dir = tempfile::tempdir().unwrap();
-        let raft = crate::store::raft_log_backup::exporting::open_raft(dir.path());
+        let raft = open_raft(dir.path());
         let dfs = Arc::new(InMemFs::new());
         let pd = Arc::new(TestPdClient::new(907, false));
         // Give archive objects deterministic identities above the current TSO.

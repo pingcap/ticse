@@ -73,9 +73,16 @@ fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
 
 #[test]
 fn test_backup_waits_for_read_index_even_with_published_coverage() {
-    let _group =
-        crate::store::raft_log_backup::testing::state::ThreadGroupGuard::enter(Default::default());
-    let mut region = crate::store::raft_log_backup::testing::state::export_region(1, 211, 103);
+    let previous_group = tikv_util::thread_group::current_properties();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!({
+        mark_shutdown();
+        set_properties(previous_group);
+    });
+    let mut region = initial_region(1, 211, 103);
+    let (start, end) = api_version::ApiV2::get_keyspace_range_by_id(1);
+    region.start_key = txn_types::Key::from_raw(&start).into_encoded();
+    region.end_key = txn_types::Key::from_raw(&end).into_encoded();
     append_peer(&mut region, 2, 104);
     append_peer(&mut region, 3, 105);
     let (mut fsm, mut ctx, _dir) = new_test_peer_env(&region, None);
@@ -99,12 +106,12 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         .into(),
         ..Default::default()
     });
-    state.write(ctx.persist.unclassified_writes(), 103, &region);
-    ctx.global
-        .engines
-        .raft
-        .write(std::mem::take(ctx.persist.unclassified_writes()))
-        .unwrap();
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .raft_log_backup_region_state = Some(Arc::new(state.clone().into()));
     let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
     let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
     ctx.global.router = RaftRouter::new(peer_tx, store_tx);
@@ -177,109 +184,6 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         store_rx.try_recv().unwrap(),
         StoreMsg::FlushRaftLogBackup { .. }
     ));
-}
-
-#[test]
-fn test_follower_drops_publication_but_installs_committed_raft_log_backup_region_state() {
-    let _group =
-        crate::store::raft_log_backup::testing::state::ThreadGroupGuard::enter(Default::default());
-    let region = crate::store::raft_log_backup::testing::state::export_region(1, 211, 103);
-    let (mut fsm, mut ctx, _dir) = new_test_peer_env(&region, None);
-    fsm.peer.raft_group.raft.state = Follower;
-    let state = exporting::RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
-        epoch_version: region.get_region_epoch().version,
-        exported_index: fsm.peer.get_store().commit_index(),
-        initial_snapshot: Some(exporting::new_initial_snapshot(
-            &region,
-            fsm.peer.get_store().shard_meta.as_ref().unwrap(),
-        ))
-        .into(),
-        ..Default::default()
-    });
-    let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
-    handle_peer_msgs(
-        &mut fsm,
-        &mut ctx,
-        vec![PeerMsg::CasualMessage(
-            CasualMessage::ProposeRaftLogBackupRegionState {
-                peer_id: 103,
-                update: state.clone().into(),
-            },
-        )],
-    );
-    assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
-    assert!(exporting::RaftLogBackupRegionState::current(&ctx, 103).is_none());
-
-    // A leader proposes the complete state through the normal command path.
-    fsm.peer.raft_group.raft.state = Leader;
-    fsm.peer.raft_group.raft.leader_id = 103;
-    ctx.global
-        .backup_policy
-        .update([(1, Some(Duration::from_secs(300)))]);
-    handle_peer_msgs(
-        &mut fsm,
-        &mut ctx,
-        vec![PeerMsg::CasualMessage(
-            CasualMessage::ProposeRaftLogBackupRegionState {
-                peer_id: 103,
-                update: state.clone().into(),
-            },
-        )],
-    );
-    let mut entry = fsm.peer.raft_group.ready().take_entries().pop().unwrap();
-    assert!(entry.index > state.exported_index);
-    assert!(exporting::RaftLogBackupRegionState::current(&ctx, 103).is_none());
-
-    // A command that commits after leadership loss still installs coverage,
-    // even if the local policy has since been disabled.
-    fsm.peer.raft_group.raft.state = Follower;
-    ctx.global.backup_policy.update([(1, None)]);
-    assert!(crate::store::peer::is_raft_log_backup_region_state_entry(
-        &entry
-    ));
-    fsm.peer
-        .handle_raft_committed_entries(&mut ctx, vec![entry.clone()], None);
-    assert!(
-        exporting::RaftLogBackupRegionState::load_ready(
-            &ctx.global.engines.raft,
-            103,
-            state.exported_index
-        )
-        .is_none()
-    );
-    assert_eq!(
-        exporting::RaftLogBackupRegionState::current(&ctx, 103).unwrap(),
-        state
-    );
-    ctx.global
-        .engines
-        .raft
-        .write(std::mem::take(ctx.persist.unclassified_writes()))
-        .unwrap();
-    assert_eq!(
-        exporting::RaftLogBackupRegionState::load_ready(
-            &ctx.global.engines.raft,
-            103,
-            state.exported_index
-        )
-        .unwrap(),
-        state
-    );
-
-    // Replay consumes coverage commands as empty entries with the same position.
-    entry.index += 1;
-    let index = entry.index;
-    let term = entry.term;
-    PreprocessRef::from_peer(&mut fsm.peer)
-        .preprocess_raft_group_entry(
-            &mut PreprocessContext::from_raft_context(&mut ctx),
-            &mut entry,
-        )
-        .unwrap();
-    assert!(entry.data.is_empty());
-    assert!(entry.context.is_empty());
-    assert_eq!((entry.index, entry.term), (index, term));
-    assert!(ctx.persist.is_empty());
 }
 
 fn build_cold_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
@@ -4085,17 +3989,6 @@ fn test_preprocess_restore_shard_respects_scene() {
                     "{case_name}"
                 );
                 assert!(!ctx.writes.is_empty(), "{}", case_name);
-                let state: rfenginepb::RaftLogBackupRegionState = protobuf::parse_from_bytes(
-                    ctx.writes
-                        .get_state(
-                            preprocess_ref.peer.id,
-                            crate::store::peer_storage::RAFT_LOG_BACKUP_REGION_STATE_KEY,
-                        )
-                        .unwrap(),
-                )
-                .unwrap();
-                assert_eq!(state.epoch_version, shard_ver + 1);
-                assert!(!state.has_initial_snapshot());
                 assert_eq!(ctx.apply_msgs.len(), 1, "{case_name}");
                 assert_eq!(
                     preprocess_ref.shard_meta.as_ref().unwrap().data_sequence,
@@ -4159,20 +4052,6 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             wb.get_state(1001, rfengine::KV_ENGINE_META_KEY).is_none(),
             child_exists
         );
-        for peer_id in [fsm.peer.peer_id(), 1001] {
-            let state = wb.get_state(
-                peer_id,
-                crate::store::peer_storage::RAFT_LOG_BACKUP_REGION_STATE_KEY,
-            );
-            if peer_id == 1001 && child_exists {
-                assert!(state.is_none());
-                continue;
-            }
-            let state: rfenginepb::RaftLogBackupRegionState =
-                protobuf::parse_from_bytes(state.unwrap()).unwrap();
-            assert_eq!(state.epoch_version, 2);
-            assert!(!state.has_initial_snapshot());
-        }
         let [ApplyMsg::PendingSplit(split)] = apply.msgs.as_slice() else {
             panic!("unexpected apply messages: {:?}", apply.msgs)
         };

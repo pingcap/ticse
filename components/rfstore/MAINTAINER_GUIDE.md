@@ -589,10 +589,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   GC reaching the exported index preserves the next replay entry, so ordinary
   flushes retain the initial snapshot while Region identity stays stable.
   Snapshot telemetry counts actual export constructions with one exclusive cause;
-  required baselines take precedence over requested refresh. Preserve the
-  distinction between an explicit reset marker and absent state. Preprocessing
-  reset calls can coalesce or occur while export is stopped, so they do not
-  represent snapshot constructions.
+  required baselines take precedence over requested refresh. Version changes
+  invalidate the previous baseline; metadata recovery and snapshot replacement
+  retain the coverage carried by their metadata image.
 - Entry blocks evolve independently of publication metadata and writer
   provenance. The archive has one format: independently compressed blocks
   ordered by preprocessing class and Region. No published archive format
@@ -611,11 +610,13 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   already published objects. Only leaders start publication or propose its
   result; a result received after leadership loss is abandoned. A committed
   command is processed on all replicas independently of local backup policy.
-- State installation and range-version invalidation share committed-entry
-  preprocessing and its rfengine batch. Progress joins within one `epoch.version`
-  because overlapping publications may have been built from older state.
-  Topology changes replace progress with an empty interval in the same batch;
-  delayed commands from another version are no-ops.
+- Committed-entry preprocessing installs progress in `ShardMeta`, persisted
+  through ordinary metadata snapshots and diffs. Metadata clones share the
+  immutable state, and publication captures it with its preprocessed image.
+  Progress joins within one `epoch.version` because overlapping publications
+  may have been built from older state; delayed commands from another version
+  are no-ops. Backup baselines omit publication state because the archive
+  carries that state separately.
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata
   changes; advancing it beyond persisted data must not skip ordinary replay writes.
@@ -626,9 +627,8 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   decisions, and the caller rejects another range version's publication.
 - Archive states become usable after their data and segment metadata objects
   have been uploaded. Replicating that progress continues in the background to
-  support future exports and the log GC fence. Progress persistence belongs to
-  committed-entry preprocessing. Offline replay treats export-state commands as
-  no-ops, preserving their indexes and terms.
+  support future exports and the log GC fence. Offline replay treats
+  export-state commands as no-ops, preserving their indexes and terms.
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.

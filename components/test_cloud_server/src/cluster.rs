@@ -836,12 +836,14 @@ impl ServerCluster {
                     .get_shard(shard_id)
                     .is_some_and(|shard| exporting::is_export_enabled(&shard.range, backup_policy))
                 {
-                    let export_fence = exporting::RaftLogBackupRegionState::load_ready(
-                        &raft,
-                        peer_id,
-                        truncated_idx,
-                    )
-                    .map_or(truncated_idx, |state| state.exported_index);
+                    let export_fence = rfstore::store::load_engine_meta(&raft, store_id, peer_id)
+                        .and_then(|meta| {
+                            let version = meta.ver;
+                            meta.raft_log_backup_region_state
+                                .filter(|state| state.epoch_version == version)
+                        })
+                        .filter(|state| state.exported_index >= truncated_idx)
+                        .map_or(truncated_idx, |state| state.exported_index);
                     stats
                         .regions
                         .get_mut(&shard_id)

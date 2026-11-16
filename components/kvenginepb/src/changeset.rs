@@ -4047,6 +4047,7 @@ pub struct Snapshot {
     pub columnar_table_ids: ::std::vec::Vec<i64>,
     pub columnar_l2_snap_version: u64,
     pub blob_id_map: ::std::collections::HashMap<u64, u64>,
+    pub raft_log_backup_region_state: ::std::vec::Vec<u8>,
     pub fts_indexes: ::protobuf::RepeatedField<super::fts::TableIndexId>,
     pub fts_l0_snap_version: u64,
     pub fts_pending_l0_ids: ::std::vec::Vec<u64>,
@@ -4463,6 +4464,32 @@ impl Snapshot {
         ::std::mem::replace(&mut self.blob_id_map, ::std::collections::HashMap::new())
     }
 
+    // bytes raft_log_backup_region_state = 20;
+
+
+    pub fn get_raft_log_backup_region_state(&self) -> &[u8] {
+        &self.raft_log_backup_region_state
+    }
+    pub fn clear_raft_log_backup_region_state(&mut self) {
+        self.raft_log_backup_region_state.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_raft_log_backup_region_state(&mut self, v: ::std::vec::Vec<u8>) {
+        self.raft_log_backup_region_state = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_raft_log_backup_region_state(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.raft_log_backup_region_state
+    }
+
+    // Take field
+    pub fn take_raft_log_backup_region_state(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.raft_log_backup_region_state, ::std::vec::Vec::new())
+    }
+
     // repeated .enginepb.TableIndexId fts_indexes = 40;
 
 
@@ -4769,6 +4796,9 @@ impl ::protobuf::Message for Snapshot {
                 19 => {
                     ::protobuf::rt::read_map_into::<::protobuf::types::ProtobufTypeUint64, ::protobuf::types::ProtobufTypeUint64>(wire_type, is, &mut self.blob_id_map)?;
                 },
+                20 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.raft_log_backup_region_state)?;
+                },
                 40 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.fts_indexes)?;
                 },
@@ -4862,6 +4892,9 @@ impl ::protobuf::Message for Snapshot {
             my_size += ::protobuf::rt::value_size(18, self.columnar_l2_snap_version, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::compute_map_size::<::protobuf::types::ProtobufTypeUint64, ::protobuf::types::ProtobufTypeUint64>(19, &self.blob_id_map);
+        if !self.raft_log_backup_region_state.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(20, &self.raft_log_backup_region_state);
+        }
         for value in &self.fts_indexes {
             let len = value.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
@@ -4957,6 +4990,9 @@ impl ::protobuf::Message for Snapshot {
             os.write_uint64(18, self.columnar_l2_snap_version)?;
         }
         ::protobuf::rt::write_map_with_cached_sizes::<::protobuf::types::ProtobufTypeUint64, ::protobuf::types::ProtobufTypeUint64>(19, &self.blob_id_map, os)?;
+        if !self.raft_log_backup_region_state.is_empty() {
+            os.write_bytes(20, &self.raft_log_backup_region_state)?;
+        }
         for v in &self.fts_indexes {
             os.write_tag(40, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
@@ -5115,6 +5151,11 @@ impl ::protobuf::Message for Snapshot {
                     |m: &Snapshot| { &m.blob_id_map },
                     |m: &mut Snapshot| { &mut m.blob_id_map },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "raft_log_backup_region_state",
+                    |m: &Snapshot| { &m.raft_log_backup_region_state },
+                    |m: &mut Snapshot| { &mut m.raft_log_backup_region_state },
+                ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::TableIndexId>>(
                     "fts_indexes",
                     |m: &Snapshot| { &m.fts_indexes },
@@ -5189,6 +5230,7 @@ impl ::protobuf::Clear for Snapshot {
         self.columnar_table_ids.clear();
         self.columnar_l2_snap_version = 0;
         self.blob_id_map.clear();
+        self.raft_log_backup_region_state.clear();
         self.fts_indexes.clear();
         self.fts_l0_snap_version = 0;
         self.fts_pending_l0_ids.clear();
@@ -5222,6 +5264,7 @@ impl ::protobuf::PbPrint for Snapshot {
         ::protobuf::PbPrint::fmt(&self.columnar_table_ids, "columnar_table_ids", buf);
         ::protobuf::PbPrint::fmt(&self.columnar_l2_snap_version, "columnar_l2_snap_version", buf);
         ::protobuf::PbPrint::fmt(&self.blob_id_map, "blob_id_map", buf);
+        ::protobuf::PbPrint::fmt(&self.raft_log_backup_region_state, "raft_log_backup_region_state", buf);
         ::protobuf::PbPrint::fmt(&self.fts_indexes, "fts_indexes", buf);
         ::protobuf::PbPrint::fmt(&self.fts_l0_snap_version, "fts_l0_snap_version", buf);
         ::protobuf::PbPrint::fmt(&self.fts_pending_l0_ids, "fts_pending_l0_ids", buf);
@@ -5256,6 +5299,7 @@ impl ::std::fmt::Debug for Snapshot {
         ::protobuf::PbPrint::fmt(&self.columnar_table_ids, "columnar_table_ids", &mut s);
         ::protobuf::PbPrint::fmt(&self.columnar_l2_snap_version, "columnar_l2_snap_version", &mut s);
         ::protobuf::PbPrint::fmt(&self.blob_id_map, "blob_id_map", &mut s);
+        ::protobuf::PbPrint::fmt(&self.raft_log_backup_region_state, "raft_log_backup_region_state", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_indexes, "fts_indexes", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_l0_snap_version, "fts_l0_snap_version", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_pending_l0_ids, "fts_pending_l0_ids", &mut s);
@@ -14785,7 +14829,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     enginepb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.engine\
     pb.PropertiesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\
     \x06max_ts\x18\x05\x20\x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\
-    \x0b2\x12.enginepb.L0CreateB\0:\0\"\xea\x07\n\x08Snapshot\x12\x15\n\x0bo\
+    \x0b2\x12.enginepb.L0CreateB\0:\0\"\x92\x08\n\x08Snapshot\x12\x15\n\x0bo\
     uter_start\x18\x01\x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\
     \x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.Properties\
     B\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12\
@@ -14800,26 +14844,27 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     (\x0b2\x15.enginepb.VectorIndexB\0\x12\x1c\n\x12columnar_table_ids\x18\
     \x11\x20\x03(\x03B\0\x12\"\n\x18columnar_l2_snap_version\x18\x12\x20\x01\
     (\x04B\0\x12>\n\x0bblob_id_map\x18\x13\x20\x03(\x0b2'.enginepb.Snapshot.\
-    blob_id_map_MapEntryB\0\x12-\n\x0bfts_indexes\x18(\x20\x03(\x0b2\x16.eng\
-    inepb.TableIndexIdB\0\x12\x1d\n\x13fts_l0_snap_version\x18)\x20\x01(\x04\
-    B\0\x12\x1c\n\x12fts_pending_l0_ids\x18*\x20\x03(\x04B\0\x128\n\x0ffts_i\
-    ndex_metas\x18+\x20\x03(\x0b2\x1d.enginepb.FtsTrackedIndexMetaB\0\x123\n\
-    \x0cfts_l0_files\x18-\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\
-    \x123\n\x0cfts_l1_files\x18.\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInf\
-    oB\0\x120\n\x0cfts_l2_files\x18/\x20\x03(\x0b2\x18.enginepb.FtsDedFileIn\
-    foB\0\x1a2\n\x14blob_id_map_MapEntry\x12\t\n\x03key\x18\x01(\x04\x12\x0b\
-    \n\x05value\x18\x02(\x04:\x028\x01:\0\"Q\n\x08L0Create\x12\x0c\n\x02ID\
-    \x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\
-    \x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x0e\n\x04size\x18\x04\
-    \x20\x01(\rB\0:\0\"Z\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\
-    \0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\
-    \x18\x03\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x04\x20\x01(\rB\0:\
-    \0\"z\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\
-    \x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\
-    \x12\x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\
-    \x05\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x07\x20\x01(\rB\0:\0\"\
-    <\n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05\
-    level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"\
+    blob_id_map_MapEntryB\0\x12&\n\x1craft_log_backup_region_state\x18\x14\
+    \x20\x01(\x0cB\0\x12-\n\x0bfts_indexes\x18(\x20\x03(\x0b2\x16.enginepb.T\
+    ableIndexIdB\0\x12\x1d\n\x13fts_l0_snap_version\x18)\x20\x01(\x04B\0\x12\
+    \x1c\n\x12fts_pending_l0_ids\x18*\x20\x03(\x04B\0\x128\n\x0ffts_index_me\
+    tas\x18+\x20\x03(\x0b2\x1d.enginepb.FtsTrackedIndexMetaB\0\x123\n\x0cfts\
+    _l0_files\x18-\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x123\n\
+    \x0cfts_l1_files\x18.\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\
+    \x120\n\x0cfts_l2_files\x18/\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\
+    \0\x1a2\n\x14blob_id_map_MapEntry\x12\t\n\x03key\x18\x01(\x04\x12\x0b\n\
+    \x05value\x18\x02(\x04:\x028\x01:\0\"Q\n\x08L0Create\x12\x0c\n\x02ID\x18\
+    \x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\
+    \x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x0e\n\x04size\x18\x04\x20\
+    \x01(\rB\0:\0\"Z\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\
+    \x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\
+    \x03\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x04\x20\x01(\rB\0:\0\"\
+    z\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05\
+    level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\
+    \x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\
+    \x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x07\x20\x01(\rB\0:\0\"<\n\
+    \x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05lev\
+    el\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"\
     \x87\x01\n\x0eColumnarCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\
     \x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\x18\x03\x20\
     \x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x15\n\x0bm\

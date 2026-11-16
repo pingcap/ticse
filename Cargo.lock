@@ -5571,6 +5571,7 @@ dependencies = [
  "rcgen",
  "recovery",
  "regex",
+ "rfenginepb",
  "rstest",
  "rusoto_core",
  "rusoto_credential",
