@@ -108,11 +108,11 @@ fn test_warmup_workers_share_memory() {
         started: Instant::now(),
         timeout: Duration::from_secs(5),
         report: Arc::new(Mutex::new(WarmupReport::default())),
-        memory: MemoryLimiter::new(2 << 20, None),
+        memory: MemoryLimiter::new(130 << 20, None),
         records: Vec::new(),
         next: Mutex::new(0),
     };
-    let held = replay.memory.acquire(2 << 20).unwrap();
+    let held = replay.memory.acquire(130 << 20).unwrap();
     let mut releases = Vec::new();
     let (tx, rx) = mpsc::channel();
     thread::scope(|scope| {
@@ -123,7 +123,8 @@ fn test_warmup_workers_share_memory() {
             releases.push(release_tx);
             let file = &file;
             scope.spawn(move || {
-                let _memory = replay.reserve_memory(1 << 20).unwrap();
+                // A single allocation may exceed the former 64 MiB cap.
+                let _memory = replay.reserve_memory(65 << 20).unwrap();
                 tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 replay.read(file, 0, 1 << 20).unwrap();
@@ -134,7 +135,7 @@ fn test_warmup_workers_share_memory() {
         for _ in 0..2 {
             rx.recv_timeout(Duration::from_secs(1)).unwrap();
         }
-        assert_eq!(replay.memory.used(), 2 << 20);
+        assert_eq!(replay.memory.used(), 130 << 20);
         for release in releases {
             release.send(()).unwrap();
         }
@@ -357,7 +358,7 @@ fn test_pending_key_warmup_skips_reads_and_startup_weight() {
 }
 
 #[test]
-fn test_replay_rejects_stale_identity_and_oversized_blocks() {
+fn test_replay_rejects_stale_identity_and_wrong_block_lengths() {
     let dir = TempDir::new().unwrap();
     let path = table_file(&dir, ZSTD_COMPRESSION, None);
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
@@ -377,14 +378,74 @@ fn test_replay_rejects_stale_identity_and_oversized_blocks() {
     assert_eq!(report.read_bytes, 0);
     assert_eq!(report.planned_weight, 0);
     let mut malformed = manifest;
-    engine.cache.set_capacity(512 << 20).unwrap();
     for record in &mut malformed.records {
-        record.decoded_len = MAX_MEMORY_BYTES;
+        record.decoded_len += 1;
     }
     let report = replay(&engine, malformed).unwrap();
     assert_eq!(report.completed_blocks, 0);
     assert!(report.failed_blocks > 0);
     assert!(!engine.cache_warmup_ready());
+}
+
+#[test]
+fn test_capture_and_restore_large_manifest_without_truncation() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("700.sst");
+    let blocks = 400_000;
+    let mut builder = Builder::new(700, 1, NO_COMPRESSION, 1, ChecksumType::Crc32, None);
+    for n in 0..blocks {
+        let key = format!("key{n:08}");
+        builder
+            .add(
+                InnerKey::from_inner_buf(key.as_bytes()),
+                &Value::new_with_meta_version(0, 1, 0, &[42; 16]),
+                None,
+            )
+            .unwrap();
+    }
+    let mut bytes = Vec::new();
+    builder.finish(0, &mut bytes).unwrap();
+    fs::write(&path, bytes).unwrap();
+    drop(builder);
+
+    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
+    // Keep the large index resident alongside many tiny blocks.
+    engine.cache.set_capacity(128 << 30).unwrap();
+    populate(&table);
+    engine.start_cache_warmup();
+    let state = engine.startup_cache_warmup.get().unwrap();
+    while state.report.lock().worker_running {
+        assert!(state.started.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(10));
+    }
+    engine.save_cache_warmup().unwrap();
+    let manifest_path = engine.opts.local_dirs[0].join(MANIFEST_FILE);
+    assert!(fs::metadata(&manifest_path).unwrap().len() > 64 << 20);
+    let manifest: CacheWarmupManifest =
+        serde_json::from_reader(BufReader::new(fs::File::open(&manifest_path).unwrap())).unwrap();
+    assert_eq!(manifest.capture.selected_blocks, blocks);
+    assert_eq!(manifest.records.len(), blocks);
+    drop(manifest);
+
+    let (restored, _) = open_engine(&path, EncryptionState::Disabled);
+    restored.cache.set_capacity(128 << 30).unwrap();
+    fs::rename(
+        manifest_path,
+        restored.opts.local_dirs[0].join(MANIFEST_FILE),
+    )
+    .unwrap();
+    drop(table);
+    drop(engine);
+    restored.start_cache_warmup();
+    let state = restored.startup_cache_warmup.get().unwrap();
+    while state.report.lock().worker_running {
+        assert!(state.started.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let report = state.report.lock();
+    assert_eq!(report.failed_blocks, 0);
+    assert!(report.completed_blocks >= (blocks * 9 / 10) as u64);
+    assert!(report.mostly_warmed());
 }
 
 #[test]

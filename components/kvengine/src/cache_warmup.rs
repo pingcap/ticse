@@ -18,7 +18,7 @@
 use std::{
     collections::HashSet,
     fs,
-    io::Read,
+    io::{BufReader, BufWriter, Write},
     mem::size_of,
     sync::{Arc, atomic::Ordering},
     thread,
@@ -29,7 +29,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use tikv_util::{
     memory::{MemoryLimiter, MemoryLimiterGuard},
-    sys::{SysQuota, thread::StdThreadBuildWrapper},
+    sys::{self, SysQuota, thread::StdThreadBuildWrapper},
 };
 
 use crate::{
@@ -43,14 +43,7 @@ use crate::{
 
 const MANIFEST_VERSION: u32 = 2;
 const MANIFEST_FILE: &str = "cache-warmup.json";
-const MAX_MEMORY_BYTES: usize = 64 << 20;
-const MAX_MANIFEST_BYTES: u64 = MAX_MEMORY_BYTES as u64;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-// Includes capture's bounded hash sets and spare Vec capacity, not just the
-// serialized record. Capture never retains cached data payloads in the
-// manifest.
-const CAPTURE_BYTES_PER_RECORD: usize = 512;
-const MAX_RECORDS: usize = MAX_MEMORY_BYTES / CAPTURE_BYTES_PER_RECORD;
 
 /// Coverage of the resident-block snapshot taken during shutdown.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -65,7 +58,6 @@ pub struct CaptureStats {
     pub selected_filters: usize,
     pub selected_read_bytes: u64,
     pub selected_cache_bytes: u64,
-    pub limit_reached: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,9 +79,9 @@ struct Record {
     decoded_len: usize,
 }
 
-/// Versioned, identity-only resident snapshot. Callers must bound serialized
-/// input before deserialization (at most 64 MiB).
-/// Replay independently validates record count, memory and all physical ranges.
+/// Versioned, identity-only resident snapshot. Metadata scales with the number
+/// of resident items; cached payloads are not retained here. Replay validates
+/// live identities and physical ranges before reading SST data.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CacheWarmupManifest {
     version: u32,
@@ -212,14 +204,7 @@ impl Engine {
         // Consume the hint once; a crash during this startup must not replay an
         // old working set on every later restart.
         fs::remove_file(&path)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            bytes.len() as u64 <= MAX_MANIFEST_BYTES,
-            "oversized warmup manifest"
-        );
-        let manifest = serde_json::from_slice(&bytes)?;
-        drop(bytes);
+        let manifest = serde_json::from_reader(BufReader::new(file))?;
         let report = self.replay_cache_warmup(manifest)?;
         info!("startup cache warmup finished"; "engine" => self.get_engine_id(), "report" => ?report);
         Ok(())
@@ -231,22 +216,20 @@ impl Engine {
             return Ok(());
         }
         let manifest = self.capture_cache_warmup();
-        let bytes = serde_json::to_vec(&manifest)?;
-        anyhow::ensure!(
-            bytes.len() as u64 <= MAX_MANIFEST_BYTES,
-            "oversized warmup manifest"
-        );
         let path = self.opts.local_dirs[0].join(MANIFEST_FILE);
         let temporary = path.with_extension("tmp");
-        fs::write(&temporary, bytes)?;
+        let mut writer = BufWriter::new(fs::File::create(&temporary)?);
+        serde_json::to_writer(&mut writer, &manifest)?;
+        writer.flush()?;
+        drop(writer);
         fs::rename(temporary, path)?;
         info!("saved restart cache warmup"; "engine" => self.get_engine_id(), "capture" => ?manifest.capture);
         Ok(())
     }
 
     /// Captures resident WRITE_CF L1+ blocks and filters without disk reads or
-    /// updating access accounting. Metadata memory is bounded; shutdown waits
-    /// for the in-memory scan to finish.
+    /// updating access accounting. Captures all eligible resident identities;
+    /// shutdown waits for the in-memory scan to finish.
     pub fn capture_cache_warmup(&self) -> CacheWarmupManifest {
         let mut manifest = CacheWarmupManifest {
             version: MANIFEST_VERSION,
@@ -257,7 +240,7 @@ impl Engine {
         let mut keys = HashSet::new();
         // Only selected files enter this set, keeping it bounded by record count.
         let mut files = HashSet::new();
-        'capture: for (_, shard) in self.shards.pin().iter() {
+        for (_, shard) in self.shards.pin().iter() {
             manifest.capture.shards += 1;
             let data = shard.get_data();
             for (level, tables) in data.cfs[WRITE_CF].levels.iter().enumerate() {
@@ -281,10 +264,6 @@ impl Engine {
                         .filter(|item| matches!(item, CacheItem::Filter(_)));
                     let filter_captured = cached_filter.is_some();
                     if let Some(item) = cached_filter {
-                        if manifest.records.len() == MAX_RECORDS {
-                            manifest.capture.limit_reached = true;
-                            break 'capture;
-                        }
                         manifest.records.push(Record {
                             source: source.clone(),
                             position: None,
@@ -305,10 +284,6 @@ impl Engine {
                     let index_weight = BlockCache::warmup_weight(&index_key, &index_item);
                     let mut index_captured = false;
                     for position in 0..index.num_blocks() {
-                        if manifest.records.len() == MAX_RECORDS {
-                            manifest.capture.limit_reached = true;
-                            break 'capture;
-                        }
                         manifest.capture.index_entries += 1;
                         let Ok((key, _, encoded_len)) =
                             table.warmup_block_location(&index, position as u32)
@@ -359,12 +334,8 @@ impl Engine {
         &self,
         mut manifest: CacheWarmupManifest,
     ) -> table::Result<WarmupReport> {
-        let manifest_memory =
-            manifest.records.capacity() * size_of::<Record>() + size_of::<CacheWarmupManifest>();
         if !(1..=MANIFEST_VERSION).contains(&manifest.version)
             || manifest.engine != self.get_engine_id()
-            || manifest.records.len() > MAX_RECORDS
-            || manifest_memory >= MAX_MEMORY_BYTES
         {
             return Err(invalid("invalid warmup manifest"));
         }
@@ -374,7 +345,7 @@ impl Engine {
             started: state.started,
             timeout: state.timeout,
             report: state.report.clone(),
-            memory: MemoryLimiter::new((MAX_MEMORY_BYTES - manifest_memory) as u64, None),
+            memory: MemoryLimiter::new(sys::memory_usage_throttling_level(), None),
             records: Vec::new(),
             next: Mutex::new(0),
         };
@@ -510,12 +481,21 @@ impl Replay {
         bytes as u64 <= self.memory.capacity()
     }
 
+    // Reserve against process headroom as well as other workers' reservations.
+    // RSS may already include some reserved buffers; counting them again is
+    // conservative and covers allocations not yet visible in the RSS sample.
+    fn try_reserve_memory(&self, bytes: usize) -> Option<MemoryLimiterGuard> {
+        let headroom =
+            sys::memory_usage_throttling_level().saturating_sub(sys::get_global_memory_usage());
+        self.memory.acquire_with_limit(bytes as u64, headroom).ok()
+    }
+
     fn reserve_memory(&self, bytes: usize) -> table::Result<MemoryLimiterGuard> {
         if !self.memory_fits(bytes) {
             return Err(invalid("warmup memory budget exhausted"));
         }
         while !self.stopped() {
-            if let Ok(guard) = self.memory.acquire(bytes as u64) {
+            if let Some(guard) = self.try_reserve_memory(bytes) {
                 return Ok(guard);
             }
             thread::sleep(Duration::from_millis(5));
@@ -680,9 +660,9 @@ impl Replay {
             .unwrap_or(0);
         // Reserve the largest block once for this table. If other workers hold
         // the budget, release the index before waiting so they can finish.
-        let _block_memory = match self.memory.acquire(block_bytes as u64) {
-            Ok(guard) => Some(guard),
-            Err(_) => {
+        let _block_memory = match self.try_reserve_memory(block_bytes) {
+            Some(guard) => Some(guard),
+            None => {
                 drop(index);
                 drop(index_memory);
                 index_memory = self.reserve_memory(index_bytes + block_bytes)?;
