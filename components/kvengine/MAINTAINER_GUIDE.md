@@ -1826,34 +1826,12 @@ Why:
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
-- Store shutdown saves a resident WRITE_CF L1+ block/filter manifest,
-  including filters whose tables have no resident index or data block. After
-  recovery, `cache_warmup` consumes it once and replays matching live identities
-  from pinned local backing. Data decoding uses only ready keys; filter metadata
-  is unencrypted. The plan fits the actual
-  cache capacity, including index and filter dependencies. Each table's filter
-  and index are resolved before its data blocks; cached items are reused, and
-  cache rejection does not skip data replay. Only resident manifest items count
-  toward progress. Filter-only records do not require an index read. There is
-  no fixed cumulative IO or cache fill quota. Capture metadata scales with
-  resident item count, without a record-count or file-size cutoff. Buffered JSON
-  IO avoids retaining a second serialized copy. Shutdown waits for the in-memory
-  scan and manifest persistence. Missing/invalid/empty hints skip warmup.
-  Voluntary leader transfers wait for 90% of planned data-block/filter cache weight or five minutes;
-  incomplete worker exit does not release admission. Raft replication/elections
-  do not wait. Reads run outside cache initialization; foreground values/initializers
-  win. Startup-only `cache-warmup-concurrency` selects the worker count; zero
-  uses one per eight available CPU cores (rounded up), capped at four. Workers
-  take whole SSTs from a shared queue. Transient allocations share reservations
-  against the existing process memory throttling threshold minus sampled RSS;
-  counting outstanding reservations as well conservatively covers allocations
-  not yet reflected in RSS. Memory pressure delays replay until headroom returns
-  or the startup deadline expires. Each worker reads and decodes sequentially;
-  concurrency controls parallel IO, with no warmup-specific rate limit. Index reservations are
-  released before waiting for a larger table reservation, avoiding hold-and-wait
-  between workers. The deadline covers manifest loading and is independent of
-  blocked worker IO.
-  Abrupt exits do not save a new manifest.
+- [Restart cache warmup](src/cache_warmup.rs) saves resident WRITE_CF L1+
+  block/filter identities at orderly shutdown and replays live local entries.
+  Foreground cache initializers take priority; replay neither repairs files nor
+  waits for encryption keys. Voluntary leader transfers wait for 90% warmed
+  weight or five minutes, independently of blocked IO. Release held index memory
+  before waiting for larger reservations to avoid inter-worker hold-and-wait.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

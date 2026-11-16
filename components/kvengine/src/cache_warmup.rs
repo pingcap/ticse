@@ -48,15 +48,9 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Coverage of the resident-block snapshot taken during shutdown.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CaptureStats {
-    pub shards: usize,
-    pub tables: usize,
-    pub indexes: usize,
-    pub index_entries: usize,
-    pub resident_blocks: usize,
     pub selected_blocks: usize,
     #[serde(default)]
     pub selected_filters: usize,
-    pub selected_read_bytes: u64,
     pub selected_cache_bytes: u64,
 }
 
@@ -93,23 +87,20 @@ pub struct CacheWarmupManifest {
 /// Progress of the single automatic startup replay. A synchronous read may
 /// remain in flight after the transfer-admission deadline.
 #[derive(Clone, Debug, Default)]
-pub struct WarmupReport {
-    pub read_bytes: u64,
-    pub read_operations: u64,
-    pub inserted_items: u64,
-    pub inserted_weight: u64,
-    pub completed_blocks: u64,
-    pub completed_filters: u64,
-    pub stale_blocks: u64,
-    pub failed_blocks: u64,
-    pub skipped_publications: u64,
-    pub timed_out: bool,
-    pub worker_running: bool,
+struct WarmupReport {
+    read_bytes: u64,
+    read_operations: u64,
+    completed_blocks: u64,
+    completed_filters: u64,
+    stale_blocks: u64,
+    failed_blocks: u64,
+    timed_out: bool,
+    worker_running: bool,
     /// Expected data-block and filter cache weight after filtering unusable
     /// references.
-    pub planned_weight: u64,
+    planned_weight: u64,
     /// Successfully warmed data-block and filter cache weight.
-    pub warmed_weight: u64,
+    warmed_weight: u64,
 }
 
 impl WarmupReport {
@@ -162,8 +153,8 @@ impl Engine {
             .name("cache-warmup".to_owned())
             .spawn_wrapper(move || {
                 let result = engine.restore_cache_warmup();
+                engine.startup_cache_warmup.get().unwrap().report.lock().worker_running = false;
                 if let Err(err) = result {
-                    engine.startup_cache_warmup.get().unwrap().report.lock().worker_running = false;
                     warn!("skip startup cache warmup"; "engine" => engine.get_engine_id(), "error" => %err);
                 }
             });
@@ -190,15 +181,7 @@ impl Engine {
         let path = self.opts.local_dirs[0].join(MANIFEST_FILE);
         let file = match fs::File::open(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                self.startup_cache_warmup
-                    .get()
-                    .unwrap()
-                    .report
-                    .lock()
-                    .worker_running = false;
-                return Ok(());
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err.into()),
         };
         // Consume the hint once; a crash during this startup must not replay an
@@ -241,11 +224,9 @@ impl Engine {
         // Only selected files enter this set, keeping it bounded by record count.
         let mut files = HashSet::new();
         for (_, shard) in self.shards.pin().iter() {
-            manifest.capture.shards += 1;
             let data = shard.get_data();
             for (level, tables) in data.cfs[WRITE_CF].levels.iter().enumerate() {
                 for (table_slot, table) in tables.tables.iter().enumerate() {
-                    manifest.capture.tables += 1;
                     if files.contains(&table.id()) || table.warmup_local_file().is_none() {
                         continue;
                     }
@@ -257,12 +238,11 @@ impl Engine {
                         table_slot,
                         file: table.id(),
                     };
-                    let (filter_key, _, filter_len) = table.warmup_filter_location();
+                    let (filter_key, ..) = table.warmup_filter_location();
                     let cached_filter = self
                         .cache
                         .peek_warmup(&filter_key)
                         .filter(|item| matches!(item, CacheItem::Filter(_)));
-                    let filter_captured = cached_filter.is_some();
                     if let Some(item) = cached_filter {
                         manifest.records.push(Record {
                             source: source.clone(),
@@ -272,46 +252,26 @@ impl Engine {
                         });
                         files.insert(source.file);
                         manifest.capture.selected_filters += 1;
-                        manifest.capture.selected_read_bytes += filter_len as u64;
                         manifest.capture.selected_cache_bytes +=
                             BlockCache::warmup_weight(&filter_key, &item);
                     }
                     let Some(index) = table.warmup_cached_index() else {
                         continue;
                     };
-                    manifest.capture.indexes += 1;
-                    let (index_key, index_item) = table.warmup_index_item(index.clone());
-                    let index_weight = BlockCache::warmup_weight(&index_key, &index_item);
-                    let mut index_captured = false;
+                    let records_before = manifest.records.len();
                     for position in 0..index.num_blocks() {
-                        manifest.capture.index_entries += 1;
-                        let Ok((key, _, encoded_len)) =
-                            table.warmup_block_location(&index, position as u32)
+                        let Ok((key, ..)) = table.warmup_block_location(&index, position as u32)
                         else {
                             continue;
                         };
                         let Some(CacheItem::Block(block)) = self.cache.peek_warmup(&key) else {
                             continue;
                         };
-                        manifest.capture.resident_blocks += 1;
                         if !keys.insert(key) {
                             continue;
                         }
                         let decoded_len = block.len();
                         let weight = BlockCache::warmup_weight(&key, &CacheItem::Block(block));
-                        if !index_captured {
-                            files.insert(source.file);
-                            index_captured = true;
-                            manifest.capture.selected_read_bytes += table.current_index_size();
-                            manifest.capture.selected_cache_bytes += index_weight;
-                            if !filter_captured && filter_len > 0 {
-                                manifest.capture.selected_read_bytes += filter_len as u64;
-                                manifest.capture.selected_cache_bytes +=
-                                    BlockCache::warmup_payload_weight(
-                                        filter_len + size_of::<xorf::BinaryFuse8>(),
-                                    );
-                            }
-                        }
                         manifest.records.push(Record {
                             source: source.clone(),
                             position: Some(position as u32),
@@ -319,8 +279,10 @@ impl Engine {
                             decoded_len,
                         });
                         manifest.capture.selected_blocks += 1;
-                        manifest.capture.selected_read_bytes += encoded_len as u64;
                         manifest.capture.selected_cache_bytes += weight;
+                    }
+                    if manifest.records.len() > records_before {
+                        files.insert(source.file);
                     }
                 }
             }
@@ -534,17 +496,10 @@ impl Replay {
         if self.stopped() {
             return false;
         }
-        let weight = BlockCache::warmup_weight(&key, &item);
-        if tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
-            self.report.lock().skipped_publications += 1;
-        } else if self.resolve(source).is_none() {
+        if self.resolve(source).is_none() {
             self.report.lock().stale_blocks += 1;
-        } else if !self.stopped() && self.engine.cache.publish_warmup(key, item) {
-            let mut report = self.report.lock();
-            report.inserted_weight += weight;
-            report.inserted_items += 1;
-        } else {
-            self.report.lock().skipped_publications += 1;
+        } else if !sys::memory_usage_reaches_high_water(&mut 0) && !self.stopped() {
+            self.engine.cache.publish_warmup(key, item);
         }
         self.engine.cache.peek_warmup(&key).is_some()
     }

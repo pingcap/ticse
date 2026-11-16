@@ -524,8 +524,7 @@
 [kvengine]
 ## Startup cache replay workers; restart required. 0 selects one per eight
 ## available CPU cores (rounded up), with a minimum of 1 and maximum of 4.
-## Explicit positive values override this default. Workers share a 64 MiB
-## transient-memory limit; warmup adds no fixed read-rate limit.
+## Explicit positive values override this default.
 # cache-warmup-concurrency = 0
 
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set

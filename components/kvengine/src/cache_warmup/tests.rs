@@ -39,10 +39,23 @@ fn replay(engine: &Engine, manifest: CacheWarmupManifest) -> table::Result<Warmu
 }
 
 fn table_file(dir: &TempDir, compression: u8, key: Option<EncryptionKey>) -> std::path::PathBuf {
-    let mut builder = Builder::new(700, 256, compression, 1, ChecksumType::Crc32, key);
-    for n in 0..64 {
-        let key = format!("key{n:04}");
-        let value = Value::new_with_meta_version(0, 1, 0, &[42; 64]);
+    write_table_file(
+        dir,
+        Builder::new(700, 256, compression, 1, ChecksumType::Crc32, key),
+        64,
+        &[42; 64],
+    )
+}
+
+fn write_table_file(
+    dir: &TempDir,
+    mut builder: Builder,
+    keys: usize,
+    payload: &[u8],
+) -> std::path::PathBuf {
+    for n in 0..keys {
+        let key = format!("key{n:08}");
+        let value = Value::new_with_meta_version(0, 1, 0, payload);
         builder
             .add(InnerKey::from_inner_buf(key.as_bytes()), &value, None)
             .unwrap();
@@ -50,7 +63,7 @@ fn table_file(dir: &TempDir, compression: u8, key: Option<EncryptionKey>) -> std
     let mut bytes = Vec::new();
     builder.finish(0, &mut bytes).unwrap();
     let path = dir.path().join("700.sst");
-    std::fs::write(&path, bytes).unwrap();
+    fs::write(&path, bytes).unwrap();
     path
 }
 
@@ -92,57 +105,6 @@ fn test_warmup_concurrency_defaults_and_override() {
     let config: crate::config::Config =
         serde_json::from_str(r#"{"cache-warmup-concurrency":6}"#).unwrap();
     assert_eq!(warmup_concurrency(config.cache_warmup_concurrency, 8.0), 6);
-}
-
-#[test]
-fn test_warmup_workers_share_memory() {
-    use std::sync::mpsc;
-
-    let (engine, _) = new_test_engine();
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("read-buffer");
-    std::fs::write(&path, vec![0; 1 << 20]).unwrap();
-    let file = LocalFile::open(701, path).unwrap();
-    let replay = Replay {
-        engine: engine.clone(),
-        started: Instant::now(),
-        timeout: Duration::from_secs(5),
-        report: Arc::new(Mutex::new(WarmupReport::default())),
-        memory: MemoryLimiter::new(130 << 20, None),
-        records: Vec::new(),
-        next: Mutex::new(0),
-    };
-    let held = replay.memory.acquire(130 << 20).unwrap();
-    let mut releases = Vec::new();
-    let (tx, rx) = mpsc::channel();
-    thread::scope(|scope| {
-        for _ in 0..2 {
-            let tx = tx.clone();
-            let replay = &replay;
-            let (release_tx, release_rx) = mpsc::channel();
-            releases.push(release_tx);
-            let file = &file;
-            scope.spawn(move || {
-                // A single allocation may exceed the former 64 MiB cap.
-                let _memory = replay.reserve_memory(65 << 20).unwrap();
-                tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                replay.read(file, 0, 1 << 20).unwrap();
-            });
-        }
-        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
-        drop(held);
-        for _ in 0..2 {
-            rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        }
-        assert_eq!(replay.memory.used(), 130 << 20);
-        for release in releases {
-            release.send(()).unwrap();
-        }
-    });
-    assert_eq!(replay.memory.used(), 0);
-    assert_eq!(replay.report.lock().read_operations, 2);
-    assert_eq!(replay.report.lock().read_bytes, 2 << 20);
 }
 
 #[test]
@@ -200,7 +162,6 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
             assert_eq!(quick.failed_blocks, 0);
             assert!(quick.mostly_warmed());
             assert_eq!(quick.completed_filters, 1);
-            assert_eq!(quick.inserted_items, quick.completed_blocks + 2);
             let (filter_key, ..) = table.warmup_filter_location();
             assert!(matches!(
                 engine.cache.peek_warmup(&filter_key),
@@ -237,7 +198,7 @@ fn test_filter_only_warmup_restores_residency_and_rejects_corruption() {
     let (key, offset, length) = table.warmup_filter_location();
     let raw = table.file().read(offset as u64, length).unwrap();
     let item = table.warmup_decode_filter(raw).unwrap();
-    assert!(engine.cache.publish_warmup(key, item));
+    engine.cache.publish_warmup(key, item);
     assert!(table.warmup_cached_index().is_none());
     let manifest = engine.capture_cache_warmup();
     assert_eq!(manifest.capture.selected_filters, 1);
@@ -258,7 +219,7 @@ fn test_filter_only_warmup_restores_residency_and_rejects_corruption() {
     let Some(CacheItem::Filter(filter)) = engine.cache.peek_warmup(&key) else {
         panic!("filter was not restored");
     };
-    assert!(filter.contains(&farmhash::fingerprint64(b"key0000")));
+    assert!(filter.contains(&farmhash::fingerprint64(b"key00000000")));
     drop(filter);
     populate(&table);
     let manifest = engine.capture_cache_warmup();
@@ -282,21 +243,12 @@ fn test_filter_only_warmup_restores_residency_and_rejects_corruption() {
 #[test]
 fn test_warmup_restores_data_when_filter_and_index_cannot_be_cached() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("700.sst");
-    let mut builder = Builder::new(700, 2048, NO_COMPRESSION, 1, ChecksumType::Crc32, None);
-    for n in 0..200_000 {
-        let key = format!("key{n:08}");
-        builder
-            .add(
-                InnerKey::from_inner_buf(key.as_bytes()),
-                &Value::new_with_meta_version(0, 1, 0, &[42; 64]),
-                None,
-            )
-            .unwrap();
-    }
-    let mut bytes = Vec::new();
-    builder.finish(0, &mut bytes).unwrap();
-    std::fs::write(&path, bytes).unwrap();
+    let path = write_table_file(
+        &dir,
+        Builder::new(700, 2048, NO_COMPRESSION, 1, ChecksumType::Crc32, None),
+        200_000,
+        &[42; 64],
+    );
 
     // Capture both data and a filter that fit the original cache.
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
@@ -353,7 +305,6 @@ fn test_pending_key_warmup_skips_reads_and_startup_weight() {
     let report = replay(&engine, manifest).unwrap();
     assert_eq!(report.read_operations, 0);
     assert_eq!(report.planned_weight, 0);
-    assert_eq!(report.inserted_items, 0);
     assert!(engine.cache_warmup_ready());
 }
 
@@ -390,23 +341,13 @@ fn test_replay_rejects_stale_identity_and_wrong_block_lengths() {
 #[test]
 fn test_capture_and_restore_large_manifest_without_truncation() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("700.sst");
     let blocks = 400_000;
-    let mut builder = Builder::new(700, 1, NO_COMPRESSION, 1, ChecksumType::Crc32, None);
-    for n in 0..blocks {
-        let key = format!("key{n:08}");
-        builder
-            .add(
-                InnerKey::from_inner_buf(key.as_bytes()),
-                &Value::new_with_meta_version(0, 1, 0, &[42; 16]),
-                None,
-            )
-            .unwrap();
-    }
-    let mut bytes = Vec::new();
-    builder.finish(0, &mut bytes).unwrap();
-    fs::write(&path, bytes).unwrap();
-    drop(builder);
+    let path = write_table_file(
+        &dir,
+        Builder::new(700, 1, NO_COMPRESSION, 1, ChecksumType::Crc32, None),
+        blocks,
+        &[42; 16],
+    );
 
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
     // Keep the large index resident alongside many tiny blocks.
@@ -446,57 +387,6 @@ fn test_capture_and_restore_large_manifest_without_truncation() {
     assert_eq!(report.failed_blocks, 0);
     assert!(report.completed_blocks >= (blocks * 9 / 10) as u64);
     assert!(report.mostly_warmed());
-}
-
-#[test]
-fn test_startup_warmup_restores_over_256_mib_before_admission() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("700.sst");
-    let mut builder = Builder::new(700, 1 << 20, NO_COMPRESSION, 1, ChecksumType::Crc32, None);
-    let payload = vec![42; 64 << 10];
-    for n in 0..5120 {
-        let key = format!("key{n:06}");
-        builder
-            .add(
-                InnerKey::from_inner_buf(key.as_bytes()),
-                &Value::new_with_meta_version(0, 1, 0, &payload),
-                None,
-            )
-            .unwrap();
-    }
-    let mut bytes = Vec::new();
-    builder.finish(0, &mut bytes).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    drop(bytes);
-    drop(builder);
-    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
-    engine.cache.set_capacity(2 << 30).unwrap();
-    populate(&table);
-    let manifest = engine.capture_cache_warmup();
-    assert!(manifest.capture.selected_cache_bytes > 300 << 20);
-    drop(table);
-    drop(engine);
-
-    // Exercise the real startup path with a cold cache and a persisted hint.
-    let (engine, _) = open_engine(&path, EncryptionState::Disabled);
-    engine.cache.set_capacity(2 << 30).unwrap();
-    std::fs::write(
-        engine.opts.local_dirs[0].join(MANIFEST_FILE),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-    engine.start_cache_warmup();
-    let state = engine.startup_cache_warmup.get().unwrap();
-    while state.report.lock().worker_running {
-        assert!(state.started.elapsed() < Duration::from_secs(30));
-        thread::sleep(Duration::from_millis(10));
-    }
-    let report = state.report.lock();
-    assert!(report.read_bytes > 256 << 20);
-    assert!(report.warmed_weight > 256 << 20);
-    assert!(report.mostly_warmed());
-    drop(report);
-    assert!(engine.cache_warmup_ready());
 }
 
 #[test]

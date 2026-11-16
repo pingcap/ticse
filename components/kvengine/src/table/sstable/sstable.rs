@@ -1390,17 +1390,18 @@ impl BlockCache {
 
     /// Publishes an already decoded value only if foreground reads have not
     /// populated the key or claimed its initialization placeholder.
-    pub(crate) fn publish_warmup(&self, key: BlockCacheKey, item: CacheItem) -> bool {
+    pub(crate) fn publish_warmup(&self, key: BlockCacheKey, item: CacheItem) {
         let Self::Quick(cache) = self else {
-            return false;
+            return;
         };
-        match cache
-            .0
-            .entry(&key, Some(std::time::Duration::ZERO), |_, _| {
-                quick_cache::sync::EntryAction::Retain(())
-            }) {
-            quick_cache::sync::EntryResult::Vacant(entry) => entry.insert(item).is_ok(),
-            _ => false,
+        if let quick_cache::sync::EntryResult::Vacant(entry) =
+            cache
+                .0
+                .entry(&key, Some(std::time::Duration::ZERO), |_, _| {
+                    quick_cache::sync::EntryAction::Retain(())
+                })
+        {
+            let _ = entry.insert(item);
         }
     }
 
@@ -3356,13 +3357,13 @@ mod tests {
                 quick_cache::sync::EntryResult::Vacant(guard) => guard,
                 _ => unreachable!(),
             };
-        assert!(!cache.publish_warmup(key, CacheItem::Block(Bytes::from_static(b"background"))));
+        cache.publish_warmup(key, CacheItem::Block(Bytes::from_static(b"background")));
         assert!(
             guard
                 .insert(CacheItem::Block(Bytes::from_static(b"foreground")))
                 .is_ok()
         );
-        assert!(!cache.publish_warmup(key, CacheItem::Block(Bytes::from_static(b"background"))));
+        cache.publish_warmup(key, CacheItem::Block(Bytes::from_static(b"background")));
         assert_eq!(cache.get(&key).unwrap(), Bytes::from_static(b"foreground"));
     }
 
