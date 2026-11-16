@@ -1,8 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-#[cfg(test)]
-use std::io::Write;
 #[cfg(any(test, feature = "testexport"))]
 use std::sync::atomic::AtomicBool;
 use std::{
@@ -67,8 +65,6 @@ use crate::{
 };
 
 const COMPACT_RETRY_TIMES: usize = 30;
-#[cfg(test)]
-const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
 const SNAPSHOT_RLOG_META_RESERVED_SIZE: usize = 10 * 1024 * 1024;
 
 pub(crate) struct WorkerHandle {
@@ -705,26 +701,7 @@ impl CompactWorker {
             let checksum = crc32c::crc32c(&self.buf[origin_len..]);
             self.buf.put_u32_le(checksum);
         }
-        let mut file = fs::File::create(filename)?;
-        if let Some(rate_limiter) = &self.rate_limiter {
-            let synced_size = file_system::write_all_with_rate_limiter(
-                &mut file,
-                &self.buf,
-                rate_limiter,
-                file_system::IoType::Compaction,
-                WRITE_RLOG_BATCH_SIZE,
-            )?;
-            let remained_size = self.buf.len() - synced_size;
-            if remained_size > 0 {
-                // `write_all_with_rate_limiter` syncs only full batches. Sync
-                // the remaining tail so returned metadata always points to a
-                // durable rlog file.
-                file.sync_data()?;
-            }
-        } else {
-            file.write_all(&self.buf)?;
-            file.sync_data()?;
-        }
+        crate::compact::write_rlog_data(&filename, &self.buf, self.rate_limiter.as_deref())?;
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;

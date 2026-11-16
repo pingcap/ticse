@@ -111,6 +111,30 @@ impl BuiltinDfsTestContext {
     }
 }
 
+#[test]
+fn test_builtin_dfs_single_replica_propagates_write_error() {
+    let ctx = BuiltinDfsTestContext::new();
+    let file_id = ctx.cluster.new_client().get_ts().into_inner();
+    ctx.create_file(file_id, b"original");
+
+    // Reusing an ID with a different size is rejected by the status server.
+    // Even with one replica, DFS must not acknowledge this failed upload.
+    let err = ctx
+        .runtime
+        .block_on(
+            ctx.builtin_dfs
+                .create(file_id, Bytes::from_static(b"different size"), ctx.opts),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("500"), "{}", err);
+    let data = ctx
+        .runtime
+        .block_on(ctx.builtin_dfs.read_file(file_id, ctx.opts))
+        .unwrap();
+    assert_eq!(data.as_ref(), b"original");
+    ctx.stop();
+}
+
 /// Test status_server meta API via BuiltinDfs and HTTP.
 ///
 /// This test validates the complete meta API functionality:

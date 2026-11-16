@@ -487,7 +487,7 @@ impl BuiltinDfs {
         }
         if remaining_success_cnt > 0 {
             return Err(errors.pop().unwrap_or_else(|| {
-                dfs::Error::Other("create file failed: no store accepted the file".to_owned())
+                dfs::Error::Other("no writable stores for DFS file".to_owned())
             }));
         }
         Ok(())

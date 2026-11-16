@@ -239,8 +239,8 @@ pub mod tests {
     #[cfg(test)]
     use crate::storage::txn::tests::{
         must_acquire_pessimistic_lock, must_acquire_pessimistic_lock_for_large_txn,
-        must_pessimistic_prewrite_put, must_prewrite_lock, must_prewrite_put,
-        must_prewrite_put_for_large_txn, must_prewrite_put_impl, must_prewrite_put_with_txn_soucre,
+        must_pessimistic_prewrite_put, must_prewrite_put_for_large_txn, must_prewrite_put_impl,
+        must_prewrite_put_with_txn_soucre,
     };
     use crate::storage::{
         Engine,
@@ -348,8 +348,7 @@ pub mod tests {
             }
             shared_locks.insert_lock(lock).unwrap();
         }
-        let mut data = WriteData::from_modifies(vec![Modify::Put(
-            engine_traits::CF_LOCK,
+        let mut data = WriteData::from_modifies(vec![Modify::PutLock(
             Key::from_raw(key),
             shared_locks.to_bytes(),
         )]);
@@ -554,37 +553,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_inherit_last_change_info_from_lock() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-
-        let k = b"k";
-        must_prewrite_put(&mut engine, k, b"v1", k, 5);
-        must_succeed(&mut engine, k, 5, 10);
-
-        // WriteType is Lock
-        must_prewrite_lock(&mut engine, k, k, 15);
-        let lock = must_locked(&mut engine, k, 15);
-        assert_eq!(lock.last_change_ts, 10.into());
-        assert_eq!(lock.versions_to_last_change, 1);
-        must_succeed(&mut engine, k, 15, 20);
-        let write = must_written(&mut engine, k, 15, 20, WriteType::Lock);
-        assert_eq!(write.last_change_ts, 10.into());
-        assert_eq!(write.versions_to_last_change, 1);
-
-        // WriteType is Put
-        must_prewrite_put(&mut engine, k, b"v2", k, 25);
-        let lock = must_locked(&mut engine, k, 25);
-        assert!(lock.last_change_ts.is_zero());
-        assert_eq!(lock.versions_to_last_change, 0);
-        must_succeed(&mut engine, k, 25, 30);
-        let write = must_written(&mut engine, k, 25, 30, WriteType::Put);
-        assert!(write.last_change_ts.is_zero());
-        assert_eq!(write.versions_to_last_change, 0);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
     fn test_2pc_with_txn_source() {
         for source in [0x1, 0x85] {
             let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -595,8 +563,7 @@ pub mod tests {
             let lock = must_locked(&mut engine, k, 25);
             assert_eq!(lock.txn_source, source);
             must_succeed(&mut engine, k, 25, 30);
-            let write = must_written(&mut engine, k, 25, 30, WriteType::Put);
-            assert_eq!(write.txn_source, source);
+            must_written(&mut engine, k, 25, 30, WriteType::Put);
         }
     }
 

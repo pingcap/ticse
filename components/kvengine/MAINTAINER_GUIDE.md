@@ -1187,6 +1187,13 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
+  Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
+  directly. Other sessions project temporary bounds and TIMESTAMP literals to
+  session time, preserving DATETIME literals. An optional owned
+  `TimestampProjector` binds both conversions to the caller's row evaluator;
+  without it named zones retain packs. Failed proofs retain packs, including
+  under boolean NOT, and never fall back to a different projection provider.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
   back to the normal handle/version path.
@@ -1474,6 +1481,10 @@ Invariants:
 - TxnFile is identified by (shard_id, shard_ver, start_ts).
 - Contains a list of TxnChunks, each with an index over key ranges.
 - TxnCtx records the key bounds and metadata used for reads.
+- `TxnChunkBuilder::add_entry` checks entry lengths and block/key addresses;
+  finalization checks actual encoded section lengths and cumulative footer
+  offsets before appending output. An accepted entry does not guarantee that
+  the completed chunk fits. Discard the builder on error; no file is published.
 
 ### 21.3 TxnChunkManager
 
@@ -1769,6 +1780,18 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- Each S3 runtime sizes its worker pool at construction as
+  `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
+  cgroup limits, and `TIKV_CPU_CORES_QUOTA` constrain the calculation.
+- An empty S3 endpoint selects `https://s3.<region>.amazonaws.com`; explicit
+  HTTP and schemeless custom endpoints retain their existing HTTP behavior.
+  AWS buckets containing dots use path-style HTTPS requests because the S3
+  wildcard certificate cannot cover their virtual-hosted names.
+  HTTPS uses rustls with system roots, independently of gRPC's
+  `security.ca-path`. `SSL_CERT_FILE` and `SSL_CERT_DIR` override its trust store.
+  Rusoto uses Hyper 1 with the standard `hyper-rustls` connector in HTTP/1.1
+  mode; the client retains its explicit connect timeout, keepalive, pool idle
+  timeout, and 256 KiB read buffer.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.
