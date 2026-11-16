@@ -219,6 +219,13 @@ mod tests {
 
     use super::*;
 
+    const OVERFLOWING_RAFT_HEARTBEAT_SETTINGS: [&str; 2] = [
+        // The heartbeat interval itself overflows.
+        "[raftstore]\nraft-base-tick-interval = '10000000000000s'\nraft-heartbeat-ticks = 4000000000\n",
+        // Only doubling the heartbeat interval for keepalive overflows.
+        "[raftstore]\nraft-base-tick-interval = '10000000000000s'\nraft-heartbeat-ticks = 1000000\n",
+    ];
+
     fn fixture() -> (ReloadContext, tempfile::TempDir) {
         let (mut config, dir) = TikvConfig::with_tmp().unwrap();
         config.cfg_path = dir.path().join("published.toml").display().to_string();
@@ -301,6 +308,46 @@ mod tests {
             context.resolve(&text).err(),
             Some(ResolutionError::Validation)
         );
+    }
+
+    #[test]
+    fn test_resolution_rejects_overflowing_raft_heartbeat_timing() {
+        let (context, dir) = fixture();
+        for settings in OVERFLOWING_RAFT_HEARTBEAT_SETTINGS {
+            assert_eq!(
+                context.resolve(&file_in(&dir, settings)).err(),
+                Some(ResolutionError::Validation)
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolution_safely_compares_persisted_config_with_overflowing_raft_heartbeat_timing() {
+        let (context, dir) = fixture();
+        let text = file_in(&dir, "");
+        let initial = context.resolve(&text).unwrap();
+        tikv::config::persist_config(&initial.config).unwrap();
+        let persisted_path = dir.path().join("data").join(tikv::config::LAST_CONFIG_FILE);
+
+        for settings in OVERFLOWING_RAFT_HEARTBEAT_SETTINGS {
+            // Historical validation is best effort; compatible files still pass.
+            let previous = file_in(&dir, settings);
+            std::fs::write(&persisted_path, &previous).unwrap();
+            context.resolve(&text).unwrap();
+            assert_eq!(std::fs::read_to_string(&persisted_path).unwrap(), previous);
+
+            // A validation error must not bypass the critical-config comparison.
+            let incompatible = format!("{previous}[rocksdb]\nwal-dir = 'different-wal-dir'\n");
+            std::fs::write(&persisted_path, &incompatible).unwrap();
+            assert_eq!(
+                context.resolve(&text).err(),
+                Some(ResolutionError::CriticalConfig)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&persisted_path).unwrap(),
+                incompatible
+            );
+        }
     }
 
     #[test]

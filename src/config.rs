@@ -2874,7 +2874,12 @@ impl TikvConfig {
             }
         }
 
-        let expect_keepalive = self.raft_store.raft_heartbeat_interval() * 2;
+        // Validation also runs on untrusted reload candidates and historical files.
+        let expect_keepalive = self
+            .raft_store
+            .checked_raft_heartbeat_interval()
+            .and_then(|interval| interval.checked_mul(2))
+            .ok_or("twice the raftstore heartbeat interval exceeds the maximum duration")?;
         if expect_keepalive > self.server.grpc_keepalive_time.0 {
             return Err(format!(
                 "grpc_keepalive_time is too small, it should not less than the double of \
@@ -5261,6 +5266,42 @@ mod tests {
         assert_eq!(
             cfg.memory_usage_limit.unwrap(),
             ReadableSize(((3 * GIB) as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64)
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_overflowing_raft_heartbeat_timing() {
+        for (base_tick_seconds, heartbeat_ticks) in [
+            // Multiplying the base tick by the heartbeat count overflows.
+            (10_000_000_000_000, 4_000_000_000),
+            // The heartbeat interval fits, but doubling it for keepalive does not.
+            (10_000_000_000_000, 1_000_000),
+            #[cfg(target_pointer_width = "64")]
+            (1, u32::MAX as usize + 1),
+        ] {
+            let (mut config, _dir) = TikvConfig::with_tmp().unwrap();
+            config.raft_store.raft_base_tick_interval = ReadableDuration::secs(base_tick_seconds);
+            config.raft_store.raft_heartbeat_ticks = heartbeat_ticks;
+            assert_eq!(
+                config.validate().unwrap_err().to_string(),
+                "twice the raftstore heartbeat interval exceeds the maximum duration"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_preserves_raft_heartbeat_keepalive_bound() {
+        let (mut config, _dir) = TikvConfig::with_tmp().unwrap();
+        config.server.grpc_keepalive_time = ReadableDuration::secs(4);
+        config.validate().unwrap();
+
+        config.server.grpc_keepalive_time = ReadableDuration::secs(3);
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("grpc_keepalive_time is too small")
         );
     }
 
