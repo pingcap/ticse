@@ -377,8 +377,8 @@ impl TxnChunkStream {
                 .map_err(|err| reject_upload("txn_chunk", "malformed_input", err))?
         {
             let inner_key = InnerKey::from_outer_key(entry.key);
-            // Prefix encoding requires sorted inner keys, but allows equal keys.
-            if self.encoded_bytes != 0 && self.previous_key.as_slice() > &inner_key[..] {
+            // A transaction has one mutation per key, in strictly increasing order.
+            if self.encoded_bytes != 0 && self.previous_key.as_slice() >= &inner_key[..] {
                 return Err(reject_upload(
                     "txn_chunk",
                     "malformed_input",
@@ -794,7 +794,7 @@ mod tests {
                         encryption_key.clone(),
                         super::api_version_to_txn_file_format_version(version),
                     );
-                    // Equal keys are legal. Cover every operation and action,
+                    // Cover every operation and action with unique keys,
                     // stripping outer keyspace prefixes before ordering.
                     let ops = [
                         super::OP_PUT,
@@ -804,7 +804,7 @@ mod tests {
                         super::OP_CHECK_NOT_EXIST,
                     ];
                     for (i, op) in ops.iter().copied().enumerate() {
-                        let key = [b'x', 0, 0, 1, b'a' + i.saturating_sub(1) as u8];
+                        let key = [b'x', 0, 0, 1, b'a' + i as u8];
                         let action = if version == 2 { (i % 3) as u8 } else { 0 };
                         encode_entry(&mut data, &key, op, action, b"val", version);
                         expected_builder
@@ -864,7 +864,7 @@ mod tests {
                         iter.rewind();
                         for i in 0usize..5 {
                             assert!(iter.valid());
-                            assert_eq!(&iter.key()[..], &[b'a' + i.saturating_sub(1) as u8]);
+                            assert_eq!(&iter.key()[..], &[b'a' + i as u8]);
                             assert_eq!(iter.get_value(), b"val");
                             iter.next();
                         }
@@ -906,12 +906,14 @@ mod tests {
         let mut memory =
             crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
         let mut stream = new_stream(1);
-        let mut entry = request_data(1);
-        entry.truncate(entry.len() - 4);
+        let mut entry = Vec::new();
         let mut crc = crc32fast::Hasher::new();
         let mut high_water = 0;
         // Lazily produce ~11 MiB without retaining the request in the fixture.
-        for _ in 0..100_000 {
+        for i in 0..100_000 {
+            entry.clear();
+            let key = format!("key{i:08}");
+            encode_entry(&mut entry, key.as_bytes(), super::OP_PUT, 0, &[42; 100], 1);
             stream.push_fragment(&entry, &mut memory).unwrap();
             crc.update(&entry);
             high_water = high_water.max(stream.buffer.capacity());
@@ -958,8 +960,11 @@ mod tests {
         let mut memory =
             crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
         let mut stream = new_stream(1);
-        let entry = request_data(1);
-        let mut data = entry[..entry.len() - 4].repeat(10_000);
+        let mut data = Vec::new();
+        for i in 0..10_000 {
+            let key = format!("key{i:08}");
+            encode_entry(&mut data, key.as_bytes(), super::OP_PUT, 0, &[42; 100], 1);
+        }
         data.put_u32_le(crc32fast::hash(&data));
         stream.push_fragment(&data, &mut memory).unwrap();
         stream.validate_checksum().unwrap();
@@ -1121,16 +1126,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_txn_invalid_fields_and_descending_keys_stop_polling() {
+    async fn test_txn_invalid_fields_and_non_increasing_keys_stop_polling() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         for version in [1, 2] {
             let mut descending = Vec::new();
             encode_entry(&mut descending, b"b", super::OP_PUT, 0, b"", version);
             encode_entry(&mut descending, b"a", super::OP_PUT, 0, b"", version);
+            let mut duplicate = Vec::new();
+            encode_entry(&mut duplicate, b"a", super::OP_PUT, 0, b"", version);
+            encode_entry(&mut duplicate, b"a", super::OP_DELETE, 0, b"", version);
             let mut invalid_op = Vec::new();
             encode_entry(&mut invalid_op, b"k", 255, 0, b"", version);
-            let mut cases = vec![descending, invalid_op];
+            let mut cases = vec![descending, duplicate, invalid_op];
             if version == 2 {
                 let mut invalid_action = Vec::new();
                 encode_entry(&mut invalid_action, b"k", super::OP_PUT, 255, b"", version);
@@ -1160,6 +1168,64 @@ mod tests {
                 assert_eq!(limiter.used(), 0);
             }
         }
+    }
+
+    #[test]
+    fn test_txn_duplicate_keys_across_fragments_never_publish_and_release_memory() {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        dfs.get_runtime().block_on(async {
+            for version in [1, 2] {
+                let key = [b'x', 0, 0, 1, b'a'];
+                let mut data = Vec::new();
+                encode_entry(&mut data, &key, super::OP_PUT, 0, b"val", version);
+                encode_entry(&mut data, &key, super::OP_DELETE, 0, b"", version);
+                data.put_u32_le(crc32fast::hash(&data));
+                // Splits after the first entry plus four bytes force compaction
+                // before the duplicate arrives. Pending EOF verifies early rejection.
+                for cut in 0..=data.len() {
+                    let body = hyper::Body::wrap_stream(
+                        futures::stream::iter([
+                            Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(&data[..cut])),
+                            Ok(bytes::Bytes::copy_from_slice(&data[cut..])),
+                        ])
+                        .chain(futures::stream::pending()),
+                    );
+                    let limiter = tikv_util::memory::MemoryLimiter::new(65536, None);
+                    let mut memory =
+                        crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                    let response = super::create_txn_chunk(
+                        155,
+                        dfs.clone(),
+                        body,
+                        &KeyspaceInfo {
+                            encryption_key: None,
+                        },
+                        TARGET_BLOCK_SIZE_DEF,
+                        version,
+                        &mut memory,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        http::StatusCode::BAD_REQUEST,
+                        "cut={cut}"
+                    );
+                    assert_eq!(
+                        hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                        "out-of-order transaction keys"
+                    );
+                    assert!(
+                        !dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk))
+                            .await
+                            .unwrap()
+                    );
+                    drop(memory);
+                    assert_eq!(limiter.used(), 0);
+                    drop(limiter.acquire(65536).unwrap());
+                }
+            }
+        });
     }
 
     #[test]
@@ -1529,11 +1595,15 @@ mod tests {
     #[test]
     fn test_txn_address_overflow_does_not_publish() {
         let mut data = vec![];
-        for _ in 0..=u16::MAX as usize + 1 {
-            data.put_u16_le(1);
-            data.push(b'k');
-            data.push(kvengine::table::OP_PUT);
-            data.put_u32_le(0);
+        for i in 0..=u32::from(u16::MAX) + 1 {
+            encode_entry(
+                &mut data,
+                &i.to_be_bytes(),
+                super::OP_PUT,
+                0,
+                b"",
+                super::TXN_CHUNK_API_V1,
+            );
         }
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         data.put_u32_le(crc32fast::hash(&data));
@@ -1560,6 +1630,14 @@ mod tests {
                 ))
                 .unwrap();
             assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+            let error = dfs
+                .get_runtime()
+                .block_on(hyper::body::to_bytes(response.into_body()))
+                .unwrap();
+            assert_eq!(
+                error,
+                "contents exceed file-format length, count or offset limits"
+            );
             assert!(
                 !dfs.get_runtime()
                     .block_on(dfs.exists(155, dfs::Options::default()))
