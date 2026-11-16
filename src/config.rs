@@ -3940,7 +3940,10 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::TryInto, sync::Arc};
+    use std::{
+        convert::TryInto,
+        sync::{Arc, atomic::Ordering},
+    };
 
     use case_macros::*;
     use grpcio::ResourceQuota;
@@ -3955,7 +3958,7 @@ mod tests {
 
     use super::*;
     use crate::server::config::{
-        RpcWorkerSwitches, ServerConfigManager, TxnProtocolAdmissionConfig,
+        RpcWorkerRuntimeConfig, RpcWorkerTasks, ServerConfigManager, TxnProtocolAdmissionConfig,
     };
 
     #[test]
@@ -4717,14 +4720,17 @@ mod tests {
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         let txn_protocol_admission =
             TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
-        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.server.rpc_worker);
+        let rpc_worker_runtime_config = RpcWorkerRuntimeConfig::new(
+            &cfg.server.rpc_worker,
+            cfg.readpool.unified.max_thread_count,
+        );
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
                 txn_protocol_admission.clone(),
-                rpc_worker_switches.clone(),
+                rpc_worker_runtime_config.clone(),
                 Box::new(DummyCfgMgr),
             )),
         );
@@ -4760,34 +4766,204 @@ mod tests {
         assert!(!txn_protocol_admission.is_enabled());
         check_cfg(&cfg);
 
-        cfg_controller
-            .update_config("server.rpc-worker.request-enabled", "true")
-            .unwrap();
-        cfg.server.rpc_worker.request_enabled = true;
-        assert!(rpc_worker_switches.request_enabled());
-        assert!(!rpc_worker_switches.response_enabled());
-        check_cfg(&cfg);
-
-        cfg_controller
-            .update_config("server.rpc-worker.response-enabled", "true")
-            .unwrap();
-        cfg.server.rpc_worker.response_enabled = true;
-        assert!(rpc_worker_switches.request_enabled());
-        assert!(rpc_worker_switches.response_enabled());
-        check_cfg(&cfg);
-
-        cfg_controller
-            .update_config("server.rpc-worker.request-enabled", "false")
-            .unwrap();
-        cfg.server.rpc_worker.request_enabled = false;
-        assert!(!rpc_worker_switches.request_enabled());
-        assert!(rpc_worker_switches.response_enabled());
-        check_cfg(&cfg);
+        for (value, tasks) in [
+            ("stream-recv", RpcWorkerTasks::STREAM_RECV),
+            ("stream-send", RpcWorkerTasks::STREAM_SEND),
+            ("heavy-codec", RpcWorkerTasks::HEAVY_CODEC),
+            (
+                "stream-recv,heavy-codec",
+                RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::HEAVY_CODEC,
+            ),
+            ("all,heavy-codec", RpcWorkerTasks::ALL),
+            ("", RpcWorkerTasks::empty()),
+        ] {
+            cfg_controller
+                .update_config("server.rpc-worker.tasks", value)
+                .unwrap();
+            cfg.server.rpc_worker.tasks = tasks;
+            assert_eq!(rpc_worker_runtime_config.tasks(), tasks);
+            check_cfg(&cfg);
+            let persisted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+            assert_eq!(persisted.server.rpc_worker.tasks, tasks);
+        }
+        for value in ["unknown", "all,unknown", "true", "stream-recv,", "[]"] {
+            cfg_controller
+                .update_config("server.rpc-worker.tasks", value)
+                .unwrap_err();
+            assert_eq!(rpc_worker_runtime_config.tasks(), RpcWorkerTasks::empty());
+            check_cfg(&cfg);
+        }
 
         cfg_controller
             .update_config("server.dfs-file-read-concurrency", "0")
             .unwrap_err();
         check_cfg(&cfg);
+    }
+
+    #[test]
+    fn test_rpc_worker_codec_concurrency_uses_default_and_configured_readpool_workers() {
+        let default_workers =
+            (SysQuota::cpu_cores_quota() as usize).max(UNIFIED_READPOOL_MIN_CONCURRENCY);
+        for (configured_workers, expected_workers) in [
+            (None, default_workers),
+            (Some(1), 1),
+            (Some(2), 2),
+            (Some(3), 3),
+            (Some(4), 4),
+        ] {
+            for configured_codec_concurrency in [None, Some(1), Some(7)] {
+                let readpool_settings = configured_workers
+                    .map(|workers| format!("[readpool.unified]\nmax-thread-count = {workers}\n"))
+                    .unwrap_or_default();
+                let codec_settings = configured_codec_concurrency
+                    .map(|limit| {
+                        format!("[server.rpc-worker]\nheavy-codec-max-concurrency = {limit}\n")
+                    })
+                    .unwrap_or_default();
+                let mut cfg: TikvConfig =
+                    toml::from_str(&format!("{readpool_settings}\n{codec_settings}")).unwrap();
+                cfg.compatible_adjust();
+                cfg.adjust_cpu_limited_worker_counts();
+                cfg.validate().unwrap();
+
+                assert_eq!(
+                    cfg.readpool.unified.max_thread_count, expected_workers,
+                    "configured_workers={configured_workers:?}"
+                );
+                assert_eq!(
+                    cfg.server.rpc_worker.heavy_codec_max_concurrency,
+                    configured_codec_concurrency
+                );
+                let runtime = RpcWorkerRuntimeConfig::new(
+                    &cfg.server.rpc_worker,
+                    cfg.readpool.unified.max_thread_count,
+                );
+                let expected_concurrency =
+                    configured_codec_concurrency.unwrap_or((expected_workers / 2).max(1));
+                assert_eq!(
+                    runtime.heavy_codec_max_concurrency.load(Ordering::Relaxed),
+                    expected_concurrency,
+                    "configured_workers={configured_workers:?}, configured_codec_concurrency={configured_codec_concurrency:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rpc_worker_codec_online_updates_persist_and_reject_invalid_values() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.readpool.unified.max_thread_count = 4;
+        cfg.validate().unwrap();
+        let default_concurrency = (cfg.readpool.unified.max_thread_count / 2).max(1);
+        write_config(&cfg.cfg_path, toml::to_string(&cfg).unwrap().as_bytes()).unwrap();
+        let controller = ConfigController::new(cfg.clone());
+        let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let runtime = RpcWorkerRuntimeConfig::new(
+            &cfg.server.rpc_worker,
+            cfg.readpool.unified.max_thread_count,
+        );
+        let shared = runtime.clone();
+        controller.register(
+            Module::Server,
+            Box::new(ServerConfigManager::new(
+                version_tracker.clone(),
+                ResourceQuota::new(None),
+                TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission),
+                runtime,
+                Box::new(DummyCfgMgr),
+            )),
+        );
+
+        let check_config = |cfg: &TikvConfig| {
+            assert_eq!(controller.get_current(), *cfg);
+            assert_eq!(*version_tracker.value(), cfg.server);
+            let expected = &cfg.server.rpc_worker;
+            assert_eq!(shared.tasks(), expected.tasks);
+            assert_eq!(
+                shared.heavy_codec_threshold.load(Ordering::Relaxed),
+                expected.heavy_codec_threshold.0
+            );
+            assert_eq!(
+                shared.heavy_codec_max_concurrency.load(Ordering::Relaxed),
+                expected
+                    .heavy_codec_max_concurrency
+                    .unwrap_or(default_concurrency)
+            );
+            assert_eq!(
+                shared
+                    .heavy_codec_backlog_limit_per_keyspace
+                    .load(Ordering::Relaxed),
+                expected.heavy_codec_backlog_limit_per_keyspace
+            );
+            let persisted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+            assert_eq!(persisted.server.rpc_worker, *expected);
+        };
+
+        // Update all codec settings together, including increases and decreases.
+        for (threshold, concurrency, backlog_limit) in [
+            (ReadableSize::kb(1), 1, 1),
+            (ReadableSize::mb(16), 65_535, 65_535),
+            (ReadableSize::mb(8), 3, 64),
+        ] {
+            controller
+                .update(HashMap::from([
+                    (
+                        "server.rpc-worker.heavy-codec-threshold".to_owned(),
+                        format!("{}B", threshold.0),
+                    ),
+                    (
+                        "server.rpc-worker.heavy-codec-max-concurrency".to_owned(),
+                        concurrency.to_string(),
+                    ),
+                    (
+                        "server.rpc-worker.heavy-codec-backlog-limit-per-keyspace".to_owned(),
+                        backlog_limit.to_string(),
+                    ),
+                ]))
+                .unwrap();
+            cfg.server.rpc_worker.heavy_codec_threshold = threshold;
+            cfg.server.rpc_worker.heavy_codec_max_concurrency = Some(concurrency);
+            cfg.server.rpc_worker.heavy_codec_backlog_limit_per_keyspace = backlog_limit;
+            check_config(&cfg);
+        }
+
+        // An invalid field must reject valid changes in the same request before
+        // updating runtime state, tracked configuration or the persisted file.
+        let persisted = fs::read(&cfg.cfg_path).unwrap();
+        for (name, value) in [
+            ("heavy-codec-threshold", "1023B".to_owned()),
+            ("heavy-codec-max-concurrency", "0".to_owned()),
+            ("heavy-codec-max-concurrency", "65536".to_owned()),
+            ("heavy-codec-backlog-limit-per-keyspace", "0".to_owned()),
+            ("heavy-codec-backlog-limit-per-keyspace", "65536".to_owned()),
+        ] {
+            let mut changes = HashMap::from([
+                ("server.rpc-worker.tasks".to_owned(), "all".to_owned()),
+                (
+                    "server.rpc-worker.heavy-codec-threshold".to_owned(),
+                    "2MiB".to_owned(),
+                ),
+                (
+                    "server.rpc-worker.heavy-codec-max-concurrency".to_owned(),
+                    "2".to_owned(),
+                ),
+                (
+                    "server.rpc-worker.heavy-codec-backlog-limit-per-keyspace".to_owned(),
+                    "2".to_owned(),
+                ),
+            ]);
+            changes.insert(format!("server.rpc-worker.{name}"), value);
+            let err = controller.update(changes).unwrap_err().to_string();
+            assert!(err.contains(name), "{}", err);
+            check_config(&cfg);
+            assert_eq!(fs::read(&cfg.cfg_path).unwrap(), persisted);
+        }
+
+        // Removing the file override restores the concurrency derived at startup.
+        cfg.server.rpc_worker.heavy_codec_max_concurrency = None;
+        write_config(&cfg.cfg_path, toml::to_string(&cfg).unwrap().as_bytes()).unwrap();
+        controller.update_from_toml_file().unwrap();
+        check_config(&cfg);
     }
 
     #[test]
@@ -4808,7 +4984,10 @@ mod tests {
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         let txn_protocol_admission =
             TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
-        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.server.rpc_worker);
+        let rpc_worker_runtime_config = RpcWorkerRuntimeConfig::new(
+            &cfg.server.rpc_worker,
+            cfg.readpool.unified.max_thread_count,
+        );
 
         let (cop_tx, cop_rx) = channel::unbounded();
         let cop_manager = TestConfigManager(cop_tx);
@@ -4818,7 +4997,7 @@ mod tests {
                 version_tracker.clone(),
                 ResourceQuota::new(None),
                 txn_protocol_admission,
-                rpc_worker_switches,
+                rpc_worker_runtime_config,
                 Box::new(cop_manager),
             )),
         );

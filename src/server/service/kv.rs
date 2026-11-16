@@ -1,7 +1,8 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use kvproto::tikvpb::*;
+use kvproto::{kvrpcpb, tikvpb::*};
+use protobuf::RepeatedField;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::time::Instant;
 
@@ -48,33 +49,621 @@ impl GrpcRequestDuration {
     }
 }
 
-/// A single response, will be collected into `MeasuredBatchResponse`.
+/// One BatchCommands response with its request identity, memory trace and
+/// timing.
+///
+/// Payload estimation is deferred until batching needs it. The estimate drives
+/// byte-based batching and codec offloading without calculating protobuf sizes.
 #[derive(Debug)]
 pub struct MeasuredSingleResponse {
+    /// Request ID used to match this response with its client request.
     pub id: u64,
+    /// Keeps the response's existing memory trace until it is consumed or
+    /// dropped.
     pub resp: MemoryTraceGuard<batch_commands_response::Response>,
+    /// Timing information carried into the batch alongside this response.
     pub measure: GrpcRequestDuration,
+    /// Zero means not yet estimated. Computed estimates include a nonzero
+    /// response-struct baseline, so even empty payloads can be cached.
+    pub estimated_bytes: usize,
 }
 impl MeasuredSingleResponse {
+    const RESPONSE_STRUCT_SIZE: usize = size_of::<BatchCommandsResponseResponse>();
+
+    /// Wraps a response without consuming its guard or traversing its payload.
     pub fn new<T>(id: u64, resp: T, measure: GrpcRequestDuration) -> Self
     where
         MemoryTraceGuard<batch_commands_response::Response>: From<T>,
     {
         let resp = resp.into();
-        MeasuredSingleResponse { id, resp, measure }
+        MeasuredSingleResponse {
+            id,
+            resp,
+            measure,
+            estimated_bytes: 0,
+        }
+    }
+
+    /// Returns and caches selected payload lengths plus the response struct
+    /// size.
+    ///
+    /// This is neither the protobuf wire size nor the guard's traced allocation
+    /// size: vector capacities, wire framing and unlisted payload fields are
+    /// not counted. Protobuf cached sizes are neither read nor updated.
+    ///
+    /// Estimate before consuming the guard if the result is not already cached.
+    /// Later calls reuse the saved value; mutating the response does not
+    /// invalidate it.
+    pub fn estimated_bytes(&mut self) -> usize {
+        if self.estimated_bytes > 0 {
+            return self.estimated_bytes;
+        }
+        self.estimated_bytes = Self::estimate_response_bytes(&self.resp);
+        self.estimated_bytes
+    }
+
+    /// Counts known variable-length data. Other variants receive only the fixed
+    /// struct baseline; this deliberately avoids full protobuf size traversal.
+    fn estimate_response_bytes(resp: &batch_commands_response::Response) -> usize {
+        (match resp.cmd.as_ref() {
+            Some(batch_commands_response::response::Cmd::Get(resp)) => resp.value.len(),
+            Some(batch_commands_response::response::Cmd::BatchGet(resp)) => {
+                Self::estimate_pairs_bytes(&resp.pairs)
+            }
+            Some(batch_commands_response::response::Cmd::Coprocessor(resp)) => {
+                let mut size = resp.data.len();
+                for child in &resp.batch_responses {
+                    size = size.saturating_add(child.data.len());
+                }
+                size
+            }
+            Some(batch_commands_response::response::Cmd::Scan(resp)) => {
+                Self::estimate_pairs_bytes(&resp.pairs)
+            }
+            Some(batch_commands_response::response::Cmd::ScanLock(resp)) => {
+                let mut size = 0usize;
+                for lock in &resp.locks {
+                    size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
+                }
+                size
+            }
+            Some(batch_commands_response::response::Cmd::PessimisticLock(resp)) => {
+                let mut size = resp.value.len();
+                for value in &resp.values {
+                    size = size.saturating_add(value.len());
+                }
+                for result in &resp.results {
+                    size = size.saturating_add(result.value.len());
+                }
+                size
+            }
+            Some(batch_commands_response::response::Cmd::CheckSecondaryLocks(resp)) => {
+                let mut size = 0usize;
+                for lock in &resp.locks {
+                    size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
+                }
+                size
+            }
+            Some(batch_commands_response::response::Cmd::CheckTxnStatus(resp)) => resp
+                .lock_info
+                .as_ref()
+                .map_or(0, Self::estimate_lock_info_bytes),
+            _ => 0,
+        })
+        .saturating_add(Self::RESPONSE_STRUCT_SIZE)
+    }
+
+    /// Counts key and value lengths without inspecting their contents or
+    /// capacity.
+    #[inline]
+    fn estimate_pairs_bytes(pairs: &RepeatedField<kvrpcpb::KvPair>) -> usize {
+        let mut size = 0usize;
+        for pair in pairs {
+            size = size.saturating_add(pair.key.len() + pair.value.len());
+        }
+        size
+    }
+
+    /// Includes async-commit secondaries and recursively nested shared locks.
+    #[inline]
+    fn estimate_lock_info_bytes(lock_info: &kvrpcpb::LockInfo) -> usize {
+        let mut size = lock_info
+            .key
+            .len()
+            .saturating_add(lock_info.primary_lock.len());
+        for key in &lock_info.secondaries {
+            size = size.saturating_add(key.len());
+        }
+        for lock in &lock_info.shared_lock_infos {
+            size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
+        }
+        size
     }
 }
 
 /// A batch response.
 pub struct MeasuredBatchResponse {
+    max_batch_bytes: usize,
     pub batch_resp: BatchCommandsResponse,
     pub measures: Vec<GrpcRequestDuration>,
+    pub estimated_bytes: usize,
 }
-impl Default for MeasuredBatchResponse {
-    fn default() -> Self {
-        MeasuredBatchResponse {
+
+impl MeasuredBatchResponse {
+    pub fn new(resp: MeasuredSingleResponse, max_batch_bytes: usize) -> Self {
+        let mut v = Self {
+            max_batch_bytes,
             batch_resp: Default::default(),
             measures: Vec::with_capacity(GRPC_MSG_MAX_BATCH_SIZE),
+            estimated_bytes: 0,
+        };
+        v.add_response(resp);
+        v
+    }
+
+    /// Adds a response unless the merged estimate would reach or exceed the
+    /// enabled byte limit. Rejected responses are returned without consumption
+    /// so they can initialize the next batch. Zero disables this limit.
+    pub fn collect(&mut self, mut resp: MeasuredSingleResponse) -> Option<MeasuredSingleResponse> {
+        if self.max_batch_bytes > 0
+            && self.estimated_bytes.saturating_add(resp.estimated_bytes()) >= self.max_batch_bytes
+        {
+            return Some(resp);
         }
+        self.add_response(resp);
+        None
+    }
+
+    fn add_response(&mut self, mut resp: MeasuredSingleResponse) {
+        if self.max_batch_bytes > 0 {
+            // Only estimate when byte-based batching is enabled, and do it
+            // before consume replaces an unestimated response with its default.
+            self.estimated_bytes = self.estimated_bytes.saturating_add(resp.estimated_bytes());
+        }
+        self.batch_resp.mut_request_ids().push(resp.id);
+        self.batch_resp.mut_responses().push(resp.resp.consume());
+        self.measures.push(resp.measure);
+    }
+}
+
+/// Wraps a forwarded batch without fabricating local duration measurements.
+impl From<BatchCommandsResponse> for MeasuredBatchResponse {
+    fn from(batch_resp: BatchCommandsResponse) -> Self {
+        let mut estimated_size = 0usize;
+        for response in &batch_resp.responses {
+            estimated_size = estimated_size
+                .saturating_add(MeasuredSingleResponse::estimate_response_bytes(response));
+        }
+        Self {
+            max_batch_bytes: 0,
+            batch_resp,
+            measures: Vec::new(),
+            estimated_bytes: estimated_size,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll};
+
+    use futures::StreamExt;
+    use kvproto::coprocessor;
+    use tikv_util::mpsc::future::{BatchReceiver, WakePolicy, unbounded};
+
+    use super::{batch_commands_response::response::Cmd, *};
+
+    const RESPONSE_BASELINE: usize = size_of::<batch_commands_response::Response>();
+
+    fn measure(id: u64) -> GrpcRequestDuration {
+        GrpcRequestDuration::new(
+            Instant::now_coarse(),
+            GrpcTypeKind::invalid,
+            format!("request-{id}"),
+        )
+    }
+
+    fn response(id: u64, cmd: Option<Cmd>) -> MeasuredSingleResponse {
+        MeasuredSingleResponse::new(
+            id,
+            batch_commands_response::Response {
+                cmd,
+                ..Default::default()
+            },
+            measure(id),
+        )
+    }
+
+    fn get_response(id: u64, payload_bytes: usize) -> MeasuredSingleResponse {
+        response(
+            id,
+            Some(Cmd::Get(kvrpcpb::GetResponse {
+                value: vec![0; payload_bytes],
+                ..Default::default()
+            })),
+        )
+    }
+
+    fn collect_batches(
+        responses: &[(u64, usize)],
+        max_batch_bytes: usize,
+    ) -> Vec<MeasuredBatchResponse> {
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
+        for &(id, size) in responses {
+            tx.send(get_response(id, size)).unwrap();
+        }
+        drop(tx);
+        let mut stream = BatchReceiver::new(
+            rx,
+            GRPC_MSG_MAX_BATCH_SIZE,
+            |resp| MeasuredBatchResponse::new(resp, max_batch_bytes),
+            MeasuredBatchResponse::collect,
+        );
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut batches = Vec::new();
+        for _ in 0..=responses.len() {
+            match stream.poll_next_unpin(&mut cx) {
+                Poll::Ready(Some(batch)) => batches.push(batch),
+                Poll::Ready(None) => return batches,
+                Poll::Pending => panic!("preloaded closed channel must not wait"),
+            }
+        }
+        panic!("produced more batches than responses");
+    }
+
+    fn assert_payload_estimate(cmd: Cmd, payload_bytes: usize) {
+        let mut measured = response(42, Some(cmd));
+        assert_eq!(measured.estimated_bytes, 0);
+        assert_eq!(
+            measured.estimated_bytes(),
+            RESPONSE_BASELINE + payload_bytes
+        );
+        assert_eq!(measured.estimated_bytes, RESPONSE_BASELINE + payload_bytes);
+    }
+
+    fn nested_lock() -> kvrpcpb::LockInfo {
+        let grandchild = kvrpcpb::LockInfo {
+            primary_lock: vec![0; 23],
+            key: vec![0; 29],
+            secondaries: vec![vec![0; 31]].into(),
+            ..Default::default()
+        };
+        let child = kvrpcpb::LockInfo {
+            primary_lock: vec![0; 13],
+            key: vec![0; 17],
+            secondaries: vec![vec![0; 19]].into(),
+            shared_lock_infos: vec![grandchild].into(),
+            ..Default::default()
+        };
+        kvrpcpb::LockInfo {
+            primary_lock: vec![0; 3],
+            key: vec![0; 5],
+            secondaries: vec![vec![0; 7], vec![0; 11]].into(),
+            shared_lock_infos: vec![child].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_response_estimates() {
+        for cmd in [
+            None,
+            Some(Cmd::Get(Default::default())),
+            Some(Cmd::BatchGet(Default::default())),
+            Some(Cmd::Coprocessor(Default::default())),
+            Some(Cmd::Scan(Default::default())),
+            Some(Cmd::ScanLock(Default::default())),
+            Some(Cmd::PessimisticLock(Default::default())),
+            Some(Cmd::CheckSecondaryLocks(Default::default())),
+            Some(Cmd::CheckTxnStatus(Default::default())),
+            Some(Cmd::Commit(Default::default())),
+            Some(Cmd::Prewrite(Default::default())),
+        ] {
+            let mut measured = response(42, cmd);
+            assert_eq!(measured.estimated_bytes, 0);
+            assert_eq!(measured.estimated_bytes(), RESPONSE_BASELINE);
+            assert_eq!(measured.estimated_bytes, RESPONSE_BASELINE);
+            assert!(measured.estimated_bytes > 0);
+            assert_eq!(measured.estimated_bytes(), RESPONSE_BASELINE);
+        }
+
+        assert_payload_estimate(
+            Cmd::Get(kvrpcpb::GetResponse {
+                value: vec![0; 5],
+                ..Default::default()
+            }),
+            5,
+        );
+
+        let pairs: RepeatedField<_> = vec![
+            kvrpcpb::KvPair {
+                key: vec![0; 3],
+                value: vec![0; 5],
+                ..Default::default()
+            },
+            kvrpcpb::KvPair {
+                key: vec![0; 7],
+                value: vec![0; 11],
+                ..Default::default()
+            },
+        ]
+        .into();
+        assert_payload_estimate(
+            Cmd::BatchGet(kvrpcpb::BatchGetResponse {
+                pairs: pairs.clone(),
+                ..Default::default()
+            }),
+            26,
+        );
+        assert_payload_estimate(
+            Cmd::Scan(kvrpcpb::ScanResponse {
+                pairs,
+                ..Default::default()
+            }),
+            26,
+        );
+
+        assert_payload_estimate(
+            Cmd::Coprocessor(coprocessor::Response {
+                data: vec![0; 5],
+                batch_responses: vec![
+                    coprocessor::StoreBatchTaskResponse {
+                        data: vec![0; 7],
+                        ..Default::default()
+                    },
+                    coprocessor::StoreBatchTaskResponse {
+                        data_merged_into_response: true,
+                        ..Default::default()
+                    },
+                    coprocessor::StoreBatchTaskResponse {
+                        data: vec![0; 11],
+                        ..Default::default()
+                    },
+                ]
+                .into(),
+                ..Default::default()
+            }),
+            23,
+        );
+
+        assert_payload_estimate(
+            Cmd::PessimisticLock(kvrpcpb::PessimisticLockResponse {
+                value: vec![0; 2],
+                values: vec![vec![0; 3], Vec::new(), vec![0; 5]].into(),
+                results: vec![
+                    kvrpcpb::PessimisticLockKeyResult {
+                        value: vec![0; 7],
+                        ..Default::default()
+                    },
+                    kvrpcpb::PessimisticLockKeyResult {
+                        value: vec![0; 11],
+                        ..Default::default()
+                    },
+                ]
+                .into(),
+                ..Default::default()
+            }),
+            28,
+        );
+
+        // The nested lock contains 158 bytes across three levels. The other
+        // lock contributes 121 bytes, including its secondary key.
+        let nested = nested_lock();
+        let other = kvrpcpb::LockInfo {
+            primary_lock: vec![0; 37],
+            key: vec![0; 41],
+            secondaries: vec![vec![0; 43]].into(),
+            ..Default::default()
+        };
+        assert_payload_estimate(
+            Cmd::ScanLock(kvrpcpb::ScanLockResponse {
+                locks: vec![nested.clone(), other.clone()].into(),
+                ..Default::default()
+            }),
+            279,
+        );
+        assert_payload_estimate(
+            Cmd::CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksResponse {
+                locks: vec![nested.clone(), other].into(),
+                ..Default::default()
+            }),
+            279,
+        );
+        assert_payload_estimate(
+            Cmd::CheckTxnStatus(kvrpcpb::CheckTxnStatusResponse {
+                lock_info: Some(nested).into(),
+                ..Default::default()
+            }),
+            158,
+        );
+    }
+
+    #[test]
+    fn test_estimate_preserves_payload_and_cached_sizes() {
+        let mut value = Vec::with_capacity(1024);
+        value.extend_from_slice(b"value");
+        let get = kvrpcpb::GetResponse {
+            value,
+            ..Default::default()
+        };
+        get.cached_size.set(888);
+        let mut measured = response(42, Some(Cmd::Get(get)));
+        measured.resp.cached_size.set(999);
+
+        assert_eq!(measured.estimated_bytes(), RESPONSE_BASELINE + 5);
+        assert_eq!(measured.resp.cached_size.get(), 999);
+        let Some(Cmd::Get(get)) = measured.resp.cmd.as_ref() else {
+            panic!("response type changed during estimation");
+        };
+        assert_eq!(get.cached_size.get(), 888);
+        assert!(get.value.capacity() >= 1024);
+        assert_eq!(get.value.as_slice(), b"value");
+
+        let consumed = measured.resp.consume();
+        assert!(measured.resp.cmd.is_none());
+        assert_eq!(measured.estimated_bytes(), RESPONSE_BASELINE + 5);
+        assert!(matches!(consumed.cmd, Some(Cmd::Get(get)) if get.value == b"value"));
+    }
+
+    #[test]
+    fn test_collect_accepts_merged_estimate_below_byte_limit() {
+        let merged_size = RESPONSE_BASELINE * 2 + 17 + 19;
+        let first = get_response(7, 17);
+        assert_eq!(first.estimated_bytes, 0);
+
+        // An uncached response must be estimated before batching consumes it.
+        let mut batch = MeasuredBatchResponse::new(first, merged_size + 1);
+        assert_eq!(batch.estimated_bytes, RESPONSE_BASELINE + 17);
+
+        assert!(batch.collect(get_response(8, 19)).is_none());
+        assert_eq!(batch.estimated_bytes, merged_size);
+        assert_eq!(batch.batch_resp.request_ids, vec![7, 8]);
+        assert!(matches!(
+            batch.batch_resp.responses[0].cmd.as_ref(),
+            Some(Cmd::Get(get)) if get.value.len() == 17
+        ));
+        assert!(matches!(
+            batch.batch_resp.responses[1].cmd.as_ref(),
+            Some(Cmd::Get(get)) if get.value.len() == 19
+        ));
+        assert_eq!(batch.measures.len(), 2);
+        assert_eq!(batch.measures[0].source, "request-7");
+        assert_eq!(batch.measures[1].source, "request-8");
+    }
+
+    #[test]
+    fn test_collect_rejects_exact_byte_limit_without_consuming_response() {
+        let limit = RESPONSE_BASELINE * 2 + 17 + 19;
+        let mut batch = MeasuredBatchResponse::new(get_response(7, 17), limit);
+        let before = batch.batch_resp.clone();
+        let incoming = get_response(8, 19);
+
+        let rejected = batch
+            .collect(incoming)
+            .expect("exact limit must be rejected");
+        assert_eq!(batch.batch_resp, before);
+        assert_eq!(batch.estimated_bytes, RESPONSE_BASELINE + 17);
+        assert_eq!(batch.measures.len(), 1);
+        assert_eq!(batch.measures[0].source, "request-7");
+        assert_eq!(rejected.id, 8);
+        assert_eq!(rejected.measure.source, "request-8");
+        assert_eq!(rejected.estimated_bytes, RESPONSE_BASELINE + 19);
+        assert!(matches!(
+            rejected.resp.cmd.as_ref(),
+            Some(Cmd::Get(get)) if get.value.len() == 19
+        ));
+        let next = MeasuredBatchResponse::new(rejected, limit);
+        assert_eq!(next.estimated_bytes, RESPONSE_BASELINE + 19);
+        assert_eq!(next.batch_resp.request_ids, vec![8]);
+        assert_eq!(next.measures[0].source, "request-8");
+    }
+
+    #[test]
+    fn test_collect_rejects_merged_estimate_above_byte_limit() {
+        let merged_size = RESPONSE_BASELINE * 2 + 17 + 19;
+        let limit = merged_size - 1;
+        let mut batch = MeasuredBatchResponse::new(get_response(7, 17), limit);
+        let mut incoming = get_response(8, 19);
+        let incoming_size = incoming.estimated_bytes();
+        assert!(batch.estimated_bytes < limit);
+        assert!(incoming_size < limit);
+        assert!(batch.estimated_bytes + incoming_size > limit);
+        let before = batch.batch_resp.clone();
+
+        let rejected = batch
+            .collect(incoming)
+            .expect("merged estimate exceeds the limit");
+        assert_eq!(batch.batch_resp, before);
+        assert_eq!(batch.estimated_bytes, RESPONSE_BASELINE + 17);
+        assert_eq!(batch.measures.len(), 1);
+        assert_eq!(batch.measures[0].source, "request-7");
+        assert_eq!(rejected.id, 8);
+        assert_eq!(rejected.measure.source, "request-8");
+        assert_eq!(rejected.estimated_bytes, RESPONSE_BASELINE + 19);
+        assert!(matches!(
+            rejected.resp.cmd.as_ref(),
+            Some(Cmd::Get(get)) if get.value.len() == 19
+        ));
+    }
+
+    #[test]
+    fn test_oversized_response_is_its_own_batch_and_stream_drains() {
+        let limit = RESPONSE_BASELINE * 3;
+        let inputs = [(7, 3), (8, limit), (9, 5)];
+        let batches = collect_batches(&inputs, limit);
+
+        assert_eq!(batches.len(), 3);
+        for ((id, payload_bytes), batch) in inputs.iter().zip(&batches) {
+            assert_eq!(batch.batch_resp.request_ids, vec![*id]);
+            assert_eq!(batch.estimated_bytes, RESPONSE_BASELINE + *payload_bytes);
+            assert!(matches!(
+                batch.batch_resp.responses[0].cmd.as_ref(),
+                Some(Cmd::Get(get)) if get.value.len() == *payload_bytes
+            ));
+            assert_eq!(batch.measures.len(), 1);
+            assert_eq!(batch.measures[0].source, format!("request-{id}"));
+        }
+        assert!(batches[1].estimated_bytes > limit);
+    }
+
+    #[test]
+    fn test_zero_batch_byte_limit_preserves_responses_without_accumulating_size() {
+        let first = response(
+            7,
+            Some(Cmd::Get(kvrpcpb::GetResponse {
+                value: vec![0; 17],
+                ..Default::default()
+            })),
+        );
+        let second = response(
+            8,
+            Some(Cmd::Get(kvrpcpb::GetResponse {
+                value: vec![0; 19],
+                ..Default::default()
+            })),
+        );
+        assert_eq!(first.estimated_bytes, 0);
+        assert_eq!(second.estimated_bytes, 0);
+
+        let mut batch = MeasuredBatchResponse::new(first, 0);
+        assert!(batch.collect(second).is_none());
+        assert_eq!(batch.estimated_bytes, 0);
+        assert_eq!(batch.batch_resp.request_ids, vec![7, 8]);
+        assert!(matches!(
+            batch.batch_resp.responses[0].cmd.as_ref(),
+            Some(Cmd::Get(get)) if get.value.len() == 17
+        ));
+        assert!(matches!(
+            batch.batch_resp.responses[1].cmd.as_ref(),
+            Some(Cmd::Get(get)) if get.value.len() == 19
+        ));
+        assert_eq!(batch.measures.len(), 2);
+        assert_eq!(batch.measures[0].source, "request-7");
+        assert_eq!(batch.measures[1].source, "request-8");
+    }
+
+    #[test]
+    fn test_forwarded_batch_uses_estimates_without_local_measures() {
+        let forwarded = BatchCommandsResponse {
+            request_ids: vec![7, 8],
+            responses: vec![
+                batch_commands_response::Response {
+                    cmd: Some(Cmd::Get(kvrpcpb::GetResponse {
+                        value: vec![0; 17],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                batch_commands_response::Response::default(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let measured = MeasuredBatchResponse::from(forwarded);
+        assert_eq!(measured.estimated_bytes, RESPONSE_BASELINE * 2 + 17);
+        assert_eq!(measured.batch_resp.request_ids, vec![7, 8]);
+        assert_eq!(measured.batch_resp.responses.len(), 2);
+        assert!(measured.measures.is_empty());
     }
 }

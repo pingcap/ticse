@@ -6,7 +6,7 @@ use std::sync::Arc;
 use lazy_static::lazy_static;
 use prometheus::*;
 
-use super::{KeyspaceInnerMetrics, KeyspaceMetrics};
+use super::{KeyspaceInnerMetrics, KeyspaceMetrics, RpcWorkerCodecMetrics};
 
 lazy_static! {
     pub static ref FUTUREPOOL_RUNNING_TASK_VEC: IntGaugeVec = register_int_gauge_vec!(
@@ -38,31 +38,40 @@ pub const YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS: &[f64] = &[
 
 /// The metric kind of an RPC worker task.
 ///
-/// `StreamRecv` covers the task that reads and decodes incoming requests, and
-/// `StreamSend` covers the task that encodes and writes outgoing responses.
-///
 /// The numeric value indexes the per-keyspace RPC poll CPU histogram. Keep
 /// existing variants stable and append new ones at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RpcTaskMetricType {
+    /// Receives requests from an RPC stream, including any inline decoding.
     StreamRecv = 0,
+    /// Sends responses to an RPC stream, including any inline encoding.
     StreamSend = 1,
+    /// Decodes a request body in a separate task selected by `heavy-codec`.
+    ServerDecode = 2,
+    /// Encodes a response body in a separate task selected by `heavy-codec`.
+    ServerEncode = 3,
 }
 
 impl RpcTaskMetricType {
     /// Number of RPC task metric types.
-    pub const COUNT: usize = 2;
+    pub const COUNT: usize = 4;
 
     /// All RPC task metric types, in numeric order.
-    pub const ALL: [RpcTaskMetricType; Self::COUNT] =
-        [RpcTaskMetricType::StreamRecv, RpcTaskMetricType::StreamSend];
+    pub const ALL: [RpcTaskMetricType; Self::COUNT] = [
+        RpcTaskMetricType::StreamRecv,
+        RpcTaskMetricType::StreamSend,
+        RpcTaskMetricType::ServerDecode,
+        RpcTaskMetricType::ServerEncode,
+    ];
 
     /// The `type` label value of this metric type.
     pub fn label(self) -> &'static str {
         match self {
             RpcTaskMetricType::StreamRecv => "stream_recv",
             RpcTaskMetricType::StreamSend => "stream_send",
+            RpcTaskMetricType::ServerDecode => "server_decode",
+            RpcTaskMetricType::ServerEncode => "server_encode",
         }
     }
 }
@@ -126,12 +135,50 @@ lazy_static! {
         &["name", "keyspace_id"],
         YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
     ).unwrap();
-    pub static ref YATP_POOL_KEYSPACE_RPC_POLL_CPU_DURATION_HISTOGRAM_VEC: HistogramVec =
+    pub static ref RPC_WORKER_POLL_CPU_DURATION_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
-            "tikv_yatp_pool_keyspace_rpc_poll_cpu_duration_seconds",
+            "tikv_rpc_worker_poll_cpu_duration_seconds",
             "CPU time consumed by each RPC worker task poll, per keyspace and task type.",
             &["name", "keyspace_id", "type"],
             YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
+        )
+        .unwrap();
+    pub static ref RPC_WORKER_HEAVY_CODEC_PERMIT_WAIT_DURATION_HISTOGRAM_VEC: HistogramVec =
+        register_histogram_vec!(
+            "tikv_rpc_worker_heavy_codec_permit_wait_duration_seconds",
+            "Time spent acquiring global execution permits for offloaded RPC codecs.",
+            &["name", "keyspace_id"],
+            exponential_buckets(5e-4, 2.0, 16).unwrap() // 500us ~ 16.384s
+        )
+        .unwrap();
+    pub static ref RPC_WORKER_HEAVY_CODEC_SPAWN_WAIT_DURATION_HISTOGRAM_VEC: HistogramVec =
+        register_histogram_vec!(
+            "tikv_rpc_worker_heavy_codec_spawn_wait_duration_seconds",
+            "Time spent acquiring keyspace backlog permits before spawning RPC codec tasks.",
+            &["name", "keyspace_id"],
+            exponential_buckets(5e-4, 2.0, 16).unwrap() // 500us ~ 16.384s
+        )
+        .unwrap();
+    pub static ref RPC_WORKER_HEAVY_CODEC_BACKLOG_AT_ENTRY_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rpc_worker_heavy_codec_backlog_at_entry_total",
+            "Sum of per-keyspace codec backlogs observed when heavy codec offload attempts begin, excluding the entering attempt.",
+            &["name", "keyspace_id"]
+        )
+        .unwrap();
+    pub static ref RPC_WORKER_HEAVY_CODEC_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rpc_worker_heavy_codec_total",
+            "Heavy codec offload attempts entering admission, including attempts later cancelled or failing to spawn.",
+            &["name", "keyspace_id"]
+        )
+        .unwrap();
+    pub static ref RPC_WORKER_HEAVY_CODEC_BYTES_HISTOGRAM_VEC: HistogramVec =
+        register_histogram_vec!(
+            "tikv_rpc_worker_heavy_codec_bytes",
+            "Actual bytes processed by offloaded RPC codecs, per keyspace and codec type.",
+            &["name", "keyspace_id", "type"],
+            exponential_buckets(2.0 * 1024.0 * 1024.0, 2.0, 10).unwrap() // 2MiB ~ 1GiB
         )
         .unwrap();
 }
@@ -177,9 +224,9 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
         YATP_POOL_KEYSPACE_FAIR_GROUP_COUNT_GAUGE_VEC.with_label_values(&[pool_name]),
         move |keyspace_label| {
             let labels = [create_pool_name.as_str(), keyspace_label];
-            let rpc_poll_cpu_durations: [Histogram; RpcTaskMetricType::COUNT] =
+            let rpc_worker_poll_cpu_durations: [Histogram; RpcTaskMetricType::COUNT] =
                 RpcTaskMetricType::ALL.map(|task_type| {
-                    YATP_POOL_KEYSPACE_RPC_POLL_CPU_DURATION_HISTOGRAM_VEC.with_label_values(&[
+                    RPC_WORKER_POLL_CPU_DURATION_HISTOGRAM_VEC.with_label_values(&[
                         create_pool_name.as_str(),
                         keyspace_label,
                         task_type.label(),
@@ -196,7 +243,19 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
                 YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.with_label_values(&labels),
                 YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
                     .with_label_values(&labels),
-                rpc_poll_cpu_durations,
+                rpc_worker_poll_cpu_durations,
+                RpcWorkerCodecMetrics {
+                    pool_name: create_pool_name.clone(),
+                    keyspace_label: keyspace_label.to_owned(),
+                    heavy_codec_permit_wait_duration:
+                        RPC_WORKER_HEAVY_CODEC_PERMIT_WAIT_DURATION_HISTOGRAM_VEC.clone(),
+                    heavy_codec_spawn_wait_duration:
+                        RPC_WORKER_HEAVY_CODEC_SPAWN_WAIT_DURATION_HISTOGRAM_VEC.clone(),
+                    heavy_codec_backlog_at_entry:
+                        RPC_WORKER_HEAVY_CODEC_BACKLOG_AT_ENTRY_COUNTER_VEC.clone(),
+                    heavy_codec: RPC_WORKER_HEAVY_CODEC_COUNTER_VEC.clone(),
+                    heavy_codec_bytes: RPC_WORKER_HEAVY_CODEC_BYTES_HISTOGRAM_VEC.clone(),
+                },
             )
         },
         move |keyspace_label| {
@@ -213,13 +272,29 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
             let _ = YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ = YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.remove_label_values(&labels);
+            let _ = RPC_WORKER_HEAVY_CODEC_PERMIT_WAIT_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
+            let _ = RPC_WORKER_HEAVY_CODEC_SPAWN_WAIT_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
+            let _ =
+                RPC_WORKER_HEAVY_CODEC_BACKLOG_AT_ENTRY_COUNTER_VEC.remove_label_values(&labels);
+            let _ = RPC_WORKER_HEAVY_CODEC_COUNTER_VEC.remove_label_values(&labels);
+            for task_type in [
+                RpcTaskMetricType::ServerDecode,
+                RpcTaskMetricType::ServerEncode,
+            ] {
+                let _ = RPC_WORKER_HEAVY_CODEC_BYTES_HISTOGRAM_VEC.remove_label_values(&[
+                    remove_pool_name.as_str(),
+                    keyspace_label,
+                    task_type.label(),
+                ]);
+            }
             for task_type in RpcTaskMetricType::ALL {
-                let _ =
-                    YATP_POOL_KEYSPACE_RPC_POLL_CPU_DURATION_HISTOGRAM_VEC.remove_label_values(&[
-                        remove_pool_name.as_str(),
-                        keyspace_label,
-                        task_type.label(),
-                    ]);
+                let _ = RPC_WORKER_POLL_CPU_DURATION_HISTOGRAM_VEC.remove_label_values(&[
+                    remove_pool_name.as_str(),
+                    keyspace_label,
+                    task_type.label(),
+                ]);
             }
         },
     )

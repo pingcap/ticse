@@ -21,14 +21,15 @@ use std::{
 use cpu_time::ThreadTime;
 use futures::{executor::block_on, future::join_all};
 use kvproto::kvrpcpb::CommandPri;
-use prometheus::{CounterVec, HistogramVec, IntGauge};
+use prometheus::{CounterVec, HistogramVec, IntCounterVec, IntGauge};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use test::Bencher;
 use tikv::read_pool::{ReadPool, ReadPoolHandle};
 use tikv_util::{
     task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
     yatp_pool::{
-        DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType, YatpPoolBuilder,
+        DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType,
+        RpcWorkerCodecMetrics, YatpPoolBuilder,
     },
 };
 use tracker::{
@@ -491,7 +492,12 @@ struct MetricCounters {
     task_slice_cpu_duration: HistogramVec,
     task_wall_time: CounterVec,
     task_active_wall_duration: HistogramVec,
-    rpc_poll_cpu_duration: HistogramVec,
+    rpc_worker_poll_cpu_duration: HistogramVec,
+    heavy_codec_permit_wait_duration: HistogramVec,
+    heavy_codec_spawn_wait_duration: HistogramVec,
+    heavy_codec_backlog_at_entry: IntCounterVec,
+    heavy_codec: IntCounterVec,
+    heavy_codec_bytes: HistogramVec,
     group_count: IntGauge,
     keyspaces: usize,
 }
@@ -555,10 +561,50 @@ impl MetricCounters {
                 &["name", "keyspace_id"],
             )
             .unwrap(),
-            rpc_poll_cpu_duration: HistogramVec::new(
+            rpc_worker_poll_cpu_duration: HistogramVec::new(
                 prometheus::HistogramOpts::new(
-                    "bench_yatp_fair_pool_keyspace_rpc_poll_cpu_duration_seconds",
+                    "bench_rpc_worker_poll_cpu_duration_seconds",
                     "bench yatp fair pool keyspace rpc poll cpu duration",
+                ),
+                &["name", "keyspace_id", "type"],
+            )
+            .unwrap(),
+            heavy_codec_permit_wait_duration: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_rpc_worker_heavy_codec_permit_wait_duration_seconds",
+                    "bench heavy codec execution permit wait",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            heavy_codec_spawn_wait_duration: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_rpc_worker_heavy_codec_spawn_wait_duration_seconds",
+                    "bench codec spawn backlog permit wait",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            heavy_codec_backlog_at_entry: IntCounterVec::new(
+                prometheus::Opts::new(
+                    "bench_rpc_worker_heavy_codec_backlog_at_entry_total",
+                    "bench sum of keyspace codec backlogs observed at heavy codec entry",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            heavy_codec: IntCounterVec::new(
+                prometheus::Opts::new(
+                    "bench_rpc_worker_heavy_codec_total",
+                    "bench heavy codec offload entries",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            heavy_codec_bytes: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_rpc_worker_heavy_codec_bytes",
+                    "bench actual heavy codec bytes",
                 ),
                 &["name", "keyspace_id", "type"],
             )
@@ -580,7 +626,12 @@ impl MetricCounters {
         let task_slice_cpu_duration = self.task_slice_cpu_duration.clone();
         let task_wall_time = self.task_wall_time.clone();
         let task_active_wall_duration = self.task_active_wall_duration.clone();
-        let rpc_poll_cpu_duration = self.rpc_poll_cpu_duration.clone();
+        let rpc_worker_poll_cpu_duration = self.rpc_worker_poll_cpu_duration.clone();
+        let heavy_codec_permit_wait_duration = self.heavy_codec_permit_wait_duration.clone();
+        let heavy_codec_spawn_wait_duration = self.heavy_codec_spawn_wait_duration.clone();
+        let heavy_codec_backlog_at_entry = self.heavy_codec_backlog_at_entry.clone();
+        let heavy_codec = self.heavy_codec.clone();
+        let heavy_codec_bytes = self.heavy_codec_bytes.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
             move |keyspace_id: &str| {
@@ -594,12 +645,21 @@ impl MetricCounters {
                     task_wall_time.with_label_values(&labels),
                     task_active_wall_duration.with_label_values(&labels),
                     RpcTaskMetricType::ALL.map(|task_type| {
-                        rpc_poll_cpu_duration.with_label_values(&[
+                        rpc_worker_poll_cpu_duration.with_label_values(&[
                             "bench-yatp-fair-pool",
                             keyspace_id,
                             task_type.label(),
                         ])
                     }),
+                    RpcWorkerCodecMetrics {
+                        pool_name: "bench-yatp-fair-pool".to_owned(),
+                        keyspace_label: keyspace_id.to_owned(),
+                        heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
+                        heavy_codec_spawn_wait_duration: heavy_codec_spawn_wait_duration.clone(),
+                        heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
+                        heavy_codec: heavy_codec.clone(),
+                        heavy_codec_bytes: heavy_codec_bytes.clone(),
+                    },
                 )
             },
             |_| {},

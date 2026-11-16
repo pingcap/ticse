@@ -9,12 +9,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use prometheus::{
-    Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, IntGauge, core::Collector,
-    exponential_buckets,
+    Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts,
+    core::Collector, exponential_buckets,
 };
 use serde::Serialize;
 use tikv::read_pool::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
-use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType};
+use tikv_util::yatp_pool::{
+    KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType, RpcWorkerCodecMetrics,
+};
 
 use crate::config::SimulatorConfig;
 
@@ -127,6 +129,36 @@ impl KeyspaceMetricStore {
             "Current number of groups in the keyspace fair queue",
         )?;
 
+        // Keep codec collectors unregistered, like the other production metrics
+        // installed on the simulated pool. They are not report data sources.
+        let codec_wait_histogram = |name| {
+            HistogramVec::new(
+                HistogramOpts::new(name, "Time spent acquiring RPC codec permits")
+                    .buckets(exponential_buckets(5e-4, 2.0, 16)?),
+                &["name", "keyspace_id"],
+            )
+        };
+        let heavy_codec_permit_wait_duration =
+            codec_wait_histogram("yatp_sim_heavy_codec_permit_wait_duration_seconds")?;
+        let heavy_codec_spawn_wait_duration =
+            codec_wait_histogram("yatp_sim_heavy_codec_spawn_wait_duration_seconds")?;
+        let codec_counter =
+            |name, help| IntCounterVec::new(Opts::new(name, help), &["name", "keyspace_id"]);
+        let heavy_codec_backlog_at_entry = codec_counter(
+            "yatp_sim_heavy_codec_backlog_at_entry_total",
+            "Sum of keyspace codec backlogs observed at heavy codec entry",
+        )?;
+        let heavy_codec =
+            codec_counter("yatp_sim_heavy_codec_total", "Heavy codec offload entries")?;
+        let heavy_codec_bytes = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_heavy_codec_bytes",
+                "Actual bytes processed by offloaded server codecs",
+            )
+            .buckets(exponential_buckets(2.0 * 1024.0 * 1024.0, 2.0, 10)?),
+            &["name", "keyspace_id", "type"],
+        )?;
+
         let create_queue_length = queue_length.clone();
         let keyspace_metrics = KeyspaceMetrics::new(
             fair_queue_keyspace_count,
@@ -144,6 +176,15 @@ impl KeyspaceMetricStore {
                     task_wall_time.with_label_values(&labels),
                     task_active_wall_duration.with_label_values(&labels),
                     rpc_poll_cpu_durations,
+                    RpcWorkerCodecMetrics {
+                        pool_name: "yatp_sim".to_owned(),
+                        keyspace_label: keyspace_id.to_owned(),
+                        heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
+                        heavy_codec_spawn_wait_duration: heavy_codec_spawn_wait_duration.clone(),
+                        heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
+                        heavy_codec: heavy_codec.clone(),
+                        heavy_codec_bytes: heavy_codec_bytes.clone(),
+                    },
                 )
             },
             |_| {},
