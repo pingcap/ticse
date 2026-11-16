@@ -1842,10 +1842,12 @@ Why:
   do not wait. Reads run outside cache initialization; foreground values/initializers
   win. Startup-only `cache-warmup-concurrency` selects the worker count; zero
   uses one per eight available CPU cores (rounded up), capped at four. Workers
-  take whole SSTs from a shared queue and share the 32 MiB/s rate and 64 MiB
-  transient-memory budget. Index reservations are released before waiting for
-  a larger table reservation, avoiding hold-and-wait between workers. The
-  deadline covers manifest loading and is independent of blocked worker IO.
+  take whole SSTs from a shared queue and share a 64 MiB transient-memory
+  budget. Each worker reads and decodes sequentially; concurrency controls
+  parallel IO, with no warmup-specific rate limit. Index reservations are
+  released before waiting for a larger table reservation, avoiding hold-and-wait
+  between workers. The deadline covers manifest loading and is independent of
+  blocked worker IO.
   Abrupt exits do not save a new manifest.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.

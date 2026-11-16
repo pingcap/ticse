@@ -95,12 +95,12 @@ fn test_warmup_concurrency_defaults_and_override() {
 }
 
 #[test]
-fn test_warmup_workers_share_memory_and_read_rate() {
+fn test_warmup_workers_share_memory() {
     use std::sync::mpsc;
 
     let (engine, _) = new_test_engine();
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("read-budget");
+    let path = dir.path().join("read-buffer");
     std::fs::write(&path, vec![0; 1 << 20]).unwrap();
     let file = LocalFile::open(701, path).unwrap();
     let replay = Replay {
@@ -109,7 +109,6 @@ fn test_warmup_workers_share_memory_and_read_rate() {
         timeout: Duration::from_secs(5),
         report: Arc::new(Mutex::new(WarmupReport::default())),
         memory: MemoryLimiter::new(2 << 20, None),
-        scheduled_bytes: Mutex::new(0),
         records: Vec::new(),
         next: Mutex::new(0),
     };
@@ -143,7 +142,6 @@ fn test_warmup_workers_share_memory_and_read_rate() {
     assert_eq!(replay.memory.used(), 0);
     assert_eq!(replay.report.lock().read_operations, 2);
     assert_eq!(replay.report.lock().read_bytes, 2 << 20);
-    assert!(replay.started.elapsed() >= Duration::from_millis(62));
 }
 
 #[test]

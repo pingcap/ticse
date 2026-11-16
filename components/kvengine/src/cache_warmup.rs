@@ -45,7 +45,6 @@ const MANIFEST_VERSION: u32 = 2;
 const MANIFEST_FILE: &str = "cache-warmup.json";
 const MAX_MEMORY_BYTES: usize = 64 << 20;
 const MAX_MANIFEST_BYTES: u64 = MAX_MEMORY_BYTES as u64;
-const READ_BYTES_PER_SECOND: u64 = 32 << 20;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 // Includes capture's bounded hash sets and spare Vec capacity, not just the
 // serialized record. Capture never retains cached data payloads in the
@@ -385,7 +384,6 @@ impl Engine {
             timeout: state.timeout,
             report: state.report.clone(),
             memory: MemoryLimiter::new((MAX_MEMORY_BYTES - manifest_memory) as u64, None),
-            scheduled_bytes: Mutex::new(0),
             records: Vec::new(),
             next: Mutex::new(0),
         };
@@ -491,7 +489,6 @@ struct Replay {
     timeout: Duration,
     report: Arc<Mutex<WarmupReport>>,
     memory: MemoryLimiter,
-    scheduled_bytes: Mutex<u64>,
     records: Vec<Record>,
     next: Mutex<usize>,
 }
@@ -542,17 +539,7 @@ impl Replay {
         {
             return Err(table::Error::InvalidFileSize);
         }
-        // Reserve a distinct slot in the shared rate budget before waiting.
-        // Cancelled or failed operations do not refund their slot.
-        let due = {
-            let mut scheduled = self.scheduled_bytes.lock();
-            *scheduled += length as u64;
-            Duration::from_secs_f64(*scheduled as f64 / READ_BYTES_PER_SECOND as f64)
-        };
-        while !self.stopped()
-            && (self.started.elapsed() < due
-                || tikv_util::sys::memory_usage_reaches_high_water(&mut 0))
-        {
+        while !self.stopped() && tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
             thread::sleep(Duration::from_millis(5));
         }
         if self.stopped() {
