@@ -3,7 +3,7 @@
 
 //! Durable replay scenarios composed with the shared snapshot data oracle.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use api_version::ApiV2;
 use kvengine::ShardMeta;
@@ -20,12 +20,11 @@ use rfstore::store::{
 use crate::{
     error::Result,
     raft_log_backup::{
-        replay::validate_export,
-        restore::replay_backup,
-        source::SegmentDownloader,
-        testing::{NoopReporter, snapshot::SnapshotEnvironment},
+        replay_engine::ReplayEngine, restore::replay_backup, source::SegmentDownloader,
+        testing::snapshot::SnapshotEnvironment,
     },
     region_scan::keyspace_region_range,
+    restore_keyspace::resolve_master_key,
 };
 
 /// The only replay outputs exposed to assertions; the replay engine has closed.
@@ -181,35 +180,38 @@ fn replay_snapshots(
             .into_iter()
             .filter(|region| region.start_key >= start && region.end_key <= end)
             .collect();
-        let downloader = SegmentDownloader::new(env.dfs.clone(), &selected, Arc::new(NoopReporter));
+        let downloader = SegmentDownloader::new(env.dfs.clone(), &selected);
         let blocks = env
             .dfs
             .get_runtime()
             .block_on(downloader.discover(selected.mut_regions(), concurrency))?;
-        let snapshots = selected
-            .regions
-            .iter()
-            .map(|region_meta| validate_export(region_meta).map(|(_, meta)| meta.to_change_set()))
-            .collect::<Result<Vec<_>>>()?;
-        let mut cluster = env.cluster(
-            keyspace,
-            &snapshots,
-            &format!("replay-{concurrency}-{keyspace}"),
-        );
+        let engine = ReplayEngine::open(
+            &env.path.join(format!("replay-{concurrency}-{keyspace}")),
+            env.pd_client.clone(),
+            env.dfs.clone(),
+            env.config.security.clone(),
+            resolve_master_key(&env.dfs, &env.config.security, env.master_key.clone())?,
+        )?;
         let metas = env.dfs.get_runtime().block_on(replay_backup(
             selected,
-            cluster.get_kvengine(),
-            env.dfs.as_ref(),
+            engine.engine(),
             concurrency,
             blocks,
         ))?;
         output.before_flush.extend(metas.iter().cloned());
-        cluster.update_shard_metas_before_flush(metas);
-        cluster.flush_shards(env.flush_timeout)?;
+        let snapshots = engine.flush(metas, env.flush_timeout)?;
+        // Restore initializes only from the durable replay output, including
+        // its final properties and SST layout.
+        let cluster = env.cluster(
+            keyspace,
+            &snapshots,
+            &format!("restore-{concurrency}-{keyspace}"),
+        );
         output.snapshots.extend(
-            snapshots
+            cluster
+                .get_shard_metas_before_flush()
                 .iter()
-                .map(|cs| cluster.get_shard(cs.shard_id).unwrap().meta.to_change_set()),
+                .map(ShardMeta::to_change_set),
         );
     }
     Ok(output)

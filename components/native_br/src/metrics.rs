@@ -70,14 +70,6 @@ lazy_static! {
         exponential_buckets(0.01, 2.0, 16).unwrap()
     )
     .unwrap();
-    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_READ_BYTES: HistogramVec =
-        register_histogram_vec!(
-            "native_br_restore_raft_log_backup_read_bytes",
-            "Encoded metadata-object bytes or compressed data-block bytes returned by archive reads, including repeats",
-            &["kind"],
-            exponential_buckets(256.0, 2.0, 32).unwrap()
-        )
-        .unwrap();
     pub static ref NATIVE_BR_RATE_LIMITER_WAIT_DURATION_SECS: HistogramVec =
         register_histogram_vec!(
             "native_br_rate_limiter_wait_duration_secs",

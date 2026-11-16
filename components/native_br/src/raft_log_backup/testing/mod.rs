@@ -8,10 +8,3 @@ pub mod metadata;
 pub mod range_request;
 pub mod restore;
 pub mod snapshot;
-
-/// Ignores progress reports when a test observes the restored data directly.
-pub struct NoopReporter;
-
-impl crate::restore_keyspace::ReportRestoreStepTrait for NoopReporter {
-    fn report_step(&self, _: crate::restore_keyspace::RestoreStep) {}
-}

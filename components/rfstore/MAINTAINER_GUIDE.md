@@ -1216,9 +1216,9 @@ Recover handler overview.
   synthetic version follows the ingest index; ordering against delayed source
   flushes remains unresolved, as documented at the rewrite call site. Only
   conflicting SSTs undergo rewrite on the DFS runtime. The Region awaits each
-  result before advancing its target layout, releasing the replay worker without
-  holding its thread-local context. The Region future owns cancellation of these
-  tasks; they retain only the engine and rewrite inputs.
+  result before advancing its target layout. Region-owned preprocess and apply
+  contexts remain valid across yields and worker migration. The Region future
+  owns cancellation of DFS tasks; they retain only the engine and I/O inputs.
   This boundary requires careful review: hard-limit switches happen during writes,
   and a flush record can follow later writes in another batch. Replay loads the
   retained SST snapshot first, then passes entries above its data sequence to
@@ -1237,12 +1237,12 @@ Recover handler overview.
   indexes, while sanitized preprocessing tail entries must survive into apply.
   Its scene suppresses asynchronous prepare messages. Final persistence uses
   the shared restore flush. Source Region identity stays in the
-  checkpoint while apply uses synthetic peers. The native BR session owns each
-  replayer exclusively, transferring it to a finite worker job and back.
-  `raft_log_backup::replay::Pool` reuses one scratch `ApplyContext` per worker
-  and joins workers on drop; the session's caller owns admission and completion
-  policy. An empty, session-owned RfEngine satisfies the preprocess context's
-  interface; replay never writes source logs or metadata into it.
+  checkpoint while apply uses synthetic peers. Each Region runs as an actor; its
+  handle keeps the mailbox open, preserving entry and checkpoint order.
+  Each actor advances preprocessing and tail apply from publication coverage;
+  checkpoint requests only observe its current state. The session joins replay
+  workers before releasing its empty scratch RfEngine;
+  replay never writes source logs or metadata into it.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

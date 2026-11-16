@@ -7,24 +7,21 @@ use std::{fs, path::PathBuf, sync::Arc};
 
 use api_version::ApiV2;
 use cloud_encryption::MasterKey;
-use futures::{
-    Stream, StreamExt, TryStreamExt,
-    stream::{FusedStream, FuturesOrdered},
-};
+use futures::Stream;
 use kvengine::{Engine, ShardMeta, dfs::Dfs};
 use pd_client::{PdClient, pd_control::PdControl};
 use rfenginepb::RaftLogBackupMeta;
-use rfstore::store::raft_log_backup::format::ENTRY_TYPE_ORDINARY;
 use tempfile::Builder as TempDirBuilder;
 use tokio::runtime::Runtime;
 
 use super::{
     manifest::load_backup_meta,
     replay::{ReplaySession, validate_export},
+    replay_engine::ReplayEngine,
     source::{BlockRead, SegmentDownloader},
 };
 use crate::{
-    error::{Error, RaftLogBackupError, Result},
+    error::{Error, Result},
     limiter::ThroughputLimiter,
     region_scan::keyspace_region_range,
     restore::RestoreConfig,
@@ -46,9 +43,10 @@ pub struct RestoreContext {
 
 /// Restores one keyspace from a self-contained raft-log backup meta.
 ///
-/// Raft log replay uses the restore cluster's KVEngine. Lock resolution,
-/// final flush, region alignment, snapshot delivery, and file retention are
-/// shared with normal native BR restoration.
+/// Raft log replay produces durable snapshots in a separate engine. Restore
+/// initializes from those snapshots after the replay engine has closed; lock
+/// resolution, region alignment, snapshot delivery, and file retention use the
+/// normal native BR pipeline.
 pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
@@ -98,16 +96,28 @@ pub fn restore_keyspace(
     let source_cluster_id = backup_meta.cluster_id;
     let master_key =
         resolve_master_key(&context.dfs, &context.config.security, context.master_key)?;
-    let downloader = SegmentDownloader::new(context.dfs.clone(), &backup_meta, reporter.clone());
+    let downloader = SegmentDownloader::new(context.dfs.clone(), &backup_meta);
     let blocks = runtime.block_on(downloader.discover(
         backup_meta.mut_regions(),
         context.config.raft_log_backup_prefetch,
     ))?;
-    let snapshots = backup_meta
-        .regions
-        .iter()
-        .map(|region_meta| validate_export(region_meta).map(|(_, meta)| meta.to_change_set()))
-        .collect::<Result<Vec<_>>>()?;
+    reporter.report_step(RestoreStep::ReplayRaftLogBackup);
+    let snapshots = {
+        let engine = ReplayEngine::open(
+            &working_path.join("replay"),
+            context.pd_client.clone(),
+            context.dfs.clone(),
+            context.config.security.clone(),
+            master_key.clone(),
+        )?;
+        let metas = context.dfs.get_runtime().block_on(replay_backup(
+            backup_meta,
+            engine.engine(),
+            context.config.raft_log_backup_prefetch,
+            blocks,
+        ))?;
+        engine.flush(metas, context.config.timeout_wait_flush.0)?
+    };
     reporter.report_step(RestoreStep::ExtractBackupShards);
     let mut cluster = BackupCluster::of_snapshots(
         source_cluster_id,
@@ -123,16 +133,6 @@ pub fn restore_keyspace(
         Some(master_key),
     )?;
 
-    reporter.report_step(RestoreStep::ReplayRaftLogBackup);
-    let metas = context.dfs.get_runtime().block_on(replay_backup(
-        backup_meta,
-        cluster.get_kvengine(),
-        context.dfs.as_ref(),
-        context.config.raft_log_backup_prefetch,
-        blocks,
-    ))?;
-    cluster.update_shard_metas_before_flush(metas);
-
     resolve_flush_and_restore_cluster(
         &mut cluster,
         context.config,
@@ -145,115 +145,28 @@ pub fn restore_keyspace(
     )
 }
 
-/// Replays selected Regions in the restore engine and returns their current
-/// metadata. The caller retains the engine's memtables until the common final
-/// flush. Coverage is checked against consumed indexes rather than flushes.
+/// Replays selected Regions and returns their current metadata. The caller
+/// must flush the engine's tail memtables before using the snapshots to create
+/// a restore cluster. Coverage is checked against consumed indexes.
 pub(super) async fn replay_backup(
     mut backup_meta: RaftLogBackupMeta,
     engine: Engine,
-    dfs: &dyn Dfs,
     file_concurrency: usize,
     blocks: impl Stream<Item = Result<BlockRead>>,
 ) -> Result<Vec<ShardMeta>> {
-    let mut session = ReplaySession::new(
+    let worker_threads = recovery_concurrency().min(backup_meta.regions.len().max(1));
+    ReplaySession::new(
         engine,
-        recovery_concurrency().min(backup_meta.regions.len().max(1)),
-    )?;
-    session.load(backup_meta.take_regions().into_vec())?;
-    session.next_completed().await?;
-    let preprocess_start = tikv_util::time::Instant::now();
-    let mut ordinary = Vec::new();
-    let preprocess = blocks.try_filter_map(|block| {
-        let selected = if block.entry_type() == ENTRY_TYPE_ORDINARY {
-            ordinary.push(block);
-            None
-        } else {
-            Some(block)
-        };
-        futures::future::ready(Ok(selected))
-    });
-    drive_replay(
-        preprocess,
-        dfs,
-        &mut session,
+        backup_meta.take_regions().into_vec(),
+        worker_threads,
         file_concurrency,
-        ReplaySession::submit_preprocess,
     )
-    .await?;
-    tikv_util::info!("raft-log backup preprocessing finished";
-        "duration_seconds" => preprocess_start.saturating_elapsed_secs(),
-        "deferred_blocks" => ordinary.len());
-    let snapshot_start = tikv_util::time::Instant::now();
-    session.begin_tail().await?;
-    tikv_util::info!("raft-log backup tail snapshots loaded";
-        "duration_seconds" => snapshot_start.saturating_elapsed_secs());
-    let tail_start = tikv_util::time::Instant::now();
-    let tail = super::source::order_tail_blocks(
-        ordinary,
-        session
-            .regions()
-            .map(|progress| (progress.region_meta.region_id, progress.consumed_index))
-            .collect(),
-    );
-    drive_replay(
-        tail,
-        dfs,
-        &mut session,
-        file_concurrency,
-        ReplaySession::submit_tail,
-    )
-    .await?;
-    session.finish_tail().await?;
-    tikv_util::info!("raft-log backup tail replay finished";
-        "duration_seconds" => tail_start.saturating_elapsed_secs());
-    session
-        .regions()
-        .map(|progress| {
-            let state = progress.region_meta.get_state();
-            if progress.consumed_index < state.exported_index {
-                return Err(RaftLogBackupError::IncompleteBackup(format!(
-                    "Region {} is incomplete: consumed index {}, exported index {}",
-                    progress.region_meta.region_id, progress.consumed_index, state.exported_index,
-                ))
-                .into());
-            }
-            validate_export(&progress.region_meta).map(|(_, meta)| meta)
-        })
-        .collect()
-}
-
-// This full-restore adapter owns admission and EOF policy. Other hosts can
-// submit batches and collect completions alongside their own work.
-async fn drive_replay(
-    blocks: impl Stream<Item = Result<BlockRead>>,
-    dfs: &dyn Dfs,
-    session: &mut ReplaySession,
-    file_concurrency: usize,
-    submit: fn(&mut ReplaySession, super::source::ReplayBatch) -> Result<super::replay::BatchId>,
-) -> Result<()> {
-    let capacity = file_concurrency.max(1);
-    let blocks = blocks.fuse();
-    futures::pin_mut!(blocks);
-    let mut downloads = FuturesOrdered::new();
-    loop {
-        let pending = session.pending_batches();
-        if blocks.is_terminated() && downloads.is_empty() && pending == 0 {
-            return Ok(());
-        }
-        tokio::select! {
-            biased;
-            completed = session.next_completed(), if pending > 0 => { completed?; }
-            Some(downloaded) = downloads.next(), if !downloads.is_empty() => {
-                submit(session, downloaded?)?;
-            }
-            block = blocks.try_next(),
-                if !blocks.is_terminated() && downloads.len() + pending < capacity => {
-                if let Some(block) = block? {
-                    downloads.push_back(block.download(dfs));
-                }
-            }
-        }
-    }
+    .await?
+    .replay(blocks)
+    .await?
+    .into_iter()
+    .map(|progress| validate_export(&progress.region_meta).map(|(_, meta)| meta))
+    .collect()
 }
 
 /// Resolves the replay pool limit from RECOVERY_CONCURRENCY or CPU count.

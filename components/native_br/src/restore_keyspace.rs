@@ -252,13 +252,6 @@ pub enum RestoreStep {
 pub trait ReportRestoreStepTrait: Send + Sync {
     fn report_step(&self, step: RestoreStep);
 
-    /// Initializes raft-log backup replay progress before reading any
-    /// segments.
-    fn start_replay_segment_metas(&self, _total: u64) {}
-
-    /// Records one segment when its last trace reference is released.
-    fn finish_replay_segment_meta(&self) {}
-
     fn report_pending_restore_data_size(&self, _data_size: i64) {}
 }
 
@@ -4142,26 +4135,6 @@ impl BackupCluster {
             shards.push(backup_shard.meta.clone());
         }
         shards
-    }
-
-    /// Installs metadata produced by direct replay in this cluster's engine.
-    /// Tail memtables are flushed by the normal restore pipeline after lock
-    /// resolution. Replay workers must have stopped before this call.
-    pub fn update_shard_metas_before_flush(&mut self, metas: impl IntoIterator<Item = ShardMeta>) {
-        let engine = self.kv_engine.as_ref().unwrap();
-        let mut guard = self.meta_applier.as_ref().unwrap().shards.wl();
-        let shards = guard.as_mut().unwrap();
-        for mut meta in metas {
-            let id = meta.id;
-            let engine_shard = engine.get_shard(id).unwrap();
-            meta.engine_id = engine.get_engine_id();
-            meta.max_ts = meta.max_ts.max(engine_shard.get_max_ts());
-            if meta.max_ts >= self.truncate_ts {
-                self.shards_need_truncate.insert(id);
-            }
-            shards.get_mut(&id).unwrap().meta = meta;
-            self.shards_need_flush.insert(id);
-        }
     }
 
     pub fn get_kvengine(&self) -> kvengine::Engine {

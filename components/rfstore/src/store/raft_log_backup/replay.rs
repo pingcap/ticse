@@ -1,7 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     convert::TryFrom,
     future::Future,
@@ -47,10 +46,6 @@ use crate::store::{
     rlog,
 };
 
-thread_local! {
-    static REPLAY_CONTEXT: RefCell<Option<ReplayContext>> = const { RefCell::new(None) };
-}
-
 struct ReplayContext {
     apply: ApplyContext,
     raft: rfengine::RfEngine,
@@ -93,6 +88,7 @@ impl RaftLogBuffer {
 /// expected index fails as a hole. Every selected index is consumed even when
 /// it has no logical KV mutation.
 pub struct Replayer {
+    context: ReplayContext,
     region: Applier,
     source_region: metapb::Region,
     tail: RaftLogBuffer,
@@ -101,8 +97,9 @@ pub struct Replayer {
 impl Replayer {
     /// Creates a direct replayer for a shard that has already loaded its
     /// raft-log backup initial_snapshot.
-    pub fn new(
+    pub async fn new(
         engine: &Engine,
+        raft: rfengine::RfEngine,
         mut region: metapb::Region,
         shard: Arc<Shard>,
         meta: ShardMeta,
@@ -139,6 +136,11 @@ impl Replayer {
         peer.set_store_id(store_id);
         region.set_peers(vec![peer].into());
         Ok(Self {
+            context: ReplayContext {
+                apply: ApplyContext::new(engine.clone(), None, None, None),
+                raft,
+                cfg: Config::default(),
+            },
             region: Applier {
                 shard,
                 // ShardMeta::clone shares mutable properties. Source cleanup
@@ -206,8 +208,12 @@ impl Replayer {
             }
             self.region.stats.record_entry(&entry);
             tikv_util::set_current_region(self.region_id());
-            with_replay_context(|ctx| self.region.preprocess_entry(ctx, &mut entry))?;
-            self.region.prepare_ingest().await?;
+            self.region
+                .preprocess_entry(&mut self.context, &mut entry)
+                .await?;
+            self.region
+                .prepare_ingest(&self.context.apply.engine)
+                .await?;
             self.tail.push(entry);
         }
         let end = last_index.min(self.region.sequence.exported_index);
@@ -218,7 +224,7 @@ impl Replayer {
 
     /// Loads the preprocessed SST layout and exposes the first required tail
     /// index. Call only after all preprocessing publications have completed.
-    pub fn begin_tail(&mut self) -> kvengine::Result<()> {
+    pub async fn begin_tail(&mut self) -> kvengine::Result<()> {
         if !self.region.sequence.is_complete() {
             return Err(kvengine::Error::ErrOpen(format!(
                 "incomplete preprocessing for Region {} at {}",
@@ -229,75 +235,71 @@ impl Replayer {
         if self.region.stats.completed {
             return Ok(());
         }
-        with_replay_context(|ctx| {
-            // Flush records can follow a source memtable switch and later writes.
-            // Replay starts above the final persisted layout, not at the flush record.
-            self.region.sequence.consumed_index = self.region.meta.data_sequence;
-            self.region.load_snapshot(&ctx.apply)?;
-            if self.region.sequence.is_complete() {
-                self.region.final_term = self
-                    .region
-                    .shard
-                    .get_property(TERM_KEY)
-                    .unwrap()
-                    .get_u64_le();
-                self.region.finalize(&mut ctx.apply)?;
-            }
-            Ok(())
-        })
+        // Flush records can follow a source memtable switch and later writes.
+        // Replay starts above the final persisted layout, not at the flush record.
+        self.region.sequence.consumed_index = self.region.meta.data_sequence;
+        self.region.load_snapshot(&mut self.context.apply).await?;
+        if self.region.sequence.is_complete() {
+            self.region.final_term = self
+                .region
+                .shard
+                .get_property(TERM_KEY)
+                .unwrap()
+                .get_u64_le();
+            self.region.finalize(&mut self.context.apply).await?;
+        }
+        Ok(())
     }
 
     /// Merges ordinary entries with the retained, sanitized preprocessing tail.
     /// Each resulting Raft index is checked before normal apply.
-    pub fn replay_tail_block(&mut self, entries: Vec<eraftpb::Entry>) -> kvengine::Result<()> {
+    pub async fn replay_tail_block(
+        &mut self,
+        entries: Vec<eraftpb::Entry>,
+    ) -> kvengine::Result<()> {
         if self.region.sequence.is_complete() {
             return Ok(());
         }
         tikv_util::set_current_region(self.region_id());
-        with_replay_context(|ctx| {
-            let mut merged = VecDeque::with_capacity(entries.len());
-            for entry in entries {
-                if entry.index > self.consumed_index()
-                    && entry.index <= self.region.sequence.exported_index
-                {
-                    self.region.stats.record_entry(&entry);
-                }
-                while self
-                    .tail
-                    .entries
-                    .front()
-                    .is_some_and(|pending| pending.index <= entry.index)
-                {
-                    merged.push_back(self.tail.entries.pop_front().unwrap());
-                }
-                merged.push_back(entry);
+        let mut merged = VecDeque::with_capacity(entries.len());
+        for entry in entries {
+            if entry.index > self.consumed_index()
+                && entry.index <= self.region.sequence.exported_index
+            {
+                self.region.stats.record_entry(&entry);
             }
-            self.apply_tail_batch(ctx, merged)
-        })
+            while self
+                .tail
+                .entries
+                .front()
+                .is_some_and(|pending| pending.index <= entry.index)
+            {
+                merged.push_back(self.tail.entries.pop_front().unwrap());
+            }
+            merged.push_back(entry);
+        }
+        self.apply_tail_batch(merged).await
     }
 
     /// Applies any remaining preprocessing entries and verifies final coverage.
-    pub fn finish_tail(&mut self) -> kvengine::Result<()> {
+    pub async fn finish_tail(&mut self) -> kvengine::Result<()> {
         if self.region.sequence.is_complete() {
             return Ok(());
         }
-        with_replay_context(|ctx| {
-            let tail = self.tail.take();
-            self.apply_tail_batch(ctx, tail)?;
-            if !self.region.sequence.is_complete() {
-                return Err(kvengine::Error::ErrOpen(format!(
-                    "incomplete tail for Region {} at {}",
-                    self.region_id(),
-                    self.consumed_index(),
-                )));
-            }
-            Ok(())
-        })
+        let tail = self.tail.take();
+        self.apply_tail_batch(tail).await?;
+        if !self.region.sequence.is_complete() {
+            return Err(kvengine::Error::ErrOpen(format!(
+                "incomplete tail for Region {} at {}",
+                self.region_id(),
+                self.consumed_index(),
+            )));
+        }
+        Ok(())
     }
 
-    fn apply_tail_batch(
+    async fn apply_tail_batch(
         &mut self,
-        ctx: &mut ReplayContext,
         mut entries: VecDeque<eraftpb::Entry>,
     ) -> kvengine::Result<()> {
         // Replicas may publish overlapping committed ranges. Drop only their
@@ -319,9 +321,11 @@ impl Replayer {
             self.region.sequence.consumed_index = entry.index;
             self.region.final_term = entry.term;
         }
-        self.region.replay_tail(&mut ctx.apply, entries)?;
+        self.region
+            .replay_tail(&mut self.context.apply, entries)
+            .await?;
         if self.region.sequence.is_complete() {
-            self.region.finalize(&mut ctx.apply)?;
+            self.region.finalize(&mut self.context.apply).await?;
         }
         Ok(())
     }
@@ -345,7 +349,10 @@ impl Replayer {
 
 // Replay owns the CF selection policy. The engine only receives the resulting
 // synchronous predicate, after every required footer read has succeeded.
-fn lock_table_filter(engine: &Engine, meta: &ShardMeta) -> kvengine::Result<LoadTableFilterFn> {
+async fn lock_table_filter(
+    engine: &Engine,
+    meta: &ShardMeta,
+) -> kvengine::Result<LoadTableFilterFn> {
     let known: HashMap<_, _> = engine
         .get_shard(meta.id)
         .into_iter()
@@ -355,126 +362,99 @@ fn lock_table_filter(engine: &Engine, meta: &ShardMeta) -> kvengine::Result<Load
     let files = meta
         .all_files()
         .iter()
-        .filter(|(_, file)| file.file_type == FileType::Sst && file.level == 0);
-    let lock_files: HashSet<_> = engine.fs.get_runtime().block_on(
-        stream::iter(files)
-            .map(|(&id, file)| {
-                let known = &known;
-                async move {
-                    if let Some(&has_locks) = known.get(&id) {
-                        return Ok::<_, kvengine::Error>(has_locks.then_some(id));
+        .filter_map(|(&id, file)| {
+            (file.file_type == FileType::Sst && file.level == 0)
+                .then_some((id, file.l0_size as u64))
+        })
+        .collect::<Vec<_>>();
+    let (region_id, region_ver) = (meta.id, meta.ver);
+    let runtime = engine.fs.get_runtime().handle().clone();
+    let engine = engine.clone();
+    let mut probes = tokio::task::JoinSet::new();
+    probes.spawn_on(
+        tikv_util::init_task_local(async move {
+            tikv_util::set_current_region(region_id);
+            let lock_files: HashSet<_> = stream::iter(files)
+                .map(|(id, size)| {
+                    let known = &known;
+                    let engine = &engine;
+                    async move {
+                        if let Some(&has_locks) = known.get(&id) {
+                            return Ok::<_, kvengine::Error>(has_locks.then_some(id));
+                        }
+                        // A malformed archive size must fail before subtracting the footer.
+                        let start = size
+                            .checked_sub(L0Table::cf_footer_size() as u64)
+                            .ok_or(kvengine::table::Error::InvalidFileSize)?;
+                        let suffix =
+                            match engine.read_local_file(id, FileType::Sst, start, Some(size), false) {
+                                Ok(suffix) => suffix,
+                                Err(_) => {
+                                    engine
+                                        .fs
+                                        .read_file(
+                                            id,
+                                            DfsOptions::default()
+                                                .with_type(FileType::Sst)
+                                                .with_shard(region_id, region_ver)
+                                                .with_start_off(start)
+                                                .with_end_off(size),
+                                        )
+                                        .await?
+                                }
+                            };
+                        Ok(L0Table::has_lock_cf_from_footer(size, &suffix)?.then_some(id))
                     }
-                    let size = file.l0_size as u64;
-                    // A malformed archive size must fail before subtracting the footer.
-                    let start = size
-                        .checked_sub(L0Table::cf_footer_size() as u64)
-                        .ok_or(kvengine::table::Error::InvalidFileSize)?;
-                    let suffix =
-                        match engine.read_local_file(id, FileType::Sst, start, Some(size), false) {
-                            Ok(suffix) => suffix,
-                            Err(_) => {
-                                engine
-                                    .fs
-                                    .read_file(
-                                        id,
-                                        DfsOptions::default()
-                                            .with_type(FileType::Sst)
-                                            .with_shard(meta.id, meta.ver)
-                                            .with_start_off(start)
-                                            .with_end_off(size),
-                                    )
-                                    .await?
-                            }
-                        };
-                    Ok(L0Table::has_lock_cf_from_footer(size, &suffix)?.then_some(id))
+                })
+                // Bound concurrent footer reads within each Region.
+                .buffer_unordered(engine.opts.dfs_load_concurrency_per_request.max(1))
+                .try_filter_map(|id| futures::future::ready(Ok(id)))
+                .try_collect().await?;
+            let filter: LoadTableFilterFn = Arc::new(move |_, file_id, table| {
+                if table.file_type == FileType::Sst && table.level == 0 {
+                    lock_files.contains(&file_id)
+                } else {
+                    table.has_locks()
                 }
-            })
-            // Bound probes per Region; the replay pool bounds active Regions.
-            .buffer_unordered(engine.opts.dfs_load_concurrency_per_request.max(1))
-            .try_filter_map(|id| futures::future::ready(Ok(id)))
-            .try_collect(),
-    )?;
-    Ok(Arc::new(move |_, file_id, table| {
-        if table.file_type == FileType::Sst && table.level == 0 {
-            lock_files.contains(&file_id)
-        } else {
-            table.has_locks()
-        }
-    }))
+            });
+            Ok(filter)
+        }),
+        &runtime,
+    );
+    probes
+        .join_next()
+        .await
+        .unwrap()
+        .map_err(|err| kvengine::Error::Other(Box::new(err)))?
 }
 
-fn with_replay_context<T>(f: impl FnOnce(&mut ReplayContext) -> T) -> T {
-    REPLAY_CONTEXT.with_borrow_mut(|ctx| {
-        f(ctx
-            .as_mut()
-            .expect("raft-log backup replay task must run on its replay pool"))
-    })
-}
-
-fn init_replay_context(engine: Engine, raft: rfengine::RfEngine) {
-    REPLAY_CONTEXT.with_borrow_mut(|ctx| {
-        assert!(
-            ctx.is_none(),
-            "raft-log backup replay context already initialized"
-        );
-        *ctx = Some(ReplayContext {
-            apply: ApplyContext::new(engine, None, None, None),
-            raft,
-            cfg: Config::default(),
-        });
-    });
-}
-
-fn destroy_replay_context() {
-    REPLAY_CONTEXT.with_borrow_mut(|ctx| {
-        assert!(
-            ctx.take().is_some(),
-            "raft-log backup replay context is not initialized"
-        );
-    });
-}
-
-/// Owns workers initialized with the replay engine's apply context. Dropping
-/// the pool cancels queued work and joins workers before replay resources drop.
+/// Runs Region actors on dedicated replay workers. Dropping the pool cancels
+/// pending tasks and joins workers before replay resources are released.
 pub struct Pool {
     pool: FuturePool,
 }
 
 impl Pool {
-    /// Creates the workers used for snapshot loading, decoding, and replay.
-    /// `raft` is an empty scratch engine required by preprocessing; this pool
-    /// never applies or persists metadata or Raft entries to it.
-    pub fn new(engine: Engine, raft: rfengine::RfEngine, concurrency: usize) -> Self {
+    /// Creates the runtime used by Region actors for loading and replay.
+    pub fn new(concurrency: usize) -> Self {
         let concurrency = concurrency.max(1);
-        let pool = YatpPoolBuilder::new(DefaultTicker)
-            .name_prefix("raft-log-backup-replay")
-            .stack_size(10 << 20)
-            .thread_count(1, concurrency, concurrency)
-            .after_start(move || init_replay_context(engine.clone(), raft.clone()))
-            .before_stop(destroy_replay_context)
-            .build_future_pool();
-        Self { pool }
+        Self {
+            pool: YatpPoolBuilder::new(DefaultTicker)
+                .name_prefix("raft-log-backup-replay")
+                .stack_size(10 << 20)
+                .thread_count(1, concurrency, concurrency)
+                .build_future_pool(),
+        }
     }
 
-    /// Submits finite work and returns its result. Dropping the result future
-    /// leaves the work owned by this pool until it completes or the pool drops.
-    pub fn spawn<F>(
-        &self,
-        work: F,
-    ) -> kvengine::Result<impl Future<Output = kvengine::Result<F::Output>> + Send + use<F>>
+    /// Starts an actor immediately; its mailbox determines when it exits.
+    pub fn spawn<F>(&self, work: F) -> kvengine::Result<()>
     where
-        F: Future + Send + 'static,
-        F::Output: Send,
+        F: Future<Output = ()> + Send + 'static,
     {
-        let handle = self
-            .pool
-            .spawn_handle(work)
-            .map_err(|err| kvengine::Error::Other(Box::new(err)))?;
-        Ok(async move {
-            handle
-                .await
-                .map_err(|err| kvengine::Error::Other(Box::new(err)))
-        })
+        self.pool
+            .spawn(work)
+            .map_err(|err| kvengine::Error::Other(Box::new(err)))
     }
 }
 
@@ -561,7 +541,7 @@ struct Applier {
 }
 
 impl Applier {
-    fn preprocess_entry(
+    async fn preprocess_entry(
         &mut self,
         ctx: &mut ReplayContext,
         entry: &mut eraftpb::Entry,
@@ -605,7 +585,7 @@ impl Applier {
             .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))
     }
 
-    async fn prepare_ingest(&mut self) -> kvengine::Result<()> {
+    async fn prepare_ingest(&mut self, engine: &Engine) -> kvengine::Result<()> {
         let Some(mut cs) = self.pending_ingest.take() else {
             return Ok(());
         };
@@ -627,20 +607,19 @@ impl Applier {
                 files.mut_table_creates().push(table);
                 continue;
             }
-            let engine = with_replay_context(|ctx| ctx.apply.engine.clone());
             files
                 .mut_l0_creates()
-                .push(rewrite_ingest_as_l0(engine, table, snap_version, opts).await?);
+                .push(rewrite_ingest_as_l0(engine.clone(), table, snap_version, opts).await?);
         }
         tikv_util::set_current_region(self.shard.id);
         self.meta.apply_change_set(&cs);
         Ok(())
     }
 
-    fn load_snapshot(&mut self, ctx: &ApplyContext) -> kvengine::Result<()> {
+    async fn load_snapshot(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
         let change_set = self.meta.to_change_set();
         let table_filter: LoadTableFilterFn = if ctx.engine.opts.for_restore {
-            lock_table_filter(&ctx.engine, &self.meta)?
+            lock_table_filter(&ctx.engine, &self.meta).await?
         } else {
             Arc::new(|_, _, table| table.has_locks())
         };
@@ -668,7 +647,7 @@ impl Applier {
         Ok(())
     }
 
-    fn replay_tail(
+    async fn replay_tail(
         &mut self,
         ctx: &mut ApplyContext,
         entries: VecDeque<eraftpb::Entry>,
@@ -684,7 +663,7 @@ impl Applier {
             if let Some(txn_file_ref) = txn_file_ref {
                 // Apply preceding property changes before resolving this file's
                 // encryption state. Keep recovery's Result-based preparation.
-                self.apply_entries(ctx, std::mem::take(&mut batch))?;
+                self.apply_entries(ctx, std::mem::take(&mut batch)).await?;
                 prepare_txn_file_ref(
                     &ctx.engine,
                     &txn_file_ref,
@@ -693,10 +672,10 @@ impl Applier {
             }
             batch.push(entry);
         }
-        self.apply_entries(ctx, batch)
+        self.apply_entries(ctx, batch).await
     }
 
-    fn apply_entries(
+    async fn apply_entries(
         &mut self,
         ctx: &mut ApplyContext,
         entries: Vec<eraftpb::Entry>,
@@ -726,7 +705,7 @@ impl Applier {
         Ok(())
     }
 
-    fn finalize(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
+    async fn finalize(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
         let index = self.sequence.consumed_index;
         let mut write_batch = ctx.get_engine_wb(self.shard.id);
         write_batch.set_sequence(index);
@@ -856,14 +835,6 @@ mod tests {
     use kvengine::test_engine;
 
     use super::*;
-    use crate::store::{
-        peer_storage::decode_snap_data,
-        raft_log_backup::{
-            format::tests::entry,
-            testing::{history::History, worker::open_raft},
-        },
-    };
-
     fn lock_filter_snapshot(cfs: &[usize], split: bool) -> (kvenginepb::ChangeSet, bytes::Bytes) {
         use kvengine::table::{
             ChecksumType, InnerKey, NO_COMPRESSION, Value,
@@ -918,7 +889,7 @@ mod tests {
             .get_runtime()
             .block_on(engine.fs.create(41, bytes, DfsOptions::default()))
             .unwrap();
-        let filter = lock_table_filter(&engine, &meta).unwrap();
+        let filter = futures::executor::block_on(lock_table_filter(&engine, &meta)).unwrap();
         assert_eq!(
             filter(meta.id, 41, &meta.all_files()[&41]),
             cfs.contains(&kvengine::LOCK_CF)
@@ -968,7 +939,7 @@ mod tests {
             .unwrap();
         std::fs::remove_file(engine.opts.local_dirs[0].join(kvengine::new_sst_filename(41)))
             .unwrap();
-        let filter = lock_table_filter(&engine, &meta).unwrap();
+        let filter = futures::executor::block_on(lock_table_filter(&engine, &meta)).unwrap();
         assert_eq!(
             filter(meta.id, 41, &meta.all_files()[&41]),
             cfs.contains(&kvengine::LOCK_CF)
@@ -986,7 +957,7 @@ mod tests {
             bytes,
         )
         .unwrap();
-        let filter = lock_table_filter(&engine, &meta).unwrap();
+        let filter = futures::executor::block_on(lock_table_filter(&engine, &meta)).unwrap();
         assert!(filter(meta.id, 41, &meta.all_files()[&41]));
     }
 
@@ -995,7 +966,7 @@ mod tests {
         let (engine, _) = test_engine::new_test_engine();
         let (snapshot, bytes) = lock_filter_snapshot(&[kvengine::LOCK_CF], false);
         let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
-        lock_table_filter(&engine, &meta)
+        futures::executor::block_on(lock_table_filter(&engine, &meta))
             .err()
             .expect("missing file must fail");
         let mut corrupt = bytes.to_vec();
@@ -1006,178 +977,8 @@ mod tests {
             .get_runtime()
             .block_on(engine.fs.create(41, corrupt.into(), DfsOptions::default()))
             .unwrap();
-        lock_table_filter(&engine, &meta)
+        futures::executor::block_on(lock_table_filter(&engine, &meta))
             .err()
             .expect("corrupt footer must fail");
-    }
-
-    #[rstest::rstest]
-    #[case::fits_target_without_reading_sst(false, false)]
-    #[case::rewrite_existing_sst(true, true)]
-    #[case::rewrite_missing_sst(true, false)]
-    fn test_preprocess_ingest_releases_worker(#[case] rewrite: bool, #[case] source_exists: bool) {
-        use std::{sync::mpsc, time::Duration};
-
-        use futures::FutureExt;
-
-        let (engine, mut replayer, _) = replay_fixture(2);
-        let (snapshot, bytes) = lock_filter_snapshot(&[kvengine::WRITE_CF], true);
-        let file = &snapshot.get_snapshot().get_l0_creates()[0];
-        let table = kvenginepb::TableCreate {
-            id: file.id,
-            cf: kvengine::WRITE_CF as i32,
-            level: 2,
-            smallest: file.smallest.clone(),
-            biggest: file.biggest.clone(),
-            ..Default::default()
-        };
-        if source_exists {
-            engine
-                .fs
-                .get_runtime()
-                .block_on(engine.fs.create(table.id, bytes, DfsOptions::default()))
-                .unwrap();
-        }
-        if rewrite {
-            // Retained compaction inputs can overlap a source-accepted ingest.
-            let retained = kvenginepb::TableCreate {
-                id: 42,
-                level: 1,
-                ..table.clone()
-            };
-            replayer
-                .region
-                .meta
-                .add_file(42, kvengine::FileMeta::from_table(&retained));
-        }
-        let mut ingest = kvengine::new_change_set(1, 1);
-        ingest.mut_ingest_files().mut_table_creates().push(table);
-        let (_, entries) = History::new(&crate::store::initial_region(1, 1, 1), 2, 3)
-            .change_set(&ingest)
-            .into_entries();
-        let raft_dir = tempfile::tempdir().unwrap();
-        init_replay_context(engine.engine.clone(), open_raft(raft_dir.path()));
-        tikv_util::defer!(destroy_replay_context());
-
-        // Hold the single DFS worker until after preprocessing has yielded.
-        // Dropping the sender also releases it if an assertion panics.
-        let (release, wait) = mpsc::channel::<()>();
-        let (started, ready) = mpsc::channel();
-        let blocker = engine.fs.get_runtime().spawn(async move {
-            started.send(()).unwrap();
-            let _ = wait.recv();
-        });
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        let mut preprocessing = Box::pin(replayer.preprocess_block(entries, 1, 2));
-        let first_poll = preprocessing.as_mut().now_or_never();
-        assert_eq!(first_poll.is_none(), rewrite);
-        // The thread-local borrow must end before waiting for background I/O.
-        with_replay_context(|_| {});
-        drop(release);
-        let result = first_poll.unwrap_or_else(|| futures::executor::block_on(preprocessing));
-        futures::executor::block_on(blocker).unwrap();
-        if rewrite && !source_exists {
-            assert!(matches!(
-                result.unwrap_err(),
-                kvengine::Error::DfsError(kvengine::dfs::Error::NotExists(41))
-            ));
-            assert_eq!(replayer.region.meta.all_files().len(), 1);
-            return;
-        }
-        result.unwrap();
-        let files = replayer.region.meta.all_files();
-        if !rewrite {
-            assert_eq!(files[&41].level, 2);
-            return;
-        }
-        assert!(!files.contains_key(&41));
-        let rewritten = files.iter().find(|(_, file)| file.level == 0).unwrap();
-        assert_ne!(*rewritten.0, 41);
-    }
-
-    #[test]
-    fn test_replay_applies_tail_and_records_final_term() {
-        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
-
-        let committed = new_test_lock(b"committed", 20, b"committed value");
-        let pending = new_test_lock(b"pending", 40, b"pending value");
-        // Historical topology entries retain their positions without changing the
-        // Region.
-        let mut rollback = kvproto::raft_cmdpb::RaftCmdRequest::default();
-        rollback.mut_header().mut_region_epoch().version = 1;
-        rollback
-            .mut_admin_request()
-            .set_cmd_type(kvproto::raft_cmdpb::AdminCmdType::RollbackMerge);
-        rollback.mut_admin_request().mut_rollback_merge().commit = 1;
-        let mut topology = entry(6, 4, b"");
-        topology.context = crate::store::peer::ProposalContext::PRE_PROCESS
-            .to_vec()
-            .into();
-        topology.data = rollback.write_to_bytes().unwrap().into();
-        let (_, mut history) = History::new(&crate::store::initial_region(1, 1, 1), 1, 3)
-            .put(b"k", b"old value", 1..11)
-            .lock(&committed)
-            .commit(b"committed", 30)
-            .put(b"k", b"new value", 4..14)
-            .lock(&pending)
-            .into_entries();
-        history.push(topology);
-        let mut expected = SnapshotTestData::default();
-        expected.put(b"k", 11, b"old value");
-        expected.put(b"k", 14, b"new value");
-        expected.put(b"committed", 30, b"committed value");
-        expected.lock(b"pending", &pending.to_bytes());
-
-        let (engine, mut replayer, shard) = replay_fixture(6);
-        let raft_dir = tempfile::tempdir().unwrap();
-        init_replay_context(engine.engine.clone(), open_raft(raft_dir.path()));
-        tikv_util::defer!(destroy_replay_context());
-        let (preprocess, ordinary) = history.into_iter().partition(needs_preprocess);
-        futures::executor::block_on(replayer.preprocess_block(preprocess, 1, 6)).unwrap();
-        replayer.begin_tail().unwrap();
-        replayer.replay_tail_block(ordinary).unwrap();
-        replayer.finish_tail().unwrap();
-        assert_eq!(replayer.consumed_index(), 6);
-        let snapshot = replayer.snapshot();
-        let (_, metadata) = decode_snap_data(snapshot.get_snapshot_data()).unwrap();
-        let meta = ShardMeta::new(engine.get_engine_id(), &metadata);
-        assert_eq!(meta.get_property(TERM_KEY).unwrap().get_u64_le(), 4);
-        expected.verify(&engine, &[shard.id]);
-    }
-
-    #[test]
-    fn test_tail_rejects_index_repeated_across_classes() {
-        let (engine, mut replayer, _) = replay_fixture(1);
-        let raft_dir = tempfile::tempdir().unwrap();
-        init_replay_context(engine.engine.clone(), open_raft(raft_dir.path()));
-        tikv_util::defer!(destroy_replay_context());
-        let mut metadata = entry(1, 3, b"");
-        metadata.entry_type = eraftpb::EntryType::EntryConfChange;
-        futures::executor::block_on(replayer.preprocess_block(vec![metadata], 1, 1)).unwrap();
-        replayer.begin_tail().unwrap();
-        let error = replayer
-            .replay_tail_block(vec![entry(1, 3, b"")])
-            .unwrap_err();
-        assert!(error.to_string().contains("duplicate tail entry"));
-    }
-
-    fn replay_fixture(exported_index: u64) -> (test_engine::TestEngine, Replayer, Arc<Shard>) {
-        let (test_engine, _) = test_engine::new_test_engine();
-        let engine = test_engine.engine.clone();
-        let shard = engine.get_shard(1).unwrap();
-        engine.set_shard_active(shard.id, false);
-        shard.set_property(TERM_KEY, &1_u64.to_le_bytes());
-
-        let mut region = metapb::Region::default();
-        region.set_id(shard.id);
-        region.mut_region_epoch().set_version(shard.ver);
-        let mut peer = metapb::Peer::default();
-        peer.set_id(1);
-        peer.set_store_id(engine.get_engine_id());
-        region.set_peers(vec![peer].into());
-        let mut meta = ShardMeta::new(engine.get_engine_id(), &test_engine::new_initial_cs(false));
-        meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
-        let replayer = Replayer::new(&engine, region, shard.clone(), meta, exported_index).unwrap();
-        (test_engine, replayer, shard)
     }
 }

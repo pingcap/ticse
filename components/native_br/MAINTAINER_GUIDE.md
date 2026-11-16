@@ -542,12 +542,14 @@ pipeline. Architectural requirements for the replay/restore boundary:
   keyspace restore operation, while replay operates on individual Region epochs.
 - Replay exchanges `RegionMeta` checkpoint states, preserving source identities
   and captured targets. Keep this representation for future serialization.
-  `ReplaySession` starts empty; callers submit snapshot loads
-  for new Regions, then preprocessing and tail batches through the same
-  completion protocol. Phase barriers load the persisted layout and verify the
-  final tail. Consumed progress is independent of the
-  persisted data sequence: metadata snapshots describe files and properties,
-  while tail memtables remain in the caller's engine. Final restore requires
+  [ReplaySession](src/raft_log_backup/replay.rs) keeps each Region's contexts
+  independent of runtime scheduling. Closing all mailbox senders lets the actor
+  finish queued work and exit. Each actor advances from preprocessing to tail
+  apply as its publication coverage reaches the captured target. `Current` only
+  observes state; mailbox EOF validates completeness without driving apply.
+  Consumed progress is independent of the persisted data sequence: metadata
+  snapshots describe files and properties, while tail memtables remain in the
+  caller's engine. Final restore requires
   consumed indexes at or beyond their same-epoch targets. Locks remain
   unresolved; split/merge dependency positions remain exact.
 - Cluster identity validation belongs exclusively to the top-level API. Replay
@@ -556,7 +558,7 @@ pipeline. Architectural requirements for the replay/restore boundary:
   receives any required source identity through trusted runtime context. Segment
   readers and object addressing are independent of stored cluster IDs.
 
-Restore replays directly in the keyspace pipeline's temporary KVEngine
+Restore materializes replay output before initializing the restore cluster
 ([implementation](src/raft_log_backup/restore.rs)):
 - Raft-log backup is an explicit backup type. Ordinary backup requests do
   not request Raft-group export or return export positions.
@@ -585,27 +587,23 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   waiting blocks. Replicas export the same committed entries, so contained waiting
   ranges are redundant and can be discarded before data download. Selection owns
   target filtering; ordering owns continuity. Unresolved deferred blocks fail at
-  metadata EOF; the restore adapter checks final coverage.
+  input EOF; each Region actor checks final coverage.
 - `SegmentDownloader` selects Regions independently of Session execution. DFS
   owns file addressing; range requests read only selected compressed blocks.
-  The driver owns download admission so downloads and queued replay share one
-  capacity limit. Discovering a descriptor must not initiate a data read. This
-  count limit does not bound metadata or total process memory. Selected blocks
-  retain their downloaded bytes until worker-side decoding; batches retain source traces
-  until their inputs are consumed. Preprocessing retains only sanitized metadata
-  entries above the latest data sequence; ordinary block descriptors wait until
-  that sequence is final. The second pass reads overlapping ordinary blocks and
-  merges them with the retained metadata tail. Apply resolves table and
-  transaction-file references.
+  Region actors own ordering and both replay phases. A shared semaphore bounds
+  concurrent block downloads through apply; queued descriptors contain no payload
+  bytes. This count limit does not bound metadata or total process memory. Each
+  actor retains ordinary descriptors until preprocessing reaches its target, then
+  skips covered payloads and merges the remaining entries with its sanitized
+  metadata tail. This keeps phase boundaries local to a Region while preserving
+  the source hard-limit/flush ordering described above.
 - Snapshot references and replay ranges share one segment metadata discovery
   stream. Before all snapshots are ready, retain only selected block descriptors;
   materialize snapshots to inline data for validation and loading, then resume
-  the same stream through replay ordering and download admission. This avoids
-  reading snapshot-bearing metadata again for log selection. Complete snapshots
+  the same stream through Region mailboxes and actor-owned download admission.
+  This avoids reading snapshot-bearing metadata again for log selection. Complete snapshots
   skip enumeration: inline inputs need no reads, references read only selected
-  segments. Log tails use DFS's ordered ID enumeration. Metadata byte statistics
-  come from bytes already downloaded, keeping storage inventory out of the
-  discovery interface.
+  segments. Log tails use DFS's ordered ID enumeration.
 - [Reference collection](src/raft_log_backup/stats.rs) keeps one inclusive replay
   envelope per Region across the backup set. It conservatively retains exports
   between disjoint intervals; rare holes justify this precision tradeoff and
@@ -643,10 +641,12 @@ Restore replays directly in the keyspace pipeline's temporary KVEngine
   stays in the replay adapter. Online snapshots retain their captured Region
   metadata and memtables; `is_online_snapshot` gates source-voter placement,
   required scheduling guards, and target epoch fences.
-- Replay installs its resulting metadata before entering shared lock resolution
-  and `BackupCluster::flush_shards`. The engine stays open across this boundary,
-  preserving tail writes, empty-entry progress, and lock-only transaction-file
-  references. Final flush uses the established restore path.
+- Replay owns a separate engine and flushes its tail memtables into durable
+  snapshots before creating `BackupCluster`. Closing that engine establishes
+  the restore boundary: table loading, encryption, and lock-resolution metadata
+  are derived from the final snapshots. Only DFS, encryption context, and
+  durable snapshots cross this boundary, including lock-only transaction-file
+  references; lock resolution may require another flush in the restore engine.
 - The Raft-log backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.

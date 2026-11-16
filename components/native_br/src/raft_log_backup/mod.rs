@@ -7,8 +7,8 @@
 mod client;
 mod manifest;
 mod replay;
+mod replay_engine;
 mod restore;
-mod segment_trace;
 mod source;
 mod stats;
 #[cfg(test)]
@@ -17,10 +17,10 @@ mod testing;
 pub use client::{RaftLogBackupClient, RaftLogBackupClientConfig};
 pub(crate) use manifest::backup_name;
 pub use manifest::load_backup_meta;
-pub use replay::{BatchId, RegionProgress, ReplaySession};
+pub use replay::{RegionProgress, ReplaySession};
 pub use restore::{RestoreContext, restore_keyspace};
 pub use rfstore::store::raft_log_backup::format::SegmentMeta;
-pub use source::{BackupStorageExt, BlockRead, ReplayBatch, SegmentDownloader};
+pub use source::{BackupStorageExt, BlockRead, SegmentDownloader};
 pub use stats::{StorageStats, collect_backup_references, collect_storage_stats};
 
 pub(crate) const BACKUP_DIR: &str = "raft_log_backup";
