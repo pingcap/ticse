@@ -121,7 +121,7 @@ pub struct Snapshot {
     pub raft_io_rate_binding: bool,
 }
 
-/// An on-demand view for a bounded keyspace metrics allowlist.
+/// An on-demand view for the bounded active-keyspace metrics registry.
 #[derive(Clone, Copy, Debug)]
 pub struct TenantSnapshot {
     pub limited: bool,
@@ -387,7 +387,7 @@ pub struct Policy {
     raft_io_rearming: bool,
     last_limited_wait: Instant,
     emergency_active: bool,
-    // Cached once per classification, keeping allowlisted diagnostics O(1).
+    // Cached once per classification, keeping per-keyspace diagnostics O(1).
     exit_average_share: f64,
     metadata_overflow_until: Instant,
     trials: BTreeMap<u32, ExitTrial>,

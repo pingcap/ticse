@@ -705,7 +705,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     &config.flow_control.tenant_aware_mode,
                     config.flow_control.tenant_aware_burst_window.0,
                     sched_pending_write_threshold,
-                    &config.flow_control.tenant_aware_metrics_keyspaces,
                 );
                 controller
                     .update_config(
@@ -3203,6 +3202,10 @@ mod tests {
         );
         // Reject retired keys before applying any part of an online batch.
         for (key, value) in [
+            (
+                "storage.flow-control.tenant-aware-metrics-keyspaces",
+                "[1,2]",
+            ),
             (
                 "storage.flow-control.tenant-aware-raft-io-high-jitter-multiplier",
                 "1.6",

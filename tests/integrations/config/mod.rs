@@ -697,7 +697,6 @@ fn test_serde_custom_tikv_config() {
             tenant_aware_wal_rate_control_enabled: false,
             tenant_aware_raft_io_rate_control_enabled: false,
             tenant_aware_raft_io_min_anchor_rate_ratio: 0.70,
-            tenant_aware_metrics_keyspaces: Vec::new(),
             l0_files_threshold: 10,
             memtables_threshold: 10,
             soft_pending_compaction_bytes_limit: ReadableSize(1),

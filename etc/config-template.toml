@@ -497,10 +497,6 @@
 ## 0.10 to 1.0 inclusive. Store minimum and bypass demand can raise this floor.
 # tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
 
-## Startup-only metric detail, at most 128 unique IDs. All active keyspaces
-## participate in classification, even when they are absent from this list.
-# tenant-aware-metrics-keyspaces = []
-
 ## When the number of immutable memtables of kvdb reaches the threshold, the flow controller begins to work
 # memtables-threshold = 5
 

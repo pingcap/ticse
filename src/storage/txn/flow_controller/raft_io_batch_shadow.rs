@@ -27,7 +27,7 @@ const MAX_POLL_GAP: Duration = Duration::from_millis(400);
 const WARMUP_SECONDS: u64 = 5;
 const MIN_BATCHES: u64 = 64;
 const BASELINE_WINDOWS: usize = 30;
-const HIGH_JITTER_MULTIPLIER: f64 = 1.6;
+const HIGH_JITTER_MULTIPLIER: f64 = 1.5;
 const MAX_SPARSE_WINDOWS: u64 = 5;
 const BUSY_FRACTION: f64 = 0.9;
 const QUEUE_AGE_MULTIPLIER: u32 = 4;
@@ -1440,7 +1440,7 @@ mod tests {
 
         observations[26..].fill(Duration::from_millis(4));
         let baseline = Baseline::learn(&mut observations);
-        assert_eq!(baseline.high(), Duration::from_micros(5200));
+        assert_eq!(baseline.high(), Duration::from_micros(5000));
         assert_eq!(baseline.low, Duration::from_millis(4));
     }
 

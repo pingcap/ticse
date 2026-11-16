@@ -443,6 +443,11 @@ Why this design exists:
 
 ### 7.6 Tenant-aware Store flow control
 
+- Per-keyspace metrics automatically track at most 128 active tenants. Request
+  lifetimes pin entries through Region waits, handoffs and engine completion.
+  Idle entries are removed from both the registry and Prometheus; overflow uses
+  `other`. Metric reclamation must never change policy ledgers or admission.
+
 - The opt-in tenant policy runs after MVCC preparation and before `async_write`.
   Its prepared-byte budget is the lower of Store memory feedback and local
   physical Raft IO feedback. Region eligibility precedes tenant byte grants;

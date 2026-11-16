@@ -476,8 +476,8 @@ pub struct Config {
     /// Startup-only fairness policy, independent of read-pool scheduling.
     #[online_config(skip)]
     pub scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig,
-    // Tenant policy controls support online changes; pressure thresholds and
-    // the metrics allowlist remain startup-only.
+    // Tenant policy controls support online changes; pressure thresholds
+    // remain startup-only.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
     // TODO: Do not support online config currently.
@@ -691,9 +691,6 @@ pub struct FlowControlConfig {
     /// Fraction of the actual grant rate at the first Raft IO cut that bounds
     /// how far this feedback can lower its rate cap.
     pub tenant_aware_raft_io_min_anchor_rate_ratio: f64,
-    /// Bounded metric detail only; classification always includes every tenant.
-    #[online_config(skip)]
-    pub tenant_aware_metrics_keyspaces: Vec<u32>,
     #[online_config(skip)]
     pub soft_pending_compaction_bytes_limit: ReadableSize,
     #[online_config(skip)]
@@ -740,7 +737,6 @@ impl Default for FlowControlConfig {
             tenant_aware_raft_io_rate_control_enabled: false,
             tenant_aware_raft_io_min_anchor_rate_ratio:
                 TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
-            tenant_aware_metrics_keyspaces: Vec::new(),
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
@@ -780,18 +776,9 @@ impl FlowControlConfig {
                 "storage.flow-control.tenant-aware-burst-window must be between 1ms and 1s".into(),
             );
         }
-        let mut metric_keyspaces = std::collections::HashSet::new();
         validate_tenant_raft_io_min_anchor_rate_ratio(
             self.tenant_aware_raft_io_min_anchor_rate_ratio,
         )?;
-        if self.tenant_aware_metrics_keyspaces.len() > 128
-            || !self
-                .tenant_aware_metrics_keyspaces
-                .iter()
-                .all(|id| metric_keyspaces.insert(*id))
-        {
-            return Err("storage.flow-control.tenant-aware-metrics-keyspaces must contain at most 128 unique IDs".into());
-        }
         let total_mem = SysQuota::memory_limit_in_bytes() as f64;
         if self.soft_store_mem_limit.is_none() {
             let limit = (total_mem * SOFT_STORE_MEM_LIMIT_RATE) as u64;
@@ -1091,6 +1078,11 @@ mod tests {
         );
         let defaults: FlowControlConfig = toml::from_str("").unwrap();
         assert_eq!(defaults, config);
+        assert!(
+            !toml::to_string(&config)
+                .unwrap()
+                .contains("tenant-aware-metrics-keyspaces")
+        );
         assert!(!defaults.tenant_aware_wal_rate_control_enabled);
         assert!(!defaults.tenant_aware_raft_io_rate_control_enabled);
         config.tenant_aware_wal_rate_control_enabled = false;
@@ -1098,7 +1090,6 @@ mod tests {
         config.tenant_aware_raft_io_min_anchor_rate_ratio = 0.10;
         for mode in ["legacy", "observe", "enforce"] {
             config.tenant_aware_mode = mode.to_owned();
-            config.tenant_aware_metrics_keyspaces = vec![0, 1, u32::MAX];
             config.validate().unwrap();
             let decoded: FlowControlConfig =
                 toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
@@ -1132,11 +1123,6 @@ mod tests {
         let mut config = valid.clone();
         config.tenant_aware_raft_io_min_anchor_rate_ratio = 1.0;
         config.validate().unwrap();
-        for keyspaces in [vec![1, 1], (0..129).collect()] {
-            let mut config = valid.clone();
-            config.tenant_aware_metrics_keyspaces = keyspaces;
-            config.validate().unwrap_err();
-        }
         for mode in ["observe", "enforce"] {
             let mut config = valid.clone();
             config.tenant_aware_mode = mode.to_owned();

@@ -18,7 +18,6 @@ tenant-aware-mode = "legacy"
 tenant-aware-burst-window = "20ms"
 tenant-aware-raft-io-rate-control-enabled = false
 tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
-tenant-aware-metrics-keyspaces = []
 ```
 
 `legacy` remains the default. `observe` computes classifications but still uses
@@ -30,8 +29,17 @@ memory limit. Raft IO rate feedback also requires the startup settings
 `raftstore.io-worker-keyspace-fairness = true`. The burst window accepts 1 ms
 through 1 s and bounds accumulated positive credit. Legal command sizes stay
 subject to the normal request limits.
-The metrics allowlist accepts at most 128 distinct keyspaces. Classification
-includes all tracked keyspaces, regardless of that allowlist.
+Metrics automatically retain detail for up to 128 active keyspaces per Store.
+After five minutes without request activity, pending acquisitions or in-flight
+receipts, a tenant's metric series are removed and its slot becomes reusable.
+Cleanup runs at most once per 30 seconds, including when traffic is idle.
+Active tenants are never evicted to admit another label. When all slots are
+occupied, other tenants share the `other` byte counters and wait histograms;
+per-tenant policy gauges are only exported for registered tenants.
+This bounds live exported series, not the historical keyspace count retained by
+Prometheus. A returning tenant starts new counters after its series were removed.
+Classification and enforcement still include every tenant. Remove the retired
+`tenant-aware-metrics-keyspaces` key from deployment configurations.
 
 An online burst change settles elapsed credit using the old window and current
 accounting owner, then caps positive credit at the new capacity. Increasing the
@@ -208,7 +216,7 @@ takes precedence.
 
 The Store derives the high threshold from its healthy batch baseline `H` and
 jitter `J`, which is the gap between a high healthy window and `H`.
-The threshold is `max(2 × H, H + 1.6 × J)`. The coefficient is fixed in code.
+The threshold is `max(2 × H, H + 1.5 × J)`. The coefficient is fixed in code.
 Remove the retired `tenant-aware-raft-io-high-jitter-multiplier` key from
 deployment configurations.
 
@@ -447,7 +455,7 @@ The bounded
 `tikv_tenant_store_limiter_exit_state{keyspace,state}` series identifies bypass,
 fallback, residency/cooldown, memory growth, load, budget, eligibility, old-queue
 draining or observation. Each tracked tenant has one active state; an untracked
-allowlisted tenant has all states zero. These gauges refresh every 100 ms while
+metric tenant has all states zero. These gauges refresh every 100 ms while
 managed or observing. The last-wait age is diagnostic, not an exit prerequisite.
 
 `tikv_tenant_store_limiter_wait_seconds` retains successful Store-only waits.
@@ -457,7 +465,7 @@ records every completed acquisition or dropped acquisition future, with bounded
 outcomes `granted`, `deadline`, `full` and `cancelled`. This measurement includes
 Region eligibility and mode handoff, so it is not interchangeable with the
 Store-only histogram. Its buckets cover the common 30-second request deadline.
-Keyspace labels use the existing allowlist; other keyspaces share `other`.
+Keyspace labels use the bounded automatic registry; excess keyspaces share `other`.
 
 Byte counters distinguish offered, granted, completed, refunded and retained
 work. Terminal `Undetermined` uses the `undetermined` byte label and
@@ -466,7 +474,7 @@ work. Terminal `Undetermined` uses the `undetermined` byte label and
 counted when selected, before the future resumes. Legacy bucket reservations
 and their refunds use separate `legacy_reserved` / `legacy_refunded` events;
 `granted` is counted after the legacy delay finishes. Grant rates are not
-completion throughput, and metric allowlists do not narrow enforcement. Policy
+completion throughput, and the metric registry does not narrow enforcement. Policy
 gauges are meaningful while managed or observing; legacy mode stops shadow
 classification and may retain the last policy values.
 The existing `tikv_scheduler_write_flow` gauge measures legacy bucket traffic;
