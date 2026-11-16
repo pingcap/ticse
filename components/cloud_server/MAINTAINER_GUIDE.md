@@ -466,6 +466,10 @@ Why two layers.
 
 IO metrics flusher.
 - IO stats are collected from either the OS collector or the rate limiter.
+- Proc accounting derives `Other` from process I/O minus classified thread I/O.
+  Only threads that change I/O type need TLS registration. Process sampling must
+  precede the thread snapshot and flush; incomplete samples keep `Other` unchanged.
+  Sampling skew can delay `Other` increments until a later collection.
 - A background task periodically flushes IO metrics to Prometheus.
 
 ### Kubernetes disk capacity check
@@ -541,7 +545,12 @@ Key usage points.
 It bridges storage requests to rfstore via Raft commands.
 
 ### Purpose
-- Convert Storage write and read calls into Raft commands.
+- Convert Storage write and read calls into Raft commands. MVCC modifications
+  carry an unversioned `Key` and a separate timestamp (`PutVersion` / `DeleteVersion`);
+  lock records use `PutLock` / `DeleteLock` with no CF argument. Generic fixture
+  KV writes live only on BTreeEngine. All point modifications reject timestamp
+  suffixes. Generic Raft requests own timestamp encoding/decoding; BTreeEngine
+  writes never infer versions from keys.
 - Provide async write and snapshot APIs for Storage.
 - Track write progress and provide proposed and committed events.
 
@@ -555,6 +564,8 @@ Key stages.
 2. Convert `WriteData` into a custom raft log request.
 3. Build request header and set flags (one_pc, stale read, etc).
 4. Send to rfstore with a callback that completes the WriteRes stream.
+   Only ordinary inline MVCC encoding grants Raft IO reorder permission.
+   The generic command path, file-backed transactions, and flashback stay ordered.
 5. Update metrics based on result and duration.
 
 Why a stream.

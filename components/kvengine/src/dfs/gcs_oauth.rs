@@ -33,18 +33,17 @@ use rusoto_core::{
 
 const AUTHORIZATION: &str = "authorization";
 
-/// Fixed to the TLS connector on purpose: a bearer token is a credential in
-/// plain text, so this must never be constructed over a plaintext connection.
-/// The caller refuses `http://` endpoints rather than instantiating this.
-pub struct GcsOAuthDispatcher {
+/// Adds bearer tokens to the caller's TLS client. A bearer token is a
+/// credential in plain text, so the caller must refuse `http://` endpoints.
+pub struct GcsOAuthDispatcher<C> {
     // `HttpClient` is not `Clone`, and `dispatch` has to hand an owned handle to
     // a 'static future, so the sharing is explicit.
-    inner: Arc<HttpClient>,
+    inner: Arc<HttpClient<C>>,
     token_provider: Arc<dyn ProvideGcpAccessToken>,
 }
 
-impl GcsOAuthDispatcher {
-    pub fn new(inner: HttpClient, token_provider: Arc<dyn ProvideGcpAccessToken>) -> Self {
+impl<C> GcsOAuthDispatcher<C> {
+    pub fn new(inner: HttpClient<C>, token_provider: Arc<dyn ProvideGcpAccessToken>) -> Self {
         Self {
             inner: Arc::new(inner),
             token_provider,
@@ -52,7 +51,10 @@ impl GcsOAuthDispatcher {
     }
 }
 
-impl DispatchSignedRequest for GcsOAuthDispatcher {
+impl<C> DispatchSignedRequest for GcsOAuthDispatcher<C>
+where
+    HttpClient<C>: DispatchSignedRequest + Send + Sync + 'static,
+{
     fn dispatch(
         &self,
         mut request: SignedRequest,
