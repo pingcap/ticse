@@ -609,6 +609,11 @@ Preprocess for change sets.
 - Ingest change sets check overlap (unless legacy ingest).
 - `kvengine::Engine::meta_committed` is invoked for bookkeeping.
 
+Legacy SST conversion consumes caller-supplied metadata and records. Validation
+failures must return through the proposal callback before a change set is
+proposed: the process panic hook terminates the node even for a worker-thread
+panic. See [`ingest.rs`](src/store/ingest.rs) for the conversion boundary.
+
 Meta persistence strategy.
 - Full metadata is stored under `KV_ENGINE_META_KEY` in rfengine.
 - Diffs are stored under `KV_ENGINE_META_DIFF_KEY` when enabled.
