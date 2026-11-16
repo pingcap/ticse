@@ -87574,7 +87574,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Unlisted keyspaces share the 'other' label. Prepared bytes offered, granted, and completed for the selected Store Limiter Keyspace values.",
+          "description": "Up to 128 active keyspaces are tracked automatically; excess keyspaces share 'other'. Prepared bytes offered, granted, and completed for the selected Store Limiter Keyspace values.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -87706,7 +87706,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Requires storage.flow-control.tenant-aware-metrics-keyspaces. Only explicitly allowlisted keyspaces have policy gauges. Policy gauges can retain their last values in Legacy mode. Age of the FIFO head for each keyspace. An empty queue reports zero.",
+          "description": "Metrics automatically track up to 128 active keyspaces. Inactive series are reclaimed after five minutes without queued or in-flight requests. Policy gauges can retain their last values in Legacy mode. Age of the FIFO head for each keyspace. An empty queue reports zero.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -87838,7 +87838,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Unlisted keyspaces share the 'other' label. Time to acquire write permission for granted requests, including Region eligibility, Store admission, and ledger handoff.",
+          "description": "Up to 128 active keyspaces are tracked automatically; excess keyspaces share 'other'. Time to acquire write permission for granted requests, including Region eligibility, Store admission, and ledger handoff.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -87970,7 +87970,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Unlisted keyspaces share the 'other' label. Acquisition attempts per second by outcome. Full indicates a queue limit. Deadline and cancelled include waits for Region eligibility or ledger handoff.",
+          "description": "Up to 128 active keyspaces are tracked automatically; excess keyspaces share 'other'. Acquisition attempts per second by outcome. Full indicates a queue limit. Deadline and cancelled include waits for Region eligibility or ledger handoff.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -88102,7 +88102,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Requires storage.flow-control.tenant-aware-metrics-keyspaces. Only explicitly allowlisted keyspaces have policy gauges. Policy gauges can retain their last values in Legacy mode. Shows the active state for each tracked keyspace, including bypass, exit trial, or the reason it remains limited.",
+          "description": "Metrics automatically track up to 128 active keyspaces. Inactive series are reclaimed after five minutes without queued or in-flight requests. Policy gauges can retain their last values in Legacy mode. Shows the active state for each tracked keyspace, including bypass, exit trial, or the reason it remains limited.",
           "editable": true,
           "error": false,
           "fieldConfig": {

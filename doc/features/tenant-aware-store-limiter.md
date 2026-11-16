@@ -447,7 +447,7 @@ ready-state stall check.
 controller is using single-tenant evidence or has no attribution.
 `local_cohort_grant_share` and `local_cohort_grants_qualified` describe the
 current candidate group's grant evidence.
-Allowlisted tenant metrics include pending and inflight bytes/requests, demand,
+Automatically tracked tenant metrics include pending and inflight bytes/requests, demand,
 membership, residency and time since the last wait. The
 `oldest_pending_age_seconds` field measures the age of the current FIFO head;
 it is zero for an empty queue and does not include admitted inflight writes.

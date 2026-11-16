@@ -3666,10 +3666,10 @@ def TenantStoreLimiter() -> RowPanel:
     tenant_labels = ["instance", "keyspace"]
     tenant_legend = "{{instance}} / {{keyspace}}"
     policy_note = "Policy gauges can retain their last values in Legacy mode. "
-    tenant_note = "Unlisted keyspaces share the 'other' label. "
-    allowlist_note = (
-        "Requires storage.flow-control.tenant-aware-metrics-keyspaces. "
-        "Only explicitly allowlisted keyspaces have policy gauges. "
+    tenant_note = "Up to 128 active keyspaces are tracked automatically; excess keyspaces share 'other'. "
+    registry_note = (
+        "Metrics automatically track up to 128 active keyspaces. "
+        "Inactive series are reclaimed after five minutes without queued or in-flight requests. "
     )
 
     def panel(title, description, unit, targets):
@@ -3848,7 +3848,7 @@ def TenantStoreLimiter() -> RowPanel:
             ),
             panel(
                 "Keyspace Oldest Pending Request",
-                allowlist_note
+                registry_note
                 + policy_note
                 + "Age of the FIFO head for each keyspace. An empty queue reports zero.",
                 UNITS.SECONDS,
@@ -3905,7 +3905,7 @@ def TenantStoreLimiter() -> RowPanel:
             ),
             panel(
                 "Keyspace Limiting and Exit State",
-                allowlist_note
+                registry_note
                 + policy_note
                 + "Shows the active state for each tracked keyspace, including "
                 "bypass, exit trial, or the reason it remains limited.",
