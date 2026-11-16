@@ -7,7 +7,10 @@ use engine_traits::ListObjectContent;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{Dfs, FileType, Options};
 use raft::eraftpb::Entry;
-use rfenginepb::{RaftLogBackupMeta, RaftLogSegmentBlockRef, RegionMeta};
+use rfenginepb::{
+    RaftLogBackupMeta, RaftLogSegmentBlockRef, RaftLogSegmentBlockRefEntryType as BlockEntryType,
+    RegionMeta,
+};
 use rfstore::store::{
     needs_preprocess,
     raft_log_backup::format::{self, SegmentMeta},
@@ -308,24 +311,23 @@ impl BlockRead {
         Ok(data)
     }
 
-    /// Materializes Raft entries on the replay worker.
+    /// Verifies the compressed block checksum and materializes entries on the
+    /// replay worker.
     pub(super) fn decode(&self, data: &[u8]) -> Result<Vec<Entry>> {
         if self.block.compressed_length == 0 {
             return Ok(Vec::new());
         }
-        let entries =
-            format::decode_region_block(data, self.compression_type).map_err(|source| {
-                RaftLogBackupError::Decode {
-                    context: format!(
-                        "segment data file {}, region {}",
-                        self.segment_id, self.block.region_id
-                    ),
-                    source,
-                }
+        let entries = format::decode_region_block(data, self.compression_type, self.block.checksum)
+            .map_err(|source| RaftLogBackupError::Decode {
+                context: format!(
+                    "segment data file {}, region {}",
+                    self.segment_id, self.block.region_id
+                ),
+                source,
             })?;
         // Corrupt sparse blocks must not introduce out-of-range entries or
         // bypass metadata preprocessing through the ordinary class.
-        if self.block.entry_type == format::ENTRY_TYPE_ORDINARY
+        if self.block.entry_type == BlockEntryType::Ordinary
             && (entries.iter().any(|entry| {
                 entry.index < self.block.first_index
                     || entry.index > self.block.last_index

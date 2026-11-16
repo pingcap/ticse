@@ -110,7 +110,8 @@ pub fn read_archive(dfs: &dyn Dfs, segment_meta_id: u64) -> BTreeMap<(u32, u64),
                 let history = if start == end {
                     Vec::new()
                 } else {
-                    decode_region_block(&data[start..end], file.compression_type).unwrap()
+                    decode_region_block(&data[start..end], file.compression_type, block.checksum)
+                        .unwrap()
                 };
                 entries
                     .entry((file.keyspace_id, block.region_id))

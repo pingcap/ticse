@@ -338,7 +338,8 @@ pub(super) mod tests {
     use kvproto::metapb::Region;
     use protobuf::Message;
     use rfenginepb::{
-        InitialSnapshot, RaftLogBackupMeta, RaftLogSegmentBlockRef, RaftLogSegmentRef, RegionMeta,
+        InitialSnapshot, RaftLogBackupMeta, RaftLogSegmentBlockRef,
+        RaftLogSegmentBlockRefEntryType as BlockEntryType, RaftLogSegmentRef, RegionMeta,
     };
     use rfstore::store::{
         peer_storage::encode_snap_data, raft_log_backup::exporting::new_initial_snapshot,
@@ -549,7 +550,7 @@ pub(super) mod tests {
                 segment_id: *file_id,
                 block_refs: vec![RaftLogSegmentBlockRef {
                     region_id: *region_id,
-                    entry_type: rfstore::store::raft_log_backup::format::ENTRY_TYPE_PREPROCESS,
+                    entry_type: BlockEntryType::Preprocess,
                     first_index: *range.start(),
                     last_index: *range.end(),
                     ..Default::default()

@@ -4,7 +4,7 @@
 //! Immutable raft-log backup metadata and independently compressed Region
 //! blocks.
 
-use std::{borrow::Cow, convert::TryFrom, io};
+use std::{borrow::Cow, convert::TryFrom};
 
 use bytes::Bytes;
 use kvengine::dfs::{Dfs, FileType, Options};
@@ -12,7 +12,7 @@ use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
     InitialSnapshot, RaftEntryRecord, RaftLogSegmentBlock, RaftLogSegmentBlockRef,
-    RaftLogSegmentMeta, RaftLogSegmentRef,
+    RaftLogSegmentBlockRefEntryType as BlockEntryType, RaftLogSegmentMeta, RaftLogSegmentRef,
 };
 use tikv_util::{box_err, errors::BoxError};
 
@@ -26,11 +26,6 @@ pub const RAFT_LOG_SEGMENT_META_OBJECT_PREFIX: &str = "raft_log/segment_meta/";
 /// Object prefix for committed Raft log segments.
 pub const RAFT_LOG_SEGMENT_OBJECT_PREFIX: &str = "raft_log/segments/";
 
-/// Blocks containing entries that require preprocessing.
-pub const ENTRY_TYPE_PREPROCESS: u32 = 1;
-/// Blocks containing entries that require only tail apply.
-pub const ENTRY_TYPE_ORDINARY: u32 = 2;
-
 /// A segment envelope with the identity and physical size supplied by its read.
 #[derive(Clone, Debug)]
 pub struct SegmentMeta {
@@ -43,27 +38,15 @@ pub struct SegmentMeta {
 }
 
 impl SegmentMeta {
-    /// Serializes segment metadata with its format version and checksum.
+    /// Serializes segment metadata with its format version.
     pub fn encode(mut metadata: RaftLogSegmentMeta) -> Result<Bytes> {
         metadata.version = RAFT_LOG_SEGMENT_VERSION;
-        metadata.checksum = 0;
-        let mut checksum_writer = crc32c::Crc32cWriter::new(io::sink());
-        metadata.write_to_writer(&mut checksum_writer)?;
-        metadata.checksum = checksum_writer.crc32c();
         Ok(metadata.write_to_bytes()?.into())
     }
 
     /// Decodes an envelope, retaining its external object ID and physical size.
     pub fn decode(segment_meta_id: u64, data: &[u8]) -> Result<Self> {
-        let mut metadata: RaftLogSegmentMeta = protobuf::parse_from_bytes(data)?;
-        let checksum = metadata.checksum;
-        metadata.checksum = 0;
-        let mut checksum_writer = crc32c::Crc32cWriter::new(io::sink());
-        metadata.write_to_writer(&mut checksum_writer)?;
-        if checksum_writer.crc32c() != checksum {
-            return Err(box_err!("raft log segment metadata checksum mismatch"));
-        }
-        metadata.checksum = checksum;
+        let metadata: RaftLogSegmentMeta = protobuf::parse_from_bytes(data)?;
         if metadata.version != RAFT_LOG_SEGMENT_VERSION {
             return Err(box_err!(
                 "unsupported raft log segment metadata version {}",
@@ -141,18 +124,18 @@ impl SegmentWriter {
         &mut self,
         region_id: u64,
         entries: Vec<Entry>,
-        entry_type: u32,
+        entry_type: BlockEntryType,
     ) -> Result<RaftLogSegmentBlockRef> {
         let first_index = entries.first().map_or(0, |entry| entry.index);
         let last_index = entries.last().map_or(0, |entry| entry.index);
-        let data = if entry_type == ENTRY_TYPE_PREPROCESS {
+        let data = if entry_type == BlockEntryType::Preprocess {
             &mut self.preprocess_data
         } else {
             &mut self.data
         };
         let start = data.len();
         if !entries.is_empty() {
-            let mut block = RaftLogSegmentBlock {
+            let block = RaftLogSegmentBlock {
                 version: RAFT_LOG_SEGMENT_VERSION,
                 entries: entries
                     .into_iter()
@@ -160,9 +143,6 @@ impl SegmentWriter {
                     .collect(),
                 ..Default::default()
             };
-            let mut checksum_writer = crc32c::Crc32cWriter::new(io::sink());
-            block.write_to_writer(&mut checksum_writer)?;
-            block.checksum = checksum_writer.crc32c();
             let encoded = block.write_to_bytes()?;
             match self.compression_type {
                 rfengine::CompressionType::NoCompression => data.extend_from_slice(&encoded),
@@ -184,6 +164,7 @@ impl SegmentWriter {
             last_payload_index: last_index,
             compressed_offset: start as u64,
             compressed_length: (data.len() - start) as u64,
+            checksum: crc32c::crc32c(&data[start..]),
             ..Default::default()
         })
     }
@@ -209,8 +190,8 @@ impl SegmentWriter {
         let preprocess_start = self.preprocess_data.len();
         let blocks_start = self.blocks.len();
         for (entry_type, entries) in [
-            (ENTRY_TYPE_PREPROCESS, preprocess),
-            (ENTRY_TYPE_ORDINARY, ordinary),
+            (BlockEntryType::Preprocess, preprocess),
+            (BlockEntryType::Ordinary, ordinary),
         ] {
             let mut block = match self.encode_block(region_id, entries, entry_type) {
                 Ok(block) => block,
@@ -235,12 +216,12 @@ impl SegmentWriter {
     pub fn finish(mut self, keyspace_id: u32) -> (Bytes, RaftLogSegmentRef) {
         let prefix_len = self.preprocess_data.len() as u64;
         for block in &mut self.blocks {
-            if block.entry_type != ENTRY_TYPE_PREPROCESS {
+            if block.entry_type != BlockEntryType::Preprocess {
                 block.compressed_offset += prefix_len;
             }
         }
         self.blocks
-            .sort_by_key(|block| (block.entry_type, block.region_id));
+            .sort_by_key(|block| (block.entry_type.value(), block.region_id));
         if !self.preprocess_data.is_empty() {
             let data_len = self.data.len();
             let prefix_len = self.preprocess_data.len();
@@ -258,8 +239,16 @@ impl SegmentWriter {
     }
 }
 
-/// Decompresses one Region block and reconstructs its Raft entries.
-pub fn decode_region_block(data: &[u8], compression_type: u32) -> Result<Vec<Entry>> {
+/// Verifies a compressed Region block before decompressing and restoring
+/// entries.
+pub fn decode_region_block(
+    data: &[u8],
+    compression_type: u32,
+    checksum: u32,
+) -> Result<Vec<Entry>> {
+    if crc32c::crc32c(data) != checksum {
+        return Err(box_err!("raft log segment block checksum mismatch"));
+    }
     let data = match compression_type {
         value if value == rfengine::CompressionType::NoCompression.to() => Cow::Borrowed(data),
         value if value == rfengine::CompressionType::Lz4Compression.to() => {
@@ -271,14 +260,7 @@ pub fn decode_region_block(data: &[u8], compression_type: u32) -> Result<Vec<Ent
             ));
         }
     };
-    let mut block: RaftLogSegmentBlock = protobuf::parse_from_bytes(&data)?;
-    let checksum = block.checksum;
-    block.checksum = 0;
-    let mut checksum_writer = crc32c::Crc32cWriter::new(io::sink());
-    block.write_to_writer(&mut checksum_writer)?;
-    if checksum_writer.crc32c() != checksum {
-        return Err(box_err!("raft log segment block checksum mismatch"));
-    }
+    let block: RaftLogSegmentBlock = protobuf::parse_from_bytes(&data)?;
     if block.version != RAFT_LOG_SEGMENT_VERSION {
         return Err(box_err!(
             "unsupported raft log segment block version {}",
@@ -361,7 +343,14 @@ pub(crate) mod tests {
                     .iter()
                     .map(|b| (b.entry_type, b.region_id))
                     .collect::<Vec<_>>(),
-                [(1, 101), (1, 202), (1, 303), (2, 101), (2, 202), (2, 303)]
+                [
+                    (BlockEntryType::Preprocess, 101),
+                    (BlockEntryType::Preprocess, 202),
+                    (BlockEntryType::Preprocess, 303),
+                    (BlockEntryType::Ordinary, 101),
+                    (BlockEntryType::Ordinary, 202),
+                    (BlockEntryType::Ordinary, 303),
+                ]
             );
             let mut offset = 0;
             for block in &file.block_refs {
@@ -377,7 +366,8 @@ pub(crate) mod tests {
                 let expected: Vec<_> = history
                     .iter()
                     .filter(|e| {
-                        matches!(e.index, 12..=14) == (block.entry_type == ENTRY_TYPE_PREPROCESS)
+                        matches!(e.index, 12..=14)
+                            == (block.entry_type == BlockEntryType::Preprocess)
                     })
                     .cloned()
                     .collect();
@@ -392,42 +382,13 @@ pub(crate) mod tests {
                 let decoded = decode_region_block(
                     &data[block.compressed_offset as usize..offset as usize],
                     file.compression_type,
+                    block.checksum,
                 )
                 .unwrap();
                 assert_eq!(decoded, expected);
             }
             assert_eq!(offset as usize, data.len());
         }
-    }
-
-    #[test]
-    fn test_segment_codec_validates_checksum_and_version() {
-        let mut segment = RaftLogSegmentMeta::new();
-        let bytes = SegmentMeta::encode(segment.clone()).unwrap();
-        segment.version = RAFT_LOG_SEGMENT_VERSION;
-        assert_eq!(bytes, checked_bytes(segment));
-        let mut decoded = SegmentMeta::decode(17, &bytes).unwrap().metadata;
-        decoded.checksum ^= 1;
-        assert!(
-            SegmentMeta::decode(17, &decoded.write_to_bytes().unwrap())
-                .unwrap_err()
-                .to_string()
-                .contains("checksum mismatch")
-        );
-        decoded.version = RAFT_LOG_SEGMENT_VERSION + 1;
-        assert!(
-            SegmentMeta::decode(17, &checked_bytes(decoded))
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported raft log segment metadata version")
-        );
-    }
-
-    /// Constructs wire bytes independently of the production checksum writer.
-    fn checked_bytes(mut segment: RaftLogSegmentMeta) -> Bytes {
-        segment.checksum = 0;
-        segment.checksum = crc32c::crc32c(&segment.write_to_bytes().unwrap());
-        segment.write_to_bytes().unwrap().into()
     }
 
     /// Builds a Raft entry with explicit position, term and payload.

@@ -150,10 +150,18 @@ message RaftEntryRecord {
 message RaftLogSegmentBlock {
     uint32 version = 1;
     repeated RaftEntryRecord entries = 2;
-    uint32 checksum = 3;
 }
 
 message RaftLogSegmentBlockRef {
+    enum EntryType {
+        // Unspecified class; invalid in published archives.
+        Invalid = 0;
+        // Entries requiring preprocessing.
+        Preprocess = 1;
+        // Entries replayed only during tail apply.
+        Ordinary = 2;
+    }
+
     uint64 region_id = 1;
     // Byte range of the independently compressed block in the segment object.
     uint64 compressed_offset = 2;
@@ -161,14 +169,15 @@ message RaftLogSegmentBlockRef {
     // Inclusive Raft index range of this Region block.
     uint64 first_index = 4;
     uint64 last_index = 5;
-    // 1: preprocessing, 2: ordinary entries. Zero is invalid.
     // Classified blocks cover the original contiguous range, including indexes
     // stored in the other class. Empty classes have compressed_length = 0.
-    uint32 entry_type = 6;
+    EntryType entry_type = 6;
     // Actual payload bounds; zero for empty classes.
     // These can be narrower than the publication range above.
     uint64 first_payload_index = 7;
     uint64 last_payload_index = 8;
+    // CRC32C of this block's compressed bytes in the segment object.
+    uint32 checksum = 9;
 }
 
 message RaftLogSegmentRef {
@@ -182,14 +191,13 @@ message RaftLogSegmentRef {
 
 message RaftLogSegmentMeta {
     uint32 version = 1;
-    uint32 checksum = 4;
     // Writer cluster/store IDs are for debugging and future use only.
     // Readers must not validate these IDs.
-    uint64 cluster_id = 5;
-    repeated RaftLogSegmentRef segment_refs = 6;
-    uint64 store_id = 7;
+    uint64 cluster_id = 2;
+    repeated RaftLogSegmentRef segment_refs = 3;
+    uint64 store_id = 4;
     // Inline snapshots addressed by their zero-based entry ordinal.
-    repeated InitialSnapshot initial_snapshots = 8;
+    repeated InitialSnapshot initial_snapshots = 5;
 }
 
 message RaftLogBackupMeta {
@@ -210,7 +218,7 @@ message RegionMetaResult {
     oneof result {
         RegionMeta region_meta = 2;
         // Serialized errorpb.Error, interpreted by the requesting operation.
-        bytes error = 5;
+        bytes error = 3;
     }
 }
 

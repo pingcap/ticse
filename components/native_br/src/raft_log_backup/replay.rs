@@ -12,12 +12,8 @@ use futures::{
 };
 use kvengine::{ShardMeta, dfs::Dfs};
 use kvproto::metapb;
-use rfenginepb::RegionMeta;
-use rfstore::store::{
-    Pool, Replayer,
-    peer_storage::decode_snap_data,
-    raft_log_backup::format::{ENTRY_TYPE_ORDINARY, ENTRY_TYPE_PREPROCESS},
-};
+use rfenginepb::{RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta};
+use rfstore::store::{Pool, Replayer, peer_storage::decode_snap_data};
 use tokio::sync::Semaphore;
 
 use super::{
@@ -125,20 +121,20 @@ impl ReplayRegion {
 
     async fn block(&mut self, read: BlockRead) -> Result<()> {
         match read.block.entry_type {
-            ENTRY_TYPE_PREPROCESS => {
+            BlockEntryType::Preprocess => {
                 if self.phase == ReplayPhase::Preprocess {
                     self.ordered_block(read).await?;
                 }
             }
-            ENTRY_TYPE_ORDINARY => match self.phase {
+            BlockEntryType::Ordinary => match self.phase {
                 ReplayPhase::Preprocess => self.ordinary.push(read),
                 ReplayPhase::Tail => self.ordered_block(read).await?,
                 ReplayPhase::Complete => {}
             },
-            entry_type => {
-                return Err(RaftLogBackupError::InvalidArchive(format!(
-                    "unknown block entry type {entry_type}"
-                ))
+            BlockEntryType::Invalid => {
+                return Err(RaftLogBackupError::InvalidArchive(
+                    "invalid block entry type".to_owned(),
+                )
                 .into());
             }
         }
@@ -216,13 +212,13 @@ impl ReplayRegion {
         let entries = read.decode(&data)?;
         drop(data);
         match read.block.entry_type {
-            ENTRY_TYPE_PREPROCESS => {
+            BlockEntryType::Preprocess => {
                 self.replayer
                     .preprocess_block(entries, read.block.first_index, read.block.last_index)
                     .await?
             }
-            ENTRY_TYPE_ORDINARY => self.replayer.replay_tail_block(entries).await?,
-            _ => unreachable!("block class checked before admission"),
+            BlockEntryType::Ordinary => self.replayer.replay_tail_block(entries).await?,
+            BlockEntryType::Invalid => unreachable!("block class checked before admission"),
         }
         Ok(())
     }

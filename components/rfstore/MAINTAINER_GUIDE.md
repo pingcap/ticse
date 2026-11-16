@@ -576,8 +576,10 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   before production, replace application checksums with objstorage file-level
   checksums. Future agents must not treat application checksums as a production
   requirement.
-  Segment decoding trusts writer-established field relationships after checksum
-  verification. DFS object addressing is the sole source of segment identity;
+  Block references carry checksums of their compressed bytes so range reads can
+  verify integrity before decompression, without reading the entire segment or
+  reserializing entries. The envelope and inline snapshots have no application
+  checksum. DFS object addressing is the sole source of segment identity;
   serialized envelopes must not introduce a competing identity check.
   Segment cluster/store IDs are debug provenance reserved for future use;
   readers must not validate them.

@@ -590,6 +590,8 @@ Restore materializes replay output before initializing the restore cluster
   input EOF; each Region actor checks final coverage.
 - `SegmentDownloader` selects Regions independently of Session execution. DFS
   owns file addressing; range requests read only selected compressed blocks.
+  Replay workers verify the compressed-byte checksum before decompression so
+  checksum work stays off the DFS runtime and requires no additional I/O.
   Region actors own ordering and both replay phases. A shared semaphore bounds
   concurrent block downloads through apply; queued descriptors contain no payload
   bytes. This count limit does not bound metadata or total process memory. Each

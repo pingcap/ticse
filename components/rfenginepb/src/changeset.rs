@@ -5145,7 +5145,6 @@ pub struct RaftLogSegmentBlock {
     // message fields
     pub version: u32,
     pub entries: ::protobuf::RepeatedField<RaftEntryRecord>,
-    pub checksum: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -5201,21 +5200,6 @@ impl RaftLogSegmentBlock {
     pub fn take_entries(&mut self) -> ::protobuf::RepeatedField<RaftEntryRecord> {
         ::std::mem::replace(&mut self.entries, ::protobuf::RepeatedField::new())
     }
-
-    // uint32 checksum = 3;
-
-
-    pub fn get_checksum(&self) -> u32 {
-        self.checksum
-    }
-    pub fn clear_checksum(&mut self) {
-        self.checksum = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_checksum(&mut self, v: u32) {
-        self.checksum = v;
-    }
 }
 
 impl ::protobuf::Message for RaftLogSegmentBlock {
@@ -5242,13 +5226,6 @@ impl ::protobuf::Message for RaftLogSegmentBlock {
                 2 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.entries)?;
                 },
-                3 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint32()?;
-                    self.checksum = tmp;
-                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -5268,9 +5245,6 @@ impl ::protobuf::Message for RaftLogSegmentBlock {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
-        if self.checksum != 0 {
-            my_size += ::protobuf::rt::value_size(3, self.checksum, ::protobuf::wire_format::WireTypeVarint);
-        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -5285,9 +5259,6 @@ impl ::protobuf::Message for RaftLogSegmentBlock {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
-        if self.checksum != 0 {
-            os.write_uint32(3, self.checksum)?;
-        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -5340,11 +5311,6 @@ impl ::protobuf::Message for RaftLogSegmentBlock {
                     |m: &RaftLogSegmentBlock| { &m.entries },
                     |m: &mut RaftLogSegmentBlock| { &mut m.entries },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
-                    "checksum",
-                    |m: &RaftLogSegmentBlock| { &m.checksum },
-                    |m: &mut RaftLogSegmentBlock| { &mut m.checksum },
-                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RaftLogSegmentBlock>(
                     "RaftLogSegmentBlock",
                     fields,
@@ -5369,7 +5335,6 @@ impl ::protobuf::Clear for RaftLogSegmentBlock {
     fn clear(&mut self) {
         self.version = 0;
         self.entries.clear();
-        self.checksum = 0;
         self.unknown_fields.clear();
     }
 }
@@ -5381,7 +5346,6 @@ impl ::protobuf::PbPrint for RaftLogSegmentBlock {
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.version, "version", buf);
         ::protobuf::PbPrint::fmt(&self.entries, "entries", buf);
-        ::protobuf::PbPrint::fmt(&self.checksum, "checksum", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -5394,7 +5358,6 @@ impl ::std::fmt::Debug for RaftLogSegmentBlock {
         let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
         ::protobuf::PbPrint::fmt(&self.entries, "entries", &mut s);
-        ::protobuf::PbPrint::fmt(&self.checksum, "checksum", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5413,9 +5376,10 @@ pub struct RaftLogSegmentBlockRef {
     pub compressed_length: u64,
     pub first_index: u64,
     pub last_index: u64,
-    pub entry_type: u32,
+    pub entry_type: RaftLogSegmentBlockRefEntryType,
     pub first_payload_index: u64,
     pub last_payload_index: u64,
+    pub checksum: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -5507,18 +5471,18 @@ impl RaftLogSegmentBlockRef {
         self.last_index = v;
     }
 
-    // uint32 entry_type = 6;
+    // .rfpb.RaftLogSegmentBlockRef.EntryType entry_type = 6;
 
 
-    pub fn get_entry_type(&self) -> u32 {
+    pub fn get_entry_type(&self) -> RaftLogSegmentBlockRefEntryType {
         self.entry_type
     }
     pub fn clear_entry_type(&mut self) {
-        self.entry_type = 0;
+        self.entry_type = RaftLogSegmentBlockRefEntryType::Invalid;
     }
 
     // Param is passed by value, moved
-    pub fn set_entry_type(&mut self, v: u32) {
+    pub fn set_entry_type(&mut self, v: RaftLogSegmentBlockRefEntryType) {
         self.entry_type = v;
     }
 
@@ -5550,6 +5514,21 @@ impl RaftLogSegmentBlockRef {
     // Param is passed by value, moved
     pub fn set_last_payload_index(&mut self, v: u64) {
         self.last_payload_index = v;
+    }
+
+    // uint32 checksum = 9;
+
+
+    pub fn get_checksum(&self) -> u32 {
+        self.checksum
+    }
+    pub fn clear_checksum(&mut self) {
+        self.checksum = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_checksum(&mut self, v: u32) {
+        self.checksum = v;
     }
 }
 
@@ -5598,11 +5577,7 @@ impl ::protobuf::Message for RaftLogSegmentBlockRef {
                     self.last_index = tmp;
                 },
                 6 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint32()?;
-                    self.entry_type = tmp;
+                    ::protobuf::rt::read_proto3_enum_with_unknown_fields_into(wire_type, is, &mut self.entry_type, 6, &mut self.unknown_fields)?
                 },
                 7 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
@@ -5617,6 +5592,13 @@ impl ::protobuf::Message for RaftLogSegmentBlockRef {
                     }
                     let tmp = is.read_uint64()?;
                     self.last_payload_index = tmp;
+                },
+                9 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.checksum = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -5645,14 +5627,17 @@ impl ::protobuf::Message for RaftLogSegmentBlockRef {
         if self.last_index != 0 {
             my_size += ::protobuf::rt::value_size(5, self.last_index, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.entry_type != 0 {
-            my_size += ::protobuf::rt::value_size(6, self.entry_type, ::protobuf::wire_format::WireTypeVarint);
+        if self.entry_type != RaftLogSegmentBlockRefEntryType::Invalid {
+            my_size += ::protobuf::rt::enum_size(6, self.entry_type);
         }
         if self.first_payload_index != 0 {
             my_size += ::protobuf::rt::value_size(7, self.first_payload_index, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.last_payload_index != 0 {
             my_size += ::protobuf::rt::value_size(8, self.last_payload_index, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.checksum != 0 {
+            my_size += ::protobuf::rt::value_size(9, self.checksum, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -5675,14 +5660,17 @@ impl ::protobuf::Message for RaftLogSegmentBlockRef {
         if self.last_index != 0 {
             os.write_uint64(5, self.last_index)?;
         }
-        if self.entry_type != 0 {
-            os.write_uint32(6, self.entry_type)?;
+        if self.entry_type != RaftLogSegmentBlockRefEntryType::Invalid {
+            os.write_enum(6, self.entry_type.value())?;
         }
         if self.first_payload_index != 0 {
             os.write_uint64(7, self.first_payload_index)?;
         }
         if self.last_payload_index != 0 {
             os.write_uint64(8, self.last_payload_index)?;
+        }
+        if self.checksum != 0 {
+            os.write_uint32(9, self.checksum)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -5751,7 +5739,7 @@ impl ::protobuf::Message for RaftLogSegmentBlockRef {
                     |m: &RaftLogSegmentBlockRef| { &m.last_index },
                     |m: &mut RaftLogSegmentBlockRef| { &mut m.last_index },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeEnum<RaftLogSegmentBlockRefEntryType>>(
                     "entry_type",
                     |m: &RaftLogSegmentBlockRef| { &m.entry_type },
                     |m: &mut RaftLogSegmentBlockRef| { &mut m.entry_type },
@@ -5765,6 +5753,11 @@ impl ::protobuf::Message for RaftLogSegmentBlockRef {
                     "last_payload_index",
                     |m: &RaftLogSegmentBlockRef| { &m.last_payload_index },
                     |m: &mut RaftLogSegmentBlockRef| { &mut m.last_payload_index },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "checksum",
+                    |m: &RaftLogSegmentBlockRef| { &m.checksum },
+                    |m: &mut RaftLogSegmentBlockRef| { &mut m.checksum },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<RaftLogSegmentBlockRef>(
                     "RaftLogSegmentBlockRef",
@@ -5793,9 +5786,10 @@ impl ::protobuf::Clear for RaftLogSegmentBlockRef {
         self.compressed_length = 0;
         self.first_index = 0;
         self.last_index = 0;
-        self.entry_type = 0;
+        self.entry_type = RaftLogSegmentBlockRefEntryType::Invalid;
         self.first_payload_index = 0;
         self.last_payload_index = 0;
+        self.checksum = 0;
         self.unknown_fields.clear();
     }
 }
@@ -5813,6 +5807,7 @@ impl ::protobuf::PbPrint for RaftLogSegmentBlockRef {
         ::protobuf::PbPrint::fmt(&self.entry_type, "entry_type", buf);
         ::protobuf::PbPrint::fmt(&self.first_payload_index, "first_payload_index", buf);
         ::protobuf::PbPrint::fmt(&self.last_payload_index, "last_payload_index", buf);
+        ::protobuf::PbPrint::fmt(&self.checksum, "checksum", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -5831,6 +5826,7 @@ impl ::std::fmt::Debug for RaftLogSegmentBlockRef {
         ::protobuf::PbPrint::fmt(&self.entry_type, "entry_type", &mut s);
         ::protobuf::PbPrint::fmt(&self.first_payload_index, "first_payload_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.last_payload_index, "last_payload_index", &mut s);
+        ::protobuf::PbPrint::fmt(&self.checksum, "checksum", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5838,6 +5834,75 @@ impl ::std::fmt::Debug for RaftLogSegmentBlockRef {
 impl ::protobuf::reflect::ProtobufValue for RaftLogSegmentBlockRef {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(Clone,PartialEq,Eq,Debug,Hash)]
+pub enum RaftLogSegmentBlockRefEntryType {
+    Invalid = 0,
+    Preprocess = 1,
+    Ordinary = 2,
+}
+
+impl ::protobuf::ProtobufEnum for RaftLogSegmentBlockRefEntryType {
+    fn value(&self) -> i32 {
+        *self as i32
+    }
+
+    fn from_i32(value: i32) -> ::std::option::Option<RaftLogSegmentBlockRefEntryType> {
+        match value {
+            0 => ::std::option::Option::Some(RaftLogSegmentBlockRefEntryType::Invalid),
+            1 => ::std::option::Option::Some(RaftLogSegmentBlockRefEntryType::Preprocess),
+            2 => ::std::option::Option::Some(RaftLogSegmentBlockRefEntryType::Ordinary),
+            _ => ::std::option::Option::None
+        }
+    }
+
+    fn values() -> &'static [Self] {
+        static values: &'static [RaftLogSegmentBlockRefEntryType] = &[
+            RaftLogSegmentBlockRefEntryType::Invalid,
+            RaftLogSegmentBlockRefEntryType::Preprocess,
+            RaftLogSegmentBlockRefEntryType::Ordinary,
+        ];
+        values
+    }
+
+    fn enum_descriptor_static() -> &'static ::protobuf::reflect::EnumDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::EnumDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::EnumDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                ::protobuf::reflect::EnumDescriptor::new("RaftLogSegmentBlockRefEntryType", file_descriptor_proto())
+            })
+        }
+    }
+}
+
+impl ::std::marker::Copy for RaftLogSegmentBlockRefEntryType {
+}
+
+impl ::protobuf::PbPrint for RaftLogSegmentBlockRefEntryType {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        use std::fmt::Write;
+        if *self == RaftLogSegmentBlockRefEntryType::default() {
+            return;
+        }
+        ::protobuf::push_field_start(name, buf);
+        write!(buf, "{:?}", self).unwrap();
+    }
+}
+
+impl ::std::default::Default for RaftLogSegmentBlockRefEntryType {
+    fn default() -> Self {
+        RaftLogSegmentBlockRefEntryType::Invalid
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for RaftLogSegmentBlockRefEntryType {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
+        ::protobuf::reflect::ProtobufValueRef::Enum(self.descriptor())
     }
 }
 
@@ -6147,7 +6212,6 @@ impl ::protobuf::reflect::ProtobufValue for RaftLogSegmentRef {
 pub struct RaftLogSegmentMeta {
     // message fields
     pub version: u32,
-    pub checksum: u32,
     pub cluster_id: u64,
     pub segment_refs: ::protobuf::RepeatedField<RaftLogSegmentRef>,
     pub store_id: u64,
@@ -6183,22 +6247,7 @@ impl RaftLogSegmentMeta {
         self.version = v;
     }
 
-    // uint32 checksum = 4;
-
-
-    pub fn get_checksum(&self) -> u32 {
-        self.checksum
-    }
-    pub fn clear_checksum(&mut self) {
-        self.checksum = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_checksum(&mut self, v: u32) {
-        self.checksum = v;
-    }
-
-    // uint64 cluster_id = 5;
+    // uint64 cluster_id = 2;
 
 
     pub fn get_cluster_id(&self) -> u64 {
@@ -6213,7 +6262,7 @@ impl RaftLogSegmentMeta {
         self.cluster_id = v;
     }
 
-    // repeated .rfpb.RaftLogSegmentRef segment_refs = 6;
+    // repeated .rfpb.RaftLogSegmentRef segment_refs = 3;
 
 
     pub fn get_segment_refs(&self) -> &[RaftLogSegmentRef] {
@@ -6238,7 +6287,7 @@ impl RaftLogSegmentMeta {
         ::std::mem::replace(&mut self.segment_refs, ::protobuf::RepeatedField::new())
     }
 
-    // uint64 store_id = 7;
+    // uint64 store_id = 4;
 
 
     pub fn get_store_id(&self) -> u64 {
@@ -6253,7 +6302,7 @@ impl RaftLogSegmentMeta {
         self.store_id = v;
     }
 
-    // repeated .rfpb.InitialSnapshot initial_snapshots = 8;
+    // repeated .rfpb.InitialSnapshot initial_snapshots = 5;
 
 
     pub fn get_initial_snapshots(&self) -> &[InitialSnapshot] {
@@ -6305,31 +6354,24 @@ impl ::protobuf::Message for RaftLogSegmentMeta {
                     let tmp = is.read_uint32()?;
                     self.version = tmp;
                 },
-                4 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint32()?;
-                    self.checksum = tmp;
-                },
-                5 => {
+                2 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
                     self.cluster_id = tmp;
                 },
-                6 => {
+                3 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.segment_refs)?;
                 },
-                7 => {
+                4 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
                     self.store_id = tmp;
                 },
-                8 => {
+                5 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.initial_snapshots)?;
                 },
                 _ => {
@@ -6347,18 +6389,15 @@ impl ::protobuf::Message for RaftLogSegmentMeta {
         if self.version != 0 {
             my_size += ::protobuf::rt::value_size(1, self.version, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.checksum != 0 {
-            my_size += ::protobuf::rt::value_size(4, self.checksum, ::protobuf::wire_format::WireTypeVarint);
-        }
         if self.cluster_id != 0 {
-            my_size += ::protobuf::rt::value_size(5, self.cluster_id, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(2, self.cluster_id, ::protobuf::wire_format::WireTypeVarint);
         }
         for value in &self.segment_refs {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
         if self.store_id != 0 {
-            my_size += ::protobuf::rt::value_size(7, self.store_id, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(4, self.store_id, ::protobuf::wire_format::WireTypeVarint);
         }
         for value in &self.initial_snapshots {
             let len = value.compute_size();
@@ -6373,22 +6412,19 @@ impl ::protobuf::Message for RaftLogSegmentMeta {
         if self.version != 0 {
             os.write_uint32(1, self.version)?;
         }
-        if self.checksum != 0 {
-            os.write_uint32(4, self.checksum)?;
-        }
         if self.cluster_id != 0 {
-            os.write_uint64(5, self.cluster_id)?;
+            os.write_uint64(2, self.cluster_id)?;
         }
         for v in &self.segment_refs {
-            os.write_tag(6, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
         if self.store_id != 0 {
-            os.write_uint64(7, self.store_id)?;
+            os.write_uint64(4, self.store_id)?;
         }
         for v in &self.initial_snapshots {
-            os.write_tag(8, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_tag(5, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
@@ -6439,11 +6475,6 @@ impl ::protobuf::Message for RaftLogSegmentMeta {
                     |m: &RaftLogSegmentMeta| { &m.version },
                     |m: &mut RaftLogSegmentMeta| { &mut m.version },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
-                    "checksum",
-                    |m: &RaftLogSegmentMeta| { &m.checksum },
-                    |m: &mut RaftLogSegmentMeta| { &mut m.checksum },
-                ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "cluster_id",
                     |m: &RaftLogSegmentMeta| { &m.cluster_id },
@@ -6487,7 +6518,6 @@ impl ::protobuf::Message for RaftLogSegmentMeta {
 impl ::protobuf::Clear for RaftLogSegmentMeta {
     fn clear(&mut self) {
         self.version = 0;
-        self.checksum = 0;
         self.cluster_id = 0;
         self.segment_refs.clear();
         self.store_id = 0;
@@ -6502,7 +6532,6 @@ impl ::protobuf::PbPrint for RaftLogSegmentMeta {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.version, "version", buf);
-        ::protobuf::PbPrint::fmt(&self.checksum, "checksum", buf);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", buf);
         ::protobuf::PbPrint::fmt(&self.segment_refs, "segment_refs", buf);
         ::protobuf::PbPrint::fmt(&self.store_id, "store_id", buf);
@@ -6518,7 +6547,6 @@ impl ::std::fmt::Debug for RaftLogSegmentMeta {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
-        ::protobuf::PbPrint::fmt(&self.checksum, "checksum", &mut s);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.segment_refs, "segment_refs", &mut s);
         ::protobuf::PbPrint::fmt(&self.store_id, "store_id", &mut s);
@@ -7127,7 +7155,7 @@ impl RegionMetaResult {
         }
     }
 
-    // bytes error = 5;
+    // bytes error = 3;
 
 
     pub fn get_error(&self) -> &[u8] {
@@ -7204,7 +7232,7 @@ impl ::protobuf::Message for RegionMetaResult {
                     }
                     self.result = ::std::option::Option::Some(RegionMetaResult_oneof_result::RegionMeta(is.read_message()?));
                 },
-                5 => {
+                3 => {
                     if wire_type != ::protobuf::wire_format::WireTypeLengthDelimited {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
@@ -7232,7 +7260,7 @@ impl ::protobuf::Message for RegionMetaResult {
                     my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
                 },
                 &RegionMetaResult_oneof_result::Error(ref v) => {
-                    my_size += ::protobuf::rt::bytes_size(5, &v);
+                    my_size += ::protobuf::rt::bytes_size(3, &v);
                 },
             };
         }
@@ -7253,7 +7281,7 @@ impl ::protobuf::Message for RegionMetaResult {
                     v.write_to_with_cached_sizes(os)?;
                 },
                 &RegionMetaResult_oneof_result::Error(ref v) => {
-                    os.write_bytes(5, v)?;
+                    os.write_bytes(3, v)?;
                 },
             };
         }
@@ -7831,37 +7859,39 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \tregion_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\
     \x04B\0\x12\x0e\n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\
     \x18\x04\x20\x01(\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\
-    \0\x12\x0e\n\x04data\x18\x06\x20\x01(\x0cB\0:\0\"h\n\x13RaftLogSegmentBl\
+    \0\x12\x0e\n\x04data\x18\x06\x20\x01(\x0cB\0:\0\"T\n\x13RaftLogSegmentBl\
     ock\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0\x12(\n\x07entries\x18\x02\
-    \x20\x03(\x0b2\x15.rfpb.RaftEntryRecordB\0\x12\x12\n\x08checksum\x18\x03\
-    \x20\x01(\rB\0:\0\"\xe9\x01\n\x16RaftLogSegmentBlockRef\x12\x13\n\tregio\
-    n_id\x18\x01\x20\x01(\x04B\0\x12\x1b\n\x11compressed_offset\x18\x02\x20\
-    \x01(\x04B\0\x12\x1b\n\x11compressed_length\x18\x03\x20\x01(\x04B\0\x12\
-    \x15\n\x0bfirst_index\x18\x04\x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\
-    \x05\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x06\x20\x01(\rB\0\x12\x1d\
-    \n\x13first_payload_index\x18\x07\x20\x01(\x04B\0\x12\x1c\n\x12last_payl\
-    oad_index\x18\x08\x20\x01(\x04B\0:\0\"\x92\x01\n\x11RaftLogSegmentRef\
-    \x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\
-    \x18\x02\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x03\x20\x01(\
+    \x20\x03(\x0b2\x15.rfpb.RaftEntryRecordB\0:\0\"\xdf\x02\n\x16RaftLogSegm\
+    entBlockRef\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x1b\n\x11co\
+    mpressed_offset\x18\x02\x20\x01(\x04B\0\x12\x1b\n\x11compressed_length\
+    \x18\x03\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x04\x20\x01(\x04B\
+    \0\x12\x14\n\nlast_index\x18\x05\x20\x01(\x04B\0\x12<\n\nentry_type\x18\
+    \x06\x20\x01(\x0e2&.rfpb.RaftLogSegmentBlockRef.EntryTypeB\0\x12\x1d\n\
+    \x13first_payload_index\x18\x07\x20\x01(\x04B\0\x12\x1c\n\x12last_payloa\
+    d_index\x18\x08\x20\x01(\x04B\0\x12\x12\n\x08checksum\x18\t\x20\x01(\rB\
+    \0\"8\n\tEntryType\x12\x0b\n\x07Invalid\x10\0\x12\x0e\n\nPreprocess\x10\
+    \x01\x12\x0c\n\x08Ordinary\x10\x02\x1a\0:\0\"\x92\x01\n\x11RaftLogSegmen\
+    tRef\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_i\
+    d\x18\x02\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x03\x20\x01(\
     \rB\0\x122\n\nblock_refs\x18\x04\x20\x03(\x0b2\x1c.rfpb.RaftLogSegmentBl\
-    ockRefB\0:\0\"\xcc\x01\n\x12RaftLogSegmentMeta\x12\x11\n\x07version\x18\
-    \x01\x20\x01(\rB\0\x12\x12\n\x08checksum\x18\x04\x20\x01(\rB\0\x12\x14\n\
-    \ncluster_id\x18\x05\x20\x01(\x04B\0\x12/\n\x0csegment_refs\x18\x06\x20\
-    \x03(\x0b2\x17.rfpb.RaftLogSegmentRefB\0\x12\x12\n\x08store_id\x18\x07\
-    \x20\x01(\x04B\0\x122\n\x11initial_snapshots\x18\x08\x20\x03(\x0b2\x15.r\
-    fpb.InitialSnapshotB\0:\0\"x\n\x11RaftLogBackupMeta\x12\x14\n\ncluster_i\
-    d\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\x04B\0\
-    \x12#\n\x07regions\x18\x03\x20\x03(\x0b2\x10.rfpb.RegionMetaB\0\x12\x11\
-    \n\x07safe_ts\x18\x04\x20\x01(\x04B\0:\0\"D\n\x15RaftLogBackupResponse\
-    \x12)\n\x07results\x18\x01\x20\x03(\x0b2\x16.rfpb.RegionMetaResultB\0:\0\
-    \"q\n\x10RegionMetaResult\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\
-    \x12)\n\x0bregion_meta\x18\x02\x20\x01(\x0b2\x10.rfpb.RegionMetaH\0B\0\
-    \x12\x11\n\x05error\x18\x05\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\xba\
-    \x01\n\nRegionMeta\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\
-    \n\repoch_version\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\
-    \x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12/\n\x05\
-    state\x18\x05\x20\x01(\x0b2\x1e.rfpb.RaftLogBackupRegionStateB\0\x12#\n\
-    \x19has_missing_commit_record\x18\x06\x20\x01(\x08B\0:\0B\0b\x06proto3\
+    ockRefB\0:\0\"\xb8\x01\n\x12RaftLogSegmentMeta\x12\x11\n\x07version\x18\
+    \x01\x20\x01(\rB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12/\n\
+    \x0csegment_refs\x18\x03\x20\x03(\x0b2\x17.rfpb.RaftLogSegmentRefB\0\x12\
+    \x12\n\x08store_id\x18\x04\x20\x01(\x04B\0\x122\n\x11initial_snapshots\
+    \x18\x05\x20\x03(\x0b2\x15.rfpb.InitialSnapshotB\0:\0\"x\n\x11RaftLogBac\
+    kupMeta\x12\x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_\
+    ts\x18\x02\x20\x01(\x04B\0\x12#\n\x07regions\x18\x03\x20\x03(\x0b2\x10.r\
+    fpb.RegionMetaB\0\x12\x11\n\x07safe_ts\x18\x04\x20\x01(\x04B\0:\0\"D\n\
+    \x15RaftLogBackupResponse\x12)\n\x07results\x18\x01\x20\x03(\x0b2\x16.rf\
+    pb.RegionMetaResultB\0:\0\"q\n\x10RegionMetaResult\x12\x13\n\tregion_id\
+    \x18\x01\x20\x01(\x04B\0\x12)\n\x0bregion_meta\x18\x02\x20\x01(\x0b2\x10\
+    .rfpb.RegionMetaH\0B\0\x12\x11\n\x05error\x18\x03\x20\x01(\x0cH\0B\0B\
+    \x08\n\x06result:\0\"\xba\x01\n\nRegionMeta\x12\x13\n\tregion_id\x18\x01\
+    \x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\x01(\x04B\0\x12\
+    \x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\x04\
+    \x20\x01(\x0cB\0\x12/\n\x05state\x18\x05\x20\x01(\x0b2\x1e.rfpb.RaftLogB\
+    ackupRegionStateB\0\x12#\n\x19has_missing_commit_record\x18\x06\x20\x01(\
+    \x08B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
