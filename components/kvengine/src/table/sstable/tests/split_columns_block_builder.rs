@@ -1,5 +1,18 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
@@ -373,6 +386,30 @@ fn assert_prepared_hybrid_body_matches_layout(
         builder.prepared_encoded_body.as_deref(),
         Some(encoded.as_slice())
     );
+}
+
+#[test]
+fn test_hybrid_selector_preserves_empty_rows_among_column_values() {
+    let row = vec![ROW_V2_VERSION, 0, 1, 0, 0, 0, 1, 1, 0, b'x'];
+    let empty = vec![ROW_V2_VERSION, 0, 0, 0, 0, 0];
+    let mut rows = vec![row; 64];
+    for index in [0, 31, 63] {
+        rows[index] = empty.clone();
+    }
+
+    for (compression, level) in [
+        (NO_COMPRESSION, 0),
+        (LZ4_COMPRESSION, 0),
+        (ZSTD_COMPRESSION, 3),
+    ] {
+        let mut builder = hybrid_selector_builder(&rows);
+        // Exercise normal finalization, including automatic column selection.
+        builder
+            .prepare_finish(compression, level, usize::MAX)
+            .unwrap();
+        assert!(builder.layout.is_some());
+        assert_hybrid_selector_rows(&builder, &rows);
+    }
 }
 
 #[test]

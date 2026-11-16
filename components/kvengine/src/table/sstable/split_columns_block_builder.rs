@@ -1,5 +1,18 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Writer for the SplitColumnsBlock format.
 
@@ -749,8 +762,7 @@ fn encode_states(states: &[CellState]) -> Result<(StateEncoding, Vec<u8>, Vec<u8
         return Ok((StateEncoding::AllNull, Vec::new(), Vec::new(), 0));
     }
     let bitmap_bytes = states.len().div_ceil(8);
-    let mut value_bits = vec![0u8; bitmap_bytes];
-    let mut null_bits = vec![0u8; bitmap_bytes];
+    let mut state_bits = vec![0u8; bitmap_bytes * 2];
     let checkpoint_count = states.len().div_ceil(RANK_CHECKPOINT_STRIDE);
     let rank_capacity = checkpoint_count * COLUMN_RANK_ENTRY_LEN;
     let mut ranks = Vec::with_capacity(rank_capacity);
@@ -761,15 +773,14 @@ fn encode_states(states: &[CellState]) -> Result<(StateEncoding, Vec<u8>, Vec<u8
         }
         match state {
             CellState::Value => {
-                value_bits[row / 8] |= 1 << (row % 8);
+                state_bits[row / 8] |= 1 << (row % 8);
                 value_count += 1;
             }
-            CellState::Null => null_bits[row / 8] |= 1 << (row % 8),
+            CellState::Null => state_bits[bitmap_bytes + row / 8] |= 1 << (row % 8),
             CellState::Absent => {}
         }
     }
-    value_bits.extend_from_slice(&null_bits);
-    Ok((StateEncoding::Bitmaps, value_bits, ranks, value_count))
+    Ok((StateEncoding::Bitmaps, state_bits, ranks, value_count))
 }
 
 fn packed_width_max(width: usize) -> Result<u64> {
@@ -965,9 +976,7 @@ fn dictionary_encoded_len(
 fn encode_dictionary_values(values: &[&[u8]], values_len: usize) -> Option<Vec<u8>> {
     let mut dictionary = BTreeMap::<&[u8], u16>::new();
     for value in values {
-        if !dictionary.contains_key(value) {
-            dictionary.insert(*value, 0);
-        }
+        dictionary.entry(*value).or_insert(0);
     }
     let dictionary_count = u16::try_from(dictionary.len()).ok()?;
     let id_bits = dictionary_id_bits(dictionary.len())?;
@@ -2718,6 +2727,9 @@ impl SplitColumnsBlockBuilder {
             if !prepare_row_v2(self.values.get_entry(row), &mut cells) {
                 return Err(Error::InvalidFileSize);
             }
+            if cells.is_empty() {
+                continue;
+            }
             let count = u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?;
             let count_saving = var_u32_len(count) - var_u32_len(count - 1);
             for (index, cell) in cells.iter().enumerate() {
@@ -3335,6 +3347,7 @@ impl SplitColumnsBlockBuilder {
         }
 
         let body_start = body.len();
+        body.reserve(body_len);
         body.resize(
             body_start
                 .checked_add(HEADER_LEN)
