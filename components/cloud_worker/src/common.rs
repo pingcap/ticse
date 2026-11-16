@@ -62,12 +62,12 @@ impl UploadMemoryReservation {
 
     pub(crate) fn try_grow_to(
         &mut self,
-        total: Option<usize>,
+        total: usize,
         reason: &'static str,
     ) -> Result<(), Response<Body>> {
-        let total = total
-            .filter(|&n| n <= i64::MAX as usize)
-            .ok_or_else(|| Self::reject(self.endpoint, reason))?;
+        if total > i64::MAX as usize {
+            return Err(Self::reject(self.endpoint, reason));
+        }
         if total <= self.metric.bytes {
             return Ok(());
         }

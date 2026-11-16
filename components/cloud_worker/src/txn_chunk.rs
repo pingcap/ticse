@@ -160,9 +160,10 @@ async fn read_body(
     let expected = body.size_hint().exact();
     let mut buf = Vec::new();
     if let Some(len) = expected {
-        let len = usize::try_from(len).ok();
+        let len = usize::try_from(len)
+            .map_err(|_| UploadMemoryReservation::reject("txn_chunk", "memory_receive"))?;
         memory.try_grow_to(len, "memory_receive")?;
-        if buf.try_reserve_exact(len.unwrap()).is_err() {
+        if buf.try_reserve_exact(len).is_err() {
             return Err(UploadMemoryReservation::reject(
                 "txn_chunk",
                 "memory_receive",
@@ -177,22 +178,26 @@ async fn read_body(
                 format!("body read failed: {err}"),
             )
         })?;
-        let needed = buf.len().checked_add(fragment.len());
-        let target = needed.and_then(|needed| {
-            if needed > buf.capacity() {
-                Some(needed.max(buf.capacity().checked_mul(2)?).max(8))
-            } else {
-                Some(buf.capacity())
-            }
-        });
-        let peak = target.and_then(|target| {
-            let overlap = if target > buf.capacity() { target } else { 0 };
+        let needed = buf
+            .len()
+            .checked_add(fragment.len())
+            .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_receive"))?;
+        let target = if needed > buf.capacity() {
+            let doubled = buf
+                .capacity()
+                .checked_mul(2)
+                .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_receive"))?;
+            needed.max(doubled).max(8)
+        } else {
             buf.capacity()
-                .checked_add(overlap)?
-                .checked_add(fragment.len())
-        });
+        };
+        let overlap = if target > buf.capacity() { target } else { 0 };
+        let peak = buf
+            .capacity()
+            .checked_add(overlap)
+            .and_then(|peak| peak.checked_add(fragment.len()))
+            .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_receive"))?;
         memory.try_grow_to(peak, "memory_receive")?;
-        let target = target.unwrap();
         if target > buf.capacity() && buf.try_reserve_exact(target - buf.len()).is_err() {
             return Err(UploadMemoryReservation::reject(
                 "txn_chunk",
@@ -327,8 +332,13 @@ pub(crate) async fn create_txn_chunk(
             Ok(peak) => peak,
             Err(e) => return Ok(reject_upload("txn_chunk", "format_limit", e.to_string())),
         };
-        if let Err(response) = memory.try_grow_to(body.capacity().checked_add(peak), "memory_build")
-        {
+        let total = match body.capacity().checked_add(peak) {
+            Some(total) => total,
+            None => {
+                return Ok(UploadMemoryReservation::reject("txn_chunk", "memory_build"));
+            }
+        };
+        if let Err(response) = memory.try_grow_to(total, "memory_build") {
             return Ok(response);
         }
         if let Err(e) = txn_chunk_builder.add_entry(inner_key, entry.op, entry.action, entry.value)
@@ -342,7 +352,7 @@ pub(crate) async fn create_txn_chunk(
         Ok(peak) => peak,
         Err(e) => return Ok(reject_upload("txn_chunk", "format_limit", e.to_string())),
     };
-    if let Err(response) = memory.try_grow_to(Some(peak), "memory_finish") {
+    if let Err(response) = memory.try_grow_to(peak, "memory_finish") {
         return Ok(response);
     }
     let mut txn_chunk_buf = vec![];
