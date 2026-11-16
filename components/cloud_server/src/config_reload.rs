@@ -122,6 +122,9 @@ impl ReloadContext {
         let mut unknown = Vec::new();
         let mut config = TikvConfig::from_toml_str(contents, &self.config_path, Some(&mut unknown))
             .map_err(|_| ResolutionError::Parse)?;
+        // Known limitation: serde_ignored misses unknown raftstore fields buffered
+        // by Serde for the flattened apply-/store- fields. These unknown settings
+        // may be silently ignored. This gap is currently accepted.
         if !unknown.is_empty() {
             return Err(ResolutionError::UnknownFields);
         }
