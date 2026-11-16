@@ -18,6 +18,7 @@ use std::{
     convert::TryFrom,
     fmt, fs,
     io::{ErrorKind, Write},
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -72,8 +73,15 @@ pub fn with_cop_worker_read_context<T>(keyspace_id: u32, poll: impl FnOnce() -> 
     poll()
 }
 
+/// A file handle with the remote-read policy of its owning snapshot.
 #[derive(Clone)]
 pub struct IaFile {
+    inner: Arc<IaFileInner>,
+    from_ia_region: bool,
+}
+
+/// Immutable file metadata shared by handles with different read policies.
+pub struct IaFileInner {
     pub(crate) id: u64,
     pub(crate) size: u64,
     pub(crate) ftype: FileType,
@@ -81,7 +89,21 @@ pub struct IaFile {
     pub(crate) segment_offsets: Vec<u64>,
     pub(crate) table_meta_file: Arc<dyn File>,
     pub(crate) mgr: IaManager,
-    pub(crate) from_ia_region: bool,
+}
+
+impl IaFileInner {
+    /// Returns the memory weight of the prepared metadata.
+    pub fn mem_size(&self) -> u64 {
+        self.table_meta_file.size() + self.segment_offsets.len() as u64 * 8 + 8 * 3
+    }
+}
+
+impl Deref for IaFile {
+    type Target = IaFileInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl fmt::Debug for IaFile {
@@ -98,6 +120,32 @@ impl fmt::Debug for IaFile {
 }
 
 impl IaFile {
+    /// Binds a snapshot's read policy to metadata already prepared in the
+    /// cache.
+    pub(crate) fn from_inner(inner: Arc<IaFileInner>, from_ia_region: bool) -> Self {
+        Self {
+            inner,
+            from_ia_region,
+        }
+    }
+
+    /// Returns the shared metadata independently of this handle's read policy.
+    pub(crate) fn inner(&self) -> &Arc<IaFileInner> {
+        &self.inner
+    }
+
+    /// Initializes segment boundaries before the file metadata is shared.
+    fn set_segment_offsets(&mut self, segment_offsets: Vec<u64>) -> Result<()> {
+        let id = self.id;
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            Error::IaMgr(format!(
+                "{id} set segment offsets: file metadata is already shared"
+            ))
+        })?;
+        inner.segment_offsets = segment_offsets;
+        Ok(())
+    }
+
     pub fn open(
         id: u64,
         fm: &FileMeta,
@@ -181,13 +229,15 @@ impl IaFile {
             .ok_or(Error::InvalidFileSize)?;
         footer.validate_offsets(table_size)?;
         let mut f = Self {
-            id,
-            size: table_size as u64,
-            ftype: FileType::Sst,
-            table_meta_off,
-            segment_offsets: vec![],
-            table_meta_file,
-            mgr,
+            inner: Arc::new(IaFileInner {
+                id,
+                size: table_size as u64,
+                ftype: FileType::Sst,
+                table_meta_off,
+                segment_offsets: vec![],
+                table_meta_file,
+                mgr,
+            }),
             from_ia_region,
         };
 
@@ -195,10 +245,12 @@ impl IaFile {
             Some(segment_offsets) if segment_offsets.len() >= 2 => {
                 // Require at least two offsets to avoid out-of-bounds in align_to_segment.
                 PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
-                f.segment_offsets = segment_offsets
-                    .iter()
-                    .map(|&offset| u64::from(offset))
-                    .collect();
+                f.set_segment_offsets(
+                    segment_offsets
+                        .iter()
+                        .map(|&offset| u64::from(offset))
+                        .collect(),
+                )?;
             }
             Some(segment_offsets) => {
                 warn!(
@@ -218,13 +270,14 @@ impl IaFile {
     }
 
     fn generate_segment_offsets_for_sst(&mut self, footer: &sstable::Footer) -> Result<()> {
-        self.segment_offsets = sst_segment_offsets(
+        let offsets = sst_segment_offsets(
             self.table_meta_file.as_ref(),
             self.table_meta_off,
             footer,
             self.mgr.segment_size() as u64,
         )?
         .offsets;
+        self.set_segment_offsets(offsets)?;
         debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
         Ok(())
     }
@@ -247,13 +300,15 @@ impl IaFile {
         let table_meta_off = table_offsets.index_offset() as u64;
         let segment_size = mgr.segment_size();
         let mut f = Self {
-            id,
-            size: table_meta_off + meta_size,
-            ftype: FileType::Columnar,
-            table_meta_off,
-            segment_offsets: vec![],
-            table_meta_file: table_meta_file.clone(),
-            mgr,
+            inner: Arc::new(IaFileInner {
+                id,
+                size: table_meta_off + meta_size,
+                ftype: FileType::Columnar,
+                table_meta_off,
+                segment_offsets: vec![],
+                table_meta_file: table_meta_file.clone(),
+                mgr,
+            }),
             from_ia_region,
         };
 
@@ -271,7 +326,7 @@ impl IaFile {
                 builder.push_from_columnar_table_meta(&table_meta);
                 builder.push_boundary(table_meta_off + idx_start as u64);
             }
-            f.segment_offsets = builder.finish().offsets;
+            f.set_segment_offsets(builder.finish().offsets)?;
         }
 
         debug!("{} ia open for columnar: {:?}", id, f);
@@ -316,13 +371,15 @@ impl IaFile {
             table_meta_file
         };
         let f = Self {
-            id,
-            size: file_size,
-            ftype: FileType::VectorIndex,
-            table_meta_off: meta_offset,
-            segment_offsets: vec![meta_offset],
-            table_meta_file,
-            mgr,
+            inner: Arc::new(IaFileInner {
+                id,
+                size: file_size,
+                ftype: FileType::VectorIndex,
+                table_meta_off: meta_offset,
+                segment_offsets: vec![meta_offset],
+                table_meta_file,
+                mgr,
+            }),
             from_ia_region,
         };
 
@@ -348,13 +405,15 @@ impl IaFile {
         let total_file_size = table_meta_off + meta_size;
 
         let mut f = Self {
-            id,
-            size: total_file_size,
-            ftype: FileType::FtsPackedFile,
-            table_meta_off,
-            segment_offsets: vec![],
-            table_meta_file: table_meta_file.clone(),
-            mgr,
+            inner: Arc::new(IaFileInner {
+                id,
+                size: total_file_size,
+                ftype: FileType::FtsPackedFile,
+                table_meta_off,
+                segment_offsets: vec![],
+                table_meta_file: table_meta_file.clone(),
+                mgr,
+            }),
             from_ia_region,
         };
 
@@ -368,7 +427,7 @@ impl IaFile {
                     id, e
                 ))
             })?;
-        f.segment_offsets = segments;
+        f.set_segment_offsets(segments)?;
 
         debug!("{} ia open for fts packed: {:?}", id, f);
         Ok(f)
@@ -392,13 +451,15 @@ impl IaFile {
         let total_file_size = table_meta_off + meta_size;
 
         let mut f = Self {
-            id,
-            size: total_file_size,
-            ftype: FileType::FtsDedicatedFile,
-            table_meta_off,
-            segment_offsets: vec![],
-            table_meta_file: table_meta_file.clone(),
-            mgr,
+            inner: Arc::new(IaFileInner {
+                id,
+                size: total_file_size,
+                ftype: FileType::FtsDedicatedFile,
+                table_meta_off,
+                segment_offsets: vec![],
+                table_meta_file: table_meta_file.clone(),
+                mgr,
+            }),
             from_ia_region,
         };
 
@@ -414,7 +475,7 @@ impl IaFile {
                         id, e
                     ))
                 })?;
-        f.segment_offsets = segments;
+        f.set_segment_offsets(segments)?;
 
         debug!("{} ia open for fts dedicated: {:?}", id, f);
         Ok(f)
@@ -440,23 +501,27 @@ impl IaFile {
         footer.validate(table_meta_off + meta_size)?;
         let segment_size = mgr.segment_size() as u64;
         let mut f = Self {
-            id,
-            size: table_meta_off + meta_size,
-            ftype: FileType::Blob,
-            table_meta_off,
-            segment_offsets: vec![],
-            table_meta_file: table_meta_file.clone(),
-            mgr,
+            inner: Arc::new(IaFileInner {
+                id,
+                size: table_meta_off + meta_size,
+                ftype: FileType::Blob,
+                table_meta_off,
+                segment_offsets: vec![],
+                table_meta_file: table_meta_file.clone(),
+                mgr,
+            }),
             from_ia_region,
         };
 
-        f.segment_offsets = blob_segment_offsets(
-            table_meta_file.as_ref(),
-            table_meta_off,
-            &footer,
-            segment_size,
-        )?
-        .offsets;
+        f.set_segment_offsets(
+            blob_segment_offsets(
+                table_meta_file.as_ref(),
+                table_meta_off,
+                &footer,
+                segment_size,
+            )?
+            .offsets,
+        )?;
 
         Ok(f)
     }
@@ -799,7 +864,7 @@ impl File for IaFile {
     }
 
     fn mem_size(&self) -> u64 {
-        self.table_meta_file.size() + self.segment_offsets.len() as u64 * 8 + 8 * 3 + 1
+        self.inner.mem_size() + 1
     }
 }
 
@@ -1166,6 +1231,55 @@ mod tests {
     };
 
     #[test]
+    fn test_set_segment_offsets_rejects_shared_metadata() {
+        use crate::{
+            dfs::InMemFs,
+            ia::util::{IaCapacity, IaManagerOptionsBuilder},
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(1024.into()))
+            .segment_size(64)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(
+            options,
+            Arc::new(InMemFs::new()),
+            None,
+            runtime.handle().clone().into(),
+        )
+        .unwrap();
+        let mut file = IaFile::from_inner(
+            Arc::new(IaFileInner {
+                id: 1,
+                size: 4,
+                ftype: FileType::Sst,
+                table_meta_off: 4,
+                segment_offsets: vec![0, 4],
+                table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
+                mgr,
+            }),
+            true,
+        );
+
+        file.set_segment_offsets(vec![0, 2, 4]).unwrap();
+        let shared = file.clone();
+        let result = file.set_segment_offsets(vec![0, 1, 4]);
+        assert!(matches!(result, Err(Error::IaMgr(_))));
+        assert_eq!(file.segment_offsets, vec![0, 2, 4]);
+        assert_eq!(shared.segment_offsets, vec![0, 2, 4]);
+
+        drop(shared);
+        file.set_segment_offsets(vec![0, 1, 4]).unwrap();
+        assert_eq!(file.segment_offsets, vec![0, 1, 4]);
+    }
+
+    #[test]
     fn test_sst_segment_offsets_cover_both_regions() {
         let mut builder = new_table_builder_for_test(1);
         for i in 0..500 {
@@ -1367,13 +1481,15 @@ mod tests {
         )
         .unwrap();
         let file = IaFile {
-            id: 1,
-            size: 4,
-            ftype: FileType::Sst,
-            table_meta_off: 0,
-            segment_offsets: vec![0, 4],
-            table_meta_file: Arc::new(InMemFile::new(1, Bytes::from_static(b"meta"))),
-            mgr,
+            inner: Arc::new(IaFileInner {
+                id: 1,
+                size: 4,
+                ftype: FileType::Sst,
+                table_meta_off: 0,
+                segment_offsets: vec![0, 4],
+                table_meta_file: Arc::new(InMemFile::new(1, Bytes::from_static(b"meta"))),
+                mgr,
+            }),
             from_ia_region: true,
         };
         let before = ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get();
