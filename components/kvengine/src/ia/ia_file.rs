@@ -78,7 +78,7 @@ pub struct IaFile {
     pub(crate) size: u64,
     pub(crate) ftype: FileType,
     pub(crate) table_meta_off: u64,
-    pub(crate) segment_offsets: Vec<u64>,
+    pub(crate) segment_offsets: Arc<[u64]>,
     pub(crate) table_meta_file: Arc<dyn File>,
     pub(crate) mgr: IaManager,
     pub(crate) from_ia_region: bool,
@@ -185,7 +185,7 @@ impl IaFile {
             size: table_size as u64,
             ftype: FileType::Sst,
             table_meta_off,
-            segment_offsets: vec![],
+            segment_offsets: Arc::default(),
             table_meta_file,
             mgr,
             from_ia_region,
@@ -224,7 +224,8 @@ impl IaFile {
             footer,
             self.mgr.segment_size() as u64,
         )?
-        .offsets;
+        .offsets
+        .into();
         debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
         Ok(())
     }
@@ -251,7 +252,7 @@ impl IaFile {
             size: table_meta_off + meta_size,
             ftype: FileType::Columnar,
             table_meta_off,
-            segment_offsets: vec![],
+            segment_offsets: Arc::default(),
             table_meta_file: table_meta_file.clone(),
             mgr,
             from_ia_region,
@@ -271,7 +272,7 @@ impl IaFile {
                 builder.push_from_columnar_table_meta(&table_meta);
                 builder.push_boundary(table_meta_off + idx_start as u64);
             }
-            f.segment_offsets = builder.finish().offsets;
+            f.segment_offsets = builder.finish().offsets.into();
         }
 
         debug!("{} ia open for columnar: {:?}", id, f);
@@ -320,7 +321,7 @@ impl IaFile {
             size: file_size,
             ftype: FileType::VectorIndex,
             table_meta_off: meta_offset,
-            segment_offsets: vec![meta_offset],
+            segment_offsets: vec![meta_offset].into(),
             table_meta_file,
             mgr,
             from_ia_region,
@@ -352,7 +353,7 @@ impl IaFile {
             size: total_file_size,
             ftype: FileType::FtsPackedFile,
             table_meta_off,
-            segment_offsets: vec![],
+            segment_offsets: Arc::default(),
             table_meta_file: table_meta_file.clone(),
             mgr,
             from_ia_region,
@@ -368,7 +369,7 @@ impl IaFile {
                     id, e
                 ))
             })?;
-        f.segment_offsets = segments;
+        f.segment_offsets = segments.into();
 
         debug!("{} ia open for fts packed: {:?}", id, f);
         Ok(f)
@@ -396,7 +397,7 @@ impl IaFile {
             size: total_file_size,
             ftype: FileType::FtsDedicatedFile,
             table_meta_off,
-            segment_offsets: vec![],
+            segment_offsets: Arc::default(),
             table_meta_file: table_meta_file.clone(),
             mgr,
             from_ia_region,
@@ -414,7 +415,7 @@ impl IaFile {
                         id, e
                     ))
                 })?;
-        f.segment_offsets = segments;
+        f.segment_offsets = segments.into();
 
         debug!("{} ia open for fts dedicated: {:?}", id, f);
         Ok(f)
@@ -444,7 +445,7 @@ impl IaFile {
             size: table_meta_off + meta_size,
             ftype: FileType::Blob,
             table_meta_off,
-            segment_offsets: vec![],
+            segment_offsets: Arc::default(),
             table_meta_file: table_meta_file.clone(),
             mgr,
             from_ia_region,
@@ -456,7 +457,8 @@ impl IaFile {
             &footer,
             segment_size,
         )?
-        .offsets;
+        .offsets
+        .into();
 
         Ok(f)
     }
@@ -1371,7 +1373,7 @@ mod tests {
             size: 4,
             ftype: FileType::Sst,
             table_meta_off: 0,
-            segment_offsets: vec![0, 4],
+            segment_offsets: vec![0, 4].into(),
             table_meta_file: Arc::new(InMemFile::new(1, Bytes::from_static(b"meta"))),
             mgr,
             from_ia_region: true,

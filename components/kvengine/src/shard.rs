@@ -599,8 +599,10 @@ impl Shard {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
             for (id, fm) in &ids {
-                let file = if fm.can_use_ia() && charge_ia_remote_read {
-                    ctx.meta_file_cache.get(id)
+                let file = if fm.can_use_ia() {
+                    ctx.meta_file_cache
+                        .get(id)
+                        .map(|file| Self::with_ia_remote_read_charge(file, charge_ia_remote_read))
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
@@ -858,50 +860,32 @@ impl Shard {
             }
             IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
-                    if charge_ia_remote_read {
-                        let file = meta_file_cache
-                            .get_or_insert_async(&id, async move {
-                                let data_dir = get_local_dir(data_dirs, id);
-                                let data = IaFile::prepare_table_meta(
-                                    id,
-                                    fm.file_type,
-                                    fm.table_meta_off as u64,
-                                    data_dir.as_path(),
-                                    opts,
-                                    ia_mgr,
-                                    Some(fs),
-                                )
-                                .await?;
-                                Self::prepare_ia_file_with_meta_data(
-                                    id,
-                                    fm,
-                                    data,
-                                    ia_mgr,
-                                    charge_ia_remote_read,
-                                )
-                            })
+                    let file = meta_file_cache
+                        .get_or_insert_async(&id, async move {
+                            let data_dir = get_local_dir(data_dirs, id);
+                            let data = IaFile::prepare_table_meta(
+                                id,
+                                fm.file_type,
+                                fm.table_meta_off as u64,
+                                data_dir.as_path(),
+                                opts,
+                                ia_mgr,
+                                Some(fs),
+                            )
                             .await?;
-                        Ok(file)
-                    } else {
-                        let data_dir = get_local_dir(data_dirs, id);
-                        let data = IaFile::prepare_table_meta(
-                            id,
-                            fm.file_type,
-                            fm.table_meta_off as u64,
-                            data_dir.as_path(),
-                            opts,
-                            ia_mgr,
-                            Some(fs),
-                        )
+                            Self::prepare_ia_file_with_meta_data(
+                                id,
+                                fm,
+                                data,
+                                ia_mgr,
+                                charge_ia_remote_read,
+                            )
+                        })
                         .await?;
-                        Self::prepare_ia_file_with_meta_data(
-                            id,
-                            fm,
-                            data,
-                            ia_mgr,
-                            charge_ia_remote_read,
-                        )
-                    }
+                    Ok(Self::with_ia_remote_read_charge(
+                        file,
+                        charge_ia_remote_read,
+                    ))
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
@@ -922,6 +906,25 @@ impl Shard {
                 }
             }
         }
+    }
+
+    /// Shares cached metadata while keeping the read charge local to this
+    /// snapshot.
+    fn with_ia_remote_read_charge(
+        file: Arc<dyn table::file::File>,
+        charge_ia_remote_read: bool,
+    ) -> Arc<dyn table::file::File> {
+        let file = file
+            .as_any()
+            .downcast::<IaFile>()
+            .expect("meta file cache stores IA files");
+        if file.from_ia_region == charge_ia_remote_read {
+            return file;
+        }
+        Arc::new(IaFile {
+            from_ia_region: charge_ia_remote_read,
+            ..(*file).clone()
+        })
     }
 
     fn prepare_ia_file_with_meta_data(
@@ -5508,6 +5511,187 @@ mod tests {
         memtable::CfTable,
         sstable::{BlockCache, SsTable, test_util::new_table_builder_for_test},
     };
+
+    #[rstest::rstest]
+    #[case::standard_first_on_dfs(false, false)]
+    #[case::ia_first_on_dfs(true, false)]
+    #[case::standard_first_on_caller(false, true)]
+    #[case::ia_first_on_caller(true, true)]
+    fn test_remote_snapshot_reuses_metadata_with_its_own_read_charge(
+        #[case] first_ia: bool,
+        #[case] prepare_on_caller: bool,
+    ) {
+        use tikv_util::config::ReadableSize;
+
+        use crate::{
+            context::new_meta_file_cache,
+            dfs::{Dfs, InMemFs},
+            ia::{
+                ia_file::table_meta_file_local_path,
+                util::{IaCapacity, IaManagerOptionsBuilder},
+            },
+            table::file::File,
+            txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let meta_dir = tempfile::tempdir().unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(ReadableSize::mb(8).0.into()))
+            .segment_size(4096)
+            .build()
+            .unwrap();
+        let ia_mgr =
+            IaManager::new(options, fs.clone(), None, runtime.handle().clone().into()).unwrap();
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            fs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let ctx = SnapCtx {
+            dfs: fs.clone(),
+            master_key: MasterKey::new(&[1; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: table::fts::FtsCache::disabled(),
+            fts_delta_cache: table::fts::FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::Enabled(ia_mgr.clone(), Arc::new(vec![meta_dir.path().into()])),
+            prepare_type: PrepareType::All,
+            read_columnar: false,
+            prepare_on_caller,
+            meta_file_cache: new_meta_file_cache(ReadableSize::mb(1).0),
+            columnar_meta_cache: table::columnar::ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: Duration::from_secs(2),
+        };
+
+        // Both storage classes reference the same immutable SST.
+        let file_id = 42;
+        let mut builder = new_table_builder_for_test(file_id);
+        let value = Value::new_with_meta_version(0, 10, 0, &[b'x'; 256]);
+        for i in 0..256 {
+            let key = format!("key{:04}", i);
+            builder
+                .add(InnerKey::from_inner_buf(key.as_bytes()), &value, None)
+                .unwrap();
+        }
+        let mut data = Vec::new();
+        builder.finish(0, &mut data).unwrap();
+        let data = Bytes::from(data);
+        let sst = SsTable::new(
+            Arc::new(InMemFile::new(file_id, data.clone())),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        runtime
+            .block_on(fs.create(file_id, data.clone(), dfs::Options::default()))
+            .unwrap();
+        let table_create = sst.to_table_create(WRITE_CF, 1);
+        let fm = FileMeta::from_table(&table_create);
+        let meta_path = table_meta_file_local_path(file_id, FileType::Sst, meta_dir.path());
+        let mut handles = Vec::new();
+
+        for (read_index, charge_ia_remote_read) in
+            [first_ia, !first_ia, first_ia].iter().copied().enumerate()
+        {
+            let mut change_set = pb::ChangeSet::default();
+            change_set.set_shard_id(1);
+            change_set.set_shard_ver(1);
+            let snapshot = change_set.mut_snapshot();
+            snapshot.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+            snapshot.mut_table_creates().push(table_create.clone());
+            if charge_ia_remote_read {
+                let spec: StorageClassSpec = schema::schema::StorageClass::Ia.into();
+                set_shard_property(STORAGE_CLASS_KEY, snapshot.mut_properties(), spec.marshal());
+            }
+            let shard = runtime
+                .block_on(Shard::from_change_set(
+                    "test-meta-cache",
+                    &ctx,
+                    change_set,
+                    vec![],
+                    true,
+                ))
+                .unwrap();
+            let file = shard.get_data().get_cf(WRITE_CF).levels[0].tables[0]
+                .try_get_ia_file()
+                .unwrap();
+            assert_eq!(file.from_ia_region, charge_ia_remote_read);
+
+            let cached = ctx
+                .meta_file_cache
+                .get(&file_id)
+                .expect("all storage classes cache metadata");
+            let cached = cached.as_any().downcast::<IaFile>().unwrap();
+            assert_eq!(cached.from_ia_region, first_ia);
+            assert!(Arc::ptr_eq(&cached.segment_offsets, &file.segment_offsets));
+            assert!(Arc::ptr_eq(&cached.table_meta_file, &file.table_meta_file));
+
+            // Remove local metadata so later snapshots must reuse the parsed cache entry.
+            if read_index == 0 {
+                std::fs::remove_file(&meta_path).unwrap();
+                // Exercise the cache-fill path after another snapshot has filled the entry.
+                let prepared = runtime
+                    .block_on(Shard::prepare_file(
+                        file_id,
+                        &fm,
+                        fs.as_ref(),
+                        &dfs::Options::default(),
+                        &ctx.ia_ctx,
+                        ctx.meta_file_cache.clone(),
+                        ctx.strict_file_memory_quota.clone(),
+                        ctx.strict_file_memory_quota_wait_timeout,
+                        !first_ia,
+                    ))
+                    .unwrap()
+                    .as_any()
+                    .downcast::<IaFile>()
+                    .unwrap();
+                assert_eq!(prepared.from_ia_region, !first_ia);
+                assert!(Arc::ptr_eq(
+                    &cached.segment_offsets,
+                    &prepared.segment_offsets
+                ));
+                assert!(!meta_path.exists());
+            }
+
+            // Fetch a different uncached segment for each snapshot and check actual limiter
+            // charges.
+            let offset = file.segment_offsets[read_index];
+            let ident = file.get_segment_ident(offset).unwrap();
+            assert!(!ia_mgr.is_segment_cached(ident));
+            let before = ia_mgr.remote_read_total_bytes_consumed();
+            let read = runtime.block_on(file.read_async(offset, 1)).unwrap();
+            assert_eq!(read.as_ref(), &data[offset as usize..offset as usize + 1]);
+            let expected_charge = if charge_ia_remote_read {
+                ident.size() as usize
+            } else {
+                0
+            };
+            assert_eq!(
+                ia_mgr.remote_read_total_bytes_consumed() - before,
+                expected_charge
+            );
+            handles.push(file);
+        }
+        assert_eq!(handles[0].from_ia_region, first_ia);
+        assert_eq!(handles[1].from_ia_region, !first_ia);
+        assert_eq!(handles[2].from_ia_region, first_ia);
+        assert!(!meta_path.exists());
+    }
 
     fn blob_layout_key(i: usize) -> Vec<u8> {
         format!("key{:04}", i).into_bytes()

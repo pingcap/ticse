@@ -2158,7 +2158,7 @@ pub mod tests {
                         size: 1,
                         ftype: FileType::Sst,
                         table_meta_off: 1,
-                        segment_offsets: vec![0, 1],
+                        segment_offsets: vec![0, 1].into(),
                         table_meta_file: Arc::new(crate::table::file::InMemFile::new(
                             1,
                             Bytes::new(),

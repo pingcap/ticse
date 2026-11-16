@@ -1852,7 +1852,10 @@ Why:
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
-- Meta file cache reduces repeated reads of table metadata.
+- Meta file cache shares prepared IA metadata across storage classes. Snapshot
+  handles share immutable segment offsets and metadata bytes while retaining
+  their own IA remote-read charge flag, so storage-class changes cannot reuse
+  another snapshot's read-throttling policy.
 
 Why:
 
