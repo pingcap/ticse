@@ -1830,8 +1830,8 @@ Why:
   block/filter identities at orderly shutdown and replays live local entries.
   Foreground cache initializers take priority; replay neither repairs files nor
   waits for encryption keys. Voluntary leader transfers wait for 90% warmed
-  weight or five minutes, independently of blocked IO. Release held index memory
-  before waiting for larger reservations to avoid inter-worker hold-and-wait.
+  weight or five minutes, independently of blocked IO. Manifest metadata is
+  bounded by a quarter of cache capacity; truncation reduces the replay target.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

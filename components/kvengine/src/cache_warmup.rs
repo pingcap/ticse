@@ -27,10 +27,8 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use tikv_util::{
-    memory::{MemoryLimiter, MemoryLimiterGuard},
-    sys::{self, SysQuota, thread::StdThreadBuildWrapper},
-};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use tikv_util::sys::{self, SysQuota, thread::StdThreadBuildWrapper};
 
 use crate::{
     Engine, WRITE_CF,
@@ -52,6 +50,8 @@ pub struct CaptureStats {
     #[serde(default)]
     pub selected_filters: usize,
     pub selected_cache_bytes: u64,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +82,100 @@ pub struct CacheWarmupManifest {
     engine: u64,
     records: Vec<Record>,
     pub capture: CaptureStats,
+}
+
+fn manifest_record_limit(cache_capacity: u64) -> usize {
+    // A quarter of the cache is available for manifest metadata. Four record
+    // widths cover Vec growth (old + new allocation) and both deduplication sets.
+    (cache_capacity / 4 / (4 * size_of::<Record>()) as u64) as usize
+}
+
+// Keep the existing JSON format while bounding allocation before loading
+// records. Excess records are parsed without retaining them, including after
+// downsizing.
+struct ManifestReader(usize);
+
+impl<'de> Visitor<'de> for ManifestReader {
+    type Value = CacheWarmupManifest;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a cache warmup manifest")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Version,
+            Engine,
+            Records,
+            Capture,
+            #[serde(other)]
+            Ignore,
+        }
+        let (mut version, mut engine, mut records, mut capture) = (None, None, None, None);
+        while let Some(field) = map.next_key()? {
+            match field {
+                Field::Version => version = Some(map.next_value()?),
+                Field::Engine => engine = Some(map.next_value()?),
+                Field::Capture => capture = Some(map.next_value::<CaptureStats>()?),
+                Field::Records => {
+                    if records.is_some() {
+                        return Err(de::Error::duplicate_field("records"));
+                    }
+                    records = Some(map.next_value_seed(RecordReader(self.0))?);
+                }
+                Field::Ignore => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        let (records, truncated) = records.ok_or_else(|| de::Error::missing_field("records"))?;
+        let mut capture = capture.ok_or_else(|| de::Error::missing_field("capture"))?;
+        capture.truncated |= truncated;
+        Ok(CacheWarmupManifest {
+            version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+            engine: engine.ok_or_else(|| de::Error::missing_field("engine"))?,
+            records,
+            capture,
+        })
+    }
+}
+
+struct RecordReader(usize);
+
+impl<'de> DeserializeSeed<'de> for RecordReader {
+    type Value = (Vec<Record>, bool);
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RecordReader {
+    type Value = (Vec<Record>, bool);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cache warmup records")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut records = Vec::with_capacity(self.0.min(1));
+        while records.len() < self.0 {
+            let Some(record) = seq.next_element()? else {
+                return Ok((records, false));
+            };
+            records.push(record);
+        }
+        let mut truncated = false;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            truncated = true;
+        }
+        Ok((records, truncated))
+    }
 }
 
 /// Progress of the single automatic startup replay. A synchronous read may
@@ -187,7 +281,15 @@ impl Engine {
         // Consume the hint once; a crash during this startup must not replay an
         // old working set on every later restart.
         fs::remove_file(&path)?;
-        let manifest = serde_json::from_reader(BufReader::new(file))?;
+        let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
+        let manifest = serde::Deserializer::deserialize_map(
+            &mut deserializer,
+            ManifestReader(manifest_record_limit(self.cache.warmup_capacity())),
+        )?;
+        deserializer.end()?;
+        if manifest.capture.truncated {
+            info!("startup cache warmup manifest truncated"; "records" => manifest.records.len());
+        }
         let report = self.replay_cache_warmup(manifest)?;
         info!("startup cache warmup finished"; "engine" => self.get_engine_id(), "report" => ?report);
         Ok(())
@@ -211,13 +313,14 @@ impl Engine {
     }
 
     /// Captures resident WRITE_CF L1+ blocks and filters without disk reads or
-    /// updating access accounting. Captures all eligible resident identities;
-    /// shutdown waits for the in-memory scan to finish.
+    /// updating access accounting. Metadata is capped at a quarter of cache
+    /// capacity; shutdown waits for the in-memory scan to finish.
     pub fn capture_cache_warmup(&self) -> CacheWarmupManifest {
+        let record_limit = manifest_record_limit(self.cache.warmup_capacity());
         let mut manifest = CacheWarmupManifest {
             version: MANIFEST_VERSION,
             engine: self.get_engine_id(),
-            records: Vec::new(),
+            records: Vec::with_capacity(record_limit.min(1)),
             capture: CaptureStats::default(),
         };
         let mut keys = HashSet::new();
@@ -244,6 +347,10 @@ impl Engine {
                         .peek_warmup(&filter_key)
                         .filter(|item| matches!(item, CacheItem::Filter(_)));
                     if let Some(item) = cached_filter {
+                        if manifest.records.len() == record_limit {
+                            manifest.capture.truncated = true;
+                            return manifest;
+                        }
                         manifest.records.push(Record {
                             source: source.clone(),
                             position: None,
@@ -267,9 +374,14 @@ impl Engine {
                         let Some(CacheItem::Block(block)) = self.cache.peek_warmup(&key) else {
                             continue;
                         };
-                        if !keys.insert(key) {
+                        if keys.contains(&key) {
                             continue;
                         }
+                        if manifest.records.len() == record_limit {
+                            manifest.capture.truncated = true;
+                            return manifest;
+                        }
+                        keys.insert(key);
                         let decoded_len = block.len();
                         let weight = BlockCache::warmup_weight(&key, &CacheItem::Block(block));
                         manifest.records.push(Record {
@@ -307,7 +419,6 @@ impl Engine {
             started: state.started,
             timeout: state.timeout,
             report: state.report.clone(),
-            memory: MemoryLimiter::new(sys::memory_usage_throttling_level(), None),
             records: Vec::new(),
             next: Mutex::new(0),
         };
@@ -412,7 +523,6 @@ struct Replay {
     started: Instant,
     timeout: Duration,
     report: Arc<Mutex<WarmupReport>>,
-    memory: MemoryLimiter,
     records: Vec<Record>,
     next: Mutex<usize>,
 }
@@ -437,32 +547,6 @@ impl Replay {
             .get(source.table_slot)?;
         // SST ids identify immutable files; physical ranges come from this table.
         (table.id() == source.file).then(|| table.clone())
-    }
-
-    fn memory_fits(&self, bytes: usize) -> bool {
-        bytes as u64 <= self.memory.capacity()
-    }
-
-    // Reserve against process headroom as well as other workers' reservations.
-    // RSS may already include some reserved buffers; counting them again is
-    // conservative and covers allocations not yet visible in the RSS sample.
-    fn try_reserve_memory(&self, bytes: usize) -> Option<MemoryLimiterGuard> {
-        let headroom =
-            sys::memory_usage_throttling_level().saturating_sub(sys::get_global_memory_usage());
-        self.memory.acquire_with_limit(bytes as u64, headroom).ok()
-    }
-
-    fn reserve_memory(&self, bytes: usize) -> table::Result<MemoryLimiterGuard> {
-        if !self.memory_fits(bytes) {
-            return Err(invalid("warmup memory budget exhausted"));
-        }
-        while !self.stopped() {
-            if let Some(guard) = self.try_reserve_memory(bytes) {
-                return Ok(guard);
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        Err(invalid("warmup cancelled"))
     }
 
     fn read(&self, file: &dyn File, offset: u64, length: usize) -> table::Result<Bytes> {
@@ -590,39 +674,11 @@ impl Replay {
         records: &[Record],
     ) -> table::Result<()> {
         let index_len = table.current_index_size() as usize;
-        let index_bytes = index_len + size_of::<Index>();
-        let mut index_memory = self.reserve_memory(index_bytes)?;
-        let load_index = || match table.warmup_cached_index() {
-            Some(index) => Ok(index),
-            None => self
-                .read(file, table.index_offset() as u64, index_len)
-                .and_then(|raw| table.warmup_decode_index(raw)),
-        };
-        let mut index = load_index()?;
-        let block_bytes = records
-            .iter()
-            .filter_map(|record| {
-                let position = record.position?;
-                let (_, _, length) = table.warmup_block_location(&index, position).ok()?;
-                let bytes = length
-                    .saturating_mul(2)
-                    .saturating_add(record.decoded_len)
-                    .saturating_add(32);
-                self.memory_fits(index_bytes.saturating_add(bytes))
-                    .then_some(bytes)
-            })
-            .max()
-            .unwrap_or(0);
-        // Reserve the largest block once for this table. If other workers hold
-        // the budget, release the index before waiting so they can finish.
-        let _block_memory = match self.try_reserve_memory(block_bytes) {
-            Some(guard) => Some(guard),
+        let index = match table.warmup_cached_index() {
+            Some(index) => index,
             None => {
-                drop(index);
-                drop(index_memory);
-                index_memory = self.reserve_memory(index_bytes + block_bytes)?;
-                index = load_index()?;
-                None
+                let raw = self.read(file, table.index_offset() as u64, index_len)?;
+                table.warmup_decode_index(raw)?
             }
         };
         let (index_key, index_item) = table.warmup_index_item(index.clone());
@@ -635,8 +691,6 @@ impl Replay {
                 self.report.lock().failed_blocks += 1;
             }
         }
-        drop(index);
-        drop(index_memory);
         Ok(())
     }
 
@@ -647,11 +701,9 @@ impl Replay {
         source: &Source,
     ) -> table::Result<Option<usize>> {
         let (key, offset, length) = table.warmup_filter_location();
-        let _memory;
         let item = if let Some(item @ CacheItem::Filter(_)) = self.engine.cache.peek_warmup(&key) {
             item
         } else {
-            _memory = self.reserve_memory(length + size_of::<xorf::BinaryFuse8>())?;
             let raw = self.read(file, offset as u64, length)?;
             table.warmup_decode_filter(raw)?
         };
@@ -685,14 +737,6 @@ impl Replay {
             }
             block
         } else {
-            let memory = length
-                .saturating_mul(2)
-                .saturating_add(record.decoded_len)
-                .saturating_add(table.current_index_size() as usize)
-                .saturating_add(size_of::<Index>() + 32);
-            if !self.memory_fits(memory) {
-                return Err(invalid("warmup memory budget exhausted"));
-            }
             let raw = self.read(file, offset as u64, length)?;
             table.warmup_decode_block(raw, key, offset, record.decoded_len)?
         };

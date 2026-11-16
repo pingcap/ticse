@@ -339,9 +339,9 @@ fn test_replay_rejects_stale_identity_and_wrong_block_lengths() {
 }
 
 #[test]
-fn test_capture_and_restore_large_manifest_without_truncation() {
+fn test_manifest_limit_bounds_capture_and_downsized_restart() {
     let dir = TempDir::new().unwrap();
-    let blocks = 400_000;
+    let blocks = 1024;
     let path = write_table_file(
         &dir,
         Builder::new(700, 1, NO_COMPRESSION, 1, ChecksumType::Crc32, None),
@@ -350,9 +350,15 @@ fn test_capture_and_restore_large_manifest_without_truncation() {
     );
 
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
-    // Keep the large index resident alongside many tiny blocks.
-    engine.cache.set_capacity(128 << 30).unwrap();
+    engine.cache.set_capacity(4 << 20).unwrap();
     populate(&table);
+    let full = engine.capture_cache_warmup();
+    assert_eq!(full.records.len(), blocks);
+    assert!(!full.capture.truncated);
+
+    // Capture many tiny resident blocks under the smaller metadata allowance.
+    engine.cache.set_capacity(1 << 20).unwrap();
+    let capture_limit = manifest_record_limit(engine.cache.warmup_capacity());
     engine.start_cache_warmup();
     let state = engine.startup_cache_warmup.get().unwrap();
     while state.report.lock().worker_running {
@@ -361,15 +367,33 @@ fn test_capture_and_restore_large_manifest_without_truncation() {
     }
     engine.save_cache_warmup().unwrap();
     let manifest_path = engine.opts.local_dirs[0].join(MANIFEST_FILE);
-    assert!(fs::metadata(&manifest_path).unwrap().len() > 64 << 20);
     let manifest: CacheWarmupManifest =
         serde_json::from_reader(BufReader::new(fs::File::open(&manifest_path).unwrap())).unwrap();
-    assert_eq!(manifest.capture.selected_blocks, blocks);
-    assert_eq!(manifest.records.len(), blocks);
-    drop(manifest);
+    assert_eq!(manifest.capture.selected_blocks, capture_limit);
+    assert_eq!(manifest.records.len(), capture_limit);
+    assert!(manifest.capture.truncated);
+
+    // Bound deserialization before Vec growth, including zero and exact limits.
+    let encoded = serde_json::to_vec(&full).unwrap();
+    for limit in [0, 1, blocks, blocks + 1] {
+        let mut reader = serde_json::Deserializer::from_slice(&encoded);
+        let loaded =
+            serde::Deserializer::deserialize_map(&mut reader, ManifestReader(limit)).unwrap();
+        reader.end().unwrap();
+        assert_eq!(loaded.records.len(), limit.min(blocks));
+        assert!(loaded.records.capacity() <= limit.saturating_mul(2));
+        assert_eq!(loaded.capture.truncated, limit < blocks);
+    }
 
     let (restored, _) = open_engine(&path, EncryptionState::Disabled);
-    restored.cache.set_capacity(128 << 30).unwrap();
+    // A second shrink must also limit loading an already saved larger hint.
+    restored.cache.set_capacity(512 << 10).unwrap();
+    let load_limit = manifest_record_limit(restored.cache.warmup_capacity());
+    assert!(load_limit < capture_limit);
+    let expected_weight: u64 = manifest.records[..load_limit]
+        .iter()
+        .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
+        .sum();
     fs::rename(
         manifest_path,
         restored.opts.local_dirs[0].join(MANIFEST_FILE),
@@ -385,7 +409,8 @@ fn test_capture_and_restore_large_manifest_without_truncation() {
     }
     let report = state.report.lock();
     assert_eq!(report.failed_blocks, 0);
-    assert!(report.completed_blocks >= (blocks * 9 / 10) as u64);
+    assert_eq!(report.planned_weight, expected_weight);
+    assert!(report.completed_blocks >= (load_limit * 9 / 10) as u64);
     assert!(report.mostly_warmed());
 }
 
