@@ -205,15 +205,42 @@ fn test_rfengine_recover_from_unhealthy() {
 /// MANIFEST checkpoint before accepting that epoch.
 #[test]
 fn test_manifest_persist_uncertain_does_not_recompact_epoch() {
+    const CHILD_DIR_ENV: &str = "CSE_MANIFEST_UNCERTAIN_WORKER_CHILD_DIR";
+    const CHILD_TEST: &str =
+        "cases::test_rfengine::test_manifest_persist_uncertain_does_not_recompact_epoch";
+
+    // Other tests can install a process-exiting panic hook. Let only the child
+    // restore Rust's default hook so this test can observe the worker unwind.
+    if let Some(dir) = env::var_os(CHILD_DIR_ENV) {
+        drop(std::panic::take_hook());
+        check_manifest_uncertainty_worker(Path::new(&dir));
+        fs::write(Path::new(&dir).join("worker-checked"), b"").unwrap();
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", CHILD_TEST, "--nocapture"])
+        .env(CHILD_DIR_ENV, temp_dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && temp_dir.path().join("worker-checked").exists(),
+        "MANIFEST worker checks must pass in the child:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn check_manifest_uncertainty_worker(dir: &Path) {
     const COMPACT_ATTEMPT_FP: &str = "rfengine::compact_attempt";
     const MANIFEST_PERSIST_ATTEMPT_FP: &str = "rfengine::manifest_persist_attempt";
     const MANIFEST_PERSIST_UNCERTAIN_FP: &str = "rfengine::manifest_persist_uncertain";
     const MANIFEST_SYNC_ERROR_FP: &str = "rfengine::manifest_sync_error";
 
     test_util::init_log_for_test();
-    let temp_dir = tempfile::tempdir().unwrap();
     let cfg = manifest_test_config();
-    let engine = RfEngine::open(temp_dir.path(), &cfg, None, None).unwrap();
+    let engine = RfEngine::open(dir, &cfg, None, None).unwrap();
     let expected_entry = prime_manifest_test_epoch(&engine);
 
     let compact_attempts = Arc::new(AtomicUsize::new(0));
@@ -267,7 +294,7 @@ fn test_manifest_persist_uncertain_does_not_recompact_epoch() {
     // The complete record written before the injected sync errors is visible.
     // Opening the engine must durably rewrite that accepted prefix before it
     // initializes the compacted epoch and replays the next WAL.
-    let reopened = RfEngine::open(temp_dir.path(), &cfg, None, None).unwrap();
+    let reopened = RfEngine::open(dir, &cfg, None, None).unwrap();
     assert_eq!(
         reopened
             .get_state(MANIFEST_TEST_PEER_ID, b"state")
