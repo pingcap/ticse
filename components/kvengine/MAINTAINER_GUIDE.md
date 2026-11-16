@@ -1850,6 +1850,14 @@ Why:
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
 - FdCache caches open file descriptors.
+- Fallible SST/read iterators retain a terminal `status()` error across cursor
+  operations, concat child replacement, and merge heap removal. Callers check
+  it before accepting rows or EOF, and discard failed request/page output.
+  `CloudStore` maps missing local files to a Region retry only for a retired
+  shard view; active-file loss and corruption remain errors. Streaming requests
+  that already emitted a packet terminate without a whole-range routing retry.
+  This recovery path does not pin files: background readers and writers retain
+  their existing lifetime rules and need separate ownership protection.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
 - Meta file cache reduces repeated reads of table metadata.

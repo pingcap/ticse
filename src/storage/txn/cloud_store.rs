@@ -21,6 +21,18 @@ use crate::storage::{
     txn::{Error, ErrorInner, Result, TxnEntry, TxnEntryStore},
 };
 
+/// Only a retired incarnation makes a missing local file a routing retry.
+/// Active-file loss and corruption remain ordinary errors for diagnosis.
+fn map_local_read_error(snap: &SnapAccess, err: kvengine::table::Error) -> mvcc::Error {
+    if matches!(err, kvengine::table::Error::LocalFileMissing(_)) && snap.is_retired_read_view() {
+        let mut header = kvproto::errorpb::Error::default();
+        header.set_message(format!("obsolete read view: {err}"));
+        header.mut_region_not_found().set_region_id(snap.get_id());
+        return mvcc::ErrorInner::Kv(tikv_kv::Error::from(header)).into();
+    }
+    mvcc::Error::from(err)
+}
+
 enum PointGetResult<'a> {
     CommittedLock(ValueEntry),
     Write(Item<'a>),
@@ -374,6 +386,7 @@ impl<S: Snapshot> CloudStore<S> {
     ) -> mvcc::Result<PointGetResult<'a>> {
         tikv_util::set_current_region(snap.get_id());
 
+        fail::fail_point!("cloud_store_before_fallible_get");
         let raw_key = user_key.to_raw()?;
         if !snap.key_is_in_range(&raw_key) {
             // This path should be unreachable during normal request routing.
@@ -394,11 +407,13 @@ impl<S: Snapshot> CloudStore<S> {
             error!("get key out of snapshot range"; "err" => %err, "start_ts" => start_ts);
             return Err(mvcc::ErrorInner::Kv(err.into()).into());
         }
-        let item = snap.get(
-            LOCK_CF,
-            &raw_key,
-            snap.get_mem_table_snap_version().into_inner(),
-        );
+        let item = snap
+            .try_get(
+                LOCK_CF,
+                &raw_key,
+                snap.get_mem_table_snap_version().into_inner(),
+            )
+            .map_err(|err| map_local_read_error(snap, err))?;
         statistics.lock.get += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -446,14 +461,21 @@ impl<S: Snapshot> CloudStore<S> {
             // be reused by a later timestamp just because the snapshot data
             // version still matches. `has_newer` intentionally does not resolve
             // a hidden blob value because only version existence matters here.
-            if snap.has_newer(WRITE_CF, &raw_key, start_ts).await {
+            if snap
+                .try_has_newer(WRITE_CF, &raw_key, start_ts)
+                .await
+                .map_err(|err| map_local_read_error(snap, err))?
+            {
                 mark_met_newer_ts_data(met_newer_ts_data);
             }
         }
         let item = if let Some(cache) = value_cache {
             if let Some(val) = cache.get(snap, &raw_key, start_ts, has_lock) {
                 let hit_item = if cache.is_double_check() {
-                    let origin_item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+                    let origin_item = snap
+                        .try_get(WRITE_CF, &raw_key, start_ts)
+                        .await
+                        .map_err(|err| map_local_read_error(snap, err))?;
                     if !cached_value_is_logically_equivalent(&origin_item, &val) {
                         error!(
                             "value cache mismatch: read missing or invalid";
@@ -477,9 +499,15 @@ impl<S: Snapshot> CloudStore<S> {
             // use start_ts to get again. If the we use start_ts first to get the value,
             // we do not know if the value can be cached, because the value may be updated
             // after the start_ts.
-            let mut item = snap.get(WRITE_CF, &raw_key, u64::MAX).await;
+            let mut item = snap
+                .try_get(WRITE_CF, &raw_key, u64::MAX)
+                .await
+                .map_err(|err| map_local_read_error(snap, err))?;
             if item.version > start_ts {
-                item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+                item = snap
+                    .try_get(WRITE_CF, &raw_key, start_ts)
+                    .await
+                    .map_err(|err| map_local_read_error(snap, err))?;
             } else if item.user_meta_len() > 0 && !has_lock {
                 let um = UserMeta::from_slice(item.user_meta());
                 let val = ValueCacheValue::new(
@@ -492,7 +520,9 @@ impl<S: Snapshot> CloudStore<S> {
             }
             item
         } else {
-            snap.get(WRITE_CF, &raw_key, start_ts).await
+            snap.try_get(WRITE_CF, &raw_key, start_ts)
+                .await
+                .map_err(|err| map_local_read_error(snap, err))?
         };
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
@@ -518,10 +548,13 @@ impl<S: Snapshot> CloudStore<S> {
         let mut stats = Statistics::default();
         let mut iter = self
             .snapshot
-            .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
+            .try_new_iterator(LOCK_CF, false, false, None, self.fill_cache)
+            .map_err(|err| map_local_read_error(&self.snapshot, err))?;
         if iter.set_range(lower_bound, upper_bound) {
             stats.lock.seek += 1;
         }
+        iter.status()
+            .map_err(|err| map_local_read_error(&self.snapshot, err))?;
         stats.lock.seek_tombstone += iter.take_skipped_tombstones();
 
         // A defense in depth, asserts that `check_locks_in_range` is not
@@ -534,7 +567,7 @@ impl<S: Snapshot> CloudStore<S> {
             "check_locks_in_range should not check newer ts data"
         );
         let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
-        check_locks(
+        let result = check_locks(
             &mut iter,
             &self.bypass_locks,
             &self.access_locks,
@@ -542,7 +575,10 @@ impl<S: Snapshot> CloudStore<S> {
             self.start_ts,
             &mut stats,
             &mut disable_newer_ts_check,
-        )?;
+        );
+        iter.status()
+            .map_err(|err| map_local_read_error(&self.snapshot, err))?;
+        result?;
         Ok(())
     }
 
@@ -1139,6 +1175,7 @@ type ScanTestHook = std::sync::Arc<dyn Fn(ScanTestEvent, &read::Iterator) + Send
 /// closed; a later `begin_scan` can position it again. `stop` clears the
 /// current value without positioning the engine iterator.
 struct LockReadThroughIter {
+    read_view: SnapAccess,
     iter: read::Iterator,
     bypass_locks: TsSet,
     access_locks: TsSet,
@@ -1159,9 +1196,12 @@ impl LockReadThroughIter {
         access_locks: TsSet,
         start_ts: u64,
         rescheduler: IterRescheduler,
-    ) -> Self {
-        Self {
-            iter: snap.new_iterator(LOCK_CF, desc, false, None, fill_cache),
+    ) -> mvcc::Result<Self> {
+        Ok(Self {
+            read_view: snap.clone(),
+            iter: snap
+                .try_new_iterator(LOCK_CF, desc, false, None, fill_cache)
+                .map_err(|err| map_local_read_error(snap, err))?,
             bypass_locks,
             access_locks,
             start_ts,
@@ -1170,7 +1210,7 @@ impl LockReadThroughIter {
             rescheduler,
             #[cfg(test)]
             test_hook: None,
-        }
+        })
     }
 
     #[inline]
@@ -1252,6 +1292,9 @@ impl LockReadThroughIter {
             ))
         })?;
         self.iter.next().await;
+        self.iter
+            .status()
+            .map_err(|err| map_local_read_error(&self.read_view, err))?;
         statistics.lock.next_tombstone += self.iter.take_skipped_tombstones();
         self.seek_read_through(statistics, met_newer_ts_data)
             .await?;
@@ -1288,6 +1331,9 @@ impl LockReadThroughIter {
         met_newer_ts_data: &mut NewerTsCheckState,
     ) -> mvcc::Result<()> {
         self.current_value = None;
+        self.iter
+            .status()
+            .map_err(|err| map_local_read_error(&self.read_view, err))?;
         while self.iter.valid() {
             #[cfg(test)]
             if let Some(hook) = &self.test_hook {
@@ -1308,6 +1354,9 @@ impl LockReadThroughIter {
                 return Ok(());
             }
             self.iter.next().await;
+            self.iter
+                .status()
+                .map_err(|err| map_local_read_error(&self.read_view, err))?;
             statistics.lock.next_tombstone += self.iter.take_skipped_tombstones();
         }
         Ok(())
@@ -1345,8 +1394,8 @@ impl LockScanner {
         start_ts: u64,
         max_read_through_lock_cache_bytes: usize,
         rescheduler: IterRescheduler,
-    ) -> Self {
-        Self {
+    ) -> mvcc::Result<Self> {
+        Ok(Self {
             max_read_through_lock_cache_bytes,
             cached_read_through_locks: VecDeque::new(),
             read_through_iter: LockReadThroughIter::new(
@@ -1357,8 +1406,8 @@ impl LockScanner {
                 access_locks,
                 start_ts,
                 rescheduler,
-            ),
-        }
+            )?,
+        })
     }
 
     /// Checks every lock before any entry can be returned. Repeated calls
@@ -1530,8 +1579,9 @@ impl CloudStoreScanner {
             read_reschedule_options.cloud_store_fair_cpu_checkpoint_entries;
         let stats = Statistics::default();
         let iter = snap
-            .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
-            .await;
+            .try_new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
+            .await
+            .map_err(|err| Error::from_mvcc(map_local_read_error(&snap, err)))?;
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
         let lock_scanner = LockScanner::new(
             &snap,
@@ -1542,7 +1592,7 @@ impl CloudStoreScanner {
             start_ts,
             read_through_lock_cache_bytes,
             IterRescheduler::new(fair_cpu_checkpoint_entries),
-        );
+        )?;
         Ok(Self {
             snap,
             lock_scanner,
@@ -1600,6 +1650,7 @@ impl CloudStoreScanner {
         if let Some(hook) = &self.test_hook {
             hook(ScanTestEvent::AfterWriteRange, &self.iter);
         }
+        self.check_read_status()?;
         // Positioning can discover a newer version before the first next().
         if self.iter.met_newer_ts() {
             mark_met_newer_ts_data(&mut self.met_newer_ts_data);
@@ -1608,17 +1659,25 @@ impl CloudStoreScanner {
     }
 
     #[maybe_async::both]
-    async fn write_iter_next(&mut self) {
+    async fn write_iter_next(&mut self) -> Result<()> {
         #[cfg(test)]
         if let Some(hook) = &self.test_hook {
             hook(ScanTestEvent::BeforeWriteNext, &self.iter);
         }
         fail::fail_point!("cloud_store_before_write_iter_next");
         self.iter.next().await;
+        self.check_read_status()?;
         // Advancing may find newer data even if it leaves the iterator invalid.
         if self.iter.met_newer_ts() {
             mark_met_newer_ts_data(&mut self.met_newer_ts_data);
         }
+        Ok(())
+    }
+
+    fn check_read_status(&self) -> Result<()> {
+        self.iter
+            .status()
+            .map_err(|err| Error::from_mvcc(map_local_read_error(&self.snap, err)))
     }
 
     #[inline]
@@ -1637,6 +1696,7 @@ impl CloudStoreScanner {
         }
 
         loop {
+            self.check_read_status()?;
             if !self.iter.valid() && !self.lock_scanner.valid() {
                 self.rescheduler.may_yield(self.scanned_entries()).await;
                 return Ok(None);
@@ -1645,7 +1705,7 @@ impl CloudStoreScanner {
             if self.advance_write_on_next {
                 // A returned write remains current until the caller asks for the
                 // next item; advancing here avoids reading ahead on a short scan.
-                self.write_iter_next().await;
+                self.write_iter_next().await?;
                 self.advance_write_on_next = false;
             }
 
@@ -1693,7 +1753,7 @@ impl CloudStoreScanner {
                     }));
                 }
                 self.stats.write.next_tombstone += 1;
-                self.write_iter_next().await;
+                self.write_iter_next().await?;
             }
         }
     }
@@ -2090,6 +2150,7 @@ mod tests {
             start_ts,
             rescheduler,
         )
+        .unwrap()
     }
 
     fn lock_scanner(
@@ -2110,6 +2171,7 @@ mod tests {
             DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE.0 as usize,
             rescheduler,
         )
+        .unwrap()
     }
 
     fn lock_range(engine: &TestEngine, lower: usize, upper: usize) -> (Bytes, Bytes) {

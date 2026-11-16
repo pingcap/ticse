@@ -591,6 +591,7 @@ impl BoundedDataSet for SnapAccess {
 }
 
 pub struct SnapAccessCore {
+    retired_read_view: Arc<std::sync::atomic::AtomicBool>,
     tag: ShardTag,
     managed_ts: u64,
     base_version: u64,
@@ -609,6 +610,12 @@ pub struct SnapAccessCore {
 }
 
 impl SnapAccessCore {
+    /// Whether the exact shard incarnation captured by this view was removed.
+    /// A new shard with the same id cannot make an obsolete view current again.
+    pub fn is_retired_read_view(&self) -> bool {
+        self.retired_read_view.load(Ordering::Acquire)
+    }
+
     pub fn new(shard: &Shard) -> Self {
         let base_version = shard.get_base_version();
         let (meta_seq, write_sequence, data) = loop {
@@ -629,6 +636,7 @@ impl SnapAccessCore {
         let is_sync = data.is_sync() && data.blob_tbl_map.files.values().all(|t| t.is_sync());
         let storage_class_spec = shard.get_storage_class_spec();
         Self {
+            retired_read_view: shard.retired_read_view.clone(),
             tag: shard.tag(),
             write_sequence,
             meta_seq,
@@ -688,6 +696,8 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            fallible: false,
+            failure: None,
             seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
@@ -724,6 +734,8 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            fallible: false,
+            failure: None,
             seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
@@ -746,6 +758,45 @@ impl SnapAccessCore {
         }
     }
 
+    /// Constructs a row iterator whose operations are checked with status.
+    #[maybe_async::both]
+    pub async fn try_new_iterator(
+        &self,
+        cf: usize,
+        reversed: bool,
+        all_versions: bool,
+        read_ts: Option<u64>,
+        fill_cache: bool,
+    ) -> table::Result<Iterator> {
+        let blob_prefetcher = self.new_blob_prefetcher(reversed);
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.keyspace_prefix());
+        Ok(Iterator {
+            fallible: true,
+            failure: None,
+            seek_version: SnapVersion::zero(),
+            all_versions,
+            reversed,
+            read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
+            key,
+            val: table::Value::new(),
+            skipped_tombstones: 0,
+            inner: self
+                .try_new_table_iterator(cf, reversed, fill_cache, None)
+                .await?,
+            iter_stats: IterStats::default(),
+            is_blob_value_record: false,
+            blob_prefetcher,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: false,
+            data,
+            range: None,
+        })
+    }
+
     pub fn new_memtable_iterator(
         &self,
         cf: usize,
@@ -757,6 +808,8 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            fallible: false,
+            failure: None,
             seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
@@ -800,6 +853,8 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            fallible: false,
+            failure: None,
             seek_version: SnapVersion::zero(),
             all_versions: true,
             reversed,
@@ -834,6 +889,15 @@ impl SnapAccessCore {
 
     #[maybe_async::both]
     async fn fetch_blob(&self, key: InnerKey<'_>, blob_ref: BlobRef) -> Vec<u8> {
+        self.try_fetch_blob(key, blob_ref)
+            .await
+            .unwrap_or_else(|err| {
+                panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, err)
+            })
+    }
+
+    #[maybe_async::both]
+    async fn try_fetch_blob(&self, key: InnerKey<'_>, blob_ref: BlobRef) -> table::Result<Vec<u8>> {
         let blob_table = self
             .data
             .blob_tbl_map
@@ -849,7 +913,6 @@ impl SnapAccessCore {
         blob_table
             .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
             .await
-            .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
     }
 
     /// get an Item by key. Caller need to call is_some() before get_value.
@@ -857,6 +920,12 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
+        self.try_get(cf, key, version).await.expect("read snapshot")
+    }
+
+    /// Returns a point value or the original backing-file error.
+    #[maybe_async::both]
+    pub async fn try_get(&self, cf: usize, key: &[u8], version: u64) -> table::Result<Item<'_>> {
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -866,7 +935,7 @@ impl SnapAccessCore {
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
         item.val = self
-            .get_value(
+            .try_get_value(
                 cf,
                 inner_key,
                 version,
@@ -874,12 +943,15 @@ impl SnapAccessCore {
                 item.owned_val.as_mut().unwrap(),
                 &self.data.lock_txn_files,
             )
-            .await;
+            .await?;
         if item.val.is_blob_ref() {
-            item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
+            item.owned_blob = Some(
+                self.try_fetch_blob(inner_key, item.val.get_blob_ref())
+                    .await?,
+            );
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
-        item
+        Ok(item)
     }
 
     pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
@@ -907,6 +979,28 @@ impl SnapAccessCore {
         out_val_owner: &mut Vec<u8>,
         with_lock_txn_files: &[TxnFile],
     ) -> table::Value {
+        self.try_get_value(
+            cf,
+            inner_key,
+            version,
+            path,
+            out_val_owner,
+            with_lock_txn_files,
+        )
+        .await
+        .expect("read snapshot value")
+    }
+
+    #[maybe_async::both]
+    async fn try_get_value(
+        &self,
+        cf: usize,
+        inner_key: InnerKey<'_>,
+        version: u64,
+        path: &mut AccessPath,
+        out_val_owner: &mut Vec<u8>,
+        with_lock_txn_files: &[TxnFile],
+    ) -> table::Result<table::Value> {
         self.check_sync(cf).await;
         if cf == LOCK_CF {
             for txn_file in with_lock_txn_files {
@@ -915,7 +1009,7 @@ impl SnapAccessCore {
                 }
                 let (_, val) = txn_file.get_value(inner_key, out_val_owner);
                 if val.is_valid() {
-                    return val;
+                    return Ok(val);
                 }
             }
         }
@@ -929,7 +1023,7 @@ impl SnapAccessCore {
             };
             path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
         let key_hash = farmhash::fingerprint64(inner_key.deref());
@@ -938,27 +1032,34 @@ impl SnapAccessCore {
                 if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
                     continue;
                 }
-                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
+                let v = tbl.try_get(inner_key, version, key_hash, out_val_owner, 0)?;
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
-                    return v;
+                    return Ok(v);
                 }
             }
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            #[allow(clippy::if_same_then_else)]
-            let v = if cf == WRITE_CF {
-                lh.get(inner_key, version, key_hash, out_val_owner).await
-            } else {
-                lh.get(inner_key, version, key_hash, out_val_owner)
+            let v = match lh.get_table(inner_key) {
+                Some(tbl) =>
+                {
+                    #[allow(clippy::if_same_then_else)]
+                    if cf == WRITE_CF {
+                        tbl.try_get(inner_key, version, key_hash, out_val_owner, lh.level)
+                            .await?
+                    } else {
+                        tbl.try_get(inner_key, version, key_hash, out_val_owner, lh.level)?
+                    }
+                }
+                None => table::Value::new(),
             };
             path.ln += 1;
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     #[maybe_async::both]
@@ -982,6 +1083,63 @@ impl SnapAccessCore {
         fill_cache: bool,
         skip_txn_file_with_start_ts: Option<u64>,
     ) -> Box<dyn table::Iterator> {
+        self.build_table_iterator(cf, reversed, fill_cache, skip_txn_file_with_start_ts, false)
+            .expect("build snapshot iterator")
+    }
+
+    // This method is actually sync but mark as async to corporate with
+    // `maybe_async`.
+    async fn new_table_iterator_async(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        skip_txn_file_with_start_ts: Option<u64>,
+    ) -> Box<dyn table::Iterator> {
+        self.build_table_iterator_async(
+            cf,
+            reversed,
+            fill_cache,
+            skip_txn_file_with_start_ts,
+            false,
+        )
+        .await
+        .expect("build snapshot iterator")
+    }
+
+    fn try_new_table_iterator(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        skip_txn_file_with_start_ts: Option<u64>,
+    ) -> table::Result<Box<dyn table::Iterator>> {
+        self.build_table_iterator(cf, reversed, fill_cache, skip_txn_file_with_start_ts, true)
+    }
+
+    fn new_sst_iterator(
+        table: crate::table::sstable::SsTable,
+        reversed: bool,
+        fill_cache: bool,
+        fallible: bool,
+    ) -> table::Result<crate::table::sstable::TableIterator> {
+        if fallible {
+            crate::table::sstable::TableIterator::try_new(table, reversed, fill_cache)
+        } else {
+            Ok(crate::table::sstable::TableIterator::new(
+                table, reversed, fill_cache,
+            ))
+        }
+    }
+
+    fn build_table_iterator(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        skip_txn_file_with_start_ts: Option<u64>,
+        fallible: bool,
+    ) -> table::Result<Box<dyn table::Iterator>> {
         self.check_sync(cf);
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
@@ -1001,7 +1159,12 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                iters.push(tbl.new_iterator(reversed, fill_cache));
+                iters.push(Box::new(Self::new_sst_iterator(
+                    tbl.clone(),
+                    reversed,
+                    fill_cache,
+                    fallible,
+                )?));
             }
         }
         let scf = self.data.get_cf(cf);
@@ -1010,29 +1173,52 @@ impl SnapAccessCore {
                 continue;
             }
             if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(reversed, fill_cache));
+                iters.push(Box::new(Self::new_sst_iterator(
+                    lh.tables[0].clone(),
+                    reversed,
+                    fill_cache,
+                    fallible,
+                )?));
                 continue;
             }
-            iters.push(Box::new(ConcatIterator::new(
-                lh.clone(),
-                reversed,
-                fill_cache,
-            )));
+            iters.push(Box::new(if fallible {
+                ConcatIterator::new_fallible(lh.clone(), reversed, fill_cache)
+            } else {
+                ConcatIterator::new(lh.clone(), reversed, fill_cache)
+            }));
         }
-        table::new_merge_iterator(iters, reversed)
+        Ok(table::new_merge_iterator(iters, reversed))
     }
 
     // This method is actually sync but mark as async to corporate with
     // `maybe_async`.
-    async fn new_table_iterator_async(
+    async fn try_new_table_iterator_async(
         &self,
         cf: usize,
         reversed: bool,
         fill_cache: bool,
         skip_txn_file_with_start_ts: Option<u64>,
-    ) -> Box<dyn table::Iterator> {
+    ) -> table::Result<Box<dyn table::Iterator>> {
+        self.build_table_iterator_async(cf, reversed, fill_cache, skip_txn_file_with_start_ts, true)
+            .await
+    }
+
+    async fn build_table_iterator_async(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        skip_txn_file_with_start_ts: Option<u64>,
+        fallible: bool,
+    ) -> table::Result<Box<dyn table::Iterator>> {
         if cf != WRITE_CF {
-            return self.new_table_iterator(cf, reversed, fill_cache, skip_txn_file_with_start_ts);
+            return self.build_table_iterator(
+                cf,
+                reversed,
+                fill_cache,
+                skip_txn_file_with_start_ts,
+                fallible,
+            );
         }
 
         let sync_merge_iter: Box<dyn table::Iterator> = {
@@ -1043,7 +1229,12 @@ impl SnapAccessCore {
             }
             for l0 in &self.data.l0_tbls {
                 if let Some(tbl) = &l0.get_cf(cf) {
-                    sync_iters.push(tbl.new_iterator(reversed, fill_cache));
+                    sync_iters.push(Box::new(Self::new_sst_iterator(
+                        tbl.clone(),
+                        reversed,
+                        fill_cache,
+                        fallible,
+                    )?));
                 }
             }
             Box::new(AsyncMergeIterator::new(sync_iters, reversed, true)) as _
@@ -1057,16 +1248,21 @@ impl SnapAccessCore {
                 continue;
             }
             if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(reversed, fill_cache));
+                iters.push(Box::new(Self::new_sst_iterator(
+                    lh.tables[0].clone(),
+                    reversed,
+                    fill_cache,
+                    fallible,
+                )?));
                 continue;
             }
-            iters.push(Box::new(ConcatIterator::new(
-                lh.clone(),
-                reversed,
-                fill_cache,
-            )));
+            iters.push(Box::new(if fallible {
+                ConcatIterator::new_fallible(lh.clone(), reversed, fill_cache)
+            } else {
+                ConcatIterator::new(lh.clone(), reversed, fill_cache)
+            }));
         }
-        Box::new(AsyncMergeIterator::new(iters, reversed, false))
+        Ok(Box::new(AsyncMergeIterator::new(iters, reversed, false)))
     }
 
     pub fn new_mem_table_iterator(&self, cf: usize, reversed: bool) -> Box<dyn table::Iterator> {
@@ -1784,6 +1980,8 @@ impl SnapAccessCore {
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
+            fallible: false,
+            failure: None,
             seek_version: SnapVersion::zero(),
             all_versions,
             reversed: false,
@@ -1922,6 +2120,24 @@ impl SnapAccessCore {
         self.get_newer_val(cf, inner_key, version, &mut value_owner)
             .await
             .is_valid()
+    }
+
+    /// Checks newer-version existence without fetching invisible blob values.
+    #[maybe_async::both]
+    pub async fn try_has_newer(&self, cf: usize, key: &[u8], version: u64) -> table::Result<bool> {
+        let mut value_owner = Vec::new();
+        let mut path = AccessPath::default();
+        let value = self
+            .try_get_value(
+                cf,
+                InnerKey::from_outer_key(key),
+                u64::MAX,
+                &mut path,
+                &mut value_owner,
+                &self.data.lock_txn_files,
+            )
+            .await?;
+        Ok(value.is_valid() && value.version > version)
     }
 
     #[maybe_async::both]
@@ -3274,6 +3490,8 @@ impl ExtraCfPrefixBound {
 }
 
 pub struct Iterator {
+    fallible: bool,
+    failure: Option<table::Error>,
     // Completed memtable write version sampled before the last full seek.
     seek_version: SnapVersion,
     all_versions: bool,
@@ -3296,6 +3514,15 @@ pub struct Iterator {
 }
 
 impl Iterator {
+    /// Checks both row materialization and all underlying iterator sources.
+    /// A failed iterator must be discarded together with its partial output.
+    pub fn status(&self) -> table::Result<()> {
+        if let Some(err) = &self.failure {
+            return Err(err.clone());
+        }
+        self.inner.status()
+    }
+
     /// Returns each underlying source's cursor without seeking or advancing.
     /// Keys use the table-layer inner encoding; invalid sources are `None`.
     #[cfg(any(test, feature = "testexport"))]
@@ -3357,6 +3584,9 @@ impl Iterator {
 
     #[maybe_async::both]
     pub async fn next(&mut self) {
+        if self.status().is_err() {
+            return;
+        }
         let timer = Instant::now();
 
         if self.all_versions
@@ -3366,6 +3596,10 @@ impl Iterator {
         {
             self.update_item();
             self.maybe_resolve_blob_ref().await;
+            return;
+        }
+        if self.inner.status().is_err() {
+            self.val = table::Value::new();
             return;
         }
         next!(self.inner, &mut self.iter_stats).await;
@@ -3392,25 +3626,41 @@ impl Iterator {
 
     #[maybe_async::both]
     async fn maybe_resolve_blob_ref(&mut self) {
-        if self.skip_blob || self.blob_prefetcher.is_some() || !self.val.is_blob_ref() {
+        if self.skip_blob
+            || (self.blob_prefetcher.is_some() && !self.fallible)
+            || !self.val.is_blob_ref()
+        {
             self.owned_blob = None;
             return;
         }
         let blob_ref = self.val.get_blob_ref();
-        let blob_table = self
-            .data
-            .blob_tbl_map
-            .get_by_ref(&blob_ref)
-            .unwrap_or_else(|| {
-                panic!("blob table not found, blob_ref: {:?}", blob_ref);
-            });
-        let mut decryption_buf = vec![];
-        let blob = blob_table
-            .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
-            .await
-            .unwrap_or_else(|e| {
-                panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
-            });
+        // Fallible readers materialize the value before reporting cursor status;
+        // val() must never discover an unreported I/O error after rows are exposed.
+        let result = if let Some(prefetcher) = &mut self.blob_prefetcher {
+            prefetcher.get(&blob_ref).map(<[u8]>::to_vec)
+        } else {
+            let blob_table = self
+                .data
+                .blob_tbl_map
+                .get_by_ref(&blob_ref)
+                .unwrap_or_else(|| panic!("blob table not found, blob_ref: {:?}", blob_ref));
+            let mut decryption_buf = vec![];
+            blob_table
+                .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+                .await
+        };
+        let blob = match result {
+            Ok(blob) => blob,
+            Err(err) if self.fallible => {
+                self.failure = Some(err);
+                self.val = table::Value::new();
+                return;
+            }
+            Err(err) => panic!(
+                "failed to get blob, blob_ref: {:?}, err: {:?}",
+                blob_ref, err
+            ),
+        };
         // record extra blob value length.
         self.iter_stats.total_size += blob.len();
         self.owned_blob = Some(blob);
@@ -3431,6 +3681,9 @@ impl Iterator {
                     .seek_to_version(self.read_ts, &mut self.iter_stats)
                     .await
                 {
+                    if self.inner.status().is_err() {
+                        break;
+                    }
                     next!(self.inner, &mut self.iter_stats).await;
                     continue;
                 }
@@ -3453,6 +3706,9 @@ impl Iterator {
     // direction. Behavior would be reversed is iterating backwards.
     #[maybe_async::both]
     pub async fn seek(&mut self, key: &[u8]) {
+        if self.status().is_err() {
+            return;
+        }
         let timer = Instant::now();
         let completed_version = self
             .data
@@ -3525,6 +3781,9 @@ impl Iterator {
     // with a seek().
     #[maybe_async::both]
     pub async fn rewind(&mut self) {
+        if self.status().is_err() {
+            return;
+        }
         let timer = Instant::now();
         let completed_version = self
             .data
@@ -3595,7 +3854,7 @@ impl Iterator {
                         seeked = true;
                     }
                     // the upper bound is exclusive, so we need to skip the current key.
-                    if self.inner.key() == inner_upper_bound {
+                    if self.inner.valid() && self.inner.key() == inner_upper_bound {
                         next!(self.inner, &mut self.iter_stats).await;
                     }
                 } else {
@@ -6810,6 +7069,12 @@ mod tests {
 
         assert!(snap.has_newer(WRITE_CF, b"blob-key", 20));
         assert!(!snap.has_newer(WRITE_CF, b"blob-key", 30));
+        assert!(snap.try_has_newer(WRITE_CF, b"blob-key", 20).unwrap());
+        assert!(!snap.try_has_newer(WRITE_CF, b"blob-key", 30).unwrap());
+        assert!(
+            futures::executor::block_on(snap.try_has_newer_async(WRITE_CF, b"blob-key", 20))
+                .unwrap()
+        );
     }
 
     #[test]

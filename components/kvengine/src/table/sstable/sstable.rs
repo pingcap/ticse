@@ -143,36 +143,54 @@ impl SsTable {
         &self,
         key: InnerKey<'_>,
         version: u64,
-        mut key_hash: u64,
+        key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
     ) -> table::Value {
+        self.try_get(key, version, key_hash, out_val_owner, level)
+            .await
+            .expect("read SST")
+    }
+
+    /// Point lookup with explicit I/O error propagation.
+    #[maybe_async::both]
+    pub async fn try_get(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        mut key_hash: u64,
+        out_val_owner: &mut Vec<u8>,
+        level: usize,
+    ) -> table::Result<table::Value> {
         // For small value on level 3, load the filter is not cost-effective.
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter();
+            let filter = self.try_get_filter()?;
             if !filter.contains(&key_hash) {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
-        let mut it = self.new_iterator(false, true);
+        let mut it = Box::new(super::TableIterator::try_new(self.clone(), false, true)?);
         it.seek(key).await;
+        it.status()?;
         if !it.valid() || key != it.key() {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         while it.value().version > version {
-            if !next_version!(it).await {
-                return table::Value::new();
+            let found = next_version!(it).await;
+            it.status()?;
+            if !found {
+                return Ok(table::Value::new());
             }
         }
         // Reconstruct the value to avoid the lifetime issue.
         let val = it.value();
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
-        Value::decode(out_val_owner.as_slice())
+        Ok(Value::decode(out_val_owner.as_slice()))
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
@@ -601,17 +619,21 @@ impl SsTableCore {
     }
 
     pub fn load_old_index(&self, fill_cache: bool) -> Arc<Index> {
+        self.try_load_old_index(fill_cache).expect("load old index")
+    }
+
+    /// Loads the historical index without terminating the request's process.
+    pub fn try_load_old_index(&self, fill_cache: bool) -> table::Result<Arc<Index>> {
         let key = self.old_index_cache_key();
         let (offset, length) = (self.footer.old_index_offset, self.footer.old_index_len());
         if fill_cache {
             self.cache
                 .try_get_index_with(key, || self.init_index(offset, length))
-                .expect("load old index")
         } else if let Some(index) = self.cache.get_cached_index(&key) {
-            index
+            Ok(index)
         } else {
             self.cache.report_cache_miss();
-            Arc::new(self.init_index(offset, length).expect("load old index"))
+            Ok(Arc::new(self.init_index(offset, length)?))
         }
     }
 
@@ -795,23 +817,26 @@ impl SsTableCore {
             .await
     }
 
+    #[cfg(test)]
     fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.cache
-            .try_get_filter_with(self.filter_cache_key(), || {
-                let filter_data = self.read_filter_data_from_file()?;
-                // decode_filter (try_from_bytes) shares filter_data zero-copy,
-                // so copy first when it slices into a larger shared buffer (an
-                // InMemFile whole-file load) to keep the cached filter from
-                // pinning that file. A standalone allocation (a LocalFile pread)
-                // is already unique and pins nothing, so keep it as-is.
-                let filter_data = if filter_data.is_unique() {
-                    filter_data
-                } else {
-                    Bytes::copy_from_slice(filter_data.chunk())
-                };
-                self.decode_filter(&filter_data)
-            })
-            .expect("load filter")
+        self.try_get_filter().expect("load filter")
+    }
+
+    fn try_get_filter(&self) -> table::Result<Arc<BinaryFuse8>> {
+        self.cache.try_get_filter_with(self.filter_cache_key(), || {
+            let filter_data = self.read_filter_data_from_file()?;
+            // decode_filter (try_from_bytes) shares filter_data zero-copy,
+            // so copy first when it slices into a larger shared buffer (an
+            // InMemFile whole-file load) to keep the cached filter from
+            // pinning that file. A standalone allocation (a LocalFile pread)
+            // is already unique and pins nothing, so keep it as-is.
+            let filter_data = if filter_data.is_unique() {
+                filter_data
+            } else {
+                Bytes::copy_from_slice(filter_data.chunk())
+            };
+            self.decode_filter(&filter_data)
+        })
     }
 
     fn filter_cache_key(&self) -> BlockCacheKey {

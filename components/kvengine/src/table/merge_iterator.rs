@@ -11,6 +11,7 @@ pub struct MergeIterator<'a> {
     bigger: Box<MergeIteratorChild<'a>>,
     reverse: bool,
     same_key: bool,
+    failure: Option<Error>,
 }
 
 pub(crate) struct MergeIteratorChild<'a> {
@@ -48,7 +49,14 @@ impl<'a> MergeIteratorChild<'a> {
 }
 
 impl Iterator for MergeIterator<'_> {
+    fn status(&self) -> Result<()> {
+        self.failure.clone().map_or(Ok(()), Err)
+    }
+
     fn next(&mut self) {
+        if self.failure.is_some() {
+            return;
+        }
         self.smaller.iter.next();
         self.smaller.reset();
         if self.same_key && self.bigger.valid {
@@ -59,8 +67,15 @@ impl Iterator for MergeIterator<'_> {
     }
 
     fn next_version(&mut self) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
         let curr_version = self.smaller.ver;
-        if self.smaller.iter.next_version() {
+        let advanced = self.smaller.iter.next_version();
+        if !self.check_status() {
+            return false;
+        }
+        if advanced {
             self.smaller.reset();
             if self.same_key
                 && self.bigger.valid
@@ -86,7 +101,11 @@ impl Iterator for MergeIterator<'_> {
                 (current, self.rewind_and_dump())
             });
             // have duplicated key in the two iterators.
-            if self.bigger.iter.next_version() {
+            let advanced = self.bigger.iter.next_version();
+            if !self.check_status() {
+                return false;
+            }
+            if advanced {
                 self.bigger.reset();
                 self.swap();
                 return true;
@@ -98,6 +117,9 @@ impl Iterator for MergeIterator<'_> {
     }
 
     fn rewind(&mut self) {
+        if self.failure.is_some() {
+            return;
+        }
         self.smaller.iter.rewind();
         self.smaller.reset();
         self.bigger.iter.rewind();
@@ -106,6 +128,9 @@ impl Iterator for MergeIterator<'_> {
     }
 
     fn seek(&mut self, key: InnerKey<'_>) {
+        if self.failure.is_some() {
+            return;
+        }
         self.smaller.iter.seek(key);
         self.smaller.reset();
         self.bigger.iter.seek(key);
@@ -122,7 +147,7 @@ impl Iterator for MergeIterator<'_> {
     }
 
     fn valid(&self) -> bool {
-        self.smaller.valid
+        self.smaller.valid && self.status().is_ok()
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -156,10 +181,26 @@ impl<'a> MergeIterator<'a> {
             bigger: second,
             reverse,
             same_key: false,
+            failure: None,
         }
     }
 
+    fn check_status(&mut self) -> bool {
+        if self.failure.is_none() {
+            self.failure = self
+                .smaller
+                .iter
+                .status()
+                .and_then(|()| self.bigger.iter.status())
+                .err();
+        }
+        self.failure.is_none()
+    }
+
     fn fix(&mut self) {
+        if !self.check_status() {
+            return;
+        }
         if !self.bigger.valid {
             return;
         }
@@ -269,6 +310,7 @@ pub struct AsyncMergeIterator<'a> {
     len: usize,
     reverse: bool,
     is_always_sync: bool,
+    failure: Option<Error>,
 }
 
 impl<'a> AsyncMergeIterator<'a> {
@@ -279,6 +321,7 @@ impl<'a> AsyncMergeIterator<'a> {
             len: 0,
             reverse,
             is_always_sync,
+            failure: None,
         }
     }
 
@@ -359,8 +402,15 @@ impl<'a> AsyncMergeIterator<'a> {
 
 #[maybe_async::async_trait]
 impl Iterator for AsyncMergeIterator<'_> {
+    fn status(&self) -> Result<()> {
+        self.failure.clone().map_or(Ok(()), Err)
+    }
+
     #[maybe_async]
     async fn next(&mut self) {
+        if self.failure.is_some() {
+            return;
+        }
         if self.len == 0 {
             return;
         }
@@ -378,6 +428,10 @@ impl Iterator for AsyncMergeIterator<'_> {
             );
             if i == 0 || key == last_key {
                 next!(self.heap[i]).await;
+                if let Err(err) = self.heap[i].iter.status() {
+                    self.failure = Some(err);
+                    return;
+                }
                 if self.heap[i].valid {
                     self.down(i);
                 } else {
@@ -403,11 +457,18 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
         if self.len == 0 || self.heap[0].ver.is_none() {
             return false;
         }
 
         next_version!(self.heap[0]).await;
+        if let Err(err) = self.heap[0].iter.status() {
+            self.failure = Some(err);
+            return false;
+        }
         self.down(0);
         self.heap[0].ver.is_some()
     }
@@ -418,6 +479,9 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     #[maybe_async]
     async fn rewind(&mut self) {
+        if self.failure.is_some() {
+            return;
+        }
         for n in self.heap.iter_mut() {
             #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
@@ -425,13 +489,20 @@ impl Iterator for AsyncMergeIterator<'_> {
             } else {
                 n.iter.rewind().await;
             }
-            n.reset()
+            n.reset();
+            if let Err(err) = n.iter.status() {
+                self.failure = Some(err);
+                return;
+            }
         }
         self.init_heap();
     }
 
     #[maybe_async]
     async fn seek(&mut self, key: InnerKey<'_>) {
+        if self.failure.is_some() {
+            return;
+        }
         for n in self.heap.iter_mut() {
             #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
@@ -440,6 +511,10 @@ impl Iterator for AsyncMergeIterator<'_> {
                 n.iter.seek(key).await;
             }
             n.reset();
+            if let Err(err) = n.iter.status() {
+                self.failure = Some(err);
+                return;
+            }
         }
         self.init_heap();
     }
@@ -453,7 +528,7 @@ impl Iterator for AsyncMergeIterator<'_> {
     }
 
     fn valid(&self) -> bool {
-        self.len > 0
+        self.len > 0 && self.status().is_ok()
     }
 
     #[cfg(any(test, feature = "testexport"))]

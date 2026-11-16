@@ -127,6 +127,8 @@ pub enum ApproxSplitKey {
 }
 
 pub struct Shard {
+    // Shared with captured read views; never reset or reused by a replacement shard.
+    pub(crate) retired_read_view: Arc<AtomicBool>,
     pub engine_id: u64,
     pub id: u64,
     pub ver: u64,
@@ -400,6 +402,7 @@ impl Shard {
             MemTableImplementation::from_crossbeam_enabled(opt.enable_crossbeam_memtable);
         let now = Instant::now_coarse();
         let shard = Self {
+            retired_read_view: Arc::new(AtomicBool::new(false)),
             engine_id,
             id: props.shard_id,
             ver,

@@ -17,6 +17,8 @@ use crate::{
 pub(crate) struct ConcatIterator {
     // Should always use `set_idx` to set `idx` & `iter`.
     idx: i32,
+    fallible: bool,
+    failure: Option<crate::table::Error>,
     iter: Option<Box<TableIterator>>,
 
     level: LevelHandler,
@@ -40,6 +42,8 @@ impl ConcatIterator {
         let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
         ConcatIterator {
             idx: -1,
+            fallible: false,
+            failure: None,
             iter: None,
             level,
             reversed,
@@ -53,12 +57,21 @@ impl ConcatIterator {
         let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
         ConcatIterator {
             idx: -1,
+            fallible: false,
+            failure: None,
             iter: None,
             level,
             reversed,
             fill_cache,
             is_tables_sync,
         }
+    }
+
+    /// Creates a concatenation whose I/O errors must be checked with status.
+    pub(crate) fn new_fallible(level: LevelHandler, reversed: bool, fill_cache: bool) -> Self {
+        let mut iter = Self::new(level, reversed, fill_cache);
+        iter.fallible = true;
+        iter
     }
 
     fn get_table(&self, idx: usize) -> &SsTable {
@@ -71,6 +84,10 @@ impl ConcatIterator {
 
     #[maybe_async::both]
     async fn set_idx(&mut self, idx: i32) {
+        if let Err(err) = self.status() {
+            self.failure = Some(err);
+            return;
+        }
         if self.idx == idx {
             return;
         }
@@ -78,9 +95,23 @@ impl ConcatIterator {
         if idx < 0 || idx as usize >= self.num_tables() {
             self.iter = None;
         } else {
-            let mut iter = self
-                .get_table(idx as usize)
-                .new_iterator(self.reversed, self.fill_cache);
+            let mut iter = if self.fallible {
+                match TableIterator::try_new(
+                    self.get_table(idx as usize).clone(),
+                    self.reversed,
+                    self.fill_cache,
+                ) {
+                    Ok(iter) => Box::new(iter),
+                    Err(err) => {
+                        self.failure = Some(err);
+                        self.iter = None;
+                        return;
+                    }
+                }
+            } else {
+                self.get_table(idx as usize)
+                    .new_iterator(self.reversed, self.fill_cache)
+            };
             iter.rewind().await;
             self.iter = Some(iter);
         }
@@ -89,6 +120,13 @@ impl ConcatIterator {
 
 #[maybe_async::async_trait]
 impl Iterator for ConcatIterator {
+    fn status(&self) -> crate::table::Result<()> {
+        if let Some(err) = &self.failure {
+            return Err(err.clone());
+        }
+        self.iter.as_ref().map_or(Ok(()), |iter| iter.status())
+    }
+
     #[maybe_async]
     async fn next(&mut self) {
         if self.iter.is_none() {
@@ -101,6 +139,9 @@ impl Iterator for ConcatIterator {
             }
         }
         loop {
+            if self.status().is_err() {
+                return;
+            }
             if !self.reversed {
                 self.set_idx(self.idx + 1).await;
             } else {
@@ -130,7 +171,13 @@ impl Iterator for ConcatIterator {
 
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
-        next_version!(self.iter.as_mut().unwrap()).await
+        if self.status().is_err() {
+            return false;
+        }
+        let Some(iter) = self.iter.as_mut() else {
+            return false;
+        };
+        next_version!(iter).await
     }
 
     fn is_next_version_sync(&self) -> bool {
@@ -150,7 +197,9 @@ impl Iterator for ConcatIterator {
         } else {
             self.set_idx(self.num_tables() as i32 - 1).await;
         }
-        self.iter.as_mut().unwrap().rewind().await;
+        if let Some(iter) = &mut self.iter {
+            iter.rewind().await;
+        }
     }
 
     #[maybe_async]
@@ -182,6 +231,9 @@ impl Iterator for ConcatIterator {
     }
 
     fn valid(&self) -> bool {
+        if self.status().is_err() {
+            return false;
+        }
         match &self.iter {
             Some(x) => x.valid(),
             None => false,

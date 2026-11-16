@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Experimental fallible SST scan, not a replacement for the production
-//! iterator/CloudStore/Copr pipeline. Uses real SST blocks, local files and FD
-//! eviction. The caller supplies retirement evidence; no peer-state check or
-//! client protocol integration is implemented here.
+//! Deterministic local-file failure tests. Low-level retry experiments are
+//! followed by production iterator tests; request/routing coverage lives in
+//! `tests/cloud_engine_failpoints/cases/test_request_retry.rs`.
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use cloud_encryption::EncryptionState;
@@ -240,4 +239,127 @@ fn test_retry_evaluation_fd_can_mask_deleted_path_until_eviction() {
         scan(&table, 20, |_, _| {}),
         Err(table::Error::LocalFileMissing(9006))
     ));
+}
+
+#[maybe_async::test]
+async fn test_fallible_sst_reports_missing_blocks_and_keeps_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.sst");
+    fs::write(&path, data(9100)).unwrap();
+    let fd = FdCache::new(4);
+    let table = open(9100, &path, &fd);
+    let mut iter = TableIterator::try_new(table, false, false).unwrap();
+    iter.rewind().await;
+    assert!(iter.valid());
+    fs::remove_file(&path).unwrap();
+    fd.remove(9100);
+    let mut rows = 0;
+    while iter.valid() {
+        rows += 1;
+        iter.next().await;
+    }
+    assert!(rows > 0 && rows < 300);
+    assert!(matches!(
+        iter.status(),
+        Err(table::Error::LocalFileMissing(9100))
+    ));
+    iter.rewind().await;
+    iter.seek(InnerKey::from_inner_buf(b"key0299")).await;
+    assert!(!iter.valid());
+    assert!(matches!(
+        iter.status(),
+        Err(table::Error::LocalFileMissing(9100))
+    ));
+}
+
+#[maybe_async::test]
+async fn test_fallible_sst_old_index_error_is_sticky() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sst");
+    fs::write(&path, data(9101)).unwrap();
+    let fd = FdCache::new(4);
+    let mut iter = TableIterator::try_new(open(9101, &path, &fd), true, false).unwrap();
+    iter.rewind().await;
+    assert!(iter.valid());
+    fs::remove_file(&path).unwrap();
+    fd.remove(9101);
+    let advanced = iter.next_version().await;
+    assert!(!advanced);
+    assert!(matches!(
+        iter.status(),
+        Err(table::Error::LocalFileMissing(9101))
+    ));
+    iter.next().await;
+    assert!(iter.status().is_err());
+}
+
+fn second_table(id: u64, dir: &Path, fd: &FdCache) -> SsTable {
+    let mut builder = Builder::new(id, 512, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
+    let encoded = Value::encode_buf(0, &[0], 10, b"last");
+    builder
+        .add(
+            InnerKey::from_inner_buf(b"zzzz"),
+            &Value::decode(&encoded),
+            None,
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    builder.finish(0, &mut bytes).unwrap();
+    let path = dir.join("second.sst");
+    fs::write(&path, bytes).unwrap();
+    open(id, &path, fd)
+}
+
+#[maybe_async::test]
+async fn test_fallible_concat_never_skips_a_failed_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first.sst");
+    fs::write(&path, data(9102)).unwrap();
+    let fd = FdCache::new(4);
+    let first = open(9102, &path, &fd);
+    let second = second_table(9103, dir.path(), &fd);
+    let mut iter = crate::concat_iterator::ConcatIterator::new_fallible(
+        crate::LevelHandler::new(1, vec![first, second]),
+        false,
+        false,
+    );
+    iter.rewind().await;
+    fs::remove_file(&path).unwrap();
+    fd.remove(9102);
+    while iter.valid() {
+        assert_ne!(&*iter.key(), b"zzzz");
+        iter.next().await;
+    }
+    assert!(iter.status().is_err());
+    iter.seek(InnerKey::from_inner_buf(b"zzzz")).await;
+    assert!(iter.status().is_err());
+    assert!(!iter.valid());
+}
+
+#[maybe_async::test]
+async fn test_fallible_merge_retains_errors_from_exhausted_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first.sst");
+    fs::write(&path, data(9104)).unwrap();
+    let fd = FdCache::new(4);
+    let first = TableIterator::try_new(open(9104, &path, &fd), false, false).unwrap();
+    let second = TableIterator::try_new(second_table(9105, dir.path(), &fd), false, false).unwrap();
+    let mut iter = crate::table::AsyncMergeIterator::new(
+        vec![Box::new(first), Box::new(second)],
+        false,
+        false,
+    );
+    iter.rewind().await;
+    fs::remove_file(&path).unwrap();
+    fd.remove(9104);
+    while iter.valid() {
+        assert_ne!(&*iter.key(), b"zzzz");
+        iter.next().await;
+    }
+    assert!(matches!(
+        iter.status(),
+        Err(table::Error::LocalFileMissing(9104))
+    ));
+    iter.rewind().await;
+    assert!(iter.status().is_err());
 }

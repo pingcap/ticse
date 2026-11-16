@@ -121,6 +121,13 @@ pub struct SourceCursor {
 
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
+    /// Reports a sticky read failure separately from end of iteration.
+    /// Fallible consumers must check this after positioning or advancing and
+    /// before returning any output. Legacy iterators retain fail-stop behavior.
+    fn status(&self) -> Result<()> {
+        Ok(())
+    }
+
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
     // TODO: add `async`. The method without `async` is a special case that generate

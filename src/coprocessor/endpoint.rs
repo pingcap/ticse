@@ -1704,6 +1704,7 @@ impl<E: Engine> Endpoint<E> {
             tracker.on_slow_down();
             tracker.on_begin_all_items();
 
+            let mut emitted_response = false;
             loop {
                 let result = {
                     tracker.on_begin_item();
@@ -1725,7 +1726,15 @@ impl<E: Engine> Endpoint<E> {
 
                 match result {
                     Err(e) => {
-                        let mut resp = make_error_response(e);
+                        // Clients retry the entire task range on a Region error. Once a
+                        // packet has been sent, such a retry could duplicate its rows.
+                        let error = match e {
+                            Error::Region(region) if emitted_response => Error::Other(format!(
+                                "read view changed after streaming output: {region:?}"
+                            )),
+                            error => error,
+                        };
+                        let mut resp = make_error_response(error);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
                         let resp_bytes = resp.get_data().len() as u64;
@@ -1735,6 +1744,7 @@ impl<E: Engine> Endpoint<E> {
                     },
                     Ok((None, _)) => break,
                     Ok((Some(mut resp), finished)) => {
+                        emitted_response = true;
                         let resp_size = resp.data.len() as u64;
                         COPR_RESP_SIZE.inc_by(resp_size);
                         record_network_out_bytes(resp_size);
@@ -7221,6 +7231,31 @@ mod tests {
         }
         assert_eq!(resp_vec[5].get_data().len(), 0);
         assert!(!resp_vec[5].get_other_error().is_empty());
+
+        // A Region error can reroute the whole task only before any output.
+        for emitted in [false, true] {
+            let mut region = kvproto::errorpb::Error::default();
+            region.mut_region_not_found().set_region_id(42);
+            let mut responses = Vec::new();
+            if emitted {
+                let mut response = coppb::Response::default();
+                response.set_data(vec![1, 2, 3]);
+                responses.push(Ok(response));
+            }
+            responses.push(Err(Error::Region(region)));
+            let builder = Box::new(|_, _: &_| Ok(StreamFixture::new(responses).into_boxed()));
+            let responses = block_on_stream(
+                copr.handle_stream_request(ParseCopRequestResult::default_for_test(builder))
+                    .unwrap(),
+            )
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+            assert_eq!(responses.len(), if emitted { 2 } else { 1 });
+            let error = responses.last().unwrap();
+            assert!(error.get_data().is_empty());
+            assert_eq!(error.has_region_error(), !emitted);
+            assert_eq!(!error.get_other_error().is_empty(), emitted);
+        }
     }
 
     #[test]

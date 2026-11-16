@@ -863,6 +863,9 @@ impl EngineCore {
         let x = shards.remove(&shard_id).cloned();
         drop(shards);
         if let Some(shard) = x {
+            shard
+                .retired_read_view
+                .store(true, std::sync::atomic::Ordering::Release);
             if let Some(shards) = self.keyspace_shard_ids(shard.keyspace_id) {
                 shards.wl().remove(&shard_id);
             }
@@ -880,7 +883,11 @@ impl EngineCore {
 
         let shards = self.shards.pin();
         for shard_id in &shard_ids {
-            shards.remove(shard_id);
+            if let Some(shard) = shards.remove(shard_id) {
+                shard
+                    .retired_read_view
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         Some(shard_ids)
     }
@@ -890,9 +897,18 @@ impl EngineCore {
         let keyspace_id = shard.keyspace_id;
         self.insert_keyspace_shard(keyspace_id, shard_id);
         let shards = self.shards.pin();
-        let old_shard = shards.insert(shard_id, shard).cloned();
+        // Recovery can temporarily replace and later restore the same Arc.
+        shard
+            .retired_read_view
+            .store(false, std::sync::atomic::Ordering::Release);
+        let old_shard = shards.insert(shard_id, shard.clone()).cloned();
         drop(shards);
         if let Some(old_shard) = &old_shard {
+            if !Arc::ptr_eq(old_shard, &shard) {
+                old_shard
+                    .retired_read_view
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             if old_shard.keyspace_id != keyspace_id {
                 if let Some(shards) = self.keyspace_shard_ids(old_shard.keyspace_id) {
                     shards.wl().remove(&shard_id);
