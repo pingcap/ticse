@@ -335,14 +335,12 @@ impl BlockV1Iterator {
         if start_off >= end_off || end_off > addr.len() {
             return Err(table::Error::InvalidFileSize);
         }
-        let start = addr
-            .start
-            .checked_add(start_off)
-            .ok_or(table::Error::InvalidFileSize)?;
-        let end = addr
-            .start
-            .checked_add(end_off)
-            .ok_or(table::Error::InvalidFileSize)?;
+        let Some(start) = addr.start.checked_add(start_off) else {
+            return Err(table::Error::InvalidFileSize);
+        };
+        let Some(end) = addr.start.checked_add(end_off) else {
+            return Err(table::Error::InvalidFileSize);
+        };
         Ok(LocalAddr::new(start, end))
     }
 
@@ -359,56 +357,54 @@ impl BlockV1Iterator {
         let cur_entry_addr = self.get_entry_addr(i)?;
         let entry_data = cur_entry_addr.get(self.b.chunk());
 
-        let diff_key_len = LittleEndian::read_u16(
-            entry_data
-                .get(..mem::size_of::<u16>())
-                .ok_or(table::Error::InvalidFileSize)?,
-        ) as usize;
+        // Construct errors only on failure so successful entry decoding avoids
+        // cleanup of eagerly constructed Error values.
+        let Some(diff_key_len_bytes) = entry_data.get(..mem::size_of::<u16>()) else {
+            return Err(table::Error::InvalidFileSize);
+        };
+        let diff_key_len = LittleEndian::read_u16(diff_key_len_bytes) as usize;
         let diff_key_start = cur_entry_addr.start + 2;
-        let diff_key_end = diff_key_start
-            .checked_add(diff_key_len)
-            .ok_or(table::Error::InvalidFileSize)?;
-        let mut field_off = mem::size_of::<u16>()
-            .checked_add(diff_key_len)
-            .ok_or(table::Error::InvalidFileSize)?;
-        let meta = *entry_data
-            .get(field_off)
-            .ok_or(table::Error::InvalidFileSize)?;
+        let Some(diff_key_end) = diff_key_start.checked_add(diff_key_len) else {
+            return Err(table::Error::InvalidFileSize);
+        };
+        let Some(mut field_off) = mem::size_of::<u16>().checked_add(diff_key_len) else {
+            return Err(table::Error::InvalidFileSize);
+        };
+        let Some(&meta) = entry_data.get(field_off) else {
+            return Err(table::Error::InvalidFileSize);
+        };
         field_off += 1;
-        let version_end = field_off
-            .checked_add(VALUE_VERSION_LEN)
-            .ok_or(table::Error::InvalidFileSize)?;
-        let ver = Value::get_version(
-            entry_data
-                .get(field_off..version_end)
-                .ok_or(table::Error::InvalidFileSize)?,
-        );
+        let Some(version_end) = field_off.checked_add(VALUE_VERSION_LEN) else {
+            return Err(table::Error::InvalidFileSize);
+        };
+        let Some(version_bytes) = entry_data.get(field_off..version_end) else {
+            return Err(table::Error::InvalidFileSize);
+        };
+        let ver = Value::get_version(version_bytes);
         field_off = version_end;
         let old_ver = if is_old_version(meta) {
-            let old_version_end = field_off
-                .checked_add(VALUE_VERSION_LEN)
-                .ok_or(table::Error::InvalidFileSize)?;
-            let version = Value::get_version(
-                entry_data
-                    .get(field_off..old_version_end)
-                    .ok_or(table::Error::InvalidFileSize)?,
-            );
+            let Some(old_version_end) = field_off.checked_add(VALUE_VERSION_LEN) else {
+                return Err(table::Error::InvalidFileSize);
+            };
+            let Some(version_bytes) = entry_data.get(field_off..old_version_end) else {
+                return Err(table::Error::InvalidFileSize);
+            };
+            let version = Value::get_version(version_bytes);
             field_off = old_version_end;
             version
         } else {
             0
         };
-        let user_meta_len = *entry_data
-            .get(field_off)
-            .ok_or(table::Error::InvalidFileSize)?;
+        let Some(&user_meta_len) = entry_data.get(field_off) else {
+            return Err(table::Error::InvalidFileSize);
+        };
         field_off += 1;
         if entry_data.len() - field_off < user_meta_len as usize {
             return Err(table::Error::InvalidFileSize);
         }
-        let val_start = cur_entry_addr
-            .start
-            .checked_add(field_off)
-            .ok_or(table::Error::InvalidFileSize)?;
+        let Some(val_start) = cur_entry_addr.start.checked_add(field_off) else {
+            return Err(table::Error::InvalidFileSize);
+        };
 
         self.diff_key_addr = LocalAddr::new(diff_key_start, diff_key_end);
         self.meta = meta;
