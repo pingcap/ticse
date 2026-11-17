@@ -62,7 +62,7 @@ use kvengine::{
     },
 };
 use kvenginepb as pb;
-use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
+use kvproto::{metapb, metapb::PeerRole, pdpb, raft_serverpb::MergeState};
 use pb::{PackedBackup, VectorIndex};
 use pd_client::{
     PdClient,
@@ -116,7 +116,6 @@ use crate::{
         NATIVE_BR_RESTORED_KV_SIZE,
     },
     packing::RestorePackEnv,
-    region_scan::scan_regions,
     restore::RestoreConfig,
     step,
     tiflash::remove_tiflash_replica_of_keyspace,
@@ -131,6 +130,7 @@ const REPLICAS: usize = 3; // Number of replicas for each region.
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
+pub(crate) const SCAN_REGION_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
 /// Files younger than this interval cannot reach the production DFS GC cutoff,
 /// which is at least thirty minutes, even with a fifteen-minute safety margin.
@@ -5760,6 +5760,64 @@ impl kvengine::MetaIterator for MetaIterator {
     }
 }
 
+/// Scans a bounded key range and requires the returned Regions to form an
+/// exact, contiguous cover of that range.
+pub(crate) async fn scan_regions(
+    pd_client: &dyn PdClient,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> Result<Vec<pdpb::Region>> {
+    let encoded_start_key = Key::from_raw(start_key).into_encoded();
+    let encoded_end_key = Key::from_raw(end_key).into_encoded();
+    let mut regions = Vec::new();
+    let mut next_key = encoded_start_key;
+    // PD uses an empty Region start key as the negative-infinity sentinel,
+    // while a scan request encodes an empty raw start into a non-empty
+    // memcomparable key.
+    let mut expected_region_start = if start_key.is_empty() {
+        Vec::new()
+    } else {
+        next_key.clone()
+    };
+    while next_key < encoded_end_key && !next_key.is_empty() {
+        let scanned_regions = pd_client
+            .scan_regions(
+                next_key.clone(),
+                encoded_end_key.clone(),
+                SCAN_REGION_BATCH_SIZE,
+            )
+            .await?;
+        if scanned_regions.is_empty() {
+            break;
+        }
+        for scanned_region in scanned_regions {
+            let region = scanned_region.get_region();
+            if region.get_start_key() != expected_region_start.as_slice() {
+                return Err(box_err!(
+                    "Region {} leaves a gap or overlap in Region scan",
+                    region.get_id()
+                ));
+            }
+            let region_end = region.get_end_key();
+            if region_end.is_empty() || region_end <= next_key.as_slice() {
+                return Err(box_err!(
+                    "Region {} does not advance Region scan",
+                    region.get_id()
+                ));
+            }
+            next_key = region_end.to_vec();
+            expected_region_start.clone_from(&next_key);
+            regions.push(scanned_region);
+        }
+    }
+    if !regions.is_empty() && next_key != encoded_end_key {
+        return Err(box_err!(
+            "Regions do not align with the requested range boundaries"
+        ));
+    }
+    Ok(regions)
+}
+
 async fn get_target_regions(
     pd_client: &dyn PdClient,
     start_key: &[u8],
@@ -6447,7 +6505,6 @@ mod tests {
         dfs::test_util::new_test_s3fs,
         test_engine::{ApplyTask, new_test_engine_api_v2},
     };
-    use kvproto::pdpb;
     use schema::{
         KvGetter,
         schema::{DbInfo, STATE_PUBLIC},
