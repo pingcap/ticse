@@ -171,8 +171,9 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
             ));
             assert!(!quick.worker_running);
             let resident_weight: u64 = manifest
-                .records
+                .tables
                 .iter()
+                .flat_map(|task| &task.records)
                 .filter(|record| engine.cache.peek_warmup(&record.key).is_some())
                 .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
                 .sum();
@@ -208,7 +209,7 @@ fn test_filter_only_warmup_restores_residency_and_rejects_corruption() {
     let manifest = engine.capture_cache_warmup();
     assert_eq!(manifest.capture.selected_filters, 1);
     assert_eq!(manifest.capture.selected_blocks, 0);
-    assert_eq!(manifest.records.len(), 1);
+    assert_eq!(manifest.tables[0].records.len(), 1);
     drop(table);
     drop(engine);
 
@@ -228,7 +229,7 @@ fn test_filter_only_warmup_restores_residency_and_rejects_corruption() {
     drop(filter);
     populate(&table);
     let manifest = engine.capture_cache_warmup();
-    let records = manifest.records.len();
+    let records = manifest.tables[0].records.len();
     assert!(manifest.capture.selected_blocks > 0);
     drop(table);
     drop(engine);
@@ -327,32 +328,31 @@ fn test_replay_rejects_stale_identity_and_wrong_block_lengths() {
     let dir = TempDir::new().unwrap();
     let path = table_file(&dir, ZSTD_COMPRESSION, None);
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
-    assert!(engine.capture_cache_warmup().records.is_empty());
+    assert!(engine.capture_cache_warmup().tables.is_empty());
     table.load_index(true);
-    assert!(engine.capture_cache_warmup().records.is_empty());
+    assert!(engine.capture_cache_warmup().tables.is_empty());
     populate(&table);
     let manifest = engine.capture_cache_warmup();
     let mut stale = manifest.clone();
     stale.engine += 1;
     replay(&engine, stale).unwrap_err();
     let mut stale = manifest.clone();
-    for record in &mut stale.records {
-        record.source.incarnation += 1;
+    for task in &mut stale.tables {
+        task.source.incarnation += 1;
     }
     let report = replay(&engine, stale).unwrap();
     assert_eq!(report.read_bytes, 0);
     assert_eq!(report.planned_weight, 0);
     // Cached bytes must not turn a stale source into successful publication.
-    let record = &manifest.records[0];
-    let mut source = record.source.clone();
+    let record = &manifest.tables[0].records[0];
+    let mut source = manifest.tables[0].source.clone();
     source.incarnation += 1;
     let runner = Replay {
         engine: engine.engine.clone(),
         started: Instant::now(),
         timeout: STARTUP_TIMEOUT,
         report: engine.startup_cache_warmup.get().unwrap().report.clone(),
-        records: Vec::new(),
-        next: Mutex::new(0),
+        pending: Mutex::new(VecDeque::new()),
     };
     assert!(!runner.publish(
         &source,
@@ -361,7 +361,7 @@ fn test_replay_rejects_stale_identity_and_wrong_block_lengths() {
     ));
     assert_eq!(runner.report.lock().stale_blocks, 1);
     let mut malformed = manifest;
-    for record in &mut malformed.records {
+    for record in &mut malformed.tables[0].records {
         record.decoded_len += 1;
     }
     let report = replay(&engine, malformed).unwrap();
@@ -371,7 +371,7 @@ fn test_replay_rejects_stale_identity_and_wrong_block_lengths() {
 }
 
 #[test]
-fn test_manifest_limit_bounds_capture_and_downsized_restart() {
+fn test_manifest_preserves_records_across_downsized_restart() {
     let dir = TempDir::new().unwrap();
     let blocks = 1024;
     let path = write_table_file(
@@ -380,55 +380,34 @@ fn test_manifest_limit_bounds_capture_and_downsized_restart() {
         blocks,
         &[42; 16],
     );
-
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
-    engine.cache.set_capacity(4 << 20).unwrap();
-    populate(&table);
-    let full = engine.capture_cache_warmup();
-    assert_eq!(full.records.len(), blocks);
-    assert!(!full.capture.truncated);
-
-    // Capture many tiny resident blocks under the smaller metadata allowance.
     engine.cache.set_capacity(1 << 20).unwrap();
-    let capture_limit = manifest_record_limit(engine.cache.warmup_capacity());
-    engine.start_cache_warmup();
-    let state = engine.startup_cache_warmup.get().unwrap();
-    while state.report.lock().worker_running {
-        assert!(state.started.elapsed() < Duration::from_secs(30));
-        thread::sleep(Duration::from_millis(10));
-    }
-    engine.save_cache_warmup().unwrap();
-    let manifest_path = engine.opts.local_dirs[0].join(MANIFEST_FILE);
-    let manifest: CacheWarmupManifest =
-        serde_json::from_reader(BufReader::new(fs::File::open(&manifest_path).unwrap())).unwrap();
-    assert_eq!(manifest.capture.selected_blocks, capture_limit);
-    assert_eq!(manifest.records.len(), capture_limit);
-    assert!(manifest.capture.truncated);
+    populate(&table);
+    let manifest = engine.capture_cache_warmup();
+    assert_eq!(manifest.capture.selected_blocks, blocks);
+    assert_eq!(manifest.tables.len(), 1);
+    assert_eq!(manifest.tables[0].records.len(), blocks);
 
-    // Bound deserialization before Vec growth, including zero and exact limits.
-    let encoded = serde_json::to_vec(&full).unwrap();
-    for limit in [0, 1, blocks, blocks + 1] {
-        let mut reader = serde_json::Deserializer::from_slice(&encoded);
-        let loaded =
-            serde::Deserializer::deserialize_map(&mut reader, ManifestReader(limit)).unwrap();
-        reader.end().unwrap();
-        assert_eq!(loaded.records.len(), limit.min(blocks));
-        assert!(loaded.records.capacity() <= limit.saturating_mul(2));
-        assert_eq!(loaded.capture.truncated, limit < blocks);
-    }
+    // The flat disk format still loads, grouping sources without dropping records.
+    let mut encoded = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(encoded["records"].as_array().unwrap().len(), blocks);
+    assert_eq!(encoded["records"][0]["source"]["file"], 700);
+    encoded["capture"]["truncated"] = true.into(); // Ignored field from older hints.
+    let mut other = encoded["records"][0].clone();
+    other["source"]["file"] = 701.into();
+    encoded["records"].as_array_mut().unwrap().push(other);
+    let mut loaded: CacheWarmupManifest = serde_json::from_value(encoded).unwrap();
+    assert_eq!(loaded.tables.len(), 2);
+    assert_eq!(loaded.tables[0].records.len(), blocks);
+    assert_eq!(loaded.tables.pop_back().unwrap().source.file, 701);
 
+    let expected_weight = manifest.capture.selected_cache_bytes;
     let (restored, _) = open_engine(&path, EncryptionState::Disabled);
-    // A second shrink must also limit loading an already saved larger hint.
     restored.cache.set_capacity(512 << 10).unwrap();
-    let load_limit = manifest_record_limit(restored.cache.warmup_capacity());
-    assert!(load_limit < capture_limit);
-    let expected_weight: u64 = manifest.records[..load_limit]
-        .iter()
-        .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
-        .sum();
-    fs::rename(
-        manifest_path,
-        restored.opts.local_dirs[0].join(MANIFEST_FILE),
+    let manifest_path = restored.opts.local_dirs[0].join(MANIFEST_FILE);
+    serde_json::to_writer(
+        BufWriter::new(fs::File::create(&manifest_path).unwrap()),
+        &loaded,
     )
     .unwrap();
     drop(table);
@@ -442,7 +421,7 @@ fn test_manifest_limit_bounds_capture_and_downsized_restart() {
     let report = state.report.lock();
     assert_eq!(report.failed_blocks, 0);
     assert_eq!(report.planned_weight, expected_weight);
-    assert!(report.completed_blocks >= (load_limit * 9 / 10) as u64);
+    assert!(report.completed_blocks >= (blocks * 9 / 10) as u64);
     assert!(report.mostly_warmed());
     drop(report);
 
@@ -466,7 +445,7 @@ fn test_corrupt_warmup_data_and_index_leave_local_file_intact() {
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     let index = table.load_index(false);
     let (_, offset, _) = table
-        .warmup_block_location(&index, manifest.records[0].position.unwrap())
+        .warmup_block_location(&index, manifest.tables[0].records[0].position.unwrap())
         .unwrap();
     file.write_at(&[255; 4], offset as u64).unwrap();
     // Reopen with an empty cache so replay reads the damaged file.

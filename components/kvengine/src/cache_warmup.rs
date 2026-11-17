@@ -16,7 +16,7 @@
 //! delays only voluntary leader transfers, never Raft replication or elections.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs,
     io::{BufReader, BufWriter, Write},
     mem::size_of,
@@ -27,7 +27,10 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{
+    de::{SeqAccess, Visitor},
+    ser::SerializeSeq,
+};
 use tikv_util::sys::{self, SysQuota, thread::StdThreadBuildWrapper};
 
 use crate::{
@@ -50,8 +53,6 @@ pub struct CaptureStats {
     #[serde(default)]
     pub selected_filters: usize,
     pub selected_cache_bytes: u64,
-    #[serde(default)]
-    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,13 +65,19 @@ struct Source {
     file: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 struct Record {
-    source: Source,
     // Version 1 stored a block position; None adds a resident filter in v2.
     position: Option<u32>,
     key: BlockCacheKey,
     decoded_len: usize,
+}
+
+/// One SST task owns its records, which are freed when its worker finishes.
+#[derive(Clone, Debug)]
+struct TableRecords {
+    source: Source,
+    records: Vec<Record>,
 }
 
 /// Versioned, identity-only resident snapshot. Metadata scales with the number
@@ -80,101 +87,71 @@ struct Record {
 pub struct CacheWarmupManifest {
     version: u32,
     engine: u64,
-    records: Vec<Record>,
+    #[serde(rename = "records", with = "manifest_records")]
+    tables: VecDeque<TableRecords>,
     pub capture: CaptureStats,
 }
 
-fn manifest_record_limit(cache_capacity: u64) -> usize {
-    // A quarter of the cache is available for manifest metadata. Four record
-    // widths cover Vec growth (old + new allocation) and both deduplication sets.
-    (cache_capacity / 4 / (4 * size_of::<Record>()) as u64) as usize
-}
+// Preserve the flat v1/v2 disk format without building a second flat array.
+mod manifest_records {
+    use super::*;
 
-// Keep the existing JSON format while bounding allocation before loading
-// records. Excess records are parsed without retaining them, including after
-// downsizing.
-struct ManifestReader(usize);
-
-impl<'de> Visitor<'de> for ManifestReader {
-    type Value = CacheWarmupManifest;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a cache warmup manifest")
+    #[derive(Serialize, Deserialize)]
+    struct Entry<S> {
+        source: S,
+        position: Option<u32>,
+        key: BlockCacheKey,
+        decoded_len: usize,
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "snake_case")]
-        enum Field {
-            Version,
-            Engine,
-            Records,
-            Capture,
-            #[serde(other)]
-            Ignore,
-        }
-        let (mut version, mut engine, mut records, mut capture) = (None, None, None, None);
-        while let Some(field) = map.next_key()? {
-            match field {
-                Field::Version => version = Some(map.next_value()?),
-                Field::Engine => engine = Some(map.next_value()?),
-                Field::Capture => capture = Some(map.next_value::<CaptureStats>()?),
-                Field::Records => {
-                    if records.is_some() {
-                        return Err(de::Error::duplicate_field("records"));
-                    }
-                    records = Some(map.next_value_seed(RecordReader(self.0))?);
-                }
-                Field::Ignore => {
-                    map.next_value::<IgnoredAny>()?;
-                }
+    pub fn serialize<S: serde::Serializer>(
+        tables: &VecDeque<TableRecords>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        for table in tables {
+            for record in &table.records {
+                seq.serialize_element(&Entry {
+                    source: &table.source,
+                    position: record.position,
+                    key: record.key,
+                    decoded_len: record.decoded_len,
+                })?;
             }
         }
-        let (records, truncated) = records.ok_or_else(|| de::Error::missing_field("records"))?;
-        let mut capture = capture.ok_or_else(|| de::Error::missing_field("capture"))?;
-        capture.truncated |= truncated;
-        Ok(CacheWarmupManifest {
-            version: version.ok_or_else(|| de::Error::missing_field("version"))?,
-            engine: engine.ok_or_else(|| de::Error::missing_field("engine"))?,
-            records,
-            capture,
-        })
+        seq.end()
     }
-}
 
-struct RecordReader(usize);
-
-impl<'de> DeserializeSeed<'de> for RecordReader {
-    type Value = (Vec<Record>, bool);
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_seq(self)
-    }
-}
+    ) -> Result<VecDeque<TableRecords>, D::Error> {
+        struct Tables;
+        impl<'de> Visitor<'de> for Tables {
+            type Value = VecDeque<TableRecords>;
 
-impl<'de> Visitor<'de> for RecordReader {
-    type Value = (Vec<Record>, bool);
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("cache warmup records")
+            }
 
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("cache warmup records")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut records = Vec::with_capacity(self.0.min(1));
-        while records.len() < self.0 {
-            let Some(record) = seq.next_element()? else {
-                return Ok((records, false));
-            };
-            records.push(record);
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut tables = VecDeque::<TableRecords>::new();
+                while let Some(entry) = seq.next_element::<Entry<Source>>()? {
+                    if tables.back().is_none_or(|t| t.source != entry.source) {
+                        tables.push_back(TableRecords {
+                            source: entry.source,
+                            records: Vec::new(),
+                        });
+                    }
+                    tables.back_mut().unwrap().records.push(Record {
+                        position: entry.position,
+                        key: entry.key,
+                        decoded_len: entry.decoded_len,
+                    });
+                }
+                Ok(tables)
+            }
         }
-        let mut truncated = false;
-        while seq.next_element::<IgnoredAny>()?.is_some() {
-            truncated = true;
-        }
-        Ok((records, truncated))
+        deserializer.deserialize_seq(Tables)
     }
 }
 
@@ -295,15 +272,7 @@ impl Engine {
         fail::fail_point!("cache_warmup_hint_opened");
         fs::remove_file(&path)?;
         drop(guard);
-        let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
-        let manifest = serde::Deserializer::deserialize_map(
-            &mut deserializer,
-            ManifestReader(manifest_record_limit(self.cache.warmup_capacity())),
-        )?;
-        deserializer.end()?;
-        if manifest.capture.truncated {
-            info!("startup cache warmup manifest truncated"; "records" => manifest.records.len());
-        }
+        let manifest = serde_json::from_reader(BufReader::new(file))?;
         let report = self.replay_cache_warmup(manifest)?;
         info!("startup cache warmup finished"; "engine" => self.get_engine_id(), "report" => ?report);
         Ok(())
@@ -331,14 +300,12 @@ impl Engine {
 
     /// Captures resident WRITE_CF L1+ blocks and filters without updating
     /// access accounting. Reads missing indexes locally to locate resident
-    /// data blocks. Manifest metadata is capped at a quarter of cache
-    /// capacity.
+    /// data blocks. Each SST source is stored once for its resident records.
     pub fn capture_cache_warmup(&self) -> CacheWarmupManifest {
-        let record_limit = manifest_record_limit(self.cache.warmup_capacity());
         let mut manifest = CacheWarmupManifest {
             version: MANIFEST_VERSION,
             engine: self.get_engine_id(),
-            records: Vec::with_capacity(record_limit.min(1)),
+            tables: VecDeque::new(),
             capture: CaptureStats::default(),
         };
         let mut keys = HashSet::new();
@@ -362,67 +329,56 @@ impl Engine {
                         table_slot,
                         file: table.id(),
                     };
+                    let mut records = Vec::new();
                     let (filter_key, ..) = table.warmup_filter_location();
                     let cached_filter = self
                         .cache
                         .peek_warmup(&filter_key)
                         .filter(|item| matches!(item, CacheItem::Filter(_)));
                     if let Some(item) = cached_filter {
-                        if manifest.records.len() == record_limit {
-                            manifest.capture.truncated = true;
-                            return manifest;
-                        }
-                        manifest.records.push(Record {
-                            source: source.clone(),
+                        records.push(Record {
                             position: None,
                             key: filter_key,
                             decoded_len: item.size(),
                         });
-                        files.insert(source.file);
                         manifest.capture.selected_filters += 1;
                         manifest.capture.selected_cache_bytes +=
                             BlockCache::warmup_weight(&filter_key, &item);
                     }
-                    let Some(index) = table.warmup_cached_index().or_else(|| {
+                    if let Some(index) = table.warmup_cached_index().or_else(|| {
                         file.read(
                             table.index_offset() as u64,
                             table.current_index_size() as usize,
                         )
                         .and_then(|raw| table.warmup_decode_index(raw))
                         .ok()
-                    }) else {
-                        continue;
-                    };
-                    let records_before = manifest.records.len();
-                    for position in 0..index.num_blocks() {
-                        let Ok((key, ..)) = table.warmup_block_location(&index, position as u32)
-                        else {
-                            continue;
-                        };
-                        let Some(CacheItem::Block(block)) = self.cache.peek_warmup(&key) else {
-                            continue;
-                        };
-                        if keys.contains(&key) {
-                            continue;
+                    }) {
+                        for position in 0..index.num_blocks() {
+                            let Ok((key, ..)) =
+                                table.warmup_block_location(&index, position as u32)
+                            else {
+                                continue;
+                            };
+                            let Some(CacheItem::Block(block)) = self.cache.peek_warmup(&key) else {
+                                continue;
+                            };
+                            if !keys.insert(key) {
+                                continue;
+                            }
+                            let decoded_len = block.len();
+                            let weight = BlockCache::warmup_weight(&key, &CacheItem::Block(block));
+                            records.push(Record {
+                                position: Some(position as u32),
+                                key,
+                                decoded_len,
+                            });
+                            manifest.capture.selected_blocks += 1;
+                            manifest.capture.selected_cache_bytes += weight;
                         }
-                        if manifest.records.len() == record_limit {
-                            manifest.capture.truncated = true;
-                            return manifest;
-                        }
-                        keys.insert(key);
-                        let decoded_len = block.len();
-                        let weight = BlockCache::warmup_weight(&key, &CacheItem::Block(block));
-                        manifest.records.push(Record {
-                            source: source.clone(),
-                            position: Some(position as u32),
-                            key,
-                            decoded_len,
-                        });
-                        manifest.capture.selected_blocks += 1;
-                        manifest.capture.selected_cache_bytes += weight;
                     }
-                    if manifest.records.len() > records_before {
+                    if !records.is_empty() {
                         files.insert(source.file);
+                        manifest.tables.push_back(TableRecords { source, records });
                     }
                 }
             }
@@ -442,76 +398,65 @@ impl Engine {
             return Err(invalid("invalid warmup manifest"));
         }
         let state = self.startup_cache_warmup.get().unwrap();
-        let mut replay = Replay {
+        let replay = Replay {
             engine: self.clone(),
             started: state.started,
             timeout: state.timeout,
             report: state.report.clone(),
-            records: Vec::new(),
-            next: Mutex::new(0),
+            pending: Mutex::new(VecDeque::new()),
         };
         // Select live, local, decodable blocks that fit the actual cache,
         // including their index and filter dependencies. No IO or key resolution here.
         let mut remaining = self.cache.warmup_capacity();
-        let mut last_source = None;
-        let mut last_table = None;
-        let mut last_file = None;
-        let mut index_selected = false;
-        let mut filter_selected = false;
-        manifest.records.retain(|record| {
-            if last_source.as_ref() != Some(&record.source) {
-                last_source = Some(record.source.clone());
-                last_table = replay
-                    .resolve(&record.source)
-                    .filter(|table| table.warmup_local_file().is_some());
-            }
-            let Some(table) = &last_table else {
+        manifest.tables.retain_mut(|task| {
+            let Some(table) = replay
+                .resolve(&task.source)
+                .filter(|table| table.warmup_local_file().is_some())
+            else {
                 return false;
             };
-            if record.position.is_some() && table.warmup_encryption_key().is_err() {
-                return false;
-            }
-            if last_file != Some(table.id()) {
-                last_file = Some(table.id());
-                index_selected = false;
-                filter_selected = false;
-            }
-            let mut weight = BlockCache::warmup_payload_weight(record.decoded_len);
-            if record.position.is_some() {
-                if !index_selected {
-                    weight = weight.saturating_add(BlockCache::warmup_payload_weight(
-                        table.current_index_size() as usize + size_of::<Index>(),
-                    ));
+            let key_ready = table.warmup_encryption_key().is_ok();
+            let mut index_selected = false;
+            let mut filter_selected = false;
+            task.records.retain(|record| {
+                let mut weight = BlockCache::warmup_payload_weight(record.decoded_len);
+                if record.position.is_some() {
+                    if !key_ready {
+                        return false;
+                    }
+                    if !index_selected {
+                        weight = weight.saturating_add(BlockCache::warmup_payload_weight(
+                            table.current_index_size() as usize + size_of::<Index>(),
+                        ));
+                    }
+                    if !filter_selected && table.filter_size() > 0 {
+                        weight = weight.saturating_add(BlockCache::warmup_payload_weight(
+                            table.filter_size() as usize + size_of::<xorf::BinaryFuse8>(),
+                        ));
+                    }
+                } else if table.filter_size() == 0 {
+                    return false;
                 }
-                if !filter_selected && table.filter_size() > 0 {
-                    weight = weight.saturating_add(BlockCache::warmup_payload_weight(
-                        table.filter_size() as usize + size_of::<xorf::BinaryFuse8>(),
-                    ));
+                if weight > remaining {
+                    return false;
                 }
-            } else if table.filter_size() == 0 {
-                return false;
-            }
-            if weight > remaining {
-                return false;
-            }
-            remaining -= weight;
-            index_selected |= record.position.is_some();
-            filter_selected = true;
-            true
+                remaining -= weight;
+                index_selected |= record.position.is_some();
+                filter_selected = true;
+                true
+            });
+            !task.records.is_empty()
         });
         replay.report.lock().planned_weight = manifest
-            .records
+            .tables
             .iter()
+            .flat_map(|task| &task.records)
             .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
             .fold(0, u64::saturating_add);
         let concurrency =
-            warmup_concurrency(self.cache_warmup_concurrency, SysQuota::cpu_cores_quota()).min(
-                manifest
-                    .records
-                    .chunk_by(|a, b| a.source == b.source)
-                    .count(),
-            );
-        replay.records = manifest.records;
+            warmup_concurrency(self.cache_warmup_concurrency, SysQuota::cpu_cores_quota())
+                .min(manifest.tables.len());
+        *replay.pending.lock() = manifest.tables;
         let replay = Arc::new(replay);
         let mut workers = Vec::new();
         for worker in 1..concurrency {
@@ -557,8 +502,7 @@ struct Replay {
     started: Instant,
     timeout: Duration,
     report: Arc<Mutex<WarmupReport>>,
-    records: Vec<Record>,
-    next: Mutex<usize>,
+    pending: Mutex<VecDeque<TableRecords>>,
 }
 
 impl Replay {
@@ -621,18 +565,11 @@ impl Replay {
 
     fn run(&self) {
         while !self.stopped() {
-            let records = {
-                let mut next = self.next.lock();
-                let pending = &self.records[*next..];
-                let Some(first) = pending.first() else { break };
-                let count = pending
-                    .iter()
-                    .take_while(|r| r.source == first.source)
-                    .count();
-                *next += count;
-                &pending[..count]
+            let Some(task) = self.pending.lock().pop_front() else {
+                break;
             };
-            let source = &records[0].source;
+            let source = &task.source;
+            let records = &task.records;
             let Some(table) = self.resolve(source) else {
                 self.report.lock().stale_blocks += records.len() as u64;
                 continue;
@@ -699,6 +636,8 @@ impl Replay {
                     records.iter().filter(|r| r.position.is_some()).count() as u64;
             }
         }
+        // Release unstarted tasks when another worker is still blocked in IO.
+        self.pending.lock().clear();
         if self.started.elapsed() >= self.timeout {
             self.report.lock().timed_out = true;
         }
@@ -725,7 +664,10 @@ impl Replay {
             if self.stopped() {
                 break;
             }
-            if self.replay_block(table, file, &index, record).is_err() {
+            if self
+                .replay_block(table, file, source, &index, record)
+                .is_err()
+            {
                 self.report.lock().failed_blocks += 1;
             }
         }
@@ -758,10 +700,11 @@ impl Replay {
         &self,
         table: &SsTable,
         file: &dyn File,
+        source: &Source,
         index: &Index,
         record: &Record,
     ) -> table::Result<()> {
-        if self.resolve(&record.source).is_none() {
+        if self.resolve(source).is_none() {
             self.report.lock().stale_blocks += 1;
             return Ok(());
         }
@@ -779,7 +722,7 @@ impl Replay {
             table.warmup_decode_block(raw, key, offset, record.decoded_len)?
         };
         let weight = BlockCache::warmup_payload_weight(record.decoded_len);
-        let warmed = self.publish(&record.source, key, CacheItem::Block(block));
+        let warmed = self.publish(source, key, CacheItem::Block(block));
         let mut report = self.report.lock();
         if warmed {
             report.warmed_weight += weight;
