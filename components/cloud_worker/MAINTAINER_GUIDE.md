@@ -868,8 +868,10 @@ and store them in DFS for later commit.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
-5. Worker allocates a chunk id, then receives and builds entries incrementally.
-6. Worker validates the trailing checksum at EOF and finalizes the `TxnChunk`.
+5. Worker allocates a chunk id, then receives the whole body under memory
+   admission.
+6. Worker validates the trailing checksum, builds entries, and finalizes the
+   `TxnChunk`.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
 
@@ -899,41 +901,36 @@ Reasoning:
 ### Integrity checks
 
 - The request body includes a trailing CRC32 checksum.
-- The worker parses complete entries incrementally, withholding the last four
-  unconsumed bytes as the candidate checksum. Original entry bytes feed CRC32
-  exactly once. Only successful EOF framing and checksum validation permit
-  finalization and DFS publication; checksum-only empty requests remain valid.
+- The worker receives the whole body before validating its trailing checksum or
+  building entries. Only successful EOF framing, checksum validation and entry
+  validation permit DFS publication; checksum-only empty requests remain valid.
 - Checksum mismatch returns `400`.
-- Checked decoding distinguishes incomplete and invalid fields. Unsupported
-  operations/actions and non-increasing inner keys can return `400` before EOF.
-  A reusable owned previous inner key preserves ordering across buffer reuse;
-  each transaction key must have exactly one mutation. Strictly increasing keys
-  also satisfy block prefix encoding's ordering requirement.
+- Checked decoding rejects truncated fields, unsupported operations/actions and
+  non-increasing inner keys with `400` after EOF. The previous inner key borrows
+  the stable request buffer; each transaction key must have exactly one mutation.
+  Strictly increasing keys also satisfy block prefix encoding's ordering
+  requirement.
 - Txn uploads check entry lengths and u16 block/key addresses on insertion, then
   actual encoded section lengths and u32 file offsets during finalization.
   A format error aborts the upload without publishing a file. These limits are
   independent of memory admission.
-- Txn receive copies transport fragments in bounded windows, compacting consumed
-  bytes once per batch. Receive storage follows the largest incomplete entry and
-  the window, not total request length; a large value still requires contiguous
-  buffering. Growth requests only the next batch's required bytes and reuses
-  existing capacity. Declared lengths check framing, never authorize preallocation.
-- Before allocating receive storage, one shared memory admission per batch charges
-  `ceil(factor * (cumulative encoded entry bytes + post-append buffered length)) +
-  current fragment length + planned receive capacity`. The startup-only
-  `txn-chunk-builder-memory-estimate-factor` defaults to `4.0` and must be finite
-  and at least `1.0`. Buffered length bounds potential builder growth, including
-  incomplete entries and checksum bytes; the factor also allows for builder/output
-  overlap during finalization. Unrepresentable estimates reject admission. Buffered
-  bytes also cover old/new receive allocation overlap because growth requires
-  exceeding old capacity. No per-entry admission checks are needed.
-  This heuristic is not a peak heap bound: allocator excess capacity is included
-  only in the next batch's admission, if any; previous-key storage (keys have u16
-  lengths), builder indexes and temporaries are not separately charged.
-  Receive storage drops before finalization, but its high-water charge remains
-  held to avoid a separate phase estimate and resize. This temporarily over-reserves
-  freed receive storage. After the builder drops, the charge is reconciled to
-  actual output capacity and retained through DFS retries, even after a disconnect.
+- Reception charges the current transport fragment and planned receive capacity
+  before copying, including old/new allocation overlap when growing. The
+  contiguous body buffer grows geometrically to avoid repeated reallocations for
+  small HTTP fragments. Declared lengths check framing, never authorize
+  preallocation.
+- After checksum validation, one shared memory admission charges
+  `body capacity + ceil(factor * body length)` before creating the builder. The
+  startup-only `txn-chunk-builder-memory-estimate-factor` defaults to `4.0` and
+  must be finite and at least `1.0`. The factor allows for builder/output overlap
+  during finalization. Unrepresentable estimates reject admission. No per-entry
+  admission checks are needed. This heuristic is not a peak heap bound: allocator
+  excess capacity is included only in the next admission, if any; builder indexes
+  and temporaries are not separately charged. Receive storage drops before
+  finalization, but its
+  high-water charge remains held to avoid a separate phase estimate and resize.
+  After the builder drops, the charge is reconciled to actual output capacity
+  and retained through DFS retries, even after a disconnect.
   Admission failure stops work and returns `503` without waiting for quota.
   `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
   `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
@@ -1613,7 +1610,7 @@ Use targeted tests during iteration:
     and rebuilds its regular `BackupWorker` around those requests. Ordinary
     `tikv_workers` continue serving non-BR worker workloads.
 - Txn chunk:
-  - Unit tests in `txn_chunk.rs`.
+  - Unit tests in `txn_chunk.rs` and `txn_chunk/upload_tests.rs`.
 
 When adding new functionality:
 - Add tests in the subsystem module when possible.

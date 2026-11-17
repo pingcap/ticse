@@ -17,14 +17,12 @@ After all **txn chunks** are built, clients commit the transaction by 2PC. The *
 **tikv-worker** receives transaction data and builds **txn chunks**. See
 [`cloud_worker::txn_chunk::create_txn_chunk`](../../components/cloud_worker/src/txn_chunk.rs).
 
-#### Streaming chunk construction
+#### Buffered chunk construction
 
-The worker builds txn chunks incrementally as data arrives instead of buffering
-the entire request. After validating the complete request and its checksum, it
-finalizes the chunk, uploads it to DFS, and returns the chunk id.
-
-Streaming reduces receive buffering; the builder and final output still consume
-memory proportional to chunk size.
+The worker receives the whole request under memory admission, validates its
+checksum, and then builds the txn chunk. After validating all entries, it
+finalizes the chunk, uploads it to DFS, and returns the chunk id. Request storage
+drops before finalization; the output retains its memory charge through upload.
 
 ### Cloud Storage Engine
 
@@ -112,15 +110,17 @@ Note that for alive transactions, table iterator only return keys of locks. Othe
 
 [`TxnFile`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/kvengine/src/table/txn_file.rs#L130) is the memory object of a **txn file**, which contains meta data and all data of the transaction.
 
-## Appendix: Streaming benchmark results
+## Appendix: Historical streaming benchmark results
 
 All 12 cases were rerun on 2026-11-17 with exact receive-reservation changes
 applied to revision `276be34f13`, on Linux x86-64 with an Intel Xeon Gold 6240
 CPU, `nightly-2026-01-30`, and the unoptimized test profile. These replace the
-previous measurements from different revisions. The opt-in
+previous measurements from different revisions. The historical opt-in
 [benchmark](../../components/cloud_worker/src/txn_chunk/streaming_bench.rs)
-compares receiving the complete body before building with the production
-streaming receiver. Each arrow means **buffered → streaming**.
+compared receiving the complete body before building with the streaming receiver
+at that revision. Each arrow means **buffered → streaming**. The current worker
+uses buffered construction; these results do not measure its receive allocation
+policy.
 
 The buffered baseline reserves the known fixture body size, including CRC32,
 once; streaming requests only the bytes needed for each arriving batch and
@@ -145,7 +145,7 @@ The 128 MiB workloads contain exactly 134,217,728 encoded bytes. Their final
 values are shortened to 109 bytes (488,065-entry workload) and 519,424 bytes
 (256-entry workload), respectively; all other values have the nominal size.
 
-Run the benchmark without concurrent tests:
+At the measured revision, run the benchmark without concurrent tests:
 
 ```sh
 cargo test -p cloud_worker --features tikv/jemalloc --lib \

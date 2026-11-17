@@ -234,7 +234,7 @@ fn reserved() -> f64 {
 }
 
 #[test]
-fn test_txn_chunk_streaming_http_uploads_and_declared_length_admission() {
+fn test_txn_chunk_buffered_http_uploads_and_declared_length_admission() {
     use bytes::BufMut;
 
     let fixture = Fixture::new();
@@ -300,8 +300,8 @@ fn test_txn_chunk_disconnect_during_reception_retains_partial_work_until_stopped
     let (arrival, mut arrived) = tokio::sync::mpsc::unbounded_channel();
     let uploads = Arc::new(AtomicUsize::new(0));
     let upload_count = uploads.clone();
-    let entry_guard =
-        FailpointGuard::new().cfg_callback("worker_txn_chunk_after_parse_batch", move || {
+    let receive_guard =
+        FailpointGuard::new().cfg_callback("worker_txn_chunk_after_body_fragment", move || {
             let (release, wait) = tokio::sync::oneshot::channel();
             arrival.send(release).unwrap();
             tokio::task::block_in_place(|| {
@@ -318,7 +318,8 @@ fn test_txn_chunk_disconnect_during_reception_retains_partial_work_until_stopped
     data.push(kvengine::table::OP_PUT);
     data.put_u32_le(100);
     data.extend_from_slice(&[42; 100]);
-    // Supply enough lookahead to decode the entry, but leave the HTTP body open.
+    // Supply a complete entry, but leave the HTTP body open. Reception must
+    // retain the bytes without parsing or building them.
     data.extend_from_slice(&[0; 4]);
     let mut stream = fixture.connect_with_length("POST", "keyspace_id=1", data.len() + 100);
     fixture.runtime.block_on(stream.write_all(&data)).unwrap();
@@ -332,14 +333,14 @@ fn test_txn_chunk_disconnect_during_reception_retains_partial_work_until_stopped
     assert!(held > 0.0);
     drop(stream);
     // Hyper may not observe the disconnect until the worker polls the remaining
-    // body. In either case the partial builder must retain memory and admission.
+    // body. In either case the receive buffer must retain memory and admission.
     assert_eq!(reserved(), held);
     fixture.response(
         fixture.connect("GET", "keyspace_id=1"),
         StatusCode::SERVICE_UNAVAILABLE,
     );
     // Disable the blocking callback before checking recovery with a new upload.
-    drop(entry_guard);
+    drop(receive_guard);
     release.send(()).unwrap();
     fixture.wait_for(|| reserved() == 0.0);
     assert_eq!(uploads.load(Ordering::SeqCst), 0);
@@ -365,7 +366,7 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     }
     // Declared lengths do not reserve the whole request. Reception, not the
     // header, causes a memory rejection when actual bytes exceed the budget.
-    let before_build = rejected("memory_build");
+    let before_receive = rejected("memory_receive");
     let mut large = vec![];
     large.put_u16_le(8);
     large.extend_from_slice(b"key00001");
@@ -377,10 +378,10 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
         fixture.post_data(&large, 1, false),
         StatusCode::SERVICE_UNAVAILABLE,
     );
-    assert_eq!(rejected("memory_build"), before_build + 1.0);
+    assert_eq!(rejected("memory_receive"), before_receive + 1.0);
     fixture.wait_for(|| reserved() == 0.0);
-    // Receive storage alone would fit, but the full batch estimate does not.
-    // No second full-request allocation is required.
+    // The whole body fits reception, but its builder/finalization estimate does
+    // not.
     let before = rejected("memory_build");
     let mut data = vec![];
     data.put_u16_le(8);
