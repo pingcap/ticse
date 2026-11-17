@@ -389,8 +389,8 @@ pub struct Config {
 
     /// Admit merges using complete keyspace ranges. Enable only after all Raft,
     /// WAL and backup/restore readers support the new PrepareMerge context bit.
-    /// Disabling stops new operations; in-flight merges retain their policy.
-    #[online_config(skip)]
+    /// Online changes affect new admissions; recorded merges retain their
+    /// policy.
     pub enable_full_range_merge: bool,
 
     /// Max log gap allowed to propose merge.

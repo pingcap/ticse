@@ -400,16 +400,51 @@ fn prewrite_on_leader(
     panic!("failed to prewrite key {:?} in region {}", key, region_id);
 }
 
-#[test]
-fn test_merge_policy_survives_prepared_source_restart_and_gate_disable() {
+#[rstest::rstest]
+#[case::enable(false)]
+#[case::disable(true)]
+fn test_merge_policy_survives_online_gate_change_and_source_restart(#[case] marked: bool) {
     use rfstore::store::ProposalContext;
+    use security::{RestfulClient, SecurityConfig, SecurityManager};
 
     let nodes = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(nodes.clone(), |_, cfg| {
-        cfg.raft_store.enable_full_range_merge = true;
-    });
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     cluster.get_pd_client().disable_default_operator();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+    let update_gate = |node, value: &str| {
+        let change = serde_json::json!({"raftstore.enable-full-range-merge": value});
+        rt.block_on(async {
+            let mut client = RestfulClient::new(
+                "merge-config",
+                vec![cluster.status_addr(node)],
+                security_mgr.clone(),
+            )
+            .unwrap();
+            client.set_retry_on_server_error(false);
+            client
+                .request(
+                    "config",
+                    hyper::Method::POST,
+                    Some(bytes::Bytes::from(serde_json::to_vec(&change).unwrap())),
+                )
+                .await
+        })
+    };
+    let (cfg_tx, cfg_rx) = std::sync::mpsc::channel();
+    fail::cfg_callback("rfstore_raft_worker_update_cfg", move || {
+        let _ = cfg_tx.send(());
+    })
+    .unwrap();
+    update_gate(nodes[0], "invalid").unwrap_err();
+    // Exercise the real controller and wait for existing workers to refresh.
+    for enabled in [true, false].iter().copied().chain(marked.then_some(true)) {
+        for &node in &nodes {
+            update_gate(node, if enabled { "true" } else { "false" }).unwrap();
+            cfg_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
     let mut client = cluster.new_client();
     client.split(&i_to_key(0));
     client.split(&i_to_key(5));
@@ -445,20 +480,26 @@ fn test_merge_policy_survives_prepared_source_restart_and_gate_disable() {
         let state = load_last_peer_state(&raft, peer).unwrap();
         let index = state.get_merge_state().get_commit();
         let entry = raft.get_raft_entry(peer, index).unwrap();
-        assert!(
+        assert_eq!(
             ProposalContext::from_bytes(entry.get_context())
-                .contains(ProposalContext::MERGE_FULL_RANGE)
+                .contains(ProposalContext::MERGE_FULL_RANGE),
+            marked
         );
         prepare_entries.push(entry);
     }
-    // All prepared peers restart with new admission disabled. No fresh Prepare
-    // is sent: the original pending operation must complete with its old bit.
+    // Change the gate between Prepare and Commit, then replay with the opposite
+    // gate. No fresh Prepare is sent; the original policy must survive both.
+    for &node in &nodes {
+        update_gate(node, if marked { "false" } else { "true" }).unwrap();
+        cfg_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    fail::remove("rfstore_raft_worker_update_cfg");
     for &node in &nodes {
         cluster.stop_node(node);
     }
     for &node in &nodes {
         cluster.start_node(node, |_, cfg| {
-            cfg.raft_store.enable_full_range_merge = false
+            cfg.raft_store.enable_full_range_merge = !marked
         });
     }
     for ((node, peer), original) in source_peers.iter().zip(&prepare_entries) {

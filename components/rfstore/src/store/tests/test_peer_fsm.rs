@@ -4692,8 +4692,7 @@ fn test_merge_policy_preprocess_ignores_reader_gate() {
             let mut ctx = PreprocessContext {
                 store_id: 1,
                 raft: &raft_ctx.global.engines.raft,
-                raft_wb: &mut wb,
-                remove_dependents: &mut deps,
+                writes: PreprocessWrites::offline(&mut wb, &mut deps),
                 apply_msgs: &mut msgs,
                 cfg: &cfg,
                 destroying: &mut destroying,
@@ -4736,6 +4735,8 @@ fn test_merge_policy_uses_only_original_prepare_entry() {
         commit.mut_entries().push(entry);
         assert_eq!(commit_merge_keyspace_policy(&commit), expected);
     }
+    commit.mut_entries()[1].set_context(ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into());
+    assert_eq!(commit_merge_keyspace_policy(&commit), Legacy);
     commit.mut_entries()[1].set_context(
         (ProposalContext::PRE_PROCESS | ProposalContext::MERGE_FULL_RANGE)
             .to_vec()
