@@ -228,7 +228,8 @@ Key steps.
 - Initialize logging (`setup::initial_logger`).
 - Print build version and resource quota.
 - Check critical environment variables and set panic hooks.
-- Build `SecurityManager` for TLS and certificate validation.
+- Apply environment overrides before building `SecurityManager`, so TLS consumers
+  and the effective security config use the same certificate paths.
 - Build gRPC environment with thread count from CPU quota.
 - Connect to PD and fetch the cluster id.
 - Choose DFS implementation based on config.
@@ -312,6 +313,24 @@ Important invariant.
 ## Config controller and online config
 cloud_server uses ConfigController to manage runtime configuration changes.
 It is created during init_config and passed to status server and modules.
+
+Candidate resolution lives in `src/config_reload.rs`: reuse startup parsing,
+overrides, and validation, never `prepare` or `init_config` (which initialize and
+persist). File-based reload requires an original startup config path; never adopt
+validation's generated `last_tikv.toml` fallback. Retain parsed CLI defaults and
+the pre-validation memory throttling threshold alongside the validated config.
+TLS uses the environment-overridden security config and is compared through the
+validated config.
+Validation never publishes compression metrics; startup publishes the active
+settings after the persisted-config compatibility check, not while validating
+candidates or historical settings. Serde-visible comparison
+(`tikv::config::reload`) must precede the partial online diff. Serde alone controls
+field visibility and precision: omitted fields, even runtime-affecting ones, are
+not compared, and no round-trip or typed-equality coverage check is performed.
+Candidate validation remains separate; diagnostics expose field paths, never
+comparison values. Override diagnostics match names literally rather than
+duplicating compatibility migrations, so legacy names may be missing or retain
+their old spelling; effective config resolution still applies compatibility.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
@@ -466,6 +485,10 @@ Why two layers.
 
 IO metrics flusher.
 - IO stats are collected from either the OS collector or the rate limiter.
+- Proc accounting derives `Other` from process I/O minus classified thread I/O.
+  Only threads that change I/O type need TLS registration. Process sampling must
+  precede the thread snapshot and flush; incomplete samples keep `Other` unchanged.
+  Sampling skew can delay `Other` increments until a later collection.
 - A background task periodically flushes IO metrics to Prometheus.
 
 ### Kubernetes disk capacity check
@@ -541,7 +564,12 @@ Key usage points.
 It bridges storage requests to rfstore via Raft commands.
 
 ### Purpose
-- Convert Storage write and read calls into Raft commands.
+- Convert Storage write and read calls into Raft commands. MVCC modifications
+  carry an unversioned `Key` and a separate timestamp (`PutVersion` / `DeleteVersion`);
+  lock records use `PutLock` / `DeleteLock` with no CF argument. Generic fixture
+  KV writes live only on BTreeEngine. All point modifications reject timestamp
+  suffixes. Generic Raft requests own timestamp encoding/decoding; BTreeEngine
+  writes never infer versions from keys.
 - Provide async write and snapshot APIs for Storage.
 - Track write progress and provide proposed and committed events.
 

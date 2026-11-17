@@ -2779,7 +2779,7 @@ mod tests {
     use cloud_server::mock_kv_engine::TestKvEngine;
     use collections::HashMap;
     use cpu_time::ThreadTime;
-    use engine_traits::{CF_DEFAULT, CF_WRITE};
+    use engine_traits::CF_DEFAULT;
     use error_code::ErrorCodeExt;
     use errors::extract_key_error;
     use futures::{channel::oneshot, executor::block_on};
@@ -2803,7 +2803,7 @@ mod tests {
     use txn_types::{Mutation, PessimisticLock, WriteType};
 
     use super::{
-        mvcc::tests::{must_unlocked, must_written},
+        mvcc::tests::{fixture, must_unlocked, must_written},
         test_util::*,
         *,
     };
@@ -2900,13 +2900,19 @@ mod tests {
 
     fn assert_redirected_get(error: bool, load_split: bool) {
         let base_engine = TestEngineBuilder::new().build().unwrap();
-        let key = Key::from_raw(b"redirected-key");
-        base_engine.get_cf(CF_WRITE).write().unwrap().insert(
-            key.clone().append_ts(10.into()),
-            txn_types::Write::new(WriteType::Put, 5.into(), Some(b"value".to_vec()))
-                .as_ref()
-                .to_bytes(),
-        );
+        let raw_key = b"redirected-key";
+        let key = Key::from_raw(raw_key);
+        base_engine
+            .write(
+                &Context::default(),
+                vec![fixture::put_write(
+                    raw_key,
+                    10,
+                    txn_types::Write::new(WriteType::Put, 5.into(), Some(b"value".to_vec())),
+                )]
+                .into(),
+            )
+            .unwrap();
         let (snapshot_tx, snapshot_rx) = oneshot::channel();
         let engine = RedirectedSnapshotEngine {
             engine: base_engine,

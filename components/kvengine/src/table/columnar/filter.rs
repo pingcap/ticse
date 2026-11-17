@@ -13,12 +13,18 @@
 // limitations under the License.
 
 use std::{
-    convert::TryFrom,
+    convert::{TryFrom, TryInto},
     ops::{BitAnd, BitOr, Not},
+    sync::Arc,
 };
 
+use chrono::{NaiveDate, NaiveDateTime};
 use codec::number::NumberDecoder;
-use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeTp,
+    codec::mysql::{Time, TimeType, Tz},
+    expr::{EvalConfig, EvalContext},
+};
 use tipb::ColumnInfo;
 
 use super::TableMeta;
@@ -164,10 +170,21 @@ fn is_filter_support_type(field_type: FieldTypeTp) -> bool {
     }
 }
 
+/// Projects UTC packed TIMESTAMP bounds into the caller's row-evaluation
+/// domain. A successful result must enclose every row projection in the
+/// inclusive input range. Return `None` if that cannot be proved. The same
+/// provider projects TIMESTAMP literals as singleton ranges; DATETIME literals
+/// are already local. Implementations must own their request state and support
+/// concurrent readers.
+pub trait TimestampProjector: std::fmt::Debug + Send + Sync {
+    fn project(&self, min: u64, max: u64) -> Option<(u64, u64)>;
+}
+
 #[derive(Debug, Default, Clone)]
 struct ParseCtx {
     columns: Vec<ColumnInfo>,
-    // TODO: timezone info
+    timezone: Option<Tz>,
+    timestamp_projector: Option<Arc<dyn TimestampProjector>>,
 }
 
 #[derive(PartialEq)]
@@ -193,6 +210,15 @@ fn parse_compare_expr(
     let is_timestamp_column = expr.get_children().iter().any(|child| {
         is_column_expr(child) && child.get_field_type().tp() == FieldTypeTp::Timestamp
     });
+    // UTC packed values already share the comparison domain. Decide once here
+    // so neither literals nor pack bounds need timezone conversion or callbacks.
+    let is_utc = ctx
+        .timezone
+        .as_ref()
+        .is_some_and(|timezone| match timezone {
+            Tz::Offset(offset) => offset.local_minus_utc() == 0,
+            _ => timezone.get_chrono_tz() == Tz::utc().get_chrono_tz(),
+        });
     let is_unsigned_column = expr.get_children().iter().any(|child| {
         if !is_column_expr(child) {
             return false;
@@ -232,7 +258,7 @@ fn parse_compare_expr(
                     return FilterOperator::default();
                 }
             }
-            if let Some(val) = decode_literal_value(child) {
+            if let Some(mut val) = decode_literal_value(child) {
                 if i == 0 {
                     left_type = OperandType::Literal;
                 } else if i == 1 {
@@ -245,7 +271,25 @@ fn parse_compare_expr(
                     {
                         return FilterOperator::default();
                     }
-                    // TODO: convert with timezone
+                    if ctx.timezone.is_none() && ctx.timestamp_projector.is_none() {
+                        return FilterOperator::default();
+                    }
+                    if literal_type == FieldTypeTp::Timestamp && !is_utc {
+                        let value = u64::from_le_bytes(val.as_slice().try_into().unwrap());
+                        let session_value = if value == 0 {
+                            Some(0)
+                        } else if let Some(projector) = &ctx.timestamp_projector {
+                            projector
+                                .project(value, value)
+                                .and_then(|(min, max)| (min == max).then_some(min))
+                        } else {
+                            timestamp_to_session(value, ctx.timezone.as_ref().unwrap())
+                        };
+                        let Some(session_value) = session_value else {
+                            return FilterOperator::default();
+                        };
+                        val = session_value.to_le_bytes().to_vec();
+                    }
                 }
                 values.push(val);
             } else {
@@ -285,7 +329,11 @@ fn parse_compare_expr(
             _ => {}
         }
     }
-    let compare = CompareOperator::new(col_id.unwrap(), values);
+    let mut compare = CompareOperator::new(col_id.unwrap(), values);
+    if is_timestamp_column && !is_utc {
+        compare.timezone = ctx.timezone.clone();
+        compare.timestamp_projector = ctx.timestamp_projector.clone();
+    }
     FilterOperator::new_compare(filter_type_with_direction, compare)
 }
 
@@ -464,6 +512,50 @@ fn decode_literal_value(expr: &tipb::Expr) -> Option<Vec<u8>> {
     Some(res)
 }
 
+// Decode the persisted TiDB packed time as a UTC civil value, without resolving
+// session wall time (which can have two UTC preimages during a fold).
+fn timestamp_utc(value: u64) -> Option<NaiveDateTime> {
+    let mut ctx = EvalContext::default();
+    let time = Time::from_packed_u64(&mut ctx, value, TimeType::DateTime, 6).ok()?;
+    let utc = NaiveDate::from_ymd_opt(time.year() as i32, time.month(), time.day())?
+        .and_hms_micro_opt(time.hour(), time.minute(), time.second(), time.micro())?;
+    (utc.timestamp() > 0 && utc.timestamp() <= i32::MAX as i64).then_some(utc)
+}
+
+fn timestamp_to_session(value: u64, timezone: &Tz) -> Option<u64> {
+    if value == 0 {
+        return Some(0);
+    }
+    timestamp_utc(value)?;
+    let cfg = EvalConfig {
+        tz: timezone.clone(),
+        ..EvalConfig::default()
+    };
+    let mut ctx = EvalContext::new(Arc::new(cfg));
+    let mut time = Time::from_packed_u64(&mut ctx, value, TimeType::Timestamp, 6).ok()?;
+    time.set_time_type(TimeType::DateTime).ok()?;
+    time.to_packed_u64(&mut ctx).ok()
+}
+
+fn timestamp_range_to_session(min: u64, max: u64, timezone: &Tz) -> Option<(u64, u64)> {
+    timestamp_utc(min)?;
+    timestamp_utc(max)?;
+    if min > max {
+        return None;
+    }
+    if !matches!(timezone, Tz::Offset(_)) && timezone.get_chrono_tz() != Tz::utc().get_chrono_tz() {
+        // Even a constant, unambiguous offset in chrono-tz does not prove
+        // agreement with TiFlash's tzdb and DateLUT row conversion. Retain
+        // named/local timezone packs until that agreement can be guaranteed.
+        // Fixed offsets and explicit UTC do not depend on those rules.
+        return None;
+    }
+    Some((
+        timestamp_to_session(min, timezone)?,
+        timestamp_to_session(max, timezone)?,
+    ))
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct FilterOperator {
     op: FilterType,
@@ -475,11 +567,18 @@ pub struct FilterOperator {
 pub struct CompareOperator {
     col_id: i64,
     values: Vec<Vec<u8>>,
+    timezone: Option<Tz>,
+    timestamp_projector: Option<Arc<dyn TimestampProjector>>,
 }
 
 impl CompareOperator {
     fn new(col_id: i64, values: Vec<Vec<u8>>) -> Self {
-        CompareOperator { col_id, values }
+        CompareOperator {
+            col_id,
+            values,
+            timezone: None,
+            timestamp_projector: None,
+        }
     }
 }
 
@@ -616,14 +715,7 @@ impl FilterOperator {
                     .map(|child| child.transform_not_op())
                     .collect(),
             ),
-            FilterType::Not => FilterOperator::new(
-                self.children[0].op,
-                self.children[0]
-                    .children
-                    .iter()
-                    .map(|child| child.transform_not_op())
-                    .collect(),
-            ),
+            FilterType::Not => self.children[0].clone(),
             FilterType::Equal => FilterOperator::new_compare(
                 FilterType::NotEqual,
                 self.compare.as_ref().unwrap().clone(),
@@ -667,6 +759,32 @@ impl FilterOperator {
         }
     }
 
+    fn check_session_bounds(&self, min: u64, max: u64) -> FilterOpResult {
+        let compare = self.compare.as_ref().unwrap();
+        let decode = |v: &Vec<u8>| u64::from_le_bytes(v.as_slice().try_into().unwrap());
+        let value = decode(&compare.values[0]);
+        let keep = match self.op {
+            FilterType::Equal => min <= value && value <= max,
+            FilterType::NotEqual => min != value || max != value,
+            FilterType::Less => min < value,
+            FilterType::LessEqual => min <= value,
+            FilterType::Greater => max > value,
+            FilterType::GreaterEqual => max >= value,
+            FilterType::In => compare
+                .values
+                .iter()
+                .map(decode)
+                .any(|v| min <= v && v <= max),
+            FilterType::NotIn => min != max || !compare.values.iter().map(decode).any(|v| v == min),
+            _ => return FilterOpResult::Unknown,
+        };
+        if keep {
+            FilterOpResult::Some
+        } else {
+            FilterOpResult::None
+        }
+    }
+
     fn handle_comparison(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
         let compare = self
             .compare
@@ -683,6 +801,29 @@ impl FilterOperator {
         };
 
         if let Some(min_max) = &col_meta.min_max {
+            // Only the ephemeral bounds use session time. Persisted min/max and
+            // all non-TIMESTAMP comparisons retain their existing representation.
+            if compare.timezone.is_some() || compare.timestamp_projector.is_some() {
+                if col_meta.col_info.tp() != FieldTypeTp::Timestamp {
+                    return FilterOpResult::Unknown;
+                }
+                if !min_max.has_value_marks(pack_idx) {
+                    return FilterOpResult::None;
+                }
+                let min = min_max.min_max.get_not_null_value(pack_idx * 2);
+                let max = min_max.min_max.get_not_null_value(pack_idx * 2 + 1);
+                let min = u64::from_le_bytes(min.try_into().unwrap());
+                let max = u64::from_le_bytes(max.try_into().unwrap());
+                let projected = if let Some(projector) = &compare.timestamp_projector {
+                    projector.project(min, max)
+                } else {
+                    timestamp_range_to_session(min, max, compare.timezone.as_ref().unwrap())
+                };
+                let Some((min, max)) = projected.filter(|(min, max)| min <= max) else {
+                    return FilterOpResult::Unknown;
+                };
+                return self.check_session_bounds(min, max);
+            }
             let result = match self.op {
                 FilterType::Equal => min_max.check_equal(
                     pack_idx,
@@ -752,6 +893,8 @@ impl FilterOperator {
 pub struct TableScanCtx {
     table_scan: tipb::Executor,
     filter_conditions: Vec<tipb::Expr>,
+    timezone: Option<Tz>,
+    timestamp_projector: Option<Arc<dyn TimestampProjector>>,
 }
 
 impl TableScanCtx {
@@ -759,7 +902,40 @@ impl TableScanCtx {
         TableScanCtx {
             table_scan,
             filter_conditions,
+            timezone: Some(Tz::utc()),
+            timestamp_projector: None,
         }
+    }
+
+    /// Set the TiDB session timezone before attaching a row projector. Without
+    /// a projector, an unknown zone or invalid offset disables timestamp
+    /// pruning.
+    pub fn with_timezone(mut self, request: &tipb::DagRequest) -> Self {
+        self.timestamp_projector = None;
+        // Validate the original i64 before EvalConfig narrows the offset to i32.
+        // A non-empty timezone name takes precedence over the numeric offset.
+        let offset = request.get_time_zone_offset();
+        self.timezone = if request.get_time_zone_name().is_empty()
+            && request.has_time_zone_offset()
+            && (offset <= -86400 || offset >= 86400)
+        {
+            None
+        } else {
+            EvalConfig::from_request(request).ok().map(|cfg| cfg.tz)
+        };
+        self
+    }
+
+    /// Bind the row evaluator's projection proof after setting the timezone.
+    /// UTC comparisons bypass projection. Otherwise, its failure retains the
+    /// pack; it never falls back to a different timezone implementation.
+    /// Without it the legacy policy applies.
+    pub fn with_timestamp_projector(
+        mut self,
+        projector: Option<Arc<dyn TimestampProjector>>,
+    ) -> Self {
+        self.timestamp_projector = projector;
+        self
     }
 
     pub fn is_empty_filter(&self) -> bool {
@@ -785,6 +961,8 @@ impl TableScanCtx {
         };
         let ctx = ParseCtx {
             columns: columns.to_vec(),
+            timezone: self.timezone.clone(),
+            timestamp_projector: self.timestamp_projector.clone(),
         };
         let mut children = vec![];
         for expr in &self.filter_conditions {
@@ -812,6 +990,419 @@ impl TableScanCtx {
         }
         debug!("to_filter_operator children: {:?}", children);
         FilterOperator::new(FilterType::And, children)
+    }
+}
+
+#[cfg(test)]
+mod timezone_tests {
+    use codec::number::NumberEncoder;
+
+    use super::*;
+    use crate::table::columnar::{ColumnBuffer, ColumnMeta, HandleIndex};
+
+    fn packed(text: &str) -> u64 {
+        let mut ctx = EvalContext::default();
+        Time::parse_datetime(&mut ctx, text, 6, true)
+            .unwrap()
+            .to_packed_u64(&mut ctx)
+            .unwrap()
+    }
+
+    fn table(min: &str, max: &str) -> TableMeta {
+        let mut info = ColumnInfo::new();
+        info.set_column_id(1);
+        info.set_tp(FieldTypeTp::Timestamp as i32);
+        let mut column = ColumnMeta::new(info, true);
+        column.pack_offsets.push(0, 2);
+        let index = column.min_max.as_mut().unwrap();
+        index.push_value(&packed(min).to_le_bytes());
+        index.push_value(&packed(max).to_le_bytes());
+        index.push_has_value(true);
+        index.push_has_null(false);
+        let column = Arc::new(column);
+        TableMeta {
+            table_id: 1,
+            size: 0,
+            handle_index: HandleIndex {
+                buf: ColumnBuffer::new(-1, 8, false),
+            },
+            handle_column: column.clone(),
+            version_column: column.clone(),
+            columns: std::iter::once((1, column)).collect(),
+            max_version: None,
+            pack_mvcc_stats: None,
+        }
+    }
+
+    fn expression(sig: tipb::ScalarFuncSig, value: &str, literal_type: FieldTypeTp) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        let mut column = tipb::Expr::new();
+        column.set_tp(tipb::ExprType::ColumnRef);
+        column
+            .mut_field_type()
+            .set_tp(FieldTypeTp::Timestamp as i32);
+        let mut offset = vec![];
+        offset.write_i64(0).unwrap();
+        column.set_val(offset);
+        expr.mut_children().push(column);
+        let mut literal = tipb::Expr::new();
+        literal.set_tp(tipb::ExprType::MysqlTime);
+        literal.mut_field_type().set_tp(literal_type as i32);
+        let mut encoded = vec![];
+        encoded.write_u64(packed(value)).unwrap();
+        literal.set_val(encoded);
+        expr.mut_children().push(literal);
+        expr
+    }
+
+    fn scan_context(expr: tipb::Expr, partition: bool) -> TableScanCtx {
+        let mut scan = tipb::Executor::new();
+        let mut info = ColumnInfo::new();
+        info.set_column_id(1);
+        info.set_tp(FieldTypeTp::Timestamp as i32);
+        if partition {
+            scan.set_tp(tipb::ExecType::TypePartitionTableScan);
+            scan.mut_partition_table_scan().mut_columns().push(info);
+            scan.mut_partition_table_scan()
+                .mut_pushed_down_filter_conditions()
+                .push(expr);
+            TableScanCtx::new(scan, vec![])
+        } else {
+            scan.mut_tbl_scan().mut_columns().push(info);
+            TableScanCtx::new(scan, vec![expr])
+        }
+    }
+
+    fn filter(expr: tipb::Expr, request: &tipb::DagRequest, partition: bool) -> FilterOperator {
+        scan_context(expr, partition)
+            .with_timezone(request)
+            .to_filter_operator()
+    }
+
+    fn assert_retained(op: FilterOperator, meta: &TableMeta) {
+        assert_eq!(
+            op.children[0].rough_check_pack(0, meta),
+            FilterOpResult::Unknown
+        );
+        assert_eq!(op.rough_check(meta), vec![FilterOpResult::Some]);
+        assert_eq!(
+            FilterOperator::new(FilterType::Not, vec![op]).rough_check(meta),
+            vec![FilterOpResult::Some]
+        );
+    }
+
+    // A deliberately different evaluator domain verifies provider routing. The
+    // cross-language test uses the real TiFlash callback, not this test double.
+    #[derive(Debug)]
+    struct TestProjector;
+
+    impl TimestampProjector for TestProjector {
+        fn project(&self, min: u64, max: u64) -> Option<(u64, u64)> {
+            if min == packed("2024-07-01 12:00:00") && max == min {
+                Some((packed("2024-07-01 21:00:00"), packed("2024-07-01 21:00:00")))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn projected_filter(expr: tipb::Expr) -> FilterOperator {
+        let mut request = tipb::DagRequest::new();
+        request.set_time_zone_name("Asia/Shanghai".to_owned());
+        scan_context(expr, false)
+            .with_timezone(&request)
+            .with_timestamp_projector(Some(Arc::new(TestProjector)))
+            .to_filter_operator()
+    }
+
+    #[test]
+    fn projects_bounds_and_timestamp_literals_with_the_same_provider() {
+        let meta = table("2024-07-01 12:00:00", "2024-07-01 12:00:00");
+        for (literal, tp, expected) in [
+            (
+                "2024-07-01 21:00:00",
+                FieldTypeTp::DateTime,
+                FilterOpResult::Some,
+            ),
+            (
+                "2024-07-01 20:00:00",
+                FieldTypeTp::DateTime,
+                FilterOpResult::None,
+            ),
+            (
+                "2024-07-01 12:00:00",
+                FieldTypeTp::Timestamp,
+                FilterOpResult::Some,
+            ),
+        ] {
+            let expr = expression(tipb::ScalarFuncSig::EqTime, literal, tp);
+            assert_eq!(projected_filter(expr).rough_check_pack(0, &meta), expected);
+        }
+    }
+
+    #[test]
+    fn failed_provider_retains_packs_under_not_and_compositions() {
+        let meta = table("2024-07-02 12:00:00", "2024-07-02 12:00:00");
+        let expr = expression(
+            tipb::ScalarFuncSig::EqTime,
+            "2024-07-01 20:00:00",
+            FieldTypeTp::DateTime,
+        );
+        let op = projected_filter(expr);
+        for leaf in [
+            op.clone(),
+            FilterOperator::new(FilterType::Not, vec![op.clone()]),
+            FilterOperator::new(
+                FilterType::Not,
+                vec![FilterOperator::new(FilterType::Not, vec![op.clone()])],
+            ),
+        ] {
+            assert_ne!(leaf.rough_check_pack(0, &meta), FilterOpResult::None);
+            for logical in [FilterType::And, FilterType::Or] {
+                assert_ne!(
+                    FilterOperator::new(logical, vec![leaf.clone(), op.clone()])
+                        .rough_check_pack(0, &meta),
+                    FilterOpResult::None
+                );
+            }
+        }
+        // Literal proof failure must also propagate as Unknown through NOT.
+        let literal_failure = projected_filter(expression(
+            tipb::ScalarFuncSig::EqTime,
+            "2024-07-02 12:00:00",
+            FieldTypeTp::Timestamp,
+        ));
+        assert_ne!(
+            FilterOperator::new(FilterType::Not, vec![literal_failure]).rough_check_pack(0, &meta),
+            FilterOpResult::None
+        );
+    }
+
+    #[test]
+    fn retains_unproven_timezones_without_projector() {
+        for (name, min, max, literal) in [
+            (
+                "Asia/Shanghai",
+                "2021-11-08 12:00:00",
+                "2021-11-08 12:00:30",
+                "2021-11-08 20:00:15",
+            ),
+            (
+                "America/New_York",
+                "2021-11-08 12:00:00.100000",
+                "2021-11-08 12:00:00.900000",
+                "2021-11-08 07:00:00.500000",
+            ),
+            // TiFlash uses UTC-6; CSE's tzdb uses UTC-5.
+            (
+                "America/Mexico_City",
+                "2024-07-01 12:00:00",
+                "2024-07-01 12:00:00",
+                "2024-07-01 06:00:00",
+            ),
+            // DateLUT gives 11:15:00; chrono gives 11:15:30.
+            (
+                "Africa/Monrovia",
+                "1971-01-01 12:00:00",
+                "1971-01-01 12:00:00",
+                "1971-01-01 11:15:00",
+            ),
+            (
+                "system",
+                "2021-11-08 12:00:00",
+                "2021-11-08 12:00:00",
+                "2022-01-01 00:00:00",
+            ),
+            (
+                "unknown/zone",
+                "2021-11-08 12:00:00",
+                "2021-11-08 12:00:00",
+                "2022-01-01 00:00:00",
+            ),
+        ] {
+            let mut request = tipb::DagRequest::new();
+            request.set_time_zone_name(name.to_owned());
+            let meta = table(min, max);
+            for (value, tp) in [
+                (literal, FieldTypeTp::DateTime),
+                (min, FieldTypeTp::Timestamp),
+            ] {
+                let expr = expression(tipb::ScalarFuncSig::EqTime, value, tp);
+                assert_retained(filter(expr, &request, false), &meta);
+            }
+        }
+    }
+
+    #[test]
+    fn retains_packs_for_out_of_range_timezone_offsets() {
+        let meta = table("2021-11-08 12:00:00", "2021-11-08 12:00:30");
+        for offset in [
+            1_i64 << 32,
+            -(1_i64 << 32),
+            (1_i64 << 32) + 28800,
+            -86400,
+            86400,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            let mut request = tipb::DagRequest::new();
+            request.set_time_zone_offset(offset);
+            let expr = expression(
+                tipb::ScalarFuncSig::EqTime,
+                "2021-11-08 07:00:15",
+                FieldTypeTp::DateTime,
+            );
+            assert_retained(filter(expr, &request, false), &meta);
+        }
+    }
+
+    #[test]
+    fn utc_compares_packed_values_without_calling_projector() {
+        #[derive(Debug)]
+        struct UnexpectedProjector;
+
+        impl TimestampProjector for UnexpectedProjector {
+            fn project(&self, _: u64, _: u64) -> Option<(u64, u64)> {
+                panic!("UTC comparisons must not call the timestamp projector");
+            }
+        }
+
+        for name in [None, Some(""), Some("UTC")] {
+            let mut request = tipb::DagRequest::new();
+            if let Some(name) = name {
+                request.set_time_zone_name(name.to_owned());
+                request.set_time_zone_offset(0);
+            }
+            for value in ["2024-07-01 12:00:00.123456", "0000-00-00 00:00:00"] {
+                let meta = table(value, value);
+                for tp in [FieldTypeTp::DateTime, FieldTypeTp::Timestamp] {
+                    for (literal, expected) in [
+                        (value, FilterOpResult::Some),
+                        ("2024-07-02 12:00:00", FilterOpResult::None),
+                    ] {
+                        let expr = expression(tipb::ScalarFuncSig::EqTime, literal, tp);
+                        let op = scan_context(expr, false)
+                            .with_timezone(&request)
+                            .with_timestamp_projector(Some(Arc::new(UnexpectedProjector)))
+                            .to_filter_operator();
+                        assert_eq!(op.rough_check(&meta), vec![expected]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn converts_fixed_and_utc_timezone_bounds() {
+        let mut request = tipb::DagRequest::new();
+        let meta = table("2021-11-08 12:00:00", "2021-11-08 12:00:30");
+        for partition in [false, true] {
+            for (name, offset, inside, outside) in [
+                ("", 28800, "2021-11-08 20:00:15", "2021-11-08 12:00:15"),
+                ("", -18000, "2021-11-08 07:00:15", "2021-11-08 12:00:15"),
+                ("", 86399, "2021-11-09 12:00:14", "2021-11-08 12:00:15"),
+                ("", -86399, "2021-11-07 12:00:16", "2021-11-08 12:00:15"),
+                (
+                    "UTC",
+                    1_i64 << 32,
+                    "2021-11-08 12:00:15",
+                    "2021-11-08 20:00:15",
+                ),
+            ] {
+                request.set_time_zone_name(name.to_owned());
+                request.set_time_zone_offset(offset);
+                for (value, expected) in [
+                    (inside, FilterOpResult::Some),
+                    (outside, FilterOpResult::None),
+                ] {
+                    let expr =
+                        expression(tipb::ScalarFuncSig::EqTime, value, FieldTypeTp::DateTime);
+                    assert_eq!(
+                        filter(expr, &request, partition).rough_check(&meta),
+                        vec![expected]
+                    );
+                }
+                let expr = expression(
+                    tipb::ScalarFuncSig::EqTime,
+                    "2021-11-08 12:00:15",
+                    FieldTypeTp::Timestamp,
+                );
+                assert_eq!(
+                    filter(expr, &request, partition).rough_check(&meta),
+                    vec![FilterOpResult::Some]
+                );
+            }
+        }
+        request.set_time_zone_name("UTC".to_owned());
+        let wide = table("2021-01-01 00:00:00", "2021-12-31 00:00:00");
+        let expr = expression(
+            tipb::ScalarFuncSig::EqTime,
+            "2022-01-01 00:00:00",
+            FieldTypeTp::DateTime,
+        );
+        assert_eq!(
+            filter(expr, &request, false).rough_check(&wide),
+            vec![FilterOpResult::None]
+        );
+    }
+
+    #[test]
+    fn retains_fold_transitions_and_unproven_ranges() {
+        let mut request = tipb::DagRequest::new();
+        request.set_time_zone_name("America/New_York".to_owned());
+        let expr = expression(
+            tipb::ScalarFuncSig::EqTime,
+            "2021-11-07 01:30:00",
+            FieldTypeTp::DateTime,
+        );
+        let op = filter(expr, &request, false);
+        for (min, max) in [
+            ("2021-11-07 05:30:00", "2021-11-07 05:30:30"),
+            ("2021-11-07 06:30:00", "2021-11-07 06:30:30"),
+            ("2021-11-07 05:59:59", "2021-11-07 06:00:01"),
+            ("2021-03-14 06:59:59", "2021-03-14 07:00:01"),
+            ("2021-01-01 00:00:00", "2021-12-31 00:00:00"),
+            ("0000-00-00 00:00:00", "2021-11-07 06:00:00"),
+        ] {
+            let meta = table(min, max);
+            assert_retained(op.clone(), &meta);
+        }
+    }
+
+    #[test]
+    fn compares_session_boundaries_and_preserves_double_not() {
+        let mut request = tipb::DagRequest::new();
+        request.set_time_zone_offset(-18000);
+        let meta = table("2021-11-08 12:00:00.100000", "2021-11-08 12:00:00.900000");
+        for (sig, expected) in [
+            (tipb::ScalarFuncSig::EqTime, FilterOpResult::Some),
+            (tipb::ScalarFuncSig::NeTime, FilterOpResult::Some),
+            (tipb::ScalarFuncSig::LtTime, FilterOpResult::Some),
+            (tipb::ScalarFuncSig::LeTime, FilterOpResult::Some),
+            (tipb::ScalarFuncSig::GtTime, FilterOpResult::None),
+            (tipb::ScalarFuncSig::GeTime, FilterOpResult::Some),
+            (tipb::ScalarFuncSig::InTime, FilterOpResult::Some),
+        ] {
+            let expr = expression(sig, "2021-11-08 07:00:00.900000", FieldTypeTp::DateTime);
+            assert_eq!(
+                filter(expr, &request, false).rough_check(&meta),
+                vec![expected]
+            );
+        }
+        let meta = table("2021-11-08 12:00:00.500000", "2021-11-08 12:00:00.500000");
+        let expr = expression(
+            tipb::ScalarFuncSig::EqTime,
+            "2021-11-08 07:00:00.500000",
+            FieldTypeTp::DateTime,
+        );
+        let op = filter(expr, &request, false);
+        let double_not = FilterOperator::new(
+            FilterType::Not,
+            vec![FilterOperator::new(FilterType::Not, vec![op])],
+        );
+        assert_eq!(double_not.rough_check(&meta), vec![FilterOpResult::Some]);
     }
 }
 

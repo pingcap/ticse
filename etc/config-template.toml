@@ -521,6 +521,12 @@
 ## Startup-only; set to true only for Premium deployments.
 # report-store-size-with-keyspace-name = false
 
+## Keep the config of every keyspace in sync through PD's `WatchKeyspaces`.
+## The cost grows with the number of keyspaces in the cluster. When false,
+## components that read keyspace config use their defaults. TiKV panics if PD
+## does not support `WatchKeyspaces`. Startup-only.
+# watch-keyspace-config = false
+
 [kvengine]
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
