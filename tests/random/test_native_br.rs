@@ -290,8 +290,6 @@ pub(crate) fn spawn_raft_log_backup_restore(
         let mut rng = rand::thread_rng();
         let start_time = Instant::now();
         while let Some(remaining) = remaining_timeout(start_time, timeout) {
-            // Manifest names have second granularity. Space source events far
-            // enough apart to keep every historical manifest immutable.
             sleep(Duration::from_millis(rng.gen_range(1200..=3000)).min(remaining));
             if remaining_timeout(start_time, timeout).is_none() {
                 break;

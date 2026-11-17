@@ -15,17 +15,15 @@ use slog_global::{info, warn};
 
 use super::BACKUP_DIR;
 use crate::{
-    backup::{IncrementalBackupFile, backup_file_full_path_in},
+    backup::backup_file_full_path_in,
     error::{Error, RaftLogBackupError, Result},
     metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
     region_scan::keyspace_region_range,
 };
 
-/// Names a manifest by UTC second and keyspace, using 16 uppercase hex digits.
+/// Names a manifest by keyspace and full backup timestamp in uppercase hex.
 pub(crate) fn backup_name(backup_ts: u64, keyspace_id: u32) -> String {
-    let backup_file = IncrementalBackupFile::from_backup_ts(backup_ts);
-    let name = backup_file.name().strip_suffix(".meta").unwrap();
-    format!("{name}_{keyspace_id:016X}.meta")
+    format!("k{keyspace_id:016X}/{backup_ts:016X}.meta")
 }
 
 fn backup_file_full_path(prefix: String, name: String) -> String {

@@ -1180,12 +1180,12 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let dfs = cluster.get_dfs().unwrap();
     let manifest_prefix = format!("{}/raft_log_backup/", dfs.get_prefix());
     let backups = |keyspace: u32| {
-        let suffix = format!("_{keyspace:016X}.meta");
-        dfs.list_objects("", Some("raft_log_backup/"), None)
+        let prefix = format!("raft_log_backup/k{keyspace:016X}/");
+        dfs.list_objects("", Some(&prefix), None)
             .unwrap()
             .0
             .into_iter()
-            .filter(|object| object.key.ends_with(&suffix))
+            .filter(|object| object.key.ends_with(".meta"))
             .map(|object| {
                 object
                     .key
