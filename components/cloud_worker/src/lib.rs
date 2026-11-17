@@ -351,6 +351,7 @@ fn start_server_impl(
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path, lifecycle.clone());
+
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_size));
     let txn_chunk_limiter = WorkerLimiter::new(
         config.txn_chunk_limiter.global_concurrency_factor,

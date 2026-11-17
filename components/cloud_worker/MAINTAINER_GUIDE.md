@@ -141,8 +141,10 @@ Design rationale:
 
 Shutdown behavior:
 - Normal termination irreversibly closes common admission before stopping
-  services: `Accepting -> Draining -> Stopped`. `/healthz` then returns 503,
-  permit waiters wake and reject, and compactor registration stops.
+  services: `Accepting -> Draining -> Stopped`. `/readyz` then returns 503;
+  HTTP dispatch rejects requests after authorization, except `/healthz`,
+  `/metrics`, `/debug`, and `/debug/*`. `/healthz` remains 200 for liveness
+  compatibility. Permit waiters wake and reject, and compactor registration stops.
 - Drain counts execution ownership, not connections or semaphore occupancy:
   detached preparation/compaction and batch item cancellation retain their
   guards; the batch coordinator retains a separate guard through merge/encode.
@@ -1407,8 +1409,8 @@ Why these are local:
 
 The worker relies on `SecurityManager` for:
 - TLS settings; client certificates are optional during the HTTP handshake,
-  but presented certificates must be trusted. Only `GET /healthz` and
-  `GET /metrics` allow anonymous requests. Other routes, including profiling,
+  but presented certificates must be trusted. Only `GET /healthz`, `GET /readyz`
+  and `GET /metrics` allow anonymous requests. Other routes, including profiling,
   require a trusted client certificate and, when `cert_allowed_cn` is nonempty,
   an exact subject CN match. Authorization runs per request before dispatch.
 - Building HTTPS URIs for store status endpoints.

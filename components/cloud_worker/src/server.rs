@@ -237,16 +237,16 @@ where
                     ) {
                         return http_response!(StatusCode::FORBIDDEN, "certificate role error");
                     }
+                    if should_reject_while_draining(&ctx.lifecycle, &path) {
+                        return http_response!(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "worker is draining"
+                        );
+                    }
                     match path.as_ref() {
-                        "/healthz" if ctx.lifecycle.is_accepting() => {
-                            http_response!(StatusCode::OK, "ok")
-                        }
-                        "/healthz" => http_response!(StatusCode::SERVICE_UNAVAILABLE, "draining"),
-                        "/compact" | "/coprocessor" | "/coprocessor/batch"
-                            if !ctx.lifecycle.is_accepting() =>
-                        {
-                            http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
-                        }
+                        // Liveness stays healthy while accepted work drains.
+                        "/healthz" => http_response!(StatusCode::OK, "ok"),
+                        "/readyz" => http_response!(StatusCode::OK, "ok"),
                         "/compact" => handle_compaction(ctx, req).await,
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
@@ -305,8 +305,16 @@ fn is_authorized(
 ) -> bool {
     matches!(
         (method, path),
-        (&Method::GET, "/healthz") | (&Method::GET, "/metrics")
+        (&Method::GET, "/healthz") | (&Method::GET, "/readyz") | (&Method::GET, "/metrics")
     ) || is_http_client_authorized(config, peer_identity)
+}
+
+/// Reject before request-body reads or resource acquisition, keeping liveness
+/// and diagnostics reachable. Execution must still use race-safe admission.
+fn should_reject_while_draining(lifecycle: &WorkerLifecycle, path: &str) -> bool {
+    !matches!(path, "/healthz" | "/metrics" | "/debug")
+        && !path.starts_with("/debug/")
+        && !lifecycle.is_accepting()
 }
 
 /// Runs an HTTP handler on the worker runtime, preserving handler results and
@@ -1674,6 +1682,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_draining_rejects_requests_except_liveness_metrics_and_debug() {
+        let lifecycle = WorkerLifecycle::default();
+        let routes = [
+            ("/healthz", false),
+            ("/metrics", false),
+            ("/debug", false),
+            ("/debug/", false),
+            ("/debug/pprof/profile", false),
+            ("/debug/sleep", false),
+            ("/debug/load-data-sleep", false),
+            ("/debug/unknown", false),
+            ("/readyz", true),
+            ("/compact", true),
+            ("/coprocessor", true),
+            ("/coprocessor/batch", true),
+            ("/load_data", true),
+            ("/txn_chunk", true),
+            ("/write_sst", true),
+            ("/cdc/unsafe_recover", true),
+            ("/api/v1/backups", true),
+            ("/api/v1/restore_keyspace/1", true),
+            ("/healthz/", true),
+            ("/metrics/", true),
+            ("/debugger", true),
+            ("/unknown", true),
+        ];
+        for (path, _) in routes {
+            assert!(!should_reject_while_draining(&lifecycle, path), "{}", path);
+        }
+
+        lifecycle.close();
+        for (path, rejected) in routes {
+            assert_eq!(
+                should_reject_while_draining(&lifecycle, path),
+                rejected,
+                "{}",
+                path
+            );
+        }
+        lifecycle.wait_drained();
+        for (path, rejected) in routes {
+            assert_eq!(
+                should_reject_while_draining(&lifecycle, path),
+                rejected,
+                "{}",
+                path
+            );
+        }
+    }
+
+    #[test]
     fn test_concurrent_coprocessor_bodies_reclaim_separate_reservations() {
         use kvengine::{
             dfs::{FileType, InMemFs, Options},
@@ -1846,6 +1905,7 @@ mod tests {
             };
             for (method, path, allowed) in [
                 (Method::GET, "/healthz", true),
+                (Method::GET, "/readyz", true),
                 (Method::GET, "/metrics", true),
                 (Method::GET, "/debug/pprof/profile", false),
                 (Method::GET, "/debug/pprof/heap", false),
@@ -1853,9 +1913,12 @@ mod tests {
                 (Method::GET, "/debug/pprof/symbol", false),
                 (Method::POST, "/debug/pprof/symbol", false),
                 (Method::POST, "/healthz", false),
+                (Method::POST, "/readyz", false),
+                (Method::HEAD, "/readyz", false),
                 (Method::HEAD, "/metrics", false),
                 (Method::POST, "/metrics", false),
                 (Method::GET, "/healthz/", false),
+                (Method::GET, "/readyz/", false),
                 (Method::GET, "/debug/pprof", false),
                 (Method::GET, "/debug/pprof-other/profile", false),
                 (Method::GET, "/api/v1/backups", false),

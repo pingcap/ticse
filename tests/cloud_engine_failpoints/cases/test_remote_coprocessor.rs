@@ -834,18 +834,15 @@ fn worker_keepalive(fixture: &WorkerHttpFixture) -> hyper::client::conn::SendReq
     })
 }
 
-fn worker_health(
+fn worker_probe_status(
     fixture: &WorkerHttpFixture,
     sender: &mut hyper::client::conn::SendRequest<hyper::Body>,
+    path: &str,
 ) -> http::StatusCode {
     fixture.runtime.block_on(async {
         let response = tokio::time::timeout(
             Duration::from_secs(5),
-            sender.send_request(
-                http::Request::get("/healthz")
-                    .body(hyper::Body::empty())
-                    .unwrap(),
-            ),
+            sender.send_request(http::Request::get(path).body(hyper::Body::empty()).unwrap()),
         )
         .await
         .unwrap()
@@ -864,7 +861,12 @@ fn test_worker_close_rejects_reused_http_connection_and_drains_unary() {
         let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
         let worker = fixture.restart_with_memory_limit(1 << 30);
         let mut sender = worker_keepalive(&fixture);
-        assert_eq!(worker_health(&fixture, &mut sender), http::StatusCode::OK);
+        for path in ["/healthz", "/readyz"] {
+            assert_eq!(
+                worker_probe_status(&fixture, &mut sender, path),
+                http::StatusCode::OK
+            );
+        }
         let gate = OperationGate::new();
         let paused = gate.0.clone();
         let (entered, entered_rx) = mpsc::channel();
@@ -884,9 +886,17 @@ fn test_worker_close_rejects_reused_http_connection_and_drains_unary() {
             stopped.send(()).unwrap();
         });
         must_wait(
-            || worker_health(&fixture, &mut sender) == http::StatusCode::SERVICE_UNAVAILABLE,
+            || {
+                worker_probe_status(&fixture, &mut sender, "/readyz")
+                    == http::StatusCode::SERVICE_UNAVAILABLE
+            },
             5,
             || "terminating worker still advertises accepting readiness".to_owned(),
+        );
+        assert_eq!(
+            worker_probe_status(&fixture, &mut sender, "/healthz"),
+            http::StatusCode::OK,
+            "draining must not fail liveness"
         );
         for path in ["/compact", "/coprocessor", "/coprocessor/batch"] {
             fixture.runtime.block_on(async {
@@ -953,7 +963,10 @@ fn test_worker_shutdown_drains_detached_compaction() {
         stopped.send(()).unwrap();
     });
     must_wait(
-        || worker_health(&fixture, &mut sender) == http::StatusCode::SERVICE_UNAVAILABLE,
+        || {
+            worker_probe_status(&fixture, &mut sender, "/readyz")
+                == http::StatusCode::SERVICE_UNAVAILABLE
+        },
         5,
         || "worker did not close admission".to_owned(),
     );
@@ -1000,7 +1013,10 @@ fn test_worker_shutdown_drains_disconnected_snapshot_io() {
             stopped.send(()).unwrap();
         });
         must_wait(
-            || worker_health(&fixture, &mut sender) == http::StatusCode::SERVICE_UNAVAILABLE,
+            || {
+                worker_probe_status(&fixture, &mut sender, "/readyz")
+                    == http::StatusCode::SERVICE_UNAVAILABLE
+            },
             5,
             || "worker did not close admission".to_owned(),
         );
@@ -1052,7 +1068,10 @@ fn test_worker_shutdown_drains_batch_finalizer_without_item_permits() {
             stopped.send(()).unwrap();
         });
         must_wait(
-            || worker_health(&fixture, &mut sender) == http::StatusCode::SERVICE_UNAVAILABLE,
+            || {
+                worker_probe_status(&fixture, &mut sender, "/readyz")
+                    == http::StatusCode::SERVICE_UNAVAILABLE
+            },
             5,
             || "worker did not close admission".to_owned(),
         );
@@ -1210,7 +1229,10 @@ fn test_worker_close_rejects_existing_grpc_channel_and_drains_execution() {
         stopped.send(()).unwrap();
     });
     must_wait(
-        || worker_health(&fixture, &mut sender) == http::StatusCode::SERVICE_UNAVAILABLE,
+        || {
+            worker_probe_status(&fixture, &mut sender, "/readyz")
+                == http::StatusCode::SERVICE_UNAVAILABLE
+        },
         5,
         || "worker did not close admission".to_owned(),
     );
