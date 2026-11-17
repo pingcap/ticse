@@ -316,9 +316,11 @@ It is created during init_config and passed to status server and modules.
 
 Candidate resolution lives in `src/config_reload.rs`: reuse startup parsing,
 overrides, and validation, never `prepare` or `init_config` (which initialize and
-persist). Retain parsed CLI defaults and the pre-validation memory throttling
-threshold alongside the validated config. TLS uses the environment-overridden
-security config and is compared through the validated config.
+persist). File-based reload requires an original startup config path; never adopt
+validation's generated `last_tikv.toml` fallback. Retain parsed CLI defaults and
+the pre-validation memory throttling threshold alongside the validated config.
+TLS uses the environment-overridden security config and is compared through the
+validated config.
 Validation never publishes compression metrics; startup publishes the active
 settings after the persisted-config compatibility check, not while validating
 candidates or historical settings. Serde-visible comparison

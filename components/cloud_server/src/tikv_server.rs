@@ -326,13 +326,10 @@ impl TikvServer {
         dfs: Arc<dyn Dfs>,
         overrides: CommandLineOverrides,
     ) -> TikvServer {
-        let mut reload_context = config_reload::ReloadContext::new(&config, overrides);
+        let reload_context = config_reload::ReloadContext::new(&config, overrides);
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
-        if reload_context.config_path.as_os_str().is_empty() {
-            reload_context.config_path = PathBuf::from(&config.cfg_path);
-        }
         report_advertise_addr_probe_failures(&config);
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(

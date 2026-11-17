@@ -59,6 +59,7 @@ impl StartupEffectiveSettings {
 /// Immutable startup inputs and early-consumer evidence retained for reload.
 #[derive(Clone)]
 pub struct ReloadContext {
+    /// Startup configuration path; empty when no file was supplied.
     pub config_path: PathBuf,
     command_line: CommandLineOverrides,
     pub startup: StartupEffectiveSettings,
@@ -68,6 +69,7 @@ pub struct ReloadContext {
 /// dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolutionError {
+    NoConfigFile,
     Parse,
     UnknownFields,
     Validation,
@@ -119,6 +121,9 @@ impl ReloadContext {
     /// preparation, initialization, global registration, persistence, or
     /// fatal!.
     pub fn resolve(&self, contents: &str) -> Result<ResolvedConfig, ResolutionError> {
+        if self.config_path.as_os_str().is_empty() {
+            return Err(ResolutionError::NoConfigFile);
+        }
         let mut unknown = Vec::new();
         let mut config = TikvConfig::from_toml_str(contents, &self.config_path, Some(&mut unknown))
             .map_err(|_| ResolutionError::Parse)?;
@@ -156,8 +161,6 @@ impl ReloadContext {
         for (before, after, source) in override_stages {
             observe_overrides(&before, &after, &file_fields, source, &mut overrides)?;
         }
-        // Startup falls back to last_tikv.toml only after validation. Retain the
-        // original mount path when one was explicitly configured.
         Ok(ResolvedConfig {
             config,
             startup,
@@ -241,6 +244,44 @@ mod tests {
             "[storage]\ndata-dir = {:?}\n{fields}",
             dir.path().join("data").display().to_string()
         )
+    }
+
+    #[test]
+    fn test_resolution_rejects_missing_startup_config_file_even_after_persistence() {
+        let (mut config, dir) = TikvConfig::with_tmp().unwrap();
+        config.cfg_path.clear();
+        let context = ReloadContext::new(&config, CommandLineOverrides::default());
+        assert_eq!(
+            context.resolve("").err(),
+            Some(ResolutionError::NoConfigFile)
+        );
+
+        normalize_and_validate_config(&mut config).unwrap();
+        tikv::config::persist_config(&config).unwrap();
+        let persisted_path = dir.path().join(tikv::config::LAST_CONFIG_FILE);
+        assert_eq!(Path::new(&config.cfg_path), persisted_path);
+        let persisted = std::fs::read_to_string(&persisted_path).unwrap();
+
+        assert!(context.config_path.as_os_str().is_empty());
+        assert_eq!(
+            context.resolve(&persisted).err(),
+            Some(ResolutionError::NoConfigFile)
+        );
+        assert_eq!(std::fs::read_to_string(&persisted_path).unwrap(), persisted);
+    }
+
+    #[test]
+    fn test_resolution_accepts_explicit_persisted_config_path() {
+        let (config, _dir) = TikvConfig::with_tmp().unwrap();
+        let context = ReloadContext::new(&config, CommandLineOverrides::default());
+        let text = toml::to_string(&config).unwrap();
+        let resolved = context.resolve(&text).unwrap();
+        tikv::config::persist_config(&resolved.config).unwrap();
+
+        let persisted = std::fs::read_to_string(&context.config_path).unwrap();
+        let resolved = context.resolve(&persisted).unwrap();
+        assert_eq!(resolved.config.cfg_path, config.cfg_path);
+        assert_eq!(context.config_path, Path::new(&config.cfg_path));
     }
 
     #[test]
