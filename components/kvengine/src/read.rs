@@ -7835,6 +7835,7 @@ mod tests {
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(128)),
             strict_file_memory_quota_wait_timeout: Duration::from_secs(3),
+            coprocessor_streaming: None,
         };
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.set_shard_id(1);
