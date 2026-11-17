@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use http::StatusCode;
 use hyper::{Body, Client, Method, Request};
+use online_config::{ConfigChange, ConfigManager, ConfigValue};
 use test_cloud_server::ServerCluster;
 use tokio::runtime::Runtime;
 
@@ -46,6 +47,13 @@ fn test_rfengine_lightweight_backup_online_config() {
     let status_addr = cluster.status_addr(node_id);
     let engine = cluster.get_rfengine(node_id);
     let runtime = Runtime::new().unwrap();
+    let manager = rfengine::RfEngineConfigManager::new(engine.clone());
+    let supported =
+        ConfigChange::from([("lightweight_backup".to_owned(), ConfigValue::Bool(true))]);
+    assert!(manager.precheck_reload(&supported).unwrap().is_empty());
+    assert!(!engine.is_lightweight_backup_enabled());
+    let unsupported = ConfigChange::from([("future_field".to_owned(), ConfigValue::Bool(true))]);
+    assert_eq!(manager.precheck_reload(&unsupported).unwrap(), unsupported);
 
     // GET keeps exposing the complete rfengine config even though only the
     // lightweight-backup field is online configurable.

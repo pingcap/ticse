@@ -153,6 +153,9 @@ pub struct RfEngineCore {
     /// Whether lightweight backup mode is enabled at runtime.
     pub(crate) lightweight: Arc<AtomicBool>,
 
+    /// Whether startup constructed the worker and async WAL needed by reload.
+    pub(crate) lightweight_backup_available: bool,
+
     pub(crate) dfs_worker_healthy: Healthy,
 
     pub(crate) epoch_rotate_len: usize,
@@ -293,6 +296,7 @@ impl RfEngineCore {
             service_worker_handle: Mutex::new(None),
             engine_id,
             lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
+            lightweight_backup_available: false,
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
@@ -356,6 +360,8 @@ impl RfEngineCore {
             } else {
                 None
             };
+            en.lightweight_backup_available =
+                lightweight_backup_args.is_some() && async_wal_writer.is_some();
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
                 cfg,

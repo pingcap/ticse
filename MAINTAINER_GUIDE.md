@@ -313,6 +313,8 @@ Why the ordering matters:
 - gRPC services must be registered before server start to avoid missing RPCs.
 - Workers that depend on engines must not start before engine open succeeds.
 - Status server must not expose endpoints before initialization completes.
+  Config writers share one coordinator; only audited application boundaries
+  preserve reload certainty (see the cloud_server guide).
 
 Shutdown principles:
 - Stop background workers before closing engines.

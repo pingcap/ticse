@@ -337,6 +337,15 @@ Registration highlights.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
+All controller writers share an operation mutex, acquired before reading current
+state. Manager callbacks run without the state lock and may read, but must not
+reenter controller mutation. Dispatch is ordered by serialized module name and
+publishes only completed modules. Reload requires a side-effect-free manager
+precheck proving synchronous application; legacy acceptance without that proof,
+dispatch errors, and interrupted dispatch make runtime certainty sticky-unknown
+until restart. Persistence failure after proven dispatch does not lose certainty.
+See [the manager audit](../../doc/features/config-reload-manager-audit.md).
+
 Why this matters.
 - Cloud workloads require safe online tuning without restarts.
 - The status server exposes config updates and validation.
