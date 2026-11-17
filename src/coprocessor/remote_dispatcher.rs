@@ -14,6 +14,7 @@
 
 use std::{
     collections::VecDeque,
+    convert::TryFrom,
     fmt::Write,
     future::Future,
     mem,
@@ -43,6 +44,7 @@ use resource_metering::{FutureExt, ResourceTagFactory};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
+use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryTracker, MemoryCharge};
 use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
@@ -60,6 +62,7 @@ use crate::{
     coprocessor::{
         Error, HandlerOutput, MEMTRACE_ANALYZE, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
         ReqContext, RequestHandler, Result, TracedResponse, decode_query_digest, metrics::*,
+        response_tracked_heap_size,
     },
     storage::{Snapshot, mvcc::NewerTsCheckState, txn::check_locks},
 };
@@ -152,6 +155,159 @@ pub(crate) fn remote_cop_request_tag(snap: &SnapAccess, req_ctx: &ReqContext) ->
     )
 }
 
+fn remote_cop_memory_charge(
+    request_tracker: Option<&Arc<CopRequestMemoryTracker>>,
+    category: CopRequestMemoryCategory,
+    bytes: u64,
+) -> Option<MemoryCharge> {
+    let global_tracking_enabled = tidb_query_datatype::codec::batch::copr_memory_tracking_enabled();
+    match category {
+        CopRequestMemoryCategory::Input => match (global_tracking_enabled, request_tracker) {
+            (true, Some(request_tracker)) => Some(
+                tidb_query_datatype::codec::batch::COPR_INPUT_MEMORY.charge_for_request(
+                    bytes,
+                    request_tracker,
+                    category,
+                ),
+            ),
+            (true, None) => {
+                Some(tidb_query_datatype::codec::batch::COPR_INPUT_MEMORY.charge(bytes))
+            }
+            (false, Some(request_tracker)) => {
+                Some(request_tracker.charge_for_owner(bytes, category))
+            }
+            (false, None) => None,
+        },
+        CopRequestMemoryCategory::Output => match (global_tracking_enabled, request_tracker) {
+            (true, Some(request_tracker)) => Some(
+                tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY.charge_for_request(
+                    bytes,
+                    request_tracker,
+                    category,
+                ),
+            ),
+            (true, None) => {
+                Some(tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY.charge(bytes))
+            }
+            (false, Some(request_tracker)) => {
+                Some(request_tracker.charge_for_owner(bytes, category))
+            }
+            (false, None) => None,
+        },
+        _ => unreachable!("remote cop only charges input and output memory"),
+    }
+}
+
+/// Keeps the coprocessor charge with the bytes so clones held by Hyper retain
+/// the charge until the request or response body is actually dropped.
+struct RemoteCopBytesOwner {
+    data: Bytes,
+    _memory_charge: MemoryCharge,
+}
+
+impl AsRef<[u8]> for RemoteCopBytesOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+#[cfg(test)]
+fn charge_remote_cop_bytes(
+    data: Bytes,
+    request_tracker: Option<&Arc<CopRequestMemoryTracker>>,
+    category: CopRequestMemoryCategory,
+    bytes: usize,
+) -> Bytes {
+    match remote_cop_memory_charge(request_tracker, category, bytes as u64) {
+        Some(memory_charge) => Bytes::from_owner(RemoteCopBytesOwner {
+            data,
+            _memory_charge: memory_charge,
+        }),
+        None => data,
+    }
+}
+
+fn remote_cop_request_heap_size(
+    req: &Request,
+    ranges: &[(Bytes, Bytes)],
+    serialized_request_size: usize,
+) -> usize {
+    let mut bytes = serialized_request_size;
+    bytes = bytes.saturating_add(req.data.capacity().saturating_sub(req.data.len()));
+    bytes = bytes.saturating_add(mem::size_of_val(req.get_ranges()));
+
+    // The dispatcher's byte ranges own copies of the protobuf range keys.
+    bytes = bytes.saturating_add(mem::size_of_val(ranges));
+    for (start, end) in ranges {
+        bytes = bytes.saturating_add(start.len()).saturating_add(end.len());
+    }
+    bytes
+}
+
+fn resize_remote_cop_request_charge(charge: &mut Option<MemoryCharge>, bytes: usize) {
+    if let Some(charge) = charge {
+        charge.resize(bytes as u64);
+    }
+}
+
+async fn read_remote_cop_response_body(
+    mut body: hyper::Body,
+    request_tracker: Option<&Arc<CopRequestMemoryTracker>>,
+) -> Result<Bytes> {
+    use hyper::body::HttpBody;
+
+    let initial_capacity = body
+        .size_hint()
+        .exact()
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or(0);
+    let mut memory_charge = remote_cop_memory_charge(
+        request_tracker,
+        CopRequestMemoryCategory::Output,
+        initial_capacity as u64,
+    );
+    let mut buffer = BytesMut::with_capacity(initial_capacity);
+    if let Some(memory_charge) = memory_charge.as_mut() {
+        memory_charge.resize(buffer.capacity() as u64);
+    }
+
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|error| Error::RemoteNetwork(error.to_string()))?;
+        let required = buffer.len().saturating_add(chunk.len());
+        if required > buffer.capacity() {
+            let old_capacity = buffer.capacity();
+            let target_capacity = required.max(old_capacity.saturating_mul(2));
+            if let Some(memory_charge) = memory_charge.as_mut() {
+                // The old allocation, the replacement buffer, and this body
+                // chunk coexist while reserve copies the data.
+                memory_charge.resize(
+                    old_capacity
+                        .saturating_add(target_capacity)
+                        .saturating_add(chunk.len()) as u64,
+                );
+            }
+            buffer.reserve(target_capacity.saturating_sub(buffer.len()));
+        } else if let Some(memory_charge) = memory_charge.as_mut() {
+            memory_charge.resize(buffer.capacity().saturating_add(chunk.len()) as u64);
+        }
+
+        buffer.extend_from_slice(&chunk);
+        drop(chunk);
+        if let Some(memory_charge) = memory_charge.as_mut() {
+            memory_charge.resize(buffer.capacity() as u64);
+        }
+    }
+
+    let data = buffer.freeze();
+    Ok(match memory_charge {
+        Some(memory_charge) => Bytes::from_owner(RemoteCopBytesOwner {
+            data,
+            _memory_charge: memory_charge,
+        }),
+        None => data,
+    })
+}
+
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
     pub key: String,
@@ -165,7 +321,8 @@ pub async fn remote_request(
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
-) -> Result<Vec<u8>> {
+    request_tracker: Option<Arc<CopRequestMemoryTracker>>,
+) -> Result<Bytes> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
@@ -185,11 +342,11 @@ pub async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
-                let body = hyper::body::to_bytes(response.into_body())
-                    .await
-                    .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
+                let body =
+                    read_remote_cop_response_body(response.into_body(), request_tracker.as_ref())
+                        .await?;
                 if !status.is_success() && !is_pb_resp {
-                    let msg = String::from_utf8_lossy(body.chunk()).to_string();
+                    let msg = String::from_utf8_lossy(&body).to_string();
                     let err = if status == StatusCode::SERVICE_UNAVAILABLE {
                         Error::RemoteServiceUnavailable(msg)
                     } else {
@@ -197,7 +354,7 @@ pub async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(body.to_vec())
+                Ok(body)
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
@@ -220,7 +377,7 @@ pub async fn remote_handle_request(
         .value()
         .remote_worker_addr
         .clone();
-    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline).await?;
+    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline, None).await?;
     let mut resp = Response::default();
     resp.merge_from_bytes(&resp_body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
@@ -613,6 +770,7 @@ pub(crate) fn try_remote_dag_handler(
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
     paging_size: Option<u64>,
+    request_memory_tracking_enabled: bool,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
     let candidate = evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
@@ -664,6 +822,11 @@ pub(crate) fn try_remote_dag_handler(
         "query_digest" => &query_digest,
     );
     let cop_req = build_remote_dag_request(dag, req_ctx, topn_max_pushdown_rows);
+    let cop_request_memory_tracker = request_memory_tracking_enabled.then(|| {
+        Arc::new(CopRequestMemoryTracker::new(
+            req_ctx.context.get_keyspace_id(),
+        ))
+    });
     if cop_req.get_paging_size() != u32::MAX as u64 {
         COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL.inc();
     }
@@ -677,6 +840,7 @@ pub(crate) fn try_remote_dag_handler(
             worker_addr,
             tag,
             req_ctx.deadline,
+            cop_request_memory_tracker,
         )
         .into_boxed(),
     )
@@ -687,6 +851,7 @@ pub(crate) fn try_remote_db9_handler(
     db9: &Db9DagRequest,
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
+    request_memory_tracking_enabled: bool,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
     if !is_remote_db9_static_candidate(db9) {
@@ -735,6 +900,11 @@ pub(crate) fn try_remote_db9_handler(
         "query_digest" => &query_digest,
     );
     let cop_req = build_remote_db9_request(db9, req_ctx);
+    let cop_request_memory_tracker = request_memory_tracking_enabled.then(|| {
+        Arc::new(CopRequestMemoryTracker::new(
+            req_ctx.context.get_keyspace_id(),
+        ))
+    });
     Some(
         RemoteDagDispatcher::new(
             cop_req,
@@ -745,6 +915,7 @@ pub(crate) fn try_remote_db9_handler(
             worker_addr,
             tag,
             req_ctx.deadline,
+            cop_request_memory_tracker,
         )
         .into_boxed(),
     )
@@ -1153,6 +1324,10 @@ pub struct RemoteDagDispatcher {
     tag: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
+    cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
+    request_memory_base_bytes: usize,
+    serialized_request_size: usize,
+    request_memory_charge: Option<MemoryCharge>,
 }
 
 impl RemoteDagDispatcher {
@@ -1165,7 +1340,16 @@ impl RemoteDagDispatcher {
         worker_addr: String,
         tag: String,
         deadline: Deadline,
+        cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
     ) -> Self {
+        let serialized_request_size = req.compute_size() as usize;
+        let request_memory_base_bytes =
+            remote_cop_request_heap_size(&req, &ranges, serialized_request_size);
+        let request_memory_charge = remote_cop_memory_charge(
+            cop_request_memory_tracker.as_ref(),
+            CopRequestMemoryCategory::Input,
+            request_memory_base_bytes as u64,
+        );
         Self {
             req,
             snap,
@@ -1176,6 +1360,10 @@ impl RemoteDagDispatcher {
             tag,
             exec_details: None,
             deadline,
+            cop_request_memory_tracker,
+            request_memory_base_bytes,
+            serialized_request_size,
+            request_memory_charge,
         }
     }
 
@@ -1203,14 +1391,43 @@ impl RemoteDagDispatcher {
         Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
+    async fn dispatch(&mut self, deadline: Deadline) -> Result<(Bytes, bool)> {
+        let result = self.dispatch_inner(deadline).await;
+        resize_remote_cop_request_charge(
+            &mut self.request_memory_charge,
+            self.request_memory_base_bytes,
+        );
+        result
+    }
+
+    async fn dispatch_inner(&mut self, deadline: Deadline) -> Result<(Bytes, bool)> {
+        resize_remote_cop_request_charge(
+            &mut self.request_memory_charge,
+            self.request_memory_base_bytes
+                .saturating_add(self.serialized_request_size),
+        );
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body, met_newer_ts) = encode_remote_request_body(
+        resize_remote_cop_request_charge(
+            &mut self.request_memory_charge,
+            self.request_memory_base_bytes
+                .saturating_add(cop_req.capacity()),
+        );
+        let (key, req_body, met_newer_ts) = encode_remote_request_body_with_charge(
             &cop_req,
             &self.ranges,
             self.req.start_ts,
             &self.snap,
             false,
+            &mut self.request_memory_charge,
+            self.request_memory_base_bytes,
+            cop_req.capacity(),
+        );
+        drop(key);
+        drop(cop_req);
+        resize_remote_cop_request_charge(
+            &mut self.request_memory_charge,
+            self.request_memory_base_bytes
+                .saturating_add(req_body.capacity()),
         );
         let req_body = Bytes::from(req_body);
 
@@ -1231,6 +1448,7 @@ impl RemoteDagDispatcher {
                 &self.tag,
                 req_body.clone(),
                 deadline,
+                self.cop_request_memory_tracker.clone(),
             )
             .await
             {
@@ -1281,7 +1499,6 @@ impl RequestHandler for RemoteDagDispatcher {
         let ret = self.dispatch(self.deadline).await;
         match ret {
             Ok((data, met_newer_ts)) => {
-                let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
                 // The worker snapshot message does not carry the origin
@@ -1299,9 +1516,20 @@ impl RequestHandler for RemoteDagDispatcher {
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
-                Ok(HandlerOutput::ready_traced(
-                    MEMTRACE_ROOT.trace_guard(resp, memory_size),
-                ))
+                let memory_size = response_tracked_heap_size(&resp);
+                let response_memory_charge = remote_cop_memory_charge(
+                    self.cop_request_memory_tracker.as_ref(),
+                    CopRequestMemoryCategory::Output,
+                    memory_size as u64,
+                );
+                let traced_response = MEMTRACE_ROOT.trace_guard(resp, memory_size);
+                Ok(match response_memory_charge {
+                    Some(memory_charge) => HandlerOutput::ready_traced_with_memory_charge(
+                        traced_response,
+                        memory_charge,
+                    ),
+                    None => HandlerOutput::ready_traced(traced_response),
+                })
             }
             Err(Error::Other(e)) => {
                 error!("{} remote coprocessor failed, error {}", self.tag, e);
@@ -1519,9 +1747,68 @@ pub fn encode_remote_request_body(
     snap: &SnapAccess,
     cache_key: bool,
 ) -> (String, Vec<u8>, bool) {
+    let mut memory_charge = None;
+    encode_remote_request_body_with_charge(
+        cop_req,
+        ranges,
+        start_ts,
+        snap,
+        cache_key,
+        &mut memory_charge,
+        0,
+        cop_req.len(),
+    )
+}
+
+fn encode_remote_request_body_with_charge(
+    cop_req: &[u8],
+    ranges: &[(Bytes, Bytes)],
+    start_ts: u64,
+    snap: &SnapAccess,
+    cache_key: bool,
+    memory_charge: &mut Option<MemoryCharge>,
+    retained_request_bytes: usize,
+    cop_req_capacity: usize,
+) -> (String, Vec<u8>, bool) {
     let (mem_data, met_newer_ts) = snap.build_mem_data(ranges, start_ts);
+    resize_remote_cop_request_charge(
+        memory_charge,
+        retained_request_bytes
+            .saturating_add(cop_req_capacity)
+            .saturating_add(mem_data.capacity()),
+    );
     let (key, snap_data) = snap.marshal(ranges, true, cache_key);
+    resize_remote_cop_request_charge(
+        memory_charge,
+        retained_request_bytes
+            .saturating_add(cop_req_capacity)
+            .saturating_add(mem_data.capacity())
+            .saturating_add(snap_data.capacity())
+            .saturating_add(key.capacity()),
+    );
+    let encoded_capacity = REMOTE_COP_HEADER_LEN
+        .saturating_add(cop_req.len())
+        .saturating_add(mem_data.len())
+        .saturating_add(snap_data.len());
+    resize_remote_cop_request_charge(
+        memory_charge,
+        retained_request_bytes
+            .saturating_add(cop_req_capacity)
+            .saturating_add(mem_data.capacity())
+            .saturating_add(snap_data.capacity())
+            .saturating_add(key.capacity())
+            .saturating_add(encoded_capacity),
+    );
     let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
+    resize_remote_cop_request_charge(
+        memory_charge,
+        retained_request_bytes
+            .saturating_add(cop_req_capacity)
+            .saturating_add(mem_data.capacity())
+            .saturating_add(snap_data.capacity())
+            .saturating_add(key.capacity())
+            .saturating_add(req_body.capacity()),
+    );
     (key, req_body, met_newer_ts)
 }
 
@@ -2143,10 +2430,105 @@ mod tests {
     };
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tidb_query_executors::interface::CoprRuntimeBudget;
+    use tikv_alloc::CopRequestMemoryCategory;
     use tikv_util::config::ReadableDuration;
     use tipb::{Expr, ResourceGroupTag, ScalarFuncSig};
 
     use super::*;
+
+    #[test]
+    fn test_remote_cop_request_body_charge_follows_bytes_clones() {
+        let request_tracker = Arc::new(CopRequestMemoryTracker::new(17));
+        let bytes = charge_remote_cop_bytes(
+            Bytes::from(vec![1, 2, 3, 4]),
+            Some(&request_tracker),
+            CopRequestMemoryCategory::Input,
+            4,
+        );
+        let bytes_clone = bytes.clone();
+
+        assert_eq!(
+            request_tracker.current_bytes_by_category(CopRequestMemoryCategory::Input),
+            4
+        );
+        drop(bytes);
+        assert_eq!(request_tracker.current_bytes(), 4);
+
+        drop(bytes_clone);
+        assert_eq!(request_tracker.current_bytes(), 0);
+    }
+
+    #[test]
+    fn test_remote_cop_request_charge_resizes_for_retained_buffers() {
+        let request_tracker = Arc::new(CopRequestMemoryTracker::new(20));
+        let mut request = Request::default();
+        request.set_data(vec![1; 32]);
+        let ranges = vec![(Bytes::from_static(b"start"), Bytes::from_static(b"end"))];
+        let base_bytes =
+            remote_cop_request_heap_size(&request, &ranges, request.compute_size() as usize);
+        let mut charge = remote_cop_memory_charge(
+            Some(&request_tracker),
+            CopRequestMemoryCategory::Input,
+            base_bytes as u64,
+        );
+
+        assert_eq!(request_tracker.current_bytes(), base_bytes as u64);
+        resize_remote_cop_request_charge(&mut charge, base_bytes.saturating_add(128));
+        assert_eq!(request_tracker.current_bytes(), (base_bytes + 128) as u64);
+        resize_remote_cop_request_charge(&mut charge, base_bytes);
+        assert_eq!(request_tracker.current_bytes(), base_bytes as u64);
+        drop(charge);
+        assert_eq!(request_tracker.current_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_remote_cop_response_body_charge_lives_with_body_bytes() {
+        let request_tracker = Arc::new(CopRequestMemoryTracker::new(18));
+        let response = read_remote_cop_response_body(
+            hyper::Body::from(vec![1, 2, 3, 4]),
+            Some(&request_tracker),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.as_ref(), &[1, 2, 3, 4]);
+        assert!(request_tracker.current_bytes_by_category(CopRequestMemoryCategory::Output) >= 4);
+        drop(response);
+        assert_eq!(request_tracker.current_bytes(), 0);
+    }
+
+    #[test]
+    fn test_remote_cop_response_charge_transfers_to_decoded_response() {
+        let request_tracker = Arc::new(CopRequestMemoryTracker::new(19));
+        let mut encoded_response = Response::default();
+        encoded_response.set_data(vec![1, 2, 3, 4]);
+        let bytes = charge_remote_cop_bytes(
+            Bytes::from(encoded_response.write_to_bytes().unwrap()),
+            Some(&request_tracker),
+            CopRequestMemoryCategory::Output,
+            encoded_response.compute_size() as usize,
+        );
+
+        let mut decoded_response = Response::default();
+        decoded_response.merge_from_bytes(&bytes).unwrap();
+        let response_size = response_tracked_heap_size(&decoded_response);
+        let output_charge = remote_cop_memory_charge(
+            Some(&request_tracker),
+            CopRequestMemoryCategory::Output,
+            response_size as u64,
+        )
+        .unwrap();
+        let traced_response = MEMTRACE_ROOT.trace_guard(decoded_response, response_size);
+        let output = HandlerOutput::ready_traced_with_memory_charge(traced_response, output_charge);
+
+        drop(bytes);
+        assert_eq!(
+            request_tracker.current_bytes_by_category(CopRequestMemoryCategory::Output),
+            response_size as u64
+        );
+        drop(output);
+        assert_eq!(request_tracker.current_bytes(), 0);
+    }
 
     struct OkRequestHandler {
         calls: Arc<AtomicUsize>,

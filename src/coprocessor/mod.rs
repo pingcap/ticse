@@ -190,6 +190,23 @@ impl HandlerOutput {
         }
     }
 
+    /// A finished response whose output charge was maintained while the
+    /// response chunks were being accumulated.
+    pub(crate) fn ready_with_memory_charge(
+        response: coppb::Response,
+        mut memory_charge: tikv_alloc::MemoryCharge,
+    ) -> Self {
+        memory_charge.resize(response_tracked_heap_size(&response) as u64);
+        let mut response: TracedResponse = response.into();
+        let mut charges = tikv_alloc::MemoryChargeSet::default();
+        charges.push(memory_charge);
+        response.append_memory_charges(charges);
+        Self {
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+
     /// A finished response whose data capacity is charged to `trace` until
     /// the output is dropped.
     pub(crate) fn ready_with_trace(response: coppb::Response, trace: &Arc<MemoryTrace>) -> Self {
@@ -201,6 +218,22 @@ impl HandlerOutput {
                 data_capacity,
             );
         }
+        Self {
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished traced response whose memory charge already includes the
+    /// process-wide output tracker, if enabled, and the owning request.
+    pub(crate) fn ready_traced_with_memory_charge(
+        mut response: TracedResponse,
+        mut memory_charge: tikv_alloc::MemoryCharge,
+    ) -> Self {
+        memory_charge.resize(response_tracked_heap_size(&response) as u64);
+        let mut charges = tikv_alloc::MemoryChargeSet::default();
+        charges.push(memory_charge);
+        response.append_memory_charges(charges);
         Self {
             response,
             state: HandlerOutputState::Ready,

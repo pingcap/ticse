@@ -660,25 +660,41 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
 
         let mut response_retriever = response_retriever.map(move |mut item| {
             handle_measures_for_batch_commands(&mut item);
+            let memory_charges = std::mem::take(&mut item.memory_charges);
             let mut r = item.batch_resp;
             GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
             r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
             health_feedback_attacher.attach_if_needed(&mut r);
-            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
+            GrpcResult::<(BatchCommandsResponse, WriteFlags, MemoryChargeSet)>::Ok((
                 r,
                 WriteFlags::default().buffer_hint(false),
+                memory_charges,
             ))
         });
 
         let send_task = async move {
             let sink = adapt_sink(sink);
             futures::pin_mut!(sink);
-            if let Err(e) = sink.send_all(&mut response_retriever).await {
-                debug!("kv rpc failed";
-                    "request" => "batch_commands",
-                    "err" => ?e
-                );
-                return;
+            while let Some(response) = response_retriever.next().await {
+                let (response, flags, memory_charges) = match response {
+                    Ok(response) => response,
+                    Err(e) => {
+                        debug!("kv rpc failed";
+                            "request" => "batch_commands",
+                            "err" => ?e
+                        );
+                        return;
+                    }
+                };
+                if let Err(e) =
+                    send_batch_response(&mut sink, response, flags, memory_charges).await
+                {
+                    debug!("kv rpc failed";
+                        "request" => "batch_commands",
+                        "err" => ?e
+                    );
+                    return;
+                }
             }
             if let Err(e) = sink.close().await {
                 debug!("kv rpc failed";
@@ -3174,14 +3190,30 @@ use tikv::{
     read_pool::ReadPoolError,
     server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse},
 };
-use tikv_alloc::MemoryTraceGuard;
+use tikv_alloc::{MemoryChargeSet, MemoryTraceGuard};
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 
 use crate::RaftKv;
 
+async fn send_batch_response<S>(
+    sink: &mut S,
+    response: BatchCommandsResponse,
+    flags: WriteFlags,
+    memory_charges: MemoryChargeSet,
+) -> Result<(), S::Error>
+where
+    S: Sink<(BatchCommandsResponse, WriteFlags)> + Unpin,
+{
+    sink.send((response, flags)).await?;
+    drop(memory_charges);
+    Ok(())
+}
+
 fn collect_batch_resp(v: &mut MeasuredBatchResponse, mut e: MeasuredSingleResponse) {
     v.batch_resp.mut_request_ids().push(e.id);
-    v.batch_resp.mut_responses().push(e.resp.consume());
+    let (response, memory_charges) = e.resp.consume_with_memory_charges();
+    v.batch_resp.mut_responses().push(response);
+    v.memory_charges.append(memory_charges);
     v.measures.push(e.measure);
 }
 
@@ -3272,11 +3304,12 @@ impl HealthFeedbackAttacher {
 mod tests {
     use std::{
         sync::{Arc, mpsc},
+        task::Poll,
         thread,
         time::Duration,
     };
 
-    use futures::{channel::oneshot, executor::block_on};
+    use futures::{Sink, channel::oneshot, executor::block_on};
     use grpcio::MetadataBuilder;
     use security::SecurityManager;
     use slog::slog_warn;
@@ -3284,6 +3317,103 @@ mod tests {
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
+
+    #[test]
+    fn test_collect_batch_response_preserves_memory_charge() {
+        let request_tracker = Arc::new(tikv_alloc::CopRequestMemoryTracker::new(1));
+        let mut response = MemoryTraceGuard::from(BatchCommandsResponseResponse::default());
+        let mut memory_charges = MemoryChargeSet::default();
+        memory_charges.push(
+            request_tracker.charge_for_owner(41, tikv_alloc::CopRequestMemoryCategory::Output),
+        );
+        response.append_memory_charges(memory_charges);
+        let single_response = MeasuredSingleResponse {
+            id: 1,
+            resp: response,
+            measure: GrpcRequestDuration::new(
+                Instant::now(),
+                GrpcTypeKind::coprocessor,
+                String::new(),
+            ),
+        };
+        let mut batch_response = MeasuredBatchResponse::default();
+
+        collect_batch_resp(&mut batch_response, single_response);
+
+        assert_eq!(batch_response.memory_charges.bytes(), 41);
+        assert_eq!(request_tracker.current_bytes(), 41);
+        drop(batch_response);
+        assert_eq!(request_tracker.current_bytes(), 0);
+    }
+
+    struct PendingFlushSink {
+        request_tracker: Arc<tikv_alloc::CopRequestMemoryTracker>,
+        flush_polls: usize,
+    }
+
+    impl Sink<(BatchCommandsResponse, WriteFlags)> for PendingFlushSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: (BatchCommandsResponse, WriteFlags),
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let this = self.get_mut();
+            assert_eq!(this.request_tracker.current_bytes(), 41);
+            this.flush_polls += 1;
+            if this.flush_polls == 1 {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn test_batch_response_charge_lives_until_sink_flushes() {
+        let request_tracker = Arc::new(tikv_alloc::CopRequestMemoryTracker::new(1));
+        let mut memory_charges = MemoryChargeSet::default();
+        memory_charges.push(
+            request_tracker.charge_for_owner(41, tikv_alloc::CopRequestMemoryCategory::Output),
+        );
+        let mut sink = PendingFlushSink {
+            request_tracker: Arc::clone(&request_tracker),
+            flush_polls: 0,
+        };
+
+        block_on(send_batch_response(
+            &mut sink,
+            BatchCommandsResponse::default(),
+            WriteFlags::default(),
+            memory_charges,
+        ))
+        .unwrap();
+
+        assert_eq!(sink.flush_polls, 2);
+        assert_eq!(request_tracker.current_bytes(), 0);
+    }
 
     #[test]
     fn test_poll_future_notify_with_slow_source() {

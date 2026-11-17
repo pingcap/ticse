@@ -236,16 +236,20 @@ impl BatchDagHandler {
 impl RequestHandler for BatchDagHandler {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let result = self.runner.handle_request().await;
+        let response_output_charge = self.runner.take_response_output_charge();
         handle_qe_response(
             result,
             self.runner.can_be_cached(),
             self.data_version,
             self.cop_request_memory_tracker.as_ref(),
         )
-        .map(|response| match &self.cop_request_memory_tracker {
-            Some(tracker) => HandlerOutput::ready_for_cop_request(response, tracker),
-            None => HandlerOutput::ready(response),
-        })
+        .map(
+            |response| match (response_output_charge, &self.cop_request_memory_tracker) {
+                (Some(charge), _) => HandlerOutput::ready_with_memory_charge(response, charge),
+                (None, Some(tracker)) => HandlerOutput::ready_for_cop_request(response, tracker),
+                (None, None) => HandlerOutput::ready(response),
+            },
+        )
     }
 
     async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {

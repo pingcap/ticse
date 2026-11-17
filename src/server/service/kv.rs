@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use kvproto::tikvpb::*;
-use tikv_alloc::trace::MemoryTraceGuard;
+use tikv_alloc::{MemoryChargeSet, trace::MemoryTraceGuard};
 use tikv_util::time::Instant;
 
 use crate::server::metrics::*;
@@ -69,12 +69,14 @@ impl MeasuredSingleResponse {
 pub struct MeasuredBatchResponse {
     pub batch_resp: BatchCommandsResponse,
     pub measures: Vec<GrpcRequestDuration>,
+    pub memory_charges: MemoryChargeSet,
 }
 impl Default for MeasuredBatchResponse {
     fn default() -> Self {
         MeasuredBatchResponse {
             batch_resp: Default::default(),
             measures: Vec::with_capacity(GRPC_MSG_MAX_BATCH_SIZE),
+            memory_charges: MemoryChargeSet::default(),
         }
     }
 }

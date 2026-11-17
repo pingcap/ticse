@@ -1084,6 +1084,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         paging_size,
+                        request_memory_tracking_enabled,
                     );
                     let remote_tag = snap
                         .get_kvengine_snap()
@@ -1211,6 +1212,7 @@ impl<E: Engine> Endpoint<E> {
                             &db9,
                             req_ctx,
                             remote_ctx,
+                            request_memory_tracking_enabled,
                         ) {
                             with_tls_tracker(|tracker| {
                                 // Remote handlers must mark the request before returning so the

@@ -184,13 +184,19 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SimpleAggregationImpl 
         for idx in 0..self.states.len() {
             let aggr_state = &mut self.states[idx];
             let aggr_expr = &entities.each_aggr_exprs[idx];
-            let aggr_fn_input = aggr_expr.eval(
+            let aggr_fn_input = match aggr_expr.eval(
                 &mut entities.context,
                 entities.src.schema(),
                 &mut input_physical_columns,
                 input_logical_rows,
                 rows_len,
-            )?;
+            ) {
+                Ok(input) => input,
+                Err(err) => {
+                    input_physical_columns.refresh_memory_charge();
+                    return Err(err);
+                }
+            };
             let update_result = match aggr_fn_input {
                 RpnStackNode::Scalar { value, .. } => {
                     match_template_evaltype! {
@@ -223,8 +229,10 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SimpleAggregationImpl 
                     }
                 }
             };
-            input_physical_columns.refresh_memory_charge();
-            update_result?;
+            if let Err(err) = update_result {
+                input_physical_columns.refresh_memory_charge();
+                return Err(err);
+            }
         }
 
         input_physical_columns.refresh_memory_charge();

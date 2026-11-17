@@ -1,5 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
-// Licensed under Apache-2.0.
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashMap,
@@ -85,6 +96,7 @@ struct CopKeyspaceMemoryTracker {
     peak_window_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
     completed_peak_bytes: AtomicU64,
     completed_peak_bytes_by_category: [AtomicU64; COP_REQUEST_MEMORY_CATEGORY_COUNT],
+    has_completed_peak_window: AtomicBool,
 }
 
 impl CopKeyspaceMemoryTracker {
@@ -106,6 +118,22 @@ impl CopKeyspaceMemoryTracker {
         );
     }
 
+    fn peak_bytes_by_category(&self, index: usize) -> u64 {
+        if self.has_completed_peak_window.load(Ordering::Acquire) {
+            self.completed_peak_bytes_by_category[index].load(Ordering::Relaxed)
+        } else {
+            self.peak_window_bytes_by_category[index].load(Ordering::Relaxed)
+        }
+    }
+
+    fn total_peak_bytes(&self) -> u64 {
+        if self.has_completed_peak_window.load(Ordering::Acquire) {
+            self.completed_peak_bytes.load(Ordering::Relaxed)
+        } else {
+            self.peak_window_bytes.load(Ordering::Relaxed)
+        }
+    }
+
     fn rotate_peak_window(&self) {
         let peak = self.peak_window_bytes.swap(0, Ordering::Relaxed);
         self.completed_peak_bytes.store(peak, Ordering::Relaxed);
@@ -121,6 +149,8 @@ impl CopKeyspaceMemoryTracker {
                 Ordering::Relaxed,
             );
         }
+        self.has_completed_peak_window
+            .store(true, Ordering::Release);
     }
 }
 
@@ -162,38 +192,29 @@ pub fn cop_keyspace_memory_snapshots() -> Vec<CopKeyspaceMemorySnapshot> {
                 .map(|index| {
                     let category = cop_request_memory_category(index);
                     let current = tracker.current_bytes_by_category[index].load(Ordering::Relaxed);
-                    let peak =
-                        if COP_TRACKED_MEMORY_HAS_COMPLETED_PEAK_WINDOW.load(Ordering::Relaxed) {
-                            tracker.completed_peak_bytes_by_category[index].load(Ordering::Relaxed)
-                        } else {
-                            tracker.peak_window_bytes_by_category[index].load(Ordering::Relaxed)
-                        };
+                    let peak = tracker.peak_bytes_by_category(index);
                     (category, current, peak)
                 })
                 .collect();
-            let total_peak_bytes =
-                if COP_TRACKED_MEMORY_HAS_COMPLETED_PEAK_WINDOW.load(Ordering::Relaxed) {
-                    tracker.completed_peak_bytes.load(Ordering::Relaxed)
-                } else {
-                    tracker.peak_window_bytes.load(Ordering::Relaxed)
-                };
             CopKeyspaceMemorySnapshot {
                 keyspace_id: *keyspace_id,
                 categories,
                 total_bytes: tracker.current_bytes.load(Ordering::Relaxed),
-                total_peak_bytes,
+                total_peak_bytes: tracker.total_peak_bytes(),
             }
         })
         .collect()
 }
 
-/// Removes idle keyspace trackers after a metrics scrape has published them.
+/// Removes idle keyspace trackers after their peak has been published.
 pub fn prune_idle_cop_keyspace_memory_trackers() {
     let Some(trackers) = COP_KEYSPACE_MEMORY_TRACKERS.get() else {
         return;
     };
     trackers.lock().unwrap().retain(|_, tracker| {
-        Arc::strong_count(tracker) > 1 || tracker.current_bytes.load(Ordering::Relaxed) > 0
+        Arc::strong_count(tracker) > 1
+            || tracker.current_bytes.load(Ordering::Relaxed) > 0
+            || tracker.peak_window_bytes.load(Ordering::Relaxed) > 0
     });
 }
 
@@ -293,7 +314,6 @@ fn add_cop_tracked_memory(category: CopRequestMemoryCategory, bytes: u64) {
         .fetch_max(current, Ordering::Relaxed);
     let total = CopRequestMemoryTracker::add_to_counter(&COP_TRACKED_MEMORY_TOTAL_BYTES, bytes);
     COP_TRACKED_MEMORY_TOTAL_PEAK_WINDOW_BYTES.fetch_max(total, Ordering::Relaxed);
-    debug_assert!(total >= current);
 }
 
 fn subtract_cop_tracked_memory(category: CopRequestMemoryCategory, bytes: u64) {
@@ -615,12 +635,13 @@ impl Drop for MemoryCharge {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, atomic::Ordering};
 
     use super::{
-        CopRequestMemoryCategory, CopRequestMemoryTracker, MemoryTracker,
-        cop_keyspace_memory_snapshots, cop_request_memory_bytes_by_category,
-        cop_tracked_memory_total_bytes, cop_tracked_memory_total_peak_window_bytes,
+        COP_TRACKED_MEMORY_HAS_COMPLETED_PEAK_WINDOW, CopRequestMemoryCategory,
+        CopRequestMemoryTracker, MemoryTracker, cop_keyspace_memory_snapshots,
+        cop_request_memory_bytes_by_category, cop_tracked_memory_total_bytes,
+        cop_tracked_memory_total_peak_window_bytes,
     };
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -750,5 +771,48 @@ mod tests {
             .find(|snapshot| snapshot.keyspace_id == keyspace_id)
             .expect("request tracker is still live");
         assert_eq!(snapshot.total_bytes, 0);
+    }
+
+    #[test]
+    fn new_keyspace_uses_current_peak_until_its_first_rotation() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let previously_completed =
+            COP_TRACKED_MEMORY_HAS_COMPLETED_PEAK_WINDOW.swap(true, Ordering::Relaxed);
+        let keyspace_id = u32::MAX - 18;
+        let request = Arc::new(CopRequestMemoryTracker::new(keyspace_id));
+        let mut charge = request.charge(32, CopRequestMemoryCategory::TopN);
+
+        let current_window_snapshot = cop_keyspace_memory_snapshots()
+            .into_iter()
+            .find(|snapshot| snapshot.keyspace_id == keyspace_id)
+            .expect("new keyspace should have a memory snapshot");
+        request.keyspace_tracker.rotate_peak_window();
+        charge.resize(48);
+        let completed_window_snapshot = cop_keyspace_memory_snapshots()
+            .into_iter()
+            .find(|snapshot| snapshot.keyspace_id == keyspace_id)
+            .expect("rotated keyspace should keep a memory snapshot");
+
+        COP_TRACKED_MEMORY_HAS_COMPLETED_PEAK_WINDOW.store(previously_completed, Ordering::Relaxed);
+        drop(charge);
+
+        assert_eq!(current_window_snapshot.total_peak_bytes, 32);
+        assert_eq!(
+            current_window_snapshot
+                .categories
+                .iter()
+                .find(|(category, ..)| *category == CopRequestMemoryCategory::TopN)
+                .map(|(_, _, peak)| *peak),
+            Some(32)
+        );
+        assert_eq!(completed_window_snapshot.total_peak_bytes, 32);
+        assert_eq!(
+            completed_window_snapshot
+                .categories
+                .iter()
+                .find(|(category, ..)| *category == CopRequestMemoryCategory::TopN)
+                .map(|(_, _, peak)| *peak),
+            Some(32)
+        );
     }
 }

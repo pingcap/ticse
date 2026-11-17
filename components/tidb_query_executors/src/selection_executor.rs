@@ -91,52 +91,68 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
                 CopRequestMemoryCategory::Selection,
             )
         });
+        let mut physical_columns_changed = false;
         let mut condition_index = 0;
         while condition_index < self.conditions.len() && !src_result.logical_rows.is_empty() {
             src_logical_rows_copy.clear();
             src_logical_rows_copy.extend_from_slice(&src_result.logical_rows);
 
+            physical_columns_changed = true;
             let eval_result = self.conditions[condition_index].eval(
                 &mut self.context,
                 self.src.schema(),
                 &mut src_result.physical_columns,
                 &src_logical_rows_copy,
                 src_logical_rows_copy.len(),
-            )?;
+            );
+            let eval_result = match eval_result {
+                Ok(eval_result) => eval_result,
+                Err(err) => {
+                    src_result.physical_columns.refresh_memory_charge();
+                    return Err(err);
+                }
+            };
             let _eval_result_charge = request_memory_tracker.as_ref().map(|tracker| {
                 tracker.charge(
                     eval_result.estimated_heap_size() as u64,
                     CopRequestMemoryCategory::Selection,
                 )
             });
-            match eval_result {
-                RpnStackNode::Scalar { value, .. } => {
-                    update_logical_rows_by_scalar_value(
+            let update_result = {
+                match eval_result {
+                    RpnStackNode::Scalar { value, .. } => update_logical_rows_by_scalar_value(
                         &mut src_result.logical_rows,
                         &mut self.context,
                         value,
-                    )?;
-                }
-                RpnStackNode::Vector { value, .. } => {
-                    let eval_result_logical_rows = value.logical_rows_struct();
-                    match_template_evaltype! {
-                        TT, match value.as_ref() {
-                            VectorValue::TT(eval_result) => {
-                                update_logical_rows_by_vector_value(
-                                    &mut src_result.logical_rows,
-                                    &mut self.context,
-                                    eval_result,
-                                    eval_result_logical_rows,
-                                )?;
-                            },
+                    ),
+                    RpnStackNode::Vector { value, .. } => {
+                        let eval_result_logical_rows = value.logical_rows_struct();
+                        match_template_evaltype! {
+                            TT, match value.as_ref() {
+                                VectorValue::TT(eval_result) => {
+                                    update_logical_rows_by_vector_value(
+                                        &mut src_result.logical_rows,
+                                        &mut self.context,
+                                        eval_result,
+                                        eval_result_logical_rows,
+                                    )
+                                },
+                            }
                         }
                     }
                 }
+            };
+            if let Err(err) = update_result {
+                src_result.physical_columns.refresh_memory_charge();
+                return Err(err);
             }
 
             condition_index += 1;
         }
 
+        if physical_columns_changed {
+            src_result.physical_columns.refresh_memory_charge();
+        }
         Ok(())
     }
 }

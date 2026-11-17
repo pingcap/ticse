@@ -318,7 +318,9 @@ impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> AggregationExecutor<Sr
         } else {
             None
         };
-        self.refresh_operator_memory_charge();
+        if result.is_some() {
+            self.refresh_operator_memory_charge();
+        }
         Ok((result, src_is_drained))
     }
 

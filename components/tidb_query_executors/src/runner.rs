@@ -19,7 +19,7 @@ use tidb_query_datatype::{
     codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
-use tikv_alloc::CopRequestMemoryTracker;
+use tikv_alloc::{CopRequestMemoryTracker, MemoryCharge};
 use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
     self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
@@ -195,6 +195,8 @@ pub struct BatchExecutorsRunner<SS> {
 
     /// Streaming RUV2 stats captured before `exec_stats` is cleared.
     last_streaming_ru_stats: Option<StreamingRuStats>,
+    /// Output memory charged while response chunks are accumulated.
+    pending_response_output_charge: Option<MemoryCharge>,
 }
 
 // We assign a dummy type `()` so that we can omit the type when calling
@@ -863,7 +865,13 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             intermediate_channels,
             reserved_intermediate_results: None,
             last_streaming_ru_stats: None,
+            pending_response_output_charge: None,
         })
+    }
+
+    /// Takes the output charge for the response returned by `handle_request`.
+    pub fn take_response_output_charge(&mut self) -> Option<MemoryCharge> {
+        self.pending_response_output_charge.take()
     }
 
     pub fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) {
@@ -884,6 +892,34 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         fail_point!("copr_batch_initial_size", |r| r
             .map_or(1, |e| e.parse().unwrap()));
         BATCH_INITIAL_SIZE
+    }
+
+    fn resize_response_output_charge(&self, charge: &mut Option<MemoryCharge>, bytes: u64) {
+        if let Some(charge) = charge {
+            charge.resize(bytes);
+            return;
+        }
+
+        let global_tracking_enabled =
+            tidb_query_datatype::codec::batch::copr_memory_tracking_enabled();
+        let request_tracker = &self.config.cop_request_memory_tracker;
+        *charge = match (global_tracking_enabled, request_tracker) {
+            (true, Some(request_tracker)) => Some(
+                tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY.charge_for_request(
+                    bytes,
+                    request_tracker,
+                    tikv_alloc::CopRequestMemoryCategory::Output,
+                ),
+            ),
+            (true, None) => {
+                Some(tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY.charge(bytes))
+            }
+            (false, Some(request_tracker)) => Some(
+                request_tracker
+                    .charge_for_owner(bytes, tikv_alloc::CopRequestMemoryCategory::Output),
+            ),
+            (false, None) => None,
+        };
     }
 
     #[inline]
@@ -913,6 +949,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     /// ranges. e.g.: [(k1 -> k2), (k4 -> k5)] may got response (k1, k2, k4)
     /// with IntervalRange like (k1, k4).
     pub async fn handle_request(&mut self) -> Result<(SelectResponse, Option<IntervalRange>)> {
+        let mut response_output_charge = None;
         let mut chunks = vec![];
         let mut batch_size = Self::batch_initial_size();
         let mut warnings = self.config.new_eval_warnings();
@@ -927,6 +964,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 .take(self.intermediate_channels.len())
                 .collect_vec()
         };
+        let mut intermediate_output_chunk_counts = vec![0; intermediate_output_chunks.len()];
+        let mut intermediate_output_chunks_size = 0u64;
 
         loop {
             let mut chunk = Chunk::default();
@@ -964,6 +1003,20 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     self.paging_size = Some(record_all as u64);
                 }
             }
+
+            for (chunk_count, output_chunks) in intermediate_output_chunk_counts
+                .iter_mut()
+                .zip(&intermediate_output_chunks)
+            {
+                for chunk in output_chunks.iter().skip(*chunk_count) {
+                    intermediate_output_chunks_size += chunk.compute_size() as u64;
+                }
+                *chunk_count = output_chunks.len();
+            }
+            self.resize_response_output_charge(
+                &mut response_output_charge,
+                chunks_size + intermediate_output_chunks_size,
+            );
 
             if drained.stop()
                 || self.paging_size.is_some_and(|p| record_all >= p as usize)
@@ -1020,6 +1073,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
                 sel_resp.set_warnings(warnings.warnings.into());
                 sel_resp.set_warning_count(warnings.warning_cnt as i64);
+                self.pending_response_output_charge = response_output_charge;
                 return Ok((sel_resp, range));
             }
 
@@ -2495,6 +2549,9 @@ mod tests {
     #[test]
     fn test_handle_request() {
         let mut runner = build_simple_runner_for_test();
+        let request_tracker = Arc::new(CopRequestMemoryTracker::new(1));
+        Arc::make_mut(&mut runner.config).cop_request_memory_tracker =
+            Some(Arc::clone(&request_tracker));
         let mut ctx = EvalContext {
             cfg: runner.config.clone(),
             ..Default::default()
@@ -2537,6 +2594,25 @@ mod tests {
         let (mut resp, range) = block_on(runner.handle_request()).unwrap();
         // no paging
         assert!(range.is_none());
+        let expected_output_charge = resp
+            .get_chunks()
+            .iter()
+            .map(|chunk| chunk.compute_size() as u64)
+            .sum::<u64>()
+            + resp
+                .get_intermediate_outputs()
+                .iter()
+                .flat_map(|output| output.get_chunks())
+                .map(|chunk| chunk.compute_size() as u64)
+                .sum::<u64>();
+        let response_output_charge = runner.take_response_output_charge().unwrap();
+        assert_eq!(response_output_charge.bytes(), expected_output_charge);
+        assert_eq!(
+            request_tracker.current_bytes_by_category(tikv_alloc::CopRequestMemoryCategory::Output),
+            expected_output_charge
+        );
+        drop(response_output_charge);
+        assert_eq!(request_tracker.current_bytes(), 0);
         // check the main result
         let main_chunks = resp.take_chunks();
         assert_eq!(2, main_chunks.len());
@@ -2670,6 +2746,63 @@ mod tests {
             &field_types,
             encode_type,
         );
+    }
+
+    #[test]
+    fn test_response_output_charge_includes_intermediate_chunks() {
+        let mut runner = build_simple_runner_for_test();
+        let request_tracker = Arc::new(CopRequestMemoryTracker::new(1));
+        Arc::make_mut(&mut runner.config).cop_request_memory_tracker =
+            Some(Arc::clone(&request_tracker));
+        let field_types = vec![FieldTypeTp::Long.into()];
+        let mut mock_executor = MockExecutor::new(
+            field_types.clone(),
+            vec![build_simple_result_for_test(vec![]), {
+                let mut result = build_n_rows_int_result(0, 1);
+                result.is_drained = Ok(BatchExecIsDrain::Drain);
+                result
+            }],
+        );
+        mock_executor.intermediate_schema = Some((0, field_types.clone()));
+        mock_executor.intermediate_results = vec![
+            vec![build_n_rows_int_result(1000, 1)],
+            vec![build_n_rows_int_result(1010, 1)],
+        ]
+        .into_iter();
+        runner.out_most_executor = Box::new(mock_executor);
+        runner.intermediate_channels = vec![runner::IntermediateOutputChannel {
+            encode_type: EncodeType::TypeChunk,
+            output_offsets: vec![0],
+            schema: field_types,
+        }];
+
+        let (response, range) = block_on(runner.handle_request()).unwrap();
+        assert!(range.is_none());
+        let expected_output_charge = response
+            .get_chunks()
+            .iter()
+            .chain(
+                response
+                    .get_intermediate_outputs()
+                    .iter()
+                    .flat_map(|output| output.get_chunks()),
+            )
+            .map(|chunk| chunk.compute_size() as u64)
+            .sum::<u64>();
+        let output_charge = runner.take_response_output_charge().unwrap();
+        assert_eq!(output_charge.bytes(), expected_output_charge);
+        assert!(
+            response
+                .get_intermediate_outputs()
+                .iter()
+                .flat_map(|output| output.get_chunks())
+                .count()
+                > 0
+        );
+        assert_eq!(request_tracker.current_bytes(), expected_output_charge);
+
+        drop(output_charge);
+        assert_eq!(request_tracker.current_bytes(), 0);
     }
 
     #[test]

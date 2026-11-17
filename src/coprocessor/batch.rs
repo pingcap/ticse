@@ -226,7 +226,9 @@ mod tests {
     use std::sync::Arc;
 
     use futures::executor::block_on;
-    use tikv_alloc::{MemoryTrace, mem_trace};
+    use tikv_alloc::{
+        CopRequestMemoryCategory, CopRequestMemoryTracker, MemoryChargeSet, MemoryTrace, mem_trace,
+    };
 
     use super::{super::Error, *};
 
@@ -248,6 +250,29 @@ mod tests {
             Box::new(BytesResult(data)),
             trace,
         )
+    }
+
+    #[test]
+    fn test_attached_batch_response_retains_all_memory_charges() {
+        let request_tracker = Arc::new(CopRequestMemoryTracker::new(7));
+        let mut top_response = MemoryTraceGuard::from(coppb::Response::default());
+        let mut top_charges = MemoryChargeSet::default();
+        top_charges.push(request_tracker.charge_for_owner(11, CopRequestMemoryCategory::Output));
+        top_response.append_memory_charges(top_charges);
+
+        let mut child_response = MemoryTraceGuard::from(coppb::StoreBatchTaskResponse::default());
+        let mut child_charges = MemoryChargeSet::default();
+        child_charges.push(request_tracker.charge_for_owner(31, CopRequestMemoryCategory::Output));
+        child_response.append_memory_charges(child_charges);
+
+        let mut combined = attach_batch_responses(top_response, vec![child_response]);
+        assert_eq!(request_tracker.current_bytes(), 42);
+        let (_response, charges) = combined.consume_with_memory_charges();
+        assert_eq!(charges.bytes(), 42);
+        assert_eq!(request_tracker.current_bytes(), 42);
+
+        drop(charges);
+        assert_eq!(request_tracker.current_bytes(), 0);
     }
 
     struct BytesResult(Vec<u8>);

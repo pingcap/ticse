@@ -256,6 +256,7 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
             &mut physical_columns,
             &logical_rows,
         )?;
+        physical_columns.refresh_memory_charge();
 
         // Pin data behind an Arc, so that they won't be dropped as long as this
         // `pinned_data` is kept somewhere.

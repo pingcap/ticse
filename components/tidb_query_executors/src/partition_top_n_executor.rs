@@ -241,6 +241,7 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
                 &mut physical_columns,
                 &logical_rows,
             )?;
+            physical_columns.refresh_memory_charge();
 
             let pinned_source_data = Arc::new(HeapItemSourceData {
                 physical_columns,
