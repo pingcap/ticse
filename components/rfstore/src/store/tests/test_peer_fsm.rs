@@ -977,10 +977,12 @@ fn process_role_change_ready(fsm: &mut PeerFsm, ctx: &mut RaftContext) -> Option
     fsm.peer
         .mut_store()
         .handle_raft_ready(ctx, &mut ready, preprocessed);
+    // The fairness change moved RaftContext::raft_wb into this envelope.
+    // Persist those writes before Raft treats this Ready as durable.
     ctx.global
         .engines
         .raft
-        .write(std::mem::take(&mut ctx.raft_wb))
+        .write(std::mem::take(ctx.persist.unclassified_writes()))
         .unwrap();
     fsm.peer.raft_group.advance_append_async(ready);
     fsm.peer.raft_group.on_persist_ready(ready_number);
