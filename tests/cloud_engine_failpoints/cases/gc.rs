@@ -24,8 +24,8 @@ use kvengine::test_engine::{DEF_BLOCK_SIZE, new_test_engine_opt_with_custom_opti
 use more_asserts::assert_le;
 use pd_client::PdClient;
 use test_cloud_server::{
-    ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
-    util::request_major_compaction,
+    MajorCompactionTarget, ServerCluster, ServerClusterBuilder, alloc_node_id_vec,
+    keyspace::CreateKeyspaceOptions,
 };
 use txn_types::{DEFAULT_KEYSPACE_ID, GcState, GcStateChange::Upsert, Key, NULL_KEYSPACE_ID};
 
@@ -241,58 +241,32 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
 
     fail::cfg("trigger_major_compaction_no_skip_on_empty", "return").unwrap();
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    request_major_compaction(&runtime, &pd_client, NULL_KEYSPACE_ID);
-    for &keyspace_id in keyspace_ids {
-        request_major_compaction(&runtime, &pd_client, keyspace_id);
+    // Split requests can finish before the child peers have applied their
+    // snapshots. Compact each region only after it exists on all replicas;
+    // otherwise the keyspace-wide request can miss a new child entirely.
+    let mut regions = Vec::new();
+    for (&keyspace_id, expected) in keyspace_ids.iter().zip([10013, 10015, 10017]) {
+        let key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        cluster.wait_region_replicated(&key, node_ids.len());
+        let region_id = pd_client
+            .get_region(Key::from_raw(&key).as_encoded())
+            .unwrap()
+            .id;
+        cluster.request_major_compaction(
+            MajorCompactionTarget::Region(region_id),
+            false,
+            Duration::from_secs(10),
+        );
+        wait_max_used_gc_safe_point(
+            &cluster,
+            &node_ids,
+            region_id,
+            expected,
+            Duration::from_secs(5),
+        );
+        regions.push(region_id);
     }
-
-    // TODO: The `major-compact` HTTP API, which is used in
-    //   `request_major_compaction`, doesn't handle the null keyspace properly.
-    //   Therefore the check on the null keyspace cannot pass as expected. we
-    //   may enable this check when the API is fixed, or there's found to be some
-    //   other ways to trigger the compaction.
-    // let null_ks_region = pd_client.get_region(b"t").unwrap().id;
-    // wait_max_used_gc_safe_point(
-    //     &cluster,
-    //     &node_ids,
-    //     null_ks_region,
-    //     10001,
-    //     Duration::from_secs(5),
-    // );
-    let ks1_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[0])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks1_region,
-        10013,
-        Duration::from_secs(5),
-    );
-    let ks2_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[1])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks2_region,
-        10015,
-        Duration::from_secs(5),
-    );
-    let ks3_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[2])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks3_region,
-        10017,
-        Duration::from_secs(5),
-    );
+    let ks1_region = regions[0];
 
     // Advance after the first compaction completes, then compact the same region
     // again to verify it uses the new boundary delivered by the background source.
@@ -314,7 +288,11 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    request_major_compaction(&runtime, &pd_client, keyspace_id);
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(ks1_region),
+        false,
+        Duration::from_secs(10),
+    );
     wait_max_used_gc_safe_point(
         &cluster,
         &node_ids,

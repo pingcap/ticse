@@ -723,8 +723,15 @@ pub struct Config {
 
     /// The maximum batch size for raft worker in bytes.
     /// Controls how much data is processed in each raft worker batch for
-    /// efficiency.
+    /// efficiency, and is also the byte target of IO persistence batching.
+    /// The validated keyspace-fairness configuration sets this explicitly to
+    /// 512 KiB; the default stays at the historical 1 MiB value.
     pub raft_worker_max_batch_size: ReadableSize,
+
+    /// Schedule independently persistable Raft IO work fairly by keyspace.
+    /// This startup-only feature preserves the original FIFO path when off.
+    #[online_config(skip)]
+    pub io_worker_keyspace_fairness: bool,
 
     /// The minimum duration for IO worker to write data (ms).
     /// Used to avoid too frequent writes and reduce write amplification in
@@ -935,6 +942,7 @@ impl Default for Config {
             // worker.
             aux_worker_max_util: 60,
             raft_worker_max_batch_size: ReadableSize::mb(1),
+            io_worker_keyspace_fairness: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,
@@ -988,6 +996,13 @@ impl Config {
 
     pub fn raft_heartbeat_interval(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
+    }
+
+    /// Returns the heartbeat interval, or `None` if the tick count does not fit
+    /// in `u32` or multiplying it by the base tick interval overflows.
+    pub fn checked_raft_heartbeat_interval(&self) -> Option<Duration> {
+        let ticks = u32::try_from(self.raft_heartbeat_ticks).ok()?;
+        self.raft_base_tick_interval.0.checked_mul(ticks)
     }
 
     pub fn raft_election_timeout(&self) -> Duration {
@@ -1482,6 +1497,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_io_worker_keyspace_fairness_is_startup_only_and_defaults_to_disabled() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.io_worker_keyspace_fairness);
+
+        let cfg: Config = toml::from_str("io-worker-keyspace-fairness = true").unwrap();
+        assert!(cfg.io_worker_keyspace_fairness);
+        let serialized = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert!(decoded.io_worker_keyspace_fairness);
+        assert_eq!(
+            cfg.typed().get("io_worker_keyspace_fairness"),
+            Some(&online_config::ConfigValue::Skip)
+        );
+        assert!(
+            !default_cfg
+                .diff(&cfg)
+                .contains_key("io_worker_keyspace_fairness")
+        );
+    }
+
+    #[test]
     fn test_removed_idle_worker_config_keys_are_ignored() {
         let cfg: Config =
             toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
@@ -1532,6 +1568,7 @@ mod tests {
     fn test_raft_batch_size_limits() {
         let mut cfg = Config::new();
         assert_eq!(cfg.raft_entry_max_size, ReadableSize::mb(16));
+        assert_eq!(cfg.raft_worker_max_batch_size, ReadableSize::mb(1));
         cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
         cfg.validate(
             ReadableSize::mb(96),

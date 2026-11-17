@@ -863,7 +863,8 @@ and store them in DFS for later commit.
 ### Key flow
 
 1. Client sends `/txn_chunk` POST with keyspace id.
-2. Worker acquires per-keyspace permit.
+2. Worker validates the request and acquires dedicated global and per-keyspace
+   txn admission before reading the body.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
@@ -871,6 +872,10 @@ and store them in DFS for later commit.
 6. Worker builds a `TxnChunk` file with target block size.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
+
+Admission remains held through metadata lookup and upload, including after a
+client disconnect. Legacy GET follows the same admission and metadata flow
+without reading its body.
 
 ### Why per-keyspace permits
 
@@ -896,6 +901,17 @@ Reasoning:
 - The request body includes a trailing CRC32 checksum.
 - The worker verifies checksum before parsing.
 - Checksum mismatch returns `400`.
+- After CRC verification, txn fields are decoded with checked slices; truncated
+  fields, unsupported operations/actions and descending inner keys return `400`
+  without publishing a file. Sorted keys are required by block prefix encoding.
+- Txn uploads check entry lengths and u16 block/key addresses on insertion, then
+  actual encoded section lengths and u32 file offsets during finalization.
+  A format error aborts the upload without publishing a file. These limits are
+  independent of memory admission; upload payload memory is not charged to the
+  shared limiter.
+  Rejections are counted by endpoint and bounded
+  `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
+  txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 
 --------------------------------------------------------------------------
 ## Native BR (Backup and Restore)

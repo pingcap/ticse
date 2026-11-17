@@ -4179,16 +4179,18 @@ mod tests {
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for key in keys {
-            chunk_builder.add_entry(
-                InnerKey::from_outer_key(key),
-                OP_LOCK,
-                PessimisticAction::DoCheck,
-                &[],
-            );
+            chunk_builder
+                .add_entry(
+                    InnerKey::from_outer_key(key),
+                    OP_LOCK,
+                    PessimisticAction::DoCheck,
+                    &[],
+                )
+                .unwrap();
         }
 
         let mut buf = vec![];
-        chunk_builder.finish(&mut buf);
+        chunk_builder.finish(&mut buf).unwrap();
         let runtime = engine.fs.get_runtime();
         let fs = engine.fs.clone();
         let opts = kvengine::dfs::Options::default().with_type(FileType::TxnChunk);

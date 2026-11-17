@@ -303,8 +303,7 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-            engine_traits::CF_LOCK,
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutLock(
             Key::from_raw(key),
             shared_locks.to_bytes(),
         )]);
@@ -342,48 +341,6 @@ pub mod tests {
         ) {
             Ok(_) => panic!("expected check secondary locks to fail"),
             Err(err) => err,
-        }
-    }
-
-    pub fn must_success<E: Engine>(
-        engine: &mut E,
-        key: &[u8],
-        lock_ts: impl Into<TimeStamp>,
-        expect_status: SecondaryLocksStatus,
-    ) {
-        let ctx = Context::default();
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let lock_ts = lock_ts.into();
-        let cm = ConcurrencyManager::new(lock_ts);
-        let command = crate::storage::txn::commands::CheckSecondaryLocks {
-            ctx: ctx.clone(),
-            keys: vec![Key::from_raw(key)],
-            start_ts: lock_ts,
-            deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
-        };
-        let result = command
-            .process_write(
-                snapshot,
-                WriteContext {
-                    lock_mgr: &MockLockManager::new(),
-                    concurrency_manager: cm,
-                    extra_op: Default::default(),
-                    extra_cf_scan_mode: Default::default(),
-                    statistics: &mut Default::default(),
-                    async_apply_prewrite: false,
-                    txn_status_cache: &TxnStatusCache::new_for_test(),
-                },
-            )
-            .unwrap();
-        if let ProcessResult::SecondaryLocksStatus { status } = result.pr {
-            assert_eq!(status, expect_status);
-            let shared_lock_lifecycle = result.to_be_write.extra.shared_lock_lifecycle;
-            let mut data = tikv_kv::WriteData::from_modifies(result.to_be_write.modifies);
-            data.extra.req_type = txn_types::ReqType::CheckSecondaryLocks;
-            data.set_shared_lock_lifecycle(shared_lock_lifecycle);
-            write(engine, &ctx, data);
-        } else {
-            unreachable!();
         }
     }
 
@@ -503,7 +460,7 @@ pub mod tests {
         );
         must_get_commit_ts(&mut engine, b"k1", 1, 3);
         assert_eq!(check_secondary(b"k1", 6), SecondaryLocksStatus::RolledBack);
-        must_get_rollback_protected(&mut engine, b"k1", 6, true);
+        must_get_rollback_ts(&mut engine, b"k1", 6);
 
         // ----------------------------
 
@@ -519,7 +476,7 @@ pub mod tests {
 
         let status = check_secondary(b"k1", 11);
         assert_eq!(status, SecondaryLocksStatus::RolledBack);
-        must_get_rollback_protected(&mut engine, b"k1", 11, true);
+        must_get_rollback_ts(&mut engine, b"k1", 11);
 
         // ----------------------------
 
@@ -558,12 +515,13 @@ pub mod tests {
             SecondaryLocksStatus::RolledBack => {}
             res => panic!("unexpected lock status: {:?}", res),
         }
-        must_get_rollback_protected(&mut engine, b"k1", 14, true);
+        must_get_rollback_ts(&mut engine, b"k1", 14);
 
         match check_secondary(b"k1", 15) {
             SecondaryLocksStatus::RolledBack => {}
             res => panic!("unexpected lock status: {:?}", res),
         }
-        must_get_overlapped_rollback(&mut engine, b"k1", 15, 13, WriteType::Lock, Some(0));
+        must_get_rollback_ts(&mut engine, b"k1", 15);
+        must_get_commit_ts(&mut engine, b"k1", 13, 15);
     }
 }

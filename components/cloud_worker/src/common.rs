@@ -42,6 +42,18 @@ where
         .unwrap()
 }
 
+/// Returns 400 and records one rejection using bounded endpoint/reason labels.
+pub(crate) fn reject_upload(
+    endpoint: &'static str,
+    reason: &'static str,
+    message: impl Into<String>,
+) -> Response<Body> {
+    crate::metrics::UPLOAD_REJECTIONS_COUNTER_VEC
+        .with_label_values(&[endpoint, reason])
+        .inc();
+    make_response(StatusCode::BAD_REQUEST, message.into())
+}
+
 pub(crate) fn make_json_response<T>(status_code: StatusCode, resp: &T) -> Response<Body>
 where
     T: ?Sized + serde::Serialize,
