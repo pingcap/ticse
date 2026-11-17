@@ -588,10 +588,6 @@ impl TxnChunkHandler {
 }
 
 #[cfg(test)]
-#[path = "txn_chunk/streaming_bench.rs"]
-mod streaming_bench;
-
-#[cfg(test)]
 mod tests {
     use std::{
         convert::{TryFrom, TryInto},

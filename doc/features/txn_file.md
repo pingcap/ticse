@@ -14,7 +14,17 @@ After all **txn chunks** are built, clients commit the transaction by 2PC. The *
 
 ### `tikv-worker`
 
-**tikv-worker** receive transaction data, and build **txn chunks**. See [`cloud_worker::txn_chunk::create_txn_chunk`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/cloud_worker/src/txn_chunk.rs#L117).
+**tikv-worker** receives transaction data and builds **txn chunks**. See
+[`cloud_worker::txn_chunk::create_txn_chunk`](../../components/cloud_worker/src/txn_chunk.rs).
+
+#### Streaming chunk construction
+
+The worker builds txn chunks incrementally as data arrives instead of buffering
+the entire request. After validating the complete request and its checksum, it
+finalizes the chunk, uploads it to DFS, and returns the chunk id.
+
+Streaming reduces receive buffering; the builder and final output still consume
+memory proportional to chunk size.
 
 ### Cloud Storage Engine
 
@@ -101,3 +111,23 @@ Note that for alive transactions, table iterator only return keys of locks. Othe
 ### TxnFile
 
 [`TxnFile`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/kvengine/src/table/txn_file.rs#L130) is the memory object of a **txn file**, which contains meta data and all data of the transaction.
+
+## Appendix: Historical streaming benchmark results
+
+Measured at revision `e2efa6bdec` on 2026-11-17, on Linux x86-64 with an Intel
+Xeon Gold 6240 CPU, `nightly-2026-01-30`, and the unoptimized test profile.
+These are single-run diagnostic measurements of sampled heap, excluding network
+and DFS costs—not production performance guarantees. See the
+[historical harness](https://github.com/tidbcloud/cloud-storage-engine/blob/e2efa6bdeca45816173f8da557899f0bfbe2e67e/components/cloud_worker/src/txn_chunk/streaming_bench.rs)
+for measurement details. Each arrow means **buffered → streaming**.
+
+| Entries × value size | Fragment KiB | Encrypted | Receive/build peak MiB | Finalization peak MiB | Receive/build MiB/s | Finalization ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| 100k × 256 B | 4 | no | 81.14 → 48.87 | 63.66 → 63.29 | 40.81 → 38.89 | 107.16 → 105.59 |
+| 100k × 256 B | 4 | yes | 81.05 → 49.03 | 63.47 → 63.46 | 41.16 → 39.08 | 212.53 → 217.97 |
+| 100k × 256 B | 64 | no | 81.10 → 49.22 | 63.53 → 63.47 | 41.74 → 41.23 | 109.77 → 106.11 |
+| 100k × 256 B | 64 | yes | 81.10 → 49.22 | 63.53 → 63.47 | 41.89 → 41.16 | 214.13 → 213.01 |
+| 64 × 512 KiB | 4 | no | 184.50 → 121.52 | 120.50 → 120.53 | 63.86 → 70.65 | 21.58 → 21.66 |
+| 64 × 512 KiB | 4 | yes | 184.52 → 121.52 | 120.53 → 120.53 | 64.47 → 70.77 | 159.12 → 160.19 |
+| 64 × 512 KiB | 64 | no | 184.52 → 121.58 | 120.52 → 120.53 | 64.54 → 73.51 | 21.19 → 22.06 |
+| 64 × 512 KiB | 64 | yes | 184.52 → 121.58 | 120.53 → 120.53 | 65.09 → 73.54 | 158.62 → 158.30 |
