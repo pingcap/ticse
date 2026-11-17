@@ -291,6 +291,20 @@ impl MemoryLimiterGuard {
         Ok(())
     }
 
+    /// Resize to exactly `total` bytes without releasing existing admission
+    /// needed by the target. Failed growth preserves the original charge;
+    /// shrinking and unchanged targets succeed even above capacity.
+    /// Payload owners must drop before reducing their charge.
+    pub fn try_resize_to(&mut self, total: u64) -> Result<(), u64> {
+        if total > self.request {
+            self.try_grow_to(total)?;
+        } else if total < self.request {
+            self.limiter.release(self.request - total);
+            self.request = total;
+        }
+        Ok(())
+    }
+
     /// Transfer part of this reservation without releasing or reacquiring
     /// quota.
     pub fn split(&mut self, bytes: u64) -> Self {
@@ -526,6 +540,64 @@ mod tests {
         assert_eq!(limiter.used(), 100);
         drop(guard);
         assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_resize_updates_charge_and_preserves_failed_growth() {
+        let metric = prometheus::IntGauge::new("test_resize_reserved_bytes", "test").unwrap();
+        let limiter = MemoryLimiter::new(100, Some(metric.clone()));
+        let mut guard = limiter.acquire(20).unwrap();
+        guard.try_resize_to(60).unwrap();
+        assert_eq!(guard.request, 60);
+        assert_eq!(limiter.used(), 60);
+        assert_eq!(metric.get(), 60);
+
+        let other = limiter.acquire(40).unwrap();
+        assert_eq!(guard.try_resize_to(61), Err(1));
+        assert_eq!(guard.request, 60);
+        assert_eq!(limiter.used(), 100);
+        assert_eq!(metric.get(), 100);
+        drop(other);
+        guard.try_resize_to(100).unwrap();
+        assert_eq!(limiter.used(), 100);
+        assert_eq!(metric.get(), 100);
+
+        guard.try_resize_to(40).unwrap();
+        assert_eq!(guard.request, 40);
+        assert_eq!(limiter.used(), 40);
+        assert_eq!(metric.get(), 40);
+        let available = limiter.acquire(60).unwrap();
+        drop(available);
+        guard.try_resize_to(0).unwrap();
+        assert_eq!(guard.request, 0);
+        assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
+
+        guard.try_resize_to(20).unwrap();
+        drop(guard);
+        assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_resize_can_shrink_and_retain_charge_above_capacity() {
+        let metric = prometheus::IntGauge::new("test_resize_over_capacity_bytes", "test").unwrap();
+        let limiter = MemoryLimiter::new(100, Some(metric.clone()));
+        let mut guard = limiter.charge(160);
+        guard.try_resize_to(160).unwrap();
+        assert_eq!(limiter.used(), 160);
+        assert_eq!(metric.get(), 160);
+        guard.try_resize_to(120).unwrap();
+        assert_eq!(guard.request, 120);
+        assert_eq!(limiter.used(), 120);
+        assert_eq!(metric.get(), 120);
+        assert_eq!(guard.try_resize_to(121), Err(21));
+        assert_eq!(guard.request, 120);
+        assert_eq!(limiter.used(), 120);
+        assert_eq!(metric.get(), 120);
+        drop(guard);
+        assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
     }
 
     #[test]

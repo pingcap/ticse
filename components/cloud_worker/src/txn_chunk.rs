@@ -303,8 +303,7 @@ impl TxnChunkStream {
             .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_finish"))?;
         // Reuse already-held quota instead of releasing and reacquiring space
         // that finalization still needs.
-        memory.try_grow_to(finish_estimate, "memory_finish")?;
-        memory.shrink_to(finish_estimate);
+        memory.try_resize_to(finish_estimate, "memory_finish")?;
         let mut output = Vec::new();
         builder
             .finish(&mut output)
@@ -312,8 +311,7 @@ impl TxnChunkStream {
         drop(builder);
         // The heuristic may underestimate small chunks or index-heavy output.
         // Reconcile with actual output capacity before handing it to DFS.
-        memory.try_grow_to(output.capacity(), "memory_finish")?;
-        memory.shrink_to(output.capacity());
+        memory.try_resize_to(output.capacity(), "memory_finish")?;
         Ok(output)
     }
 
@@ -1165,7 +1163,7 @@ mod tests {
                     let available = limiter.capacity() - limiter.used();
                     drop(limiter.acquire(available).unwrap());
                     drop(output);
-                    memory.shrink_to(0);
+                    memory.try_resize_to(0, "memory_finish").unwrap();
                     assert_eq!(limiter.used(), 0);
                 }
             }

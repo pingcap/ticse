@@ -64,29 +64,27 @@ impl UploadMemoryReservation {
         total: usize,
         reason: &'static str,
     ) -> Result<(), Response<Body>> {
+        self.try_resize_to(total.max(self.metric.bytes), reason)
+    }
+
+    /// Resize the charge to exactly `total`, preserving it if growth fails.
+    /// Payload owners must drop before reducing their charge.
+    pub(crate) fn try_resize_to(
+        &mut self,
+        total: usize,
+        reason: &'static str,
+    ) -> Result<(), Response<Body>> {
         if total > i64::MAX as usize {
             return Err(Self::reject(self.endpoint, reason));
         }
-        if total <= self.metric.bytes {
-            return Ok(());
-        }
         self.guard
-            .try_grow_to(total as u64)
+            .try_resize_to(total as u64)
             .map_err(|_| Self::reject(self.endpoint, reason))?;
-        self.metric.gauge.add((total - self.metric.bytes) as i64);
+        self.metric
+            .gauge
+            .add(total as i64 - self.metric.bytes as i64);
         self.metric.bytes = total;
         Ok(())
-    }
-
-    /// Release excess quota after its payload owners have dropped.
-    pub(crate) fn shrink_to(&mut self, total: usize) {
-        if total >= self.metric.bytes {
-            return;
-        }
-        let released = self.metric.bytes - total;
-        drop(self.guard.split(released as u64));
-        self.metric.gauge.sub(released as i64);
-        self.metric.bytes = total;
     }
 
     pub(crate) fn reject(endpoint: &'static str, reason: &'static str) -> Response<Body> {
@@ -182,7 +180,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_upload_reservation_shrink_releases_quota_and_updates_attribution() {
+    fn test_upload_reservation_resize_updates_quota_and_attribution() {
         let limiter = MemoryLimiter::new(1024, None);
         let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
         // Isolate attribution assertions from concurrently running upload tests.
@@ -190,20 +188,28 @@ mod tests {
             prometheus::IntGauge::new("test_upload_reserved_bytes", "test").unwrap();
         let gauge = memory.metric.gauge.clone();
         memory.try_grow_to(1024, "memory_receive").unwrap();
-        memory.shrink_to(256);
+        memory.try_resize_to(256, "memory_finish").unwrap();
         assert_eq!(limiter.used(), 256);
         assert_eq!(gauge.get(), 256);
         let other = limiter.acquire(768).unwrap();
-        assert!(memory.try_grow_to(257, "memory_finish").is_err());
+        assert!(memory.try_resize_to(257, "memory_finish").is_err());
         assert_eq!(limiter.used(), 1024);
         assert_eq!(gauge.get(), 256);
-        memory.shrink_to(512);
+        memory.try_resize_to(256, "memory_finish").unwrap();
+        memory.try_grow_to(0, "memory_receive").unwrap();
         assert_eq!(gauge.get(), 256);
         drop(other);
-        memory.try_grow_to(512, "memory_finish").unwrap();
+        memory.try_resize_to(512, "memory_finish").unwrap();
         assert_eq!(limiter.used(), 512);
         assert_eq!(gauge.get(), 512);
-        memory.shrink_to(0);
+        assert!(
+            memory
+                .try_resize_to(i64::MAX as usize + 1, "memory_finish")
+                .is_err()
+        );
+        assert_eq!(limiter.used(), 512);
+        assert_eq!(gauge.get(), 512);
+        memory.try_resize_to(0, "memory_finish").unwrap();
         assert_eq!(limiter.used(), 0);
         assert_eq!(gauge.get(), 0);
         memory.try_grow_to(128, "memory_receive").unwrap();
