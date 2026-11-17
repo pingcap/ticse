@@ -81,6 +81,7 @@ pub struct IaFile {
 }
 
 /// Immutable file metadata shared by handles with different read policies.
+/// Its `File` implementation only exposes the metadata tail for parsing.
 pub struct IaFileInner {
     pub(crate) id: u64,
     pub(crate) size: u64,
@@ -107,6 +108,88 @@ impl IaFileInner {
         .offsets;
         debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
         Ok(())
+    }
+
+    fn unsupported_operation(&self, operation: &str) -> Error {
+        Error::IaMgr(format!(
+            "{} {operation} is unsupported on an IA metadata file",
+            self.id
+        ))
+    }
+}
+
+#[async_trait]
+impl File for IaFileInner {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn is_sync(&self) -> bool {
+        false
+    }
+
+    fn read(&self, off: u64, length: usize) -> Result<Bytes> {
+        if off < self.table_meta_off
+            || off
+                .checked_add(length as u64)
+                .is_none_or(|end| end > self.size)
+        {
+            let id = self.id;
+            error!("{} read table meta: out of range", id;
+                "off" => off, "length" => length, "meta_offset" => self.table_meta_off,
+                "file_size" => self.size);
+            return Err(Error::IaMgr(format!("{id} read table meta: out of range")));
+        }
+        self.table_meta_file.read(off - self.table_meta_off, length)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let data = self.read(offset, buf.len())?;
+        buf.copy_from_slice(&data);
+        Ok(())
+    }
+
+    fn mmap(&self) -> Result<MmapData> {
+        Err(self.unsupported_operation("mmap"))
+    }
+
+    fn mmap2(&self) -> Result<Bytes> {
+        Err(self.unsupported_operation("mmap2"))
+    }
+
+    async fn mmap_async(&self) -> Result<MmapData> {
+        Err(self.unsupported_operation("mmap_async"))
+    }
+
+    async fn mmap_range(&self, _offset: u64, _length: usize) -> Result<(Bytes, FileMmapGuard)> {
+        Err(self.unsupported_operation("mmap_range"))
+    }
+
+    fn get_remote_segments(
+        &self,
+        _ranges: &[(u64, u64)],
+    ) -> Result<(Vec<FileSegmentIdent>, usize)> {
+        Err(self.unsupported_operation("get_remote_segments"))
+    }
+
+    fn get_segment_ident(&self, _offset: u64) -> Result<FileSegmentIdent> {
+        Err(self.unsupported_operation("get_segment_ident"))
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Ia
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+
+    fn mem_size(&self) -> u64 {
+        IaFileInner::mem_size(self)
     }
 }
 
@@ -144,18 +227,6 @@ impl IaFile {
     /// Returns the shared metadata independently of this handle's read policy.
     pub(crate) fn inner(&self) -> &Arc<IaFileInner> {
         &self.inner
-    }
-
-    /// Initializes segment boundaries before the file metadata is shared.
-    fn set_segment_offsets(&mut self, segment_offsets: Vec<u64>) -> Result<()> {
-        let id = self.id;
-        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
-            Error::IaMgr(format!(
-                "{id} set segment offsets: file metadata is already shared"
-            ))
-        })?;
-        inner.segment_offsets = segment_offsets;
-        Ok(())
     }
 
     pub fn open(
@@ -293,37 +364,31 @@ impl IaFile {
             table_meta_file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?;
         let table_offsets = TableOffsets::parse(&table_offsets_data, footer.number_tables);
         let table_meta_off = table_offsets.index_offset() as u64;
-        let segment_size = mgr.segment_size();
-        let mut f = Self {
-            inner: Arc::new(IaFileInner {
-                id,
-                size: table_meta_off + meta_size,
-                ftype: FileType::Columnar,
-                table_meta_off,
-                segment_offsets: vec![],
-                table_meta_file: table_meta_file.clone(),
-                mgr,
-            }),
-            from_ia_region,
+        let mut inner = IaFileInner {
+            id,
+            size: table_meta_off + meta_size,
+            ftype: FileType::Columnar,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file,
+            mgr,
         };
 
-        // Generate segment offsets.
-        {
-            let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
-            for i in 0..footer.number_tables {
-                let (idx_start, idx_end) = table_offsets.get_index_range(i as usize);
-                let table_index_data = f.read_table_meta(
-                    table_meta_off + idx_start as u64,
-                    (idx_end - idx_start) as usize,
-                )?;
-                let table_meta =
-                    TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data);
-                builder.push_from_columnar_table_meta(&table_meta);
-                builder.push_boundary(table_meta_off + idx_start as u64);
-            }
-            f.set_segment_offsets(builder.finish().offsets)?;
+        let mut builder = SegmentOffsetsBuilder::new(inner.mgr.segment_size() as u64);
+        for i in 0..footer.number_tables {
+            let (idx_start, idx_end) = table_offsets.get_index_range(i as usize);
+            let table_index_data = inner.read_table_meta(
+                table_meta_off + idx_start as u64,
+                (idx_end - idx_start) as usize,
+            )?;
+            let table_meta =
+                TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data);
+            builder.push_from_columnar_table_meta(&table_meta);
+            builder.push_boundary(table_meta_off + idx_start as u64);
         }
+        inner.segment_offsets = builder.finish().offsets;
 
+        let f = Self::from_inner(Arc::new(inner), from_ia_region);
         debug!("{} ia open for columnar: {:?}", id, f);
         Ok(f)
     }
@@ -399,30 +464,24 @@ impl IaFile {
         let meta_size = table_meta_file.size();
         let total_file_size = table_meta_off + meta_size;
 
-        let mut f = Self {
-            inner: Arc::new(IaFileInner {
-                id,
-                size: total_file_size,
-                ftype: FileType::FtsPackedFile,
-                table_meta_off,
-                segment_offsets: vec![],
-                table_meta_file: table_meta_file.clone(),
-                mgr,
-            }),
-            from_ia_region,
+        let mut inner = IaFileInner {
+            id,
+            size: total_file_size,
+            ftype: FileType::FtsPackedFile,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file,
+            mgr,
         };
+        inner.segment_offsets =
+            PackedFile::generate_ia_segment_boundaries(&inner, inner.mgr.segment_size() as u64)
+                .map_err(|e| {
+                    Error::IaMgr(format!(
+                        "{id} failed to generate ia segment boundaries: {e}"
+                    ))
+                })?;
 
-        // A correct table_meta_off must be set before feed into PackedFile, otherwise
-        // PackedFile cannot read the meta from the offset correctly.
-
-        let segments = PackedFile::generate_ia_segment_boundaries(&f, f.mgr.segment_size() as u64)
-            .map_err(|e| {
-                Error::IaMgr(format!(
-                    "{} failed to generate ia segment boundaries: {}",
-                    id, e
-                ))
-            })?;
-        f.set_segment_offsets(segments)?;
+        let f = Self::from_inner(Arc::new(inner), from_ia_region);
 
         debug!("{} ia open for fts packed: {:?}", id, f);
         Ok(f)
@@ -445,32 +504,24 @@ impl IaFile {
         let meta_size = table_meta_file.size();
         let total_file_size = table_meta_off + meta_size;
 
-        let mut f = Self {
-            inner: Arc::new(IaFileInner {
-                id,
-                size: total_file_size,
-                ftype: FileType::FtsDedicatedFile,
-                table_meta_off,
-                segment_offsets: vec![],
-                table_meta_file: table_meta_file.clone(),
-                mgr,
-            }),
-            from_ia_region,
+        let mut inner = IaFileInner {
+            id,
+            size: total_file_size,
+            ftype: FileType::FtsDedicatedFile,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file,
+            mgr,
         };
-
-        // A correct table_meta_off must be set before feed into DedicatedFile,
-        // otherwise DedicatedFile cannot read the meta from the offset
-        // correctly.
-
-        let segments =
-            DedicatedFile::generate_ia_segment_boundaries(&f, f.mgr.segment_size() as u64)
+        inner.segment_offsets =
+            DedicatedFile::generate_ia_segment_boundaries(&inner, inner.mgr.segment_size() as u64)
                 .map_err(|e| {
                     Error::IaMgr(format!(
-                        "{} failed to generate ia segment boundaries: {}",
-                        id, e
+                        "{id} failed to generate ia segment boundaries: {e}"
                     ))
                 })?;
-        f.set_segment_offsets(segments)?;
+
+        let f = Self::from_inner(Arc::new(inner), from_ia_region);
 
         debug!("{} ia open for fts dedicated: {:?}", id, f);
         Ok(f)
@@ -749,15 +800,7 @@ impl File for IaFile {
     }
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
-        if off < self.table_meta_off || off + length as u64 > self.size {
-            error!("{} read table meta: out of range", self.id;
-                "off" => off, "length" => length, "file" => ?self);
-            return Err(Error::IaMgr(format!(
-                "{} read table meta: out of range",
-                self.id
-            )));
-        }
-        self.table_meta_file.read(off - self.table_meta_off, length)
+        self.inner.read_table_meta(off, length)
     }
 
     async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
@@ -1221,55 +1264,6 @@ mod tests {
         },
         sstable::{SsTable, test_util::new_table_builder_for_test},
     };
-
-    #[test]
-    fn test_set_segment_offsets_rejects_shared_metadata() {
-        use crate::{
-            dfs::InMemFs,
-            ia::util::{IaCapacity, IaManagerOptionsBuilder},
-        };
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let options = IaManagerOptionsBuilder::default()
-            .capacity(IaCapacity::MemoryCap(1024.into()))
-            .segment_size(64)
-            .build()
-            .unwrap();
-        let mgr = IaManager::new(
-            options,
-            Arc::new(InMemFs::new()),
-            None,
-            runtime.handle().clone().into(),
-        )
-        .unwrap();
-        let mut file = IaFile::from_inner(
-            Arc::new(IaFileInner {
-                id: 1,
-                size: 4,
-                ftype: FileType::Sst,
-                table_meta_off: 4,
-                segment_offsets: vec![0, 4],
-                table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
-                mgr,
-            }),
-            true,
-        );
-
-        file.set_segment_offsets(vec![0, 2, 4]).unwrap();
-        let shared = file.clone();
-        let result = file.set_segment_offsets(vec![0, 1, 4]);
-        assert!(matches!(result, Err(Error::IaMgr(_))));
-        assert_eq!(file.segment_offsets, vec![0, 2, 4]);
-        assert_eq!(shared.segment_offsets, vec![0, 2, 4]);
-
-        drop(shared);
-        file.set_segment_offsets(vec![0, 1, 4]).unwrap();
-        assert_eq!(file.segment_offsets, vec![0, 1, 4]);
-    }
 
     #[test]
     fn test_sst_segment_offsets_cover_both_regions() {
