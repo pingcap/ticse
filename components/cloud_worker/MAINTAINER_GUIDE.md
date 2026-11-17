@@ -914,11 +914,10 @@ Reasoning:
   actual encoded section lengths and u32 file offsets during finalization.
   A format error aborts the upload without publishing a file. These limits are
   independent of memory admission.
-- Reception charges the current transport fragment and planned receive capacity
-  before copying, including old/new allocation overlap when growing. The
-  contiguous body buffer grows geometrically to avoid repeated reallocations for
-  small HTTP fragments. Declared lengths check framing, never authorize
-  preallocation.
+- Reception charges only planned receive capacity before copying, excluding the
+  short-lived transport fragment and transient old/new allocation overlap when
+  growing. The contiguous body buffer requests only the capacity needed for
+  received bytes. Declared lengths check framing, never authorize preallocation.
 - After checksum validation, one shared memory admission charges
   `body capacity + ceil(factor * body length)` before creating the builder. The
   startup-only `txn-chunk-builder-memory-estimate-factor` defaults to `4.0` and

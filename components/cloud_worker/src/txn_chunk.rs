@@ -436,28 +436,23 @@ where
     Ok(buffer)
 }
 
-/// Charge the fragment and receive storage before copying, including old/new
-/// allocation overlap on growth. Grow geometrically for small HTTP fragments.
+/// Charge the planned receive capacity before copying.
 fn reserve_receive_storage(
     buffer: &mut Vec<u8>,
     fragment_len: usize,
     memory: &mut UploadMemoryReservation,
 ) -> std::result::Result<(), Response<Body>> {
     let receive_error = || UploadMemoryReservation::reject("txn_chunk", "memory_receive");
-    let required_len = buffer
-        .len()
-        .checked_add(fragment_len)
-        .ok_or_else(receive_error)?;
+    let required_len = checked_sum(&[buffer.len(), fragment_len]).ok_or_else(receive_error)?;
     let growing = required_len > buffer.capacity();
     let planned_capacity = if growing {
-        required_len.max(buffer.capacity().saturating_mul(2))
+        required_len
     } else {
         buffer.capacity()
     };
-    let old_capacity = if growing { buffer.capacity() } else { 0 };
-    let required_memory =
-        checked_sum(&[old_capacity, planned_capacity, fragment_len]).ok_or_else(receive_error)?;
-    memory.try_grow_to(required_memory, "memory_receive")?;
+    // Exclude the short-lived transport fragment and any transient
+    // reallocation overlap from the charge.
+    memory.try_grow_to(planned_capacity, "memory_receive")?;
     if growing {
         buffer
             .try_reserve_exact(planned_capacity - buffer.len())

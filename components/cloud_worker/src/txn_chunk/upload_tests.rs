@@ -119,7 +119,7 @@ fn test_txn_memory_rejection_stops_polling_and_never_publishes() {
 
     let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
     dfs.get_runtime().block_on(async {
-        for (budget, expected_polls) in [(100, 1), (300, 2)] {
+        for (budget, expected_polls) in [(100, 1), (300, 3)] {
             let polls = Arc::new(AtomicUsize::new(0));
             let count = polls.clone();
             let data = bytes::Bytes::from(request_data(1));
@@ -347,25 +347,24 @@ async fn test_txn_receive_buffers_the_whole_body_without_builder_reservation() {
             .map(|byte| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![*byte])))
             .collect::<Vec<_>>(),
     ));
-    let limiter = tikv_util::memory::MemoryLimiter::new(65536, None);
+    let limiter = tikv_util::memory::MemoryLimiter::new(data.len() as u64, None);
     let mut memory = crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
     let buffer = super::receive_body(body, &mut memory).await.unwrap();
     assert_eq!(buffer, data);
-    assert!(limiter.used() >= buffer.capacity() as u64);
-    assert!(limiter.used() < (data.len() * 4) as u64);
+    assert_eq!(limiter.used(), data.len() as u64);
     drop(buffer);
     drop(memory);
     assert_eq!(limiter.used(), 0);
 }
 
 #[test]
-fn test_txn_receive_admits_fragment_and_allocation_overlap_before_growth() {
+fn test_txn_receive_admits_only_exact_capacity_before_growth() {
     for grow_buffer in [false, true] {
         let mut buffer = vec![0; 32];
         buffer.truncate(31);
         let fragment_len = if grow_buffer { 2 } else { 1 };
-        let expected_capacity = if grow_buffer { 64 } else { 32 };
-        let expected_charge = expected_capacity + fragment_len + if grow_buffer { 32 } else { 0 };
+        let expected_capacity = if grow_buffer { 33 } else { 32 };
+        let expected_charge = expected_capacity;
         // A rejected reservation must not grow the receive allocation.
         let limiter = tikv_util::memory::MemoryLimiter::new((expected_charge - 1) as u64, None);
         let mut memory =
@@ -495,7 +494,7 @@ fn test_txn_receive_reservation_includes_capacity_and_retains_high_water() {
     let limiter = tikv_util::memory::MemoryLimiter::new(1024, None);
     let mut memory = crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
     // Existing capacity includes any excess returned by an earlier allocation.
-    let expected_charge = 32 + buffer.capacity();
+    let expected_charge = buffer.capacity();
     super::reserve_receive_storage(&mut buffer, 32, &mut memory).unwrap();
     assert_eq!(limiter.used() as usize, expected_charge);
     assert_eq!(buffer.len(), 8);
@@ -509,7 +508,7 @@ fn test_txn_receive_reservation_includes_capacity_and_retains_high_water() {
 }
 
 #[test]
-fn test_txn_receive_length_overflow_rejects_before_allocation() {
+fn test_txn_receive_size_overflow_rejects_before_allocation() {
     for fragment_len in [usize::MAX, usize::MAX - 8, usize::MAX / 2] {
         let mut buffer = vec![0; 8];
         let capacity = buffer.capacity();
@@ -842,9 +841,9 @@ fn test_txn_invalid_fields_and_non_increasing_keys_are_rejected_only_after_eof()
                     );
                     tokio::pin!(create);
                     assert!(futures::poll!(&mut create).is_pending());
-                    // Reception holds only the body and current transport fragment,
-                    // not the builder estimate.
-                    assert_eq!(limiter.used(), (data.len() * 2) as u64);
+                    // Reception charges only the body, not the transport fragment
+                    // or builder estimate.
+                    assert_eq!(limiter.used(), data.len() as u64);
                 }
                 let response = upload_txn_chunk(
                     155,
@@ -1098,7 +1097,7 @@ fn test_txn_upload_build_memory_rejection_never_publishes_and_budget_recovers() 
             let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
             let mut memory =
                 crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
-            // The current fragment and receive allocation alone would fit,
+            // The receive allocation alone would fit,
             // but the whole body's builder/finalization estimate does not.
             let response = upload_txn_chunk(
                 155,
