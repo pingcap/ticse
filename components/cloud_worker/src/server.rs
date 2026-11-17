@@ -96,12 +96,16 @@ use crate::{
     remote_cop_batch::handle_remote_coprocessor_batch,
     txn_chunk,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::{Permit, WorkerLimiter},
+    worker_limiter::{Permit, WorkerLifecycle, WorkerLimiter},
     write_sst,
     write_sst::WriteSstManager,
 };
 
 pub(crate) struct Context {
+    pub lifecycle: WorkerLifecycle,
+    /// Close HTTP only after execution drains; until then it must still reject
+    /// requests on direct URLs and reused connections.
+    pub http_shutdown: CancellationToken,
     pub config: Config,
     pub cluster_id: u64,
     pub block_size: usize,
@@ -215,6 +219,7 @@ where
     I::Error: Into<Box<dyn StdError + Send + Sync>>,
     I::Conn: HttpServerConnection + AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let shutdown = ctx.http_shutdown.clone();
     let server = builder.serve(make_service_fn(move |conn: &C| {
         let peer_identity = conn.peer_identity();
         let ctx = ctx.clone();
@@ -233,7 +238,15 @@ where
                         return http_response!(StatusCode::FORBIDDEN, "certificate role error");
                     }
                     match path.as_ref() {
-                        "/healthz" => http_response!(hyper::StatusCode::OK, "ok"),
+                        "/healthz" if ctx.lifecycle.is_accepting() => {
+                            http_response!(StatusCode::OK, "ok")
+                        }
+                        "/healthz" => http_response!(StatusCode::SERVICE_UNAVAILABLE, "draining"),
+                        "/compact" | "/coprocessor" | "/coprocessor/batch"
+                            if !ctx.lifecycle.is_accepting() =>
+                        {
+                            http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
+                        }
                         "/compact" => handle_compaction(ctx, req).await,
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
@@ -279,7 +292,9 @@ where
             }))
         }
     }));
-    Box::new(server)
+    Box::new(server.with_graceful_shutdown(Box::pin(async move {
+        shutdown.cancelled().await;
+    })))
 }
 
 fn is_authorized(
@@ -297,15 +312,18 @@ fn is_authorized(
 /// Runs an HTTP handler on the worker runtime, preserving handler results and
 /// returning HTTP 500 on join failure. Dropping this waiter detaches the task
 /// without aborting it or releasing its owned resources.
-async fn spawn_and_await<F>(
-    thread_pool: tokio::runtime::Handle,
-    f: F,
-) -> hyper::Result<hyper::Response<Body>>
+async fn spawn_and_await<F>(ctx: Arc<Context>, f: F) -> hyper::Result<hyper::Response<Body>>
 where
     F: Future<Output = hyper::Result<hyper::Response<Body>>> + Send + 'static,
 {
-    thread_pool
-        .spawn(tikv_util::init_task_local(f))
+    let Some(work) = ctx.lifecycle.try_admit() else {
+        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+    };
+    ctx.thread_pool
+        .spawn(tikv_util::init_task_local(async move {
+            let _work = work;
+            f.await
+        }))
         .await
         .unwrap_or_else(|err| {
             error!("worker task failed"; "err" => %err);
@@ -335,7 +353,7 @@ async fn handle_compaction(
         Ok(Some(permit)) => {
             // Detaching the HTTP waiter must not release admission while preparation
             // or execution (including DFS retries) is still running.
-            spawn_and_await(ctx.thread_pool.clone(), async move {
+            spawn_and_await(ctx.clone(), async move {
                 let _permit = permit;
                 handle_compaction_internal(ctx, comp_req).await
             })
@@ -371,6 +389,7 @@ async fn handle_compaction_internal(
 
     let handle_start = Instant::now_coarse();
     let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
+    fail::fail_point!("worker_compaction_before_execute");
     let resp = execute_remote_compaction(ctx, comp_req, allocator).await;
 
     if resp.is_ok() && resp.as_ref().unwrap().status().is_success() {
@@ -845,7 +864,7 @@ async fn handle_coprocessor(
     // The fair pool retains their owners until preparation drains. Queued
     // requests and the subsequent prefetch/scan stages can be cancelled.
     spawn_and_await(
-        ctx.thread_pool.clone(),
+        ctx.clone(),
         handle_remote_coprocessor(ctx, parts, body, cancellation),
     )
     .await
@@ -859,7 +878,7 @@ async fn handle_load_data(
     let (parts, body) = req.into_parts();
     let body = hyper::body::to_bytes(body).await?;
     spawn_and_await(
-        ctx.thread_pool.clone(),
+        ctx.clone(),
         load_data::handle_load_data(load_data_manager, parts, body),
     )
     .await
@@ -872,7 +891,7 @@ async fn handle_restore_keyspace(
     let br_manager = ctx.br_manager.clone();
     let (parts, _) = req.into_parts();
     spawn_and_await(
-        ctx.thread_pool.clone(),
+        ctx.clone(),
         native_br::handle_restore_keyspace(br_manager, parts),
     )
     .await
@@ -885,22 +904,14 @@ async fn handle_txn_chunk(
     defer! {{
         fail::fail_point!("worker_txn_chunk_http_waiter_dropped");
     }}
-    spawn_and_await(
-        ctx.thread_pool.clone(),
-        txn_chunk::handle_txn_chunk(ctx, req),
-    )
-    .await
+    spawn_and_await(ctx.clone(), txn_chunk::handle_txn_chunk(ctx, req)).await
 }
 
 async fn handle_write_sst(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    spawn_and_await(
-        ctx.thread_pool.clone(),
-        write_sst::handle_write_sst(ctx, req),
-    )
-    .await
+    spawn_and_await(ctx.clone(), write_sst::handle_write_sst(ctx, req)).await
 }
 
 // Debug API to sleep for 5 seconds
@@ -915,7 +926,7 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
 #[cfg(debug_assertions)]
 async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
     let load_data_manager = ctx.load_manager.clone();
-    spawn_and_await(ctx.thread_pool.clone(), async move {
+    spawn_and_await(ctx.clone(), async move {
         info!("sleep for 5 seconds on load-data worker runtime");
         tokio::time::sleep(Duration::from_secs(5)).await;
         drop(load_data_manager);

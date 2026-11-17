@@ -35,7 +35,7 @@ use tikv::coprocessor::{
 };
 use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
 use tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, get_tls_tracker_token,
     set_tls_tracker_token,
 };
 
@@ -163,6 +163,17 @@ impl Tikv for CopService {
         let request_type = remote_cop_request_type(&req);
         REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(req.get_ranges().len() as f64);
         let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
+        let Some(work) = self.ctx.lifecycle.try_admit() else {
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+            ctx.spawn(
+                sink.fail(RpcStatus::with_message(
+                    RpcStatusCode::UNAVAILABLE,
+                    "worker is draining".to_string(),
+                ))
+                .unwrap_or_else(|e| warn!("failed to send rpc status"; "err" => ?e)),
+            );
+            return;
+        };
         if self.ctx.config.black_list.rejects_request(&req) {
             warn!("request rejected by blacklist"; "tag" => &tag);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
@@ -179,23 +190,7 @@ impl Tikv for CopService {
             return;
         }
         let store_id = req.get_context().get_peer().get_store_id();
-        let client_res = self.get_client(store_id);
-        if let Err(err) = client_res {
-            warn!("get client failed"; "err" => ?err);
-            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
-            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
-            ctx.spawn(
-                sink.fail(RpcStatus::with_message(
-                    RpcStatusCode::INTERNAL,
-                    err.to_string(),
-                ))
-                .unwrap_or_else(|e| {
-                    warn!("failed to send rpc status"; "err" => ?e);
-                }),
-            );
-            return;
-        }
-        let client = client_res.unwrap();
+        let mut service = self.clone();
         let mut delegate_req = DelegateRequest::new();
         let key_ranges = req.get_ranges().to_vec();
         delegate_req.set_context(req.get_context().clone());
@@ -207,6 +202,14 @@ impl Tikv for CopService {
         let peer = Some(ctx.peer());
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
         let future = async move {
+            // Cache misses can synchronously consult PD. That lookup must not
+            // occupy the completion queue needed to reject later requests.
+            let client = service.get_client(store_id).map_err(|err| {
+                warn!("get client failed"; "err" => ?err);
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+                tikv::coprocessor::Error::Other(err.to_string())
+            })?;
             let delegate_start = Instant::now_coarse();
             let delegate_receiver =
                 client
@@ -251,13 +254,16 @@ impl Tikv for CopService {
                 RequestType::Unknown,
                 req.start_ts,
             )));
-            set_tls_tracker_token(tracker);
             defer! {{
-                clear_tls_tracker_token();
                 GLOBAL_TRACKERS.remove(tracker);
             }};
             let process_start = Instant::now_coarse();
-            let result = TrackedFuture::new(async move {
+            // Capture request TLS only while constructing the tracked future;
+            // Tokio may resume it on a different worker after an async wait.
+            let previous_tracker = get_tls_tracker_token();
+            set_tls_tracker_token(tracker);
+            let execution = TrackedFuture::new(async move {
+                fail::fail_point!("worker_grpc_cop_before_execute");
                 parse_request_and_handle_remote_cop(
                     req,
                     peer,
@@ -266,8 +272,9 @@ impl Tikv for CopService {
                     snapshot,
                 )
                 .await
-            })
-            .await;
+            });
+            set_tls_tracker_token(previous_tracker);
+            let result = execution.await;
             drop(mem_limiter_guard);
 
             match &result {
@@ -334,7 +341,15 @@ impl Tikv for CopService {
         })
         .in_resource_metering_tag(resource_tag)
         .map(|_| ());
-        ctx.spawn(task);
+        // Keep gRPC completion queues responsive to closure and requests on
+        // reused channels while accepted execution runs (or waits on IO).
+        self.ctx
+            .thread_pool
+            .spawn(tikv_util::init_task_local(async move {
+                // Include the final metering poll's cleanup in execution drain.
+                let _work = work;
+                task.await;
+            }));
     }
 }
 

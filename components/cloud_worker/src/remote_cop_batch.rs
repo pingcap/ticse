@@ -35,7 +35,7 @@ use crate::{
         Context, DEFAULT_COP_TIMEOUT, get_cop_req_tag, get_dfs_remote_cache_addr,
         is_strict_file_memory_quota_err, make_coprocessor_response, memory_pressure_response,
     },
-    worker_limiter::Permit,
+    worker_limiter::{AcceptedWork, Permit},
 };
 
 /// One batch request body and the worker memory-limiter charge that covers
@@ -153,6 +153,9 @@ pub(crate) async fn handle_remote_coprocessor_batch(
         bytes: hyper::body::to_bytes(body).await?,
         _guard: guard,
     };
+    let Some(work) = ctx.lifecycle.try_admit() else {
+        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+    };
 
     // A plain JoinHandle detaches when this HTTP future is dropped. JoinSet
     // instead aborts the coordinator, which owns all item tasks.
@@ -162,6 +165,7 @@ pub(crate) async fn handle_remote_coprocessor_batch(
             Arc::clone(&ctx),
             parts,
             body,
+            work,
         )),
         &ctx.thread_pool,
     );
@@ -466,17 +470,22 @@ async fn execute_remote_coprocessor_batch_item(
     REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(request.get_ranges().len() as f64);
     // The batch executor aborts this item at the batch deadline, so the
     // permit wait needs no timer of its own.
-    let permit = ctx
-        .coprocessor_limiter
-        .acquire_permit(keyspace_id)
-        .await
-        .ok_or_else(|| {
-            BatchHttpError::new(
+    let permit = match ctx.coprocessor_limiter.acquire_permit(keyspace_id).await {
+        Some(permit) => permit,
+        None if !ctx.lifecycle.is_accepting() => {
+            // Closing one item's wait must not turn normal termination into an
+            // infrastructure failure that aborts the batch's accepted items.
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
+            return Ok(Err(tikv::coprocessor::Error::MaxPendingTasksExceeded));
+        }
+        None => {
+            return Err(BatchHttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "coprocessor request wait queue is full",
             )
-            .with_reason(RemoteCopFailureType::queue_full)
-        })?;
+            .with_reason(RemoteCopFailureType::queue_full));
+        }
+    };
     // Recheck after the permit wait, as the unary route does, and fail only
     // this item, like a snapshot that the memory limiter rejects.
     if ctx.memory_pressure() {
@@ -542,6 +551,7 @@ async fn execute_remote_coprocessor_batch_item(
     };
     let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
     let process_start = Instant::now_coarse();
+    fail::fail_point!("worker_cop_batch_before_execute");
     let output = parse_request_and_handle_remote_cop_for_batch(
         request,
         None,
@@ -587,6 +597,7 @@ fn make_remote_coprocessor_batch_item_future(
     deadline: Deadline,
     item_tracker: Arc<BatchTrackerGuard>,
     resource_tag: resource_metering::ResourceMeteringTag,
+    work: Arc<AcceptedWork>,
 ) -> impl Future<Output = Result<RemoteBatchItemOutput, BatchHttpError>> + Send + 'static {
     // `TrackedFuture::new` captures the thread-local token and reinstalls it
     // on every poll, so the token is set only around the construction; the
@@ -599,7 +610,10 @@ fn make_remote_coprocessor_batch_item_future(
     })
     .in_resource_metering_tag(resource_tag);
     clear_tls_tracker_token();
-    future
+    async move {
+        let _work = work;
+        future.await
+    }
 }
 
 fn remote_batch_response_data_bytes(response: &kvproto::coprocessor::Response) -> u64 {
@@ -615,7 +629,11 @@ async fn try_execute_remote_coprocessor_batch(
     ctx: Arc<Context>,
     parts: Parts,
     body: BoundedCoprocessorBatchBody,
+    work: AcceptedWork,
 ) -> Result<hyper::Response<hyper::Body>, BatchHttpError> {
+    // The coordinator owns merge/encoding after every item's slot is released.
+    // Items also retain ownership until cancellation has actually dropped them.
+    let work = Arc::new(work);
     let body = Arc::new(body);
     let decoded = decode_remote_analyze_batch(&body.bytes)
         .map_err(|error| BatchHttpError::new(StatusCode::BAD_REQUEST, format!("{error:?}")))?;
@@ -661,6 +679,7 @@ async fn try_execute_remote_coprocessor_batch(
         deadline,
         Arc::clone(&top_tracker),
         ctx.resource_tag_factory.new_tag(&top_context),
+        work.clone(),
     ));
     for (task_id, item) in prepared.children {
         let item_tracker = Arc::new(BatchTrackerGuard::new(&item.request, Some(task_id)));
@@ -673,6 +692,7 @@ async fn try_execute_remote_coprocessor_batch(
             deadline,
             item_tracker,
             resource_tag,
+            work.clone(),
         ));
     }
     // Items own their `Arc`s; dropping the coordinator's here lets the body
@@ -717,6 +737,7 @@ async fn try_execute_remote_coprocessor_batch(
     set_tls_tracker_token(top_tracker.token());
     let finalize = TrackedFuture::new(async move {
         let _top_tracker = top_tracker;
+        fail::fail_point!("worker_cop_batch_before_finalize");
         let response = finalize_remote_cop_batch(top, children).await;
         let response_bytes = remote_batch_response_data_bytes(&response);
         let response = make_coprocessor_response(&response, &memory_limiter).map_err(|error| {

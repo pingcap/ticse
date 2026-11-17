@@ -140,10 +140,19 @@ Design rationale:
   or to keep background loops simple.
 
 Shutdown behavior:
-- A oneshot is used to break the hyper loop.
-- `RunningController` stops background loops.
-- Replication worker is stopped and joined.
-- Shutdown can be forced in tests (random). 
+- Normal termination irreversibly closes common admission before stopping
+  services: `Accepting -> Draining -> Stopped`. `/healthz` then returns 503,
+  permit waiters wake and reject, and compactor registration stops.
+- Drain counts execution ownership, not connections or semaphore occupancy:
+  detached preparation/compaction and batch item cancellation retain their
+  guards; the batch coordinator retains a separate guard through merge/encode.
+  HTTP keep-alive and gRPC delegate requests cannot bypass closure.
+- Keep transports, fair-executor owner, IO runtimes, memory owners and resource
+  metering alive until accepted work drains, then gracefully finish HTTP
+  responses before stopping services. Dropping the fair owner earlier cancels
+  accepted requests. Drain has no timeout; forced termination needs recovery.
+- `RunningController` stops background loops; replication worker is stopped and
+  joined. The test-only force path may interrupt work instead of draining.
 
 --------------------------------------------------------------------------
 ## Configuration Model (Conceptual)
@@ -366,7 +375,10 @@ discard results whose scans are finished; HTTP cancellation still stops it. It
 encodes the outer response under the top request's tracker and resource tag, so
 attribution covers the batch end to end. An infrastructure failure rejects the
 whole batch without starting later serial items; ordinary per-item coprocessor
-errors remain finalizer inputs. Memory pressure is an item
+errors remain finalizer inputs.
+Closing a permit wait also returns an item-level retryable busy response rather
+than aborting accepted siblings during normal shutdown.
+Memory pressure is an item
 outcome, not an infrastructure failure: RSS high water after the permit wait,
 a snapshot that the memory limiter rejects, or a strict file-memory-quota wait
 timeout answers that item as
@@ -448,8 +460,10 @@ OFF retains its existing stage-specific timeout responses and starts tracker
 accounting after snapshot construction. ON includes caller-polled snapshot work
 in request accounting.
 
-The service owner closes admission, cancels and drains tasks, stops the periodic
-maintenance thread, and joins YATP before Tokio and resource metering shut down.
+Normal worker shutdown drains common execution ownership before dropping the
+service owner. Its destructor closes pool admission, cancels any remaining tasks
+(including on forced shutdown), stops maintenance, and joins YATP before Tokio
+and resource metering shut down.
 Idle maintenance uses the existing shared queue/metric cleanup intervals without
 TiKV's automatic scaling manager. Request handles cannot submit after owner
 shutdown. Snapshot draining has no hard time bound: neither per-chunk S3 timeouts
@@ -602,6 +616,11 @@ which then proxies a request back to a CSE node.
 6. Worker constructs snapshot using those deltas.
 7. Worker executes coprocessor locally.
 8. Worker returns gRPC response.
+
+Delegate execution and response bookkeeping run on the worker Tokio runtime,
+not a gRPC completion-queue thread. A common lifecycle guard spans both, so
+reused channels can receive `UNAVAILABLE` after closure while accepted work
+drains.
 
 ### Why this path exists
 
