@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn test_resolution_rejects_missing_startup_config_file_even_after_persistence() {
-        let (mut config, dir) = TikvConfig::with_tmp().unwrap();
+        let (mut config, _dir) = TikvConfig::with_tmp().unwrap();
         config.cfg_path.clear();
         let context = ReloadContext::new(&config, CommandLineOverrides::default());
         assert_eq!(
@@ -258,7 +258,8 @@ mod tests {
 
         normalize_and_validate_config(&mut config).unwrap();
         tikv::config::persist_config(&config).unwrap();
-        let persisted_path = dir.path().join(tikv::config::LAST_CONFIG_FILE);
+        let persisted_path =
+            Path::new(&config.storage.data_dir).join(tikv::config::LAST_CONFIG_FILE);
         assert_eq!(Path::new(&config.cfg_path), persisted_path);
         let persisted = std::fs::read_to_string(&persisted_path).unwrap();
 
