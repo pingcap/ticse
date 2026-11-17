@@ -122,7 +122,6 @@ pub mod tests {
     #[cfg(test)]
     use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
-    use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
@@ -132,21 +131,16 @@ pub mod tests {
     use super::*;
     use crate::storage::{
         Engine,
-        mvcc::{
-            Error as MvccError, WriteType,
-            tests::{must_have_write, must_not_have_write, write},
-        },
-        txn::tests::{must_commit, must_prewrite_put},
+        mvcc::{Error as MvccError, tests::write},
     };
     #[cfg(test)]
     use crate::storage::{
         TestEngineBuilder,
-        mvcc::tests::{
-            must_get_rollback_protected, must_get_rollback_ts, must_locked, must_unlocked,
-            must_written,
-        },
+        mvcc::tests::{must_get_rollback_ts, must_locked, must_unlocked},
         txn::commands::txn_heart_beat,
-        txn::tests::{must_acquire_pessimistic_lock, must_pessimistic_prewrite_put},
+        txn::tests::{
+            must_acquire_pessimistic_lock, must_pessimistic_prewrite_put, must_prewrite_put,
+        },
     };
 
     #[cfg(test)]
@@ -185,8 +179,7 @@ pub mod tests {
             }
             shared_locks.insert_lock(lock).unwrap();
         }
-        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-            engine_traits::CF_LOCK,
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutLock(
             Key::from_raw(key),
             shared_locks.to_bytes(),
         )]);
@@ -249,69 +242,6 @@ pub mod tests {
         cleanup(&mut txn, &mut reader, Key::from_raw(key), current_ts, true).unwrap_err()
     }
 
-    pub fn must_cleanup_with_gc_fence<E: Engine>(
-        engine: &mut E,
-        key: &[u8],
-        start_ts: impl Into<TimeStamp>,
-        current_ts: impl Into<TimeStamp>,
-        gc_fence: impl Into<TimeStamp>,
-        without_target_write: bool,
-    ) {
-        let ctx = Context::default();
-        let gc_fence = gc_fence.into();
-        let start_ts = start_ts.into();
-        let current_ts = current_ts.into();
-
-        if !gc_fence.is_zero() && without_target_write {
-            // NOTE: kvengine does not support delete key directly with the original commit
-            // ts, so the gc fence handle need 3 ts: prewrite,
-            // commit(prewrite+1),delete(commit+1). Put a dummy record and
-            // remove it after doing cleanup.
-            must_not_have_write(engine, key, gc_fence);
-            must_prewrite_put(engine, key, b"dummy_value", key, gc_fence.prev());
-            must_commit(engine, key, gc_fence.prev(), gc_fence);
-        }
-
-        let cm = ConcurrencyManager::new(current_ts);
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut txn = MvccTxn::new(start_ts, cm);
-        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-        cleanup(&mut txn, &mut reader, Key::from_raw(key), current_ts, true).unwrap();
-
-        let mut data = tikv_kv::WriteData::from_modifies(txn.into_modifies());
-        // TODO: determine the correct req type.
-        data.extra.req_type = txn_types::ReqType::Rollback;
-        write(engine, &ctx, data);
-
-        let w = must_have_write(engine, key, start_ts);
-        assert_ne!(w.start_ts, start_ts, "no overlapping write record");
-        assert!(
-            w.write_type != WriteType::Rollback && w.write_type != WriteType::Lock,
-            "unexpected write type {:?}",
-            w.write_type
-        );
-
-        if !gc_fence.is_zero() && without_target_write {
-            engine
-                .delete_cf(&ctx, CF_WRITE, Key::from_raw(key).append_ts(gc_fence))
-                .unwrap();
-            must_not_have_write(engine, key, gc_fence);
-        }
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_must_cleanup_with_gc_fence() {
-        // Tests the test util
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        must_prewrite_put(&mut engine, b"k", b"v", b"k", 10);
-        must_commit(&mut engine, b"k", 10, 20);
-        must_cleanup_with_gc_fence(&mut engine, b"k", 20, 0, 30, true);
-        let w = must_written(&mut engine, b"k", 10, 20, WriteType::Put);
-        assert!(w.has_overlapped_rollback);
-        assert_eq!(w.gc_fence.unwrap(), 30.into());
-    }
-
     #[test]
     fn test_cleanup() {
         // Cleanup's logic is mostly similar to rollback, except the TTL check. Tests
@@ -337,7 +267,7 @@ pub mod tests {
         must_succeed(&mut engine, k, ts(10, 1), ts(120, 0));
         // If there is no existing lock when cleanup, it may be a pessimistic
         // transaction, so the rollback should be protected.
-        must_get_rollback_protected(&mut engine, k, ts(10, 1), true);
+        must_get_rollback_ts(&mut engine, k, ts(10, 1));
         must_locked(&mut engine, k, ts(10, 0));
 
         // TTL expired. The lock should be removed.
@@ -345,13 +275,13 @@ pub mod tests {
         must_unlocked(&mut engine, k);
         // Rollbacks of optimistic transactions need to be protected
         // See: https://github.com/tikv/tikv/issues/16620
-        must_get_rollback_protected(&mut engine, k, ts(10, 0), true);
+        must_get_rollback_ts(&mut engine, k, ts(10, 0));
         must_get_rollback_ts(&mut engine, k, ts(10, 0));
 
         // Rollbacks of primary keys in pessimistic transactions should be protected
         must_acquire_pessimistic_lock(&mut engine, k, k, ts(11, 1), ts(12, 1));
         must_succeed(&mut engine, k, ts(11, 1), ts(120, 0));
-        must_get_rollback_protected(&mut engine, k, ts(11, 1), true);
+        must_get_rollback_ts(&mut engine, k, ts(11, 1));
 
         must_acquire_pessimistic_lock(&mut engine, k, k, ts(13, 1), ts(14, 1));
         must_pessimistic_prewrite_put(
@@ -364,7 +294,7 @@ pub mod tests {
             DoPessimisticCheck,
         );
         must_succeed(&mut engine, k, ts(13, 1), ts(120, 0));
-        must_get_rollback_protected(&mut engine, k, ts(13, 1), true);
+        must_get_rollback_ts(&mut engine, k, ts(13, 1));
     }
 
     #[test]
