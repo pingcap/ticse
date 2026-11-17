@@ -15,7 +15,7 @@ same-version workload comparison, with scheduler and Raft IO fairness enabled.
 ```toml
 [storage.flow-control]
 tenant-aware-mode = "legacy"
-tenant-aware-burst-window = "20ms"
+tenant-aware-burst-window = "10ms"
 tenant-aware-raft-io-rate-control-enabled = false
 tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
 ```

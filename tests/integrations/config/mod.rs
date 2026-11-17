@@ -693,7 +693,7 @@ fn test_serde_custom_tikv_config() {
         flow_control: FlowControlConfig {
             enable: false,
             tenant_aware_mode: "legacy".to_owned(),
-            tenant_aware_burst_window: ReadableDuration::millis(20),
+            tenant_aware_burst_window: ReadableDuration::millis(10),
             tenant_aware_wal_rate_control_enabled: false,
             tenant_aware_raft_io_rate_control_enabled: false,
             tenant_aware_raft_io_min_anchor_rate_ratio: 0.70,

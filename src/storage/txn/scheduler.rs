@@ -3298,7 +3298,7 @@ mod tests {
             );
             assert_eq!(
                 other_scheduler.tenant_store_limiter_burst_window(),
-                Some(Duration::from_millis(20))
+                Some(Duration::from_millis(10))
             );
         }
         config_controller

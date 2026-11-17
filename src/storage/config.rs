@@ -732,7 +732,7 @@ impl Default for FlowControlConfig {
         FlowControlConfig {
             enable: true,
             tenant_aware_mode: "legacy".to_owned(),
-            tenant_aware_burst_window: ReadableDuration::millis(20),
+            tenant_aware_burst_window: ReadableDuration::millis(10),
             tenant_aware_wal_rate_control_enabled: false,
             tenant_aware_raft_io_rate_control_enabled: false,
             tenant_aware_raft_io_min_anchor_rate_ratio:
@@ -1074,7 +1074,7 @@ mod tests {
         assert_eq!(config.tenant_aware_mode, "legacy");
         assert_eq!(
             config.tenant_aware_burst_window,
-            ReadableDuration::millis(20)
+            ReadableDuration::millis(10)
         );
         let defaults: FlowControlConfig = toml::from_str("").unwrap();
         assert_eq!(defaults, config);
