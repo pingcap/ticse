@@ -96,6 +96,18 @@ impl IaFileInner {
     pub fn mem_size(&self) -> u64 {
         self.table_meta_file.size() + self.segment_offsets.len() as u64 * 8 + 8 * 3
     }
+
+    fn generate_segment_offsets_for_sst(&mut self, footer: &sstable::Footer) -> Result<()> {
+        self.segment_offsets = sst_segment_offsets(
+            self.table_meta_file.as_ref(),
+            self.table_meta_off,
+            footer,
+            self.mgr.segment_size() as u64,
+        )?
+        .offsets;
+        debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
+        Ok(())
+    }
 }
 
 impl Deref for IaFile {
@@ -228,29 +240,24 @@ impl IaFile {
             .and_then(|size| usize::try_from(size).ok())
             .ok_or(Error::InvalidFileSize)?;
         footer.validate_offsets(table_size)?;
-        let mut f = Self {
-            inner: Arc::new(IaFileInner {
-                id,
-                size: table_size as u64,
-                ftype: FileType::Sst,
-                table_meta_off,
-                segment_offsets: vec![],
-                table_meta_file,
-                mgr,
-            }),
-            from_ia_region,
+        let mut inner = IaFileInner {
+            id,
+            size: table_size as u64,
+            ftype: FileType::Sst,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file,
+            mgr,
         };
 
         match tiny_meta_opt.and_then(|tiny_meta| tiny_meta.segment_offsets.as_ref()) {
             Some(segment_offsets) if segment_offsets.len() >= 2 => {
                 // Require at least two offsets to avoid out-of-bounds in align_to_segment.
                 PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
-                f.set_segment_offsets(
-                    segment_offsets
-                        .iter()
-                        .map(|&offset| u64::from(offset))
-                        .collect(),
-                )?;
+                inner.segment_offsets = segment_offsets
+                    .iter()
+                    .map(|&offset| u64::from(offset))
+                    .collect();
             }
             Some(segment_offsets) => {
                 warn!(
@@ -258,28 +265,16 @@ impl IaFile {
                     id, segment_offsets
                 );
                 debug_assert!(false);
-                f.generate_segment_offsets_for_sst(&footer)?;
+                inner.generate_segment_offsets_for_sst(&footer)?;
             }
             None => {
-                f.generate_segment_offsets_for_sst(&footer)?;
+                inner.generate_segment_offsets_for_sst(&footer)?;
             }
         }
 
+        let f = Self::from_inner(Arc::new(inner), from_ia_region);
         debug!("{} open for sst: {:?}", id, f);
         Ok(f)
-    }
-
-    fn generate_segment_offsets_for_sst(&mut self, footer: &sstable::Footer) -> Result<()> {
-        let offsets = sst_segment_offsets(
-            self.table_meta_file.as_ref(),
-            self.table_meta_off,
-            footer,
-            self.mgr.segment_size() as u64,
-        )?
-        .offsets;
-        self.set_segment_offsets(offsets)?;
-        debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
-        Ok(())
     }
 
     fn open_for_columnar(
@@ -500,28 +495,25 @@ impl IaFile {
         let table_meta_off = footer.index_offset as u64;
         footer.validate(table_meta_off + meta_size)?;
         let segment_size = mgr.segment_size() as u64;
-        let mut f = Self {
+        let segment_offsets = blob_segment_offsets(
+            table_meta_file.as_ref(),
+            table_meta_off,
+            &footer,
+            segment_size,
+        )?
+        .offsets;
+        let f = Self {
             inner: Arc::new(IaFileInner {
                 id,
                 size: table_meta_off + meta_size,
                 ftype: FileType::Blob,
                 table_meta_off,
-                segment_offsets: vec![],
-                table_meta_file: table_meta_file.clone(),
+                segment_offsets,
+                table_meta_file,
                 mgr,
             }),
             from_ia_region,
         };
-
-        f.set_segment_offsets(
-            blob_segment_offsets(
-                table_meta_file.as_ref(),
-                table_meta_off,
-                &footer,
-                segment_size,
-            )?
-            .offsets,
-        )?;
 
         Ok(f)
     }
