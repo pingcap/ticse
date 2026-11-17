@@ -282,7 +282,7 @@ fn record_entry(region_id: u64, entry: Entry) -> RaftEntryRecord {
     record.term = entry.term;
     record.entry_type = entry.get_entry_type() as u32;
     record.proposal_context = entry.context.first().copied().unwrap_or_default() as u32;
-    record.data = entry.data.into();
+    record.data = entry.data;
     record
 }
 
@@ -297,7 +297,7 @@ fn restore_entry(record: RaftEntryRecord) -> Result<Entry> {
     if context != 0 {
         entry.context = vec![context].into();
     }
-    entry.data = record.data.into();
+    entry.data = record.data;
     Ok(entry)
 }
 

@@ -197,8 +197,8 @@ impl RangeOperation for BackupOperation {
                 let mut region = metapb::Region::new();
                 region.id = region_meta.region_id;
                 region.mut_region_epoch().version = region_meta.epoch_version;
-                region.start_key = region_meta.start_key.clone();
-                region.end_key = region_meta.end_key.clone();
+                region.start_key = region_meta.start_key.to_vec();
+                region.end_key = region_meta.end_key.to_vec();
                 (region, region_meta)
             })
             .collect())

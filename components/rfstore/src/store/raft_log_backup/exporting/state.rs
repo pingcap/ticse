@@ -27,7 +27,7 @@ pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapsho
     snapshot.index = meta.data_sequence;
     let mut cs = meta.to_change_set();
     cs.mut_snapshot().clear_raft_log_backup_region_state();
-    snapshot.set_snapshot_data(encode_snap_data(region, &cs).to_vec());
+    snapshot.set_snapshot_data(encode_snap_data(region, &cs));
     snapshot
 }
 
@@ -176,8 +176,8 @@ impl RaftLogBackupRegionState {
         rfenginepb::RegionMeta {
             region_id: region.id,
             epoch_version: region.get_region_epoch().version,
-            start_key: region.start_key,
-            end_key: region.end_key,
+            start_key: region.start_key.into(),
+            end_key: region.end_key.into(),
             state: Some(self.into()).into(),
             ..Default::default()
         }

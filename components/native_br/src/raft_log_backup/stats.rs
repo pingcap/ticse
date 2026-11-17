@@ -518,7 +518,7 @@ pub(super) mod tests {
         region_meta
             .mut_state()
             .mut_initial_snapshot()
-            .set_snapshot_data(encode_snap_data(&region, &change_set).to_vec());
+            .set_snapshot_data(encode_snap_data(&region, &change_set));
 
         let backup = backup(vec![region_meta]);
         let references = block_on(collect_backup_references(&[backup], stream::empty())).unwrap();

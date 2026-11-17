@@ -15,8 +15,8 @@ impl RegionBackup {
         let mut region_meta = RegionMeta::default();
         region_meta.region_id = region.id;
         region_meta.epoch_version = region.get_region_epoch().version;
-        region_meta.start_key = region.start_key.clone();
-        region_meta.end_key = region.end_key.clone();
+        region_meta.start_key = region.start_key.clone().into();
+        region_meta.end_key = region.end_key.clone().into();
         region_meta.mut_state().exported_index = snapshot.index;
         region_meta.mut_state().set_initial_snapshot(snapshot);
         Self(region_meta)

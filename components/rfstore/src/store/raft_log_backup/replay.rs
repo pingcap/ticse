@@ -340,9 +340,10 @@ impl Replayer {
     pub fn snapshot(&self) -> InitialSnapshot {
         let mut snapshot = InitialSnapshot::new();
         snapshot.index = self.region.meta.data_sequence;
-        snapshot.set_snapshot_data(
-            encode_snap_data(&self.source_region, &self.region.meta.to_change_set()).to_vec(),
-        );
+        snapshot.set_snapshot_data(encode_snap_data(
+            &self.source_region,
+            &self.region.meta.to_change_set(),
+        ));
         snapshot
     }
 }

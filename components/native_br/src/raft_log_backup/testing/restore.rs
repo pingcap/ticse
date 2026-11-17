@@ -154,7 +154,7 @@ fn snapshot_export(cs: &kvenginepb::ChangeSet, target: u64) -> RegionMeta {
         tikv_util::codec::bytes::encode_bytes_maybe_empty(&cs.get_snapshot().outer_end);
     let mut snapshot = rfenginepb::InitialSnapshot::new();
     snapshot.index = cs.get_snapshot().data_sequence;
-    snapshot.set_snapshot_data(encode_snap_data(&region, cs).to_vec());
+    snapshot.set_snapshot_data(encode_snap_data(&region, cs));
     super::metadata::RegionBackup::new(&region, snapshot)
         .replay_to(target)
         .into()

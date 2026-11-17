@@ -3539,7 +3539,8 @@ impl StatusServer {
                 Err(error) => RegionResult::Error(
                     kvproto::errorpb::Error::from(error)
                         .write_to_bytes()
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                 ),
             });
             response.results.push(region_result);

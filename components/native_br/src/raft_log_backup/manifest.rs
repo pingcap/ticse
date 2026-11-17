@@ -49,8 +49,8 @@ fn select_region_tree(
     keyspace_end: &[u8],
 ) -> Option<Vec<RegionMeta>> {
     candidates.retain(|candidate| {
-        candidate.start_key.as_slice() >= keyspace_start
-            && candidate.end_key.as_slice() <= keyspace_end
+        candidate.start_key.as_ref() >= keyspace_start
+            && candidate.end_key.as_ref() <= keyspace_end
             && candidate.start_key < candidate.end_key
     });
     candidates.sort_by(|left, right| {
@@ -80,8 +80,8 @@ fn select_region_tree(
         // Do not fall back to an older topology if that choice leaves a gap.
         let expected_start = path
             .last()
-            .map_or(keyspace_start, |selected| selected.end_key.as_slice());
-        match candidate.start_key.as_slice().cmp(expected_start) {
+            .map_or(keyspace_start, |selected| selected.end_key.as_ref());
+        match candidate.start_key.as_ref().cmp(expected_start) {
             std::cmp::Ordering::Less => continue,
             std::cmp::Ordering::Greater => return None,
             std::cmp::Ordering::Equal => {}
@@ -89,7 +89,7 @@ fn select_region_tree(
         if !used_regions.insert(candidate.region_id) {
             return None;
         }
-        let complete = candidate.end_key.as_slice() == keyspace_end;
+        let complete = candidate.end_key.as_ref() == keyspace_end;
         path.push(candidate);
         if complete {
             return Some(path);
@@ -237,8 +237,8 @@ mod tests {
         RegionMeta {
             region_id: id,
             epoch_version: epoch,
-            start_key: range.start.to_vec(),
-            end_key: range.end.to_vec(),
+            start_key: Bytes::copy_from_slice(range.start),
+            end_key: Bytes::copy_from_slice(range.end),
             state: Some(rfenginepb::RaftLogBackupRegionState {
                 exported_index: index,
                 ..Default::default()
