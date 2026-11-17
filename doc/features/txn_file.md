@@ -124,7 +124,7 @@ for measurement details. Each arrow means **buffered → streaming**.
 Encoded input excludes the trailing CRC32. Each multiplier is the phase's peak
 heap divided by the unrounded encoded input size.
 
-| Entries × value size | Encoded input MiB | Fragment KiB | Encrypted | Receive/build peak MiB | Receive/build multiplier | Finalization peak MiB | Finalization multiplier | Receive/build MiB/s | Finalization ms |
+| Entries × nominal value size | Encoded input MiB | Fragment KiB | Encrypted | Receive/build peak MiB | Receive/build multiplier | Finalization peak MiB | Finalization multiplier | Receive/build MiB/s | Finalization ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 100k × 256 B | 26.23 | 4 | no | 81.14 → 48.87 | 3.09× → 1.86× | 63.66 → 63.29 | 2.43× → 2.41× | 40.81 → 38.89 | 107.16 → 105.59 |
 | 100k × 256 B | 26.23 | 4 | yes | 81.05 → 49.03 | 3.09× → 1.87× | 63.47 → 63.46 | 2.42× → 2.42× | 41.16 → 39.08 | 212.53 → 217.97 |
@@ -134,3 +134,11 @@ heap divided by the unrounded encoded input size.
 | 64 × 512 KiB | 32.00 | 4 | yes | 184.52 → 121.52 | 5.77× → 3.80× | 120.53 → 120.53 | 3.77× → 3.77× | 64.47 → 70.77 | 159.12 → 160.19 |
 | 64 × 512 KiB | 32.00 | 64 | no | 184.52 → 121.58 | 5.77× → 3.80× | 120.52 → 120.53 | 3.77× → 3.77× | 64.54 → 73.51 | 21.19 → 22.06 |
 | 64 × 512 KiB | 32.00 | 64 | yes | 184.52 → 121.58 | 5.77× → 3.80× | 120.53 → 120.53 | 3.77× → 3.77× | 65.09 → 73.54 | 158.62 → 158.30 |
+| 488,065 × 256 B [^128mib] | 128.00 | 64 | no | 452.40 → 196.00 | 3.53× → 1.53× | 303.04 → 302.58 | 2.37× → 2.36× | 41.27 → 42.82 | 574.46 → 589.62 |
+| 488,065 × 256 B [^128mib] | 128.00 | 64 | yes | 451.98 → 196.15 | 3.53× → 1.53× | 302.74 → 302.70 | 2.37× → 2.36× | 41.15 → 42.60 | 1095.89 → 1105.63 |
+| 256 × 512 KiB [^128mib] | 128.00 | 64 | no | 496.47 → 242.80 | 3.88× → 1.90× | 320.51 → 320.52 | 2.50× → 2.50× | 68.93 → 79.42 | 84.29 → 84.89 |
+| 256 × 512 KiB [^128mib] | 128.00 | 64 | yes | 496.50 → 242.19 | 3.88× → 1.89× | 320.52 → 320.53 | 2.50× → 2.50× | 68.81 → 79.50 | 639.40 → 630.99 |
+
+[^128mib]: These four cases were measured with the benchmark added to revision
+    `e3f70ecd7c`, rather than `e2efa6bdec`, on the same date, host, toolchain, and
+    test profile.
