@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{fs, path::Path, sync::Arc};
 
 use futures::executor::block_on;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
@@ -25,17 +25,14 @@ use rfengine::{
     parse_delayed_to_epoch_from_snapshot_key, region_state_key, snapshot_rlog_key_prefix,
 };
 use test_cloud_server::{must_wait, oss::prepare_dfs};
-use tikv_util::config::{ReadableDuration, ReadableSize};
+use tikv_util::config::ReadableSize;
 
 #[test]
 fn test_rfengine_dfs_worker() {
     let (temp_dir, mut oss, mut dfs_conf) = prepare_dfs("rfengine_dfs_worker");
-    // By modifying the dispatch_timeout and write_timeout_per_mb, we can make
-    // dfs_worker fail.
-    dfs_conf.conn_options.dispatch_timeout = ReadableDuration::millis(50);
-    dfs_conf.conn_options.write_timeout_per_mb = ReadableDuration::millis(50);
-
-    dfs_conf.conn_options.max_retry_count = 1;
+    // Fail only the intended objects, without imposing a short timeout on
+    // healthy WAL uploads when the host is busy.
+    dfs_conf.conn_options.max_retry_count = 0;
 
     let mut rf_cfg = rfengine::RfEngineConfig::default();
     rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
@@ -67,29 +64,38 @@ fn test_rfengine_dfs_worker() {
 
     // Restore OSS so WAL uploads can succeed again, but the worker should
     // recover healthy after a snapshot is persisted.
+    oss.set_put_failure("snapshots", true);
     oss.set_fail_all(false);
-    oss.set_put_delay("snapshots", Duration::from_millis(150));
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 9);
     assert!(
         !raft.is_dfs_worker_healthy(),
         "dfs worker should remain unhealthy until snapshot upload finishes"
     );
-    oss.set_put_delay("snapshots", Duration::from_millis(0));
-    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 10);
-    wait_health(&raft, true, "wait recover after snapshot");
+    oss.set_put_failure("snapshots", false);
+    write_wal_until_health(&raft, &mut entry_index, entry_size, true);
     raft.stop_worker(false);
 
     // Restart the engine while healthy; it should remain healthy after restart.
     raft = open_engine(dir.as_path(), &rf_cfg, dfs.clone());
     wait_health(&raft, true, "stay healthy after restart");
     oss.set_fail_all(true);
-    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 11);
+    write_wal_to_epoch(
+        &raft,
+        &mut entry_index,
+        entry_size,
+        raft.get_epoch_offset().0 + 1,
+    );
     wait_health(&raft, false, "became unhealthy after oss fail");
     oss.set_fail_all(false);
-    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 17);
-    wait_health(&raft, true, "recover healthy after snapshot");
+    write_wal_until_health(&raft, &mut entry_index, entry_size, true);
 
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 56);
+    block_on(raft.upload_wal_chunk());
+    wait_health(&raft, true, "wait for uploaded WAL and snapshot");
+    // Stop new snapshots and drain any upload already in flight before choosing
+    // the persisted snapshot boundary used by the lag assertions.
+    oss.set_put_failure("snapshots", true);
+    block_on(raft.upload_wal_chunk());
     let snapshot_prefix = snapshot_rlog_key_prefix(100);
     let (snapshots, _) = dfs
         .list_objects("", Some(&snapshot_prefix), Some(64))
@@ -100,9 +106,6 @@ fn test_rfengine_dfs_worker() {
         .max()
         .unwrap();
     assert!(raft.is_dfs_worker_healthy());
-    // tolerate snapshot fail, still healthy
-    oss.set_put_delay("snapshots", Duration::from_millis(150));
-
     // A failed snapshot within the lag limit keeps the worker healthy.
     write_wal_to_epoch(
         &raft,
@@ -110,6 +113,7 @@ fn test_rfengine_dfs_worker() {
         entry_size,
         snapshot_epoch + MAX_EPOCH_BACKWARD - 1,
     );
+    block_on(raft.upload_wal_chunk());
     assert!(raft.is_dfs_worker_healthy());
 
     // Exceeding the snapshot lag limit makes the worker unhealthy.
@@ -120,16 +124,10 @@ fn test_rfengine_dfs_worker() {
         snapshot_epoch + MAX_EPOCH_BACKWARD + 1,
     );
     block_on(raft.upload_wal_chunk());
-    wait_health(&raft, false, "wait snap lag too much");
+    write_wal_until_health(&raft, &mut entry_index, entry_size, false);
 
-    oss.set_put_delay("snapshots", Duration::from_secs(0));
-    write_wal_to_epoch(
-        &raft,
-        &mut entry_index,
-        entry_size,
-        snapshot_epoch + MAX_EPOCH_BACKWARD + 10,
-    );
-    wait_health(&raft, true, "recover by snapshot");
+    oss.set_put_failure("snapshots", false);
+    write_wal_until_health(&raft, &mut entry_index, entry_size, true);
 
     raft.stop_worker(false);
     oss.shutdown();
@@ -175,6 +173,29 @@ fn open_engine(
     let raft = rfengine::RfEngine::open(dir, cfg, None, Some(dfs)).unwrap();
     raft.set_engine_id(100);
     raft
+}
+
+// Snapshot attempts are scheduled by epoch rotation and may be skipped while
+// another attempt is pending. Keep making progress until an attempt observes
+// the changed fault/lag condition; polling health alone cannot trigger it.
+fn write_wal_until_health(
+    raft: &rfengine::RfEngine,
+    entry_index: &mut u64,
+    entry_size: usize,
+    healthy: bool,
+) {
+    must_wait(
+        || {
+            if raft.is_dfs_worker_healthy() == healthy {
+                return true;
+            }
+            write_wal_to_epoch(raft, entry_index, entry_size, raft.get_epoch_offset().0 + 1);
+            block_on(raft.upload_wal_chunk());
+            raft.is_dfs_worker_healthy() == healthy
+        },
+        15,
+        || format!("dfs worker did not become healthy={healthy} while WAL advanced"),
+    );
 }
 
 fn wait_health(raft: &rfengine::RfEngine, healthy: bool, label: &str) {

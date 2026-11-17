@@ -43,16 +43,13 @@ const NODES_SIZE: usize = 3;
 const KEYSPACE_ID: u32 = 42;
 
 /// Test cluster context that owns all necessary resources.
-/// Fields are ordered to ensure correct destruction order - later fields drop
-/// first.
+/// Fields drop in declaration order: stop the cluster before its object store,
+/// and keep the backing directory alive until both have stopped.
 struct TestCluster {
-    // Must be kept alive for the entire test
-    _base_dir: TempDir,
-    _oss: ObjectStorageService,
-
-    // Cluster and its metadata (public for direct access)
     pub cluster: ServerCluster,
     pub nodes: Vec<u16>,
+    _oss: ObjectStorageService,
+    _base_dir: TempDir,
 }
 
 /// Setup a basic test cluster

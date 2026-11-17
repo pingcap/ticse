@@ -642,7 +642,7 @@ impl Shard {
             ids.retain(|id, _| !added_files.contains(id));
         }
         let mut tasks = FuturesUnordered::new();
-        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut spawned_tasks = tokio::task::JoinSet::new();
         let mut task_count = 0;
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
@@ -711,15 +711,9 @@ impl Shard {
                     .await
                 });
             } else {
-                // Preserve eager spawning and channel completion for worker
-                // fairness OFF, gRPC delegates and tooling.
-                let tx = result_tx.clone();
-                let tag = tag.to_string();
-                runtime.spawn(async move {
-                    if let Err(err) = tx.send(task.await) {
-                        error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
-                    }
-                });
+                // Keep eager preparation on the DFS runtime, but abort unfinished
+                // tasks when the snapshot future is dropped.
+                spawned_tasks.spawn_on(task, runtime.handle());
             }
             task_count += 1;
         }
@@ -730,7 +724,7 @@ impl Shard {
                 tikv_util::cooperative_checkpoint().await;
                 result
             } else {
-                result_rx.recv().await.unwrap()
+                spawned_tasks.join_next().await.unwrap().unwrap()
             };
             match result {
                 Ok((id, fm, file)) => {

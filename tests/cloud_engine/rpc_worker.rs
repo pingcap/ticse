@@ -513,11 +513,17 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
     let (mut sender, mut receiver) = raw_client
         .duplex_streaming(&method, CallOption::default())
         .unwrap();
-    block_on(sender.send((
+    let send_result = block_on(sender.send((
         GrpcSlice::from(vec![0xff, 0xff, 0xff, 0xff]),
         WriteFlags::default(),
-    )))
-    .expect("failed to send malformed protobuf");
+    )));
+    // The server may reject the bytes before the send completion is delivered.
+    // Still require the receive side to report the stream error below.
+    assert!(
+        matches!(send_result, Ok(()) | Err(grpcio::Error::RpcFinished(_))),
+        "failed to send malformed protobuf: {:?}",
+        send_result
+    );
 
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let receiver_thread = thread::spawn(move || {

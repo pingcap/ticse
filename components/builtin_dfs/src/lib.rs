@@ -485,9 +485,10 @@ impl BuiltinDfs {
                 }
             }
         }
-        // No need for errors when there is only 1 replica
-        if remaining_success_cnt > 0 && stores.len() > 1 {
-            return Err(errors.pop().unwrap());
+        if remaining_success_cnt > 0 {
+            return Err(errors.pop().unwrap_or_else(|| {
+                dfs::Error::Other("no writable stores for DFS file".to_owned())
+            }));
         }
         Ok(())
     }

@@ -11,7 +11,7 @@ use txn_types::{TimeStamp, Write, WriteType};
 pub use self::reader::tests as reader_tests;
 pub use self::{
     cloud_reader::{CloudReader, InMemoryLockContext, parse_write},
-    reader::{MvccReader, SnapshotReader},
+    reader::SnapshotReader,
     scanner::{has_data_in_range, has_data_in_range_async},
 };
 
