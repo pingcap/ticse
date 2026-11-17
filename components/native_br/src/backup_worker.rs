@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    cmp, fmt,
+    cmp, fmt, mem,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -39,7 +39,6 @@ use crate::{
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
     pd_meta::{PdMetaProvider, PdMetaWatchCache},
-    raft_log_backup::{self, RaftLogBackupClient, RaftLogBackupClientConfig},
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
@@ -52,63 +51,17 @@ pub struct InstantBackupResult {
     pub backup_ts: u64,
 }
 
-/// Manifest identity and timestamp of a successfully published Raft-group
-/// backup.
-#[derive(Debug)]
-pub struct RaftLogBackupResult {
-    pub name: String,
-    pub backup_ts: u64,
-}
-
-#[derive(Clone)]
-enum BackupOutput {
-    Normal(Arc<InstantBackupResult>),
-    RaftGroup(Arc<RaftLogBackupResult>),
-}
-
-impl BackupOutput {
-    fn into_normal(self) -> Arc<InstantBackupResult> {
-        match self {
-            Self::Normal(result) => result,
-            Self::RaftGroup(_) => unreachable!("raft-log backup result for normal backup"),
-        }
-    }
-
-    fn into_raft_group(self) -> Arc<RaftLogBackupResult> {
-        match self {
-            Self::RaftGroup(result) => result,
-            Self::Normal(_) => unreachable!("normal result for raft-log backup"),
-        }
-    }
-}
-
-type BackupCallback = Box<dyn FnOnce(SharedResult<BackupOutput>) + Send>;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InstantBackupType {
-    Normal,
-    RaftGroup {
-        keyspace_id: u32,
-        force_generate_initial_snapshot: bool,
-    },
-}
+type InstantBackupCallback = Box<dyn FnOnce(SharedResult<Arc<InstantBackupResult>>) + Send>;
 
 enum BackupTask {
-    InstantBackup {
-        backup_type: InstantBackupType,
-        cb: BackupCallback,
-    },
-    Stop {
-        cb: Box<dyn FnOnce(()) + Send>,
-    },
+    InstantBackup { cb: InstantBackupCallback },
+    Stop { cb: Box<dyn FnOnce(()) + Send> },
 }
 
 impl fmt::Display for BackupTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BackupTask::InstantBackup { backup_type, .. } => {
-                write!(f, "instant {backup_type:?} backup")
-            }
+            BackupTask::InstantBackup { .. } => write!(f, "instant backup"),
             BackupTask::Stop { .. } => write!(f, "stop"),
         }
     }
@@ -116,7 +69,7 @@ impl fmt::Display for BackupTask {
 
 pub struct BackupWorker {
     worker: LazyWorker<BackupTask>,
-    handle: BackupWorkerHandle,
+    scheduler: Scheduler<BackupTask>,
 }
 
 impl BackupWorker {
@@ -146,10 +99,7 @@ impl BackupWorker {
         runner.init();
         let ok = worker.start_with_timer(runner);
         assert!(ok);
-        Self {
-            worker,
-            handle: BackupWorkerHandle { scheduler },
-        }
+        Self { worker, scheduler }
     }
 
     pub fn stop(&mut self) {
@@ -158,25 +108,19 @@ impl BackupWorker {
     }
 
     pub async fn instant_backup(&self) -> Result<Arc<InstantBackupResult>> {
-        self.handle.instant_backup().await
-    }
-
-    /// Creates one self-contained raft-log backup for `keyspace_id` and
-    /// returns its manifest name and timestamp. The force option refreshes
-    /// snapshots from durable metadata without forcing a data flush.
-    pub async fn instant_raft_log_backup(
-        &self,
-        keyspace_id: u32,
-        force_generate_initial_snapshot: bool,
-    ) -> Result<Arc<RaftLogBackupResult>> {
-        self.handle
-            .instant_raft_log_backup(keyspace_id, force_generate_initial_snapshot)
-            .await
+        let (cb, fut) = paired_future_callback();
+        self.scheduler
+            .schedule(BackupTask::InstantBackup { cb })
+            .unwrap();
+        fut.await.unwrap().map_err(|e| {
+            warn!("instant backup failed"; "error" => ?e);
+            e.into()
+        })
     }
 
     fn is_err_retryable(e: &Error) -> bool {
         match e {
-            Error::Stopped | Error::RangeRequestFailed(_) => false,
+            Error::Stopped => false,
             Error::SharedError(e) => Self::is_err_retryable(e.0.as_ref()),
             _ => true,
         }
@@ -186,20 +130,10 @@ impl BackupWorker {
         &self,
         timeout: Duration,
     ) -> Result<Arc<InstantBackupResult>> {
-        self.backup_with_retry(InstantBackupType::Normal, timeout)
-            .await
-            .map(BackupOutput::into_normal)
-    }
-
-    async fn backup_with_retry(
-        &self,
-        backup_type: InstantBackupType,
-        timeout: Duration,
-    ) -> Result<BackupOutput> {
         let mut last_err = None;
         let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
-            match self.handle.request_backup(backup_type).await {
+            match self.instant_backup().await {
                 Ok(res) => return Ok(res),
                 Err(e) => {
                     if Self::is_err_retryable(&e) {
@@ -216,57 +150,34 @@ impl BackupWorker {
 
     fn cancel_pending_requests(&self) {
         let (cb, rx) = paired_callback();
-        self.handle
-            .scheduler
-            .schedule(BackupTask::Stop { cb })
-            .unwrap();
+        self.scheduler.schedule(BackupTask::Stop { cb }).unwrap();
         let _ = rx.recv();
-    }
-
-    /// Returns a cloneable request handle without transferring worker
-    /// ownership.
-    pub fn handle(&self) -> BackupWorkerHandle {
-        self.handle.clone()
     }
 }
 
-/// Submits backups to a shared worker, preserving its batching and timestamp
-/// ordering. Requests fail with `Stopped` after the owner stops the worker.
+#[cfg(feature = "testexport")]
 #[derive(Clone)]
 pub struct BackupWorkerHandle {
     scheduler: Scheduler<BackupTask>,
 }
 
+#[cfg(feature = "testexport")]
 impl BackupWorkerHandle {
-    /// Creates a lightweight cluster backup.
     pub async fn instant_backup(&self) -> Result<Arc<InstantBackupResult>> {
-        self.request_backup(InstantBackupType::Normal)
-            .await
-            .map(BackupOutput::into_normal)
-    }
-
-    /// Creates a self-contained Raft-log backup for one keyspace.
-    /// The force option refreshes snapshots from durable metadata without
-    /// forcing a data flush.
-    pub async fn instant_raft_log_backup(
-        &self,
-        keyspace_id: u32,
-        force_generate_initial_snapshot: bool,
-    ) -> Result<Arc<RaftLogBackupResult>> {
-        self.request_backup(InstantBackupType::RaftGroup {
-            keyspace_id,
-            force_generate_initial_snapshot,
-        })
-        .await
-        .map(BackupOutput::into_raft_group)
-    }
-
-    async fn request_backup(&self, backup_type: InstantBackupType) -> Result<BackupOutput> {
         let (cb, fut) = paired_future_callback();
         self.scheduler
-            .schedule(BackupTask::InstantBackup { backup_type, cb })
+            .schedule(BackupTask::InstantBackup { cb })
             .map_err(|_| Error::Stopped)?;
-        fut.await.map_err(|_| Error::Stopped)?.map_err(Into::into)
+        fut.await.unwrap().map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl BackupWorker {
+    pub fn handle(&self) -> BackupWorkerHandle {
+        BackupWorkerHandle {
+            scheduler: self.scheduler.clone(),
+        }
     }
 }
 
@@ -277,8 +188,7 @@ struct BackupRunner {
     batch_interval: Duration,
 
     last_backup_time: Instant, // The `backup_time` of last batch.
-    last_backup_ts: u64,       // The `backup_ts` of last successful lightweight backup.
-    last_raft_log_backup_ts: u64,
+    last_backup_ts: u64,       // The `backup_ts` of last successful backup.
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<Arc<dyn PdMetaProvider>>,
 
@@ -317,7 +227,6 @@ impl BackupRunner {
             batch_interval,
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
-            last_raft_log_backup_ts: 0,
             last_backup_meta: None,
             pd_meta_provider,
             pending_reqs: vec![],
@@ -327,7 +236,7 @@ impl BackupRunner {
     }
 
     fn init(&self) {
-        if !self.periodic_backup_interval.is_zero() {
+        if self.periodic_backup_enabled() {
             match block_on(backup::GC_SERVICE.pin(self.pd_client.as_ref())) {
                 Ok(safe_point) => {
                     info!("backup worker: init service safe point: {}", safe_point);
@@ -339,24 +248,24 @@ impl BackupRunner {
         }
     }
 
-    fn handle_instant_backup(&mut self, backup_type: InstantBackupType, cb: BackupCallback) {
-        self.pending_reqs.push(BackupRequest::new(backup_type, cb));
+    fn handle_instant_backup(&mut self, cb: InstantBackupCallback) {
+        self.pending_reqs.push(BackupRequest::new(cb));
     }
 
     fn handle_stop(&mut self) {
         let err = SharedError::from(Error::Stopped);
         for req in self.pending_reqs.drain(..) {
-            req.fail(err.clone());
+            req.cb(Err(err.clone()));
         }
         for req in self.pending_batches.drain(..).flat_map(|x| x.reqs) {
-            req.fail(err.clone());
+            req.cb(Err(err.clone()));
         }
     }
 
     fn handle_pending_backups(&mut self) {
         self.gather_batch();
         if let Some(batch) = self.extract_batch() {
-            self.do_backup(batch);
+            self.do_lightweight_backup(batch);
         }
     }
 
@@ -364,11 +273,7 @@ impl BackupRunner {
         if self.pending_reqs.is_empty() {
             return;
         }
-        let backup_type = self.pending_reqs[0].backup_type;
-        let reqs = self
-            .pending_reqs
-            .extract_if(.., |request| request.backup_type == backup_type)
-            .collect::<Vec<_>>();
+        let reqs = mem::take(&mut self.pending_reqs);
 
         let backup_ts = match self.prepare_backup() {
             Ok(backup_ts) => backup_ts,
@@ -377,7 +282,7 @@ impl BackupRunner {
                 NATIVE_BR_BACKUP_ERROR.inc();
                 let err = SharedError::from(err);
                 for req in reqs {
-                    req.fail(err.clone());
+                    req.cb(Err(err.clone()));
                 }
                 return;
             }
@@ -385,7 +290,6 @@ impl BackupRunner {
 
         let batch = BackupBatch {
             reqs,
-            backup_type,
             backup_ts,
             backup_time: Instant::now_coarse(),
         };
@@ -399,17 +303,9 @@ impl BackupRunner {
         }
 
         let now = Instant::now_coarse();
-        let backup_type = self
-            .pending_batches
-            .iter()
-            .find(|batch| batch.backup_time + self.config.backup_delay.0 <= now)?
-            .backup_type;
         let mut batches = self
             .pending_batches
-            .extract_if(.., |batch| {
-                batch.backup_type == backup_type
-                    && batch.backup_time + self.config.backup_delay.0 <= now
-            })
+            .extract_if(.., |x| x.backup_time + self.config.backup_delay.0 <= now)
             .collect::<Vec<_>>();
         let mut last_batch = batches.pop()?;
         // Merge batch.
@@ -425,119 +321,63 @@ impl BackupRunner {
         backup::get_backup_ts(self.pd_client.as_ref())
     }
 
-    fn do_backup(&mut self, batch: BackupBatch) {
+    fn do_lightweight_backup(&mut self, batch: BackupBatch) {
         let backup_ts = batch.backup_ts;
-        let last_backup_ts = match batch.backup_type {
-            InstantBackupType::Normal => self.last_backup_ts,
-            InstantBackupType::RaftGroup { .. } => self.last_raft_log_backup_ts,
-        };
-        if last_backup_ts > 0
-            && IncrementalBackupFile::from_backup_ts(last_backup_ts).name()
+        if self.last_backup_ts > 0
+            && IncrementalBackupFile::from_backup_ts(self.last_backup_ts).name()
                 == IncrementalBackupFile::from_backup_ts(backup_ts).name()
         {
             warn!("backup worker: backup_ts conflict, retry";
-                "backup_ts" => backup_ts,
-                "last_backup_ts" => last_backup_ts,
-                "backup_type" => ?batch.backup_type);
+                "backup_ts" => backup_ts, "last_backup_ts" => self.last_backup_ts);
             self.pending_reqs.extend(batch.reqs);
             return;
         }
 
         info!("backup worker: start backup"; "backup_ts" => backup_ts);
-        let res = match batch.backup_type {
-            InstantBackupType::Normal => backup::backup_cluster_with_ts_and_pd_meta_provider(
-                self.config.clone(),
-                BackupType::Lightweight,
-                "".to_string(),
-                self.pd_client.as_ref(),
-                backup_ts,
-                self.last_backup_meta.clone(),
-                self.pd_meta_provider.as_deref(),
-            )
-            .map(|(path, meta)| CompletedBackup::Normal { path, meta }),
-            InstantBackupType::RaftGroup {
-                keyspace_id,
-                force_generate_initial_snapshot,
-            } => self
-                .backup_raft_group(keyspace_id, backup_ts, force_generate_initial_snapshot)
-                .map(|path| CompletedBackup::RaftGroup { path, keyspace_id }),
-        };
+        let res = backup::backup_cluster_with_ts_and_pd_meta_provider(
+            self.config.clone(),
+            BackupType::Lightweight,
+            "".to_string(),
+            self.pd_client.as_ref(),
+            backup_ts,
+            self.last_backup_meta.clone(),
+            self.pd_meta_provider.as_deref(),
+        );
         self.handle_backup_result(backup_ts, res, batch);
-    }
-
-    fn backup_raft_group(
-        &self,
-        keyspace_id: u32,
-        backup_ts: u64,
-        force_generate_initial_snapshot: bool,
-    ) -> Result<String> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("raft-log-backup")
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let dfs = kvengine::dfs::new_dfs_from_config(self.config.dfs.clone());
-        let client = RaftLogBackupClient::new(
-            self.pd_client.clone(),
-            dfs,
-            RaftLogBackupClientConfig {
-                timeout: self.config.timeout.0,
-                check_backup_ts: !self.config.backup_delay.0.is_zero(),
-                backup_ts_wait_timeout: self.config.backup_ts_wait_timeout.0,
-                backup_ts_ttl: self.config.backup_ts_ttl.0,
-                ..Default::default()
-            },
-        )?;
-        runtime.block_on(client.backup(keyspace_id, backup_ts, force_generate_initial_snapshot))
     }
 
     fn handle_backup_result(
         &mut self,
         backup_ts: u64,
-        res: Result<CompletedBackup>,
+        res: Result<(String, ClusterBackupMeta)>,
         batch: BackupBatch,
     ) {
-        let batch_size = batch.reqs.len();
         match res {
-            Ok(completed) => {
-                let output = match completed {
-                    CompletedBackup::Normal { path, meta } => {
-                        info!("backup succeeded"; "path" => ?path, "meta" => %meta);
-                        if self.periodic_backup_enabled() {
-                            self.last_backup_meta = Some(meta);
-                            self.try_update_service_safe_point(backup_ts);
-                        }
-                        self.last_backup_ts = backup_ts;
-                        BackupOutput::Normal(Arc::new(InstantBackupResult {
-                            backup_file: IncrementalBackupFile::from_backup_ts(backup_ts),
-                            backup_ts,
-                        }))
-                    }
-                    CompletedBackup::RaftGroup { path, keyspace_id } => {
-                        info!("raft-log backup succeeded"; "path" => ?path);
-                        self.last_raft_log_backup_ts = backup_ts;
-                        BackupOutput::RaftGroup(Arc::new(RaftLogBackupResult {
-                            name: raft_log_backup::backup_name(backup_ts, keyspace_id),
-                            backup_ts,
-                        }))
-                    }
-                };
-                for req in batch.reqs {
-                    req.complete(output.clone());
+            Ok((backup_path, backup_meta)) => {
+                info!("backup succeeded"; "path" => ?backup_path, "meta" => %backup_meta);
+                self.last_backup_ts = backup_ts;
+                if self.periodic_backup_enabled() {
+                    self.last_backup_meta = Some(backup_meta);
+                    self.try_update_service_safe_point(backup_ts);
                 }
+
                 NATIVE_BR_BACKUP_SUCCESS.inc();
-                NATIVE_BR_BACKUP_BATCH_SIZE.observe(batch_size as f64);
+                NATIVE_BR_BACKUP_BATCH_SIZE.observe(batch.reqs.len() as f64);
+                let backup_file = IncrementalBackupFile::try_from_full_path(&backup_path).unwrap();
+
+                let backup_result = Arc::new(InstantBackupResult {
+                    backup_file,
+                    backup_ts,
+                });
+                for req in batch.reqs {
+                    req.cb(Ok(backup_result.clone()));
+                }
             }
             Err(err) => {
                 NATIVE_BR_BACKUP_ERROR.inc();
-                error!("backup worker: backup failed";
-                    "backup_ts" => backup_ts,
-                    "backup_type" => ?batch.backup_type,
-                    "err" => ?err);
                 let err = SharedError::from(err);
                 for req in batch.reqs {
-                    req.fail(err.clone());
+                    req.cb(Err(err.clone()));
                 }
             }
         }
@@ -560,12 +400,12 @@ impl Runnable for BackupRunner {
 
     fn run(&mut self, task: BackupTask) {
         match task {
-            BackupTask::InstantBackup { backup_type, cb } => {
+            BackupTask::InstantBackup { cb } => {
                 if self.stop {
                     cb(Err(Error::Stopped.into()));
                     return;
                 }
-                self.handle_instant_backup(backup_type, cb);
+                self.handle_instant_backup(cb);
             }
             BackupTask::Stop { cb } => {
                 self.stop = true;
@@ -591,9 +431,7 @@ impl RunnableWithTimer for BackupRunner {
         if self.periodic_backup_enabled()
             && self.last_backup_time.saturating_elapsed() >= self.periodic_backup_interval
         {
-            self.pending_reqs.push(BackupRequest::new_periodic_backup(
-                InstantBackupType::Normal,
-            ));
+            self.pending_reqs.push(BackupRequest::new_periodic_backup());
         }
 
         self.handle_pending_backups();
@@ -610,34 +448,21 @@ impl RunnableWithTimer for BackupRunner {
 }
 
 struct BackupRequest {
-    backup_type: InstantBackupType,
-    cb: Option<BackupCallback>,
+    cb: Option<InstantBackupCallback>,
 }
 
 impl BackupRequest {
-    fn new(backup_type: InstantBackupType, cb: BackupCallback) -> Self {
-        Self {
-            backup_type,
-            cb: Some(cb),
-        }
+    fn new(cb: InstantBackupCallback) -> Self {
+        Self { cb: Some(cb) }
     }
 
-    fn new_periodic_backup(backup_type: InstantBackupType) -> Self {
-        Self {
-            backup_type,
-            cb: None,
-        }
+    fn new_periodic_backup() -> Self {
+        Self { cb: None }
     }
 
-    fn fail(mut self, err: SharedError) {
+    fn cb(mut self, res: SharedResult<Arc<InstantBackupResult>>) {
         if let Some(cb) = self.cb.take() {
-            cb(Err(err));
-        }
-    }
-
-    fn complete(mut self, output: BackupOutput) {
-        if let Some(cb) = self.cb.take() {
-            cb(Ok(output));
+            cb(res);
         }
     }
 }
@@ -654,18 +479,6 @@ impl Drop for BackupRequest {
 
 struct BackupBatch {
     reqs: Vec<BackupRequest>,
-    backup_type: InstantBackupType,
     backup_ts: u64,
     backup_time: Instant,
-}
-
-enum CompletedBackup {
-    Normal {
-        path: String,
-        meta: ClusterBackupMeta,
-    },
-    RaftGroup {
-        path: String,
-        keyspace_id: u32,
-    },
 }

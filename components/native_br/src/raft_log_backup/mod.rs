@@ -19,7 +19,6 @@ mod stats;
 mod testing;
 
 pub use client::{RaftLogBackupClient, RaftLogBackupClientConfig};
-pub(crate) use manifest::backup_name;
 pub use manifest::load_backup_meta;
 pub use replay::{RegionProgress, ReplaySession};
 pub use restore::{RestoreContext, restore_keyspace};

@@ -6,7 +6,7 @@
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use native_br::{backup_worker::BackupWorkerHandle, error::Result, gc::GcService};
+use native_br::{error::Result, gc::GcService, raft_log_backup::RaftLogBackupClient};
 use pd_client::PdClient;
 use rfstore::store::raft_log_backup::policy::BackupPolicy;
 use tikv_util::{backoff::ExponentialBackoff, warn};
@@ -25,15 +25,15 @@ pub struct RaftLogBackupController {
 }
 
 impl RaftLogBackupController {
-    /// Starts scheduling from the cache's current policy and future changes.
+    /// Starts scheduling from PD keyspace metadata and future changes.
     pub fn new(
         runtime: &Handle,
         pd_client: Arc<dyn PdClient>,
-        backup_worker: BackupWorkerHandle,
-        policy: Arc<BackupPolicy>,
+        client: RaftLogBackupClient,
     ) -> Self {
+        let policy = BackupPolicy::new(runtime, pd_client.clone());
         Self {
-            task: runtime.spawn(run(policy, pd_client, backup_worker)),
+            task: runtime.spawn(run(policy, pd_client, client)),
         }
     }
 }
@@ -110,14 +110,10 @@ enum Action {
     Release,
 }
 
-async fn run(
-    policy: Arc<BackupPolicy>,
-    pd_client: Arc<dyn PdClient>,
-    backup_worker: BackupWorkerHandle,
-) {
+async fn run(policy: BackupPolicy, pd_client: Arc<dyn PdClient>, client: RaftLogBackupClient) {
     let mut desired = policy.subscribe();
     desired.mark_changed();
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+    let permits = Semaphore::new(MAX_CONCURRENT_REQUESTS);
     let mut backups = HashMap::<u32, ScheduledBackup>::new();
     let mut queue = DelayQueue::new();
     let mut requests = FuturesUnordered::new();
@@ -166,13 +162,13 @@ async fn run(
                 let action = backup.action();
                 let mut safe_ts = backup.safe_ts;
                 backup.in_flight = true;
-                let pd_client = pd_client.clone();
-                let backup_worker = backup_worker.clone();
-                let permits = permits.clone();
+                let pd_client = pd_client.as_ref();
+                let client = &client;
+                let permits = &permits;
                 requests.push(async move {
                     let result = execute(
-                        action, keyspace, &mut safe_ts, pd_client.as_ref(),
-                        &backup_worker, &permits,
+                        action, keyspace, &mut safe_ts, pd_client,
+                        client, permits,
                     ).await;
                     (keyspace, action, safe_ts, result)
                 });
@@ -252,7 +248,7 @@ async fn execute(
     keyspace: u32,
     safe_ts: &mut Option<u64>,
     pd: &dyn PdClient,
-    backup_worker: &BackupWorkerHandle,
+    client: &RaftLogBackupClient,
     permits: &Semaphore,
 ) -> Result<()> {
     let gc = GcService::Keyspace {
@@ -276,12 +272,14 @@ async fn execute(
     gc.update(pd, boundary).await?;
     let request = async {
         let _permit = permits.acquire().await.unwrap();
-        backup_worker.instant_raft_log_backup(keyspace, false).await
+        let backup_ts = pd.get_tso().await?.into_inner();
+        client.backup(keyspace, backup_ts, false).await?;
+        Ok(backup_ts)
     };
-    let backup = renew_while(pd, keyspace, boundary, request).await?;
+    let backup_ts = renew_while(pd, keyspace, boundary, request).await?;
     // Publish success is the only event that advances retained history.
-    *safe_ts = Some(backup.backup_ts);
-    gc.update(pd, backup.backup_ts).await
+    *safe_ts = Some(backup_ts);
+    gc.update(pd, backup_ts).await
 }
 
 #[cfg(test)]

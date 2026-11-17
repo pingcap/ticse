@@ -936,8 +936,9 @@ export and periodic backup; zero or absence disables both. The designated backup
 worker enables the startup-only `native-br.raft-log-backup-enabled` setting
 (default false) and schedules from that view without issuing Region control requests.
 Changes preserve per-keyspace request serialization and GC renewal deadlines;
-removal drains in-flight work before releasing protection. Backup execution
-reuses the existing worker's batching and timestamp ordering.
+removal drains in-flight work before releasing protection. The controller calls
+`RaftLogBackupClient` directly, keeping per-keyspace scheduling, execution and GC
+lifetime together. Lightweight backups retain their independent worker queue.
 GC protection uses a separate per-keyspace service barrier through
 [native_br's shared GC operations](../native_br/src/gc.rs). The controller owns
 renewal timing and barrier lifetime.

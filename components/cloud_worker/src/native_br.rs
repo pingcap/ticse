@@ -39,6 +39,7 @@ use native_br::{
     backup_worker::BackupWorker,
     common::get_all_incremental_backups,
     online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
+    raft_log_backup::{RaftLogBackupClient, RaftLogBackupClientConfig},
     restore, restore_keyspace,
     restore_keyspace::{
         ObjectCache, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
@@ -1438,15 +1439,19 @@ impl NativeBrManager {
             config.native_br.backup_batch_interval.0,
         );
         let raft_log_backup = config.native_br.raft_log_backup_enabled.then(|| {
-            RaftLogBackupController::new(
-                runtime.handle(),
+            let client = RaftLogBackupClient::new(
                 pd_client.clone(),
-                backup_worker.handle(),
-                Arc::new(rfstore::store::raft_log_backup::policy::BackupPolicy::new(
-                    runtime.handle(),
-                    pd_client.clone(),
-                )),
+                dfs.clone(),
+                RaftLogBackupClientConfig {
+                    timeout: config.native_br.instant_backup_timeout.0 / 2,
+                    check_backup_ts: !config.native_br.backup_delay.0.is_zero(),
+                    backup_ts_wait_timeout: config.native_br.backup_ts_wait_timeout.0,
+                    backup_ts_ttl: config.native_br.backup_ts_ttl.0,
+                    ..Default::default()
+                },
             )
+            .expect("create Raft-log backup client failed");
+            RaftLogBackupController::new(runtime.handle(), pd_client.clone(), client)
         });
         let restore_concurrency = cmp::max(
             (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,

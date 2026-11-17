@@ -519,8 +519,9 @@ pipeline. Architectural requirements for the replay/restore boundary:
 
 - Callers coordinate Raft-log backup directly through `native_br`, independently
   of cloud-worker HTTP tasks. [The client](src/raft_log_backup/client.rs) owns
-  authentication and request policy; `BackupWorker` retains batching and
-  timestamp ordering. Manifests record `safe_ts` from the effective PD GC state
+  authentication, storage and request policy. The cloud-worker controller owns
+  scheduling and execution so GC protection follows the same operation lifetime.
+  Manifests record `safe_ts` from the effective PD GC state
   after Region capture, so they promise only history retained throughout capture.
   The cloud-worker policy controller owns GC protection and advances it only
   after publication succeeds. Standalone callers own continuity between backups.
