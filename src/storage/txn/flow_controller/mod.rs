@@ -3,7 +3,14 @@
 
 use std::{sync::Arc, time::Duration};
 
+use futures::compat::Future01CompatExt;
 use kvengine::limiter::{RegionLimiter, StoreLimiter};
+use tikv_util::{deadline::Deadline, time::Instant as TiInstant, timer::GLOBAL_TIMER_HANDLE};
+
+pub mod tenant;
+mod tenant_policy;
+
+use tenant::{StorePermit, TenantStoreLimiter, TenantWaitError};
 
 pub enum FlowController {
     NoLimit,
@@ -71,11 +78,28 @@ impl FlowController {
 
 pub const CLOUD_MIN_THROTTLE_SPEED: u64 = 1024 * 1024; // 1MB/s
 
+/// Outcome reported by the engine's terminal write event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Succeeded,
+    Failed,
+    /// The write may have taken effect, so all existing charges stay in place.
+    Undetermined,
+}
+
 pub struct FlowControlHelper {
     region_id: u64,
     write_size: usize,
     flow_controller: Arc<FlowController>,
     region_limiter: Option<RegionLimiter>,
+    tenant_limiter: Option<Arc<TenantStoreLimiter>>,
+    keyspace_id: u32,
+    is_cleanup: bool,
+    store_permit: Option<StorePermit>,
+    legacy_charged: bool,
+    region_charged: bool,
+    submitted: bool,
+    finished: bool,
 }
 
 impl FlowControlHelper {
@@ -90,36 +114,152 @@ impl FlowControlHelper {
             write_size,
             flow_controller,
             region_limiter,
+            tenant_limiter: None,
+            keyspace_id: 0,
+            is_cleanup: false,
+            store_permit: None,
+            legacy_charged: false,
+            region_charged: false,
+            submitted: false,
+            finished: false,
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.flow_controller.enabled() || self.region_limiter.as_ref().is_some_and(|s| s.enabled())
+    /// Adds tenant scheduling and marks writes that can use the cleanup
+    /// reserve.
+    pub fn with_tenant_limiter(
+        mut self,
+        keyspace_id: u32,
+        limiter: Option<Arc<TenantStoreLimiter>>,
+        is_cleanup: bool,
+    ) -> Self {
+        self.keyspace_id = keyspace_id;
+        self.tenant_limiter = limiter;
+        self.is_cleanup = is_cleanup;
+        self
     }
 
-    pub fn is_unlimited(&self) -> bool {
-        self.flow_controller.is_unlimited(self.region_id)
-            && self
-                .region_limiter
-                .as_ref()
-                .is_none_or(|s| s.is_unlimited(self.region_id))
+    /// Waits for Region eligibility and exactly one Store accounting owner.
+    /// The legacy delays overlap; tenant-aware requests acquire Store tokens
+    /// only after their Region delay, so they cannot reserve future Store work.
+    pub async fn acquire(&mut self, deadline: TiInstant) -> Result<Duration, TenantWaitError> {
+        self.acquire_for_keyspace(deadline, |fallback| fallback)
+            .await
     }
 
-    pub fn consume(&self) -> Duration {
-        let mut dur = self
-            .flow_controller
-            .consume(self.region_id, self.write_size);
-        if let Some(s) = self.region_limiter.as_ref() {
-            dur = dur.max(s.consume(self.region_id, self.write_size));
+    /// Resolve prepared-write attribution only when admission uses tenant
+    /// state.
+    pub(super) async fn acquire_for_keyspace(
+        &mut self,
+        deadline: TiInstant,
+        keyspace: impl FnOnce(u32) -> u32,
+    ) -> Result<Duration, TenantWaitError> {
+        let fallback = self.keyspace_id;
+        let result = self.acquire_permit(deadline, || keyspace(fallback)).await;
+        if matches!(result, Err(TenantWaitError::Deadline)) {
+            // The tenant controller has already dropped its Store permit.
+            // Refund the remaining charges before pacing the timeout response.
+            self.refund_legacy();
+            if TiInstant::now_coarse() < deadline {
+                GLOBAL_TIMER_HANDLE
+                    .delay(Deadline::new(deadline).to_std_instant())
+                    .compat()
+                    .await
+                    .expect("global timer unexpectedly failed");
+            }
         }
-        dur
+        result
     }
 
-    pub fn unconsume(&self) {
-        self.flow_controller
-            .unconsume(self.region_id, self.write_size);
-        if let Some(s) = self.region_limiter.as_ref() {
-            s.unconsume(self.region_id, self.write_size);
+    async fn acquire_permit(
+        &mut self,
+        deadline: TiInstant,
+        keyspace: impl FnOnce() -> u32,
+    ) -> Result<Duration, TenantWaitError> {
+        let started = std::time::Instant::now();
+        let store_waited;
+        let region_delay = match &self.region_limiter {
+            Some(region) if region.enabled() => {
+                self.region_charged = true;
+                region.consume(self.region_id, self.write_size)
+            }
+            _ => Duration::ZERO,
+        };
+        let store_enabled = self.flow_controller.enabled();
+        if let Some(controller) = self.tenant_limiter.as_ref().filter(|_| store_enabled) {
+            let permit = controller
+                .acquire_with_cleanup(
+                    keyspace,
+                    self.write_size,
+                    started + region_delay,
+                    deadline,
+                    self.is_cleanup,
+                )
+                .await?;
+            store_waited = permit.did_wait();
+            self.store_permit = Some(permit);
+        } else {
+            let store_delay = if store_enabled {
+                self.legacy_charged = true;
+                self.flow_controller
+                    .consume(self.region_id, self.write_size)
+            } else {
+                Duration::ZERO
+            };
+            store_waited = !store_delay.is_zero();
+            let ready = started + region_delay.max(store_delay);
+            tenant::check_legacy_ready_time(ready, deadline)?;
+            tenant::wait_until(ready, deadline).await?;
+        }
+        Ok(if store_waited || !region_delay.is_zero() {
+            started.elapsed()
+        } else {
+            Duration::ZERO
+        })
+    }
+
+    /// Marks the point beyond which cancellation cannot prove non-execution.
+    pub fn mark_submitted(&mut self) {
+        self.submitted = true;
+        if let Some(permit) = &mut self.store_permit {
+            permit.mark_submitted();
+        }
+    }
+
+    /// Retires the Store receipt after a terminal event. Only a known failure
+    /// refunds legacy Store and Region charges.
+    pub fn finish(&mut self, outcome: WriteOutcome) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(permit) = &mut self.store_permit {
+            permit.finish(outcome);
+        }
+        if outcome == WriteOutcome::Failed {
+            self.refund_legacy();
+        }
+    }
+
+    fn refund_legacy(&mut self) {
+        if self.legacy_charged {
+            self.flow_controller
+                .unconsume(self.region_id, self.write_size);
+            self.legacy_charged = false;
+        }
+        if self.region_charged {
+            if let Some(region) = &self.region_limiter {
+                region.unconsume(self.region_id, self.write_size);
+            }
+            self.region_charged = false;
+        }
+    }
+}
+
+impl Drop for FlowControlHelper {
+    fn drop(&mut self) {
+        if !self.submitted && !self.finished {
+            self.refund_legacy();
         }
     }
 }

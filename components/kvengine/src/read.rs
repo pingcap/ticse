@@ -2014,6 +2014,14 @@ impl SnapAccessCore {
         self.data.keyspace_id
     }
 
+    /// Returns the API V2 keyspace only when it covers the snapshot's full
+    /// range. The cached ID alone identifies the start of the range.
+    pub fn single_txn_keyspace_id(&self) -> Option<u32> {
+        let start = ApiV2::get_u32_keyspace_id_by_key(self.get_start_key())?;
+        ApiV2::get_u32_keyspace_id_by_key(self.get_end_key())?;
+        (start == self.data.range.get_end_keyspace_id()).then_some(start)
+    }
+
     #[maybe_async::both]
     async fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
         if txn_file.smallest() < self.data.inner_start() {
