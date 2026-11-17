@@ -518,21 +518,21 @@ covers Region snapshots, committed-log publication, and the shared restore
 pipeline. Architectural requirements for the replay/restore boundary:
 
 - Callers coordinate Raft-log backup directly through `native_br`, independently
-  of cloud-worker HTTP tasks. [The client](src/raft_log_backup/client/mod.rs) owns
+  of cloud-worker HTTP tasks. [The client](src/raft_log_backup/client.rs) owns
   authentication and request policy; `BackupWorker` retains batching and
   timestamp ordering. Manifests record `safe_ts` from the effective PD GC state
   after Region capture, so they promise only history retained throughout capture.
   The cloud-worker policy controller owns GC protection and advances it only
   after publication succeeds. Standalone callers own continuity between backups.
-  One retry budget covers transport failures and incomplete coverage. Disabling
-  retries preserves Store errors for callers that require immediate feedback.
-- Timestamp barriers preserve the lightweight-backup contract: a nonzero
-  `backup_delay` enables Store marker update and drain, while the worker owns
-  the scheduling delay. Standalone client callers own any pre-capture delay.
+  Workload policy mutation is gated by `testexport` to keep test controls out
+  of the production client API.
+- Timestamp barriers establish the commit boundary by installing a new marker
+  and draining old markers before capture. A fixed delay alone cannot establish
+  that boundary.
   Drain timeout or marker expiry still permits capture; the selected Region
   metadata retains `has_missing_commit_record` through retries and publication.
-  This warning means timestamp completeness is unproven. The default zero delay
-  keeps the barrier disabled for compatibility with lightweight backup.
+  This warning means timestamp completeness is unproven. Deployments requiring
+  that guarantee must enable transaction timestamp checks and the Store barrier.
 - Use the `raft_log_backup` namespace consistently across Rust APIs, HTTP
   routes, configuration, metrics, failpoints, and manifest paths. Keep producers
   and consumers aligned when changing these external names.
@@ -567,10 +567,11 @@ Restore materializes replay output before initializing the restore cluster
   Later commits and membership-only epoch changes must not delay completion;
   Region logs need not become idle. Adding another completion condition requires
   explicit approval from a non-agent developer.
-- [Range requests](src/raft_log_backup/client/range_request.rs) discover leaders
-  on Stores to tolerate topology changes independently of PD's leader view. The
-  worker and Store protocols must be upgraded together. Publication still
-  requires exact, gap-free Region coverage.
+- [Range requests](src/raft_log_backup/client.rs) discover Store-local leaders
+  independently of PD's leader view; worker and Store protocols upgrade together.
+  The client owns complete coverage and Region-ID uniqueness; manifests trust
+  that result. Preparation failures leave coverage missing and share the retry
+  budget with transport failures. Request validation failures still fail fast.
 - Backup requests choose whether to force initial-snapshot generation from
   durable metadata. Already-covered snapshot indexes are successful no-ops.
   Forced generation preserves existing manifests and replay tails, without

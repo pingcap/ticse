@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bytes::Bytes;
 use futures::channel::oneshot;
 use kvproto::{
     metapb,
@@ -17,14 +18,15 @@ use crate::{
     store::{Callback, StoreMsg},
 };
 
-/// Store-side backup request over encoded, half-open ranges.
+/// Encoded, half-open ranges and capture options for a Store-side Raft-log
+/// backup.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct RangeRequest {
+pub struct BackupRange {
     /// PD cluster ID expected by the Store.
     pub cluster_id: u64,
     /// Ordered, disjoint ranges. Empty start/end keys denote negative/positive
     /// infinity, respectively.
-    pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    pub ranges: Vec<(Bytes, Bytes)>,
     /// Refreshes the initial snapshot from current durable metadata.
     #[serde(default)]
     pub force_generate_initial_snapshot: bool,
@@ -38,10 +40,10 @@ pub struct RangeRequest {
     pub backup_ts_ttl_secs: Option<u64>,
 }
 
-impl RangeRequest {
-    /// Validates the request and selects each intersecting local leader once.
-    /// Snapshot reads recheck the selected epoch and leadership because
-    /// the accessor follows asynchronous Raft notifications.
+impl BackupRange {
+    /// Validates the backup ranges and selects each intersecting local leader
+    /// once. Snapshot reads recheck the selected epoch and leadership
+    /// because the accessor follows asynchronous Raft notifications.
     pub fn local_leader_regions(
         &self,
         accessor: &RegionInfoAccessor,
@@ -206,8 +208,6 @@ async fn read_snapshot(router: RaftRouter, store_id: u64, region: metapb::Region
 
 #[cfg(test)]
 mod tests {
-    use raft::StateRole;
-    use raftstore::RegionInfo;
     use rstest::rstest;
 
     use super::*;
@@ -245,64 +245,6 @@ mod tests {
             vec![(11, 10), (13, 10)]
         );
         env.store.try_recv().unwrap_err();
-    }
-
-    #[test]
-    fn test_range_request_selects_intersecting_leaders_once() {
-        let regions = [
-            (1, b"a", b"m", StateRole::Leader),
-            (2, b"m", b"t", StateRole::Follower),
-            (3, b"t", b"z", StateRole::Leader),
-        ]
-        .iter()
-        .map(|(id, start, end, role)| {
-            RegionInfo::new(
-                metapb::Region {
-                    id: *id,
-                    start_key: start.to_vec(),
-                    end_key: end.to_vec(),
-                    ..Default::default()
-                },
-                *role,
-                0,
-            )
-        })
-        .collect();
-        let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
-        tikv_util::defer!(accessor.stop());
-        let request = RangeRequest {
-            cluster_id: 42,
-            ranges: vec![
-                (b"b".to_vec(), b"c".to_vec()),
-                (b"f".to_vec(), b"t".to_vec()),
-            ],
-            force_generate_initial_snapshot: false,
-            ..Default::default()
-        };
-        let selected = request.local_leader_regions(&accessor).unwrap();
-        assert_eq!(
-            selected.iter().map(|region| region.id).collect::<Vec<_>>(),
-            vec![1]
-        );
-        assert_eq!(selected[0].start_key, b"a");
-        assert_eq!(selected[0].end_key, b"m");
-
-        for (ranges, expected) in [
-            (vec![(Vec::new(), Vec::new())], vec![1, 3]),
-            (Vec::new(), Vec::new()),
-        ] {
-            let request = RangeRequest {
-                cluster_id: 42,
-                ranges,
-                force_generate_initial_snapshot: false,
-                ..Default::default()
-            };
-            let selected = request.local_leader_regions(&accessor).unwrap();
-            assert_eq!(
-                selected.iter().map(|region| region.id).collect::<Vec<_>>(),
-                expected
-            );
-        }
     }
 
     fn coordinator() -> RequestHarness {

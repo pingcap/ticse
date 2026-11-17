@@ -3490,11 +3490,11 @@ impl StatusServer {
     }
 
     fn raft_log_backup_regions(
-        request: &exporting::RangeRequest,
+        backup_range: &exporting::BackupRange,
         ctx: &StatusContext,
     ) -> std::result::Result<(u64, Vec<metapb::Region>), Response<Body>> {
-        let store_id = Self::validate_backup_cluster_id(&ctx.rfengine, request.cluster_id)?;
-        let regions = request
+        let store_id = Self::validate_backup_cluster_id(&ctx.rfengine, backup_range.cluster_id)?;
+        let regions = backup_range
             .local_leader_regions(&ctx.region_info_accessor)
             .map_err(|err| make_response(StatusCode::BAD_REQUEST, err.to_string()))?;
         Ok((store_id, regions))
@@ -3505,26 +3505,26 @@ impl StatusServer {
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let request: exporting::RangeRequest = match serde_json::from_slice(&body) {
-            Ok(request) => request,
+        let backup_range: exporting::BackupRange = match serde_json::from_slice(&body) {
+            Ok(backup_range) => backup_range,
             Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
         };
-        let (store_id, regions) = match Self::raft_log_backup_regions(&request, &ctx) {
+        let (store_id, regions) = match Self::raft_log_backup_regions(&backup_range, &ctx) {
             Ok(selected) => selected,
             Err(response) => return Ok(response),
         };
         let (wait_backup_ts_ok, wait_backup_ts_dur) = Self::prepare_backup_ts(
             &ctx.concurrency_manager,
-            request.backup_ts,
-            request.backup_ts_wait_secs,
-            request.backup_ts_ttl_secs,
+            backup_range.backup_ts,
+            backup_range.backup_ts_wait_secs,
+            backup_range.backup_ts_ttl_secs,
         )
         .await;
         let results = exporting::collect_raft_log_backup_region_states(
             ctx.router.clone(),
             store_id,
             regions,
-            request.force_generate_initial_snapshot,
+            backup_range.force_generate_initial_snapshot,
         )
         .await;
         let mut response = RaftLogBackupResponse::new();

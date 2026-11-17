@@ -146,12 +146,7 @@ impl RaftLogBackupWorkload {
         let _guard = guard.downgrade();
         let path = self
             .runtime
-            .block_on(client.backup(
-                self.dfs.as_ref(),
-                self.keyspace_id,
-                backup_ts,
-                refresh_snapshot,
-            ))
+            .block_on(client.backup(self.keyspace_id, backup_ts, refresh_snapshot))
             .unwrap();
         let prefix = format!("{}/raft_log_backup/", self.dfs.get_prefix());
         expected.backup_name = Some(path.strip_prefix(&prefix).unwrap().to_owned());
@@ -259,28 +254,13 @@ pub(crate) fn spawn_raft_log_backup_restore(
         let _runtime_guard = runtime.enter();
         let backup_client = RaftLogBackupClient::new(
             workload.pd_client.clone(),
+            workload.dfs.clone(),
             RaftLogBackupClientConfig {
                 timeout: RAFT_LOG_BACKUP_TIMEOUT,
                 ..Default::default()
             },
         )
         .unwrap();
-        let set_export_policy = |enabled: bool| {
-            runtime
-                .block_on(
-                    workload.pd_client.patch_keyspace_config(
-                        keyspace_id,
-                        std::collections::HashMap::from([(
-                            rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL
-                                .to_owned(),
-                            enabled.then(|| "5m".to_owned()),
-                        )]),
-                        None,
-                    ),
-                )
-                .unwrap();
-            wait_backup_policy(keyspace_id, enabled);
-        };
         let gc = workload.gc_service();
         let mut running = false;
         let mut backups = VecDeque::new();
@@ -309,11 +289,22 @@ pub(crate) fn spawn_raft_log_backup_restore(
                     runtime
                         .block_on(gc.pin(workload.pd_client.as_ref()))
                         .unwrap();
-                    set_export_policy(true);
+                    runtime
+                        .block_on(
+                            backup_client.set_backup_interval(
+                                keyspace_id,
+                                Some(Duration::from_secs(5 * 60)),
+                            ),
+                        )
+                        .unwrap();
+                    wait_backup_policy(keyspace_id, true);
                     running = true;
                 }
                 RaftLogBackupEvent::Stop => {
-                    set_export_policy(false);
+                    runtime
+                        .block_on(backup_client.set_backup_interval(keyspace_id, None))
+                        .unwrap();
+                    wait_backup_policy(keyspace_id, false);
                     runtime
                         .block_on(gc.remove(workload.pd_client.as_ref()))
                         .unwrap();
@@ -350,7 +341,10 @@ pub(crate) fn spawn_raft_log_backup_restore(
         // Release the export fence and this owner's GC barrier before the final
         // cluster-stat checks, including when the last random event was Start.
         if running {
-            set_export_policy(false);
+            runtime
+                .block_on(backup_client.set_backup_interval(keyspace_id, None))
+                .unwrap();
+            wait_backup_policy(keyspace_id, false);
         }
         runtime
             .block_on(gc.remove(workload.pd_client.as_ref()))

@@ -63,16 +63,6 @@ pub enum BackupType {
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
 pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64>) -> String {
-    backup_file_full_path_in(prefix, "backup", name, backup_ts)
-}
-
-/// Generates a backup object path under `directory`.
-pub(crate) fn backup_file_full_path_in(
-    prefix: String,
-    directory: &str,
-    name: String,
-    backup_ts: Option<u64>,
-) -> String {
     let name = if name.is_empty() {
         IncrementalBackupFile::from_backup_ts(backup_ts.unwrap()).into_name()
     } else {
@@ -83,7 +73,7 @@ pub(crate) fn backup_file_full_path_in(
     let name = name.trim_matches('/');
     // Use `Path` to handle path separators.
     Path::new(&prefix)
-        .join(directory)
+        .join("backup")
         .join(name)
         .to_str()
         .unwrap()

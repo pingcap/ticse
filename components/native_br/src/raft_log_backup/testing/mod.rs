@@ -5,6 +5,3 @@
 
 pub mod archive;
 pub mod metadata;
-pub mod range_request;
-pub mod restore;
-pub mod snapshot;

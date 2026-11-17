@@ -477,23 +477,19 @@ impl BackupRunner {
             .enable_all()
             .build()
             .unwrap();
+        let dfs = kvengine::dfs::new_dfs_from_config(self.config.dfs.clone());
         let client = RaftLogBackupClient::new(
             self.pd_client.clone(),
+            dfs,
             RaftLogBackupClientConfig {
                 timeout: self.config.timeout.0,
-                backup_delay: self.config.backup_delay.0,
+                check_backup_ts: !self.config.backup_delay.0.is_zero(),
                 backup_ts_wait_timeout: self.config.backup_ts_wait_timeout.0,
                 backup_ts_ttl: self.config.backup_ts_ttl.0,
                 ..Default::default()
             },
         )?;
-        let dfs = kvengine::dfs::new_dfs_from_config(self.config.dfs.clone());
-        runtime.block_on(client.backup(
-            dfs.as_ref(),
-            keyspace_id,
-            backup_ts,
-            force_generate_initial_snapshot,
-        ))
+        runtime.block_on(client.backup(keyspace_id, backup_ts, force_generate_initial_snapshot))
     }
 
     fn handle_backup_result(

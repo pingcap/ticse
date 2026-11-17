@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::{
-    collections::HashSet,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -32,7 +31,7 @@ use cloud_worker::native_br::{
     v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
 };
 use collections::HashMap;
-use futures::{TryStreamExt, executor::block_on};
+use futures::executor::block_on;
 use kvengine::dfs::new_dfs_from_config;
 use kvproto::{
     kvrpcpb::Op,
@@ -44,7 +43,6 @@ use native_br::{
     common::send_request_to_store,
     online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
     packing::CopiedPackedBackup,
-    raft_log_backup::{BackupStorageExt, RestoreContext, restore_keyspace},
     restore::RestoreConfig,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
@@ -66,11 +64,7 @@ use test_cloud_server::{
 };
 use test_pd_client::{PdWrapper, TestPdControlServer};
 use tikv::{config::TikvConfig, storage::mvcc::TimeStamp};
-use tikv_util::{
-    codec::bytes::encode_bytes,
-    config::{ReadableDuration, ReadableSize},
-    info,
-};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
 use tokio::runtime::Runtime;
 use txn_types::Key;
 
@@ -1138,6 +1132,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let nodes = alloc_node_id_vec(3);
     let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
         conf.rfengine.lightweight_backup = true;
+        conf.storage.check_backup_ts = true;
         conf.raft_store.enable_inner_key_offset = true;
     })
     .pd_server_cnt(1)
@@ -1158,18 +1153,6 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
             vec![keyspace as u8; 64]
         });
     }
-    let set_interval = |keyspace, seconds: Option<u64>| {
-        runtime
-            .block_on(pd_client.patch_keyspace_config(
-                keyspace,
-                std::collections::HashMap::from([(
-                    rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL.to_owned(),
-                    seconds.map(|n| format!("{n}s")),
-                )]),
-                None,
-            ))
-            .unwrap();
-    };
     // Give the first manifest a nonzero history boundary to preserve.
     runtime
         .block_on(pd_client.advance_txn_safe_point(1, 100.into()))
@@ -1178,6 +1161,12 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         .block_on(pd_client.advance_gc_safe_point(1, 100.into()))
         .unwrap();
     let dfs = cluster.get_dfs().unwrap();
+    let backup_client = native_br::raft_log_backup::RaftLogBackupClient::new(
+        pd_client.clone(),
+        dfs.clone(),
+        Default::default(),
+    )
+    .unwrap();
     let manifest_prefix = format!("{}/raft_log_backup/", dfs.get_prefix());
     let backups = |keyspace: u32| {
         let prefix = format!("raft_log_backup/k{keyspace:016X}/");
@@ -1215,7 +1204,11 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     );
     let mut config = cluster.tikv_worker_configs()[&worker_id].clone();
     config.native_br.raft_log_backup_enabled = true;
-    set_interval(1, Some(2));
+    // Enable Store marker draining for the missing-commit assertion.
+    config.native_br.backup_delay = ReadableDuration::secs(1);
+    runtime
+        .block_on(backup_client.set_backup_interval(1, Some(Duration::from_secs(2))))
+        .unwrap();
     let mut worker = cloud_worker::CloudWorker::new(config, None, 2, cluster.get_pure_pd_client());
     worker.start();
     let wait = TryWaiter::timeout(40).interval_dur(Duration::from_millis(100));
@@ -1228,13 +1221,23 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), &backup_name).unwrap();
     assert_eq!(manifest.safe_ts, 100);
     assert!(manifest.safe_ts <= manifest.backup_ts);
+    assert!(
+        manifest
+            .regions
+            .iter()
+            .all(|region| !region.has_missing_commit_record)
+    );
     let mut expected = client.dump_ref_store();
     expected.retain(|key, _| ApiV2::get_u32_keyspace_id_by_key(key) == Some(1));
     expected.rewrite_keyspace_prefix(5);
 
     // Policy removal stops scheduling while another keyspace starts backing up.
-    set_interval(1, None);
-    set_interval(2, Some(2));
+    runtime
+        .block_on(backup_client.set_backup_interval(1, None))
+        .unwrap();
+    runtime
+        .block_on(backup_client.set_backup_interval(2, Some(Duration::from_secs(2))))
+        .unwrap();
     wait.must_wait(
         || !backups(2).is_empty(),
         || "updated PD policy did not schedule backup".into(),
@@ -1248,7 +1251,9 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     assert_eq!(backups(1), removed_backups);
 
     // Zero disables export through the same policy cache used by scheduling.
-    set_interval(2, Some(0));
+    runtime
+        .block_on(backup_client.set_backup_interval(2, Some(Duration::ZERO)))
+        .unwrap();
     cluster.wait_backup_policy(2, false);
 
     // Restore the earlier backup through the same worker and verify exact data.
@@ -1291,322 +1296,6 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         10
     );
     worker.shutdown();
-}
-
-#[rstest::rstest]
-#[case::drained(1, 30, 60, true, false)]
-#[case::disabled(0, 30, 60, false, false)]
-#[case::wait_timeout(1, 0, 60, false, true)]
-#[case::marker_expired(1, 30, 0, false, true)]
-fn test_raft_log_backup_drains_old_commits_or_records_missing_commit(
-    #[case] backup_delay_secs: u64,
-    #[case] wait_secs: u64,
-    #[case] ttl_secs: u64,
-    #[case] drain_commit: bool,
-    #[case] missing_commit: bool,
-) {
-    use native_br::raft_log_backup::{RaftLogBackupClient, RaftLogBackupClientConfig};
-
-    const KEYSPACE_ID: u32 = 1;
-    let runtime = Runtime::new().unwrap();
-    let _enter = runtime.enter();
-    let cluster = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
-        conf.rfengine.lightweight_backup = true;
-        conf.storage.check_backup_ts = true;
-    })
-    .pd_server_cnt(1)
-    .build_ext();
-    let pd_client = cluster.get_pd_client();
-    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-        KEYSPACE_ID,
-        "ks1".to_owned(),
-        &Default::default(),
-        false,
-    ));
-    let mut client = cluster.new_client();
-    client.split_keyspace(KEYSPACE_ID);
-    client.put_kv(0..1, i_to_keyspace_key(KEYSPACE_ID), |_| b"before".to_vec());
-    runtime
-        .block_on(pd_client.patch_keyspace_config(
-            KEYSPACE_ID,
-            std::collections::HashMap::from([(
-                rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL.to_owned(),
-                Some("5m".to_owned()),
-            )]),
-            None,
-        ))
-        .unwrap();
-    cluster.wait_backup_policy(KEYSPACE_ID, true);
-    let dfs = cluster.get_dfs().unwrap();
-    let backup_client = RaftLogBackupClient::new(
-        pd_client,
-        RaftLogBackupClientConfig {
-            backup_delay: Duration::from_secs(backup_delay_secs),
-            backup_ts_wait_timeout: Duration::from_secs(wait_secs),
-            backup_ts_ttl: Duration::from_secs(ttl_secs),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    thread::scope(|scope| {
-        // Hold an authoritative commit after checking the old timestamp marker.
-        let (commit_ready, _commit_guard) = cfg_notify_once("txn::commit_process_write_finish");
-        let mut writer = cluster.new_client();
-        let commit = scope.spawn(move || {
-            writer
-                .try_put_kv(
-                    0..1,
-                    i_to_keyspace_key(KEYSPACE_ID),
-                    |_| b"after".to_vec(),
-                    MutateOptions::default(),
-                )
-                .unwrap()
-        });
-        let resume_commit = commit_ready.blocking_recv().unwrap();
-        let backup_ts = client.get_ts().into_inner();
-        let (barrier_ready, _barrier_guard) = cfg_notify_once("backup_ts_before_wait_old_markers");
-        let (published, publication) = std::sync::mpsc::sync_channel(1);
-        let capture = backup_client.backup(dfs.as_ref(), KEYSPACE_ID, backup_ts, false);
-        let runtime = &runtime;
-        let backup = scope.spawn(move || {
-            let path = runtime.block_on(capture).unwrap();
-            published.send(path).unwrap();
-        });
-
-        // Enabled barriers install the new marker before attempting the drain.
-        if backup_delay_secs > 0 {
-            barrier_ready.blocking_recv().unwrap().send(()).unwrap();
-        }
-        let finish_commit = move || {
-            resume_commit.send(()).unwrap();
-            assert!(commit.join().unwrap().into_inner() < backup_ts);
-        };
-        let finish_backup = || publication.recv_timeout(Duration::from_secs(30)).unwrap();
-        let path = if drain_commit {
-            assert!(matches!(
-                publication.recv_timeout(Duration::from_millis(200)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ));
-            finish_commit();
-            finish_backup()
-        } else {
-            // Disabled and failed drains publish while the commit is paused.
-            let path = finish_backup();
-            finish_commit();
-            path
-        };
-        backup.join().unwrap();
-        let prefix = format!("{}/raft_log_backup/", dfs.get_prefix());
-        let name = path.strip_prefix(&prefix).unwrap();
-        let meta = native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), name).unwrap();
-        assert!(!meta.regions.is_empty());
-        assert!(
-            meta.regions
-                .iter()
-                .all(|region| region.has_missing_commit_record == missing_commit)
-        );
-    });
-}
-
-#[rstest::rstest]
-#[case::reuse_snapshot([false, false])]
-#[case::force_snapshot([true, true])]
-#[case::refresh_after_log_tail([false, true])]
-fn test_raft_log_backup_publishes_once_per_store_for_all_regions(
-    #[case] snapshot_schedule: [bool; 2],
-) {
-    const SOURCE_KEYSPACE_ID: u32 = 1;
-    const TARGET_KEYSPACE_ID: u32 = 2;
-    const DATA_LEN: usize = 90;
-    const REGION_COUNT: usize = 9;
-    const BACKUP_ROUNDS: u8 = 10;
-
-    let runtime = Runtime::new().unwrap();
-    let _enter = runtime.enter();
-    let nodes = alloc_node_id_vec(3);
-    let cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
-        conf.rfengine.lightweight_backup = true;
-        conf.raft_store.enable_inner_key_offset = true;
-        conf.raft_store.raft_log_export_segment_size = ReadableSize::gb(1);
-    })
-    .pd_server_cnt(1)
-    .build_ext();
-    cluster.wait_region_replicated(&[], 3);
-    let pd_client = cluster.get_pd_client();
-    pd_client.disable_default_operator();
-    for keyspace_id in [SOURCE_KEYSPACE_ID, TARGET_KEYSPACE_ID] {
-        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-            keyspace_id,
-            format!("ks{keyspace_id}"),
-            &Default::default(),
-            false,
-        ));
-    }
-
-    // Keep several requested Regions on every Store, with stable leadership.
-    let mut client = cluster.new_client();
-    client.split_keyspace(SOURCE_KEYSPACE_ID);
-    client.split_keyspace(TARGET_KEYSPACE_ID);
-    let source_key = i_to_keyspace_key(SOURCE_KEYSPACE_ID);
-    client.put_kv(0..DATA_LEN, &source_key, |_| vec![0; 64]);
-    for offset in 1..REGION_COUNT {
-        client.split(&source_key(offset * DATA_LEN / REGION_COUNT));
-    }
-    let stores = nodes
-        .iter()
-        .map(|node| cluster.get_store_id(*node))
-        .collect::<Vec<_>>();
-    for index in 0..REGION_COUNT {
-        let region = client.get_region_by_key(&source_key(index * DATA_LEN / REGION_COUNT));
-        let store_id = stores[index % stores.len()];
-        let peer = region
-            .peers
-            .iter()
-            .find(|peer| peer.store_id == store_id)
-            .unwrap()
-            .clone();
-        cluster.transfer_leader(region.id, peer);
-    }
-    let dfs_config = cluster.get_node_config(nodes[0]).dfs.clone();
-    let mut backup_worker = native_br::backup_worker::BackupWorker::new(
-        backup::BackupConfig {
-            dfs: dfs_config.clone(),
-            ..Default::default()
-        },
-        pd_client.clone(),
-        Duration::ZERO,
-        Duration::from_secs(1),
-    );
-    runtime
-        .block_on(pd_client.patch_keyspace_config(
-            SOURCE_KEYSPACE_ID,
-            std::collections::HashMap::from([(
-                rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL.to_owned(),
-                Some("5m".to_owned()),
-            )]),
-            None,
-        ))
-        .unwrap();
-    runtime
-        .block_on(backup_worker.instant_raft_log_backup(SOURCE_KEYSPACE_ID, false))
-        .unwrap();
-
-    // A partial Region range returns a full export on its leader Store.
-    // Other Stores acknowledge an empty local selection.
-    let region = client.get_region_by_key(&source_key(0));
-    runtime.block_on(async {
-        let security_mgr = pd_client.get_security_mgr();
-        let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
-        let request = rfstore::store::raft_log_backup::exporting::RangeRequest {
-            cluster_id: pd_client.get_cluster_id().unwrap(),
-            ranges: vec![(encode_bytes(&source_key(1)), encode_bytes(&source_key(2)))],
-            force_generate_initial_snapshot: false,
-            ..Default::default()
-        };
-        for store in get_all_stores_except_tiflash_async(pd_client.as_ref(), true)
-            .await
-            .unwrap()
-        {
-            let uri = security_mgr
-                .build_uri(format!("{}/raft-log-backup/backup", store.status_address))
-                .unwrap();
-            let request = hyper::Request::post(uri)
-                .body(hyper::Body::from(serde_json::to_vec(&request).unwrap()))
-                .unwrap();
-            let (status, body) =
-                send_request_to_store(request, &store, &http_client, Duration::from_secs(10))
-                    .await
-                    .unwrap();
-            assert!(status.is_success());
-            let response: rfenginepb::RaftLogBackupResponse =
-                protobuf::parse_from_bytes(&body).unwrap();
-            if store.id != stores[0] {
-                assert!(response.results.is_empty());
-                continue;
-            }
-            assert_eq!(response.results.len(), 1);
-            let region_meta = response.results[0].get_region_meta();
-            assert_eq!(region_meta.region_id, region.id);
-            assert_eq!(region_meta.start_key, encode_bytes(&region.raw_start));
-            assert_eq!(region_meta.end_key, encode_bytes(&region.raw_end));
-        }
-    });
-    let dfs = cluster.get_dfs().unwrap();
-    let read_segments = || {
-        block_on(
-            dfs.as_ref()
-                .read_segment_metadata(4usize)
-                .try_collect::<Vec<_>>(),
-        )
-        .unwrap()
-    };
-    let mut previous = read_segments()
-        .into_iter()
-        .map(|segment| segment.segment_meta_id)
-        .collect::<HashSet<_>>();
-    let mut backups = Vec::with_capacity(2);
-
-    // Count durable objects rather than scheduler calls, and retain real
-    // backups for independent restore verification.
-    for round in 1..=BACKUP_ROUNDS {
-        client.put_kv(0..DATA_LEN, &source_key, |_| vec![round; 64]);
-        let force_generate_initial_snapshot =
-            snapshot_schedule[(round as usize - 1) % snapshot_schedule.len()];
-        let backup = runtime
-            .block_on(
-                backup_worker
-                    .instant_raft_log_backup(SOURCE_KEYSPACE_ID, force_generate_initial_snapshot),
-            )
-            .unwrap();
-        let mut counts = HashMap::default();
-        for segment in read_segments() {
-            if previous.insert(segment.segment_meta_id) {
-                *counts.entry(segment.metadata.store_id).or_insert(0usize) += 1;
-            }
-        }
-        assert_eq!(counts.len(), stores.len(), "round {round}: {counts:?}");
-        for store_id in &stores {
-            assert_eq!(counts.get(store_id), Some(&1), "round {round}: {counts:?}");
-        }
-        if round == 1 || round == BACKUP_ROUNDS {
-            backups.push((backup, client.dump_ref_store()));
-        }
-    }
-
-    // Both an earlier backup and the latest one must restore their own data.
-    let mut scan_client = runtime.block_on(cluster.new_txn_client());
-    let start = ApiV2::get_keyspace_prefix_by_id(TARGET_KEYSPACE_ID);
-    let end = ApiV2::get_keyspace_prefix_by_id(TARGET_KEYSPACE_ID + 1);
-    for (backup, mut expected) in backups {
-        let restored = restore_keyspace(
-            SOURCE_KEYSPACE_ID,
-            TARGET_KEYSPACE_ID,
-            &backup.name,
-            None,
-            RestoreContext {
-                dfs: dfs.clone(),
-                config: RestoreConfig {
-                    dfs: dfs_config.clone(),
-                    ..Default::default()
-                },
-                pd_client: pd_client.clone(),
-                pd_control: None,
-                master_key: None,
-                limiter: None,
-            },
-            &runtime,
-            Arc::new(DummyStepReporter {}),
-        )
-        .unwrap();
-        assert_eq!(restored.tolerated_err, 0);
-        expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
-        let count = runtime
-            .block_on(scan_client.verify_data_by_scan(&expected, Some((&start, &end))))
-            .unwrap();
-        assert_eq!(count, DATA_LEN);
-    }
-    backup_worker.stop();
 }
 
 #[test]

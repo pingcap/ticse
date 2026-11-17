@@ -8,7 +8,7 @@ mod state;
 pub(crate) mod worker;
 
 pub use requests::{
-    BackupResults, FlushResults, RangeRequest, collect_raft_log_backup_region_states,
+    BackupRange, BackupResults, FlushResults, collect_raft_log_backup_region_states,
 };
 pub(crate) use state::RegenerateSnapshotGauge;
 pub use state::{RaftLogBackupRegionState, is_export_enabled, new_initial_snapshot};
