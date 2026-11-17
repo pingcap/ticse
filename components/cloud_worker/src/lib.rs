@@ -1155,6 +1155,9 @@ pub struct Config {
 
     /// Startup-only multiplier for txn-chunk build and finalization memory
     /// admission. Must be finite and at least 1.0; this is not a heap bound.
+    /// Default 4.0 favors utilization while accepting modest sampled overshoots
+    /// on smaller chunks; receive capacity is charged separately. See
+    /// doc/features/txn_file.md for calibration and a conservative override.
     pub txn_chunk_builder_memory_estimate_factor: f64,
 
     pub push_metrics_addr: String,
@@ -1649,7 +1652,7 @@ mod tests {
         let default: Config = toml::from_str("").unwrap();
         assert_eq!(default.txn_chunk_builder_memory_estimate_factor, 4.0);
 
-        for factor in [1.0, 2.5, 4.0] {
+        for factor in [1.0, 2.5, 4.0, 6.0] {
             let mut config: Config = toml::from_str(&format!(
                 "txn-chunk-builder-memory-estimate-factor = {factor:.1}"
             ))

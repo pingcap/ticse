@@ -920,3 +920,6 @@ mod tests {
 
 #[cfg(test)]
 mod upload_tests;
+
+#[cfg(test)]
+mod memory_bench;

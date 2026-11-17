@@ -934,6 +934,8 @@ Reasoning:
   `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
   `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
   This accounts application payloads, not connection buffers or an RSS ceiling.
+  See [the calibration methodology and results](../../doc/features/txn_file.md#appendix-buffered-builder-memory-calibration)
+  when revisiting the factor.
 - Rejections are counted by endpoint and bounded
   `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
   txn admission rejections share this counter with `queue_full`/`wait_timeout`.

@@ -871,14 +871,13 @@ Design rationale:
 
 - Handles transaction chunk file creation for file-based transactions.
 - Integrates with DFS and local caching.
-- Dedicated txn admission precedes metadata and body polling. Uploads parse and
-  build incrementally, validating the trailing CRC32 before finalization and
-  publication. Shared memory charges use a configurable allowance (default 4x)
-  for encoded bytes and pending growth, plus receive capacity and fragments.
-  Receive storage drops before finalization and its capacity charge is released;
-  the builder/output allowance stays held. These estimates are not a peak heap
-  bound. After the builder drops, only output capacity remains charged through
-  DFS completion, including after an HTTP disconnect; admission also remains held.
+- Dedicated txn admission precedes metadata and body polling. Uploads receive the
+  whole body, validate CRC32, then build under shared admission for receive
+  capacity plus a configurable builder/output allowance. Receive storage drops
+  before finalization and its capacity charge is released; the builder/output
+  allowance stays held. These estimates are not a peak heap bound. After the
+  builder drops, only output capacity remains charged through DFS completion,
+  including after an HTTP disconnect; admission also remains held.
   See the
   [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
