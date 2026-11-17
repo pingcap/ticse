@@ -27,7 +27,7 @@ use crate::{
     restore::RestoreConfig,
     restore_keyspace::{
         BackupCluster, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
-        resolve_flush_and_restore_cluster, resolve_master_key,
+        SNAPSHOT_RESTORE_STORE_ID, resolve_flush_and_restore_cluster, resolve_master_key,
     },
 };
 
@@ -102,9 +102,11 @@ pub fn restore_keyspace(
         context.config.raft_log_backup_prefetch,
     ))?;
     reporter.report_step(RestoreStep::ReplayRaftLogBackup);
+    // Replay and restore open this store directory sequentially to reuse the
+    // local SST and IA caches.
     let snapshots = {
         let engine = ReplayEngine::open(
-            &working_path.join("replay"),
+            &working_path.join(SNAPSHOT_RESTORE_STORE_ID.to_string()),
             context.pd_client.clone(),
             context.dfs.clone(),
             context.config.security.clone(),

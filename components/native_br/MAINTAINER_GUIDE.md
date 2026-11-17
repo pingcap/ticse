@@ -651,6 +651,8 @@ Restore materializes replay output before initializing the restore cluster
   are derived from the final snapshots. Only DFS, encryption context, and
   durable snapshots cross this boundary, including lock-only transaction-file
   references; lock resolution may require another flush in the restore engine.
+  Both engines open the same store directory sequentially to reuse local file
+  caches; cache residency is separate from the durable snapshot boundary.
 - The Raft-log backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.

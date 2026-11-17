@@ -138,7 +138,7 @@ const RECENT_FILE_RETAIN_SKIP_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const RESTORE_SCHEDULE_GUARD_TTL: Duration = Duration::from_secs(60);
 const RESTORE_SCHEDULE_GUARD_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 
-const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
+pub(crate) const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
 const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
