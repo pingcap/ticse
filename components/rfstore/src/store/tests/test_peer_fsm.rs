@@ -2447,10 +2447,13 @@ fn test_follower_maintenance_tick_still_emits_apply_maintenance_without_active_r
 #[test]
 fn test_tidb_split_region_schedules_admin_split_reason() {
     ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
     let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
         pd_scheduler: Some(pd_scheduler),
     });
+    // Mark shutdown before the FSM is dropped, including during unwinding.
+    tikv_util::defer!(mark_shutdown());
     fsm.peer.raft_group.raft.state = Leader;
 
     let region = fsm.peer.region().clone();
@@ -2492,10 +2495,13 @@ fn test_tidb_split_region_schedules_admin_split_reason() {
 #[test]
 fn test_half_split_region_schedules_admin_split_reason() {
     ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
     let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
         pd_scheduler: Some(pd_scheduler),
     });
+    // Mark shutdown before the FSM is dropped, including during unwinding.
+    tikv_util::defer!(mark_shutdown());
     fsm.peer.raft_group.raft.state = Leader;
 
     let region = fsm.peer.region().clone();
