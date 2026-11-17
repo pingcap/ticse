@@ -444,7 +444,7 @@ where
     Ok(buffer)
 }
 
-/// Charge the planned receive capacity before copying.
+/// Charge geometric receive growth before allocating or copying.
 async fn reserve_receive_storage(
     buffer: &mut Vec<u8>,
     fragment_len: usize,
@@ -454,7 +454,13 @@ async fn reserve_receive_storage(
     let required_len = checked_sum(&[buffer.len(), fragment_len]).ok_or_else(receive_error)?;
     let growing = required_len > buffer.capacity();
     let planned_capacity = if growing {
-        required_len
+        // Explicit growth preserves amortized allocation cost while allowing
+        // admission to cover spare capacity before try_reserve_exact allocates.
+        buffer
+            .capacity()
+            .checked_mul(2)
+            .ok_or_else(receive_error)?
+            .max(required_len)
     } else {
         buffer.capacity()
     };
@@ -1037,7 +1043,8 @@ mod tests {
     #[tokio::test]
     async fn test_receive_waits_for_eof_without_builder_reservation() {
         let data = request_data(1);
-        let limiter = MemoryLimiter::new(data.len() as u64, None);
+        let receive_capacity = data.len().next_power_of_two();
+        let limiter = MemoryLimiter::new(receive_capacity as u64, None);
         let mut memory = upload_memory(&limiter);
         let body = hyper::Body::wrap_stream(
             futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(data.clone()))])
@@ -1056,18 +1063,46 @@ mod tests {
         ));
         let buffer = super::receive_body(body, &mut memory).await.unwrap();
         assert_eq!(buffer, data);
-        assert_eq!(limiter.used(), data.len() as u64);
+        assert_eq!(limiter.used(), receive_capacity as u64);
+        drop(buffer);
+        assert_quota_recovered(memory, &limiter);
+    }
+
+    #[tokio::test]
+    async fn test_small_receive_fragments_use_logarithmic_capacity_growth() {
+        let fragment = [42; 4096];
+        let body_len = 8 * 1024 * 1024;
+        let limiter = MemoryLimiter::new(body_len as u64, None);
+        let mut memory = upload_memory(&limiter);
+        let mut buffer = Vec::new();
+        let mut capacity_changes = 0;
+        for _ in 0..body_len / fragment.len() {
+            let previous_capacity = buffer.capacity();
+            reserve_receive_storage(&mut buffer, fragment.len(), &mut memory)
+                .await
+                .unwrap();
+            capacity_changes += usize::from(buffer.capacity() != previous_capacity);
+            assert_eq!(limiter.used(), buffer.capacity() as u64);
+            buffer.extend_from_slice(&fragment);
+        }
+        assert_eq!(buffer.len(), body_len);
+        assert!(buffer.iter().all(|byte| *byte == 42));
+        // Doubling from 4 KiB to 8 MiB needs at most twelve allocations.
+        assert!(
+            capacity_changes <= 12,
+            "{} capacity changes",
+            capacity_changes
+        );
         drop(buffer);
         assert_quota_recovered(memory, &limiter);
     }
 
     #[tokio::test]
     async fn test_receive_capacity_is_admitted_before_allocation() {
-        for fragment_len in [1, 2] {
+        for (fragment_len, charge) in [(1, 32), (2, 64), (34, 65)] {
             for admitted in [false, true] {
                 let mut buffer = vec![0; 32];
                 buffer.truncate(31);
-                let charge = 32.max(buffer.len() + fragment_len);
                 let limiter = MemoryLimiter::new((charge - usize::from(!admitted)) as u64, None);
                 let mut memory = upload_memory(&limiter);
                 let result = reserve_receive_storage(&mut buffer, fragment_len, &mut memory).await;
@@ -1094,6 +1129,29 @@ mod tests {
                 assert_quota_recovered(memory, &limiter);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_rejected_geometric_growth_preserves_buffer_and_charge() {
+        let limiter = MemoryLimiter::new(63, None);
+        let mut memory = upload_memory(&limiter);
+        let mut buffer = vec![42; 32];
+        reserve_receive_storage(&mut buffer, 0, &mut memory)
+            .await
+            .unwrap();
+        let response = reserve_receive_storage(&mut buffer, 1, &mut memory)
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+            "memory_receive"
+        );
+        assert_eq!(buffer, vec![42; 32]);
+        assert_eq!(buffer.capacity(), 32);
+        assert_eq!(limiter.used(), 32);
+        drop(buffer);
+        assert_quota_recovered(memory, &limiter);
     }
 
     #[tokio::test]

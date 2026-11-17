@@ -215,8 +215,11 @@ Finalization retains 6× rather than 4×. These are reservation ratios, not meas
 throughput changes. Choose an override using representative workload measurements;
 neither value guarantees coverage of allocation-event peaks or an RSS bound.
 
-Reception remains a separate limitation: exact incremental growth can overlap
-old and new allocations and incur allocator rounding. The exact-128-MiB inputs
-reached about **288 MiB** of sampled receive heap before builder admission.
-Changing this factor does not cover that receive-phase transient, HTTP/DFS
-allocations, or turn the shared limiter into an RSS ceiling.
+Reception remains a separate limitation: buffer growth can overlap old and new
+allocations and incur allocator rounding. The historical exact-growth receiver
+reached about **288 MiB** of sampled receive heap for the exact-128-MiB inputs
+before builder admission. The current receiver instead admits explicit geometric
+growth before allocation, trading charged spare capacity for amortized receive
+cost; these historical measurements do not characterize that policy. Changing
+the builder factor does not cover receive-phase transients, HTTP/DFS allocations,
+or turn the shared limiter into an RSS ceiling.

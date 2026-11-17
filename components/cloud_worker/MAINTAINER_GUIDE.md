@@ -916,8 +916,11 @@ Reasoning:
   independent of memory admission.
 - Reception charges only planned receive capacity before copying, excluding the
   short-lived transport fragment and transient old/new allocation overlap when
-  growing. The contiguous body buffer requests only the capacity needed for
-  received bytes. Declared lengths check framing, never authorize preallocation.
+  growing. The contiguous body buffer grows to the greater of twice its current
+  capacity and the actual required length, admitting the entire target before
+  allocation. Charged spare capacity preserves amortized receive cost but can
+  reduce admission concurrency. Declared lengths check framing, never authorize
+  preallocation.
 - After checksum validation, one shared memory admission charges
   `body capacity + ceil(factor * body length)` before creating the builder. The
   startup-only `txn-chunk-builder-memory-estimate-factor` defaults to `4.0` and
