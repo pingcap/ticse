@@ -25,6 +25,7 @@ use kvengine::{
         TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2, txn_file::TxnChunkBuilder,
     },
 };
+use tikv_util::math::checked_sum;
 
 use crate::{
     common::{UploadMemoryReservation, get_param, make_response, reject_upload},
@@ -367,20 +368,11 @@ impl TxnChunkStream {
         // Charge the entire current transport fragment, but copy and parse only
         // bounded slices. Large advertised values do not authorize allocation.
         for batch in fragment.chunks(TXN_CHUNK_RECEIVE_WINDOW) {
-            let receive_error = || UploadMemoryReservation::reject("txn_chunk", "memory_receive");
-            let builder_and_fragment_bytes = self
-                .encoded_bytes
-                .checked_add(fragment.len())
-                .ok_or_else(receive_error)?;
-            let required_buffer_len = self
-                .buffer
-                .len()
-                .checked_add(batch.len())
-                .ok_or_else(receive_error)?;
             reserve_batch_storage(
                 &mut self.buffer,
-                required_buffer_len,
-                builder_and_fragment_bytes,
+                self.encoded_bytes,
+                fragment.len(),
+                batch.len(),
                 memory,
             )?;
             self.buffer.extend_from_slice(batch);
@@ -446,63 +438,54 @@ impl TxnChunkStream {
     }
 }
 
-/// Admit an entire batch before appending or parsing it. The high-water charge
-/// covers max(receive reallocation peak, parsing peak), not their sum.
+/// Admit an entire batch before allocating receive storage, appending or
+/// parsing. Retain the high-water charge until finalization drops receive
+/// storage.
 fn reserve_batch_storage(
     buffer: &mut Vec<u8>,
-    required_buffer_len: usize,
-    builder_and_fragment_bytes: usize,
-    memory: &mut UploadMemoryReservation,
-) -> std::result::Result<(), Response<Body>> {
-    reserve_receive_storage(
-        buffer,
-        required_buffer_len,
-        builder_and_fragment_bytes,
-        memory,
-    )?;
-    // The full buffered length bounds builder growth, including entries spanning
-    // batches; receive capacity and the transport fragment remain live in parallel.
-    let parse_peak_bytes = builder_and_fragment_bytes
-        .checked_add(buffer.capacity())
-        .and_then(|bytes| bytes.checked_add(required_buffer_len))
-        .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_build"))?;
-    memory.try_grow_to(parse_peak_bytes, "memory_build")
-}
-
-/// Reserve builder estimate + receive capacity + current fragment, including
-/// old/new receive storage overlap on growth. Keep one high-water charge during
-/// reception; finalization releases dropped storage. Previous-key storage is
-/// uncharged, so this is not an exact heap/RSS bound.
-fn reserve_receive_storage(
-    buffer: &mut Vec<u8>,
-    required_buffer_len: usize,
-    builder_and_fragment_bytes: usize,
+    encoded_bytes: usize,
+    fragment_len: usize,
+    batch_len: usize,
     memory: &mut UploadMemoryReservation,
 ) -> std::result::Result<(), Response<Body>> {
     let receive_error = || UploadMemoryReservation::reject("txn_chunk", "memory_receive");
-    let new_allocation_capacity = if required_buffer_len > buffer.capacity() {
+    let required_buffer_len = buffer
+        .len()
+        .checked_add(batch_len)
+        .ok_or_else(receive_error)?;
+    let planned_capacity = if required_buffer_len > buffer.capacity() {
         required_buffer_len
             .max(buffer.capacity().checked_mul(2).ok_or_else(receive_error)?)
             .max(8)
     } else {
-        0
+        buffer.capacity()
     };
-    // Growth may retain the old allocation while allocating the new capacity;
-    // without growth, the new allocation is zero and only existing capacity counts.
-    let receive_peak_bytes = builder_and_fragment_bytes
-        .checked_add(buffer.capacity())
-        .and_then(|bytes| bytes.checked_add(new_allocation_capacity))
-        .ok_or_else(receive_error)?;
-    memory.try_grow_to(receive_peak_bytes, "memory_receive")?;
-    if new_allocation_capacity != 0 {
+    // Builder + fragment + receive capacity + buffered bytes (builder growth).
+    // This parsing peak also covers reallocation: on growth, buffered length
+    // exceeds old capacity. Entries spanning batches are included in full.
+    let required_memory = checked_sum(&[
+        encoded_bytes,
+        fragment_len,
+        planned_capacity,
+        required_buffer_len,
+    ])
+    .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_build"))?;
+    memory.try_grow_to(required_memory, "memory_build")?;
+    reserve_receive_storage(buffer, planned_capacity)
+}
+
+/// Allocate receive capacity after memory admission, without changing the
+/// charge.
+fn reserve_receive_storage(
+    buffer: &mut Vec<u8>,
+    planned_capacity: usize,
+) -> std::result::Result<(), Response<Body>> {
+    if planned_capacity > buffer.capacity() {
+        // Allocator excess capacity is uncharged until the next batch, if any.
+        // Together with uncharged builder overhead, this is not a heap/RSS bound.
         buffer
-            .try_reserve_exact(new_allocation_capacity - buffer.len())
-            .map_err(|_| receive_error())?;
-        // Allocator slack is not specified by Vec's reserve API.
-        let receive_bytes = builder_and_fragment_bytes
-            .checked_add(buffer.capacity())
-            .ok_or_else(receive_error)?;
-        memory.try_grow_to(receive_bytes, "memory_receive")?;
+            .try_reserve_exact(planned_capacity - buffer.len())
+            .map_err(|_| UploadMemoryReservation::reject("txn_chunk", "memory_receive"))?;
     }
     Ok(())
 }
@@ -675,7 +658,7 @@ mod tests {
 
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         dfs.get_runtime().block_on(async {
-            for (budget, reason) in [(100, "memory_receive"), (300, "memory_build")] {
+            for budget in [100, 300] {
                 let polls = Arc::new(AtomicUsize::new(0));
                 let count = polls.clone();
                 let data = bytes::Bytes::from(request_data(1));
@@ -702,7 +685,7 @@ mod tests {
                 assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(
                     hyper::body::to_bytes(response.into_body()).await.unwrap(),
-                    reason
+                    "memory_build"
                 );
                 assert_eq!(polls.load(Ordering::SeqCst), 1);
                 assert!(
@@ -1032,30 +1015,87 @@ mod tests {
     fn test_txn_batch_reservation_covers_larger_peak_without_summing_phases() {
         for grow_buffer in [false, true] {
             let mut buffer = vec![0; 32];
-            let required_buffer_len = buffer.len() + usize::from(grow_buffer);
+            buffer.truncate(31);
+            let batch_len = if grow_buffer { 2 } else { 1 };
+            let required_buffer_len = buffer.len() + batch_len;
             let expected_capacity = if grow_buffer {
                 buffer.capacity() * 2
             } else {
                 buffer.capacity()
             };
-            let builder_and_fragment_bytes = 128;
+            let encoded_bytes = 96;
+            let fragment_len = 32;
             let parse_peak_bytes =
-                builder_and_fragment_bytes + expected_capacity + required_buffer_len;
+                encoded_bytes + fragment_len + expected_capacity + required_buffer_len;
             let limiter = tikv_util::memory::MemoryLimiter::new(parse_peak_bytes as u64, None);
             let mut memory =
                 crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
             super::reserve_batch_storage(
                 &mut buffer,
-                required_buffer_len,
-                builder_and_fragment_bytes,
+                encoded_bytes,
+                fragment_len,
+                batch_len,
                 &mut memory,
             )
             .unwrap();
             assert_eq!(limiter.used() as usize, parse_peak_bytes);
             assert!(buffer.capacity() >= required_buffer_len);
-            assert_eq!(buffer.len(), 32);
+            assert_eq!(buffer.len(), 31);
             drop(buffer);
             drop(memory);
+            assert_eq!(limiter.used(), 0);
+        }
+    }
+
+    #[test]
+    fn test_txn_batch_reservation_includes_existing_capacity_and_retains_high_water() {
+        let mut buffer = Vec::with_capacity(256);
+        buffer.extend_from_slice(&[0; 8]);
+        let limiter = tikv_util::memory::MemoryLimiter::new(1024, None);
+        let mut memory =
+            crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+        // Existing capacity includes any excess returned by an earlier allocation.
+        let expected_charge = 96 + 32 + buffer.capacity() + buffer.len() + 8;
+        super::reserve_batch_storage(&mut buffer, 96, 32, 8, &mut memory).unwrap();
+        assert_eq!(limiter.used() as usize, expected_charge);
+        assert_eq!(buffer.len(), 8);
+
+        buffer.clear();
+        super::reserve_batch_storage(&mut buffer, 96, 1, 1, &mut memory).unwrap();
+        assert_eq!(limiter.used() as usize, expected_charge);
+        drop(buffer);
+        drop(memory);
+        assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_txn_batch_length_overflow_rejects_before_allocation() {
+        for (encoded_bytes, fragment_len, batch_len, reason) in [
+            (0, usize::MAX, usize::MAX, "memory_receive"),
+            (usize::MAX, 1, 1, "memory_build"),
+            (0, usize::MAX, 1, "memory_build"),
+            (0, 0, usize::MAX - 8, "memory_build"),
+        ] {
+            let mut buffer = vec![0; 8];
+            let capacity = buffer.capacity();
+            let limiter = tikv_util::memory::MemoryLimiter::new(u64::MAX, None);
+            let mut memory =
+                crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+            let response = super::reserve_batch_storage(
+                &mut buffer,
+                encoded_bytes,
+                fragment_len,
+                batch_len,
+                &mut memory,
+            )
+            .unwrap_err();
+            assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                block_on(hyper::body::to_bytes(response.into_body())).unwrap(),
+                reason
+            );
+            assert_eq!(buffer.len(), 8);
+            assert_eq!(buffer.capacity(), capacity);
             assert_eq!(limiter.used(), 0);
         }
     }
@@ -1068,8 +1108,8 @@ mod tests {
                 encode_entry(&mut data, key, super::OP_PUT, 0, &[42; 100], version);
             }
             data.put_u32_le(crc32fast::hash(&data));
-            // Receive storage fits, but reserving the entire batch's builder
-            // growth does not. No entry may reach the builder before admission.
+            // Receive storage alone would fit, but the full batch estimate does
+            // not. Neither allocation nor builder insertion may precede admission.
             let limiter = tikv_util::memory::MemoryLimiter::new((data.len() * 3 - 1) as u64, None);
             let mut memory =
                 crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
@@ -1083,6 +1123,7 @@ mod tests {
             assert_eq!(stream.encoded_bytes, 0);
             assert!(stream.previous_key.is_empty());
             assert!(stream.buffer.is_empty());
+            assert_eq!(stream.buffer.capacity(), 0);
             drop(stream);
             drop(memory);
             assert_eq!(limiter.used(), 0);
@@ -1520,8 +1561,8 @@ mod tests {
                 let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
                 let mut memory =
                     crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
-                // The current fragment and receive allocation fit, but adding
-                // the first entry's builder estimate does not.
+                // The current fragment and receive allocation alone would fit,
+                // but the full batch's builder-growth estimate does not.
                 let response = super::create_txn_chunk(
                     155,
                     dfs.clone(),

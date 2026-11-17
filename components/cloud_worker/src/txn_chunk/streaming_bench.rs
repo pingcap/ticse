@@ -96,7 +96,20 @@ async fn buffered(
     while let Some(fragment) = body.data().await {
         let fragment = fragment.unwrap();
         let required_buffer_len = input.len() + fragment.len();
-        reserve_receive_storage(&mut input, required_buffer_len, fragment.len(), memory).unwrap();
+        let growing = required_buffer_len > input.capacity();
+        let planned_capacity = if growing {
+            required_buffer_len.max(input.capacity() * 2).max(8)
+        } else {
+            input.capacity()
+        };
+        // Preserve the old receive-only admission for the buffered baseline.
+        let receive_peak =
+            fragment.len() + input.capacity() + if growing { planned_capacity } else { 0 };
+        memory.try_grow_to(receive_peak, "memory_receive").unwrap();
+        reserve_receive_storage(&mut input, planned_capacity).unwrap();
+        memory
+            .try_grow_to(fragment.len() + input.capacity(), "memory_receive")
+            .unwrap();
         input.extend_from_slice(&fragment);
     }
     let data_len = input.len() - 4;

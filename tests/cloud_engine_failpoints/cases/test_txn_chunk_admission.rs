@@ -365,7 +365,7 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     }
     // Declared lengths do not reserve the whole request. Reception, not the
     // header, causes a memory rejection when actual bytes exceed the budget.
-    let before_receive = rejected("memory_receive");
+    let before_build = rejected("memory_build");
     let mut large = vec![];
     large.put_u16_le(8);
     large.extend_from_slice(b"key00001");
@@ -377,10 +377,10 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
         fixture.post_data(&large, 1, false),
         StatusCode::SERVICE_UNAVAILABLE,
     );
-    assert_eq!(rejected("memory_receive"), before_receive + 1.0);
+    assert_eq!(rejected("memory_build"), before_build + 1.0);
     fixture.wait_for(|| reserved() == 0.0);
-    // The incomplete value fits during reception, but its builder estimate plus
-    // receive storage does not. No second full-request allocation is required.
+    // Receive storage alone would fit, but the full batch estimate does not.
+    // No second full-request allocation is required.
     let before = rejected("memory_build");
     let mut data = vec![];
     data.put_u16_le(8);
