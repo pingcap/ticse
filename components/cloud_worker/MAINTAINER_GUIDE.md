@@ -918,20 +918,22 @@ Reasoning:
   the window, not total request length; a large value still requires contiguous
   buffering. Declared lengths check framing, never authorize preallocation.
 - Before allocating receive storage, one shared memory admission per batch charges
-  `cumulative encoded entry bytes + current fragment length + planned receive
-  capacity + post-append buffered length`. Buffered length bounds builder growth,
-  including incomplete entries and checksum bytes. This parsing peak also covers
-  old/new receive allocation overlap: growth requires buffered length to exceed
-  old capacity. No per-entry admission checks are needed.
+  `ceil(factor * (cumulative encoded entry bytes + post-append buffered length)) +
+  current fragment length + planned receive capacity`. The startup-only
+  `txn-chunk-builder-memory-estimate-factor` defaults to `4.0` and must be finite
+  and at least `1.0`. Buffered length bounds potential builder growth, including
+  incomplete entries and checksum bytes; the factor also allows for builder/output
+  overlap during finalization. Unrepresentable estimates reject admission. Buffered
+  bytes also cover old/new receive allocation overlap because growth requires
+  exceeding old capacity. No per-entry admission checks are needed.
   This heuristic is not a peak heap bound: allocator excess capacity is included
   only in the next batch's admission, if any; previous-key storage (keys have u16
   lengths), builder indexes and temporaries are not separately charged.
-  Receive storage drops before finalization, releasing
-  its high-water charge. Finalization admits twice cumulative encoded entry bytes
-  for the builder and separate output, and can remain the overall peak. After the
-  builder drops, the charge is reconciled to actual output capacity and retained
-  through DFS retries, even after a disconnect. Admission failure stops work and
-  returns `503` without waiting for quota.
+  Receive storage drops before finalization, but its high-water charge remains
+  held to avoid a separate phase estimate and resize. This temporarily over-reserves
+  freed receive storage. After the builder drops, the charge is reconciled to
+  actual output capacity and retained through DFS retries, even after a disconnect.
+  Admission failure stops work and returns `503` without waiting for quota.
   `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
   `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
   This accounts application payloads, not connection buffers or an RSS ceiling.

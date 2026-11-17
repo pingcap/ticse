@@ -44,10 +44,6 @@ const TXN_CHUNK_API_V1: u32 = 1;
 // is used for pessimistic txn mutation.
 const TXN_CHUNK_API_V2: u32 = 2;
 
-// Estimate builder plus output memory from cumulative encoded entry bytes.
-// Indexes, allocation slack and temporary allocations can exceed this
-// heuristic.
-const TXN_CHUNK_FINISH_MEMORY_ESTIMATE_FACTOR: usize = 2;
 const TXN_CHUNK_RECEIVE_WINDOW: usize = 64 * 1024;
 
 pub fn is_valid_txn_chunk_api_version(v: u32) -> bool {
@@ -126,7 +122,7 @@ pub(crate) async fn handle_txn_chunk(
         ctx.dfs.clone(),
         body,
         &keyspace_info,
-        ctx.txn_chunk_handler.target_block_size,
+        &ctx.txn_chunk_handler,
         api_version,
         &mut memory,
     )
@@ -219,18 +215,19 @@ pub(crate) async fn create_txn_chunk(
     dfs: Arc<dyn Dfs>,
     body: Body,
     keyspace_info: &KeyspaceInfo,
-    target_block_size: usize,
+    handler: &TxnChunkHandler,
     api_version: u32,
     memory: &mut UploadMemoryReservation,
 ) -> hyper::Result<Response<Body>> {
     let file_format = api_version_to_txn_file_format_version(api_version);
     let builder = TxnChunkBuilder::new(
         chunk_id,
-        target_block_size,
+        handler.target_block_size,
         keyspace_info.encryption_key.clone(),
         file_format,
     );
-    let mut stream = TxnChunkStream::new(builder, api_version);
+    let mut stream =
+        TxnChunkStream::new(builder, api_version, handler.builder_memory_estimate_factor);
     if let Err(response) = stream.receive(body, memory).await {
         return Ok(response);
     }
@@ -268,21 +265,27 @@ struct Entry<'a> {
 struct TxnChunkStream {
     builder: TxnChunkBuilder,
     api_version: u32,
+    builder_memory_estimate_factor: f64,
     buffer: Vec<u8>,
     previous_key: Option<Vec<u8>>,
-    // Cumulative encoded entry lengths, used as a heuristic for builder memory.
-    builder_estimate_bytes: usize,
+    // Cumulative encoded length of entries added to the builder.
+    encoded_entry_bytes: usize,
     crc: crc32fast::Hasher,
 }
 
 impl TxnChunkStream {
-    fn new(builder: TxnChunkBuilder, api_version: u32) -> Self {
+    fn new(
+        builder: TxnChunkBuilder,
+        api_version: u32,
+        builder_memory_estimate_factor: f64,
+    ) -> Self {
         Self {
             builder,
             api_version,
+            builder_memory_estimate_factor,
             buffer: Vec::new(),
             previous_key: None,
-            builder_estimate_bytes: 0,
+            encoded_entry_bytes: 0,
             crc: crc32fast::Hasher::new(),
         }
     }
@@ -291,20 +294,15 @@ impl TxnChunkStream {
         self.builder
     }
 
-    /// Release receive storage, admit builder/output overlap, then retain only
-    /// the output allocation's charge through upload.
+    /// Drop receive storage, retain the batch reservation through finalization,
+    /// then charge only the output allocation through upload.
     fn finish(
         self,
         memory: &mut UploadMemoryReservation,
     ) -> std::result::Result<Vec<u8>, Response<Body>> {
-        let builder_estimate_bytes = self.builder_estimate_bytes;
         let mut builder = self.into_builder();
-        let finish_estimate = builder_estimate_bytes
-            .checked_mul(TXN_CHUNK_FINISH_MEMORY_ESTIMATE_FACTOR)
-            .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_finish"))?;
-        // Reuse already-held quota instead of releasing and reacquiring space
-        // that finalization still needs.
-        memory.try_resize_to(finish_estimate, "memory_finish")?;
+        // Retaining the batch reservation over-reserves freed receive storage,
+        // but avoids a separate finalization estimate and quota resize.
         let mut output = Vec::new();
         builder
             .finish(&mut output)
@@ -369,9 +367,10 @@ impl TxnChunkStream {
         for batch in fragment.chunks(TXN_CHUNK_RECEIVE_WINDOW) {
             reserve_batch_storage(
                 &mut self.buffer,
-                self.builder_estimate_bytes,
+                self.encoded_entry_bytes,
                 fragment.len(),
                 batch.len(),
+                self.builder_memory_estimate_factor,
                 memory,
             )?;
             self.buffer.extend_from_slice(batch);
@@ -402,8 +401,8 @@ impl TxnChunkStream {
                 ));
             }
             let build_error = || UploadMemoryReservation::reject("txn_chunk", "memory_build");
-            let builder_estimate_bytes = self
-                .builder_estimate_bytes
+            let encoded_entry_bytes = self
+                .encoded_entry_bytes
                 .checked_add(entry.encoded_len)
                 .ok_or_else(build_error)?;
             self.builder
@@ -414,7 +413,7 @@ impl TxnChunkStream {
             previous_key.extend_from_slice(&inner_key);
             self.crc
                 .update(&self.buffer[consumed..consumed + entry.encoded_len]);
-            self.builder_estimate_bytes = builder_estimate_bytes;
+            self.encoded_entry_bytes = encoded_entry_bytes;
             consumed += entry.encoded_len;
         }
         // Compact once per batch, not once per entry.
@@ -444,13 +443,14 @@ impl TxnChunkStream {
 }
 
 /// Admit an entire batch before allocating receive storage, appending or
-/// parsing. Retain the high-water charge until finalization drops receive
-/// storage.
+/// parsing. Retain the high-water charge through finalization until the builder
+/// drops.
 fn reserve_batch_storage(
     buffer: &mut Vec<u8>,
-    builder_estimate_bytes: usize,
+    encoded_entry_bytes: usize,
     fragment_len: usize,
     batch_len: usize,
+    builder_memory_estimate_factor: f64,
     memory: &mut UploadMemoryReservation,
 ) -> std::result::Result<(), Response<Body>> {
     let receive_error = || UploadMemoryReservation::reject("txn_chunk", "memory_receive");
@@ -465,16 +465,19 @@ fn reserve_batch_storage(
     } else {
         buffer.capacity()
     };
-    // Builder + fragment + receive capacity + buffered bytes (builder growth).
-    // This parsing peak also covers reallocation: on growth, buffered length
-    // exceeds old capacity. Entries spanning batches are included in full.
-    let required_memory = checked_sum(&[
-        builder_estimate_bytes,
-        fragment_len,
-        planned_capacity,
-        required_buffer_len,
-    ])
-    .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_build"))?;
+    // Include buffered bytes as potential builder growth, even across batches.
+    // The same estimate allows for builder/output overlap during finalization.
+    // Buffered bytes also cover old receive storage during reallocation.
+    let build_error = || UploadMemoryReservation::reject("txn_chunk", "memory_build");
+    let builder_bytes =
+        checked_sum(&[encoded_entry_bytes, required_buffer_len]).ok_or_else(build_error)?;
+    let builder_memory = (builder_bytes as f64 * builder_memory_estimate_factor).ceil();
+    // Reject before the float-to-integer cast, which would otherwise saturate.
+    if !builder_memory.is_finite() || builder_memory >= usize::MAX as f64 {
+        return Err(build_error());
+    }
+    let required_memory = checked_sum(&[builder_memory as usize, fragment_len, planned_capacity])
+        .ok_or_else(build_error)?;
     memory.try_grow_to(required_memory, "memory_build")?;
     reserve_receive_storage(buffer, planned_capacity)
 }
@@ -561,11 +564,15 @@ pub(crate) struct KeyspaceInfo {
 
 pub(crate) struct TxnChunkHandler {
     target_block_size: usize,
+    builder_memory_estimate_factor: f64,
 }
 
 impl TxnChunkHandler {
-    pub(crate) fn new(target_block_size: usize) -> Self {
-        Self { target_block_size }
+    pub(crate) fn new(target_block_size: usize, builder_memory_estimate_factor: f64) -> Self {
+        Self {
+            target_block_size,
+            builder_memory_estimate_factor,
+        }
     }
 
     async fn acquire_keyspace_info(
@@ -631,7 +638,7 @@ mod tests {
             dfs,
             body.into(),
             keyspace_info,
-            target_block_size,
+            &new_handler(target_block_size),
             api_version,
             &mut memory,
         )
@@ -639,6 +646,10 @@ mod tests {
         drop(memory);
         assert_eq!(limiter.used(), 0);
         response
+    }
+
+    fn new_handler(target_block_size: usize) -> super::TxnChunkHandler {
+        super::TxnChunkHandler::new(target_block_size, 4.0)
     }
 
     fn new_stream(api_version: u32) -> super::TxnChunkStream {
@@ -650,6 +661,7 @@ mod tests {
                 super::api_version_to_txn_file_format_version(api_version),
             ),
             api_version,
+            4.0,
         )
     }
 
@@ -677,7 +689,7 @@ mod tests {
                     &KeyspaceInfo {
                         encryption_key: None,
                     },
-                    TARGET_BLOCK_SIZE_DEF,
+                    &new_handler(TARGET_BLOCK_SIZE_DEF),
                     1,
                     &mut memory,
                 )
@@ -745,7 +757,7 @@ mod tests {
                 &KeyspaceInfo {
                     encryption_key: None,
                 },
-                TARGET_BLOCK_SIZE_DEF,
+                &new_handler(TARGET_BLOCK_SIZE_DEF),
                 1,
                 &mut memory,
             )
@@ -854,7 +866,7 @@ mod tests {
                             &KeyspaceInfo {
                                 encryption_key: encryption_key.clone(),
                             },
-                            32,
+                            &new_handler(32),
                             version,
                             &mut memory,
                         )
@@ -908,7 +920,8 @@ mod tests {
             tokio::pin!(receive);
             assert!(futures::poll!(&mut receive).is_pending());
         }
-        assert_eq!(stream.builder_estimate_bytes, request_data(1).len() - 4);
+        assert_eq!(stream.encoded_entry_bytes, request_data(1).len() - 4);
+        assert!(limiter.used() as usize >= stream.encoded_entry_bytes * 4);
         assert_eq!(stream.buffer.len(), 4);
         stream.validate_checksum().unwrap();
         let mut output = Vec::new();
@@ -916,6 +929,49 @@ mod tests {
         assert!(!output.is_empty());
         drop(memory);
         assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_txn_receive_reserves_finalization_headroom_across_batches() {
+        for version in [1, 2] {
+            let mut data = Vec::new();
+            for i in 0..100 {
+                encode_entry(
+                    &mut data,
+                    format!("key{i:08}").as_bytes(),
+                    super::OP_PUT,
+                    0,
+                    &[42; 100],
+                    version,
+                );
+            }
+            let encoded_len = data.len();
+            data.put_u32_le(crc32fast::hash(&data));
+            let body = hyper::Body::wrap_stream(futures::stream::iter(
+                data.chunks(128)
+                    .map(|chunk| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(chunk)))
+                    .collect::<Vec<_>>(),
+            ));
+            let limiter = tikv_util::memory::MemoryLimiter::new(65536, None);
+            let mut memory =
+                crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+            let mut stream = new_stream(version);
+            block_on(stream.receive(body, &mut memory)).unwrap();
+            assert_eq!(stream.encoded_entry_bytes, encoded_len);
+            assert!(limiter.used() >= (encoded_len * 4) as u64);
+
+            // Finalization uses the existing reservation even when other work
+            // holds all remaining quota.
+            let other_charge = limiter.capacity() - limiter.used();
+            let other = limiter.acquire(other_charge).unwrap();
+            let output = stream.finish(&mut memory).unwrap();
+            assert_eq!(limiter.used(), other_charge + output.capacity() as u64);
+            drop(output);
+            drop(memory);
+            assert_eq!(limiter.used(), other_charge);
+            drop(other);
+            assert_eq!(limiter.used(), 0);
+        }
     }
 
     #[test]
@@ -940,7 +996,7 @@ mod tests {
             .push_fragment(&crc.finalize().to_le_bytes(), &mut memory)
             .unwrap();
         stream.validate_checksum().unwrap();
-        assert!(stream.builder_estimate_bytes > 10 * 1024 * 1024);
+        assert!(stream.encoded_entry_bytes > 10 * 1024 * 1024);
         assert!(high_water <= 4 * entry.len());
         drop(stream);
         drop(memory);
@@ -960,12 +1016,12 @@ mod tests {
                 .push_fragment(&data[..entry_len], &mut memory)
                 .unwrap();
             assert!(stream.previous_key.is_none());
-            assert_eq!(stream.builder_estimate_bytes, 0);
+            assert_eq!(stream.encoded_entry_bytes, 0);
             for (i, byte) in data[entry_len..].iter().enumerate() {
                 stream.push_fragment(&[*byte], &mut memory).unwrap();
                 assert_eq!(stream.previous_key.is_some(), i == 3);
                 assert_eq!(
-                    stream.builder_estimate_bytes,
+                    stream.encoded_entry_bytes,
                     if i == 3 { entry_len } else { 0 }
                 );
             }
@@ -1010,8 +1066,7 @@ mod tests {
         assert!(stream.previous_key.is_some());
         assert_eq!(
             limiter.used() as usize,
-            stream.builder_estimate_bytes
-                + stream.buffer.len()
+            (stream.encoded_entry_bytes + stream.buffer.len()) * 4
                 + stream.buffer.capacity()
                 + fragment_len
         );
@@ -1021,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_batch_reservation_covers_larger_peak_without_summing_phases() {
+    fn test_txn_batch_reservation_covers_build_and_finish_with_receive_storage() {
         for grow_buffer in [false, true] {
             let mut buffer = vec![0; 32];
             buffer.truncate(31);
@@ -1032,18 +1087,19 @@ mod tests {
             } else {
                 buffer.capacity()
             };
-            let builder_estimate_bytes = 96;
+            let encoded_entry_bytes = 96;
             let fragment_len = 32;
             let parse_peak_bytes =
-                builder_estimate_bytes + fragment_len + expected_capacity + required_buffer_len;
+                (encoded_entry_bytes + required_buffer_len) * 4 + fragment_len + expected_capacity;
             let limiter = tikv_util::memory::MemoryLimiter::new(parse_peak_bytes as u64, None);
             let mut memory =
                 crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
             super::reserve_batch_storage(
                 &mut buffer,
-                builder_estimate_bytes,
+                encoded_entry_bytes,
                 fragment_len,
                 batch_len,
+                4.0,
                 &mut memory,
             )
             .unwrap();
@@ -1057,6 +1113,112 @@ mod tests {
     }
 
     #[test]
+    fn test_txn_batch_fractional_memory_estimate_rounds_up_before_admission() {
+        for (factor, expected_charge) in [(1.0, 14), (2.5, 22), (4.0, 29)] {
+            for budget in [expected_charge - 1, expected_charge] {
+                let mut buffer = Vec::new();
+                let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
+                let mut memory =
+                    crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                // ceil((4 encoded bytes + 1 pending byte) * factor),
+                // plus a 1-byte fragment and the minimum 8-byte receive capacity.
+                let result =
+                    super::reserve_batch_storage(&mut buffer, 4, 1, 1, factor, &mut memory);
+                if budget < expected_charge {
+                    let response = result.unwrap_err();
+                    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(
+                        block_on(hyper::body::to_bytes(response.into_body())).unwrap(),
+                        "memory_build"
+                    );
+                    assert_eq!(buffer.capacity(), 0);
+                    assert_eq!(limiter.used(), 0);
+                } else {
+                    result.unwrap();
+                    assert!(buffer.capacity() >= 1);
+                    assert_eq!(limiter.used(), expected_charge);
+                }
+                assert!(buffer.is_empty());
+                drop(buffer);
+                drop(memory);
+                assert_eq!(limiter.used(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_txn_batch_scaled_estimate_overflow_rejects_before_allocation() {
+        for factor in [f64::MAX, usize::MAX as f64] {
+            let mut buffer = vec![0; 8];
+            let capacity = buffer.capacity();
+            let limiter = tikv_util::memory::MemoryLimiter::new(u64::MAX, None);
+            let mut memory =
+                crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+            let response = super::reserve_batch_storage(&mut buffer, 0, 1, 1, factor, &mut memory)
+                .unwrap_err();
+            assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                block_on(hyper::body::to_bytes(response.into_body())).unwrap(),
+                "memory_build"
+            );
+            assert_eq!(buffer.len(), 8);
+            assert_eq!(buffer.capacity(), capacity);
+            assert_eq!(limiter.used(), 0);
+        }
+    }
+
+    #[test]
+    fn test_txn_chunk_builder_memory_factor_controls_upload_admission() {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        dfs.get_runtime().block_on(async {
+            for version in [1, 2] {
+                for (factor, status, chunk_id) in [
+                    (2.5, http::StatusCode::OK, 155),
+                    (4.0, http::StatusCode::SERVICE_UNAVAILABLE, 156),
+                ] {
+                    let data = request_data(version);
+                    let limiter =
+                        tikv_util::memory::MemoryLimiter::new((data.len() * 5) as u64, None);
+                    let mut memory =
+                        crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                    let handler = super::TxnChunkHandler::new(TARGET_BLOCK_SIZE_DEF, factor);
+                    let response = super::create_txn_chunk(
+                        chunk_id,
+                        dfs.clone(),
+                        data.into(),
+                        &KeyspaceInfo {
+                            encryption_key: None,
+                        },
+                        &handler,
+                        version,
+                        &mut memory,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(response.status(), status);
+                    if status != http::StatusCode::OK {
+                        assert_eq!(
+                            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                            "memory_build"
+                        );
+                    }
+                    assert_eq!(
+                        dfs.exists(
+                            chunk_id,
+                            dfs::Options::default().with_type(FileType::TxnChunk)
+                        )
+                        .await
+                        .unwrap(),
+                        status == http::StatusCode::OK
+                    );
+                    drop(memory);
+                    assert_eq!(limiter.used(), 0);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn test_txn_batch_reservation_includes_existing_capacity_and_retains_high_water() {
         let mut buffer = Vec::with_capacity(256);
         buffer.extend_from_slice(&[0; 8]);
@@ -1064,13 +1226,13 @@ mod tests {
         let mut memory =
             crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
         // Existing capacity includes any excess returned by an earlier allocation.
-        let expected_charge = 96 + 32 + buffer.capacity() + buffer.len() + 8;
-        super::reserve_batch_storage(&mut buffer, 96, 32, 8, &mut memory).unwrap();
+        let expected_charge = (96 + buffer.len() + 8) * 4 + 32 + buffer.capacity();
+        super::reserve_batch_storage(&mut buffer, 96, 32, 8, 4.0, &mut memory).unwrap();
         assert_eq!(limiter.used() as usize, expected_charge);
         assert_eq!(buffer.len(), 8);
 
         buffer.clear();
-        super::reserve_batch_storage(&mut buffer, 96, 1, 1, &mut memory).unwrap();
+        super::reserve_batch_storage(&mut buffer, 96, 1, 1, 4.0, &mut memory).unwrap();
         assert_eq!(limiter.used() as usize, expected_charge);
         drop(buffer);
         drop(memory);
@@ -1079,9 +1241,10 @@ mod tests {
 
     #[test]
     fn test_txn_batch_length_overflow_rejects_before_allocation() {
-        for (builder_estimate_bytes, fragment_len, batch_len, reason) in [
+        for (encoded_entry_bytes, fragment_len, batch_len, reason) in [
             (0, usize::MAX, usize::MAX, "memory_receive"),
             (usize::MAX, 1, 1, "memory_build"),
+            (usize::MAX / 4, 0, 1, "memory_build"),
             (0, usize::MAX, 1, "memory_build"),
             (0, 0, usize::MAX - 8, "memory_build"),
         ] {
@@ -1092,9 +1255,10 @@ mod tests {
                 crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
             let response = super::reserve_batch_storage(
                 &mut buffer,
-                builder_estimate_bytes,
+                encoded_entry_bytes,
                 fragment_len,
                 batch_len,
+                4.0,
                 &mut memory,
             )
             .unwrap_err();
@@ -1119,7 +1283,8 @@ mod tests {
             data.put_u32_le(crc32fast::hash(&data));
             // Receive storage alone would fit, but the full batch estimate does
             // not. Neither allocation nor builder insertion may precede admission.
-            let limiter = tikv_util::memory::MemoryLimiter::new((data.len() * 3 - 1) as u64, None);
+            let required_memory = data.len() * 6;
+            let limiter = tikv_util::memory::MemoryLimiter::new((required_memory - 1) as u64, None);
             let mut memory =
                 crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
             let mut stream = new_stream(version);
@@ -1129,7 +1294,7 @@ mod tests {
                 block_on(hyper::body::to_bytes(response.into_body())).unwrap(),
                 "memory_build"
             );
-            assert_eq!(stream.builder_estimate_bytes, 0);
+            assert_eq!(stream.encoded_entry_bytes, 0);
             assert!(stream.previous_key.is_none());
             assert!(stream.buffer.is_empty());
             assert_eq!(stream.buffer.capacity(), 0);
@@ -1156,7 +1321,7 @@ mod tests {
                         encryption_key,
                         super::api_version_to_txn_file_format_version(version),
                     );
-                    let mut stream = super::TxnChunkStream::new(builder, version);
+                    let mut stream = super::TxnChunkStream::new(builder, version, 4.0);
                     let data = if empty {
                         vec![0; 4]
                     } else {
@@ -1166,8 +1331,8 @@ mod tests {
                         .receive(hyper::Body::from(data), &mut memory)
                         .await
                         .unwrap();
-                    // Obsolete receive/reallocation high water must not survive
-                    // the transition to finalization or the DFS upload.
+                    // Receive/reallocation high water is retained through
+                    // finalization, but must not survive into the DFS upload.
                     memory.try_grow_to(32768, "memory_receive").unwrap();
                     let output = stream.finish(&mut memory).unwrap();
                     assert_eq!(limiter.used() as usize, output.capacity());
@@ -1186,61 +1351,42 @@ mod tests {
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         dfs.get_runtime().block_on(async {
             for version in [1, 2] {
-                let mut data = Vec::new();
-                for i in 0..100 {
-                    encode_entry(
-                        &mut data,
-                        format!("key{i:08}").as_bytes(),
-                        super::OP_PUT,
-                        0,
-                        &[42; 100],
-                        version,
-                    );
-                }
-                let budget = (data.len() * 2 - 1) as u64;
-                data.put_u32_le(crc32fast::hash(&data));
-                // Also cover output capacity exceeding the zero-byte estimate
-                // of an empty request. Neither failure may publish a file.
-                for (budget, data) in [(budget, data), (16, vec![0; 4])] {
-                    // Small fragments let reception fit without reserving output
-                    // space early. Finalization must independently obtain that quota.
-                    let body = hyper::Body::wrap_stream(futures::stream::iter(
-                        data.chunks(128)
-                            .map(|chunk| {
-                                Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(chunk))
-                            })
-                            .collect::<Vec<_>>(),
-                    ));
-                    let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
-                    let mut memory =
-                        crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
-                    let response = super::create_txn_chunk(
-                        155,
-                        dfs.clone(),
-                        body,
-                        &KeyspaceInfo {
-                            encryption_key: None,
-                        },
-                        TARGET_BLOCK_SIZE_DEF,
-                        version,
-                        &mut memory,
-                    )
-                    .await
-                    .unwrap();
-                    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-                    assert_eq!(
-                        hyper::body::to_bytes(response.into_body()).await.unwrap(),
-                        "memory_finish"
-                    );
-                    assert!(
-                        !dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk))
-                            .await
-                            .unwrap()
-                    );
-                    drop(memory);
-                    assert_eq!(limiter.used(), 0);
-                    drop(limiter.acquire(budget).unwrap());
-                }
+                // An empty request fits reception exactly, but its output exceeds
+                // the retained reservation. Reconciliation must not publish a file.
+                let data = vec![0; 4];
+                let budget = (data.len() * 5 + 8) as u64;
+                let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
+                let mut memory =
+                    crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                let response = super::create_txn_chunk(
+                    155,
+                    dfs.clone(),
+                    data.into(),
+                    &KeyspaceInfo {
+                        encryption_key: None,
+                    },
+                    &new_handler(TARGET_BLOCK_SIZE_DEF),
+                    version,
+                    &mut memory,
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                    "memory_finish"
+                );
+                // Failed output growth preserves the full batch reservation;
+                // no receive-storage quota was released before finalization.
+                assert_eq!(limiter.used(), budget);
+                assert!(
+                    !dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk))
+                        .await
+                        .unwrap()
+                );
+                drop(memory);
+                assert_eq!(limiter.used(), 0);
+                drop(limiter.acquire(budget).unwrap());
             }
         });
     }
@@ -1264,7 +1410,7 @@ mod tests {
             assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
             assert!(stream.buffer.capacity() < 32);
             assert!(stream.previous_key.is_none());
-            assert_eq!(stream.builder_estimate_bytes, 0);
+            assert_eq!(stream.encoded_entry_bytes, 0);
             drop(stream);
             drop(memory);
             assert_eq!(limiter.used(), 0);
@@ -1308,7 +1454,7 @@ mod tests {
                             &KeyspaceInfo {
                                 encryption_key: encryption_key.clone(),
                             },
-                            TARGET_BLOCK_SIZE_DEF,
+                            &new_handler(TARGET_BLOCK_SIZE_DEF),
                             version,
                             &mut memory,
                         )
@@ -1509,7 +1655,7 @@ mod tests {
                         &KeyspaceInfo {
                             encryption_key: None,
                         },
-                        TARGET_BLOCK_SIZE_DEF,
+                        &new_handler(TARGET_BLOCK_SIZE_DEF),
                         version,
                         &mut memory,
                     )
@@ -1565,7 +1711,7 @@ mod tests {
                         &KeyspaceInfo {
                             encryption_key: None,
                         },
-                        TARGET_BLOCK_SIZE_DEF,
+                        &new_handler(TARGET_BLOCK_SIZE_DEF),
                         version,
                         &mut memory,
                     )
@@ -1615,7 +1761,7 @@ mod tests {
                     &KeyspaceInfo {
                         encryption_key: None,
                     },
-                    TARGET_BLOCK_SIZE_DEF,
+                    &new_handler(TARGET_BLOCK_SIZE_DEF),
                     api_version,
                     &mut memory,
                 )
@@ -1665,7 +1811,7 @@ mod tests {
                             dfs.clone(),
                             body.into(),
                             &KeyspaceInfo { encryption_key },
-                            TARGET_BLOCK_SIZE_DEF,
+                            &new_handler(TARGET_BLOCK_SIZE_DEF),
                             api_version,
                             &mut memory,
                         )
@@ -1709,7 +1855,7 @@ mod tests {
                     &KeyspaceInfo {
                         encryption_key: encryption_key.clone(),
                     },
-                    TARGET_BLOCK_SIZE_DEF,
+                    &new_handler(TARGET_BLOCK_SIZE_DEF),
                     api_version,
                     &mut memory,
                 )

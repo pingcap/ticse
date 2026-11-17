@@ -121,13 +121,16 @@ and DFS costs—not production performance guarantees. See the
 [historical harness](https://github.com/tidbcloud/cloud-storage-engine/blob/e2efa6bdeca45816173f8da557899f0bfbe2e67e/components/cloud_worker/src/txn_chunk/streaming_bench.rs)
 for measurement details. Each arrow means **buffered → streaming**.
 
-| Entries × value size | Fragment KiB | Encrypted | Receive/build peak MiB | Finalization peak MiB | Receive/build MiB/s | Finalization ms |
-| --- | --- | --- | --- | --- | --- | --- |
-| 100k × 256 B | 4 | no | 81.14 → 48.87 | 63.66 → 63.29 | 40.81 → 38.89 | 107.16 → 105.59 |
-| 100k × 256 B | 4 | yes | 81.05 → 49.03 | 63.47 → 63.46 | 41.16 → 39.08 | 212.53 → 217.97 |
-| 100k × 256 B | 64 | no | 81.10 → 49.22 | 63.53 → 63.47 | 41.74 → 41.23 | 109.77 → 106.11 |
-| 100k × 256 B | 64 | yes | 81.10 → 49.22 | 63.53 → 63.47 | 41.89 → 41.16 | 214.13 → 213.01 |
-| 64 × 512 KiB | 4 | no | 184.50 → 121.52 | 120.50 → 120.53 | 63.86 → 70.65 | 21.58 → 21.66 |
-| 64 × 512 KiB | 4 | yes | 184.52 → 121.52 | 120.53 → 120.53 | 64.47 → 70.77 | 159.12 → 160.19 |
-| 64 × 512 KiB | 64 | no | 184.52 → 121.58 | 120.52 → 120.53 | 64.54 → 73.51 | 21.19 → 22.06 |
-| 64 × 512 KiB | 64 | yes | 184.52 → 121.58 | 120.53 → 120.53 | 65.09 → 73.54 | 158.62 → 158.30 |
+Encoded input excludes the trailing CRC32. Each multiplier is the phase's peak
+heap divided by the unrounded encoded input size.
+
+| Entries × value size | Encoded input MiB | Fragment KiB | Encrypted | Receive/build peak MiB | Receive/build multiplier | Finalization peak MiB | Finalization multiplier | Receive/build MiB/s | Finalization ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 100k × 256 B | 26.23 | 4 | no | 81.14 → 48.87 | 3.09× → 1.86× | 63.66 → 63.29 | 2.43× → 2.41× | 40.81 → 38.89 | 107.16 → 105.59 |
+| 100k × 256 B | 26.23 | 4 | yes | 81.05 → 49.03 | 3.09× → 1.87× | 63.47 → 63.46 | 2.42× → 2.42× | 41.16 → 39.08 | 212.53 → 217.97 |
+| 100k × 256 B | 26.23 | 64 | no | 81.10 → 49.22 | 3.09× → 1.88× | 63.53 → 63.47 | 2.42× → 2.42× | 41.74 → 41.23 | 109.77 → 106.11 |
+| 100k × 256 B | 26.23 | 64 | yes | 81.10 → 49.22 | 3.09× → 1.88× | 63.53 → 63.47 | 2.42× → 2.42× | 41.89 → 41.16 | 214.13 → 213.01 |
+| 64 × 512 KiB | 32.00 | 4 | no | 184.50 → 121.52 | 5.77× → 3.80× | 120.50 → 120.53 | 3.77× → 3.77× | 63.86 → 70.65 | 21.58 → 21.66 |
+| 64 × 512 KiB | 32.00 | 4 | yes | 184.52 → 121.52 | 5.77× → 3.80× | 120.53 → 120.53 | 3.77× → 3.77× | 64.47 → 70.77 | 159.12 → 160.19 |
+| 64 × 512 KiB | 32.00 | 64 | no | 184.52 → 121.58 | 5.77× → 3.80× | 120.52 → 120.53 | 3.77× → 3.77× | 64.54 → 73.51 | 21.19 → 22.06 |
+| 64 × 512 KiB | 32.00 | 64 | yes | 184.52 → 121.58 | 5.77× → 3.80× | 120.53 → 120.53 | 3.77× → 3.77× | 65.09 → 73.54 | 158.62 → 158.30 |

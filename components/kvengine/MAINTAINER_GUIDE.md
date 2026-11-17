@@ -1487,13 +1487,12 @@ Invariants:
   the completed chunk fits. Discard the builder on error; no file is published.
 - Memory admission belongs to the upload caller, not the encoder. The worker
   streams complete entries into the builder and validates the trailing CRC32
-  before finalization/publication. Its receive heuristic combines cumulative
-  encoded entry bytes with receive/previous-key capacities, the current fragment
-  and reallocation overlap. After receive storage drops, finalization admits twice
-  encoded entry bytes for the retained builder and separate output. Once the
-  builder drops, only actual output capacity remains charged through DFS
-  completion. This is independent of format limits, not a peak heap bound;
-  finalization can remain the overall memory peak.
+  before finalization/publication. Its configurable heuristic (default 4x) covers
+  cumulative encoded entry bytes and potential buffered growth, with separate
+  receive-capacity and current-fragment charges. Receive storage drops before
+  finalization, but the full reservation remains held for builder/output overlap.
+  Once the builder drops, only actual output capacity remains charged through
+  DFS completion. This is independent of format limits, not a peak heap bound.
 
 ### 21.3 TxnChunkManager
 
