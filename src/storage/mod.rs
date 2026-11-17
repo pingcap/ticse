@@ -124,9 +124,7 @@ pub use self::{
         StorageCallback, TxnStatus,
     },
 };
-use self::{
-    kv::SnapContext, metrics::tls_maybe_take_sync_read_stats, test_util::latest_feature_gate,
-};
+use self::{kv::SnapContext, metrics::SyncReadStatsReporter, test_util::latest_feature_gate};
 use crate::{
     read_pool::{
         FairCpuTaskType, ReadPool, ReadPoolHandle, ReadPoolTaskOptions,
@@ -187,7 +185,9 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     /// The thread pool used to run most read operations. Its workers must
     /// install an engine of type `E` in TLS before polling storage tasks.
-    read_pool: ReadPoolHandle,
+    /// Sharing the handle avoids cloning its metrics and configuration Arcs
+    /// on every caller-thread Get.
+    read_pool: Arc<ReadPoolHandle>,
 
     concurrency_manager: ConcurrencyManager,
 
@@ -202,7 +202,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     resource_tag_factory: ResourceTagFactory,
 
-    sync_read_stats_reporter: Arc<dyn Fn(ReadStats) + Send + Sync>,
+    sync_read_stats_reporter: Arc<SyncReadStatsReporter>,
 
     api_version: ApiVersion, // TODO: remove this. Use `Api` instead.
 
@@ -288,10 +288,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) -> Result<Self> {
         assert_eq!(config.api_version(), F::TAG, "Api version not match");
 
-        let sync_read_stats_reporter: Arc<dyn Fn(ReadStats) + Send + Sync> = {
-            let reporter = reporter.clone();
-            Arc::new(move |read_stats| reporter.report_read_stats(read_stats))
-        };
+        let sync_read_stats_reporter = Arc::new(SyncReadStatsReporter::new(reporter.clone()));
         let sched = TxnScheduler::new(
             engine.clone(),
             lock_mgr,
@@ -311,7 +308,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         Ok(Storage {
             engine,
             sched,
-            read_pool,
+            read_pool: Arc::new(read_pool),
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
@@ -636,8 +633,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let api_version = self.api_version;
         let runtime_config = self.runtime_config.clone();
 
-        self.maybe_report_sync_read_stats();
-
         KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
         SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
             .get(priority_tag)
@@ -648,6 +643,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let run_in_read_pool = read_pool.uses_keyspace_fair_queue()
             || self.runtime_config.enable_get_in_read_pool()
             || force_get_read_pool();
+        let sync_read_stats_reporter =
+            (!run_in_read_pool).then(|| self.sync_read_stats_reporter.clone());
         let task_id = thread_rng().next_u64();
         #[cfg(feature = "testexport")]
         let task_id = crate::read_pool::test_util::mock_spawn_task_id(
@@ -660,7 +657,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             ReadPool,
             Request {
                 engine: E,
-                read_pool: ReadPoolHandle,
+                read_pool: Arc<ReadPoolHandle>,
                 resource_tag: resource_metering::ResourceMeteringTag,
             },
         }
@@ -709,7 +706,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let (snapshot, bypass_locks, access_locks, command_duration) = match snapshot_result {
                 Ok(result) => result,
                 Err(err) => {
-                    if defer_read_query {
+                    if let Some(reporter) = &sync_read_stats_reporter {
+                        reporter.record_get(ctx.get_region_id(), &key, defer_read_query, None);
+                    } else if defer_read_query {
                         tls_collect_query(
                             ctx.get_region_id(),
                             key.as_encoded(),
@@ -725,10 +724,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             };
             let is_sync = snapshot.is_sync();
             let stage_snap_recv_ts = Instant::now();
+            let sync_read_stats_reporter = sync_read_stats_reporter.filter(|_| is_sync);
             let value_task = move |nested_stage_scheduled_ts: Option<Instant>| async move {
                 // Borrow the request key so an async Get does not retain a second
                 // encoded point range while the read is in flight.
-                let query_guard = if defer_read_query {
+                let query_guard = if sync_read_stats_reporter.is_some() {
+                    None
+                } else if defer_read_query {
                     Some(ReadQueryGuard::new_batch(
                         ctx.get_region_id(),
                         std::slice::from_ref(&key),
@@ -762,16 +764,25 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     })
                 };
                 metrics::tls_collect_scan_details(CMD, &statistics);
-                if let Some(query_guard) = query_guard {
-                    query_guard.record();
+                if let Some(reporter) = sync_read_stats_reporter {
+                    reporter.record_get(
+                        ctx.get_region_id(),
+                        &key,
+                        defer_read_query,
+                        Some(&statistics),
+                    );
+                } else {
+                    if let Some(query_guard) = query_guard {
+                        query_guard.record();
+                    }
+                    metrics::tls_collect_read_flow(
+                        ctx.get_region_id(),
+                        Some(key.as_encoded()),
+                        Some(key.as_encoded()),
+                        &statistics,
+                        buckets.as_ref(),
+                    );
                 }
-                metrics::tls_collect_read_flow(
-                    ctx.get_region_id(),
-                    Some(key.as_encoded()),
-                    Some(key.as_encoded()),
-                    &statistics,
-                    buckets.as_ref(),
-                );
                 let now = Instant::now();
                 SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                     .get(CMD)
@@ -878,12 +889,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 resource_tag,
             };
             futures::future::Either::Right(async move { request_task(execution).await })
-        }
-    }
-
-    fn maybe_report_sync_read_stats(&self) {
-        if let Some(read_stats) = tls_maybe_take_sync_read_stats() {
-            (self.sync_read_stats_reporter)(read_stats);
         }
     }
 
@@ -2825,12 +2830,37 @@ mod tests {
         fn report_write_stats(&self, _write_stats: WriteStats) {}
     }
 
+    impl ReadStatsRecorder {
+        fn wait_for_queries(&self, expected: u64) -> Vec<ReadStats> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut reports = self.read_stats.lock();
+                let queries: u64 = reports
+                    .iter()
+                    .flat_map(|stats| stats.region_infos.values())
+                    .map(|region| region.query_stats.get_read_query_num())
+                    .sum();
+                if queries >= expected {
+                    assert_eq!(queries, expected);
+                    return std::mem::take(&mut *reports);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "read statistics did not flush"
+                );
+                drop(reports);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct GetThreadRecorderEngine<E> {
         engine: E,
         snap_access: kvengine::SnapAccess,
         snapshot_threads: Arc<Mutex<Vec<String>>>,
         value_threads: Arc<Mutex<Vec<String>>>,
+        record_threads: bool,
     }
 
     impl<E: Engine> Engine for GetThreadRecorderEngine<E> {
@@ -2850,20 +2880,24 @@ mod tests {
 
         type SnapshotRes = impl Future<Output = tikv_kv::Result<Self::Snap>> + Send;
         fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
-            self.snapshot_threads.lock().push(
-                std::thread::current()
-                    .name()
-                    .unwrap_or("<unnamed>")
-                    .to_owned(),
-            );
+            if self.record_threads {
+                self.snapshot_threads.lock().push(
+                    std::thread::current()
+                        .name()
+                        .unwrap_or("<unnamed>")
+                        .to_owned(),
+                );
+            }
             let snapshot = self.engine.async_snapshot(ctx);
             let snap_access = self.snap_access.clone();
             let value_threads = self.value_threads.clone();
+            let record_threads = self.record_threads;
             async move {
                 Ok(GetThreadRecorderSnapshot {
                     snapshot: snapshot.await?,
                     snap_access,
                     value_threads,
+                    record_threads,
                 })
             }
         }
@@ -2887,10 +2921,14 @@ mod tests {
         snapshot: S,
         snap_access: kvengine::SnapAccess,
         value_threads: Arc<Mutex<Vec<String>>>,
+        record_threads: bool,
     }
 
     impl<S: Snapshot> GetThreadRecorderSnapshot<S> {
         fn record_thread(&self) {
+            if !self.record_threads {
+                return;
+            }
             let name = std::thread::current()
                 .name()
                 .unwrap_or("<unnamed>")
@@ -2951,6 +2989,7 @@ mod tests {
         keyspace_fairness: bool,
         initial_routing: (bool, bool),
         routing_updates: &[(bool, bool)],
+        get_count: usize,
     ) {
         let initial_enable_get_in_read_pool = initial_routing.0;
         let snapshot_threads = Arc::new(Mutex::new(Vec::new()));
@@ -2966,6 +3005,7 @@ mod tests {
             snap_access: kvengine::SnapAccess::new(&shard),
             snapshot_threads: snapshot_threads.clone(),
             value_threads: value_threads.clone(),
+            record_threads: true,
         };
         let read_pool_config = crate::config::UnifiedReadPoolConfig {
             keyspace_fairness: crate::config::FairnessConfig {
@@ -2985,6 +3025,7 @@ mod tests {
             enable_get_in_read_pool: initial_enable_get_in_read_pool,
             ..Default::default()
         };
+        let reporter = ReadStatsRecorder::default();
         let storage = Storage::<_, _, ApiV1>::from_engine(
             engine,
             &storage_config,
@@ -3000,24 +3041,26 @@ mod tests {
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             },
             Arc::new(FlowController::NoLimit),
-            DummyReporter,
+            reporter.clone(),
             ResourceTagFactory::new_for_test(),
             latest_feature_gate(),
             None,
         )
         .unwrap();
 
-        let assert_routing = |expected_on_read_pool| {
+        let assert_routing = |expected_on_read_pool: bool| {
             snapshot_threads.lock().clear();
             value_threads.lock().clear();
 
-            let result = block_on(storage.get(
-                Context::default(),
-                Key::from_raw(b"missing-key"),
-                100.into(),
-            ))
-            .unwrap();
-            assert!(result.0.is_none());
+            for _ in 0..get_count {
+                let result = block_on(storage.get(
+                    Context::default(),
+                    Key::from_raw(b"missing-key"),
+                    100.into(),
+                ))
+                .unwrap();
+                assert!(result.0.is_none());
+            }
 
             for (stage, observed_threads) in [
                 ("snapshot", snapshot_threads.lock()),
@@ -3031,6 +3074,11 @@ mod tests {
                     ran_on_read_pool, expected_on_read_pool,
                     "unexpected {stage} threads: {observed_threads:?}"
                 );
+            }
+            if !expected_on_read_pool {
+                // No further Get or manual TLS flush may be needed to publish
+                // the completed synchronous observations.
+                reporter.wait_for_queries(get_count as u64);
             }
         };
 
@@ -3048,22 +3096,279 @@ mod tests {
 
     #[test]
     fn test_get_runs_on_request_thread_by_default() {
-        assert_get_read_pool_routing(false, (false, false), &[]);
+        assert_get_read_pool_routing(false, (false, false), &[], 1);
     }
 
     #[test]
     fn test_get_runs_entire_storage_task_on_read_pool_when_enabled() {
-        assert_get_read_pool_routing(false, (true, true), &[]);
+        assert_get_read_pool_routing(false, (true, true), &[], 1);
     }
 
     #[test]
     fn test_get_runs_entire_storage_task_on_fair_read_pool() {
-        assert_get_read_pool_routing(true, (false, true), &[]);
+        assert_get_read_pool_routing(true, (false, true), &[], 1);
     }
 
     #[test]
     fn test_get_routing_follows_online_updates() {
-        assert_get_read_pool_routing(false, (false, false), &[(true, true), (false, false)]);
+        assert_get_read_pool_routing(false, (false, false), &[(true, true), (false, false)], 1);
+    }
+
+    #[test]
+    fn test_sync_get_burst_reports_without_another_request() {
+        assert_get_read_pool_routing(false, (false, false), &[], 100);
+    }
+
+    fn new_sync_get_test_storage<R: FlowStatsReporter>(
+        reporter: R,
+    ) -> (
+        Storage<GetThreadRecorderEngine<tikv_kv::BTreeEngine>, MockLockManager, ApiV1>,
+        ReadPool,
+        kvengine::test_engine::TestEngine,
+    ) {
+        let (kv_engine, apply_tx) = kvengine::test_engine::new_test_engine();
+        let mut batch = kvengine::WriteBatch::default();
+        batch.reset(1);
+        batch.put(
+            kvengine::WRITE_CF,
+            b"key",
+            &[7; 64],
+            0,
+            &kvengine::UserMeta::new(1, 2).to_array(),
+            2,
+        );
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        apply_tx
+            .send(kvengine::test_engine::ApplyTask::new_wb(batch, tx))
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let shard = kv_engine.get_shard(1).unwrap();
+        let engine = GetThreadRecorderEngine {
+            engine: TestEngineBuilder::new()
+                .api_version(ApiVersion::V1)
+                .build()
+                .unwrap(),
+            snap_access: kvengine::SnapAccess::new(&shard),
+            snapshot_threads: Arc::new(Mutex::new(Vec::new())),
+            value_threads: Arc::new(Mutex::new(Vec::new())),
+            record_threads: false,
+        };
+        let read_pool = crate::read_pool::build_yatp_read_pool(
+            &crate::config::UnifiedReadPoolConfig::default(),
+            DummyReporter,
+            engine.clone(),
+            None,
+        );
+        let handle = read_pool.handle();
+        let storage = Storage::from_engine(
+            engine,
+            &Config::default(),
+            handle.clone(),
+            txn::SchedulerPool::Merged(handle),
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100_000)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::NoLimit),
+            reporter,
+            ResourceTagFactory::new_for_test(),
+            latest_feature_gate(),
+            None,
+        )
+        .unwrap();
+        (storage, read_pool, kv_engine)
+    }
+
+    #[test]
+    fn test_sync_get_cached_value_reports_without_another_request() {
+        let reporter = ReadStatsRecorder::default();
+        let (storage, _pool, _engine) = new_sync_get_test_storage(reporter.clone());
+        let mut ctx = Context::default();
+        ctx.set_region_id(1);
+        let (value, statistics) =
+            block_on(storage.get(ctx, Key::from_raw(b"key"), 100.into())).unwrap();
+        assert_eq!(value.unwrap(), vec![7; 64]);
+
+        let reports = reporter.wait_for_queries(1);
+        assert_eq!(reports.len(), 1);
+        let region = &reports[0].region_infos[&1];
+        let expected_bytes = statistics.stats.write.flow_stats.read_bytes
+            + statistics.stats.data.flow_stats.read_bytes;
+        let expected_keys = statistics.stats.write.flow_stats.read_keys
+            + statistics.stats.data.flow_stats.read_keys;
+        assert!(expected_bytes > 0);
+        assert_eq!(region.flow.read_bytes, expected_bytes);
+        assert_eq!(region.flow.read_keys, expected_keys);
+    }
+
+    #[test]
+    fn test_sync_get_future_outlives_storage_and_reports_flow() {
+        let reporter = ReadStatsRecorder::default();
+        let (storage, _pool, _engine) = new_sync_get_test_storage(reporter.clone());
+        let read_pool = Arc::downgrade(&storage.read_pool);
+        let stats_reporter = Arc::downgrade(&storage.sync_read_stats_reporter);
+        let mut ctx = Context::default();
+        ctx.set_region_id(1);
+        let future = storage.get(ctx, Key::from_raw(b"key"), 100.into());
+        drop(storage);
+
+        assert!(read_pool.upgrade().is_some());
+        assert!(stats_reporter.upgrade().is_some());
+        let (value, statistics) = block_on(future).unwrap();
+        assert_eq!(value, Some(vec![7; 64]));
+        let reports = reporter.wait_for_queries(1);
+        assert_eq!(reports.len(), 1);
+        let region = &reports[0].region_infos[&1];
+        let expected_bytes = statistics.stats.write.flow_stats.read_bytes
+            + statistics.stats.data.flow_stats.read_bytes;
+        assert!(expected_bytes > 0);
+        assert_eq!(region.flow.read_bytes, expected_bytes);
+        assert!(read_pool.upgrade().is_none());
+        assert!(stats_reporter.upgrade().is_none());
+    }
+
+    #[test]
+    fn test_sync_get_cancelled_future_releases_handles() {
+        let reporter = ReadStatsRecorder::default();
+        let (storage, _pool, _engine) = new_sync_get_test_storage(reporter.clone());
+        let read_pool = Arc::downgrade(&storage.read_pool);
+        let stats_reporter = Arc::downgrade(&storage.sync_read_stats_reporter);
+        let future = storage.get(Context::default(), Key::from_raw(b"key"), 100.into());
+        drop(storage);
+
+        assert!(read_pool.upgrade().is_some());
+        assert!(stats_reporter.upgrade().is_some());
+        drop(future);
+        assert!(read_pool.upgrade().is_none());
+        assert!(stats_reporter.upgrade().is_none());
+        assert!(reporter.read_stats.lock().is_empty());
+    }
+
+    #[bench]
+    fn bench_sync_get_cached_value(b: &mut test::Bencher) {
+        // Keep a real kvengine memtable snapshot alive, without recording
+        // thread names or rebuilding the test engine on every request.
+        let (storage, _pool, _engine) = new_sync_get_test_storage(DummyReporter);
+        let key = Key::from_raw(b"key");
+        let mut ctx = Context::default();
+        ctx.set_region_id(1);
+        assert_eq!(
+            block_on(storage.get(ctx.clone(), key.clone(), 100.into()))
+                .unwrap()
+                .0,
+            Some(vec![7; 64])
+        );
+        b.iter(|| {
+            test::black_box(block_on(storage.get(ctx.clone(), key.clone(), 100.into())).unwrap());
+        });
+    }
+
+    #[test]
+    #[ignore = "manual same-host base/head cached-Get performance comparison"]
+    fn profile_sync_get_cached_value() {
+        let sampling = std::env::var("CSE_SYNC_GET_BENCH_SAMPLING").is_ok_and(|value| value == "1");
+        let _split_config = raftstore::store::SplitConfigManager::new(Arc::new(
+            tikv_util::config::VersionTrack::new(raftstore::store::SplitConfig {
+                enable_load_based_split: sampling,
+                ..Default::default()
+            }),
+        ));
+        let threads = std::env::var("CSE_SYNC_GET_BENCH_THREADS")
+            .map_or(1, |value| value.parse::<usize>().unwrap());
+        let seconds = std::env::var("CSE_SYNC_GET_BENCH_SECONDS")
+            .map_or(3, |value| value.parse::<u64>().unwrap());
+        assert!(threads > 0 && seconds > 0);
+        let duration = Duration::from_secs(seconds);
+        let (storage, _pool, _engine) = new_sync_get_test_storage(DummyReporter);
+        assert_eq!(is_load_based_split_enabled(), sampling);
+        let ready = Arc::new(std::sync::Barrier::new(threads + 1));
+        let barrier = Arc::new(std::sync::Barrier::new(threads + 1));
+        let (measurements, process_cpu) = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    let ready = ready.clone();
+                    let barrier = barrier.clone();
+                    let storage = &storage;
+                    scope.spawn(move || {
+                        let key = Key::from_raw(b"key");
+                        let mut ctx = Context::default();
+                        ctx.set_region_id(1);
+                        for _ in 0..1_000 {
+                            assert_eq!(
+                                block_on(storage.get(ctx.clone(), key.clone(), 100.into()))
+                                    .unwrap()
+                                    .0,
+                                Some(vec![7; 64])
+                            );
+                        }
+                        let mut samples = Vec::with_capacity(16_384);
+                        ready.wait();
+                        barrier.wait();
+                        let start = std::time::Instant::now();
+                        let cpu_start = ThreadTime::now();
+                        let mut completed = 0_u64;
+                        while start.elapsed() < duration {
+                            for index in 0..1_024 {
+                                if index % 64 == 0 {
+                                    let sample_start = std::time::Instant::now();
+                                    test::black_box(
+                                        block_on(storage.get(ctx.clone(), key.clone(), 100.into()))
+                                            .unwrap(),
+                                    );
+                                    samples.push(sample_start.elapsed().as_nanos() as u64);
+                                } else {
+                                    test::black_box(
+                                        block_on(storage.get(ctx.clone(), key.clone(), 100.into()))
+                                            .unwrap(),
+                                    );
+                                }
+                            }
+                            completed += 1_024;
+                        }
+                        (completed, cpu_start.elapsed(), start.elapsed(), samples)
+                    })
+                })
+                .collect();
+            ready.wait();
+            let process_start = cpu_time::ProcessTime::now();
+            barrier.wait();
+            let measurements = workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>();
+            (measurements, process_start.elapsed())
+        });
+        let requests: u64 = measurements.iter().map(|measurement| measurement.0).sum();
+        let cpu_ns: u128 = measurements
+            .iter()
+            .map(|measurement| measurement.1.as_nanos())
+            .sum();
+        let wall = measurements
+            .iter()
+            .map(|measurement| measurement.2)
+            .max()
+            .unwrap();
+        let mut samples: Vec<_> = measurements
+            .into_iter()
+            .flat_map(|measurement| measurement.3)
+            .collect();
+        samples.sort_unstable();
+        println!(
+            "sync_get_profile threads={} sampling={} requests={} qps={:.0} caller_cpu_ns_per_get={:.1} process_cpu_ns_per_get={:.1} p50_ns={} p99_ns={}",
+            threads,
+            sampling,
+            requests,
+            requests as f64 / wall.as_secs_f64(),
+            cpu_ns as f64 / requests as f64,
+            process_cpu.as_nanos() as f64 / requests as f64,
+            samples[samples.len() / 2],
+            samples[samples.len() * 99 / 100],
+        );
     }
 
     #[test]
@@ -3168,9 +3473,8 @@ mod tests {
     fn test_get_api_version_error_collects_query_count_without_sampling() {
         metrics::tls_flush(&DummyReporter);
 
-        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
-            .build()
-            .unwrap();
+        let reporter = ReadStatsRecorder::default();
+        let (storage, _pool, _engine) = new_sync_get_test_storage(reporter.clone());
         let mut peer = kvproto::metapb::Peer::default();
         peer.set_id(7);
         peer.set_store_id(8);
@@ -3186,9 +3490,7 @@ mod tests {
             error_code::storage::API_VERSION_NOT_MATCHED
         );
 
-        let reporter = ReadStatsRecorder::default();
-        metrics::tls_flush(&reporter);
-        let read_stats = reporter.read_stats.lock();
+        let read_stats = reporter.wait_for_queries(1);
         assert_eq!(read_stats.len(), 1);
         let region_info = &read_stats[0].region_infos[&42];
         assert_eq!(region_info.query_stats.get_read_query_num(), 1);
@@ -4156,7 +4458,7 @@ mod tests {
                 crate::storage::kv::destroy_tls_engine::<BTreeEngine>();
             });
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
-        storage.read_pool = ReadPoolHandle::Yatp {
+        storage.read_pool = Arc::new(ReadPoolHandle::Yatp {
             pool_name: "scan-lock-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
@@ -4179,7 +4481,7 @@ mod tests {
             max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
             keyspace_task_limiter: None,
             pool_size: Arc::new(AtomicUsize::new(1)),
-        };
+        });
 
         let locks =
             block_on(storage.scan_lock(Context::default(), 10.into(), None, None, 1)).unwrap();
