@@ -18,14 +18,15 @@ use collections::HashMap;
 use lazy_static::lazy_static;
 use prometheus::{
     Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, exponential_buckets,
-    local::LocalHistogram, register_histogram_vec, register_int_counter_vec,
+    local::LocalHistogram, register_histogram_vec, register_int_counter_vec, register_int_gauge,
     register_int_gauge_vec,
 };
 use raft_proto::eraftpb::EntryType;
 
-use super::{BarrierReason, IO_FAIR_LEDGER_TTL, PersistUnit, ProposalContext};
+use super::{BarrierReason, IO_FAIR_LEDGER_TTL, PersistUnit, ProposalContext, SelectionSample};
 
 const MAX_KEYSPACES: usize = 64;
+const OVERFLOW_KEYSPACE_LABEL: &str = "other";
 const METRIC_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 lazy_static! {
@@ -64,6 +65,30 @@ lazy_static! {
         "Time from a missed fair selection to completion of the last preceding fence, per blocked MVCC unit.",
         &["keyspace_id"],
         exponential_buckets(0.000025, 2.0, 19).unwrap()
+    )
+    .unwrap();
+    static ref KEYSPACE_SELECTIONS: IntCounterVec = register_int_counter_vec!(
+        "rfstore_io_fair_keyspace_selections_total",
+        "Sampled fair-queue selection outcomes by keyspace: present, blocked by a fence, or selected.",
+        &["keyspace_id", "outcome"]
+    )
+    .unwrap();
+    static ref KEYSPACE_HEAD_COST: HistogramVec = register_histogram_vec!(
+        "rfstore_io_fair_keyspace_head_cost_bytes",
+        "Sampled charged cost of a keyspace queue head when the selection started.",
+        &["keyspace_id"],
+        exponential_buckets(1024.0, 2.0, 18).unwrap()
+    )
+    .unwrap();
+    static ref KEYSPACE_THROUGHPUT: IntGaugeVec = register_int_gauge_vec!(
+        "rfstore_io_fair_keyspace_throughput_bytes",
+        "Cumulative charged bytes, the fair queue virtual time, per explicitly tracked keyspace at the last sample.",
+        &["keyspace_id"]
+    )
+    .unwrap();
+    static ref MAX_THROUGHPUT: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_max_throughput_bytes",
+        "Largest cumulative charged virtual time among keyspaces at the last sample."
     )
     .unwrap();
     static ref UNIT_ESTIMATED_BYTES: HistogramVec = register_histogram_vec!(
@@ -168,11 +193,20 @@ struct FairSeries {
     snapshot: usize,
 }
 
+struct SelectionSeries {
+    present: IntCounter,
+    fenced: IntCounter,
+    selected: IntCounter,
+    head_cost: Histogram,
+    virtual_time: Option<IntGauge>,
+}
+
 struct KeyspaceSeries {
     label: String,
     fair: Option<FairSeries>,
     barrier: Option<(IntCounter, IntCounter, Histogram)>,
     io_stage: Option<(Histogram, Histogram)>,
+    selection: Option<SelectionSeries>,
     last_active: Instant,
 }
 
@@ -182,6 +216,7 @@ impl KeyspaceSeries {
             fair: None,
             barrier: None,
             io_stage: None,
+            selection: None,
             label,
             last_active: now,
         }
@@ -209,6 +244,15 @@ impl KeyspaceSeries {
         if self.io_stage.is_some() {
             let _ = KEYSPACE_IO_STAGE.remove_label_values(&[&self.label, "queue"]);
             let _ = KEYSPACE_IO_STAGE.remove_label_values(&[&self.label, "persist"]);
+        }
+        if let Some(selection) = &self.selection {
+            for outcome in ["present", "blocked", "selected"] {
+                let _ = KEYSPACE_SELECTIONS.remove_label_values(&[&self.label, outcome]);
+            }
+            let _ = KEYSPACE_HEAD_COST.remove_label_values(&[&self.label]);
+            if selection.virtual_time.is_some() {
+                let _ = KEYSPACE_THROUGHPUT.remove_label_values(&[&self.label]);
+            }
         }
     }
 }
@@ -282,6 +326,43 @@ impl KeyspaceWriteMetrics {
         }
     }
 
+    /// Records one sampled selection round: every candidate head, the winner,
+    /// and the resulting virtual times. Candidates and the winner come from the
+    /// same pop, so their counts are comparable.
+    pub(super) fn observe_selection_sample(&mut self, sample: &SelectionSample) {
+        let now = Instant::now();
+        for &(keyspace_id, head_cost, throughput, blocked) in &sample.candidates {
+            let series = self.get_series(keyspace_id, now);
+            let label = &series.label;
+            let selection = series.selection.get_or_insert_with(|| SelectionSeries {
+                present: KEYSPACE_SELECTIONS.with_label_values(&[label, "present"]),
+                fenced: KEYSPACE_SELECTIONS.with_label_values(&[label, "blocked"]),
+                selected: KEYSPACE_SELECTIONS.with_label_values(&[label, "selected"]),
+                head_cost: KEYSPACE_HEAD_COST.with_label_values(&[label]),
+                // Virtual time belongs to one queue and has no overflow aggregate.
+                virtual_time: (label.as_str() != OVERFLOW_KEYSPACE_LABEL)
+                    .then(|| KEYSPACE_THROUGHPUT.with_label_values(&[label])),
+            });
+            selection.present.inc();
+            selection.head_cost.observe(head_cost as f64);
+            if blocked {
+                selection.fenced.inc();
+            }
+            let won = sample.winner == Some(keyspace_id);
+            if won {
+                selection.selected.inc();
+            }
+            if let Some(virtual_time) = &selection.virtual_time {
+                virtual_time.set(if won {
+                    sample.winner_throughput as i64
+                } else {
+                    throughput as i64
+                });
+            }
+        }
+        MAX_THROUGHPUT.set(sample.max_throughput as i64);
+    }
+
     pub(super) fn observe_io(
         &mut self,
         keyspace_id: u32,
@@ -325,9 +406,11 @@ impl KeyspaceWriteMetrics {
             std::collections::hash_map::Entry::Vacant(entry) if !at_capacity => {
                 entry.insert(KeyspaceSeries::new(keyspace_id.to_string(), now))
             }
-            std::collections::hash_map::Entry::Vacant(_) => self
-                .overflow
-                .get_or_insert_with(|| KeyspaceSeries::new("other".to_owned(), now)),
+            std::collections::hash_map::Entry::Vacant(_) => {
+                self.overflow.get_or_insert_with(|| {
+                    KeyspaceSeries::new(OVERFLOW_KEYSPACE_LABEL.to_owned(), now)
+                })
+            }
         };
         series.last_active = now;
         series
@@ -359,7 +442,7 @@ mod tests {
     use raft_proto::eraftpb::Entry;
     use tikv_util::time::Instant as TikvInstant;
 
-    use super::*;
+    use super::{super::DeliveryTiming, *};
     use crate::store::PersistReady;
 
     #[test]
@@ -441,6 +524,43 @@ mod tests {
     }
 
     #[test]
+    fn test_sampled_selection_omits_overflow_virtual_time() {
+        const FIRST_KEYSPACE: u32 = 2_100_000_000;
+        let overflow_a = FIRST_KEYSPACE + MAX_KEYSPACES as u32;
+        let overflow_b = overflow_a + 1;
+        let mut metrics = KeyspaceWriteMetrics::default();
+        let now = Instant::now();
+        for id in FIRST_KEYSPACE..overflow_a {
+            metrics.get_series(id, now);
+        }
+        metrics.observe_selection_sample(&SelectionSample {
+            candidates: vec![
+                (FIRST_KEYSPACE, 4096, 16_384, false),
+                (overflow_a, 4096, 4096, false),
+                (overflow_b, 8192, 8192, true),
+            ],
+            winner: Some(overflow_a),
+            winner_throughput: 8192,
+            max_throughput: 16_384,
+        });
+
+        let tracked = metrics.series[&FIRST_KEYSPACE].selection.as_ref().unwrap();
+        assert_eq!(tracked.virtual_time.as_ref().unwrap().get(), 16_384);
+        let overflow = metrics
+            .overflow
+            .as_ref()
+            .unwrap()
+            .selection
+            .as_ref()
+            .unwrap();
+        assert_eq!(overflow.present.get(), 2);
+        assert_eq!(overflow.fenced.get(), 1);
+        assert_eq!(overflow.selected.get(), 1);
+        assert_eq!(overflow.head_cost.get_sample_count(), 2);
+        assert!(overflow.virtual_time.is_none());
+    }
+
+    #[test]
     fn test_sampled_mixed_unit_attributes_only_readies_with_marked_writes() {
         let mut unit = PersistUnit {
             barrier_reason: Some(BarrierReason::Flush),
@@ -456,12 +576,16 @@ mod tests {
                     check_merge_after_persist: false,
                     _commit_idx: 1,
                     raft_messages: vec![],
+                    io_metrics_role: None,
                 })
                 .collect(),
             raft_wb: Default::default(),
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![],
             send_time: TikvInstant::now(),
+            delivery: DeliveryTiming::default(),
+            metric_keyspace: None,
+            io_sample: None,
         };
         for (peer, context) in [
             (1, ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec()),
@@ -497,6 +621,9 @@ mod tests {
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![],
             send_time: TikvInstant::now(),
+            delivery: DeliveryTiming::default(),
+            metric_keyspace: None,
+            io_sample: None,
         };
         let marked = ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec();
         for (index, term, context, data) in [

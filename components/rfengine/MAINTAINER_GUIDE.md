@@ -1049,11 +1049,42 @@ durability and retention implications.
 RfEngine exposes a focused set of metrics for operational health.
 These are the primary signals to watch during incidents.
 
+For live pressure sampling, `RfEngineCore::wal_pressure_snapshot` reads the
+published epochs and effective WAL ring length without taking the writer lock.
+It can lag an in-progress rotation or conservatively overstate backlog when
+epochs advance between its atomic loads. Its reuse headroom is an observation,
+not a substitute for the writer's overwrite safety checks. `wait_events` is an
+engine-local cumulative counter incremented before every guard or unsafe-rotation
+sleep, shared by sync, secondary sync and async writers. It lets admission
+withdraw an unverified recovery probe without waiting for the sleep to finish;
+it does not change throttling, rotation or durability. Epochs and the event
+counter are independently sampled, so consumers must not infer an atomic writer
+state or liveness from this snapshot.
+Long-lived consumers should retain `wal_pressure_observer`, which shares the
+epoch and wait counters, rather than the engine. It does not retain engine resources
+and can return the last published values after shutdown without proving liveness.
+
+The tenant-aware StoreLimiter consumes these observations only to qualify
+healthy learning windows and upward performance probes. It no longer derives
+or installs an independent WAL byte rate. Writer safety and epoch reuse rules
+remain unchanged. See the [StoreLimiter contract](../../doc/features/tenant-aware-store-limiter.md)
+for the single-budget composition and cold-start protection boundary.
+
+- `raft_engine_wal_write_bytes_total{writer,stage}`:
+  - Successful batch writes, split into `sync`, `async`, and `cli` writers.
+    Secondary synchronous writers share the `sync` series.
+  - `uncompressed` counts encoded peer-batch bytes before outer WAL compression.
+    `aligned` counts compressed/padded file-offset advance. `file_write` counts
+    bytes passed to the file write, including the EOF page that later batches
+    overwrite. WAL headers are excluded.
+  - These are software write bytes, not block-device bytes or a capacity estimate.
+    Compare like writer/stage scopes; do not mistake duplicated WAL copies for
+    additional application writes.
 - `raft_engine_pending_compaction_wals`:
   - Number of WAL epochs waiting for compaction.
   - Growth indicates compaction lag and potential throttling.
 - `raft_engine_write_throttle_duration_seconds`:
-  - Time spent throttling WAL writes due to compaction lag.
+  - Requested sleep for WAL reuse protection and the per-write guard.
 - `raft_engine_double_write_healthy`:
   - 0 indicates a double writer has fallen behind and is disabled.
 - `raft_engine_dfs_worker_healthy`:
@@ -1066,6 +1097,17 @@ These are the primary signals to watch during incidents.
   - Snapshot preparation time; influences DFS health recovery.
 
 For debugging, log messages include the engine id and region id for context.
+
+WAL throttle metrics count requested sleeps, rather than measured wall time:
+
+- `raft_engine_write_throttle_duration_seconds` observes an accumulated unsafe
+  reuse wait separately from a write's configured guard sleep.
+- `raft_engine_wal_write_throttle_duration_seconds` combines those waits into
+  one sample per throttled batch. With a 10ms guard, ordinary samples are 10ms
+  or 40ms; an unsafe rotation can add whole seconds of requested sleep.
+- Both families combine sync and async writers, with no writer label. Compare
+  wait severity as well as counts; their sums are not Store wall-time
+  utilization and do not identify a foreground or quorum critical path.
 
 ## Operational playbooks
 

@@ -7,6 +7,8 @@ use futures::compat::Future01CompatExt;
 use kvengine::limiter::{RegionLimiter, StoreLimiter};
 use tikv_util::{deadline::Deadline, time::Instant as TiInstant, timer::GLOBAL_TIMER_HANDLE};
 
+mod raft_io_batch_shadow;
+mod raft_io_recovery;
 pub mod tenant;
 mod tenant_policy;
 

@@ -91702,7 +91702,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Policy gauges can retain their last values in Legacy mode. Managed is 1 when the managed ledger owns accounting. Observe uses the legacy ledger. Transition indicates a handoff. Emergency means currently unsafe pressure, while global fallback includes the recovery hold. The active pressure reason is shown at 1.",
+          "description": "Policy gauges can retain their last values in Legacy mode. Managed is 1 when the managed ledger owns accounting. Observe uses the legacy ledger. Transition indicates a handoff. Emergency means currently unsafe pressure, while global fallback includes the recovery hold. Raft IO binding indicates the applied cap is limiting the Store budget. The active pressure reason is shown at 1.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -91772,7 +91772,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"managed|transition|global_fallback|emergency_active\"}\n    \n)) by (instance, field) ",
+              "expr": "max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"managed|transition|global_fallback|emergency_active|raft_io_rate_control_enabled|raft_io_rate_binding\"}\n    \n)) by (instance, field) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -91780,7 +91780,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}-{{field}}",
               "metric": "",
-              "query": "max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"managed|transition|global_fallback|emergency_active\"}\n    \n)) by (instance, field) ",
+              "query": "max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"managed|transition|global_fallback|emergency_active|raft_io_rate_control_enabled|raft_io_rate_binding\"}\n    \n)) by (instance, field) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -91850,7 +91850,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Policy gauges can retain their last values in Legacy mode. The effective budget (total) uses memory feedback and growth protection. Estimated bypass demand and the remaining limited rate share a finite budget. Unbounded rates are omitted.",
+          "description": "Policy gauges can retain their last values in Legacy mode. The Raft IO candidate cap can appear with Raft IO rate control off. The effective budget (total) combines the memory-derived budget and any applied Raft IO cap. Estimated bypass demand and the remaining limited rate share a finite budget. Unbounded rates are omitted.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -91918,6 +91918,36 @@
           "stack": false,
           "steppedLine": false,
           "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(max((\n    tikv_tenant_store_limiter_raft_io_shadow_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"candidate_rate_bytes_per_sec\"}\n    \n)) by (instance, field)  < +Inf)",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} / Raft IO candidate cap",
+              "metric": "",
+              "query": "(max((\n    tikv_tenant_store_limiter_raft_io_shadow_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"candidate_rate_bytes_per_sec\"}\n    \n)) by (instance, field)  < +Inf)",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"raft_io_rate_limit_bytes\"}\n    \n)) by (instance, field)  < +Inf)",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} / Raft IO applied cap",
+              "metric": "",
+              "query": "(max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"raft_io_rate_limit_bytes\"}\n    \n)) by (instance, field)  < +Inf)",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
             {
               "datasource": "${DS_TEST-CLUSTER}",
               "expr": "(max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"source_rate_bytes\"}\n    \n)) by (instance, field)  < +Inf)",
@@ -93461,6 +93491,405 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Requires the Raft IO batch observer. Shows local physical batch P95, learned pressure and recovery thresholds, and age of the current unfinished batch. Closed-window P95 updates on valid enforce windows. A nonzero baseline marks readiness.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 0,
+            "y": 35
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 688,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "max((\n    tikv_tenant_store_limiter_raft_io_shadow_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"window_p95_seconds|inflight_age_seconds|baseline_seconds|high_seconds|low_seconds\"}\n    \n)) by (instance, field) ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}}-{{field}}",
+              "metric": "",
+              "query": "max((\n    tikv_tenant_store_limiter_raft_io_shadow_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"window_p95_seconds|inflight_age_seconds|baseline_seconds|high_seconds|low_seconds\"}\n    \n)) by (instance, field) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Raft IO Batch Latency",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "s",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Candidate cuts, probes, rollbacks, releases, and key blockers. Candidate decisions can occur with Raft IO rate control off. Missing window indicates an invalid or missed evaluation window. Read baseline readiness in Raft IO Batch Latency and the applied cap in Store Admission Budget.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 8,
+            "y": 35
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 689,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_tenant_store_limiter_raft_io_shadow_decisions_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",decision=~\"would_cut|would_probe|would_rollback|would_release|wal_learning_blocked|wal_recovery_blocked|memory_protection|missing_window|baseline_unqualified|insufficient_samples|awaiting_grant_history|at_floor|safety_binding\"}\n    [$__rate_interval]\n)) by (instance, decision) ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}}-{{decision}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_tenant_store_limiter_raft_io_shadow_decisions_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",decision=~\"would_cut|would_probe|would_rollback|would_release|wal_learning_blocked|wal_recovery_blocked|memory_protection|missing_window|baseline_unqualified|insufficient_samples|awaiting_grant_history|at_floor|safety_binding\"}\n    [$__rate_interval]\n)) by (instance, decision) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Raft IO Feedback Decisions",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "ops",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Policy gauges can retain their last values in Legacy mode. Reusable slots and effective ring length from the local WAL source. At least three reusable slots for five seconds satisfies the WAL eligibility check for a higher-budget probe.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 16,
+            "y": 35
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 690,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"wal_reuse_headroom|wal_ring_len\"}\n    \n)) by (instance, field)  and on(instance) (max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=\"wal_source_available\"}\n    \n)) by (instance)  == 1))",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} / {{field}}",
+              "metric": "",
+              "query": "(max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=~\"wal_reuse_headroom|wal_ring_len\"}\n    \n)) by (instance, field)  and on(instance) (max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",field=\"wal_source_available\"}\n    \n)) by (instance)  == 1))",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "WAL Reuse Headroom",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
           "description": "Policy gauges can retain their last values in Legacy mode. Policy keyspaces tracked per Store and their limit. Once full, Enforce rejects writes that need a new entry. Store Control Events shows these requests as metadata_capacity_rejected.",
           "editable": true,
           "error": false,
@@ -93484,11 +93913,11 @@
             "h": 7,
             "w": 24,
             "x": 0,
-            "y": 35
+            "y": 42
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 688,
+          "id": 691,
           "interval": null,
           "isNew": true,
           "legend": {

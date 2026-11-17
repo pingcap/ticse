@@ -109,7 +109,7 @@ use crate::{
             },
             flow_controller::{
                 FlowControlHelper, FlowController, WriteOutcome,
-                tenant::{TenantStoreLimiter, TenantWaitError},
+                tenant::{RaftIoControlUpdate, TenantStoreLimiter, TenantWaitError},
             },
             latch::Lock,
             region_latch::{GlobalLatches, WakeupTask},
@@ -774,6 +774,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     config.flow_control.tenant_aware_burst_window.0,
                     sched_pending_write_threshold,
                 );
+                controller
+                    .update_config(
+                        None,
+                        None,
+                        Some(RaftIoControlUpdate {
+                            enabled: Some(
+                                config
+                                    .flow_control
+                                    .tenant_aware_raft_io_rate_control_enabled,
+                            ),
+                            min_anchor_rate_ratio: Some(
+                                config
+                                    .flow_control
+                                    .tenant_aware_raft_io_min_anchor_rate_ratio,
+                            ),
+                        }),
+                    )
+                    .expect("validated tenant policy configuration");
                 if controller.needs_pressure_refresh() {
                     if let Some(engine) = concrete_engine.as_ref() {
                         engine.refresh_store_memtable_pressure();
@@ -878,10 +896,30 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .map_or("legacy", |controller| controller.mode())
     }
 
+    /// Binds the local Store's WAL observation before serving requests.
+    /// Rebinding is rejected. Schedulers without an enabled StoreLimiter keep
+    /// no source and preserve their existing flow-control behavior.
+    pub fn bind_store_wal_pressure_source(
+        &self,
+        source: rfengine::WalPressureObserver,
+    ) -> Result<(), String> {
+        match self.inner.tenant_store_limiter.as_ref() {
+            Some(controller) => controller.bind_wal_pressure_source(source),
+            None => Ok(()),
+        }
+    }
+
+    /// Binds the local Raft IO observer before the IO worker starts.
+    pub fn bind_store_raft_io_batch_source(&self, source: Arc<rfengine::RaftIoBatchObserver>) {
+        if let Some(controller) = self.inner.tenant_store_limiter.as_ref() {
+            controller.bind_raft_io_batch_source(source);
+        }
+    }
+
     /// Changes the tenant-aware policy without replacing the request ledger.
     /// The controller drains existing accounting before switching enforcement.
     pub fn set_tenant_store_limiter_mode(&self, mode: &str) -> Result<(), String> {
-        self.update_tenant_store_limiter_config(Some(mode), None)
+        self.update_tenant_store_limiter_config(Some(mode), None, None)
     }
 
     /// Returns this scheduler's effective bucket window, if it has a
@@ -894,24 +932,30 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .map(|controller| controller.burst_window())
     }
 
-    /// Applies tenant Store limiting options together.
+    /// Applies tenant Store limiting options together. Raft IO rate control
+    /// requires the local batch observer to be bound before an online enable.
     pub fn update_tenant_store_limiter_config(
         &self,
         mode: Option<&str>,
         burst: Option<Duration>,
+        raft_io: Option<RaftIoControlUpdate>,
     ) -> Result<(), String> {
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
         {
             return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
         }
+        let enabling_raft_io = raft_io.is_some_and(|update| update.enabled == Some(true));
         let Some(controller) = self.inner.tenant_store_limiter.as_ref() else {
-            return if mode.is_none_or(|value| value == "legacy") {
+            return if mode.is_none_or(|value| value == "legacy") && !enabling_raft_io {
                 Ok(())
             } else {
                 Err("tenant-aware Store limiting requires an enabled StoreLimiter".to_owned())
             };
         };
-        controller.update_config(mode, burst)
+        if enabling_raft_io && !controller.has_raft_io_batch_source() {
+            return Err("Raft IO rate control requires a local batch observer".to_owned());
+        }
+        controller.update_config(mode, burst, raft_io)
     }
 
     pub fn dump_wait_for_entries(
@@ -5084,9 +5128,21 @@ mod tests {
             new_test_scheduler_with_flow_controller(Arc::new(FlowController::Cloud(store.clone())));
         let (other_scheduler, _other_engine) =
             new_test_scheduler_with_flow_controller(Arc::new(FlowController::Cloud(store)));
+        let raft_directory = tempfile::tempdir().unwrap();
+        let mut raft_config = rfengine::RfEngineConfig::default();
+        raft_config.disable_compaction = true;
+        let raft_engine =
+            rfengine::RfEngine::open(raft_directory.path(), &raft_config, None, None).unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap_err();
         let (mut config, _directory) = TikvConfig::with_tmp().unwrap();
         config.storage.flow_control.soft_store_mem_limit = Some(ReadableSize(100));
         config.storage.flow_control.hard_store_mem_limit = Some(ReadableSize(200));
+        config.raft_store.io_worker_keyspace_fairness = true;
         config.validate().unwrap();
         let manager = StorageConfigManager::new(
             engine,
@@ -5098,6 +5154,104 @@ mod tests {
         );
         let config_controller = ConfigController::new(config);
         config_controller.register(Module::Storage, Box::new(manager));
+
+        let raft_io_key = "storage.flow-control.tenant-aware-raft-io-rate-control-enabled";
+        assert!(
+            config_controller
+                .update_config(raft_io_key, "true")
+                .is_err()
+        );
+        scheduler
+            .bind_store_raft_io_batch_source(Arc::new(rfengine::RaftIoBatchObserver::default()));
+        for enabled in [true, false] {
+            config_controller
+                .update_config(raft_io_key, if enabled { "true" } else { "false" })
+                .unwrap();
+            assert_eq!(
+                scheduler
+                    .inner
+                    .tenant_store_limiter
+                    .as_ref()
+                    .unwrap()
+                    .raft_io_rate_control_enabled(),
+                enabled
+            );
+        }
+        let raft_io_min_ratio = "storage.flow-control.tenant-aware-raft-io-min-anchor-rate-ratio";
+        config_controller
+            .update_config(raft_io_min_ratio, "0.6")
+            .unwrap();
+        assert!(
+            config_controller
+                .update_config(raft_io_min_ratio, "0.0")
+                .is_err()
+        );
+        assert_eq!(
+            scheduler
+                .inner
+                .tenant_store_limiter
+                .as_ref()
+                .unwrap()
+                .raft_io_min_anchor_rate_ratio(),
+            0.6
+        );
+        assert_eq!(
+            other_scheduler
+                .inner
+                .tenant_store_limiter
+                .as_ref()
+                .unwrap()
+                .raft_io_min_anchor_rate_ratio(),
+            0.7
+        );
+        // Reject retired keys before applying any part of an online batch.
+        for (key, value) in [
+            (
+                "storage.flow-control.tenant-aware-metrics-keyspaces",
+                "[1,2]",
+            ),
+            (
+                "storage.flow-control.tenant-aware-raft-io-high-jitter-multiplier",
+                "1.6",
+            ),
+            (
+                "storage.flow-control.tenant-aware-backend-ready-rate-control-enabled",
+                "true",
+            ),
+            (
+                "storage.flow-control.tenant-aware-backend-ready-latency-target",
+                "5ms",
+            ),
+        ] {
+            assert!(
+                config_controller
+                    .update(std::collections::HashMap::from([
+                        (key.to_owned(), value.to_owned()),
+                        (
+                            "storage.flow-control.tenant-aware-raft-io-rate-control-enabled"
+                                .to_owned(),
+                            "true".to_owned()
+                        ),
+                    ]))
+                    .is_err()
+            );
+            assert!(
+                !scheduler
+                    .inner
+                    .tenant_store_limiter
+                    .as_ref()
+                    .unwrap()
+                    .raft_io_rate_control_enabled()
+            );
+            assert!(
+                !other_scheduler
+                    .inner
+                    .tenant_store_limiter
+                    .as_ref()
+                    .unwrap()
+                    .raft_io_rate_control_enabled()
+            );
+        }
 
         for mode in ["observe", "enforce", "legacy", "enforce", "legacy"] {
             config_controller
@@ -5199,6 +5353,13 @@ mod tests {
     #[test]
     fn test_tenant_store_limiter_requires_an_enabled_store() {
         let (scheduler, _engine) = new_test_scheduler();
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = rfengine::RfEngineConfig::default();
+        config.disable_compaction = true;
+        let raft_engine = rfengine::RfEngine::open(directory.path(), &config, None, None).unwrap();
+        scheduler
+            .bind_store_wal_pressure_source(raft_engine.wal_pressure_observer())
+            .unwrap();
         assert!(scheduler.inner.tenant_store_limiter.is_none());
         scheduler
             .set_tenant_store_limiter_mode("observe")
@@ -5211,18 +5372,26 @@ mod tests {
             .unwrap_err();
         scheduler.set_tenant_store_limiter_mode("legacy").unwrap();
         scheduler
-            .update_tenant_store_limiter_config(None, Some(Duration::from_millis(5)))
+            .update_tenant_store_limiter_config(None, Some(Duration::from_millis(5)), None)
             .unwrap();
         scheduler
-            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::from_millis(20)))
+            .update_tenant_store_limiter_config(
+                Some("legacy"),
+                Some(Duration::from_millis(20)),
+                None,
+            )
             .unwrap();
         assert!(scheduler.inner.tenant_store_limiter.is_none());
         assert_eq!(scheduler.tenant_store_limiter_burst_window(), None);
         scheduler
-            .update_tenant_store_limiter_config(Some("enforce"), Some(Duration::from_millis(5)))
+            .update_tenant_store_limiter_config(
+                Some("enforce"),
+                Some(Duration::from_millis(5)),
+                None,
+            )
             .unwrap_err();
         scheduler
-            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::ZERO))
+            .update_tenant_store_limiter_config(Some("legacy"), Some(Duration::ZERO), None)
             .unwrap_err();
     }
     #[test]
