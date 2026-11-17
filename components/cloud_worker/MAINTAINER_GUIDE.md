@@ -917,11 +917,15 @@ Reasoning:
   bytes once per batch. Receive storage follows the largest incomplete entry and
   the window, not total request length; a large value still requires contiguous
   buffering. Declared lengths check framing, never authorize preallocation.
-- Before receive/previous-key growth and builder insertion, shared memory admission
-  charges `cumulative encoded entry bytes + receive capacity + current fragment
-  length + previous-key capacity`, including old/new storage overlap on growth.
-  This heuristic is not a peak heap bound: builder indexes, allocation slack and
-  temporaries can exceed it. Receive storage drops before finalization, releasing
+- Before receive growth, shared memory admission charges `cumulative encoded entry
+  bytes + receive capacity + current fragment length`, including old/new receive
+  storage overlap on growth. A single batch-reservation helper also admits the
+  post-append buffered length as an upper bound on builder growth, avoiding
+  per-entry admission checks. This conservatively includes incomplete entries and
+  checksum bytes, so large entries spanning batches remain covered.
+  This heuristic is not a peak heap bound: previous-key storage (keys have u16
+  lengths), builder indexes, allocation slack and temporaries are not separately
+  charged. Receive storage drops before finalization, releasing
   its high-water charge. Finalization admits twice cumulative encoded entry bytes
   for the builder and separate output, and can remain the overall peak. After the
   builder drops, the charge is reconciled to actual output capacity and retained

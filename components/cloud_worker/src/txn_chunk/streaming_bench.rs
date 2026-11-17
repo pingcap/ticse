@@ -95,8 +95,8 @@ async fn buffered(
     let mut input = Vec::new();
     while let Some(fragment) = body.data().await {
         let fragment = fragment.unwrap();
-        let needed = input.len() + fragment.len();
-        reserve_storage(&mut input, needed, fragment.len(), "memory_receive", memory).unwrap();
+        let required_buffer_len = input.len() + fragment.len();
+        reserve_receive_storage(&mut input, required_buffer_len, fragment.len(), memory).unwrap();
         input.extend_from_slice(&fragment);
     }
     let data_len = input.len() - 4;
