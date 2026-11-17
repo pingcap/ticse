@@ -875,10 +875,11 @@ Design rationale:
   build incrementally, validating the trailing CRC32 before finalization and
   publication. Shared memory charges use a configurable allowance (default 4x)
   for encoded bytes and pending growth, plus receive capacity and fragments.
-  Receive storage drops before finalization, but its reservation remains held
-  for simplicity. These estimates are not a peak heap bound. After the builder
-  drops, only output capacity remains charged through DFS completion, including
-  after an HTTP disconnect; admission also remains held. See the
+  Receive storage drops before finalization and its capacity charge is released;
+  the builder/output allowance stays held. These estimates are not a peak heap
+  bound. After the builder drops, only output capacity remains charged through
+  DFS completion, including after an HTTP disconnect; admission also remains held.
+  See the
   [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
 Design rationale:

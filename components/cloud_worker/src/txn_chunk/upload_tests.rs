@@ -549,8 +549,8 @@ fn test_txn_finish_releases_receive_and_builder_charges() {
                     let body = super::receive_body(hyper::Body::from(data), &mut memory)
                         .await
                         .unwrap();
-                    // Receive/reallocation high water is retained through
-                    // finalization, but must not survive into the DFS upload.
+                    // Any high-water allowance beyond the dropped body's capacity
+                    // remains through finalization, but not into the DFS upload.
                     memory.try_grow_to(32768, "memory_receive").unwrap();
                     // Finalization cannot require extra quota when concurrent work
                     // has claimed all remaining headroom.
@@ -591,18 +591,24 @@ fn test_txn_finish_releases_receive_and_builder_charges() {
 fn test_txn_finish_memory_rejection_never_publishes_and_budget_recovers() {
     let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
     dfs.get_runtime().block_on(async {
-        for version in [1, 2] {
+        for (version, capacity) in [(1, 4), (1, 8), (2, 4), (2, 8)] {
             // An empty request fits build admission exactly, but its output exceeds
             // the retained reservation. Reconciliation must not publish a file.
-            let data = vec![0; 4];
-            let budget = (data.len() * 5) as u64;
+            let mut data = Vec::with_capacity(capacity);
+            data.resize(4, 0);
+            let body_capacity = data.capacity() as u64;
+            let builder_allowance = (data.len() * 4) as u64;
+            let budget = body_capacity + builder_allowance;
             let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
             let mut memory =
                 crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
-            let response = upload_txn_chunk(
+            memory
+                .try_grow_to(data.capacity(), "memory_receive")
+                .unwrap();
+            let response = create_buffered_txn_chunk(
                 155,
                 dfs.clone(),
-                data.into(),
+                data,
                 &KeyspaceInfo {
                     encryption_key: None,
                 },
@@ -617,9 +623,9 @@ fn test_txn_finish_memory_rejection_never_publishes_and_budget_recovers() {
                 hyper::body::to_bytes(response.into_body()).await.unwrap(),
                 "memory_finish"
             );
-            // Failed output growth preserves the build reservation;
-            // no receive-storage quota was released before finalization.
-            assert_eq!(limiter.used(), budget);
+            // Failed output growth preserves the builder/output allowance;
+            // the dropped body's capacity was released before finalization.
+            assert_eq!(limiter.used(), builder_allowance);
             assert!(
                 !dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk))
                     .await

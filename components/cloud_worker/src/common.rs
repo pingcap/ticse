@@ -67,6 +67,15 @@ impl UploadMemoryReservation {
         self.try_resize_to(total.max(self.metric.bytes), reason)
     }
 
+    /// Release up to `bytes` of the held charge after its payload owner has
+    /// dropped.
+    pub(crate) fn try_release(&mut self, bytes: usize) {
+        let bytes = bytes.min(self.metric.bytes);
+        drop(self.guard.split(bytes as u64));
+        self.metric.gauge.sub(bytes as i64);
+        self.metric.bytes -= bytes;
+    }
+
     /// Resize the charge to exactly `total`, preserving it if growth fails.
     /// Payload owners must drop before reducing their charge.
     pub(crate) fn try_resize_to(
@@ -178,6 +187,34 @@ impl Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_upload_reservation_release_updates_quota_and_attribution() {
+        let limiter = MemoryLimiter::new(1024, None);
+        let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+        // Isolate attribution assertions from concurrently running upload tests.
+        memory.metric.gauge =
+            prometheus::IntGauge::new("test_upload_reserved_bytes", "test").unwrap();
+        let gauge = memory.metric.gauge.clone();
+        memory.try_grow_to(320, "memory_build").unwrap();
+        let other = limiter.acquire(704).unwrap();
+
+        // Releasing dropped payload storage never needs additional headroom.
+        memory.try_release(192);
+        assert_eq!(limiter.used(), 832);
+        assert_eq!(gauge.get(), 128);
+        let reused = limiter.acquire(192).unwrap();
+        memory.try_release(0);
+        assert_eq!(limiter.used(), 1024);
+        assert_eq!(gauge.get(), 128);
+        memory.try_release(usize::MAX);
+        assert_eq!(limiter.used(), 896);
+        assert_eq!(gauge.get(), 0);
+        drop(memory);
+        assert_eq!(limiter.used(), 896);
+        drop((other, reused));
+        assert_eq!(limiter.used(), 0);
+    }
 
     #[test]
     fn test_upload_reservation_resize_updates_quota_and_attribution() {

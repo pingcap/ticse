@@ -282,8 +282,10 @@ pub(crate) async fn create_txn_chunk(
         }
         previous_key = Some(inner_key);
     }
+    let body_capacity = body.capacity();
     drop(body);
-    // Retain the existing reservation through finalization and output overlap.
+    memory.try_release(body_capacity);
+    // Retain the builder/output allowance through finalization and output overlap.
     let mut txn_chunk_buf = vec![];
     if let Err(e) = txn_chunk_builder.finish(&mut txn_chunk_buf) {
         return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));

@@ -926,8 +926,8 @@ Reasoning:
   admission checks are needed. This heuristic is not a peak heap bound: allocator
   excess capacity is included only in the next admission, if any; builder indexes
   and temporaries are not separately charged. Receive storage drops before
-  finalization, but its
-  high-water charge remains held to avoid a separate phase estimate and resize.
+  finalization and its capacity charge is released immediately; the remaining
+  builder/output allowance stays held through finalization.
   After the builder drops, the charge is reconciled to actual output capacity
   and retained through DFS retries, even after a disconnect.
   Admission failure stops work and returns `503` without waiting for quota.
