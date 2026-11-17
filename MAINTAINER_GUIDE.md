@@ -875,9 +875,10 @@ Design rationale:
   build incrementally, validating the trailing CRC32 before finalization and
   publication. Shared memory charges combine a cumulative-entry build heuristic
   with receive/previous-key storage, current fragments and reallocation overlap.
-  Finalization still materializes separate output alongside builder data/indexes,
-  so this is not a peak heap bound. The worker retains the high-water charge and
-  permits through DFS completion, including after an HTTP disconnect. See the
+  Finalization admits builder/output overlap after releasing receive storage.
+  These estimates are not a peak heap bound. After the builder drops, only output
+  capacity remains charged; permits and output charges last through DFS completion,
+  including after an HTTP disconnect. See the
   [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
 Design rationale:

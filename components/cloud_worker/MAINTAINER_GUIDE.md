@@ -918,17 +918,17 @@ Reasoning:
   the window, not total request length; a large value still requires contiguous
   buffering. Declared lengths check framing, never authorize preallocation.
 - Before receive/previous-key growth and builder insertion, shared memory admission
-  charges `2 * cumulative encoded entry bytes + receive capacity + current fragment
+  charges `cumulative encoded entry bytes + receive capacity + current fragment
   length + previous-key capacity`, including old/new storage overlap on growth.
   This heuristic is not a peak heap bound: builder indexes, allocation slack and
-  temporaries can exceed it. Finalization still retains builder data/indexes while
-  allocating a separate output, and can remain the overall peak.
-  One monotonic reservation retains the high-water charge through DFS retries,
-  even after a disconnect. Receive storage drops before finalization and the
-  builder before upload. Admission failure stops body polling and returns `503`
-  without waiting for quota.
+  temporaries can exceed it. Receive storage drops before finalization, releasing
+  its high-water charge. Finalization admits twice cumulative encoded entry bytes
+  for the builder and separate output, and can remain the overall peak. After the
+  builder drops, the charge is reconciled to actual output capacity and retained
+  through DFS retries, even after a disconnect. Admission failure stops work and
+  returns `503` without waiting for quota.
   `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
-  `memory_receive` and `memory_build` attribute rejections.
+  `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
   This accounts application payloads, not connection buffers or an RSS ceiling.
 - Rejections are counted by endpoint and bounded
   `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;

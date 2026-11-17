@@ -386,8 +386,8 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     data.put_u16_le(8);
     data.extend_from_slice(b"key00001");
     data.push(kvengine::table::OP_PUT);
-    data.put_u32_le(1200);
-    data.extend_from_slice(&[42; 1200]);
+    data.put_u32_le(2000);
+    data.extend_from_slice(&[42; 2000]);
     data.put_u32_le(kvengine::table::ChecksumType::Crc32.checksum(&data));
     let response = fixture.response(
         fixture.post_data(&data, 1, true),

@@ -43,10 +43,10 @@ const TXN_CHUNK_API_V1: u32 = 1;
 // is used for pessimistic txn mutation.
 const TXN_CHUNK_API_V2: u32 = 2;
 
-// Estimate builder and finalization memory from cumulative encoded entry bytes.
+// Estimate builder plus output memory from cumulative encoded entry bytes.
 // Indexes, allocation slack and temporary allocations can exceed this
 // heuristic.
-const TXN_CHUNK_MEMORY_ESTIMATE_FACTOR: usize = 2;
+const TXN_CHUNK_FINISH_MEMORY_ESTIMATE_FACTOR: usize = 2;
 const TXN_CHUNK_RECEIVE_WINDOW: usize = 64 * 1024;
 
 pub fn is_valid_txn_chunk_api_version(v: u32) -> bool {
@@ -233,14 +233,10 @@ pub(crate) async fn create_txn_chunk(
     if let Err(response) = stream.receive(body, memory).await {
         return Ok(response);
     }
-    // Release receive storage before finalization materializes a separate output.
-    // The monotonic reservation remains owned by the worker through the DFS PUT.
-    let mut txn_chunk_builder = stream.into_builder();
-    let mut txn_chunk_buf = vec![];
-    if let Err(e) = txn_chunk_builder.finish(&mut txn_chunk_buf) {
-        return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
-    }
-    drop(txn_chunk_builder);
+    let txn_chunk_buf = match stream.finish(memory) {
+        Ok(output) => output,
+        Err(response) => return Ok(response),
+    };
     let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
     fail::fail_point!("worker_txn_chunk_before_upload");
     if let Err(err) = dfs.create(chunk_id, txn_chunk_buf.into(), opts).await {
@@ -291,6 +287,33 @@ impl TxnChunkStream {
 
     fn into_builder(self) -> TxnChunkBuilder {
         self.builder
+    }
+
+    /// Release receive storage, admit builder/output overlap, then retain only
+    /// the output allocation's charge through upload.
+    fn finish(
+        self,
+        memory: &mut UploadMemoryReservation,
+    ) -> std::result::Result<Vec<u8>, Response<Body>> {
+        let builder_estimate = self.encoded_bytes;
+        let mut builder = self.into_builder();
+        let finish_estimate = builder_estimate
+            .checked_mul(TXN_CHUNK_FINISH_MEMORY_ESTIMATE_FACTOR)
+            .ok_or_else(|| UploadMemoryReservation::reject("txn_chunk", "memory_finish"))?;
+        // Reuse already-held quota instead of releasing and reacquiring space
+        // that finalization still needs.
+        memory.try_grow_to(finish_estimate, "memory_finish")?;
+        memory.shrink_to(finish_estimate);
+        let mut output = Vec::new();
+        builder
+            .finish(&mut output)
+            .map_err(|err| reject_upload("txn_chunk", "format_limit", err.to_string()))?;
+        drop(builder);
+        // The heuristic may underestimate small chunks or index-heavy output.
+        // Reconcile with actual output capacity before handing it to DFS.
+        memory.try_grow_to(output.capacity(), "memory_finish")?;
+        memory.shrink_to(output.capacity());
+        Ok(output)
     }
 
     async fn receive<B>(
@@ -345,11 +368,8 @@ impl TxnChunkStream {
         // bounded slices. Large advertised values do not authorize allocation.
         for batch in fragment.chunks(TXN_CHUNK_RECEIVE_WINDOW) {
             let receive_error = || UploadMemoryReservation::reject("txn_chunk", "memory_receive");
-            let build_estimate = self
+            let other = self
                 .encoded_bytes
-                .checked_mul(TXN_CHUNK_MEMORY_ESTIMATE_FACTOR)
-                .ok_or_else(receive_error)?;
-            let other = build_estimate
                 .checked_add(fragment.len())
                 .and_then(|n| n.checked_add(self.previous_key.capacity()))
                 .ok_or_else(receive_error)?;
@@ -391,8 +411,7 @@ impl TxnChunkStream {
                 .checked_add(entry.encoded_len)
                 .ok_or_else(build_error)?;
             let other = encoded_bytes
-                .checked_mul(TXN_CHUNK_MEMORY_ESTIMATE_FACTOR)
-                .and_then(|n| n.checked_add(self.buffer.capacity()))
+                .checked_add(self.buffer.capacity())
                 .and_then(|n| n.checked_add(fragment_len))
                 .ok_or_else(build_error)?;
             // Check both previous-key growth (including reallocation overlap)
@@ -442,8 +461,8 @@ impl TxnChunkStream {
 
 /// Reserve builder estimate + receive capacity + current fragment +
 /// previous-key capacity, including old/new storage overlap on growth. Keep one
-/// high-water charge even after these buffers drop. This is not an exact
-/// heap/RSS bound.
+/// high-water charge during reception; finalization releases dropped storage.
+/// This is not an exact heap/RSS bound.
 fn reserve_storage(
     buf: &mut Vec<u8>,
     needed: usize,
@@ -973,6 +992,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_txn_receive_charges_one_builder_estimate() {
+        let limiter = tikv_util::memory::MemoryLimiter::new(65536, None);
+        let mut memory =
+            crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+        let mut stream = new_stream(1);
+        let data = request_data(1);
+        let fragment_len = data.len();
+        stream
+            .receive(hyper::Body::from(data), &mut memory)
+            .await
+            .unwrap();
+        assert_eq!(
+            limiter.used() as usize,
+            stream.encoded_bytes
+                + stream.buffer.capacity()
+                + fragment_len
+                + stream.previous_key.capacity()
+        );
+        drop(stream);
+        drop(memory);
+        assert_eq!(limiter.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_txn_finish_releases_receive_and_builder_charges() {
+        for version in [1, 2] {
+            for encrypted in [false, true] {
+                for empty in [false, true] {
+                    let encryption_key = encrypted.then(|| {
+                        cloud_encryption::MasterKey::new(&[42; 32]).generate_encryption_key()
+                    });
+                    let limiter = tikv_util::memory::MemoryLimiter::new(65536, None);
+                    let mut memory =
+                        crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                    let builder = kvengine::table::txn_file::TxnChunkBuilder::new(
+                        155,
+                        TARGET_BLOCK_SIZE_DEF,
+                        encryption_key,
+                        super::api_version_to_txn_file_format_version(version),
+                    );
+                    let mut stream = super::TxnChunkStream::new(builder, version);
+                    let data = if empty {
+                        vec![0; 4]
+                    } else {
+                        request_data(version)
+                    };
+                    stream
+                        .receive(hyper::Body::from(data), &mut memory)
+                        .await
+                        .unwrap();
+                    // Obsolete receive/reallocation high water must not survive
+                    // the transition to finalization or the DFS upload.
+                    memory.try_grow_to(32768, "memory_receive").unwrap();
+                    let output = stream.finish(&mut memory).unwrap();
+                    assert_eq!(limiter.used() as usize, output.capacity());
+                    let available = limiter.capacity() - limiter.used();
+                    drop(limiter.acquire(available).unwrap());
+                    drop(output);
+                    memory.shrink_to(0);
+                    assert_eq!(limiter.used(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_txn_finish_memory_rejection_never_publishes_and_budget_recovers() {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        dfs.get_runtime().block_on(async {
+            for version in [1, 2] {
+                let mut data = Vec::new();
+                for i in 0..100 {
+                    encode_entry(
+                        &mut data,
+                        format!("key{i:08}").as_bytes(),
+                        super::OP_PUT,
+                        0,
+                        &[42; 100],
+                        version,
+                    );
+                }
+                let budget = (data.len() * 2 - 1) as u64;
+                data.put_u32_le(crc32fast::hash(&data));
+                // Also cover output capacity exceeding the zero-byte estimate
+                // of an empty request. Neither failure may publish a file.
+                for (budget, data) in [(budget, data), (16, vec![0; 4])] {
+                    // Small fragments let reception fit without reserving output
+                    // space early. Finalization must independently obtain that quota.
+                    let body = hyper::Body::wrap_stream(futures::stream::iter(
+                        data.chunks(128)
+                            .map(|chunk| {
+                                Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(chunk))
+                            })
+                            .collect::<Vec<_>>(),
+                    ));
+                    let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
+                    let mut memory =
+                        crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                    let response = super::create_txn_chunk(
+                        155,
+                        dfs.clone(),
+                        body,
+                        &KeyspaceInfo {
+                            encryption_key: None,
+                        },
+                        TARGET_BLOCK_SIZE_DEF,
+                        version,
+                        &mut memory,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(
+                        hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                        "memory_finish"
+                    );
+                    assert!(
+                        !dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk))
+                            .await
+                            .unwrap()
+                    );
+                    drop(memory);
+                    assert_eq!(limiter.used(), 0);
+                    drop(limiter.acquire(budget).unwrap());
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
     async fn test_txn_advertised_value_length_does_not_allocate_until_bytes_arrive() {
         for version in [1, 2] {
             let mut data = Vec::new();
@@ -1332,7 +1481,7 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_upload_retains_monotonic_high_water_through_completion() {
+    fn test_txn_upload_retains_output_instead_of_receive_high_water() {
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         dfs.get_runtime().block_on(async {
             for api_version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
@@ -1363,8 +1512,12 @@ mod tests {
                         .await
                         .unwrap();
                         assert_eq!(response.status(), http::StatusCode::OK);
-                        assert!(limiter.used() >= receive_charge as u64);
-                        assert!(limiter.used() >= (request_data(api_version).len() * 2) as u64);
+                        let output = dfs
+                            .read_file(155, dfs::Options::default().with_type(FileType::TxnChunk))
+                            .await
+                            .unwrap();
+                        assert!(limiter.used() >= output.len() as u64);
+                        assert!(limiter.used() < receive_charge as u64);
                         drop(memory);
                         assert_eq!(limiter.used(), 0);
                     }
