@@ -141,7 +141,7 @@ Design rationale:
 
 Shutdown behavior:
 - Normal termination irreversibly closes common admission before stopping
-  services: `Accepting -> Draining -> Stopped`. `/readyz` then returns 503;
+  services: `Accepting -> Draining -> Drained`. `/readyz` then returns 503;
   HTTP dispatch rejects requests after authorization, except `/healthz`,
   `/metrics`, `/debug`, and `/debug/*`. `/healthz` remains 200 for liveness
   compatibility. Permit waiters wake and reject, and compactor registration stops.

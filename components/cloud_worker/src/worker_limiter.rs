@@ -255,7 +255,7 @@ impl WorkerType {
 enum WorkerPhase {
     Accepting,
     Draining,
-    Stopped,
+    Drained,
 }
 
 struct LifecycleState {
@@ -266,6 +266,7 @@ struct LifecycleState {
 struct LifecycleInner {
     state: Mutex<LifecycleState>,
     changed: Condvar,
+    // Signals admission closure (`Draining` or `Drained`), not drain completion.
     closed: CancellationToken,
 }
 
@@ -351,7 +352,7 @@ impl WorkerLifecycle {
         while state.outstanding != 0 {
             state = self.0.changed.wait(state).unwrap();
         }
-        state.phase = WorkerPhase::Stopped;
+        state.phase = WorkerPhase::Drained;
     }
 }
 
