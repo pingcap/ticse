@@ -924,6 +924,11 @@ Key behaviors.
   executor and the generated client wire format, and forwards the
   `tikv-keyspace-id` header to the receiving store.
 - Responses are multiplexed by request id.
+- When coprocessor response-memory tracking is enabled, charges are retained
+  in the `MemoryChargeSet` until the corresponding gRPC response has been sent
+  or dropped. Keep them attached to the stream item across batching and sink
+  backpressure; releasing them when the response is merely constructed
+  undercounts live memory.
 - A batcher may coalesce get requests into batch_get.
 
 Why this exists.
