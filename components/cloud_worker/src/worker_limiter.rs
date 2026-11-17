@@ -265,7 +265,7 @@ struct LifecycleState {
 
 struct LifecycleInner {
     state: Mutex<LifecycleState>,
-    drained: Condvar,
+    changed: Condvar,
     closed: CancellationToken,
 }
 
@@ -282,13 +282,19 @@ impl Default for WorkerLifecycle {
                 phase: WorkerPhase::Accepting,
                 outstanding: 0,
             }),
-            drained: Condvar::new(),
+            changed: Condvar::new(),
             closed: CancellationToken::new(),
         }))
     }
 }
 
 impl WorkerLifecycle {
+    /// Close when the worker owner exits, including on drop or startup panic.
+    /// Ordinary shared lifecycle handles do not close admission on drop.
+    pub fn close_on_drop(&self) -> WorkerLifecycleGuard {
+        WorkerLifecycleGuard(self.clone())
+    }
+
     /// Serialize admission with irreversible closure.
     pub fn try_admit(&self) -> Option<AcceptedWork> {
         let mut state = self.0.state.lock().unwrap();
@@ -313,7 +319,22 @@ impl WorkerLifecycle {
             state.phase = WorkerPhase::Draining;
         }
         drop(state);
+        self.0.changed.notify_all();
         self.0.closed.cancel();
+    }
+
+    /// Block a maintenance thread until closure or timeout; return true if
+    /// closed. Idle maintenance does not count as accepted execution.
+    pub fn wait_closed_timeout(&self, timeout: Duration) -> bool {
+        let state = self.0.state.lock().unwrap();
+        let (state, _) = self
+            .0
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.phase == WorkerPhase::Accepting
+            })
+            .unwrap();
+        state.phase != WorkerPhase::Accepting
     }
 
     /// Wait for admission closure, not for accepted execution to finish.
@@ -328,9 +349,19 @@ impl WorkerLifecycle {
         let mut state = self.0.state.lock().unwrap();
         assert!(state.phase != WorkerPhase::Accepting);
         while state.outstanding != 0 {
-            state = self.0.drained.wait(state).unwrap();
+            state = self.0.changed.wait(state).unwrap();
         }
         state.phase = WorkerPhase::Stopped;
+    }
+}
+
+/// Owned only by the worker entry point, never by background loops or requests.
+#[must_use = "dropping the guard closes the worker lifecycle"]
+pub(crate) struct WorkerLifecycleGuard(WorkerLifecycle);
+
+impl Drop for WorkerLifecycleGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -343,8 +374,9 @@ impl Drop for AcceptedWork {
     fn drop(&mut self) {
         let mut state = self.lifecycle.0.state.lock().unwrap();
         state.outstanding -= 1;
-        if state.outstanding == 0 {
-            self.lifecycle.0.drained.notify_all();
+        // Before closure there are no drain waiters; leave maintenance asleep.
+        if state.outstanding == 0 && state.phase != WorkerPhase::Accepting {
+            self.lifecycle.0.changed.notify_all();
         }
     }
 }
@@ -611,6 +643,82 @@ mod tests {
         drop(cleanup);
         stopped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         drain.join().unwrap();
+    }
+
+    #[test]
+    fn test_worker_maintenance_wait_times_out_without_closing_admission() {
+        let lifecycle = super::WorkerLifecycle::default();
+        let timeout = Duration::from_millis(10);
+        let start = std::time::Instant::now();
+        assert!(!lifecycle.wait_closed_timeout(timeout));
+        assert!(start.elapsed() >= timeout);
+        assert!(lifecycle.is_accepting());
+        assert!(!lifecycle.wait_closed_timeout(Duration::ZERO));
+
+        lifecycle.close();
+        assert!(lifecycle.wait_closed_timeout(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_worker_close_wakes_all_maintenance_waiters_before_execution_drains() {
+        use std::{sync::mpsc, thread};
+
+        let lifecycle = super::WorkerLifecycle::default();
+        let execution = lifecycle.try_admit().unwrap();
+        let (started, started_rx) = mpsc::channel();
+        let (closed, closed_rx) = mpsc::channel();
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let lifecycle = lifecycle.clone();
+                let started = started.clone();
+                let closed = closed.clone();
+                thread::spawn(move || {
+                    started.send(()).unwrap();
+                    let result = lifecycle.wait_closed_timeout(Duration::from_secs(60));
+                    closed.send(result).unwrap();
+                })
+            })
+            .collect();
+        for _ in &waiters {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        lifecycle.close();
+        for waiter in waiters {
+            assert!(closed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            waiter.join().unwrap();
+        }
+        assert_eq!(lifecycle.0.state.lock().unwrap().outstanding, 1);
+        drop(execution);
+        lifecycle.wait_drained();
+    }
+
+    #[test]
+    fn test_worker_owner_guard_closes_without_cancelling_accepted_execution() {
+        let lifecycle = super::WorkerLifecycle::default();
+        let owner = lifecycle.close_on_drop();
+        let execution = lifecycle.try_admit().unwrap();
+
+        drop(lifecycle.clone());
+        assert!(lifecycle.is_accepting());
+        drop(owner);
+        assert!(!lifecycle.is_accepting());
+        assert!(lifecycle.try_admit().is_none());
+        assert!(lifecycle.wait_closed_timeout(Duration::ZERO));
+        assert_eq!(lifecycle.0.state.lock().unwrap().outstanding, 1);
+        drop(execution);
+        lifecycle.wait_drained();
+    }
+
+    #[test]
+    fn test_worker_owner_guard_closes_on_startup_panic() {
+        let lifecycle = super::WorkerLifecycle::default();
+        std::panic::catch_unwind(|| {
+            let _owner = lifecycle.close_on_drop();
+            panic!("worker startup failed");
+        })
+        .unwrap_err();
+        assert!(!lifecycle.is_accepting());
+        lifecycle.wait_drained();
     }
 
     #[test]

@@ -87,7 +87,6 @@ use worker_limiter::WorkerType;
 pub use worker_limiter::WorkerType;
 
 use crate::{
-    common::{Running, RunningController},
     load_data::{LoadDataManager, LoadDataWorkerConfig},
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
@@ -95,7 +94,7 @@ use crate::{
     txn_chunk::TxnChunkHandler,
     worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, TxnChunkLimiterConfig, WorkerLifecycle,
-        WorkerLimiter, WriteSstLimiterConfig,
+        WorkerLifecycleGuard, WorkerLimiter, WriteSstLimiterConfig,
     },
     worker_scaler::{
         LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV, WorkerScaler, WorkerScalerConfig,
@@ -156,7 +155,8 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .unwrap(),
     ));
     let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
-    let running_ctl = RunningController::default();
+    let lifecycle = WorkerLifecycle::default();
+    let _lifecycle_guard = lifecycle.close_on_drop();
     let (mut server, ctx, svc_handles) = start_server(
         config,
         config_file_path,
@@ -164,7 +164,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
         worker_threads as usize,
         hyper_runtime.clone(),
         pd,
-        &running_ctl,
+        lifecycle,
         encryption_key_manager,
     );
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -187,7 +187,6 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
     // fully exited so the final release of nested runtimes still happens on
     // this caller thread.
     ctx.lifecycle.close();
-    drop(running_ctl);
     let force = false;
     if server_finished {
         ctx.lifecycle.wait_drained();
@@ -221,7 +220,7 @@ fn start_server(
     threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
-    running_ctl: &RunningController,
+    lifecycle: WorkerLifecycle,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     tikv_util::init_task_local_sync(|| {
@@ -232,7 +231,7 @@ fn start_server(
             threads_cnt,
             hyper_runtime,
             pd,
-            running_ctl,
+            lifecycle,
             encryption_key_manager,
         )
     })
@@ -245,7 +244,7 @@ fn start_server_impl(
     threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
-    running_ctl: &RunningController,
+    lifecycle: WorkerLifecycle,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     let coprocessor_pool = config.coprocessor_fairness.enabled.then(|| {
@@ -351,9 +350,7 @@ fn start_server_impl(
         master_key.clone(),
         config.clone(),
     ));
-    spawn_br_background_worker(br_manager.clone(), config_file_path, running_ctl.handle());
-
-    let lifecycle = WorkerLifecycle::default();
+    spawn_br_background_worker(br_manager.clone(), config_file_path, lifecycle.clone());
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_size));
     let txn_chunk_limiter = WorkerLimiter::new(
         config.txn_chunk_limiter.global_concurrency_factor,
@@ -449,7 +446,7 @@ fn start_server_impl(
         .expect("create IA context failed");
     let segment_fetcher = SegmentFetcher::new(dfs.clone(), config.ia.dfs_concurrency);
 
-    run_local_gc(&config, &ia_ctx, running_ctl.handle());
+    run_local_gc(&config, &ia_ctx, lifecycle.clone());
 
     // Create `TxnChunkManager` using `thread_pool`. Otherwise, as `TxnChunkManager`
     // is hold in async context, we will meet the panic of dropping tokio
@@ -568,15 +565,13 @@ fn start_server_impl(
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
-        // Keep the detached register thread under the worker running state so
-        // shutdown can stop it promptly instead of letting it outlive the
-        // synchronous shutdown path with its captured DFS state.
-        let running = running_ctl.handle();
+        // Closure interrupts both registration requests and the interval wait.
+        // Join before releasing the synchronous owner's captured DFS state.
         Some(
             std::thread::Builder::new()
                 .name("upd-remote-compact-worker".into())
                 .spawn_wrapper(move || {
-                    while running.get() && lifecycle.is_accepting() {
+                    while lifecycle.is_accepting() {
                         register_compactor_to_all_stores(
                             pd.clone(),
                             dfs.clone(),
@@ -584,7 +579,9 @@ fn start_server_impl(
                             security_mgr.clone(),
                             lifecycle.clone(),
                         );
-                        sleep_with_running(&running, duration);
+                        if lifecycle.wait_closed_timeout(duration) {
+                            break;
+                        }
                     }
                 })
                 .unwrap(),
@@ -668,16 +665,6 @@ fn stop_services(ctx: &server::Context, svc_handles: ServiceHandles, force: bool
         .resource_metering_workers
         .into_iter()
         .for_each(|worker| worker.stop());
-}
-
-fn sleep_with_running(running: &Running, duration: Duration) {
-    let mut remaining = duration;
-    let tick = Duration::from_secs(1);
-    while running.get() && !remaining.is_zero() {
-        let sleep_dur = remaining.min(tick);
-        std::thread::sleep(sleep_dur);
-        remaining = remaining.saturating_sub(sleep_dur);
-    }
 }
 
 fn apply_redact_info_log(security: &SecurityConfig) {
@@ -771,15 +758,18 @@ fn spawn_memory_pressure_observer(ctx: &server::Context) -> Option<tokio::task::
     }))
 }
 
-fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
+fn run_local_gc(config: &Config, ia_ctx: &IaCtx, lifecycle: WorkerLifecycle) {
     if let IaCtx::Enabled(ia_mgr, meta_path) = ia_ctx {
         let mut local_gc_runner =
             LocalGcRunner::new(config.local_gc.clone(), ia_mgr.clone(), meta_path.clone());
-        thread::spawn(move || local_gc_runner.run(running));
+        thread::spawn(move || local_gc_runner.run(lifecycle));
     }
 }
 
 pub struct CloudWorker {
+    // Close before dropping runtimes or service owners, even without shutdown().
+    _lifecycle_guard: WorkerLifecycleGuard,
+    lifecycle: WorkerLifecycle,
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
@@ -793,7 +783,6 @@ pub struct CloudWorker {
 
     close_tx: oneshot::Sender<bool>,
     close_rx: Option<oneshot::Receiver<bool>>,
-    running_ctl: RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
@@ -804,6 +793,8 @@ impl CloudWorker {
         threads_cnt: usize,
         pd: Arc<dyn PdClient>,
     ) -> Self {
+        let lifecycle = WorkerLifecycle::default();
+        let lifecycle_guard = lifecycle.close_on_drop();
         let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -823,6 +814,8 @@ impl CloudWorker {
         let (close_tx, close_rx) = oneshot::channel();
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         CloudWorker {
+            _lifecycle_guard: lifecycle_guard,
+            lifecycle,
             config,
             config_file_path,
             thread_pool,
@@ -834,7 +827,6 @@ impl CloudWorker {
             svc_handles: None,
             close_tx,
             close_rx: Some(close_rx),
-            running_ctl: RunningController::default(),
             encryption_key_manager,
         }
     }
@@ -853,7 +845,7 @@ impl CloudWorker {
             self.threads_cnt,
             self.hyper_runtime.clone(),
             self.pd.clone(),
-            &self.running_ctl,
+            self.lifecycle.clone(),
             self.encryption_key_manager.clone(),
         );
         let addr = self.addr().to_string();
@@ -903,10 +895,7 @@ impl CloudWorker {
     }
 
     pub fn shutdown_opt(mut self, force: bool) {
-        if let Some(ctx) = &self.ctx {
-            ctx.lifecycle.close();
-        }
-        self.running_ctl.stop();
+        self.lifecycle.close();
         if !force {
             if let Some(ctx) = &self.ctx {
                 // Keep HTTP/gRPC owners alive so normal shutdown neither drops
@@ -963,20 +952,22 @@ impl CloudWorker {
 fn spawn_br_background_worker(
     br_manager: Arc<NativeBrManager>,
     path: Option<PathBuf>,
-    running: Running,
+    lifecycle: WorkerLifecycle,
 ) {
     std::thread::Builder::new()
         .name("br-bg-worker".into())
         .spawn_wrapper(move || {
             info!("start br background worker");
-            while running.get() {
+            while lifecycle.is_accepting() {
                 if let Some(path) = path.as_ref() {
                     update_native_br_config(br_manager.clone(), path.as_path());
                 }
 
                 br_manager.cleanup_expired_restores();
 
-                sleep_with_running(&running, BACKGROUND_WORKER_INTERVAL);
+                if lifecycle.wait_closed_timeout(BACKGROUND_WORKER_INTERVAL) {
+                    break;
+                }
             }
         })
         .unwrap();

@@ -107,7 +107,7 @@ Main steps (rough order):
    - One for heavy worker tasks (`worker-server`).
    - One for HTTP serving (`hyper-server`).
    - The split prevents hyper from being blocked by long tasks.
-2. Create a `RunningController` to manage shutdown.
+2. Create one `WorkerLifecycle` for admission, drain, and maintenance shutdown.
 3. Initialize DFS client (`S3Fs`) from config.
 4. Initialize caches and helpers.
    - block cache, columnar meta cache, meta file cache.
@@ -151,8 +151,12 @@ Shutdown behavior:
   metering alive until accepted work drains, then gracefully finish HTTP
   responses before stopping services. Dropping the fair owner earlier cancels
   accepted requests. Drain has no timeout; forced termination needs recovery.
-- `RunningController` stops background loops; replication worker is stopped and
-  joined. The test-only force path may interrupt work instead of draining.
+- The same lifecycle closes native BR maintenance, local GC, and compactor
+  registration; their interval waits wake on closure without counting idle
+  maintenance as accepted work. An owner-only guard closes the lifecycle on
+  drop or startup unwind; dropping shared handles does not close it.
+  Replication worker is stopped and joined. The test-only force path may
+  interrupt work instead of draining.
 
 --------------------------------------------------------------------------
 ## Configuration Model (Conceptual)
@@ -1308,7 +1312,7 @@ when IA (segment cache) is enabled.
 Behavior:
 - Runs in a dedicated thread.
 - Periodically invokes IA GC runner.
-- Stops when `RunningController` is stopped.
+- Stops when the worker lifecycle closes, including during its interval wait.
 
 Why a dedicated thread:
 - IA GC is independent from request handling.
@@ -1672,7 +1676,7 @@ When touching this component, keep these principles in mind:
 - Keep request handlers thin and push heavy work to runtimes.
 - Preserve error mappings (500 vs 503) for client behavior.
 - Treat the meta file as authoritative for schema sync.
-- Keep long loops interruptible via `RunningController`.
+- Keep maintenance interval waits interruptible via `WorkerLifecycle` closure.
 
 If you need to add new subsystems:
 - Create a clear boundary in `server.rs`.
