@@ -14,7 +14,7 @@ use std::{
     io::{Error as IoError, Write},
     path::Path,
     str,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
@@ -2452,6 +2452,16 @@ impl LogConfig {
 pub struct LogConfigManager;
 
 impl ConfigManager for LogConfigManager {
+    fn precheck_reload(&self, changes: &ConfigChange) -> CfgResult<ConfigChange> {
+        if let Some(level) = changes.get("level") {
+            LogLevel::try_from(level)?;
+        }
+        Ok(online_config::unsupported_reload_changes(
+            changes,
+            &["level", "txn_info_logging"],
+        ))
+    }
+
     fn dispatch(&mut self, changes: ConfigChange) -> CfgResult<()> {
         if let Some(v) = changes.get("level") {
             let log_level = LogLevel::try_from(v)?;
@@ -3909,13 +3919,19 @@ impl From<&str> for Module {
 #[derive(Default, Clone)]
 pub struct ConfigController {
     inner: Arc<RwLock<ConfigInner>>,
+    // Lock order: writer -> manager -> inner. Callbacks may read current state,
+    // but must not reenter a mutation entry point.
+    writer: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
 struct ConfigInner {
     current: TikvConfig,
-    config_mgrs: HashMap<Module, Box<dyn ConfigManager>>,
+    config_mgrs: HashMap<Module, SharedConfigManager>,
+    uncertain: bool,
 }
+
+type SharedConfigManager = Arc<Mutex<Box<dyn ConfigManager>>>;
 
 impl ConfigController {
     pub fn new(current: TikvConfig) -> Self {
@@ -3923,16 +3939,20 @@ impl ConfigController {
             inner: Arc::new(RwLock::new(ConfigInner {
                 current,
                 config_mgrs: HashMap::new(),
+                uncertain: false,
             })),
+            writer: Arc::new(Mutex::new(())),
         }
     }
 
     pub fn update(&self, change: HashMap<String, String>) -> CfgResult<()> {
+        let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let diff = to_config_change(change.clone())?;
         self.update_impl(diff, Some(change))
     }
 
     pub fn update_from_toml_file(&self) -> CfgResult<()> {
+        let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.get_current();
         match TikvConfig::from_file(Path::new(&current.cfg_path), None) {
             Ok(incoming) => {
@@ -3957,37 +3977,15 @@ impl ConfigController {
             updated.validate()?;
             incoming.diff(&updated)
         };
-        let mut inner = self.inner.write().unwrap();
-        let mut to_update = HashMap::with_capacity(diff.len());
-        for (name, change) in diff.into_iter() {
-            match change {
-                ConfigValue::Module(change) => {
-                    // update a submodule's config only if changes had been successfully
-                    // dispatched to corresponding config manager, to avoid dispatch change twice
-                    if let Some(mgr) = inner.config_mgrs.get_mut(&Module::from(name.as_str())) {
-                        if let Err(e) = mgr.dispatch(change.clone()) {
-                            // we already verified the correctness at the beginning of this
-                            // function.
-                            inner.current.update(to_update).unwrap();
-                            return Err(e);
-                        }
-                    }
-                    to_update.insert(name, ConfigValue::Module(change));
-                }
-                _ => {
-                    let _ = to_update.insert(name, change);
-                }
-            }
-        }
-        debug!("all config change had been dispatched"; "change" => ?to_update);
-        // we already verified the correctness at the beginning of this function.
-        inner.current.update(to_update).unwrap();
-        // Write change to the config file
+        self.dispatch_changes(diff)?;
+        // Persistence is not evidence of runtime application. In particular an
+        // IO failure here must not invalidate an already confirmed application.
         if let Some(change) = change {
+            let path = self.get_current().cfg_path;
             let content = {
                 let change = to_toml_encode(change)?;
-                let src = if Path::new(&inner.current.cfg_path).exists() {
-                    fs::read_to_string(&inner.current.cfg_path)?
+                let src = if Path::new(&path).exists() {
+                    fs::read_to_string(&path)?
                 } else {
                     String::new()
                 };
@@ -3995,9 +3993,64 @@ impl ConfigController {
                 t.write_change(src, change);
                 t.finish()
             };
-            write_config(&inner.current.cfg_path, &content)?;
+            write_config(&path, &content)?;
         }
         Ok(())
+    }
+
+    /// Shared dispatch core. The caller holds `writer`; no state lock crosses
+    /// a manager callback. Publish only completed modules, in canonical order.
+    fn dispatch_changes(&self, diff: ConfigChange) -> CfgResult<()> {
+        let mut changes: Vec<_> = diff.into_iter().collect();
+        changes.sort_by_key(|(name, _)| match name.as_str() {
+            "raft_store" => "raftstore".to_owned(),
+            "backup_stream" => "log-backup".to_owned(),
+            _ => name.replace('_', "-"),
+        });
+        for (name, change) in changes {
+            let was_uncertain = self.runtime_state_uncertain();
+            let mut proven = false;
+            match change {
+                ConfigValue::Module(change) => {
+                    let mgr = self.manager(&name);
+                    if let Some(mgr) = mgr {
+                        let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                        proven = mgr
+                            .precheck_reload(&change)
+                            .is_ok_and(|unsupported| unsupported.is_empty());
+                        // Mark before calling external code: errors and unwinding
+                        // can leave effects even inside the failing module.
+                        self.inner.write().unwrap().uncertain = true;
+                        mgr.dispatch(change.clone())?;
+                    }
+                    let mut inner = self.inner.write().unwrap();
+                    inner
+                        .current
+                        .update(HashMap::from([(name, ConfigValue::Module(change))]))?;
+                    inner.uncertain = was_uncertain || !proven;
+                }
+                change => {
+                    let mut inner = self.inner.write().unwrap();
+                    inner.uncertain = true;
+                    inner.current.update(HashMap::from([(name, change)]))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn manager(&self, name: &str) -> Option<SharedConfigManager> {
+        self.inner
+            .read()
+            .unwrap()
+            .config_mgrs
+            .get(&Module::from(name))
+            .cloned()
+    }
+
+    /// Sticky evidence loss; only a new controller after startup clears it.
+    pub fn runtime_state_uncertain(&self) -> bool {
+        self.inner.read().unwrap().uncertain
     }
 
     pub fn update_config(&self, name: &str, value: &str) -> CfgResult<()> {
@@ -4007,8 +4060,13 @@ impl ConfigController {
     }
 
     pub fn register(&self, module: Module, cfg_mgr: Box<dyn ConfigManager>) {
+        let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut inner = self.inner.write().unwrap();
-        if inner.config_mgrs.insert(module.clone(), cfg_mgr).is_some() {
+        if inner
+            .config_mgrs
+            .insert(module.clone(), Arc::new(Mutex::new(cfg_mgr)))
+            .is_some()
+        {
             warn!("config manager for module {:?} already registered", module)
         }
     }

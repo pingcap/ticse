@@ -67,6 +67,30 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
 }
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
+    fn precheck_reload(&self, change: &ConfigChange) -> CfgResult<ConfigChange> {
+        // These setters publish to the exact shared values loaded by future
+        // requests. Pool resizing is scheduled, flow control is ignored, and
+        // block-cache updates can clamp or fail depending on the cache backend.
+        Ok(online_config::unsupported_reload_changes(
+            change,
+            &[
+                "committed_locks_allowed_origins",
+                "resolved_locks_allowed_origins",
+                "max_txn_file_locks_per_region",
+                "scheduler_async_resolve_lock_batch_interval",
+                "range_scan_reschedule_check_keys",
+                "range_scan_max_time_slice_us",
+                "batch_get_fairness_checkpoint_keys",
+                "cloud_store_fair_cpu_checkpoint_entries",
+                "read_through_lock_cache_size",
+                "enable_get_in_read_pool",
+                "max_ts.action_on_invalid_update",
+                "extra_cf_scan_mode",
+                "io_rate_limit.max_bytes_per_sec",
+            ],
+        ))
+    }
+
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
         let committed = change
             .remove("committed_locks_allowed_origins")
@@ -183,6 +207,168 @@ mod tests {
             lock_manager::MockLockManager,
         },
     };
+
+    #[test]
+    fn test_reload_applies_shared_request_settings_and_rejects_ignored_changes() {
+        use crate::config::reload::{ReloadCandidate, ReloadError};
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let runtime = storage.get_runtime_config();
+        let old_policy = runtime.lock_hints().snapshot();
+        let old_reschedule = runtime.read_reschedule().snapshot();
+        let scheduler = storage.get_scheduler();
+        let io_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                io_limiter.clone(),
+                scheduler.clone(),
+                runtime.clone(),
+                false,
+            )),
+        );
+        let apply = |mixed| {
+            controller.reload::<_, ()>(|current| {
+                let mut config = current.clone();
+                config.storage.committed_locks_allowed_origins = "*".into();
+                config.storage.resolved_locks_allowed_origins.clear();
+                config.storage.enable_get_in_read_pool = true;
+                config.storage.read_through_lock_cache_size = ReadableSize::kb(73);
+                config.storage.max_txn_file_locks_per_region = 73;
+                config.storage.extra_cf_scan_mode = "legacy".into();
+                config.storage.scheduler_async_resolve_lock_batch_interval = ReadableDuration::ZERO;
+                config.storage.range_scan_reschedule_check_keys = 73;
+                config.storage.range_scan_max_time_slice_us = 1_500;
+                config.storage.batch_get_fairness_checkpoint_keys = 73;
+                config.storage.cloud_store_fair_cpu_checkpoint_entries = 73;
+                config.storage.io_rate_limit.max_bytes_per_sec = ReadableSize::mb(73);
+                if mixed {
+                    config.storage.flow_control.enable = !config.storage.flow_control.enable;
+                }
+                Ok(ReloadCandidate {
+                    config,
+                    restart_required: Vec::new(),
+                    metadata: (),
+                })
+            })
+        };
+        assert_eq!(
+            apply(true).unwrap_err(),
+            ReloadError::RestartRequired(vec!["storage.flow-control.enable".into()])
+        );
+        assert!(!runtime.enable_get_in_read_pool());
+        apply(false).unwrap();
+        assert!(runtime.enable_get_in_read_pool());
+        assert_eq!(runtime.read_through_lock_cache_bytes(), 73 * 1024);
+        assert_eq!(scheduler.get_max_txn_file_locks_per_region(), 73);
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Legacy);
+        assert!(scheduler.get_async_resolve_lock_batch_interval().is_zero());
+        // The limiter rounds the requested rate to its refill quantum, just as
+        // at startup; compare the live boundary with that cold-start behavior.
+        let cold_limiter = IoRateLimiter::new_for_test();
+        cold_limiter.set_io_rate_limit(ReadableSize::mb(73).0 as usize);
+        assert_eq!(
+            io_limiter.get_io_rate_limit(),
+            cold_limiter.get_io_rate_limit()
+        );
+        assert_ne!(io_limiter.get_io_rate_limit(), 0);
+        let cold = StorageRuntimeConfig::new(&controller.get_current().storage);
+        assert_eq!(
+            runtime.read_reschedule().snapshot(),
+            cold.read_reschedule().snapshot()
+        );
+        assert_ne!(old_reschedule, runtime.read_reschedule().snapshot());
+        let mut request = kvproto::kvrpcpb::Context::default();
+        request.set_committed_locks(vec![1]);
+        request.set_resolved_locks(vec![2]);
+        let mut old_request = request.clone();
+        old_policy.filter(&mut old_request);
+        assert!(old_request.get_committed_locks().is_empty());
+        runtime.lock_hints().filter(&mut request);
+        assert_eq!(request.get_committed_locks(), &[1]);
+        assert!(request.get_resolved_locks().is_empty());
+        assert!(!controller.runtime_state_uncertain());
+    }
+
+    #[test]
+    fn test_reload_updates_live_max_ts_error_policy_but_rejects_deferred_drift() {
+        use concurrency_manager::{ActionOnInvalidMaxTs, TsoProvider};
+
+        use crate::config::reload::{ReloadCandidate, ReloadError};
+
+        struct FixedTso;
+        impl TsoProvider for FixedTso {
+            fn get_tso(&self) -> pd_client::PdFuture<txn_types::TimeStamp> {
+                Box::pin(async { Ok(txn_types::TimeStamp::compose(1000, 0)) })
+            }
+        }
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.storage.max_ts.action_on_invalid_update = "log".into();
+        cfg.validate().unwrap();
+        let cm = ConcurrencyManager::new_with_config(
+            txn_types::TimeStamp::zero(),
+            std::time::Duration::from_secs(1),
+            ActionOnInvalidMaxTs::Log,
+            Some(Arc::new(FixedTso)),
+            cfg.storage.max_ts.max_drift.0,
+            false,
+        );
+        cm.set_max_ts_limit(txn_types::TimeStamp::compose(1000, 0));
+        cm.update_max_ts(
+            txn_types::TimeStamp::compose(1_000_000, 0),
+            "test".to_owned(),
+        )
+        .unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                cm.clone(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                storage.get_scheduler(),
+                storage.get_runtime_config(),
+                false,
+            )),
+        );
+        let apply = |drift| {
+            controller.reload::<_, ()>(|current| {
+                let mut config = current.clone();
+                config.storage.max_ts.action_on_invalid_update = "error".into();
+                if drift {
+                    config.storage.max_ts.max_drift = ReadableDuration::secs(365);
+                }
+                Ok(ReloadCandidate {
+                    config,
+                    restart_required: Vec::new(),
+                    metadata: (),
+                })
+            })
+        };
+        assert_eq!(
+            apply(true).unwrap_err(),
+            ReloadError::RestartRequired(vec!["storage.max-ts.max-drift".into(),])
+        );
+        apply(false).unwrap();
+        cm.update_max_ts(
+            txn_types::TimeStamp::compose(2_000_000, 0),
+            "test".to_owned(),
+        )
+        .unwrap_err();
+        assert!(!controller.runtime_state_uncertain());
+    }
 
     #[test]
     fn test_online_lock_hint_policies_validate_and_replace_together() {

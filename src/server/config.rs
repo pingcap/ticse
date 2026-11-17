@@ -655,6 +655,29 @@ impl ServerConfigManager {
 }
 
 impl ConfigManager for ServerConfigManager {
+    fn precheck_reload(&self, change: &ConfigChange) -> online_config::Result<ConfigChange> {
+        let mut unsupported = online_config::unsupported_reload_changes(
+            change,
+            &[
+                "grpc_memory_pool_quota",
+                "enable_txn_protocol_admission",
+                "rpc_worker.request_enabled",
+                "rpc_worker.response_enabled",
+                "cop_max_resp_size",
+            ],
+        );
+        if let Some(size) = change.get("cop_max_resp_size") {
+            unsupported.extend(
+                self.copr_config_manager
+                    .precheck_reload(&ConfigChange::from([(
+                        "cop_max_resp_size".to_owned(),
+                        size.clone(),
+                    )]))?,
+            );
+        }
+        Ok(unsupported)
+    }
+
     fn dispatch(&mut self, c: ConfigChange) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let change = c.clone();
         self.config.update(move |cfg| cfg.update(change))?;

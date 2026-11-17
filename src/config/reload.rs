@@ -21,14 +21,128 @@
 
 use std::collections::BTreeSet;
 
+use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use serde_json::Value;
 
-use super::TikvConfig;
+use super::{ConfigController, TikvConfig};
 
 /// An internal serialization failure. Never include config values or serializer
 /// diagnostics when reporting this error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComparisonError;
+
+/// Candidate produced under the controller writer guard. The resolver owns
+/// parsing and startup normalization; `restart_required` covers early consumers
+/// not represented by the final config. Metadata stays with this attempt.
+pub struct ReloadCandidate<T> {
+    pub config: TikvConfig,
+    pub restart_required: Vec<String>,
+    pub metadata: T,
+}
+
+/// Confirmed runtime application (an empty field list means unchanged).
+#[derive(Debug)]
+pub struct ReloadOutcome<T> {
+    pub changed_fields: Vec<String>,
+    pub metadata: T,
+}
+
+/// Safe controller failures. Resolver errors remain typed so the HTTP adapter
+/// can distinguish read/protocol errors without exposing boxed diagnostics.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReloadError<E> {
+    Resolve(E),
+    InvalidConfig,
+    Comparison,
+    RestartRequired(Vec<String>),
+    RuntimeStateUncertain,
+    ApplyFailed,
+}
+
+impl ConfigController {
+    /// Resolves and applies one non-persisting reload attempt. The writer guard
+    /// is acquired before reading current state and covers the resolver, which
+    /// must include the file read and content verification.
+    ///
+    /// Callbacks may read the controller but must not invoke mutation methods.
+    /// A running attempt is not cancelled by dropping its HTTP response.
+    pub fn reload<T, E>(
+        &self,
+        resolve: impl FnOnce(&TikvConfig) -> Result<ReloadCandidate<T>, E>,
+    ) -> Result<ReloadOutcome<T>, ReloadError<E>> {
+        let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.get_current();
+        let mut candidate = resolve(&current).map_err(ReloadError::Resolve)?;
+        candidate.config.adjust_cpu_limited_worker_counts();
+        candidate
+            .config
+            .validate()
+            .map_err(|_| ReloadError::InvalidConfig)?;
+        if self.runtime_state_uncertain() {
+            return Err(ReloadError::RuntimeStateUncertain);
+        }
+
+        let fields =
+            changed_fields(&current, &candidate.config).map_err(|_| ReloadError::Comparison)?;
+        let mut restart: BTreeSet<_> = candidate.restart_required.into_iter().collect();
+        let diff = current.diff(&candidate.config);
+        let mut online_only = current.clone();
+        online_only
+            .update(diff.clone())
+            .map_err(|_| ReloadError::Comparison)?;
+        restart.extend(
+            changed_fields(&online_only, &candidate.config).map_err(|_| ReloadError::Comparison)?,
+        );
+
+        // Inspect every manager before invoking any dispatch. Derive diagnostic
+        // paths through serialization, not from manager or request strings.
+        let mut unsupported = ConfigChange::new();
+        for (name, value) in &diff {
+            let rejected = match value {
+                ConfigValue::Module(change) => match self.manager(name) {
+                    Some(manager) => manager
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .precheck_reload(change)
+                        .map_err(|_| ReloadError::InvalidConfig)?,
+                    None => change.clone(),
+                },
+                _ => {
+                    unsupported.insert(name.clone(), value.clone());
+                    continue;
+                }
+            };
+            if !rejected.is_empty() {
+                unsupported.insert(name.clone(), ConfigValue::Module(rejected));
+            }
+        }
+        let mut rejected_config = current.clone();
+        rejected_config
+            .update(unsupported.clone())
+            .map_err(|_| ReloadError::Comparison)?;
+        let rejected_fields =
+            changed_fields(&current, &rejected_config).map_err(|_| ReloadError::Comparison)?;
+        // Fail closed if unsupported online changes have no serializable path.
+        if !unsupported.is_empty() && rejected_fields.is_empty() {
+            return Err(ReloadError::Comparison);
+        }
+        restart.extend(rejected_fields);
+        if !restart.is_empty() {
+            return Err(ReloadError::RestartRequired(restart.into_iter().collect()));
+        }
+        if !fields.is_empty() {
+            self.dispatch_changes(diff)
+                .map_err(|_| ReloadError::ApplyFailed)?;
+        }
+        Ok(ReloadOutcome {
+            changed_fields: fields,
+            metadata: candidate.metadata,
+        })
+    }
+}
+
+#[cfg(test)]
+mod application_tests;
 
 /// Compares the serialized representation of resolved settings.
 ///

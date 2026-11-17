@@ -21,7 +21,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 use serde::Serialize;
 use tikv::config::{
     TikvConfig, check_critical_config_for_reload,
-    reload::{ComparisonError, changed_fields},
+    reload::{ComparisonError, ReloadCandidate, changed_fields},
 };
 
 use crate::setup::{
@@ -107,6 +107,21 @@ pub struct ResolvedConfig {
 }
 
 impl ReloadContext {
+    /// Resolves a controller candidate, including restart-only early consumers.
+    /// Invoke inside `ConfigController::reload`'s resolver closure, after that
+    /// closure reads and verifies the requested file snapshot.
+    pub fn resolve_candidate(
+        &self,
+        contents: &str,
+    ) -> Result<ReloadCandidate<Vec<OverrideDiagnostic>>, ResolutionError> {
+        let resolved = self.resolve(contents)?;
+        Ok(ReloadCandidate {
+            restart_required: self.startup.changed_fields(&resolved.startup),
+            config: resolved.config,
+            metadata: resolved.overrides,
+        })
+    }
+
     /// Must run before startup validation fills defaults. The configured path
     /// remains the mount path (not a canonicalized ConfigMap projection).
     pub fn new(config: &TikvConfig, command_line: CommandLineOverrides) -> Self {
@@ -244,6 +259,31 @@ mod tests {
             "[storage]\ndata-dir = {:?}\n{fields}",
             dir.path().join("data").display().to_string()
         )
+    }
+
+    #[test]
+    fn test_reload_candidate_rejects_early_memory_change_before_dispatch() {
+        use tikv::config::{ConfigController, LogConfigManager, Module, reload::ReloadError};
+        let (context, dir) = fixture();
+        let initial = context.resolve(&file_in(&dir, "")).unwrap();
+        let controller = ConfigController::new(initial.config.clone());
+        controller.register(Module::Log, Box::new(LogConfigManager));
+        let text = format!(
+            "memory-usage-limit = '{}B'\n{}",
+            initial.config.memory_usage_limit.unwrap().0,
+            file_in(&dir, "[log]\nlevel = 'debug'\n")
+        );
+        let candidate = context.resolve_candidate(&text).unwrap();
+        // Omission uses the process memory limit for the early threshold, while
+        // an explicit, normalized default uses that smaller configured limit.
+        assert_eq!(candidate.restart_required, ["memory-usage-limit"]);
+        assert_eq!(
+            controller
+                .reload(|_| context.resolve_candidate(&text))
+                .unwrap_err(),
+            ReloadError::RestartRequired(vec!["memory-usage-limit".into()])
+        );
+        assert_eq!(controller.get_current(), initial.config);
     }
 
     #[test]

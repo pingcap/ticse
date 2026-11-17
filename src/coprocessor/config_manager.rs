@@ -25,6 +25,15 @@ impl CopConfigManager {
 }
 
 impl ConfigManager for CopConfigManager {
+    fn precheck_reload(&self, change: &ConfigChange) -> CfgResult<ConfigChange> {
+        // Clearing an optional quota is a no-op in dispatch, not cold-start
+        // default resolution, so it remains restart-only.
+        Ok(online_config::unsupported_reload_changes(
+            change,
+            &["cop_max_resp_size"],
+        ))
+    }
+
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
         if let Some(s) = change.remove("cop_max_resp_size") {
             let new_size: ReadableSize = s.into();

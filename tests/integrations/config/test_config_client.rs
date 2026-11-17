@@ -28,9 +28,9 @@ fn test_update_config() {
 
     // normal update
     cfg_controller
-        .update(change("raftstore.raft-log-gc-threshold", "2000"))
+        .update(change("raftstore.pd-heartbeat-tick-interval", "2s"))
         .unwrap();
-    cfg.raft_store.raft_log_gc_threshold = 2000;
+    cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(2);
     cfg_controller
         .update(change("storage.max-ts.max-drift", "365s"))
         .unwrap();
@@ -51,10 +51,14 @@ fn test_update_config() {
     res.unwrap_err();
     let res = cfg_controller.update(change("storage.max-ts.cache-sync-interval", "3s"));
     res.unwrap_err();
+    // Deprecated raftstore settings remain restart-only in CSE.
+    cfg_controller
+        .update(change("raftstore.raft-log-gc-threshold", "2000"))
+        .unwrap_err();
     assert_eq!(cfg_controller.get_current(), cfg);
 
     // update to invalid config
-    let res = cfg_controller.update(change("raftstore.raft-log-gc-threshold", "0"));
+    let res = cfg_controller.update(change("server.dfs-file-read-concurrency", "0"));
     res.unwrap_err();
     assert_eq!(cfg_controller.get_current(), cfg);
 
@@ -63,7 +67,7 @@ fn test_update_config() {
     res.unwrap_err();
     let res = cfg_controller.update(change("raftstore.xxx", "0"));
     res.unwrap_err();
-    let res = cfg_controller.update(change("raftstore.raft-log-gc-threshold", "10MB"));
+    let res = cfg_controller.update(change("raftstore.pd-heartbeat-tick-interval", "10MB"));
     res.unwrap_err();
     let res = cfg_controller.update(change("raft-log-gc-threshold", "10MB"));
     res.unwrap_err();
@@ -126,15 +130,18 @@ fn test_dispatch_change() {
     cfg_controller.register(Module::Raftstore, Box::new(mgr.clone()));
 
     cfg_controller
-        .update(change("raftstore.raft-log-gc-threshold", "2000"))
+        .update(change("raftstore.pd-heartbeat-tick-interval", "2s"))
         .unwrap();
 
     // config update
-    cfg.raft_store.raft_log_gc_threshold = 2000;
+    cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(2);
     assert_eq!(cfg_controller.get_current(), cfg);
 
     // config change should also dispatch to raftstore config manager
-    assert_eq!(mgr.0.lock().unwrap().raft_log_gc_threshold, 2000);
+    assert_eq!(
+        mgr.0.lock().unwrap().pd_heartbeat_tick_interval,
+        ReadableDuration::secs(2)
+    );
 }
 
 #[test]
@@ -359,7 +366,7 @@ fn test_update_from_toml_file() {
     // update config file
     let c = r#"
 [raftstore]
-raft-log-gc-threshold = 2000
+pd-heartbeat-tick-interval = "2s"
 "#;
     let mut f = File::create(&cfg.cfg_path).unwrap();
     f.write_all(c.as_bytes()).unwrap();
@@ -368,8 +375,8 @@ raft-log-gc-threshold = 2000
         cfg_controller
             .get_current()
             .raft_store
-            .raft_log_gc_threshold,
-        50
+            .pd_heartbeat_tick_interval,
+        ReadableDuration::minutes(1)
     );
     // config update from config file
     cfg_controller.update_from_toml_file().unwrap();
@@ -379,7 +386,7 @@ raft-log-gc-threshold = 2000
         cfg_controller
             .get_current()
             .raft_store
-            .raft_log_gc_threshold,
-        2000
+            .pd_heartbeat_tick_interval,
+        ReadableDuration::secs(2)
     );
 }

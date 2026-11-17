@@ -130,6 +130,43 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub trait ConfigManager: Send + Sync {
     fn dispatch(&mut self, _: ConfigChange) -> Result<()>;
+
+    /// Returns changes that cannot be proven applied before `dispatch` returns.
+    /// This must not mutate runtime state. An error denotes invalid runtime
+    /// preconditions, not a restart requirement. Legacy dispatch is unaffected.
+    fn precheck_reload(&self, change: &ConfigChange) -> Result<ConfigChange> {
+        Ok(change.clone())
+    }
+}
+
+/// Retains leaves outside an explicitly audited set of online field paths.
+/// Paths use OnlineConfig names, not serialized/diagnostic field names.
+pub fn unsupported_reload_changes(change: &ConfigChange, supported: &[&str]) -> ConfigChange {
+    fn retain(change: &ConfigChange, supported: &[&str], prefix: &str) -> ConfigChange {
+        change
+            .iter()
+            .filter_map(|(name, value)| {
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                let value = match value {
+                    ConfigValue::Module(children) => {
+                        let children = retain(children, supported, &path);
+                        if children.is_empty() {
+                            return None;
+                        }
+                        ConfigValue::Module(children)
+                    }
+                    _ if supported.contains(&path.as_str()) => return None,
+                    _ => value.clone(),
+                };
+                Some((name.clone(), value))
+            })
+            .collect()
+    }
+    retain(change, supported, "")
 }
 
 #[cfg(test)]
@@ -140,6 +177,37 @@ mod tests {
 
     use super::*;
     use crate as online_config;
+
+    #[test]
+    fn test_reload_precheck_defaults_to_deny_and_filters_only_audited_leaves() {
+        struct Legacy;
+        impl ConfigManager for Legacy {
+            fn dispatch(&mut self, _: ConfigChange) -> Result<()> {
+                Ok(())
+            }
+        }
+        let change = ConfigChange::from([
+            ("enabled".into(), ConfigValue::Bool(true)),
+            (
+                "nested".into(),
+                ConfigValue::Module(ConfigChange::from([
+                    ("known".into(), ConfigValue::U64(1)),
+                    ("future".into(), ConfigValue::U64(2)),
+                ])),
+            ),
+        ]);
+        assert_eq!(Legacy.precheck_reload(&change).unwrap(), change);
+        let unsupported = unsupported_reload_changes(&change, &["enabled", "nested.known"]);
+        assert_eq!(
+            unsupported,
+            ConfigChange::from([(
+                "nested".into(),
+                ConfigValue::Module(ConfigChange::from([
+                    ("future".into(), ConfigValue::U64(2),)
+                ])),
+            )])
+        );
+    }
 
     #[derive(Clone, OnlineConfig, Debug, Default, PartialEq)]
     pub struct TestConfig {

@@ -765,13 +765,25 @@ impl StatusServer {
                 ok(())
             })
             .await?;
-        Ok(match decode_json(&body) {
-            Ok(change) => match cfg_controller.update(change) {
-                Err(e) => make_response(
+        // Do not retain a non-Send parser error across the blocking-task await.
+        let change = decode_json(&body).map_err(|e| format!("{e:?}"));
+        Ok(match change {
+            Ok(change) => match tokio::task::spawn_blocking(move || {
+                // Boxed config errors are not Send; preserve the legacy error
+                // response as an owned string within the blocking task.
+                cfg_controller.update(change).map_err(|e| format!("{e:?}"))
+            })
+            .await
+            {
+                Err(_) => make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to update, error: {:?}", e),
+                    "configuration update task failed".to_owned(),
                 ),
-                Ok(_) => {
+                Ok(Err(e)) => make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to update, error: {}", e),
+                ),
+                Ok(Ok(())) => {
                     let mut resp = Response::default();
                     *resp.status_mut() = StatusCode::OK;
                     resp
@@ -779,7 +791,7 @@ impl StatusServer {
             },
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to decode, error: {:?}", e),
+                format!("failed to decode, error: {}", e),
             ),
         })
     }
@@ -5386,6 +5398,46 @@ mod tests {
         online_snapshot_dump_concurrency, online_snapshot_memory_permits,
     };
     use crate::StatusServer;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_config_post_yields_while_waiting_for_reload_writer() {
+        use tikv::config::{ConfigController, TikvConfig, reload::ReloadCandidate};
+
+        let (mut config, _dir) = TikvConfig::with_tmp().unwrap();
+        config.validate().unwrap();
+        let controller = ConfigController::new(config);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reload = {
+            let controller = controller.clone();
+            thread::spawn(move || {
+                controller
+                    .reload::<_, ()>(|current| {
+                        entered_tx.send(()).unwrap();
+                        // Timeout is only a deadlock watchdog for a regressed
+                        // inline POST handler, never the ordering mechanism.
+                        let released = release_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+                        Ok(ReloadCandidate {
+                            config: current.clone(),
+                            restart_required: Vec::new(),
+                            metadata: released,
+                        })
+                    })
+                    .unwrap()
+                    .metadata
+            })
+        };
+        entered_rx.await.unwrap();
+        let request = Request::new(Body::from(r#"{"log.level":"debug"}"#));
+        let post = StatusServer::update_config(controller, request);
+        tokio::pin!(post);
+        // An immediately available body must not make polling POST wait for a
+        // synchronous writer on this sole HTTP worker.
+        assert!(futures::poll!(&mut post).is_pending());
+        release_tx.send(()).unwrap();
+        assert_eq!(post.await.unwrap().status(), StatusCode::OK);
+        assert!(reload.join().unwrap());
+    }
 
     #[tokio::test]
     async fn test_change_set_requests_reject_malformed_protobuf() {
