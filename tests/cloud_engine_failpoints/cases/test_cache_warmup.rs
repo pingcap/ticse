@@ -122,6 +122,42 @@ fn test_cache_warmup_restart_and_automatic_leader_return() {
         || "invalid hint held admission".to_owned(),
     );
     cluster.transfer_leader(region, target);
+
+    // An old startup hint must not remove the next shutdown's snapshot.
+    cluster.stop_node(node);
+    std::fs::write(&path, b"{").unwrap();
+    let (opened_tx, opened_rx) = mpsc::channel();
+    let (publishing_tx, publishing_rx) = mpsc::channel();
+    let release = Arc::new(Barrier::new(2));
+    let worker_release = release.clone();
+    let guard = FailpointGuard::new()
+        .cfg_callback("cache_warmup_hint_opened", move || {
+            opened_tx.send(()).unwrap();
+            worker_release.wait();
+        })
+        .cfg_callback("cache_warmup_before_hint_publish", move || {
+            publishing_tx.send(()).unwrap();
+        });
+    cluster.start_node(node, |_, _| {});
+    let engine = cluster.get_kvengine(node);
+    opened_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::scope(|scope| {
+        let resume = scope.spawn(move || {
+            let publishing = publishing_rx.recv_timeout(Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(100));
+            release.wait();
+            publishing.unwrap();
+        });
+        cluster.stop_node(node);
+        resume.join().unwrap();
+    });
+    drop(guard);
+    must_wait(
+        || engine.cache_warmup_ready(),
+        5,
+        || "startup hint consumption did not finish".to_owned(),
+    );
+    assert!(path.exists());
     cluster.stop();
 }
 

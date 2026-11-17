@@ -208,6 +208,8 @@ pub(crate) struct StartupWarmup {
     started: Instant,
     timeout: Duration,
     report: Arc<Mutex<WarmupReport>>,
+    // Serialize hint consumption and publication, independently of replay.
+    manifest_lock: Mutex<()>,
 }
 
 impl StartupWarmup {
@@ -234,6 +236,7 @@ impl Engine {
         let state = StartupWarmup {
             started: Instant::now(),
             timeout: startup_timeout(),
+            manifest_lock: Mutex::new(()),
             report: Arc::new(Mutex::new(WarmupReport {
                 worker_running: true,
                 ..Default::default()
@@ -273,6 +276,15 @@ impl Engine {
 
     fn restore_cache_warmup(&self) -> anyhow::Result<()> {
         let path = self.opts.local_dirs[0].join(MANIFEST_FILE);
+        let guard = self
+            .startup_cache_warmup
+            .get()
+            .unwrap()
+            .manifest_lock
+            .lock();
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -280,7 +292,9 @@ impl Engine {
         };
         // Consume the hint once; a crash during this startup must not replay an
         // old working set on every later restart.
+        fail::fail_point!("cache_warmup_hint_opened");
         fs::remove_file(&path)?;
+        drop(guard);
         let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
         let manifest = serde::Deserializer::deserialize_map(
             &mut deserializer,
@@ -297,9 +311,9 @@ impl Engine {
 
     pub(crate) fn save_cache_warmup(&self) -> anyhow::Result<()> {
         // Only running stores persist hints, not restore/compaction engines.
-        if self.startup_cache_warmup.get().is_none() {
+        let Some(state) = self.startup_cache_warmup.get() else {
             return Ok(());
-        }
+        };
         let manifest = self.capture_cache_warmup();
         let path = self.opts.local_dirs[0].join(MANIFEST_FILE);
         let temporary = path.with_extension("tmp");
@@ -307,7 +321,10 @@ impl Engine {
         serde_json::to_writer(&mut writer, &manifest)?;
         writer.flush()?;
         drop(writer);
+        fail::fail_point!("cache_warmup_before_hint_publish");
+        let guard = state.manifest_lock.lock();
         fs::rename(temporary, path)?;
+        drop(guard);
         info!("saved restart cache warmup"; "engine" => self.get_engine_id(), "capture" => ?manifest.capture);
         Ok(())
     }
@@ -594,7 +611,9 @@ impl Replay {
         }
         if self.resolve(source).is_none() {
             self.report.lock().stale_blocks += 1;
-        } else if !sys::memory_usage_reaches_high_water(&mut 0) {
+            return false;
+        }
+        if !sys::memory_usage_reaches_high_water(&mut 0) {
             self.engine.cache.publish_warmup(key, item);
         }
         self.engine.cache.peek_warmup(&key).is_some()

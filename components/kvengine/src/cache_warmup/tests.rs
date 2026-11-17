@@ -30,6 +30,7 @@ fn replay(engine: &Engine, manifest: CacheWarmupManifest) -> table::Result<Warmu
         started: Instant::now(),
         timeout: STARTUP_TIMEOUT,
         report: Arc::new(Mutex::new(WarmupReport::default())),
+        manifest_lock: Mutex::new(()),
     });
     *state.report.lock() = WarmupReport {
         worker_running: true,
@@ -119,6 +120,7 @@ fn test_startup_warmup_requires_majority_or_deadline() {
         started: Instant::now(),
         timeout: STARTUP_TIMEOUT,
         report: report.clone(),
+        manifest_lock: Mutex::new(()),
     };
     assert!(!state.ready());
     report.lock().warmed_weight = 900;
@@ -340,6 +342,24 @@ fn test_replay_rejects_stale_identity_and_wrong_block_lengths() {
     let report = replay(&engine, stale).unwrap();
     assert_eq!(report.read_bytes, 0);
     assert_eq!(report.planned_weight, 0);
+    // Cached bytes must not turn a stale source into successful publication.
+    let record = &manifest.records[0];
+    let mut source = record.source.clone();
+    source.incarnation += 1;
+    let runner = Replay {
+        engine: engine.engine.clone(),
+        started: Instant::now(),
+        timeout: STARTUP_TIMEOUT,
+        report: engine.startup_cache_warmup.get().unwrap().report.clone(),
+        records: Vec::new(),
+        next: Mutex::new(0),
+    };
+    assert!(!runner.publish(
+        &source,
+        record.key,
+        engine.cache.peek_warmup(&record.key).unwrap()
+    ));
+    assert_eq!(runner.report.lock().stale_blocks, 1);
     let mut malformed = manifest;
     for record in &mut malformed.records {
         record.decoded_len += 1;
@@ -424,6 +444,13 @@ fn test_manifest_limit_bounds_capture_and_downsized_restart() {
     assert_eq!(report.planned_weight, expected_weight);
     assert!(report.completed_blocks >= (load_limit * 9 / 10) as u64);
     assert!(report.mostly_warmed());
+    drop(report);
+
+    // A delayed startup loader must leave the shutdown snapshot untouched.
+    restored.shutting_down.store(true, Ordering::Release);
+    restored.save_cache_warmup().unwrap();
+    restored.restore_cache_warmup().unwrap();
+    assert!(restored.opts.local_dirs[0].join(MANIFEST_FILE).exists());
 }
 
 #[test]
