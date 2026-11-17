@@ -458,13 +458,9 @@ fn reserve_batch_storage(
         .len()
         .checked_add(batch_len)
         .ok_or_else(receive_error)?;
-    let planned_capacity = if required_buffer_len > buffer.capacity() {
-        required_buffer_len
-            .max(buffer.capacity().checked_mul(2).ok_or_else(receive_error)?)
-            .max(8)
-    } else {
-        buffer.capacity()
-    };
+    // Request only the bytes needed by this batch, retaining existing capacity
+    // for reuse rather than deliberately growing it geometrically.
+    let planned_capacity = required_buffer_len.max(buffer.capacity());
     // Include buffered bytes as potential builder growth, even across batches.
     // The same estimate allows for builder/output overlap during finalization.
     // Buffered bytes also cover old receive storage during reallocation.
@@ -1082,11 +1078,7 @@ mod tests {
             buffer.truncate(31);
             let batch_len = if grow_buffer { 2 } else { 1 };
             let required_buffer_len = buffer.len() + batch_len;
-            let expected_capacity = if grow_buffer {
-                buffer.capacity() * 2
-            } else {
-                buffer.capacity()
-            };
+            let expected_capacity = required_buffer_len.max(buffer.capacity());
             let encoded_entry_bytes = 96;
             let fragment_len = 32;
             let parse_peak_bytes =
@@ -1114,14 +1106,14 @@ mod tests {
 
     #[test]
     fn test_txn_batch_fractional_memory_estimate_rounds_up_before_admission() {
-        for (factor, expected_charge) in [(1.0, 14), (2.5, 22), (4.0, 29)] {
+        for (factor, expected_charge) in [(1.0, 7), (2.5, 15), (4.0, 22)] {
             for budget in [expected_charge - 1, expected_charge] {
                 let mut buffer = Vec::new();
                 let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
                 let mut memory =
                     crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
                 // ceil((4 encoded bytes + 1 pending byte) * factor),
-                // plus a 1-byte fragment and the minimum 8-byte receive capacity.
+                // plus a 1-byte fragment and 1 byte of receive capacity.
                 let result =
                     super::reserve_batch_storage(&mut buffer, 4, 1, 1, factor, &mut memory);
                 if budget < expected_charge {
@@ -1354,7 +1346,7 @@ mod tests {
                 // An empty request fits reception exactly, but its output exceeds
                 // the retained reservation. Reconciliation must not publish a file.
                 let data = vec![0; 4];
-                let budget = (data.len() * 5 + 8) as u64;
+                let budget = (data.len() * 6) as u64;
                 let limiter = tikv_util::memory::MemoryLimiter::new(budget, None);
                 let mut memory =
                     crate::common::UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();

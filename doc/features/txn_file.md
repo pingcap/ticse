@@ -112,33 +112,57 @@ Note that for alive transactions, table iterator only return keys of locks. Othe
 
 [`TxnFile`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/kvengine/src/table/txn_file.rs#L130) is the memory object of a **txn file**, which contains meta data and all data of the transaction.
 
-## Appendix: Historical streaming benchmark results
+## Appendix: Streaming benchmark results
 
-Measured at revision `e2efa6bdec` on 2026-11-17, on Linux x86-64 with an Intel
-Xeon Gold 6240 CPU, `nightly-2026-01-30`, and the unoptimized test profile.
-These are single-run diagnostic measurements of sampled heap, excluding network
-and DFS costs—not production performance guarantees. See the
-[historical harness](https://github.com/tidbcloud/cloud-storage-engine/blob/e2efa6bdeca45816173f8da557899f0bfbe2e67e/components/cloud_worker/src/txn_chunk/streaming_bench.rs)
-for measurement details. Each arrow means **buffered → streaming**.
+All 12 cases were rerun on 2026-11-17 with exact receive-reservation changes
+applied to revision `276be34f13`, on Linux x86-64 with an Intel Xeon Gold 6240
+CPU, `nightly-2026-01-30`, and the unoptimized test profile. These replace the
+previous measurements from different revisions. The opt-in
+[benchmark](../../components/cloud_worker/src/txn_chunk/streaming_bench.rs)
+compares receiving the complete body before building with the production
+streaming receiver. Each arrow means **buffered → streaming**.
 
-Encoded input excludes the trailing CRC32. Each multiplier is the phase's peak
-heap divided by the unrounded encoded input size.
+The buffered baseline reserves the known fixture body size, including CRC32,
+once; streaming requests only the bytes needed for each arriving batch and
+reuses existing capacity. Neither deliberately doubles receive capacity.
+Allocator size-class rounding can still make allocated heap exceed requested
+capacity. Production streaming does not preallocate from declared entry lengths.
 
-| Entries × nominal value size | Encoded input MiB | Fragment KiB | Encrypted | Receive/build peak MiB | Receive/build multiplier | Finalization peak MiB | Finalization multiplier | Receive/build MiB/s | Finalization ms |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 100k × 256 B | 26.23 | 4 | no | 81.14 → 48.87 | 3.09× → 1.86× | 63.66 → 63.29 | 2.43× → 2.41× | 40.81 → 38.89 | 107.16 → 105.59 |
-| 100k × 256 B | 26.23 | 4 | yes | 81.05 → 49.03 | 3.09× → 1.87× | 63.47 → 63.46 | 2.42× → 2.42× | 41.16 → 39.08 | 212.53 → 217.97 |
-| 100k × 256 B | 26.23 | 64 | no | 81.10 → 49.22 | 3.09× → 1.88× | 63.53 → 63.47 | 2.42× → 2.42× | 41.74 → 41.23 | 109.77 → 106.11 |
-| 100k × 256 B | 26.23 | 64 | yes | 81.10 → 49.22 | 3.09× → 1.88× | 63.53 → 63.47 | 2.42× → 2.42× | 41.89 → 41.16 | 214.13 → 213.01 |
-| 64 × 512 KiB | 32.00 | 4 | no | 184.50 → 121.52 | 5.77× → 3.80× | 120.50 → 120.53 | 3.77× → 3.77× | 63.86 → 70.65 | 21.58 → 21.66 |
-| 64 × 512 KiB | 32.00 | 4 | yes | 184.52 → 121.52 | 5.77× → 3.80× | 120.53 → 120.53 | 3.77× → 3.77× | 64.47 → 70.77 | 159.12 → 160.19 |
-| 64 × 512 KiB | 32.00 | 64 | no | 184.52 → 121.58 | 5.77× → 3.80× | 120.52 → 120.53 | 3.77× → 3.77× | 64.54 → 73.51 | 21.19 → 22.06 |
-| 64 × 512 KiB | 32.00 | 64 | yes | 184.52 → 121.58 | 5.77× → 3.80× | 120.53 → 120.53 | 3.77× → 3.77× | 65.09 → 73.54 | 158.62 → 158.30 |
-| 488,065 × 256 B [^128mib] | 128.00 | 64 | no | 452.40 → 196.00 | 3.53× → 1.53× | 303.04 → 302.58 | 2.37× → 2.36× | 41.27 → 42.82 | 574.46 → 589.62 |
-| 488,065 × 256 B [^128mib] | 128.00 | 64 | yes | 451.98 → 196.15 | 3.53× → 1.53× | 302.74 → 302.70 | 2.37× → 2.36× | 41.15 → 42.60 | 1095.89 → 1105.63 |
-| 256 × 512 KiB [^128mib] | 128.00 | 64 | no | 496.47 → 242.80 | 3.88× → 1.90× | 320.51 → 320.52 | 2.50× → 2.50× | 68.93 → 79.42 | 84.29 → 84.89 |
-| 256 × 512 KiB [^128mib] | 128.00 | 64 | yes | 496.50 → 242.19 | 3.88× → 1.89× | 320.52 → 320.53 | 2.50× → 2.50× | 68.81 → 79.50 | 639.40 → 630.99 |
+Input is generated lazily, retaining at most one encoded entry plus the current
+fragment. Receive/build timing includes generation and checksum validation.
+Heap peaks are baseline-subtracted jemalloc allocated-byte samples at 1 ms
+intervals, with samples at phase boundaries—not RSS or exact allocation-event
+peaks. These single-run diagnostics exclude HTTP transport and DFS costs and are
+not production performance guarantees.
 
-[^128mib]: These four cases were measured with the benchmark added to revision
-    `e3f70ecd7c`, rather than `e2efa6bdec`, on the same date, host, toolchain, and
-    test profile.
+Encoded input excludes the trailing CRC32. Multipliers divide each phase's peak
+heap by the unrounded encoded input size. Final txn chunk size is the serialized
+output length, including file metadata and encryption overhead where enabled,
+not its allocation capacity; buffered and streaming output lengths and CRC32
+fingerprints must match. Each run must release its memory reservation.
+
+The 128 MiB workloads contain exactly 134,217,728 encoded bytes. Their final
+values are shortened to 109 bytes (488,065-entry workload) and 519,424 bytes
+(256-entry workload), respectively; all other values have the nominal size.
+
+Run the benchmark without concurrent tests:
+
+```sh
+cargo test -p cloud_worker --features tikv/jemalloc --lib \
+  measure_txn_chunk_streaming -- --ignored --nocapture --test-threads=1
+```
+
+| Entries × nominal value size | Encoded input MiB | Final txn chunk MiB | Fragment KiB | Encrypted | Receive/build peak MiB | Receive/build multiplier | Finalization peak MiB | Finalization multiplier | Receive/build MiB/s | Finalization ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 100k × 256 B | 26.23 | 26.77 | 4 | no | 62.28 → 48.79 | 2.37× → 1.86× | 63.74 → 63.22 | 2.43× → 2.41× | 42.65 → 40.82 | 105.55 → 107.37 |
+| 100k × 256 B | 26.23 | 26.77 | 4 | yes | 62.06 → 49.04 | 2.37× → 1.87× | 63.48 → 63.47 | 2.42× → 2.42× | 44.17 → 38.83 | 216.45 → 219.16 |
+| 100k × 256 B | 26.23 | 26.77 | 64 | no | 62.10 → 49.17 | 2.37× → 1.87× | 63.52 → 63.47 | 2.42× → 2.42× | 44.53 → 42.58 | 105.96 → 106.36 |
+| 100k × 256 B | 26.23 | 26.77 | 64 | yes | 62.11 → 49.17 | 2.37× → 1.87× | 63.53 → 63.47 | 2.42× → 2.42× | 44.81 → 39.89 | 220.11 → 226.43 |
+| 64 × 512 KiB | 32.00 | 32.00 | 4 | no | 160.50 → 121.15 | 5.02× → 3.79× | 120.50 → 120.53 | 3.77× → 3.77× | 71.23 → 70.70 | 21.13 → 21.12 |
+| 64 × 512 KiB | 32.00 | 32.00 | 4 | yes | 160.52 → 121.15 | 5.02× → 3.79× | 120.53 → 120.53 | 3.77× → 3.77× | 71.15 → 71.47 | 162.21 → 157.83 |
+| 64 × 512 KiB | 32.00 | 32.00 | 64 | no | 160.52 → 121.21 | 5.02× → 3.79× | 120.52 → 120.53 | 3.77× → 3.77× | 70.53 → 74.84 | 21.99 → 20.77 |
+| 64 × 512 KiB | 32.00 | 32.00 | 64 | yes | 160.53 → 121.21 | 5.02× → 3.79× | 120.53 → 120.53 | 3.77× → 3.77× | 72.52 → 72.92 | 157.71 → 157.59 |
+| 488,065 × 256 B | 128.00 | 130.55 | 64 | no | 356.17 → 196.15 | 2.78× → 1.53× | 302.88 → 302.78 | 2.37× → 2.37× | 42.76 → 42.66 | 564.60 → 568.61 |
+| 488,065 × 256 B | 128.00 | 130.55 | 64 | yes | 356.09 → 196.14 | 2.78× → 1.53× | 302.83 → 302.73 | 2.37× → 2.37× | 43.62 → 42.97 | 1079.75 → 1106.19 |
+| 256 × 512 KiB | 128.00 | 128.01 | 64 | no | 400.47 → 241.80 | 3.13× → 1.89× | 320.51 → 320.52 | 2.50× → 2.50× | 75.47 → 79.76 | 85.10 → 86.26 |
+| 256 × 512 KiB | 128.00 | 128.01 | 64 | yes | 400.50 → 241.81 | 3.13× → 1.89× | 320.52 → 320.53 | 2.50× → 2.50× | 75.66 → 79.68 | 641.60 → 629.58 |

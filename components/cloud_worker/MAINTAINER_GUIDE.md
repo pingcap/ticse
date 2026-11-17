@@ -916,7 +916,8 @@ Reasoning:
 - Txn receive copies transport fragments in bounded windows, compacting consumed
   bytes once per batch. Receive storage follows the largest incomplete entry and
   the window, not total request length; a large value still requires contiguous
-  buffering. Declared lengths check framing, never authorize preallocation.
+  buffering. Growth requests only the next batch's required bytes and reuses
+  existing capacity. Declared lengths check framing, never authorize preallocation.
 - Before allocating receive storage, one shared memory admission per batch charges
   `ceil(factor * (cumulative encoded entry bytes + post-append buffered length)) +
   current fragment length + planned receive capacity`. The startup-only
