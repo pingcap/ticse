@@ -621,10 +621,11 @@ which then proxies a request back to a CSE node.
 7. Worker executes coprocessor locally.
 8. Worker returns gRPC response.
 
-Delegate execution and response bookkeeping run on the worker Tokio runtime,
-not a gRPC completion-queue thread. A common lifecycle guard spans both, so
-reused channels can receive `UNAVAILABLE` after closure while accepted work
-drains.
+The gRPC path retains its completion-queue execution policy. A common lifecycle
+guard spans delegate execution and response bookkeeping; requests arriving after
+closure are rejected with `UNAVAILABLE` while accepted work drains.
+Synchronous store lookup or execution can still delay rejection on a busy
+completion queue.
 
 ### Why this path exists
 

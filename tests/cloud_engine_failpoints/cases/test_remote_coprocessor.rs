@@ -1178,7 +1178,7 @@ fn test_worker_close_rejects_batch_waiter_without_aborting_accepted_items() {
 fn test_worker_close_rejects_existing_grpc_channel_and_drains_execution() {
     use std::sync::mpsc;
 
-    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Sst, 2);
     let mut config = fixture.worker_config().clone();
     config.cop_addr = format!("127.0.0.1:{}", test_util::alloc_port());
     let env = std::sync::Arc::new(grpcio::Environment::new(1));
@@ -1193,11 +1193,13 @@ fn test_worker_close_rejects_existing_grpc_channel_and_drains_execution() {
     let gate = OperationGate::new();
     let paused = gate.0.clone();
     let (entered, entered_rx) = mpsc::channel();
-    let _guard = FailpointGuard::new().cfg_callback("worker_grpc_cop_before_execute", move || {
-        entered.send(()).unwrap();
+    let _guard = FailpointGuard::new().cfg_callback("mock_s3_before_get_object", move || {
+        let _ = entered.send(());
         OperationGate::wait(&paused);
     });
-    // Establish the channel and hold actual delegate execution before closure.
+    // Hold snapshot IO at the mock S3 server, leaving the gRPC completion queue
+    // free while accepted execution awaits the response. This tests drain during
+    // async waits, not rejection responsiveness during blocking execution.
     let request = fixture
         .runtime
         .spawn(client.coprocessor_async(&fixture.requests[0].0).unwrap());
@@ -1225,6 +1227,7 @@ fn test_worker_close_rejects_existing_grpc_channel_and_drains_execution() {
         }
     }
     assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    // Releasing snapshot IO lets accepted execution finish before shutdown.
     gate.release();
     let response = fixture.runtime.block_on(request).unwrap().unwrap();
     assert!(!response.has_region_error(), "{:?}", response);

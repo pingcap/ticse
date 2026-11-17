@@ -35,7 +35,7 @@ use tikv::coprocessor::{
 };
 use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
 use tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, get_tls_tracker_token,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
     set_tls_tracker_token,
 };
 
@@ -190,7 +190,23 @@ impl Tikv for CopService {
             return;
         }
         let store_id = req.get_context().get_peer().get_store_id();
-        let mut service = self.clone();
+        let client_res = self.get_client(store_id);
+        if let Err(err) = client_res {
+            warn!("get client failed"; "err" => ?err);
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+            ctx.spawn(
+                sink.fail(RpcStatus::with_message(
+                    RpcStatusCode::INTERNAL,
+                    err.to_string(),
+                ))
+                .unwrap_or_else(|e| {
+                    warn!("failed to send rpc status"; "err" => ?e);
+                }),
+            );
+            return;
+        }
+        let client = client_res.unwrap();
         let mut delegate_req = DelegateRequest::new();
         let key_ranges = req.get_ranges().to_vec();
         delegate_req.set_context(req.get_context().clone());
@@ -202,14 +218,6 @@ impl Tikv for CopService {
         let peer = Some(ctx.peer());
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
         let future = async move {
-            // Cache misses can synchronously consult PD. That lookup must not
-            // occupy the completion queue needed to reject later requests.
-            let client = service.get_client(store_id).map_err(|err| {
-                warn!("get client failed"; "err" => ?err);
-                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
-                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
-                tikv::coprocessor::Error::Other(err.to_string())
-            })?;
             let delegate_start = Instant::now_coarse();
             let delegate_receiver =
                 client
@@ -254,16 +262,13 @@ impl Tikv for CopService {
                 RequestType::Unknown,
                 req.start_ts,
             )));
+            set_tls_tracker_token(tracker);
             defer! {{
+                clear_tls_tracker_token();
                 GLOBAL_TRACKERS.remove(tracker);
             }};
             let process_start = Instant::now_coarse();
-            // Capture request TLS only while constructing the tracked future;
-            // Tokio may resume it on a different worker after an async wait.
-            let previous_tracker = get_tls_tracker_token();
-            set_tls_tracker_token(tracker);
-            let execution = TrackedFuture::new(async move {
-                fail::fail_point!("worker_grpc_cop_before_execute");
+            let result = TrackedFuture::new(async move {
                 parse_request_and_handle_remote_cop(
                     req,
                     peer,
@@ -272,9 +277,8 @@ impl Tikv for CopService {
                     snapshot,
                 )
                 .await
-            });
-            set_tls_tracker_token(previous_tracker);
-            let result = execution.await;
+            })
+            .await;
             drop(mem_limiter_guard);
 
             match &result {
@@ -341,15 +345,13 @@ impl Tikv for CopService {
         })
         .in_resource_metering_tag(resource_tag)
         .map(|_| ());
-        // Keep gRPC completion queues responsive to closure and requests on
-        // reused channels while accepted execution runs (or waits on IO).
-        self.ctx
-            .thread_pool
-            .spawn(tikv_util::init_task_local(async move {
-                // Include the final metering poll's cleanup in execution drain.
-                let _work = work;
-                task.await;
-            }));
+        // TODO: Offload synchronous store lookup and execution from gRPC
+        // completion queues so blocking work cannot stall rejection during drain.
+        ctx.spawn(async move {
+            // Include the final metering poll's cleanup in execution drain.
+            let _work = work;
+            task.await;
+        });
     }
 }
 
