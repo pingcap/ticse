@@ -696,6 +696,7 @@ impl RaftBatchSystem {
         last_capacity: &mut u64,
         last_available: &mut u64,
     ) {
+        let memtables_observed_at = tikv_util::time::Instant::now();
         let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
         let kv_size = kv_store_usage_stats.row_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
@@ -742,9 +743,10 @@ impl RaftBatchSystem {
         disk::set_disk_used_size(used_size);
         disk::set_disk_available_size(*last_available);
         engines.kv.set_available_space(*last_available);
-        engines
-            .kv
-            .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
+        engines.kv.update_memtables_usage(
+            kv_store_usage_stats.mem_tables_memory_usage,
+            memtables_observed_at,
+        );
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
             // Online config only publishes desired IA cache settings. This
             // periodic stats task is the sole runtime reconciler of live caps.
