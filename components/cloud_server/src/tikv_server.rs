@@ -115,6 +115,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    config_reload,
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -122,7 +123,8 @@ use crate::{
     server::{GRPC_THREAD_PREFIX, Server},
     service::{DiagnosticsService, ImportSstService},
     setup::{
-        initial_logger, initial_metric, is_kubernetes_environment, validate_and_persist_config,
+        CommandLineOverrides, initial_logger, initial_metric, is_kubernetes_environment,
+        validate_and_persist_config,
     },
     status_server::StatusServer,
     transport::ServerTransport,
@@ -260,6 +262,7 @@ pub struct CdcCreationContext<'a> {
 /// A complete TiKV server.
 pub struct TikvServer {
     config: TikvConfig,
+    reload_context: Arc<config_reload::ReloadContext>,
     cfg_controller: Option<ConfigController>,
     security_mgr: Arc<SecurityManager>,
     pd_client: Arc<dyn PdClient>,
@@ -313,9 +316,11 @@ impl TikvServer {
 }
 
 impl TikvServer {
-    pub fn new(mut config: TikvConfig) -> TikvServer {
+    /// Starts with already-applied CLI overrides, retaining them for candidate
+    /// resolution. Programmatic callers need not parse process arguments.
+    pub fn new(mut config: TikvConfig, overrides: CommandLineOverrides) -> TikvServer {
         let (security_mgr, env, pd, dfs) = Self::prepare(&mut config);
-        Self::setup(config, security_mgr, env, pd, dfs)
+        Self::setup(config, security_mgr, env, pd, dfs, overrides)
     }
 
     #[allow(clippy::type_complexity)]
@@ -345,9 +350,11 @@ impl TikvServer {
 
         let _m = Monitor::default();
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
-        // It is okay use pd config and security config before `init_config`,
-        // because these configs must be provided by command line, and only
-        // used during startup process.
+        // TLS consumers must retain the environment-overridden paths, just like
+        // the effective config used by validation and reload comparison.
+        config.override_from_env();
+        // PD and security settings are needed before full config validation to
+        // establish the startup connection to PD.
         let security_mgr = Arc::new(
             SecurityManager::new(&config.security)
                 .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
@@ -373,14 +380,14 @@ impl TikvServer {
         let pd_client =
             TikvServer::connect_to_pd_cluster(config, env.clone(), Arc::clone(&security_mgr));
 
-        config.override_from_env();
         let builtin = config.adjust_dfs_config();
+
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn Dfs> = match dfs_conf.backend.to_ascii_lowercase().as_str() {
             "azure" => kvengine::dfs::new_dfs_from_config(dfs_conf.clone()),
             _ => {
                 if builtin {
-                    info!("disable IA because builtin DFS is used");
+                    info!("using builtin DFS with IA disabled");
                     let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
                     Arc::new(builtin_dfs)
                 } else if dfs_conf.s3_endpoint == "memory" {
@@ -394,13 +401,17 @@ impl TikvServer {
         (security_mgr, env, pd_client, dfs)
     }
 
+    /// Constructs the server with prepared dependencies, retaining
+    /// already-applied CLI overrides for candidate resolution.
     pub fn setup(
         config: TikvConfig,
         security_mgr: Arc<SecurityManager>,
         env: Arc<Environment>,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
+        overrides: CommandLineOverrides,
     ) -> TikvServer {
+        let reload_context = config_reload::ReloadContext::new(&config, overrides);
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
@@ -535,6 +546,7 @@ impl TikvServer {
         info!("created tikv server");
         TikvServer {
             config,
+            reload_context: Arc::new(reload_context),
             cfg_controller: Some(cfg_controller),
             security_mgr,
             pd_client,
@@ -1440,6 +1452,7 @@ impl TikvServer {
                     return;
                 }
             };
+            status_server.set_reload_context(self.reload_context.clone());
             // Start the status server.
             if let Err(e) = status_server.start(self.config.server.status_addr.clone()) {
                 error_unknown!(%e; "failed to bind addr for status service");

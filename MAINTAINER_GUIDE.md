@@ -301,7 +301,7 @@ Many bugs come from moving work earlier or later in the lifecycle.
 ### 5.1 cloud_server lifecycle
 
 High-level sequence (simplified):
-1) Parse config and create server context.
+1) Parse config and retain its CLI overrides and early-consumer settings with the server context.
 2) Initialize engines (kvengine and rfengine) and supporting IO.
 3) Build rfstore, routers, and worker systems.
 4) Register gRPC services and create the gRPC server.
