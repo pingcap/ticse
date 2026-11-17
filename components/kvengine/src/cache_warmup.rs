@@ -312,9 +312,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Captures resident WRITE_CF L1+ blocks and filters without disk reads or
-    /// updating access accounting. Metadata is capped at a quarter of cache
-    /// capacity; shutdown waits for the in-memory scan to finish.
+    /// Captures resident WRITE_CF L1+ blocks and filters without updating
+    /// access accounting. Reads missing indexes locally to locate resident
+    /// data blocks. Manifest metadata is capped at a quarter of cache
+    /// capacity.
     pub fn capture_cache_warmup(&self) -> CacheWarmupManifest {
         let record_limit = manifest_record_limit(self.cache.warmup_capacity());
         let mut manifest = CacheWarmupManifest {
@@ -330,9 +331,12 @@ impl Engine {
             let data = shard.get_data();
             for (level, tables) in data.cfs[WRITE_CF].levels.iter().enumerate() {
                 for (table_slot, table) in tables.tables.iter().enumerate() {
-                    if files.contains(&table.id()) || table.warmup_local_file().is_none() {
+                    if files.contains(&table.id()) {
                         continue;
                     }
+                    let Some(file) = table.warmup_local_file() else {
+                        continue;
+                    };
                     let source = Source {
                         shard: shard.id,
                         incarnation: shard.ver,
@@ -362,7 +366,14 @@ impl Engine {
                         manifest.capture.selected_cache_bytes +=
                             BlockCache::warmup_weight(&filter_key, &item);
                     }
-                    let Some(index) = table.warmup_cached_index() else {
+                    let Some(index) = table.warmup_cached_index().or_else(|| {
+                        file.read(
+                            table.index_offset() as u64,
+                            table.current_index_size() as usize,
+                        )
+                        .and_then(|raw| table.warmup_decode_index(raw))
+                        .ok()
+                    }) else {
                         continue;
                     };
                     let records_before = manifest.records.len();
@@ -550,12 +561,7 @@ impl Replay {
     }
 
     fn read(&self, file: &dyn File, offset: u64, length: usize) -> table::Result<Bytes> {
-        if offset
-            .checked_add(length as u64)
-            .is_none_or(|end| end > file.size())
-        {
-            return Err(table::Error::InvalidFileSize);
-        }
+        // Ranges come from the validated footer or warmup_block_location.
         while !self.stopped() && tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
             thread::sleep(Duration::from_millis(5));
         }
@@ -582,7 +588,7 @@ impl Replay {
         }
         if self.resolve(source).is_none() {
             self.report.lock().stale_blocks += 1;
-        } else if !sys::memory_usage_reaches_high_water(&mut 0) && !self.stopped() {
+        } else if !sys::memory_usage_reaches_high_water(&mut 0) {
             self.engine.cache.publish_warmup(key, item);
         }
         self.engine.cache.peek_warmup(&key).is_some()

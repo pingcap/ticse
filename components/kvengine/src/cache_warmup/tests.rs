@@ -278,6 +278,15 @@ fn test_warmup_restores_data_when_filter_and_index_cannot_be_cached() {
     assert_eq!(report.warmed_weight, report.planned_weight - filter_weight);
     // The rejected filter remains missing from progress, not counted as warm.
     assert!(!engine.cache_warmup_ready());
+
+    // A later shutdown must capture resident data even without a cached index.
+    let captured = engine.capture_cache_warmup();
+    assert!(captured.capture.selected_blocks > 0);
+    assert_eq!(
+        captured.capture.selected_cache_bytes,
+        engine.cache.weighted_size()
+    );
+    assert!(table.warmup_cached_index().is_none());
 }
 
 #[test]

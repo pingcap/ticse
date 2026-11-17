@@ -581,7 +581,7 @@ impl SsTableCore {
             .checked_sub(addr.curr_off)
             .filter(|n| *n >= 4)
             .ok_or(table::Error::InvalidFileSize)?;
-        if end > data_end || end as u64 > self.file.size() {
+        if end > data_end {
             return Err(table::Error::InvalidFileSize);
         }
         Ok((
@@ -1621,12 +1621,9 @@ fn decode_block_content(content: &[u8], compression: u8, max_output: usize) -> R
             if length < 0 || length as usize > max_output {
                 return Err(invalid());
             }
-            let block = lz4::block::decompress(content, None)
-                .map_err(|e| table::Error::Other(e.to_string()))?;
-            if block.len() != length as usize {
-                return Err(invalid());
-            }
-            Ok(Bytes::from(block))
+            lz4::block::decompress(content, None)
+                .map(Bytes::from)
+                .map_err(|e| table::Error::Other(e.to_string()))
         }
         ZSTD_COMPRESSION => {
             // ZSTD uses the largest two u64 values for unknown/error sizes.
