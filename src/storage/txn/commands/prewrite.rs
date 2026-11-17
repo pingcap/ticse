@@ -530,7 +530,12 @@ impl<K: PrewriteKind> Prewriter<K> {
             MvccTxn::new(self.start_ts, context.concurrency_manager)
         };
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(self.start_ts, snapshot, &self.ctx),
+            SnapshotReader::new_with_ctx_and_scan_mode(
+                self.start_ts,
+                snapshot,
+                &self.ctx,
+                context.extra_cf_scan_mode,
+            ),
             context.statistics,
         );
         // Set extra op here for getting the write record when check write conflict in
@@ -638,7 +643,7 @@ impl<K: PrewriteKind> Prewriter<K> {
         // If there are other errors, return other error prior to `AssertionFailed`.
         let mut assertion_failure = None;
 
-        for m in mem::take(&mut self.mutations) {
+        for (index, m) in mem::take(&mut self.mutations).into_iter().enumerate() {
             let pessimistic_action = m.pessimistic_action();
             let m = m.into_mutation();
             let key = m.key().clone();
@@ -720,6 +725,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 }
                 Err(e) => return Err(Error::from(e)),
             }
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         if let Some(e) = assertion_failure {
@@ -1729,6 +1735,7 @@ mod tests {
                 lock_mgr: &MockLockManager::new(),
                 concurrency_manager: cm.clone(),
                 extra_op: ExtraOp::Noop,
+                extra_cf_scan_mode: Default::default(),
                 statistics: &mut statistics,
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1765,6 +1772,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut statistics,
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1790,6 +1798,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: ConcurrencyManager::new(10.into()),
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1967,6 +1976,7 @@ mod tests {
                 lock_mgr: &MockLockManager::new(),
                 concurrency_manager: cm.clone(),
                 extra_op: ExtraOp::Noop,
+                extra_cf_scan_mode: Default::default(),
                 statistics: &mut statistics,
                 async_apply_prewrite: case.async_apply_prewrite,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2078,6 +2088,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2106,6 +2117,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2188,6 +2200,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2220,6 +2233,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2490,6 +2504,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm.clone(),
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2514,6 +2529,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2721,6 +2737,7 @@ mod tests {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: ConcurrencyManager::new(20.into()),
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),

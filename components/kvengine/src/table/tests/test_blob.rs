@@ -75,7 +75,12 @@ pub(crate) fn build_blob_test_table_with_kvs(kvs: &Vec<(String, String)>) -> (Ss
     let blob_file = InMemFile::new(blob_fid, bytes);
 
     (
-        SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap(),
+        SsTable::new(
+            Arc::new(sst_file),
+            new_test_cache(),
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap(),
         BlobTable::new(Arc::new(blob_file)).unwrap(),
     )
 }

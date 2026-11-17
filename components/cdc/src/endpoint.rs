@@ -11,13 +11,14 @@ use std::{
     time::Duration,
 };
 
-use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
+use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use futures::compat::Future01CompatExt;
 use grpcio::Environment;
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
@@ -39,6 +40,7 @@ use tikv::{
 use tikv_util::{
     debug, defer, error, impl_display_as_debug, info,
     memory::MemoryQuota,
+    metrics::{ServerIsBusyType, new_server_is_busy},
     mpsc::bounded,
     slow_log,
     sys::thread::ThreadBuildWrapper,
@@ -65,6 +67,10 @@ use crate::{
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
 
+fn incremental_scan_timeout(local_file_gc_lifetime: Duration) -> Duration {
+    local_file_gc_lifetime * 2 / 3
+}
+
 fn flush_oldvalue_stats(statistics: &Statistics, tag: &'static str) {
     for (cf, details) in statistics.details() {
         for (stat, count) in details {
@@ -75,6 +81,13 @@ fn flush_oldvalue_stats(statistics: &Statistics, tag: &'static str) {
             }
         }
     }
+}
+
+async fn get_min_tso_from_pd(pd_client: &dyn PdClient) -> pd_client::Result<TimeStamp> {
+    fail::fail_point!("cdc_get_min_tso_error", |_| Err(
+        pd_client::Error::TsoServerNotFound
+    ));
+    pd_client.get_min_tso().await
 }
 
 pub enum Deregister {
@@ -166,6 +179,16 @@ pub enum Validate {
     UnresolvedRegion(Box<dyn FnOnce(usize) + Send>),
 }
 
+/// Context required to expand ordered txn-file CDC records outside raft apply.
+#[derive(Clone)]
+pub struct TxnFileLoaderContext {
+    pub region_id: u64,
+    pub region_version: u64,
+    pub keyspace_id: u32,
+    pub txn_chunk_manager: TxnChunkManager,
+    pub encryption_key: Option<EncryptionKey>,
+}
+
 pub enum Task {
     Register {
         request: ChangeDataRequest,
@@ -178,6 +201,7 @@ pub enum Task {
     MultiBatch {
         multi: Vec<CmdBatch>,
         old_value_cb: OldValueCallback,
+        txn_file_loader: Option<TxnFileLoaderContext>,
     },
     MinTs {
         regions: Vec<u64>,
@@ -440,11 +464,10 @@ pub struct Endpoint<T, S> {
     fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
     max_scan_batch_size: usize,
+    incremental_scan_timeout: Duration,
     sink_memory_quota: Arc<MemoryQuota>,
 
     old_value_cache: OldValueCache,
-
-    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
 
     // Metrics and logging.
     current_ts: TimeStamp,
@@ -469,7 +492,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         env: Arc<Environment>,
         security_mgr: Arc<SecurityManager>,
         sink_memory_quota: Arc<MemoryQuota>,
-        causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+        local_file_gc_lifetime: Duration,
     ) -> Endpoint<T, S> {
         let workers = Builder::new_multi_thread()
             .thread_name("cdcwkr")
@@ -543,11 +566,10 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             fetch_speed_limiter,
             max_scan_batch_bytes,
             max_scan_batch_size,
+            incremental_scan_timeout: incremental_scan_timeout(local_file_gc_lifetime),
             sink_memory_quota,
 
             old_value_cache,
-            causal_ts_provider,
-
             current_ts: TimeStamp::zero(),
             min_resolved_ts: TimeStamp::max(),
             min_ts_region_id: 0,
@@ -786,7 +808,10 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             // To avoid OOM (e.g., https://github.com/tikv/tikv/issues/16035),
             // TiKV needs to reject and return error immediately.
             let mut err_event = EventError::default();
-            err_event.mut_server_is_busy().reason = "too many pending incremental scans".to_owned();
+            err_event.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::CdcIncrementalScan,
+                "too many pending incremental scans",
+            ));
             let _ = downstream.sink_error_event(region_id, err_event);
             return;
         }
@@ -883,6 +908,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             fetch_speed_limiter: self.fetch_speed_limiter.clone(),
             max_scan_batch_bytes: self.max_scan_batch_bytes,
             max_scan_batch_size: self.max_scan_batch_size,
+            incremental_scan_timeout: self.incremental_scan_timeout,
 
             ts_filter_ratio: self.config.incremental_scan_ts_filter_ratio,
             filter_loop,
@@ -908,7 +934,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn.get_id());
     }
 
-    pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
+    pub fn on_multi_batch(
+        &mut self,
+        multi: Vec<CmdBatch>,
+        old_value_cb: OldValueCallback,
+        txn_file_loader: Option<TxnFileLoaderContext>,
+    ) {
         fail_point!("cdc_before_handle_multi_batch", |_| {});
         let size = multi.iter().map(|b| b.size()).sum();
         self.sink_memory_quota.free(size);
@@ -924,6 +955,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 if let Err(e) = delegate.on_batch(
                     batch,
                     &old_value_cb,
+                    txn_file_loader.as_ref(),
                     &mut self.old_value_cache,
                     &mut statistics,
                 ) {
@@ -1024,7 +1056,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let regions: Vec<u64> = self.capture_regions.keys().copied().collect();
         let cm: ConcurrencyManager = self.concurrency_manager.clone();
         let hibernate_regions_compatible = self.config.hibernate_regions_compatible;
-        let causal_ts_provider = self.causal_ts_provider.clone();
         // We use channel to deliver leader_resolver in async block.
         let (leader_resolver_tx, leader_resolver_rx) = bounded(1);
         let advance_ts_interval = self.resolved_ts_config.advance_ts_interval.0;
@@ -1032,15 +1063,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd = match causal_ts_provider {
-                // TiKV API v2 is enabled when causal_ts_provider is Some.
-                // In this scenario, get TSO from causal_ts_provider to make sure that
-                // RawKV write requests will get larger TSO after this point.
-                // RawKV CDC's resolved_ts is guaranteed by ConcurrencyManager::global_min_lock_ts,
-                // which lock flying keys's ts in raw put and delete interfaces in `Storage`.
-                Some(provider) => provider.async_get_ts().await.unwrap_or_default(),
-                None => pd_client.get_tso().await.unwrap_or_default(),
-            };
+            let min_ts_pd = get_min_tso_from_pd(pd_client.as_ref())
+                .await
+                .unwrap_or_else(|err| {
+                    warn!("cdc get min tso failed"; "error" => ?err);
+                    TimeStamp::zero()
+                });
             let mut min_ts = min_ts_pd;
 
             // Sync with concurrency manager so that it can work correctly when
@@ -1133,7 +1161,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
             Task::MultiBatch {
                 multi,
                 old_value_cb,
-            } => self.on_multi_batch(multi, old_value_cb),
+                txn_file_loader,
+            } => self.on_multi_batch(multi, old_value_cb, txn_file_loader),
             Task::OpenConn { conn } => self.on_open_conn(conn),
             Task::RegisterMinTsEvent {
                 leader_resolver,
@@ -1395,14 +1424,19 @@ pub mod tests {
         engine: Option<RocksEngine>,
         api_version: ApiVersion,
     ) -> TestEndpointSuite {
-        mock_endpoint_with_ts_provider(cfg, engine, api_version, None)
+        mock_endpoint_with_pd_client(
+            cfg,
+            engine,
+            api_version,
+            Arc::new(TestPdClient::new(0, true)),
+        )
     }
 
-    fn mock_endpoint_with_ts_provider(
+    fn mock_endpoint_with_pd_client(
         cfg: &CdcConfig,
         _engine: Option<RocksEngine>,
         api_version: ApiVersion,
-        causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+        pd_client: Arc<TestPdClient>,
     ) -> TestEndpointSuite {
         let (task_sched, task_rx) = dummy_scheduler();
         let (raft_tx, raft_rx) = tikv_util::mpsc::unbounded();
@@ -1412,7 +1446,6 @@ pub mod tests {
         let mut store_meta = StoreMeta::new(0);
         store_meta.store_id = Some(1);
 
-        let pd_client = Arc::new(TestPdClient::new(0, true));
         let env = Arc::new(Environment::new(1));
         let region_read_progress = store_meta.region_read_progress.clone();
         let security_mgr = Arc::new(SecurityManager::default());
@@ -1442,7 +1475,7 @@ pub mod tests {
             env,
             security_mgr,
             memory_quota,
-            causal_ts_provider,
+            rfstore::store::Config::default().local_file_gc_timeout.0,
         );
 
         TestEndpointSuite {
@@ -1454,6 +1487,14 @@ pub mod tests {
             leader_resolver: Some(leader_resolver),
             kv_engine,
         }
+    }
+
+    #[test]
+    fn test_incremental_scan_timeout_uses_two_thirds_of_local_file_gc_lifetime() {
+        assert_eq!(
+            incremental_scan_timeout(Duration::from_secs(30)),
+            Duration::from_secs(20)
+        );
     }
 
     #[test]
@@ -1884,17 +1925,16 @@ pub mod tests {
     }
 
     #[test]
-    fn test_raw_causal_min_ts() {
+    fn test_min_ts_uses_pd_tso() {
         let sleep_interval = Duration::from_secs(1);
         let cfg = CdcConfig {
             min_ts_interval: ReadableDuration(sleep_interval),
             ..Default::default()
         };
-        let ts_provider: Arc<CausalTsProviderImpl> =
-            Arc::new(causal_ts::tests::TestProvider::default().into());
-        let start_ts = block_on(ts_provider.async_get_ts()).unwrap();
-        let mut suite =
-            mock_endpoint_with_ts_provider(&cfg, None, ApiVersion::V2, Some(ts_provider.clone()));
+        let pd_client = Arc::new(TestPdClient::new(0, true));
+        pd_client.set_tso(TimeStamp::compose(1 << 45, 0));
+        let start_ts = block_on(pd_client.get_tso()).unwrap();
+        let mut suite = mock_endpoint_with_pd_client(&cfg, None, ApiVersion::V2, pd_client.clone());
         let leader_resolver = suite.leader_resolver.take().unwrap();
         suite.run(Task::RegisterMinTsEvent {
             leader_resolver,
@@ -1905,7 +1945,7 @@ pub mod tests {
             .recv_timeout(Duration::from_millis(1500))
             .unwrap()
             .unwrap();
-        let end_ts = block_on(ts_provider.async_get_ts()).unwrap();
+        let end_ts = block_on(pd_client.get_tso()).unwrap();
         assert!(end_ts.into_inner() > start_ts.next().into_inner()); // may trigger more than once.
     }
 

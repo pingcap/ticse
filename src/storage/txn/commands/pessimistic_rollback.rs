@@ -68,7 +68,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
 
         let rows = keys.len();
         let mut released_locks = ReleasedLocks::new();
-        for key in keys {
+        for (index, key) in keys.into_iter().enumerate() {
             fail_point!("pessimistic_rollback", |err| Err(
                 crate::storage::mvcc::Error::from(crate::storage::mvcc::txn::make_txn_error(
                     err,
@@ -129,6 +129,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                 Ok(None)
             };
             released_locks.push(released_lock?);
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let pr = if self.scan_key.is_none() {
@@ -254,6 +255,7 @@ pub mod tests {
             lock_mgr: &lock_mgr,
             concurrency_manager: cm,
             extra_op: Default::default(),
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut Default::default(),
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -290,6 +292,7 @@ pub mod tests {
             lock_mgr: &lock_mgr,
             concurrency_manager: cm,
             extra_op: Default::default(),
+            extra_cf_scan_mode: Default::default(),
             statistics: &mut Default::default(),
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),

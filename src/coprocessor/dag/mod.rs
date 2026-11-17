@@ -15,17 +15,19 @@ use protobuf::Message;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage,
-    storage::{FindRegionResult, IntervalRange, RegionStorageAccessor},
+    storage::{
+        FindRegionResult, IntervalRange, RegionStorageAccessor, scanner::ScanRescheduleOptions,
+    },
 };
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::trace::MemoryTraceGuard;
+use tikv_util::quota_limiter::QuotaLimiter;
 use tipb::{DagRequest, SelectResponse, StreamResponse};
 
 pub use self::storage_impl::TikvStorage;
 use crate::{
     coprocessor::{Deadline, RequestHandler, Result, metrics::*, scan_limiter::ScanLimiterRef},
     storage::{Statistics, Store},
-    tikv_util::quota_limiter::QuotaLimiter,
 };
 
 pub struct DagHandlerBuilder<R, S>
@@ -42,8 +44,10 @@ where
     batch_row_limit: usize,
     is_cache_enabled: bool,
     paging_size: Option<u64>,
+    paging_size_bytes: Option<u64>,
     max_resp_size: u64,
-    quota_limiter: Arc<QuotaLimiter>,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
+    reschedule: ScanRescheduleOptions,
     scan_limiter: Option<ScanLimiterRef>,
 }
 
@@ -61,8 +65,9 @@ where
         batch_row_limit: usize,
         is_cache_enabled: bool,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Arc<QuotaLimiter>,
+        reschedule: ScanRescheduleOptions,
     ) -> Self {
         DagHandlerBuilder {
             req,
@@ -74,8 +79,10 @@ where
             batch_row_limit,
             is_cache_enabled,
             paging_size,
+            paging_size_bytes,
             max_resp_size,
-            quota_limiter,
+            quota_limiter: None,
+            reschedule,
             scan_limiter: None,
         }
     }
@@ -93,9 +100,16 @@ where
         self
     }
 
+    /// Sets the optional pre-fairness global quota limiter.
+    #[must_use]
+    pub fn quota_limiter(mut self, quota_limiter: Option<Arc<QuotaLimiter>>) -> Self {
+        self.quota_limiter = quota_limiter;
+        self
+    }
+
     pub fn build<F: KvFormat>(self) -> Result<Box<dyn RequestHandler>> {
         COPR_DAG_REQ_COUNT.with_label_values(&["batch"]).inc();
-        Ok(BatchDagHandler::new::<_, F>(
+        Ok(BatchDagHandler::new_with_quota::<_, F>(
             self.req,
             self.ranges,
             self.scan_limiter,
@@ -106,8 +120,10 @@ where
             self.is_cache_enabled,
             self.batch_row_limit,
             self.paging_size,
+            self.paging_size_bytes,
             self.max_resp_size,
             self.quota_limiter,
+            self.reschedule,
         )?
         .into_boxed())
     }
@@ -175,14 +191,52 @@ impl BatchDagHandler {
         is_cache_enabled: bool,
         streaming_batch_limit: usize,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Arc<QuotaLimiter>,
+        reschedule: ScanRescheduleOptions,
+    ) -> Result<Self> {
+        Self::new_with_quota::<S, F>(
+            req,
+            ranges,
+            scan_limiter,
+            store,
+            extra_storage_accessor,
+            data_version,
+            deadline,
+            is_cache_enabled,
+            streaming_batch_limit,
+            paging_size,
+            paging_size_bytes,
+            max_resp_size,
+            None,
+            reschedule,
+        )
+    }
+
+    fn new_with_quota<S: Store + 'static, F: KvFormat>(
+        req: DagRequest,
+        ranges: Vec<KeyRange>,
+        scan_limiter: Option<ScanLimiterRef>,
+        store: S,
+        extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
+        data_version: Option<u64>,
+        deadline: Deadline,
+        is_cache_enabled: bool,
+        streaming_batch_limit: usize,
+        paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
+        max_resp_size: u64,
+        quota_limiter: Option<Arc<QuotaLimiter>>,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
         let extra_storage_accessor =
             extra_storage_accessor.map(ExtraStorageAccessor::from_store_accessor);
         Ok(Self {
-            runner: tidb_query_executors::runner::BatchExecutorsRunner::from_request::<_, F>(
+            runner: tidb_query_executors::runner::BatchExecutorsRunner::from_request_with_quota::<
+                _,
+                F,
+            >(
                 req,
                 ranges,
                 scan_limiter,
@@ -191,9 +245,11 @@ impl BatchDagHandler {
                 deadline,
                 streaming_batch_limit,
                 paging_size,
+                paging_size_bytes,
                 max_resp_size,
                 quota_limiter,
                 snap,
+                reschedule,
             )?,
             data_version,
         })

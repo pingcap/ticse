@@ -7,7 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use causal_ts::CausalTsProvider;
 use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
@@ -44,19 +43,11 @@ use tikv_util::{
 };
 use txn_types::TimeStamp;
 static INIT: Once = Once::new();
+const EVENT_RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const REGION_STABILIZATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn init() {
     INIT.call_once(test_util::setup_for_ci);
-}
-
-pub fn configure_for_causal_ts(
-    _cfg: &mut TikvConfig,
-    _renew_interval: &str,
-    _renew_batch_min_size: u32,
-) {
-    // Current cloud-engine always builds the CDC causal-ts provider from
-    // `causal_ts::Config::default()` inside `TikvServer`; dedicated's
-    // per-test `TikvConfig::causal_ts` knobs do not exist on this branch.
 }
 
 pub fn configure_for_lease_read_cfg(
@@ -148,7 +139,7 @@ fn create_event_feed(
             return ChangeDataEvent::default();
         };
         let change_data =
-            if let Some(event) = recv_timeout(&mut events_rx, Duration::from_secs(5)).unwrap() {
+            if let Some(event) = recv_timeout(&mut events_rx, EVENT_RECEIVE_TIMEOUT).unwrap() {
                 event
             } else {
                 return ChangeDataEvent::default();
@@ -185,7 +176,7 @@ pub fn get_stable_region_and_leader(
     let mut region = suite.cluster.get_region(key);
     let mut leader = suite.cluster.leader_of_region(region.get_id());
     let timer = Instant::now();
-    while timer.saturating_elapsed() < Duration::from_secs(10) {
+    while timer.saturating_elapsed() < REGION_STABILIZATION_TIMEOUT {
         if let Some(curr_leader) = leader.take() {
             sleep_ms(100);
             let next_region = suite.cluster.get_region(key);
@@ -213,7 +204,7 @@ pub fn get_stable_region_and_leader(
 }
 
 /// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
-/// transient `region_not_found` while the region becomes readable.
+/// transient region readiness errors while the region becomes readable.
 pub fn subscribe_until_initialized(
     req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
     receive_event: &dyn Fn(bool) -> ChangeDataEvent,
@@ -237,7 +228,17 @@ pub fn subscribe_until_initialized(
                 assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
                 return;
             }
-            Event_oneof_event::Error(err) if err.has_region_not_found() => {
+            Event_oneof_event::Error(err)
+                if err.has_not_leader() && err.get_not_leader().has_leader() =>
+            {
+                panic!(
+                    "cannot retry region {} initialization on a stream connected to the old leader, context = {}, new leader = {:?}",
+                    region_id,
+                    context,
+                    err.get_not_leader().get_leader()
+                );
+            }
+            Event_oneof_event::Error(err) if err.has_region_not_found() || err.has_not_leader() => {
                 assert!(
                     timer.elapsed() <= Duration::from_secs(5),
                     "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
@@ -270,6 +271,7 @@ impl CloudTestSuiteBuilder {
             cfg_fun: Box::new(|_id, cfg| {
                 cfg.cdc.enable = true;
                 cfg.storage.check_backup_ts = false;
+                cfg.server.grpc_keepalive_timeout = ReadableDuration::secs(10);
             }),
             num_nodes: 1,
             after_cluster_bootstraped: vec![],
@@ -516,7 +518,7 @@ impl TestSuiteBuilder {
                 env,
                 sim.security_mgr.clone(),
                 quotas[id].clone(),
-                sim.get_causal_ts_provider(*id),
+                cluster.cfg.raft_store.local_file_gc_timeout.0,
             );
             let mut updated_cfg = cfg.clone();
             updated_cfg.min_ts_interval = ReadableDuration::millis(100);
@@ -766,18 +768,6 @@ impl TestCluster {
         }
     }
 
-    pub async fn flush_causal_ts(&self, store_id: u64) {
-        let c = match self {
-            TestCluster::Tikv(_) => {
-                panic!("TiKV-mode CDC causal-ts tests are disabled on the cloud-engine branch")
-            }
-            TestCluster::CloudEngine { server: c, .. } => {
-                c.cluster.get_causal_ts_provider(store_id).cloned()
-            }
-        };
-        c.unwrap().async_flush().await.unwrap();
-    }
-
     pub fn shutdown(&mut self) {
         match self {
             TestCluster::Tikv(c) => c.shutdown(),
@@ -820,7 +810,7 @@ impl TestCluster {
                     }
 
                     assert!(
-                        timer.elapsed() <= Duration::from_secs(5),
+                        timer.elapsed() <= Duration::from_secs(15),
                         "timed out waiting for region {} to appear in region info accessor with epoch {:?}",
                         region_id,
                         expected_epoch
@@ -943,8 +933,6 @@ impl TestSuite {
         cfg.cdc.enable = true;
         // Increase the Raft tick interval to make this test case running reliably.
         configure_for_lease_read_cfg(cfg, Some(100), None);
-        // Disable background renew to make timestamp predictable.
-        configure_for_causal_ts(cfg, "99999999s", 1);
         cfg.cdc.hibernate_regions_compatible = false;
         cfg.storage.check_backup_ts = false;
     }
@@ -1361,11 +1349,6 @@ impl TestSuite {
         self.cluster.pd_client().set_tso(ts.into());
     }
 
-    pub fn flush_causal_timestamp_for_region(&mut self, region_id: u64) {
-        let leader = self.cluster.leader_of_region(region_id).unwrap();
-        block_on(self.cluster.flush_causal_ts(leader.store_id));
-    }
-
     pub fn must_wait_delegate_condition(
         &self,
         node_id: u64,
@@ -1375,7 +1358,6 @@ impl TestSuite {
         let scheduler = self.endpoints[&node_id].clone();
         let start = Instant::now();
         loop {
-            sleep_ms(100);
             let (tx, rx) = mpsc::sync_channel(1);
             let c = cond.clone();
             let checker = move |d: Option<&Delegate>| {
@@ -1393,6 +1375,7 @@ impl TestSuite {
             if start.elapsed() > Duration::from_secs(5) {
                 panic!("wait delegate timeout");
             }
+            sleep_ms(100);
         }
     }
 

@@ -1,11 +1,6 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    cmp,
-    ops::{Div, Mul},
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp, ops::Mul, sync::Arc, time::Duration};
 
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
@@ -27,13 +22,16 @@ pub const DEFAULT_LISTENING_ADDR: &str = "127.0.0.1:20160";
 const DEFAULT_ADVERTISE_LISTENING_ADDR: &str = "";
 const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
 
-fn calculate_cpu_quota_base_num() -> usize {
+fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
     const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
+    // For example, a 16-core TiDB X machine reserves one core for sidecars,
+    // leaving a 15-core quota for TiKV.
+    const RESERVED_CPU_CORES: f64 = 1.0;
 
-    SysQuota::cpu_cores_quota()
-        .div(DEFAULT_CPU_QUOTA_UNIT)
-        .floor() as usize
+    // TiDB X reserves one machine core for sidecars. Add it back before applying
+    // the original floor-based tier calculation.
+    ((cpu_quota + RESERVED_CPU_CORES) / DEFAULT_CPU_QUOTA_UNIT).floor() as usize
 }
 
 fn calculate_grpc_concurrency() -> usize {
@@ -53,17 +51,22 @@ lazy_static! {
      static ref DEFAULT_GRPC_RAFT_CONN_NUM: usize = {
         // Max count for the default setting of raft connection num is limited
         // to 4.
-        calculate_cpu_quota_base_num().clamp(1, 4)
+        calculate_cpu_quota_base_num(SysQuota::cpu_cores_quota()).clamp(1, 4)
     };
 
     static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
 }
+
+// At least 4 long coprocessor requests are allowed to run concurrently.
+const MIN_ENDPOINT_MAX_CONCURRENCY: usize = 4;
+
 const DEFAULT_GRPC_CONCURRENT_STREAM: i32 = 10 * 1024;
 const DEFAULT_GRPC_MEMORY_POOL_QUOTA: u64 = isize::MAX as u64;
 const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
 const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;
 const DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS: usize = 4096;
 const DEFAULT_GRPC_CONNECTION_IDLE_SECS: u64 = 30 * 60;
+const DEFAULT_DFS_FILE_READ_CONCURRENCY: usize = 64;
 
 // Number of rows in each chunk.
 const DEFAULT_ENDPOINT_BATCH_ROW_LIMIT: usize = 64;
@@ -98,9 +101,6 @@ lazy_static! {
         ReadableSize(cmp::max(ReadableSize::mb(500).0, quota as _))
     };
 }
-
-// At least 4 long coprocessor requests are allowed to run concurrently.
-const MIN_ENDPOINT_MAX_CONCURRENCY: usize = 4;
 
 const DEFAULT_SNAP_MAX_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 
@@ -145,6 +145,9 @@ pub struct Config {
 
     #[online_config(skip)]
     pub status_thread_pool_size: usize,
+
+    /// Maximum number of concurrent `/dfs/<file_id>` read responses.
+    pub dfs_file_read_concurrency: usize,
 
     pub max_grpc_send_msg_len: i32,
 
@@ -305,6 +308,7 @@ impl Default for Config {
             status_addr: DEFAULT_STATUS_ADDR.to_owned(),
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_thread_pool_size: 2,
+            dfs_file_read_concurrency: DEFAULT_DFS_FILE_READ_CONCURRENCY,
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 16384,
@@ -434,6 +438,7 @@ impl Config {
                 "grpc-memory-pool-quota",
                 self.grpc_memory_pool_quota.0 as usize,
             ),
+            ("dfs-file-read-concurrency", self.dfs_file_read_concurrency),
         ];
         for (label, value) in non_zero_entries {
             if value == 0 {
@@ -605,7 +610,7 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.addr, cfg.advertise_addr);
         assert_eq!(cfg.status_addr, cfg.advertise_status_addr);
-        let base_num = calculate_cpu_quota_base_num().clamp(1, 4);
+        let base_num = calculate_cpu_quota_base_num(SysQuota::cpu_cores_quota()).clamp(1, 4);
         assert_eq!(cfg.grpc_raft_conn_num, base_num);
         assert_eq!(cfg.grpc_concurrency, base_num * 3 + 2);
 
@@ -671,6 +676,14 @@ mod tests {
             cfg.grpc_compression_algorithm(true),
             CompressionAlgorithms::GRPC_COMPRESS_GZIP
         );
+    }
+
+    #[test]
+    fn test_reserved_cpu_does_not_lower_grpc_defaults() {
+        assert_eq!(calculate_cpu_quota_base_num(7.0), 1);
+        assert_eq!(calculate_cpu_quota_base_num(15.0), 2);
+        assert_eq!(calculate_cpu_quota_base_num(31.0), 4);
+        assert_eq!(calculate_cpu_quota_base_num(8.1), 1);
     }
 
     #[test]

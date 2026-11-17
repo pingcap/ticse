@@ -125,6 +125,9 @@ PROJECT_DIR:=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
 BIN_PATH = $(CURDIR)/bin
 CARGO_TARGET_DIR ?= $(CURDIR)/target
 
+# Quote a raw Make variable value before embedding it in shell source.
+shell_quote = '$(subst ','"'"',$(value $(1)))'
+
 # Build-time environment, captured for reporting by the application binary
 BUILD_INFO_GIT_FALLBACK := "Unknown"
 BUILD_INFO_RUSTC_FALLBACK := "Unknown"
@@ -133,26 +136,37 @@ export TIKV_BUILD_RUSTC_VERSION := $(shell rustc --version 2> /dev/null || echo 
 export TIKV_BUILD_RUSTC_TARGET := $(shell rustc -vV | awk '/host/ { print $$2 }')
 export TIKV_BUILD_GIT_HASH ?= $(shell git rev-parse HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
 # Replaces all invalid '/' and '_' in the branch name, following https://semver.org/.
-export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null | tr '/' '.' | tr '_' '-' || echo ${BUILD_INFO_GIT_FALLBACK})
-
-# Get cargo package version.
-PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
-# Set TIKV_BUILD_GIT_TAG to git tag.
-HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
-ifeq ($(HAS_GIT_TAG),0)
-# When a git tag exists:
-# - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
-# - If the branch does NOT start with 'release', fall back to output the branch name.
-export TIKV_BUILD_GIT_TAG ?= $(shell \
-if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
-	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
-else \
-	echo ${PKG_VERSION}\+branch-${TIKV_BUILD_GIT_BRANCH}; \
-fi)
+ifeq ($(origin TIKV_BUILD_GIT_BRANCH), undefined)
+TIKV_BUILD_GIT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null | tr '/' '.' | tr '_' '-' || echo ${BUILD_INFO_GIT_FALLBACK})
 else
-# If not in a git repository, fall back to the version in Cargo.toml.
-export TIKV_BUILD_GIT_TAG ?= ${PKG_VERSION}
+override TIKV_BUILD_GIT_BRANCH := $(value TIKV_BUILD_GIT_BRANCH)
 endif
+export TIKV_BUILD_GIT_BRANCH
+
+# Get cargo package version and Git tags used to derive the build version.
+PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
+GIT_TAG := $(shell git describe --tags --abbrev=0 2> /dev/null)
+ifeq ($(origin RELEASE_GIT_TAG), undefined)
+ifeq ($(origin TIKV_BUILD_GIT_TAG), undefined)
+RELEASE_GIT_TAG := $(shell git describe --tags --exact-match 2> /dev/null)
+else
+RELEASE_GIT_TAG := $(value TIKV_BUILD_GIT_TAG)
+endif
+endif
+export RELEASE_GIT_TAG
+RELEASE_VERSION := $(shell tag=$(call shell_quote,RELEASE_GIT_TAG); \
+	printf '%s\n' "$$tag" | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+.*)$$/\1/p')
+ifeq ($(RELEASE_VERSION),)
+ifeq ($(GIT_TAG),)
+override TIKV_BUILD_GIT_TAG := $(PKG_VERSION)
+else
+override TIKV_BUILD_GIT_TAG := $(shell tag=$(call shell_quote,GIT_TAG); \
+	printf '%s\n' "$$tag" | sed 's/^v//')
+endif
+else
+override TIKV_BUILD_GIT_TAG := $(RELEASE_VERSION)
+endif
+export TIKV_BUILD_GIT_TAG
 
 export DOCKER_IMAGE_NAME ?= "pingcap/tikv"
 export DOCKER_IMAGE_TAG ?= "latest"
@@ -163,14 +177,13 @@ export DOCKER_IMAGE_TAG ?= "latest"
 # https://internals.rust-lang.org/t/evaluating-pipelined-rustc-compilation/10199/68
 export CARGO_BUILD_PIPELINING=true
 
-# Compiler gave us the following error message when using a specific version of gcc on
-# aarch64 architecture and TIKV_FRAME_POINTER=1:
-#     .../atomic.rs: undefined reference to __aarch64_xxx
-# This is a temporary workaround.
+# All supported aarch64 Linux CPUs have LSE atomics. Use them directly to avoid
+# LL/SC retry loops when shared reference counts are contended. Keep outline
+# atomics disabled to avoid __aarch64_* linker errors with older GCC versions.
 # See: https://github.com/rust-lang/rust/issues/93166
 #      https://bugzilla.redhat.com/show_bug.cgi?id=1830472
 ifeq ($(TIKV_BUILD_RUSTC_TARGET),aarch64-unknown-linux-gnu)
-export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=-outline-atomics
+export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=+lse,-outline-atomics
 endif
 
 # Almost all the rules in this Makefile are PHONY
@@ -182,7 +195,7 @@ endif
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
 .PHONY: build_dist_release dist_release dist_unportable_release
 .PHONY: fail_release prof_release release unportable_release
-.PHONY: pre-test test-cloud-engine test-cloud-engine-integration
+.PHONY: pre-test test-build-version test-cloud-engine test-cloud-engine-integration
 .PHONY: pre-coverage-report test-with-coverage post-coverage-report coverage-report
 
 
@@ -307,20 +320,20 @@ dist_tarballs: docker
 	docker rm tikv-binary-extraction-dummy
 
 print-build-info:
-	@echo "TIKV_BUILD_GIT_HASH: ${TIKV_BUILD_GIT_HASH}"
-	@echo "TIKV_BUILD_GIT_BRANCH: ${TIKV_BUILD_GIT_BRANCH}"
-	@echo "TIKV_BUILD_GIT_TAG: ${TIKV_BUILD_GIT_TAG}"
+	@printf '%s\n' "TIKV_BUILD_GIT_HASH: $${TIKV_BUILD_GIT_HASH}"
+	@printf '%s\n' "TIKV_BUILD_GIT_BRANCH: $${TIKV_BUILD_GIT_BRANCH}"
+	@printf '%s\n' "TIKV_BUILD_GIT_TAG: $${TIKV_BUILD_GIT_TAG}"
 
 # Create tags of the docker images
 docker-tag: docker-tag-with-git-hash docker-tag-with-git-tag
 
 # Tag docker images with the git hash
 docker-tag-with-git-hash:
-	docker tag pingcap/tikv pingcap/tikv:${TIKV_BUILD_GIT_HASH}
+	docker tag pingcap/tikv "pingcap/tikv:$${TIKV_BUILD_GIT_HASH}"
 
 # Tag docker images with the git tag
 docker-tag-with-git-tag:
-	docker tag pingcap/tikv pingcap/tikv:${TIKV_BUILD_GIT_TAG}
+	docker tag pingcap/tikv "pingcap/tikv:$${TIKV_BUILD_GIT_TAG}"
 
 
 ## Execution environment
@@ -337,8 +350,46 @@ run:
 
 # Run tests under a variety of conditions. This should pass before
 # submitting pull requests.
-test:
+test: test-build-version
 	./scripts/test-all -- --nocapture
+
+test-build-version:
+	@assert_version() { \
+		expected="$$1"; \
+		tag="$$2"; \
+		branch="$$3"; \
+		nearest_tag="$$4"; \
+		actual=$$(env -u RELEASE_GIT_TAG -u TIKV_BUILD_GIT_TAG \
+			$(MAKE) --no-print-directory print-build-info PKG_VERSION=26.3.99 \
+			"GIT_TAG=$$nearest_tag" "TIKV_BUILD_GIT_BRANCH=$$branch" \
+			"TIKV_BUILD_GIT_TAG=$$tag" | \
+			sed -n 's/^TIKV_BUILD_GIT_TAG: //p'); \
+		if [ "$$actual" != "$$expected" ]; then \
+			echo "expected build version '$$expected', got '$$actual'"; \
+			exit 1; \
+		fi; \
+	}; \
+	assert_recursive_version() { \
+		expected="$$1"; \
+		tag="$$2"; \
+		actual=$$(env -u RELEASE_GIT_TAG -u TIKV_BUILD_GIT_TAG \
+			TIKV_BUILD_GIT_TAG="$$tag" $(MAKE) --no-print-directory \
+			PKG_VERSION=26.3.99 \
+			--eval='test-recursive-build-version: ; @$$(MAKE) --no-print-directory print-build-info PKG_VERSION=26.3.99' \
+			test-recursive-build-version | sed -n 's/^TIKV_BUILD_GIT_TAG: //p'); \
+		if [ "$$actual" != "$$expected" ]; then \
+			echo "expected recursive build version '$$expected', got '$$actual'"; \
+			exit 1; \
+		fi; \
+	}; \
+	assert_version 26.3.11 v26.3.11 feature ''; \
+	assert_version 26.3.11-cse v26.3.11-cse feature ''; \
+	assert_version 26.3.10 26.3.11 feature v26.3.10; \
+	assert_version 26.3.10 '' feature v26.3.10; \
+	assert_version 26.3.10-cse '' release-26.3 v26.3.10-cse; \
+	assert_version 26.3.99 '' HEAD ''; \
+	assert_version 26.3.11.1 v26.3.11.1 feature ''; \
+	assert_recursive_version 26.3.11 v26.3.11
 
 # Run tests with nextest.
 ifndef CUSTOM_TEST_COMMAND
@@ -431,9 +482,9 @@ error-code: etc/error_code.toml
 docker:
 	docker build \
 		-t ${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_TAG} \
-		--build-arg GIT_HASH=${TIKV_BUILD_GIT_HASH} \
-		--build-arg GIT_TAG=${TIKV_BUILD_GIT_TAG} \
-		--build-arg GIT_BRANCH=${TIKV_BUILD_GIT_BRANCH} \
+		--build-arg "GIT_HASH=$${TIKV_BUILD_GIT_HASH}" \
+		--build-arg "GIT_TAG=$${TIKV_BUILD_GIT_TAG}" \
+		--build-arg "GIT_BRANCH=$${TIKV_BUILD_GIT_BRANCH}" \
 		.
 
 ## The driver for script/run-cargo.sh
@@ -493,19 +544,27 @@ pre-test:
 	@which cargo-nextest &> /dev/null || cargo install -q cargo-nextest@0.9.85 --locked
 
 UNIT_TEST_PACKAGES := \
-	kvengine rfstore rfengine \
+	tikv_util file_system kvengine rfstore rfengine \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
-	cloud_server pd_client api_version \
+	cloud_server pd_client api_version security \
 	concurrency_manager cdc \
 	trace_event txn_types \
 	merged_engine replication_worker
 UNIT_TEST_PACKAGES_STR := $(foreach p,$(UNIT_TEST_PACKAGES),-p $(p))
 
+# UNIT_TEST_PACKAGES crates that declare a `failpoints` feature. Read the package
+# name from Cargo.toml because it isn't required to match the crate directory.
+FAILPOINT_CRATES := $(shell for f in $$(grep -rlE '^failpoints[[:space:]]*=' --include=Cargo.toml components cmd); do \
+	sed -n 's/^name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$$f" | head -n 1; \
+	done)
+UNIT_TEST_FAILPOINT_FEATURES := $(foreach c,$(filter $(FAILPOINT_CRATES),$(UNIT_TEST_PACKAGES)),$(c)/failpoints)
+
 test-cloud-engine: pre-test
 	cargo nextest run -P ci \
 		$(UNIT_TEST_PACKAGES_STR) \
+		--features "$(UNIT_TEST_FAILPOINT_FEATURES)" \
 		--tests
 
 test-cloud-engine-integration: pre-test
@@ -523,6 +582,7 @@ pre-coverage-report:
 test-with-coverage: pre-test
 	cargo llvm-cov nextest -P ci \
 		$(UNIT_TEST_PACKAGES_STR) \
+		--features "$(UNIT_TEST_FAILPOINT_FEATURES)" \
 		--tests \
 		--no-report
 	cargo llvm-cov nextest -P ci -p tests \

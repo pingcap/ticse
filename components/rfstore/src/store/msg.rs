@@ -1,10 +1,22 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
+#[cfg(any(test, feature = "testexport"))]
+use std::collections::HashSet;
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    fmt,
+    fmt::Debug,
+    sync::Arc,
+    time::{Duration, Instant as StdInstant},
+};
 
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
-use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
+use kvengine::{
+    FilePrepareType,
+    table::{TxnFile, schema_file::SchemaFile},
+};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -14,6 +26,7 @@ use kvproto::{
     raft_serverpb::RaftMessage,
 };
 use pd_client::{BucketMeta, BucketStat};
+use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::{
     fsm::ChangeObserver,
@@ -22,8 +35,9 @@ use raftstore::store::{
 use smallvec::{SmallVec, smallvec};
 use tikv_util::time::Instant;
 use tracker::{TrackerToken, get_tls_tracker_token};
+use uuid::Uuid;
 
-use super::{Peer, PeerInbox, RaftApplyState};
+use super::{Peer, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
     util::KeysInfoFormatter,
@@ -54,12 +68,30 @@ pub enum PeerMsg {
     PrepareTxnFileResult {
         entry_index: u64,
         peer_id: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
     },
     Persisted(PersistReady),
     RaftlogFetched(crate::store::worker::FetchedLogs),
-    Idle(PeerInbox),
-    WakeUp(PeerInbox),
-    StoreMsgForWakeUp(StoreMsg),
+    ColdRegionTick(u64 /* sweep id */),
+    ColdReadIndexTimeout,
+    ColdLeaderProbeTimeout,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ColdCampaignReason {
+    ReadIndexTimeout,
+    LeaderUnknown,
+    LeaderStoreDown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdLeaderProbeTask {
+    /// Time at which the follower may campaign if the probe has not completed.
+    pub(crate) deadline: StdInstant,
+    pub(crate) probe_id: Uuid,
+    pub(crate) leader_id: u64,
+    pub(crate) campaign_reason: ColdCampaignReason,
 }
 
 impl PeerMsg {
@@ -73,12 +105,7 @@ impl PeerMsg {
                 }
                 size
             }
-            PeerMsg::RaftCommand(cmd) => {
-                if cmd.request.has_custom_request() {
-                    return cmd.request.get_custom_request().data.len();
-                }
-                0
-            }
+            PeerMsg::RaftCommand(cmd) => cmd.request_size,
             PeerMsg::RaftlogFetched(res) => {
                 if let Ok(ents) = &res.logs.ents {
                     let mut size = 0;
@@ -90,28 +117,6 @@ impl PeerMsg {
                 0
             }
             _ => 0,
-        }
-    }
-
-    pub(crate) fn type_str(&self) -> &str {
-        match self {
-            PeerMsg::RaftMessage(_) => "RaftMessage",
-            PeerMsg::RaftCommand(_) => "RaftCommand",
-            PeerMsg::Tick => "Tick",
-            PeerMsg::Start => "Start",
-            PeerMsg::ApplyResult(_) => "ApplyResult",
-            PeerMsg::CasualMessage(_) => "CasualMessage",
-            PeerMsg::SignificantMsg(_) => "SignificantMsg",
-            PeerMsg::GenerateEngineChangeSet(..) => "GenerateEngineChangeSet",
-            PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
-            PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
-            PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
-            PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
-            PeerMsg::Persisted(_) => "Persisted",
-            PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
-            PeerMsg::Idle(_) => "Idle",
-            PeerMsg::WakeUp(_) => "WakeUp",
-            PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
         }
     }
 
@@ -131,9 +136,9 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => 12,
             PeerMsg::Persisted(_) => 13,
             PeerMsg::RaftlogFetched(_) => 17,
-            PeerMsg::Idle(_) => 14,
-            PeerMsg::WakeUp(_) => 15,
-            PeerMsg::StoreMsgForWakeUp(_) => 16,
+            PeerMsg::ColdRegionTick(_) => 18,
+            PeerMsg::ColdReadIndexTimeout => 19,
+            PeerMsg::ColdLeaderProbeTimeout => 20,
         }
     }
 }
@@ -149,7 +154,7 @@ pub(crate) enum ApplyMsg {
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
@@ -173,9 +178,13 @@ pub(crate) enum ApplyMsg {
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
         commit_index: u64,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     },
-    ResumeTxnFile(u64 /* commit index */),
+    ResumeTxnFile {
+        commit_index: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
+    },
     TriggerRefreshShardStates,
     Change {
         cmd: ChangeObserver,
@@ -260,7 +269,48 @@ pub enum StoreMsg {
     },
     Stop,
     #[cfg(any(test, feature = "testexport"))]
+    QueryColdPeerStates {
+        region_ids: Arc<HashSet<u64>>,
+        callback: Box<dyn FnOnce(ColdPeerStateSnapshot) + Send>,
+    },
+    #[cfg(any(test, feature = "testexport"))]
     PdStoreHeartbeatTick,
+}
+
+/// Observable non-Cold states exposed only to tests.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColdPeerStateKind {
+    Regular,
+    TempRegular,
+}
+
+/// Identifies a tracked peer that is not currently Cold.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonColdPeerState {
+    /// Region containing the peer.
+    pub region_id: u64,
+    /// Peer ID local to the region.
+    pub peer_id: u64,
+    /// Current non-Cold scheduling state.
+    pub state: ColdPeerStateKind,
+}
+
+/// Aggregate Cold state for the tracked peers on one store.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Debug, Default)]
+pub struct ColdPeerStateSnapshot {
+    /// Number of tracked peers found on the store.
+    pub peer_count: usize,
+    /// Number of tracked peers in Cold.
+    pub cold_count: usize,
+    /// Number of tracked peers in Regular.
+    pub regular_count: usize,
+    /// Number of tracked peers in TempRegular.
+    pub temp_regular_count: usize,
+    /// Details for Regular and TempRegular peers.
+    pub non_cold_peers: Vec<NonColdPeerState>,
 }
 
 impl fmt::Debug for StoreMsg {
@@ -299,16 +349,20 @@ pub(crate) enum IoWorkerTask {
 #[derive(Debug)]
 pub struct RaftCommand {
     pub send_time: Instant,
-    pub request: RaftCmdRequest,
+    pub(crate) request: RaftCmdRequest,
     pub callback: Callback,
+    request_size: usize,
 }
 
 impl RaftCommand {
     pub fn new(request: RaftCmdRequest, callback: Callback) -> Self {
+        let send_time = Instant::now();
+        let request_size = request.compute_size() as usize;
         Self {
             request,
             callback,
-            send_time: Instant::now(),
+            send_time,
+            request_size,
         }
     }
 }
@@ -388,6 +442,7 @@ pub struct MsgApplyResult {
     pub(crate) apply_state: RaftApplyState,
     pub(crate) metrics: ApplyMetrics,
     pub(crate) bucket_stat: Option<Box<BucketStat>>,
+    pub(crate) encryption_paused_index: Option<u64>,
 }
 
 #[derive(Derivative)]
@@ -395,10 +450,11 @@ pub struct MsgApplyResult {
 pub struct MsgRegistration {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
+    pub(crate) apply_generation: u64,
     pub(crate) apply_state: RaftApplyState,
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_state: EncryptionState,
 }
 
 impl MsgRegistration {
@@ -406,9 +462,10 @@ impl MsgRegistration {
         Self {
             peer: peer.peer.clone(),
             term: peer.term(),
+            apply_generation: peer.apply_generation,
             apply_state: peer.get_store().apply_state(),
             region: peer.get_store().region().clone(),
-            encryption_key: peer.encryption_key.clone(),
+            encryption_state: peer.encryption_state.clone(),
         }
     }
 }
@@ -635,6 +692,9 @@ pub enum CasualMessage {
     /// Restore from backup data.
     RestoreShard {
         cs: kvenginepb::ChangeSet,
+        /// Expected target membership captured when the RestoreShard payload
+        /// was generated. `None` preserves compatibility for offline restore.
+        expected_conf_ver: Option<u64>,
         callback: Callback,
     },
     TriggerTrimOverBound(TrimOverBoundParameter),
@@ -726,5 +786,28 @@ impl fmt::Debug for CasualMessage {
                 write!(fmt, "manual flush")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::raft_cmdpb::{CmdType, Request};
+
+    use super::*;
+
+    #[test]
+    fn test_raft_command_size_includes_normal_write_value() {
+        let value = vec![b'x'; 1024 * 1024];
+        let mut request = Request::default();
+        request.set_cmd_type(CmdType::Put);
+        request.mut_put().set_key(b"key".to_vec());
+        request.mut_put().set_value(value.clone());
+        let mut command = RaftCmdRequest::default();
+        command.set_requests(vec![request].into());
+        let expected_size = command.compute_size() as usize;
+
+        let message = PeerMsg::RaftCommand(RaftCommand::new(command, Callback::None));
+        assert_eq!(message.size(), expected_size);
+        assert!(message.size() >= value.len());
     }
 }

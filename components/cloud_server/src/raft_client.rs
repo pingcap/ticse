@@ -8,13 +8,13 @@ use std::{
     result,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI32, AtomicU8, Ordering},
+        atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use collections::{HashMap, HashSet};
-use crossbeam::queue::ArrayQueue;
+use crossbeam::queue::SegQueue;
 use futures::{
     Future, Sink,
     channel::oneshot,
@@ -67,17 +67,28 @@ impl From<u8> for ConnState {
 }
 
 /// A quick queue for sending raft messages.
+///
+/// The queue allocates small blocks on demand and frees them once consumed,
+/// instead of preallocating `cap` slots. A store keeps one queue per
+/// connection to every other store, and a preallocated queue with the default
+/// capacity costs several MiB even though it is almost always nearly empty.
 struct Queue {
-    buf: ArrayQueue<(RaftMessage, Instant)>,
+    buf: SegQueue<(RaftMessage, Instant)>,
+    /// The number of queued messages, bounded by `cap`. It is increased before
+    /// a push and decreased after a pop, so it never underestimates `buf`.
+    len: AtomicUsize,
+    cap: usize,
     conn_state: AtomicU8,
     waker: Mutex<Option<Waker>>,
 }
 
 impl Queue {
-    /// Creates a Queue that can store at lease `cap` messages.
+    /// Creates a Queue that can store at most `cap` messages.
     fn with_capacity(cap: usize) -> Queue {
         Queue {
-            buf: ArrayQueue::new(cap),
+            buf: SegQueue::new(),
+            len: AtomicUsize::new(0),
+            cap,
             conn_state: AtomicU8::new(ConnState::Established as u8),
             waker: Mutex::new(None),
         }
@@ -91,10 +102,14 @@ impl Queue {
     /// True when the message is pushed into queue otherwise false.
     fn push(&self, msg_with_time: (RaftMessage, Instant)) -> Result<(), DiscardReason> {
         match self.conn_state.load(Ordering::SeqCst).into() {
-            ConnState::Established => match self.buf.push(msg_with_time) {
-                Ok(()) => Ok(()),
-                Err(_) => Err(DiscardReason::Full),
-            },
+            ConnState::Established => {
+                if self.len.fetch_add(1, Ordering::Relaxed) >= self.cap {
+                    self.len.fetch_sub(1, Ordering::Relaxed);
+                    return Err(DiscardReason::Full);
+                }
+                self.buf.push(msg_with_time);
+                Ok(())
+            }
             ConnState::Paused => Err(DiscardReason::Paused),
             ConnState::Disconnected => Err(DiscardReason::Disconnected),
         }
@@ -114,15 +129,34 @@ impl Queue {
         }
     }
 
-    /// Gets the buffer len.
+    /// Gets the buffer len. It can include messages whose push is still in
+    /// progress, so it may exceed the number of messages that can be popped.
     #[inline]
     fn len(&self) -> usize {
-        self.buf.len()
+        self.len.load(Ordering::Relaxed)
+    }
+
+    /// Pops the messages queued so far. It stops at the first empty pop
+    /// because `len` can count a message whose push has not finished.
+    fn pop_pending(&self) -> Vec<(RaftMessage, Instant)> {
+        let len = self.len();
+        let mut msgs = Vec::with_capacity(len);
+        while msgs.len() < len {
+            let Some(msg) = self.try_pop() else {
+                break;
+            };
+            msgs.push(msg);
+        }
+        msgs
     }
 
     /// Gets message from the head of the queue.
     fn try_pop(&self) -> Option<(RaftMessage, Instant)> {
-        self.buf.pop()
+        let msg = self.buf.pop();
+        if msg.is_some() {
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
+        msg
     }
 
     /// Same as `try_pop` but register interest on readiness when `None` is
@@ -132,12 +166,12 @@ impl Queue {
     /// it will register current polling task for notifications.
     #[inline]
     fn pop(&self, ctx: &Context<'_>) -> Option<(RaftMessage, Instant)> {
-        self.buf.pop().or_else(|| {
+        self.try_pop().or_else(|| {
             {
                 let mut waker = self.waker.lock().unwrap();
                 *waker = Some(ctx.waker().clone());
             }
-            self.buf.pop()
+            self.try_pop()
         })
     }
 }
@@ -562,14 +596,13 @@ where
     }
 
     fn clear_pending_message(&self, reason: &str) {
-        let len = self.queue.len();
-        for _ in 0..len {
-            let msg_with_time = self.queue.try_pop().unwrap();
+        let msgs = self.queue.pop_pending();
+        for msg_with_time in &msgs {
             report_unreachable(&self.builder.router, &msg_with_time.0)
         }
         REPORT_FAILURE_MSG_COUNTER
             .with_label_values(&[reason, &self.store_id.to_string()])
-            .inc_by(len as u64);
+            .inc_by(msgs.len() as u64);
     }
 
     fn connect(&self, addr: &str) -> Channel {
@@ -731,9 +764,8 @@ async fn start<S, R>(
                     .broadcast_unreachable(back_end.store_id);
             }
             continue;
-        } else {
-            debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
         }
+        debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
 
         let client = TikvClient::new(channel);
         let f = back_end.batch_call(&client, addr.clone());
@@ -1045,5 +1077,44 @@ where
             builder: self.builder.clone(),
             last_hash: (0, 0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_msg() -> (RaftMessage, Instant) {
+        (RaftMessage::default(), Instant::now())
+    }
+
+    #[test]
+    fn test_queue_rejects_messages_beyond_capacity() {
+        let queue = Queue::with_capacity(2);
+        queue.push(new_msg()).unwrap();
+        queue.push(new_msg()).unwrap();
+        assert!(matches!(queue.push(new_msg()), Err(DiscardReason::Full)));
+        assert_eq!(queue.len(), 2);
+
+        // Popping frees room for a new message.
+        assert!(queue.try_pop().is_some());
+        assert_eq!(queue.len(), 1);
+        queue.push(new_msg()).unwrap();
+        assert!(queue.try_pop().is_some());
+        assert!(queue.try_pop().is_some());
+        assert!(queue.try_pop().is_none());
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_queue_pop_pending_tolerates_in_flight_push() {
+        let queue = Queue::with_capacity(4);
+        queue.push(new_msg()).unwrap();
+        // Simulate a producer that has reserved a slot but not pushed yet.
+        queue.len.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(queue.len(), 2);
+
+        assert_eq!(queue.pop_pending().len(), 1);
+        assert_eq!(queue.len(), 1);
     }
 }

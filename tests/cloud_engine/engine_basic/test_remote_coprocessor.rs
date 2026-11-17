@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    ShardStats, SnapAccess, WRITE_CF,
+    STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{Dfs, new_dfs_from_config},
     ia::{
@@ -26,6 +26,7 @@ use kvproto::{
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use rstest::rstest;
+use schema::schema::{StorageClass, StorageClassSpec};
 use security::SecurityConfig;
 use tempfile::TempDir;
 use test_cloud_server::{
@@ -49,7 +50,7 @@ use tikv_util::{
     deadline::Deadline,
     info,
     memory::MemoryLimiter,
-    quota_limiter::QuotaLimiter,
+    yatp_pool::{DefaultTicker, YatpPoolBuilder},
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
@@ -171,9 +172,8 @@ fn test_analyze(#[case] enable_ia: bool) {
     req.set_data(analyze_req.write_to_bytes().unwrap());
 
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
-    let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, req) {
         Ok(_) => info!("Analyze Ok."),
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
@@ -205,13 +205,77 @@ fn test_checksum(#[case] enable_ia: bool) {
     req.set_data(checksum.write_to_bytes().unwrap());
 
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
-    let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, req) {
         Ok(_) => info!("Checksum Ok."),
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
     dag_test.check_ia();
+}
+
+#[test]
+fn test_ia_prefetch_on_yatp() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(true);
+    dag_test.insert_rows(1000);
+    dag_test.perform_major_compaction();
+
+    let range = dag_test.get_key_range(10, 20);
+    let snap_access = dag_test.get_snap_access(dag_test.get_ts().into_inner(), vec![range.clone()]);
+    let mut builder = YatpPoolBuilder::new(DefaultTicker);
+    let pool = builder
+        .name_prefix("ia-prefetch-yatp")
+        .max_tasks(16)
+        .build_future_pool();
+
+    let snap_ctx = dag_test.snap_ctx.clone();
+    let first_snap_access = snap_access.clone();
+    let first_range = range.clone();
+    let first = pool
+        .spawn_handle(async move {
+            tokio::runtime::Handle::try_current().unwrap_err();
+            tikv::coprocessor::prefetch_ia_remote_segments(
+                "prefetch-on-yatp",
+                &snap_ctx,
+                &first_snap_access,
+                &[first_range],
+                Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+        })
+        .unwrap();
+    let first_cache_hit = tikv_util::future::block_on_timeout(first, Duration::from_secs(15))
+        .expect("first IA prefetch on Yatp timed out")
+        .unwrap()
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(first_cache_hit < 1.0);
+
+    let snap_ctx = dag_test.snap_ctx.clone();
+    let second = pool
+        .spawn_handle(async move {
+            tokio::runtime::Handle::try_current().unwrap_err();
+            tikv::coprocessor::prefetch_ia_remote_segments(
+                "prefetch-on-yatp",
+                &snap_ctx,
+                &snap_access,
+                &[range],
+                Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+        })
+        .unwrap();
+    let second_cache_hit = tikv_util::future::block_on_timeout(second, Duration::from_secs(15))
+        .expect("second IA prefetch on Yatp timed out")
+        .unwrap()
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(second_cache_hit, 1.0);
+
+    pool.shutdown();
 }
 
 #[rstest]
@@ -250,8 +314,7 @@ fn test_stack_guard(#[case] enable_ia: bool) {
 
     let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
-    let quota_limiter = Arc::new(QuotaLimiter::default());
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, req) {
         Ok(_) => panic!("Should fail"),
         Err(e) => info!("E: {}", e),
     }
@@ -283,8 +346,6 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
-    let _enter = dag_test.enter_runtime();
-
     let mut rows = write_rows(&mut dag_test, 1, 7, false);
     rows.append(&mut write_rows(&mut dag_test, 11, 17, use_txn_file));
     rows.append(&mut write_rows(&mut dag_test, 21, 27, false));
@@ -305,10 +366,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
             .build()
     };
 
-    let quota_limiter = Arc::new(QuotaLimiter::default());
-    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
-
-    let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), req) {
+    let cop_resp = match dag_test.execute(snapshot, req) {
         Ok(resp) => resp,
         Err(e) => panic!("{}", e),
     };
@@ -336,11 +394,6 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     let mut resp = tipb::SelectResponse::default();
     resp.merge_from_bytes(cop_resp.get_data()).unwrap();
 
-    let mut total_chunk_size = 0;
-    for chunk in resp.get_chunks() {
-        total_chunk_size += chunk.get_rows_data().len();
-    }
-
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(rows) {
         let name_datum = name.map(|s| s.into_bytes()).into();
@@ -352,11 +405,103 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
         assert_eq!(result_encoded, &*expected_encoded);
     }
-    assert_eq!(
-        quota_limiter.total_read_bytes_consumed(true),
-        total_chunk_size
-    ); // the consume_sample is called due to read bytes quota
     dag_test.check_ia();
+}
+
+#[test]
+fn test_non_ia_region_prefetch_skips_ia_remote_read_charge_when_worker_ia_enabled() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(true);
+    dag_test.insert_rows(1000);
+    dag_test.perform_major_compaction();
+
+    let key_range = dag_test.get_key_range(10, 20);
+    let start_ts = dag_test.get_ts().into_inner();
+    let snap_access = dag_test.get_snap_access(start_ts, vec![key_range.clone()]);
+    assert!(
+        !snap_access.is_sync(),
+        "non-IA regions may still be prepared as async IA files when worker IA is enabled"
+    );
+    assert!(
+        !snap_access.from_ia_region(),
+        "snapshot should be from a non-IA region"
+    );
+
+    let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
+    let (cache_hit, _prefetched) = dag_test
+        .ctx
+        .rt
+        .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
+            "test_non_ia_region",
+            &dag_test.snap_ctx,
+            &snap_access,
+            &[key_range],
+            Deadline::from_now(Duration::from_secs(60)),
+        ))
+        .unwrap();
+    assert!(
+        cache_hit.is_some_and(|hit| hit < 1.0),
+        "prefetch should still fetch IA segments for non-IA regions: {:?}",
+        cache_hit
+    );
+    dag_test.check_ia_segments();
+    assert_eq!(
+        dag_test.ia_remote_read_total_bytes_consumed(),
+        charged_bytes_before
+    );
+}
+
+#[test]
+fn test_ia_region_prefetch_charges_ia_remote_read_after_snapshot_round_trip() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(true);
+    dag_test.insert_rows(1000);
+    dag_test.perform_major_compaction();
+
+    let key_range = dag_test.get_key_range(10, 20);
+    let start_ts = dag_test.get_ts().into_inner();
+
+    // Mark the source shard as IA before the remote-cop snapshot is serialized.
+    let region_id = dag_test
+        .fetch_snapshot(start_ts, vec![key_range.clone()])
+        .ctx
+        .get_region_id();
+    let node_id = dag_test.cluster.get_nodes()[0];
+    let shard = dag_test
+        .cluster
+        .get_kvengine(node_id)
+        .get_shard(region_id)
+        .unwrap();
+    let storage_class_spec: StorageClassSpec = StorageClass::Ia.into();
+    shard.set_property(STORAGE_CLASS_KEY, &storage_class_spec.marshal());
+
+    // Reconstruct the worker snapshot and verify its prefetch charges IA reads.
+    let snap_access = dag_test.get_snap_access(start_ts, vec![key_range.clone()]);
+    assert!(snap_access.from_ia_region());
+    let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
+    let (cache_hit, _prefetched) = dag_test
+        .ctx
+        .rt
+        .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
+            "test_ia_region",
+            &dag_test.snap_ctx,
+            &snap_access,
+            &[key_range],
+            Deadline::from_now(Duration::from_secs(60)),
+        ))
+        .unwrap();
+    assert!(
+        cache_hit.is_some_and(|hit| hit < 1.0),
+        "prefetch should fetch remote segments for IA regions: {:?}",
+        cache_hit
+    );
+    dag_test.check_ia_segments();
+    assert!(
+        dag_test.ia_remote_read_total_bytes_consumed() > charged_bytes_before,
+        "IA region prefetch should charge the IA remote-read limiter"
+    );
 }
 
 #[rstest]
@@ -1981,7 +2126,6 @@ fn test_memory_limiter() {
     req.set_data(analyze_req.write_to_bytes().unwrap());
 
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
-    let quota_limiter = Arc::new(QuotaLimiter::default());
 
     // The snapshot size is sensitive to compaction and can vary across different
     // environments. Derive the required limiter capacity from a baseline
@@ -2008,13 +2152,11 @@ fn test_memory_limiter() {
     assert!(required_cap > 0);
 
     dag_test.set_memory_limiter_cap(required_cap - 1);
-    let err = dag_test
-        .execute(snapshot.clone(), quota_limiter.clone(), req.clone())
-        .unwrap_err();
+    let err = dag_test.execute(snapshot.clone(), req.clone()).unwrap_err();
     assert!(err.to_string().contains("memory limit exceeded"));
 
     dag_test.set_memory_limiter_cap(required_cap);
-    dag_test.execute(snapshot, quota_limiter, req).unwrap();
+    dag_test.execute(snapshot, req).unwrap();
 }
 
 #[test]
@@ -2037,17 +2179,14 @@ fn test_deadline() {
     // mechanism.
     req.mut_context().set_max_execution_duration_ms(60 * 1000);
 
-    let quota_limiter = Arc::new(QuotaLimiter::default());
-    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
-
     dag_test.max_handle_duration = Duration::from_millis(1);
-    match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req.clone()) {
+    match dag_test.execute(snapshot.clone(), req.clone()) {
         Err(CopError::DeadlineExceeded) => info!("got expected deadline exceeded error"),
         Ok(_) | Err(_) => panic!("expected to fail due to deadline exceeded"),
     }
 
     dag_test.max_handle_duration = Duration::from_secs(1);
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, req) {
         Ok(_) => {}
         Err(e) => panic!("unexpected error: {:?}", e),
     }
@@ -2511,10 +2650,6 @@ impl<'a> DagTest<'a> {
         }
     }
 
-    pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
-        self.ctx.rt.enter()
-    }
-
     pub fn get_ts(&self) -> txn_types::TimeStamp {
         self.client.get_ts()
     }
@@ -2578,8 +2713,7 @@ impl<'a> DagTest<'a> {
             self.get_key_range(start, end)
         };
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
-        let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot, quota_limiter, req) {
+        match self.execute(snapshot, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
@@ -2670,8 +2804,7 @@ impl<'a> DagTest<'a> {
             self.get_key_range_all()
         };
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
-        let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot, quota_limiter, req) {
+        match self.execute(snapshot, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
@@ -2691,7 +2824,6 @@ impl<'a> DagTest<'a> {
     pub fn execute(
         &self,
         snapshot: DagTestSnapshot,
-        quota_limiter: Arc<QuotaLimiter>,
         mut req: Request,
     ) -> Result<coppb::Response, CopError> {
         req.mut_context().set_api_version(ApiVersion::V2);
@@ -2703,44 +2835,45 @@ impl<'a> DagTest<'a> {
                 req.start_ts,
             )));
             set_tls_tracker_token(tracker);
-            let res = TrackedFuture::new(async move {
-                let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
-                    &tag,
-                    &self.snap_ctx,
-                    &snapshot.memtable_rows,
-                    &snapshot.cs,
-                    self.mem_limiter.clone(),
-                )
-                .await
-                .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
-
-                if self.snap_ctx.ia_ctx.is_enabled() {
-                    tikv::coprocessor::prefetch_ia_remote_segments(
+            let res =
+                TrackedFuture::new(async move {
+                    let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
                         &tag,
                         &self.snap_ctx,
-                        &snap_access,
-                        req.get_ranges(),
-                        Deadline::from_now(Duration::from_secs(60)),
+                        &snapshot.memtable_rows,
+                        &snapshot.cs,
+                        self.mem_limiter.clone(),
                     )
                     .await
-                    .unwrap();
-                }
+                    .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
 
-                let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+                    let mut prefetched_segments = Vec::new();
+                    if self.snap_ctx.ia_ctx.is_enabled() {
+                        prefetched_segments = tikv::coprocessor::prefetch_ia_remote_segments(
+                            &tag,
+                            &self.snap_ctx,
+                            &snap_access,
+                            req.get_ranges(),
+                            Deadline::from_now(Duration::from_secs(60)),
+                        )
+                        .await
+                        .unwrap()
+                        .1;
+                    }
 
-                let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                    req,
-                    None,
-                    self.max_handle_duration,
-                    u64::MAX,
-                    quota_limiter,
-                    snap,
-                )
+                    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+
+                    let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<
+                        RegionSnapshot,
+                    >(
+                        req, None, self.max_handle_duration, u64::MAX, snap
+                    )
+                    .await;
+                    drop(prefetched_segments);
+                    drop(mem_limiter_guard);
+                    res.map(|mut result| result.response.consume())
+                })
                 .await;
-                drop(mem_limiter_guard);
-                res.map(|mut data| data.consume())
-            })
-            .await;
             GLOBAL_TRACKERS.remove(tracker);
             res
         });
@@ -2816,6 +2949,25 @@ impl<'a> DagTest<'a> {
                 info!("segments: {:?}", segments);
                 assert!(!segments.is_empty());
             }
+        }
+    }
+
+    pub fn check_ia_segments(&self) {
+        if let IaCtx::Enabled(mgr, _) = &self.snap_ctx.ia_ctx {
+            let segments = block_on(mgr.get_local_segments());
+            assert!(
+                !segments.is_empty(),
+                "prefetch should populate IA segments: {:?}",
+                segments
+            );
+        }
+    }
+
+    pub fn ia_remote_read_total_bytes_consumed(&self) -> usize {
+        if let IaCtx::Enabled(mgr, _) = &self.snap_ctx.ia_ctx {
+            mgr.remote_read_total_bytes_consumed()
+        } else {
+            0
         }
     }
 

@@ -18,16 +18,17 @@ use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
 use serde::{Deserialize, Serialize};
-use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
+use tikv_util::{config::ReadableSize, error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
     backup::{IncrementalBackupFile, backup_file_full_path, packed_backup_prefixed},
     common::{
         INCREMENTAL_BACKUP_FOLDER_FORMAT, LocalObject, StoreRlog, StoreWalRlog, TableFile,
         TempLocalObject, collect_store_wal_rlog_files, create_pd_client,
-        get_all_incremental_backups,
+        get_all_incremental_backups, is_derived_file_type,
     },
     error::{Error, Result},
+    limiter::ByteLimiter,
     restore::RestoreConfig,
     restore_keyspace::{BackupCluster, RESTORE_RFENGINE_CONCURRENCY},
     wal::WalChunkData,
@@ -210,7 +211,7 @@ pub fn archive_with_cfg(config: ArchiveConfig) -> Result<()> {
     let begin_archive_date = expiration_date
         .checked_add_days(chrono::Days::new(1))
         .unwrap();
-    archive_cluster_backup(config, pd_client, dfs, begin_archive_date, end_archive_date).map(|_| ())
+    archive_cluster_backup(config, pd_client, dfs, begin_archive_date, end_archive_date)
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -234,6 +235,7 @@ pub struct ArchiveConfig {
     pub dry_run: bool,
     pub fetch_wal_timeout: Duration,
     pub file_types_blacklist: Vec<String>,
+    pub max_throughput: ReadableSize,
 }
 
 impl ArchiveConfig {
@@ -256,6 +258,7 @@ impl ArchiveConfig {
             dry_run: true,
             fetch_wal_timeout: Duration::from_secs(600), // 10 minutes
             file_types_blacklist: vec![],
+            max_throughput: ReadableSize(0),
         }
     }
 
@@ -273,8 +276,8 @@ pub struct ArchiveBackup {
     pub date: NaiveDate,
     pub backup_name: String,
     pub meta_data: Bytes,
-    pub files: HashMap<u64, FileType>,
-    pub shards_count: usize,
+    /// Maps file_id -> (file_type, estimated_size).
+    pub files: HashMap<u64, (FileType, u64)>,
 }
 
 impl ArchiveBackup {
@@ -282,21 +285,38 @@ impl ArchiveBackup {
         date: NaiveDate,
         backup_name: String,
         meta_data: Bytes,
-        files: HashMap<u64, FileType>,
-        shards_count: usize,
+        files: HashMap<u64, (FileType, u64)>,
     ) -> Self {
         Self {
             date,
             backup_name,
             meta_data,
             files,
-            shards_count,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveCandidateErrorClass {
+    SkipCandidate(&'static str),
+    Fatal,
+}
+
+fn classify_archive_candidate_error(error: &Error) -> ArchiveCandidateErrorClass {
+    match error {
+        Error::RejectReplayRestore => {
+            ArchiveCandidateErrorClass::SkipCandidate("reject_replay_restore")
+        }
+        Error::ShardRangeIntegrityError(_) => {
+            ArchiveCandidateErrorClass::SkipCandidate("shard_range_integrity")
+        }
+        _ => ArchiveCandidateErrorClass::Fatal,
     }
 }
 
 struct ArchiveState {
     current_date: NaiveDate,
+    current_backup_name: String,
     end_date: NaiveDate,
     previous_backup: Option<ArchiveBackup>,
     done: bool,
@@ -330,6 +350,7 @@ impl ArchiveState {
     fn new(current_date: NaiveDate, end_date: NaiveDate) -> Self {
         Self {
             current_date,
+            current_backup_name: String::new(),
             end_date,
             previous_backup: None,
             done: false,
@@ -363,6 +384,7 @@ impl ArchiveState {
             Error::ArchiveError(format!("failed to get first backup meta from {start_date}"))
         })?;
         self.current_date = start_date.max(backup_file.created_at().date_naive());
+        self.current_backup_name = backup_file.name().to_string();
         Ok(())
     }
 
@@ -410,12 +432,13 @@ impl ArchiveState {
             }
         }
         self.current_date = next_backup_date;
+        self.current_backup_name = next_backup.name().to_string();
         Ok(())
     }
 
     fn advance<F>(&mut self, dfs: &dyn Dfs, archive_current_backup: F) -> Result<bool>
     where
-        F: FnOnce(NaiveDate, Option<ArchiveBackup>) -> Result<ArchiveBackup>,
+        F: for<'a> FnOnce(NaiveDate, Option<&'a ArchiveBackup>) -> Result<ArchiveBackup>,
     {
         if !self.should_continue() {
             return Ok(false);
@@ -431,7 +454,42 @@ impl ArchiveState {
             }
         }
 
-        let archive_backup = archive_current_backup(backup_date, self.previous_backup.take())?;
+        let archive_backup = match archive_current_backup(
+            backup_date,
+            self.previous_backup.as_ref(),
+        ) {
+            Ok(archive_backup) => archive_backup,
+            Err(error) => match classify_archive_candidate_error(&error) {
+                ArchiveCandidateErrorClass::SkipCandidate(reason) => {
+                    crate::metrics::NATIVE_BR_ARCHIVE_CANDIDATE_SKIPPED_TOTAL
+                        .with_label_values(&[reason])
+                        .inc();
+                    warn!(
+                        "archive backup candidate rejected during reconstruction; skipping candidate date and trying next backup date";
+                        "reason" => reason,
+                        "error" => %error,
+                        "candidate_backup_date" => %backup_date,
+                        "candidate_backup" => if self.current_backup_name.is_empty() {
+                            "<unknown>"
+                        } else {
+                            self.current_backup_name.as_str()
+                        },
+                        "previous_backup" => self
+                            .previous_backup
+                            .as_ref()
+                            .map_or("<none>", |backup| backup.backup_name.as_str()),
+                        "previous_date" => self
+                            .previous_backup
+                            .as_ref()
+                            .map_or_else(|| "<none>".to_string(), |backup| backup.date.to_string()),
+                        "end_date" => %self.end_date,
+                    );
+                    self.move_to_next_backup(dfs)?;
+                    return Ok(true);
+                }
+                ArchiveCandidateErrorClass::Fatal => return Err(error),
+            },
+        };
         let archive_date = archive_backup.date;
         self.previous_backup = Some(archive_backup);
         if archive_date > self.end_date {
@@ -450,7 +508,7 @@ pub fn archive_cluster_backup(
     dfs: Arc<dyn Dfs>,
     begin_archive_date: NaiveDate,
     end_archive_date: NaiveDate,
-) -> Result<usize> /* latest archived shards count */ {
+) -> Result<()> {
     let cluster_id = pd_client.get_cluster_id()?;
 
     let skip_keyspace_ids = if let Some(skip_keyspace_names) = &config.skip_keyspace_names {
@@ -502,32 +560,25 @@ pub fn archive_cluster_backup(
     );
 
     let path = PathBuf::from(&config.data_dir).join("stores");
-    let archive_current_backup = |backup_date, old| {
-        remove_dir_if_exists(&path).unwrap();
-        archive_backup_files(
-            config.clone(),
-            pd_client.clone(),
-            dfs.clone(),
-            cluster_id,
-            path.clone(),
-            backup_date,
-            skip_keyspace_ids.clone(),
-            old,
-        )
-    };
-    let mut shards_count = 0;
     loop {
-        if !state.advance(dfs.as_ref(), archive_current_backup)? {
+        if !state.advance(dfs.as_ref(), |backup_date, old| {
+            remove_dir_if_exists(&path).unwrap();
+            archive_backup_files(
+                config.clone(),
+                pd_client.clone(),
+                dfs.clone(),
+                cluster_id,
+                path.clone(),
+                backup_date,
+                skip_keyspace_ids.clone(),
+                old,
+            )
+        })? {
             break;
-        }
-        if let Some(backup) = &state.previous_backup {
-            if backup.date <= end_archive_date {
-                shards_count = backup.shards_count;
-            }
         }
     }
     let _ = remove_dir_if_exists(&path);
-    Ok(shards_count)
+    Ok(())
 }
 
 fn remove_dir_if_exists(path: &Path) -> std::io::Result<()> {
@@ -546,7 +597,7 @@ fn archive_backup_files(
     path: PathBuf,
     backup_date: NaiveDate,
     skip_keyspace_ids: Option<HashSet<u32>>,
-    old: Option<ArchiveBackup>,
+    old: Option<&ArchiveBackup>,
 ) -> Result<ArchiveBackup> {
     let runtime = dfs.get_runtime();
     let (backups, _) =
@@ -562,7 +613,7 @@ fn archive_backup_files(
     let (meta_file_data, cluster_backup) =
         get_cluster_backup_file_and_meta(dfs.as_ref(), file_name.clone())
             .map_err(|e| Error::DfsError(e))?;
-    let (files, shards_count) = get_cluster_backup_files(
+    let files = get_cluster_backup_files(
         pd_client.clone(),
         dfs.clone(),
         cluster_id,
@@ -584,7 +635,6 @@ fn archive_backup_files(
         file_name,
         meta_file_data,
         files,
-        shards_count,
     ))
 }
 
@@ -592,8 +642,8 @@ fn write_archive_packages_and_index(
     config: ArchiveConfig,
     pd_client: &Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
-    archive_backup: ArchiveBackup,
-    next_day_files: &HashMap<u64, FileType>,
+    archive_backup: &ArchiveBackup,
+    next_day_files: &HashMap<u64, (FileType, u64)>,
 ) -> Result<()> {
     let deleted = get_sorted_deleted_files(
         &archive_backup.files,
@@ -624,7 +674,8 @@ fn write_archive_packages_and_index(
             config.concurrency,
             dfs.clone(),
             format_date.clone(),
-            archive_backup.meta_data,
+            archive_backup.meta_data.clone(),
+            config.max_throughput,
         );
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_backup.stores.len());
         let mut recv_store_wal_rlog_files =
@@ -668,8 +719,8 @@ fn write_archive_packages_and_index(
 }
 
 fn get_sorted_deleted_files(
-    old: &HashMap<u64, FileType>,
-    new: &HashMap<u64, FileType>,
+    old: &HashMap<u64, (FileType, u64)>,
+    new: &HashMap<u64, (FileType, u64)>,
     file_types_blacklist: &[String],
 ) -> Vec<TableFile> {
     let file_types_blacklist = file_types_blacklist
@@ -678,14 +729,16 @@ fn get_sorted_deleted_files(
         .collect::<Vec<_>>();
     let mut deleted: Vec<_> = old
         .iter()
-        .filter_map(|(&file_id, &ftype)| {
-            (!file_types_blacklist.contains(&ftype) && !new.contains_key(&file_id)).then_some(
-                TableFile {
-                    id: file_id,
-                    ftype,
-                    shard_id: 0,
-                },
-            )
+        .filter_map(|(&file_id, &(ftype, size))| {
+            (!is_derived_file_type(ftype)
+                && !file_types_blacklist.contains(&ftype)
+                && !new.contains_key(&file_id))
+            .then_some(TableFile {
+                id: file_id,
+                ftype,
+                shard_id: 0,
+                size,
+            })
         })
         .collect();
     deleted.sort_by_key(|f| f.id);
@@ -702,10 +755,7 @@ pub(crate) fn get_cluster_backup_files(
     skip_keyspace_ids: Option<HashSet<u32>>,
     path: PathBuf,
     security_conf: SecurityConfig,
-) -> Result<(
-    HashMap<u64, FileType>, // all files
-    usize,                  // shards count
-)> {
+) -> Result<HashMap<u64, (FileType, u64)>> {
     if cluster_backup.cluster_id != cluster_id {
         return Err(Error::ArchiveError(format!(
             "cluster id not match, pd cluster id {}, meta cluster id {}",
@@ -743,7 +793,10 @@ pub(crate) fn get_cluster_backup_files(
         cluster
             .get_all_shard_files(skip_shards, skip_keyspace_ids)
             .into_iter()
-            .map(|f| (f.id, f.ftype)),
+            // Archives trade restore latency for size. Derived files are
+            // rebuilt from retained row and schema data when they are absent.
+            .filter(|file| !is_derived_file_type(file.ftype))
+            .map(|f| (f.id, (f.ftype, f.size))),
     );
     let shards_count = cluster.shards_count();
     drop(cluster);
@@ -754,7 +807,7 @@ pub(crate) fn get_cluster_backup_files(
         all_files.len(),
         start_time.saturating_elapsed()
     );
-    Ok((all_files, shards_count))
+    Ok(all_files)
 }
 
 /// Return full path of daily incremental backups in S3.
@@ -1485,6 +1538,7 @@ struct ArchiveWriter {
     buf: Vec<u8>,
     dfs: Arc<dyn Dfs>,
     date: String,
+    limiter: Option<Arc<ByteLimiter>>,
 }
 
 impl ArchiveWriter {
@@ -1494,6 +1548,7 @@ impl ArchiveWriter {
         dfs: Arc<dyn Dfs>,
         date: String,
         meta_data: Bytes,
+        max_throughput: ReadableSize,
     ) -> Self {
         let package_id: u32 = 0;
         let mut buf = Vec::new();
@@ -1508,6 +1563,8 @@ impl ArchiveWriter {
             buf,
             dfs,
             date,
+            limiter: (max_throughput.0 > 0)
+                .then(|| Arc::new(ByteLimiter::new(max_throughput.0, "archive", 0))),
         }
     }
 
@@ -1549,10 +1606,19 @@ impl ArchiveWriter {
             }
             let dfs = self.dfs.clone();
             let tx = result_tx.clone();
+            let limiter = self.limiter.clone();
             self.dfs.get_runtime().spawn(async move {
+                if let Some(ref limiter) = &limiter {
+                    limiter.consume(f.size).await;
+                }
                 let res = dfs
                     .read_file(f.id, Options::default().with_type(f.ftype))
                     .await;
+                if res.is_err() {
+                    if let Some(ref limiter) = &limiter {
+                        limiter.unconsume(f.size);
+                    }
+                }
                 let _ = tx.send(res.map(|sst_data| (f, sst_data)));
             });
             if msg_count < self.concurrency {
@@ -1565,10 +1631,19 @@ impl ArchiveWriter {
             self.recv_table_file_data(&result_rx)?;
         }
         for f in vec_files {
-            let file_data = self.dfs.get_runtime().block_on(
+            if let Some(ref limiter) = &self.limiter {
+                self.dfs.get_runtime().block_on(limiter.consume(f.size));
+            }
+            let res = self.dfs.get_runtime().block_on(
                 self.dfs
                     .read_file(f.id, Options::default().with_type(f.ftype)),
-            )?;
+            );
+            if res.is_err() {
+                if let Some(ref limiter) = &self.limiter {
+                    limiter.unconsume(f.size);
+                }
+            }
+            let file_data = res?;
             self.append_table_file(f, file_data);
         }
         Ok(())
@@ -1610,6 +1685,9 @@ impl ArchiveWriter {
             return;
         }
         let runtime = self.dfs.get_runtime();
+        if let Some(ref limiter) = self.limiter {
+            runtime.block_on(limiter.consume(self.buf.len() as u64));
+        }
         let key = archive_package_key(self.dfs.get_prefix(), self.date.clone(), self.package_id);
         let data = Bytes::from(self.buf.to_vec());
         runtime
@@ -1907,11 +1985,324 @@ mod tests {
     use std::{fs, io::Read};
 
     use bytes::Bytes;
+    use chrono::{DateTime, NaiveTime, Utc};
+    use kvproto::raft_serverpb::PeerState;
     use protobuf::Message;
     use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
     use test_cloud_server::oss::prepare_dfs;
 
     use super::*;
+    use crate::restore_keyspace::reconstruct_full_range_with_peer_states;
+
+    fn add_backup_listing(dfs: &dyn Dfs, date: NaiveDate, hour: u32) -> String {
+        let datetime = DateTime::<Utc>::from_utc(
+            date.and_time(NaiveTime::from_hms_opt(hour, 0, 0).unwrap()),
+            Utc,
+        );
+        let backup = IncrementalBackupFile::from_datetime(datetime);
+        let key = backup.full_path(&dfs.get_prefix());
+        dfs.get_runtime()
+            .block_on(dfs.put_object(key.clone(), Bytes::new(), key))
+            .unwrap();
+        backup.name().to_string()
+    }
+
+    fn state_backup(date: NaiveDate, name: &str) -> ArchiveBackup {
+        let mut files = HashMap::default();
+        files.insert(1, (FileType::Sst, 1));
+        ArchiveBackup::new(date, name.to_string(), Bytes::new(), files)
+    }
+
+    #[test]
+    fn test_classify_archive_candidate_error() {
+        let cases: [(&str, fn() -> Error, ArchiveCandidateErrorClass); 4] = [
+            (
+                "reject replay restore",
+                || Error::RejectReplayRestore,
+                ArchiveCandidateErrorClass::SkipCandidate("reject_replay_restore"),
+            ),
+            (
+                "shard range integrity error",
+                || Error::ShardRangeIntegrityError("gap".to_string()),
+                ArchiveCandidateErrorClass::SkipCandidate("shard_range_integrity"),
+            ),
+            (
+                "archive error",
+                || Error::ArchiveError("archive failed".to_string()),
+                ArchiveCandidateErrorClass::Fatal,
+            ),
+            (
+                "restore error",
+                || Error::BackupEmptyForKeyspace(1),
+                ArchiveCandidateErrorClass::Fatal,
+            ),
+        ];
+
+        for (name, make_error, expected) in cases {
+            let error = make_error();
+            let message = error.to_string();
+            assert_eq!(classify_archive_candidate_error(&error), expected, "{name}");
+            assert_eq!(error.to_string(), message, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_archive_state_skips_rejected_candidate_and_retains_previous() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_rejected_candidate_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let _same_day_name = add_backup_listing(dfs.as_ref(), date_b, 1);
+        let name_c = add_backup_listing(dfs.as_ref(), date_c, 0);
+        let previous = state_backup(date_a, "A");
+        let mut state = ArchiveState::new(date_b, date_c);
+        state.previous_backup = Some(previous);
+        let skipped_candidate = crate::metrics::NATIVE_BR_ARCHIVE_CANDIDATE_SKIPPED_TOTAL
+            .with_label_values(&["reject_replay_restore"]);
+        let skipped_before = skipped_candidate.get();
+
+        let mut evaluated = Vec::new();
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    evaluated.push((date, old.unwrap().backup_name.clone()));
+                    Err(Error::RejectReplayRestore)
+                })
+                .unwrap()
+        );
+        assert_eq!(evaluated, vec![(date_b, "A".to_string())]);
+        assert!(skipped_candidate.get() > skipped_before);
+        assert_eq!(state.current_date, date_c);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    assert_eq!(date, date_c);
+                    assert_eq!(old.unwrap().backup_name, "A");
+                    Ok(state_backup(date, &name_c))
+                })
+                .unwrap()
+        );
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_c);
+        assert!(state.done);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_skips_consecutive_rejected_candidates() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_consecutive_rejected_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        let date_d = date_c + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        add_backup_listing(dfs.as_ref(), date_c, 0);
+        let name_d = add_backup_listing(dfs.as_ref(), date_d, 0);
+        let mut state = ArchiveState::new(date_b, date_d);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+
+        for expected_date in [date_b, date_c] {
+            assert!(
+                state
+                    .advance(dfs.as_ref(), |date, old| {
+                        assert_eq!(date, expected_date);
+                        assert_eq!(old.unwrap().backup_name, "A");
+                        Err(Error::RejectReplayRestore)
+                    })
+                    .unwrap()
+            );
+        }
+        assert_eq!(state.current_date, date_d);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        state
+            .advance(dfs.as_ref(), |date, old| {
+                assert_eq!(date, date_d);
+                assert_eq!(old.unwrap().backup_name, "A");
+                Ok(state_backup(date, &name_d))
+            })
+            .unwrap();
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_d);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_keeps_other_errors_fatal() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_keeps_other_errors_fatal_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let mut state = ArchiveState::new(date_b, date_b);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+
+        let error = state
+            .advance(dfs.as_ref(), |_date, _old| {
+                Err(Error::ArchiveError("fatal".to_string()))
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::ArchiveError(message) if message == "fatal"));
+        assert_eq!(state.current_date, date_b);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_skips_shard_range_failure_and_retains_previous() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_shard_range_failure_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let name_c = add_backup_listing(dfs.as_ref(), date_c, 0);
+        let mut state = ArchiveState::new(date_b, date_c);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+        let skipped_candidate = crate::metrics::NATIVE_BR_ARCHIVE_CANDIDATE_SKIPPED_TOTAL
+            .with_label_values(&["shard_range_integrity"]);
+        let skipped_before = skipped_candidate.get();
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    assert_eq!(date, date_b);
+                    assert_eq!(old.unwrap().backup_name, "A");
+                    Err(Error::ShardRangeIntegrityError("gap".to_string()))
+                })
+                .unwrap()
+        );
+        assert!(skipped_candidate.get() > skipped_before);
+        assert_eq!(state.current_date, date_c);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        state
+            .advance(dfs.as_ref(), |date, old| {
+                assert_eq!(date, date_c);
+                assert_eq!(old.unwrap().backup_name, "A");
+                Ok(state_backup(date, &name_c))
+            })
+            .unwrap();
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_c);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_skips_all_tombstone_reconstruction_and_retains_previous() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_all_tombstone_reconstruction_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let name_c = add_backup_listing(dfs.as_ref(), date_c, 0);
+        let mut state = ArchiveState::new(date_b, date_c);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+        let mut file_inventory_attempts = 0;
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    assert_eq!(date, date_b);
+                    assert_eq!(old.unwrap().backup_name, "A");
+                    reconstruct_full_range_with_peer_states(&[
+                        PeerState::Tombstone,
+                        PeerState::Tombstone,
+                    ])?;
+                    file_inventory_attempts += 1;
+                    Ok(state_backup(date, "B"))
+                })
+                .unwrap()
+        );
+        assert_eq!(file_inventory_attempts, 0);
+        assert_eq!(state.current_date, date_c);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        state
+            .advance(dfs.as_ref(), |date, old| {
+                assert_eq!(date, date_c);
+                assert_eq!(old.unwrap().backup_name, "A");
+                Ok(state_backup(date, &name_c))
+            })
+            .unwrap();
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_c);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_rejected_first_backup_at_end_terminates() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_rejected_first_backup_at_end_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        add_backup_listing(dfs.as_ref(), date, 0);
+        let mut state = ArchiveState::new(date, date);
+        let mut evaluated = 0;
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |_date, _old| {
+                    evaluated += 1;
+                    Err(Error::RejectReplayRestore)
+                })
+                .unwrap()
+        );
+        assert_eq!(evaluated, 1);
+        assert!(state.done);
+        assert!(
+            !state
+                .advance(dfs.as_ref(), |_date, _old| {
+                    evaluated += 1;
+                    Ok(state_backup(date, "unexpected"))
+                })
+                .unwrap()
+        );
+        assert_eq!(evaluated, 1);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_deleted_files_exclude_derived_types() {
+        let old = HashMap::from_iter([
+            (1, (FileType::Sst, 10)),
+            (2, (FileType::Columnar, 20)),
+            (3, (FileType::VectorIndex, 30)),
+            (4, (FileType::FtsPackedFile, 40)),
+            (5, (FileType::FtsDedicatedFile, 50)),
+        ]);
+
+        let deleted = get_sorted_deleted_files(&old, &HashMap::default(), &[]);
+
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, 1);
+        assert_eq!(deleted[0].ftype, FileType::Sst);
+    }
 
     #[test]
     fn test_archive_writer() {
@@ -1948,7 +2339,14 @@ mod tests {
         assert!(!meta_data.is_empty());
         let backup_date = chrono::Utc::now().date_naive();
         let format_date = archive_format_date(&backup_date);
-        let mut writer = ArchiveWriter::new(1024, 16, dfs.clone(), format_date.clone(), meta_data);
+        let mut writer = ArchiveWriter::new(
+            1024,
+            16,
+            dfs.clone(),
+            format_date.clone(),
+            meta_data,
+            ReadableSize(0),
+        );
 
         let get_snap_epoch = |i: u64| (i + 10) as u32;
         let get_wal_epoch = |i: u64| (i + 11) as u32;
@@ -1976,6 +2374,7 @@ mod tests {
                 id: file_id,
                 ftype: get_file_type(file_id),
                 shard_id: 0,
+                size: 0,
             });
         }
         writer.append_table_files(files).unwrap();
@@ -2081,8 +2480,14 @@ mod tests {
             let meta_data = Bytes::from(cluster_meta.write_to_bytes().unwrap());
             let backup_date = get_date(j);
             let format_date = archive_format_date(&backup_date);
-            let mut writer =
-                ArchiveWriter::new(512, 16, dfs.clone(), format_date.clone(), meta_data);
+            let mut writer = ArchiveWriter::new(
+                512,
+                16,
+                dfs.clone(),
+                format_date.clone(),
+                meta_data,
+                ReadableSize(0),
+            );
 
             for i in 0..num_stores {
                 let store_id = i;
@@ -2105,6 +2510,7 @@ mod tests {
                     id: file_id,
                     ftype: get_file_type(get_file_id(j, i)),
                     shard_id: 0,
+                    size: 0,
                 });
             }
             writer.append_table_files(files).unwrap();
@@ -2161,9 +2567,13 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(wals.len(), 1);
-                    assert_eq!(wals[0].0, get_wal_epoch(store_id));
+                    let (epoch, mut wal_chunks) = wals.into_iter().next().unwrap();
+                    assert_eq!(epoch, get_wal_epoch(store_id));
                     let mut buffer = Vec::new();
-                    let mut local_obj = wals[0].1[0].must_into_local_file_without_meta();
+                    let mut local_obj = wal_chunks
+                        .pop()
+                        .unwrap()
+                        .must_into_local_file_without_meta();
                     local_obj
                         .file(true)
                         .unwrap()

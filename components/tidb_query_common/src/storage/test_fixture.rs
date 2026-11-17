@@ -19,6 +19,7 @@ pub struct FixtureStorage {
     data_view_unsafe: Option<btree_map::Range<'static, Vec<u8>, FixtureValue>>,
     is_backward_scan: bool,
     is_key_only: bool,
+    scanned_bytes: usize,
 }
 
 impl FixtureStorage {
@@ -28,6 +29,7 @@ impl FixtureStorage {
             data_view_unsafe: None,
             is_backward_scan: false,
             is_key_only: false,
+            scanned_bytes: 0,
         }
     }
 }
@@ -49,10 +51,12 @@ impl From<Vec<(Vec<u8>, Vec<u8>)>> for FixtureStorage {
     }
 }
 
+#[maybe_async::async_trait]
 impl super::Storage for FixtureStorage {
     type Statistics = ();
 
-    fn begin_scan(
+    #[maybe_async]
+    async fn begin_scan(
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
@@ -73,7 +77,8 @@ impl super::Storage for FixtureStorage {
         Ok(())
     }
 
-    fn scan_next(&mut self) -> Result<Option<super::OwnedKvPair>> {
+    #[maybe_async]
+    async fn scan_next(&mut self) -> Result<Option<super::OwnedKvPair>> {
         let value = if !self.is_backward_scan {
             // During the call of this function, `data` must be valid and we are only
             // returning data clones to outside, so this access is safe.
@@ -84,32 +89,41 @@ impl super::Storage for FixtureStorage {
         match value {
             None => Ok(None),
             Some((k, Ok(v))) => {
-                if !self.is_key_only {
-                    Ok(Some((k.clone(), v.clone())))
+                let value = if !self.is_key_only {
+                    v.clone()
                 } else {
-                    Ok(Some((k.clone(), Vec::new())))
-                }
+                    Vec::new()
+                };
+                self.scanned_bytes += k.len() + value.len();
+                Ok(Some((k.clone(), value)))
             }
             Some((_k, Err(err_producer))) => Err(err_producer()),
         }
     }
 
-    fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<super::OwnedKvPair>> {
+    #[maybe_async]
+    async fn get(
+        &mut self,
+        is_key_only: bool,
+        range: PointRange,
+    ) -> Result<Option<super::OwnedKvPair>> {
         let r = self.data.get(&range.0);
         match r {
             None => Ok(None),
             Some(Ok(v)) => {
-                if !is_key_only {
-                    Ok(Some((range.0, v.clone())))
-                } else {
-                    Ok(Some((range.0, Vec::new())))
-                }
+                let value = if !is_key_only { v.clone() } else { Vec::new() };
+                self.scanned_bytes += range.0.len() + value.len();
+                Ok(Some((range.0, value)))
             }
             Some(Err(err_producer)) => Err(err_producer()),
         }
     }
 
     fn collect_statistics(&mut self, _dest: &mut Self::Statistics) {}
+
+    fn scanned_bytes(&self) -> usize {
+        self.scanned_bytes
+    }
 
     fn met_uncacheable_data(&self) -> Option<bool> {
         None

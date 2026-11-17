@@ -30,6 +30,8 @@ pub const PROP_KEY_BIGGEST: &[u8] = b"biggest";
 pub const PROP_KEY_MAX_VERSION: &[u8] = b"max_ver";
 pub const PROP_KEY_SNAP_VERSION: &[u8] = b"snap_ver";
 pub const PROP_KEY_ESTIMATED_KV_SIZE: &[u8] = b"estimated_kv_size";
+/// Original physical file ID used as the high half of encrypted pack IVs.
+pub const PROP_KEY_ORIGIN_FID: &[u8] = b"origin_fid";
 
 pub fn new_version_column_info() -> ColumnInfo {
     let mut col_info = ColumnInfo::new();
@@ -201,6 +203,11 @@ impl ColumnarFileBuilder {
             &mut property_buf,
             PROP_KEY_MAX_VERSION,
             &max_version.to_le_bytes(),
+        );
+        add_property(
+            &mut property_buf,
+            PROP_KEY_ORIGIN_FID,
+            &self.file_id.to_le_bytes(),
         );
         if let Some(snap_version) = self.snap_version {
             add_property(
@@ -509,6 +516,10 @@ impl ColumnarTableBuilder {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.handle_builder.row_count == 0
+    }
+
+    pub(crate) fn row_count(&self) -> u32 {
+        self.handle_builder.row_count
     }
 }
 

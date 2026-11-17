@@ -364,11 +364,6 @@ lazy_static! {
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
-    pub static ref GC_TOO_BUSY_COUNTER: IntCounter = register_int_counter!(
-        "tikv_gc_worker_too_busy",
-        "Counter of occurrence of gc_worker being too busy"
-    )
-    .unwrap();
     pub static ref AUTO_GC_STATUS_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
         "tikv_gcworker_autogc_status",
         "State of the auto gc manager",

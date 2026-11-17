@@ -7,6 +7,7 @@ use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
     Snapshot, Statistics,
+    metrics::CommandKind,
     mvcc::SnapshotReader,
     txn::{
         ProcessResult, RESOLVE_LOCK_BATCH_SIZE, Result,
@@ -28,14 +29,23 @@ command! {
             /// Maps lock_ts to commit_ts. See ./resolve_lock.rs for details.
             txn_status: HashMap<TimeStamp, TimeStamp>,
             scan_key: Option<Key>,
+            is_background: bool,
         }
 }
 
 impl CommandExt for ResolveLockReadPhase {
     ctx!();
-    tag!(resolve_lock);
     request_type!(KvResolveLock);
     property!(readonly);
+
+    #[inline]
+    fn tag(&self) -> CommandKind {
+        if self.is_background {
+            CommandKind::resolve_lock_background
+        } else {
+            CommandKind::resolve_lock
+        }
+    }
 
     fn write_bytes(&self) -> usize {
         0
@@ -49,20 +59,25 @@ impl<S: Snapshot + 'static> ReadCommand<S> for ResolveLockReadPhase {
     #[maybe_async]
     async fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult> {
         let tag = self.tag();
-        let (ctx, txn_status) = (self.ctx, self.txn_status);
+        let (ctx, txn_status, is_background) = (self.ctx, self.txn_status, self.is_background);
         let mut reader = SnapshotReader::new_with_ctx(TimeStamp::default(), snapshot, &ctx);
-        let result = reader.scan_locks(
-            self.scan_key.as_ref(),
-            None,
-            |lock| txn_status.contains_key(&lock.ts),
-            RESOLVE_LOCK_BATCH_SIZE,
-        );
+        let result = reader
+            .scan_locks(
+                self.scan_key.as_ref(),
+                None,
+                |lock| txn_status.contains_key(&lock.ts),
+                RESOLVE_LOCK_BATCH_SIZE,
+            )
+            .await;
         statistics.add(&reader.take_statistics());
         let (kv_pairs, has_remain) = result?;
         let mut flatten_pairs = Vec::with_capacity(kv_pairs.len());
         for (key, lock_or_shared) in kv_pairs {
             match lock_or_shared {
-                Either::Left(lock) => flatten_pairs.push((key, lock)),
+                Either::Left(lock) => {
+                    flatten_pairs.push((key, lock));
+                    super::check_command_batch_reschedule(flatten_pairs.len()).await;
+                }
                 Either::Right(mut shared_locks) => {
                     let ts_to_process: Vec<_> = shared_locks
                         .iter_ts()
@@ -76,6 +91,7 @@ impl<S: Snapshot + 'static> ReadCommand<S> for ResolveLockReadPhase {
                             .map_err(crate::storage::txn::Error::from)?
                         {
                             flatten_pairs.push((key.clone(), lock.clone()));
+                            super::check_command_batch_reschedule(flatten_pairs.len()).await;
                         }
                     }
                 }
@@ -100,6 +116,7 @@ impl<S: Snapshot + 'static> ReadCommand<S> for ResolveLockReadPhase {
                 scan_key: next_scan_key,
                 key_locks: flatten_pairs,
                 txn_file_status: Default::default(),
+                is_background,
             };
             Ok(ProcessResult::NextCommand {
                 cmd: Command::ResolveLock(next_cmd),

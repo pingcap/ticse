@@ -85,7 +85,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let (start_ts, ctx, keys) = (self.start_ts, self.ctx, self.keys);
         let mut txn = MvccTxn::new(start_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(start_ts, snapshot, &ctx),
+            SnapshotReader::new_with_ctx_and_scan_mode(
+                start_ts,
+                snapshot,
+                &ctx,
+                context.extra_cf_scan_mode,
+            ),
             context.statistics,
         );
 
@@ -95,7 +100,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let mut updated_shared_lock_info = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
-        for (k, should_not_exist, is_shared_lock) in keys {
+        for (index, (k, should_not_exist, is_shared_lock)) in keys.into_iter().enumerate() {
             if is_shared_lock && k.is_encoded_from(&self.primary) {
                 return Err(Error::from(ErrorInner::Other(box_err!(
                     "shared pessimistic lock must not be used as transaction primary"
@@ -165,6 +170,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 }
                 Err(e) => return Err(Error::from(e)),
             }
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let new_acquired_locks = txn.take_new_locks();
@@ -322,6 +328,7 @@ mod tests {
                 lock_mgr: &lock_mgr,
                 concurrency_manager: ConcurrencyManager::new(TimeStamp::zero()),
                 extra_op: ExtraOp::Noop,
+                extra_cf_scan_mode: Default::default(),
                 statistics: &mut statistics,
                 async_apply_prewrite: false,
                 txn_status_cache: &txn_status_cache,

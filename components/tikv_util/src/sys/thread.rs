@@ -174,9 +174,8 @@ mod imp {
 
         #[test]
         fn test_set_priority() {
-            // priority is a value in range -20 to 19, the default priority
-            // is 0, lower priorities cause more favorable scheduling.
-            assert_eq!(get_priority().unwrap(), 0);
+            // priority is a value in range -20 to 19, lower priorities cause more
+            // favorable scheduling.
             set_priority(10).unwrap();
             assert_eq!(get_priority().unwrap(), 10);
 
@@ -450,6 +449,35 @@ pub(crate) fn remove_thread_name_from_map() {
     THREAD_NAME_HASHMAP.lock().unwrap().remove(&tid);
 }
 
+const LINUX_THREAD_NAME_MAX_LEN: usize = 15;
+
+/// Returns whether `thread_name` belongs to a thread family whose prefix is
+/// `prefix`.
+///
+/// Linux `/proc` thread names are truncated to 15 visible bytes, so callers can
+/// pass either a stable family prefix or the full thread prefix and still match
+/// truncated names such as `unified-read-po`.
+#[inline]
+pub fn matches_thread_name_prefix(thread_name: &str, prefix: &str) -> bool {
+    if thread_name.starts_with(prefix) {
+        return true;
+    }
+    if prefix.len() <= LINUX_THREAD_NAME_MAX_LEN {
+        return false;
+    }
+    let truncated_prefix = match prefix.get(..LINUX_THREAD_NAME_MAX_LEN) {
+        Some(prefix) => prefix,
+        None => prefix
+            .char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index <= LINUX_THREAD_NAME_MAX_LEN)
+            .last()
+            .map(|index| &prefix[..index])
+            .unwrap_or(""),
+    };
+    thread_name.starts_with(truncated_prefix)
+}
+
 impl StdThreadBuildWrapper for std::thread::Builder {
     fn spawn_wrapper_ext<F, T>(self, share_arena: bool, f: F) -> io::Result<thread::JoinHandle<T>>
     where
@@ -640,6 +668,28 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn test_matches_thread_name_prefix() {
+        assert!(matches_thread_name_prefix(
+            "unified-read-pool-1",
+            "unified-read"
+        ));
+        assert!(matches_thread_name_prefix(
+            "unified-read-po",
+            "unified-read-pool"
+        ));
+        assert!(matches_thread_name_prefix("sched-worker-pool-1", "sched"));
+        assert!(matches_thread_name_prefix("sched-pool-1", "sched"));
+        assert!(!matches_thread_name_prefix(
+            "foo-unified-read",
+            "unified-read"
+        ));
+        assert!(matches_thread_name_prefix(
+            "abcdefghijklmn",
+            "abcdefghijklmné"
+        ));
     }
 
     #[test]

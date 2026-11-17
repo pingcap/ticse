@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt,
     fmt::{Debug, Display, Formatter},
     iter::Iterator as StdIterator,
@@ -20,6 +21,24 @@ use thiserror::Error;
 
 use super::blobtable::BlobRef;
 use crate::{GLOBAL_SHARD_END_KEY, dfs};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaOutOfDateInfo {
+    pub schema_ver: i64,
+    pub table_id: i64,
+    pub column_id: i64,
+    pub detail: String,
+}
+
+impl Display for SchemaOutOfDateInfo {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "schema_ver:{} tbl:{} col:{} {}",
+            self.schema_ver, self.table_id, self.column_id, self.detail
+        )
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Row {
@@ -74,6 +93,17 @@ macro_rules! next_version_async {
             $expr.next_version_with_stats($args)
         } else {
             $expr.next_version_with_stats_async($args).await
+        }
+    }};
+}
+
+// Inline async `next_all_version`: the boxed trait method allocates on every
+// step.
+#[macro_export]
+macro_rules! next_all_version_async {
+    ($expr:expr) => {{
+        if !$crate::next_version_async!($expr) {
+            $crate::next_async!($expr);
         }
     }};
 }
@@ -267,17 +297,15 @@ impl ChecksumType {
     }
 }
 
-impl From<u8> for ChecksumType {
-    fn from(v: u8) -> Self {
-        match v {
-            0 => ChecksumType::None,
-            1 => ChecksumType::Crc32c,
-            2 => ChecksumType::Crc32,
-            _ => {
-                error!("unknown checksum type {}", v);
-                debug_assert!(false, "unknown checksum type {}", v);
-                ChecksumType::None
-            }
+impl TryFrom<u8> for ChecksumType {
+    type Error = Error;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(ChecksumType::None),
+            1 => Ok(ChecksumType::Crc32c),
+            2 => Ok(ChecksumType::Crc32),
+            _ => Err(Error::Other(format!("unknown checksum type {value}"))),
         }
     }
 }
@@ -439,6 +467,13 @@ impl Value {
             version,
             blob_ptr: ptr::null(),
         }
+    }
+
+    pub(crate) fn decode_with_separate_value(preamble: &[u8], value: &[u8]) -> Self {
+        let mut decoded = Self::decode(preamble);
+        decoded.len = value.len() as u32;
+        decoded.blob_ptr = value.as_ptr();
+        decoded
     }
 
     pub(crate) fn new_with_meta_version(
@@ -612,6 +647,8 @@ pub enum Error {
     InvalidFileName,
     #[error("Invalid file size")]
     InvalidFileSize,
+    #[error("contents exceed file-format length, count or offset limits")]
+    FormatLimitExceeded,
     #[error("Invalid magic number")]
     InvalidMagicNumber,
     #[error("IO error: {0}")]
@@ -619,11 +656,17 @@ pub enum Error {
     #[error("EOF")]
     Eof,
     #[error("Schema out of date: {0}")]
-    SchemaOutOfDate(String),
+    SchemaOutOfDate(SchemaOutOfDateInfo),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
     NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
+    #[error("Encryption key unavailable: {0}")]
+    EncryptionKeyUnavailable(String),
+    #[error("memory limit exceeded for {0} bytes")]
+    MemoryLimitExceeded(u64),
     #[error("IA manager error: {0}")]
     IaMgr(String),
+    #[error("compaction input streaming error: {0}")]
+    CompactionStreaming(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
     #[error("Corrupted meta pack: {0}")]
@@ -863,8 +906,10 @@ impl OwnedInnerKey {
         }
     }
 
+    /// Borrows the normalized inner key without stripping another keyspace
+    /// prefix.
     pub fn as_ref(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.inner)
+        InnerKey { key: &self.inner }
     }
 
     pub fn into_inner(self) -> bytes::Bytes {

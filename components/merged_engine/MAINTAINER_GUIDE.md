@@ -125,6 +125,8 @@
   still preprocesses committed `restore_shard` entries while native BR
   keyspace restore rejects them in its `PreprocessScene::Restore`.
 - Each region has an `Applier` that uses rfstore logic in replication mode.
+- The replay kvengine always uses the Crossbeam MemTable because it must accept
+  every large entry that an online Crossbeam-enabled source cluster accepted.
 - Apply is skipped when the shard is not loaded (region outside keyspace set).
 - The applier may pause; prepared messages are buffered and replayed later.
 
@@ -132,6 +134,10 @@
 - Some apply flows require interleaving region-level messages (e.g. merges).
 - The router delivers these messages asynchronously.
 - Buffering avoids deadlocks when another region's messages arrive first.
+- Shared rfstore prepared-message types now also carry txn-file
+  `apply_generation`; merged_engine threads that field through unchanged even
+  though its appliers are currently long-lived, which keeps replay/test paths
+  aligned with online rfstore semantics.
 
 ### Persisting Raft state
 - Each region's raft state is updated as entries are processed.

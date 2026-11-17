@@ -46,6 +46,7 @@ pub mod branch_hint;
 pub mod buffer_vec;
 pub mod codec;
 pub mod config;
+pub mod cpu_observe;
 pub mod future;
 #[macro_use]
 pub mod macros;
@@ -53,6 +54,7 @@ pub mod backoff;
 pub mod callback;
 pub mod deadline;
 pub mod errors;
+pub mod fairness;
 pub mod http;
 pub mod keybuilder;
 pub mod logger;
@@ -68,6 +70,7 @@ pub mod rolling_retriever;
 pub mod store;
 pub mod stream;
 pub mod sys;
+pub mod task_reschedule;
 pub mod thread_group;
 pub mod time;
 pub mod timer;
@@ -75,6 +78,31 @@ pub mod topn;
 pub mod worker;
 pub mod worker_pool;
 pub mod yatp_pool;
+
+/// Reaches a cooperative scheduling safe point.
+///
+/// Fair-CPU exhaustion is checked first. If it yields the task, the wall-time
+/// check is skipped so that a timestamp sampled before the await is not reused
+/// after the task resumes. Otherwise both checks share one lazily sampled
+/// monotonic instant.
+#[inline]
+pub async fn cooperative_checkpoint() {
+    let mut now = time::LazyInstant::default();
+    if yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await {
+        return;
+    }
+    task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await;
+}
+
+/// Returns whether the current task can reach cooperative storage safe points.
+///
+/// Callers use this helper to enable their checkpoint cadence and to select an
+/// async operation when its synchronous counterpart cannot reach the required
+/// safe points. Snapshot locality remains a separate concern.
+#[inline]
+pub fn cooperative_safe_points_active() -> bool {
+    task_reschedule::is_reschedule_context_active() || yatp_pool::is_fair_cpu_dispatch_active()
+}
 
 static PANIC_WHEN_UNEXPECTED_KEY_OR_DATA: AtomicBool = AtomicBool::new(false);
 
@@ -165,12 +193,26 @@ task_local! {
     static TASK_CURRENT_REGION: std::cell::Cell<u64>;
 }
 
+#[inline]
+fn tokio_task_context_is_active() -> bool {
+    tokio::runtime::Handle::try_current().is_ok()
+}
+
 pub fn set_current_region(region_id: u64) {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let try_ok = TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_ok();
-        debug_assert!(try_ok);
-    } else {
-        CURRENT_REGION.with(|c| c.set(region_id))
+    if TASK_CURRENT_REGION
+        .try_with(|current| current.set(region_id))
+        .is_ok()
+    {
+        return;
+    }
+
+    let in_async_task = tokio_task_context_is_active();
+    debug_assert!(
+        !in_async_task,
+        "current region task-local is not initialized"
+    );
+    if !in_async_task {
+        CURRENT_REGION.with(|current| current.set(region_id));
     }
 }
 
@@ -192,12 +234,14 @@ where
 }
 
 pub fn get_current_region() -> u64 {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        TASK_CURRENT_REGION
-            .try_with(|c| c.get())
-            .unwrap_or_default()
+    if let Ok(region_id) = TASK_CURRENT_REGION.try_with(|current| current.get()) {
+        return region_id;
+    }
+
+    if tokio_task_context_is_active() {
+        0
     } else {
-        CURRENT_REGION.with(|c| c.get())
+        CURRENT_REGION.with(|current| current.get())
     }
 }
 
@@ -849,6 +893,7 @@ impl Drop for AsyncSafeRuntime {
 mod tests {
     use std::{
         io::Read,
+        process::Command,
         rc::Rc,
         sync::atomic::{AtomicBool, Ordering},
         *,
@@ -857,6 +902,61 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_current_region_task_local_without_tokio_runtime() {
+        const THREAD_REGION_ID: u64 = 11;
+        const TASK_REGION_ID: u64 = 42;
+
+        tokio::runtime::Handle::try_current().unwrap_err();
+        set_current_region_thread_local(THREAD_REGION_ID);
+
+        futures::executor::block_on(init_task_local(async {
+            assert_eq!(get_current_region(), 0);
+            set_current_region(TASK_REGION_ID);
+            assert_eq!(get_current_region(), TASK_REGION_ID);
+        }));
+
+        assert_eq!(get_current_region(), THREAD_REGION_ID);
+        set_current_region_thread_local(0);
+    }
+
+    #[test]
+    fn test_panic_hook_records_task_local_current_region_without_tokio_runtime() {
+        const CHILD_ENV: &str = "TIKV_TEST_TASK_LOCAL_PANIC_CHILD";
+        const DATA_DIR_ENV: &str = "TIKV_TEST_TASK_LOCAL_PANIC_DATA_DIR";
+        const REGION_ID: u64 = 42;
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let data_dir = std::env::var(DATA_DIR_ENV).unwrap();
+            set_panic_hook(false, &data_dir);
+            futures::executor::block_on(init_task_local(async {
+                set_current_region(REGION_ID);
+                panic!("panic with a task-local current region");
+            }));
+            unreachable!("panic hook should terminate the subprocess");
+        }
+
+        let dir = Builder::new()
+            .prefix("test_panic_hook_task_local_region")
+            .tempdir()
+            .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::test_panic_hook_records_task_local_current_region_without_tokio_runtime")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env(DATA_DIR_ENV, dir.path())
+            .env("RUST_TEST_THREADS", "1")
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert_eq!(
+            get_panic_region_count(panic_region_file_path(dir.path(), REGION_ID)),
+            1
+        );
+    }
 
     #[test]
     fn test_panic_hook() {

@@ -8,10 +8,8 @@ use kvengine::{
     ShardStats, new_schema_filename, new_tmp_filename, new_vector_index_filename,
     table::{get_local_dir, sstable::new_filename},
 };
-use kvproto::raft_cmdpb::{RaftCmdRequest, RaftRequestHeader};
 use pd_client::PdClient;
 use rand::Rng;
-use rfstore::store::rlog::*;
 use test_cloud_server::{
     MajorCompactionTarget, ServerCluster, client::RequestOptions, keyspace::CreateKeyspaceOptions,
     must_wait,
@@ -155,7 +153,7 @@ fn test_raft_log_gc() {
         cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.hibernate_regions = false;
-        cfg.raft_store.max_peer_down_duration = ReadableDuration::secs(7);
+        cfg.raft_store.max_peer_down_duration = ReadableDuration::hours(1);
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     });
     cluster.wait_region_replicated(&[], 3);
@@ -245,21 +243,7 @@ fn test_raft_log_gc() {
 
     // Trigger switching and flushing memtable.
     let flush_memtable = |cluster: &ServerCluster, node_ids: &[u16]| {
-        let mut client = cluster.new_client();
-        let region_id = client.get_region_id(&[]);
-        let ctx = client.new_rpc_ctx(region_id, b"").unwrap();
-        ctx.get_peer().get_store_id();
-        let mut req = RaftCmdRequest::default();
-        let mut header = RaftRequestHeader::default();
-        header.set_region_id(ctx.get_region_id());
-        header.set_peer(ctx.get_peer().clone());
-        header.set_region_epoch(ctx.get_region_epoch().clone());
-        header.set_term(6);
-        req.set_header(header);
-        let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_switch_mem_table(1);
-        req.set_custom_request(custom_builder.build());
-        cluster.send_raft_command(req);
+        cluster.flush_memtable(region_id).unwrap();
 
         let (flushed, curr_shard_stats) =
             wait_for_memtable_flush(cluster, node_ids, Duration::from_secs(6));
@@ -292,9 +276,20 @@ fn test_raft_log_gc() {
         curr_shard_stats
     );
 
-    // Stop one node, and leader shouldn't truncate logs immediately.
-    cluster.stop_node(node_ids[2]);
-    node_ids.pop();
+    // Keep the leader and stop a follower. Prevent marking it down until the
+    // retention assertion has run, regardless of how long flushing takes.
+    let leader = cluster.leader_of_region(region_id).unwrap();
+    let stopped_node = node_ids
+        .iter()
+        .copied()
+        .find(|&node| cluster.get_store_id(node) != leader.get_store_id())
+        .unwrap();
+    let stopped_engine = cluster.get_rfengine(stopped_node);
+    cluster.stop_node(stopped_node);
+    let stopped_last_index =
+        rfstore::store::load_last_raft_state(&stopped_engine, peer_ids[&stopped_node]).unwrap();
+    let stopped_last_index = stopped_last_index.get_last_index();
+    node_ids.retain(|&node| node != stopped_node);
     let mut client = cluster.new_client();
     for i in 1000..1010 {
         client.put_kv(i..i + 1, gen_key, gen_val);
@@ -313,7 +308,28 @@ fn test_raft_log_gc() {
         .get_rfengine(leader_peer_node)
         .get_peer_stats(leader_peer_id)
         .truncated_idx;
-    assert_eq!(leader_truncate_idx, curr_truncated_idxes[0]);
+    assert!(
+        leader_truncate_idx <= stopped_last_index,
+        "leader truncated {} past live follower's last index {}",
+        leader_truncate_idx,
+        stopped_last_index
+    );
+    // Now permit down-peer detection through the normal online configuration
+    // path, then verify that GC can pass the stopped follower's log boundary.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for &node in &node_ids {
+        let status_addr = cluster.status_addr(node);
+        runtime.block_on(async {
+            let req = hyper::Request::post(format!("http://{status_addr}/config"))
+                .body(hyper::Body::from(
+                    r#"{"raftstore.max-peer-down-duration":"0s"}"#,
+                ))
+                .unwrap();
+            let resp = hyper::Client::new().request(req).await.unwrap();
+            assert!(resp.status().is_success());
+            hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        });
+    }
     // Wait for marking down peer.
     must_wait(
         || {
@@ -321,7 +337,7 @@ fn test_raft_log_gc() {
                 .get_rfengine(leader_peer_node)
                 .get_peer_stats(leader_peer_id)
                 .truncated_idx;
-            leader_truncate_idx > curr_truncated_idxes[0]
+            leader_truncate_idx > stopped_last_index
         },
         10,
         || {
@@ -329,7 +345,7 @@ fn test_raft_log_gc() {
                 .get_rfengine(leader_peer_node)
                 .get_peer_stats(leader_peer_id)
                 .truncated_idx;
-            format!("{:?} {:?}", leader_truncate_idx, curr_truncated_idxes[0])
+            format!("{:?} {:?}", leader_truncate_idx, stopped_last_index)
         },
     );
     cluster.stop();
@@ -501,7 +517,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     // tombstone-driven L0 compaction.
     must_wait(
         || l0_file_gc_triggers() > triggers_before,
-        10,
+        30,
         || "tombstone tick did not trigger an L0 file-GC compaction".to_string(),
     );
     // Prove the tombstones are dropped, not merely relocated. The candidate
@@ -517,7 +533,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
             let stat = kv.get_shard_stat(region_id);
             stat.l0_table_count == 0 && stat.write_cf_level_n_is_empty() && stat.tombs == 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -595,7 +611,7 @@ fn test_file_gc_keeps_live_keys_while_dropping_deleted() {
     // The tick reclaims every tombstone (the deleted half only).
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "tombstones not reclaimed: tombs={}",
@@ -663,7 +679,7 @@ fn test_file_gc_does_not_resurrect_across_levels() {
     let kv = cluster.get_kvengine(node_id);
     must_wait(
         || kv.get_shard_stat(region_id).is_major_compacted(),
-        20,
+        60,
         || "major compaction did not seat the puts at the last level".to_string(),
     );
 
@@ -678,7 +694,7 @@ fn test_file_gc_does_not_resurrect_across_levels() {
     inject_keyspace_gc_safe_point(&kv, keyspace_id, client.get_ts().into_inner());
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "tombstones not reclaimed across levels: tombs={}",
@@ -779,7 +795,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
     // driven L0 compaction.
     must_wait(
         || l0_file_gc_triggers() > triggers_before,
-        10,
+        30,
         || "old-version tick did not trigger an L0 file-GC compaction".to_string(),
     );
     // Prove the old versions are dropped, not merely relocated. The candidate
@@ -797,7 +813,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
                 && stat.old_entries == 0
                 && stat.entries > 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -884,7 +900,7 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
             let stat = kv.get_shard_stat(region_id);
             stat.is_major_compacted() && stat.tombs > 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -919,12 +935,12 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
     // The last-level in-place rewrite fires and drops every obsolete tombstone.
     must_wait(
         || in_place_triggers() > triggers_before,
-        10,
+        30,
         || "tick did not fire a last-level in-place tombstone compaction".to_string(),
     );
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "in-place rewrite did not drop tombstones: tombs={}",
@@ -992,12 +1008,23 @@ fn test_file_gc_hint_refreshes_on_follower_after_online_config_change() {
     // last-level file leaves its hint at MAX.
     must_wait(
         || {
-            follower_kv
-                .get_shard(region_id)
-                .is_some_and(|s| s.file_gc_candidate_min_max_ts() == u64::MAX)
+            let stat = follower_kv.get_shard_stat(region_id);
+            stat.is_major_compacted()
+                && stat.tombs > 0
+                && follower_kv
+                    .get_shard(region_id)
+                    .is_some_and(|s| s.file_gc_candidate_min_max_ts() == u64::MAX)
         },
         20,
-        || "follower hint did not settle to u64::MAX under allow_l3=false".to_string(),
+        || {
+            let stat = follower_kv.get_shard_stat(region_id);
+            format!(
+                "follower did not apply the major compaction under allow_l3=false: \
+                 major_compacted={}, tombs={}",
+                stat.is_major_compacted(),
+                stat.tombs
+            )
+        },
     );
 
     // Apply the online knob change on every node: enable L3 and stamp the

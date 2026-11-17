@@ -16,11 +16,13 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
+use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY, ToEncryptionState};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
+use schema::schema::StorageClassSpec;
+use serde::{Deserialize, Serialize};
 use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
@@ -59,10 +61,13 @@ use crate::{
             GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader, filter::TableScanCtx,
         },
         fts::{
-            FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
-            FtsDropScoreNullableReader, FtsJoinReader, validate_schema,
+            FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
+            validate_schema,
         },
-        memtable::{CfTable, Hint, SkipList, WriteBatch},
+        memtable::{
+            ARENA_MAX_ENCODED_VALUE_SIZE, CfTable, Hint, MemTableImplementation, SkipList,
+            WriteBatch, skl_ext::SkipListExt,
+        },
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
@@ -78,6 +83,22 @@ const MEM_DATA_FORMAT_V1: u32 = 1;
 /// Mem data format V2:
 /// format_ver,skls_length,skls_data,txn_file_refs_length,txn_file_refs_data
 const MEM_DATA_FORMAT_V2: u32 = 2;
+/// Mem data format V3:
+/// format_ver,cf_count,(cf,skls_length,skls_data)*,txn_file_refs_length,
+/// txn_file_refs_data.
+///
+/// Unlike V1/V2, V3 stores raw entries (including tombstones) for every CF.
+pub const ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION: u32 = 3;
+
+#[derive(Serialize, Deserialize)]
+struct MemTableRowV3 {
+    /// Inner key. The target shard supplies its own API-v2 keyspace prefix.
+    key: Vec<u8>,
+    meta: u8,
+    user_meta: Vec<u8>,
+    version: u64,
+    value: Vec<u8>,
+}
 
 pub struct Item<'a> {
     val: table::Value,
@@ -145,6 +166,59 @@ pub struct AccessPath {
     pub ln: u8,
 }
 
+/// Dataset-selection statistics for timestamp-pruned iterators.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct TsFilterStats {
+    /// Memtables considered for selection.
+    pub candidate_memtables: usize,
+    /// Key-overlapping L0 tables considered for selection.
+    pub candidate_l0s: usize,
+    /// Key-overlapping stable-level tables considered for selection.
+    pub candidate_stables: usize,
+    /// Candidate memtables excluded by their maximum timestamp.
+    pub pruned_memtables_by_max_ts: usize,
+    /// Candidate L0 tables excluded by their maximum timestamp.
+    pub pruned_l0s_by_max_ts: usize,
+    /// Candidate stable-level tables excluded by their maximum timestamp.
+    pub pruned_stables_by_max_ts: usize,
+    /// Candidate memtables selected for iteration.
+    pub surviving_memtables: usize,
+    /// Candidate L0 tables selected for iteration.
+    pub surviving_l0s: usize,
+    /// Candidate stable-level tables selected for iteration.
+    pub surviving_stables: usize,
+}
+
+/// Timestamp-filtered iterators grouped by their I/O behavior.
+///
+/// Memtable and L0 iterators are always synchronous. Keeping them separate
+/// from stable-level iterators allows async consumers to merge all synchronous
+/// sources behind one always-sync child.
+#[derive(Default)]
+struct TsFilteredCfIters {
+    sync_iters: Vec<Box<dyn table::Iterator>>,
+    stable_iters: Vec<Box<dyn table::Iterator>>,
+}
+
+/// Controls whether a timestamp-pruned scan retains a writable memtable that
+/// appears empty while its source iterators are collected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptyWritableMemtablePolicy {
+    /// Exclude an empty writable memtable so later inserts do not enter the
+    /// iterator through that source.
+    Skip,
+    /// Retain the writable memtable because its empty-state metadata may lag a
+    /// concurrently published entry.
+    Include,
+}
+
+impl TsFilteredCfIters {
+    fn into_iters(mut self) -> Vec<Box<dyn table::Iterator>> {
+        self.sync_iters.append(&mut self.stable_iters);
+        self.sync_iters
+    }
+}
+
 #[derive(Clone)]
 pub struct SnapAccess {
     pub core: Arc<SnapAccessCore>,
@@ -167,6 +241,10 @@ impl SnapAccess {
         }
     }
 
+    /// Constructs a snapshot from a prepared change set.
+    ///
+    /// This helper does not perform the key-readiness gate. Callers that will
+    /// access encrypted data should use [`Self::construct_snapshot`] instead.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -210,7 +288,16 @@ impl SnapAccess {
         if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
         }
-        let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
+        let mut admission = memory_limiter.acquire(tables_size as u64);
+        if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
+            if tables_size as u64 <= memory_limiter.capacity() {
+                // Evict cache entries through FIFO before retrying admission;
+                // backing held by active readers remains charged until released.
+                manager.reclaim_memory(*exceeded).await?;
+                admission = memory_limiter.acquire(tables_size as u64);
+            }
+        }
+        let mem_limiter_guard = match admission {
             Ok(guard) => guard,
             Err(exceeded_size) => {
                 warn!("{} memory limit exceeded", tag;
@@ -225,7 +312,13 @@ impl SnapAccess {
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
             ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-        );
+        )
+        .map_err(|_| {
+            Error::EncryptionKeyUnavailable(format!(
+                "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data",
+                tag
+            ))
+        })?;
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -234,7 +327,7 @@ impl SnapAccess {
             shard_ver,
             mem_table_data,
             &ctx.txn_chunk_manager,
-            encryption_key,
+            encryption_key.clone(),
         )
         .await?;
         let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
@@ -255,10 +348,19 @@ impl SnapAccess {
         let format_version = mem_table_data.get_u32_le();
         if format_version == MEM_DATA_FORMAT_V1 {
             let mut mem_tbl = CfTable::new();
-            Self::construct_skip_list(mem_table_data, &mut mem_tbl)?;
+            Self::construct_skip_list(mem_table_data, &mut mem_tbl, WRITE_CF)?;
             Ok(vec![mem_tbl])
         } else if format_version == MEM_DATA_FORMAT_V2 {
             Self::construct_memtables_format_v2(
+                shard_id,
+                shard_ver,
+                mem_table_data,
+                txn_chunk_manager,
+                encryption_key,
+            )
+            .await
+        } else if format_version == ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION {
+            Self::construct_memtables_format_v3(
                 shard_id,
                 shard_ver,
                 mem_table_data,
@@ -274,7 +376,7 @@ impl SnapAccess {
         }
     }
 
-    fn construct_skip_list(skl_data: &[u8], mem_tbl: &mut CfTable) -> Result<()> {
+    fn construct_skip_list(skl_data: &[u8], mem_tbl: &mut CfTable, cf: usize) -> Result<()> {
         let mut wb = WriteBatch::new();
         let rows: Vec<table::Row> = bincode::deserialize(skl_data).map_err(|e| {
             Error::RemoteRead(format!("failed to deserialize mem table data: {}", e))
@@ -289,8 +391,63 @@ impl SnapAccess {
                 &row.value,
             );
         }
-        mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        // A Crossbeam-enabled CSE can send a large in-memory row to a remote
+        // reader. Select the only backend capable of reconstructing it; small
+        // remote memtables retain the default Arena implementation.
+        if mem_tbl.implementation() == MemTableImplementation::Arena
+            && wb
+                .entries
+                .iter()
+                .any(|entry| entry.encoded_val_size() > ARENA_MAX_ENCODED_VALUE_SIZE)
+        {
+            *mem_tbl = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        }
+        mem_tbl.get_cf(cf).put_batch(&mut wb, None, cf);
         Ok(())
+    }
+
+    fn construct_write_batch_v3(skl_data: &[u8]) -> Result<WriteBatch> {
+        let rows: Vec<MemTableRowV3> = bincode::deserialize(skl_data).map_err(|e| {
+            Error::RemoteRead(format!("failed to deserialize V3 mem table data: {}", e))
+        })?;
+        let mut wb = WriteBatch::new();
+        for row in rows {
+            wb.put(
+                InnerKey::from_inner_buf(&row.key),
+                row.meta,
+                &row.user_meta,
+                row.version,
+                &row.value,
+            );
+        }
+        Ok(wb)
+    }
+
+    async fn load_txn_files(
+        shard_id: u64,
+        shard_ver: u64,
+        data: &[u8],
+        txn_chunk_manager: &TxnChunkManager,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<TxnFile>> {
+        let mut refs = TxnFileRefs::default();
+        box_try!(refs.merge_from_bytes(data));
+        if refs.get_txn_file_refs().is_empty() {
+            return Ok(vec![]);
+        }
+        let worker_pool = txn_chunk_manager.worker_pool().clone();
+        let txn_chunk_manager = txn_chunk_manager.clone();
+        worker_pool
+            .spawn_blocking(move || {
+                txn_chunk_manager.load_txn_files_from_refs(
+                    shard_id,
+                    shard_ver,
+                    refs.get_txn_file_refs(),
+                    encryption_key.to_encryption_state(),
+                )
+            })
+            .await
+            .unwrap()
     }
 
     async fn construct_memtables_format_v2(
@@ -306,29 +463,22 @@ impl SnapAccess {
         let mem_size = mem_data.get_u64_le() as usize;
         let skl_data = &mem_data[..mem_size];
         mem_data.advance(mem_size);
-        Self::construct_skip_list(skl_data, &mut mem_tbl)?;
+        Self::construct_skip_list(skl_data, &mut mem_tbl, WRITE_CF)?;
 
         // Txn file refs:
         let msg_len = mem_data.get_u32_le() as usize;
         let msg_data = &mem_data[..msg_len];
         mem_data.advance(msg_len);
 
-        let mut txn_file_refs = TxnFileRefs::default();
-        box_try!(txn_file_refs.merge_from_bytes(msg_data));
-        if !txn_file_refs.get_txn_file_refs().is_empty() {
-            let worker_pool = txn_chunk_manager.worker_pool().clone();
-            let txn_chunk_manager = txn_chunk_manager.clone();
-            let txn_files = worker_pool
-                .spawn_blocking(move || {
-                    txn_chunk_manager.load_txn_files_from_refs(
-                        shard_id,
-                        shard_ver,
-                        txn_file_refs.get_txn_file_refs(),
-                        encryption_key,
-                    )
-                })
-                .await
-                .unwrap()?;
+        let txn_files = Self::load_txn_files(
+            shard_id,
+            shard_ver,
+            msg_data,
+            txn_chunk_manager,
+            encryption_key,
+        )
+        .await?;
+        if !txn_files.is_empty() {
             mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
         }
 
@@ -337,6 +487,101 @@ impl SnapAccess {
             "mem_data: {:?}",
             LogValue::value(mem_data)
         );
+        Ok(vec![mem_tbl])
+    }
+
+    async fn construct_memtables_format_v3(
+        shard_id: u64,
+        shard_ver: u64,
+        mut mem_data: &[u8],
+        txn_chunk_manager: &TxnChunkManager,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<CfTable>> {
+        if mem_data.remaining() < U32_SIZE {
+            return Err(Error::RemoteRead(
+                "truncated V3 mem table CF count".to_string(),
+            ));
+        }
+        let cf_count = mem_data.get_u32_le() as usize;
+        if cf_count != NUM_CFS {
+            return Err(Error::RemoteRead(format!(
+                "unexpected V3 mem table CF count {}, expected {}",
+                cf_count, NUM_CFS
+            )));
+        }
+
+        let mut seen_cfs = [false; NUM_CFS];
+        let mut write_batches: [Option<WriteBatch>; NUM_CFS] = std::array::from_fn(|_| None);
+        for _ in 0..cf_count {
+            if mem_data.remaining() < U32_SIZE + U64_SIZE {
+                return Err(Error::RemoteRead(
+                    "truncated V3 mem table CF header".to_string(),
+                ));
+            }
+            let cf = mem_data.get_u32_le() as usize;
+            if cf >= NUM_CFS || seen_cfs[cf] {
+                return Err(Error::RemoteRead(format!(
+                    "invalid or duplicated V3 mem table CF {}",
+                    cf
+                )));
+            }
+            seen_cfs[cf] = true;
+            let mem_size = mem_data.get_u64_le() as usize;
+            if mem_data.remaining() < mem_size {
+                return Err(Error::RemoteRead(format!(
+                    "truncated V3 mem table CF {} payload",
+                    cf
+                )));
+            }
+            let skl_data = &mem_data[..mem_size];
+            mem_data.advance(mem_size);
+            write_batches[cf] = Some(Self::construct_write_batch_v3(skl_data)?);
+        }
+
+        // The release branch keeps Arena as the default memtable backend, while
+        // V3 capture requires Crossbeam for large values and consistent
+        // full-CF reconstruction.
+        let mut mem_tbl = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        for (cf, batch) in IntoIterator::into_iter(write_batches).enumerate() {
+            let mut batch = batch
+                .ok_or_else(|| Error::RemoteRead(format!("missing V3 mem table CF {}", cf)))?;
+            mem_tbl
+                .get_cf(cf)
+                .put_batch_preserve_tombstones(&mut batch, cf);
+        }
+
+        if mem_data.remaining() < U32_SIZE {
+            return Err(Error::RemoteRead(
+                "truncated V3 txn file refs length".to_string(),
+            ));
+        }
+        let msg_len = mem_data.get_u32_le() as usize;
+        if mem_data.remaining() < msg_len {
+            return Err(Error::RemoteRead(
+                "truncated V3 txn file refs payload".to_string(),
+            ));
+        }
+        let msg_data = &mem_data[..msg_len];
+        mem_data.advance(msg_len);
+
+        let txn_files = Self::load_txn_files(
+            shard_id,
+            shard_ver,
+            msg_data,
+            txn_chunk_manager,
+            encryption_key,
+        )
+        .await?;
+        if !txn_files.is_empty() {
+            mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
+        }
+
+        if !mem_data.is_empty() {
+            return Err(Error::RemoteRead(format!(
+                "unexpected {} trailing bytes in V3 mem table data",
+                mem_data.len()
+            )));
+        }
         Ok(vec![mem_tbl])
     }
 }
@@ -389,6 +634,7 @@ pub struct SnapAccessCore {
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
     encryption_meta_bytes: Option<Bytes>,
+    storage_class_spec: StorageClassSpec,
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
@@ -400,7 +646,10 @@ impl SnapAccessCore {
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
-        let is_sync = data.is_sync();
+        // Blob values are resolved while iterating WRITE_CF, so async (IA) blob
+        // tables require the async read path too.
+        let is_sync = data.is_sync() && data.blob_tbl_map.files.values().all(|t| t.is_sync());
+        let storage_class_spec = shard.get_storage_class_spec();
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -411,8 +660,17 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.get_encryption_key(),
+            // Production callers must enter through `try_new_snap_access`, which
+            // ensures the key is ready before constructing `SnapAccessCore`.
+            encryption_key: shard.try_get_encryption_key().unwrap_or_else(|err| {
+                panic!(
+                    "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
+                    shard.tag(),
+                    err
+                )
+            }),
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
+            storage_class_spec,
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
@@ -452,9 +710,11 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts,
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -481,24 +741,16 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let blob_prefetcher = if self.data.blob_tbl_map.is_empty()
-            || self.data.blob_tbl_map.values().any(|tbl| !tbl.is_sync())
-        {
-            None
-        } else {
-            Some(BlobPrefetcher::new(
-                self.data.blob_tbl_map.clone(),
-                self.blob_table_prefetch_size,
-                self.encryption_key.clone(),
-            ))
-        };
+        let blob_prefetcher = self.new_blob_prefetcher(reversed);
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -527,9 +779,11 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -545,23 +799,38 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
-        let blob_prefetcher = Some(BlobPrefetcher::new(
-            self.data.blob_tbl_map.clone(),
+    /// Returns a prefetcher for blob values of an iterator, or `None` if any
+    /// blob table is async: prefetching reads synchronously and would block on
+    /// remote IO.
+    fn new_blob_prefetcher(&self, reversed: bool) -> Option<BlobPrefetcher> {
+        let blob_tbl_map = &self.data.blob_tbl_map;
+        if blob_tbl_map.files.is_empty() || blob_tbl_map.files.values().any(|tbl| !tbl.is_sync()) {
+            return None;
+        }
+        Some(BlobPrefetcher::new(
+            blob_tbl_map.clone(),
             self.blob_table_prefetch_size,
             self.encryption_key.clone(),
-        ));
+            reversed,
+        ))
+    }
+
+    #[maybe_async::both]
+    pub async fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
+        let blob_prefetcher = self.new_blob_prefetcher(reversed);
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf: WRITE_CF,
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            inner: self.new_delta_write_iterator(since_ts),
+            inner: self.new_delta_write_iterator(since_ts).await,
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
             blob_prefetcher,
@@ -590,7 +859,7 @@ impl SnapAccessCore {
         let blob_table = self
             .data
             .blob_tbl_map
-            .get(&blob_ref.fid)
+            .get_by_ref(&blob_ref)
             .unwrap_or_else(|| {
                 panic!(
                     "[{}] blob table not found {:?}, blob table id: {}",
@@ -672,10 +941,9 @@ impl SnapAccessCore {
                 }
             }
         }
-        for i in 0..self.data.mem_tbls.len() {
-            let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = if i == 0 && cf == 0 {
-                // only use hint for the first mem-table and cf 0.
+        for (index, mem_table) in self.data.mem_tbls.iter().enumerate() {
+            let tbl = mem_table.get_cf(cf);
+            let v = if index == 0 && cf == WRITE_CF && tbl.supports_get_hint() {
                 let mut hint = self.get_hint.lock().unwrap();
                 tbl.get_with_hint(inner_key, version, &mut hint, out_val_owner)
             } else {
@@ -839,48 +1107,156 @@ impl SnapAccessCore {
     #[maybe_async::both]
     pub async fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
         self.check_sync(WRITE_CF).await;
-        let sync_merge_iter: Box<dyn table::Iterator> = {
-            let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
-            for mem_tbl in &self.data.mem_tbls {
-                if mem_tbl.data_max_ts() > since_ts {
-                    iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
+        let mut stats = TsFilterStats::default();
+        let TsFilteredCfIters {
+            sync_iters,
+            stable_iters,
+        } = self.collect_cf_iters_above_ts(
+            WRITE_CF,
+            since_ts,
+            None,
+            true,
+            EmptyWritableMemtablePolicy::Skip,
+            |skl: &SkipListExt, ts| skl.new_delta_write_iterator(ts),
+            &mut stats,
+        );
+
+        let sync_merge_iter: Box<dyn table::Iterator> =
+            Box::new(AsyncMergeIterator::new(sync_iters, false, true));
+        let mut iters = Vec::with_capacity(stable_iters.len() + 1);
+        iters.push(sync_merge_iter);
+        iters.extend(stable_iters);
+        Box::new(AsyncMergeIterator::new(iters, false, false))
+    }
+
+    /// Build a key-bound EXTRA_CF iterator over records whose value version
+    /// may be greater than `threshold`.
+    ///
+    /// `threshold` is an exclusive lower bound in EXTRA_CF value-version space:
+    /// normal records use `commit_ts`; rollback records use `start_ts`.
+    pub fn build_pruned_extra_cf_iter(
+        &self,
+        raw_key: &[u8],
+        threshold: u64,
+        fill_cache: bool,
+        stats: &mut TsFilterStats,
+    ) -> Box<dyn table::Iterator> {
+        self.check_sync(EXTRA_CF);
+
+        let prefix_bound = ExtraCfPrefixBound::new(raw_key);
+        let data_bound = prefix_bound.as_data_bound();
+        let iters = self
+            .collect_cf_iters_above_ts(
+                EXTRA_CF,
+                threshold,
+                Some(&data_bound),
+                fill_cache,
+                EmptyWritableMemtablePolicy::Include,
+                |skl: &SkipListExt, _| skl.new_iterator(false),
+                stats,
+            )
+            .into_iters();
+        table::new_merge_iterator(iters, false)
+    }
+
+    fn collect_cf_iters_above_ts(
+        &self,
+        cf: usize,
+        ts_threshold: u64,
+        key_bound: Option<&DataBound<'_>>,
+        fill_cache: bool,
+        empty_writable_memtable_policy: EmptyWritableMemtablePolicy,
+        make_mem_iter: impl Fn(&SkipListExt, u64) -> Box<dyn table::Iterator>,
+        stats: &mut TsFilterStats,
+    ) -> TsFilteredCfIters {
+        let mut iters = TsFilteredCfIters::default();
+
+        for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
+            let cf_skl = mem_tbl.get_cf(cf);
+            if cf_skl.is_empty()
+                && (i > 0 || empty_writable_memtable_policy == EmptyWritableMemtablePolicy::Skip)
+            {
+                continue;
+            }
+            stats.candidate_memtables += 1;
+            // The writable memtable (index 0) is never pruned: both its size
+            // counters and `data_max_ts` are updated after entries are inserted
+            // into the skiplist, so a concurrent reader could observe stale
+            // metadata. Frozen memtables (index > 0) are immutable and safe to
+            // prune.
+            if i > 0 && cf_skl.data_max_ts() <= ts_threshold {
+                stats.pruned_memtables_by_max_ts += 1;
+                continue;
+            }
+            stats.surviving_memtables += 1;
+            iters.sync_iters.push(make_mem_iter(cf_skl, ts_threshold));
+        }
+
+        for l0 in &self.data.l0_tbls {
+            let Some(tbl) = l0.get_cf(cf) else {
+                continue;
+            };
+            if let Some(bound) = key_bound {
+                let bound =
+                    DataBound::new(bound.lower_bound, bound.upper_bound, bound.upper_inclusive);
+                if !tbl.data_bound().overlap_bound(bound) {
+                    continue;
                 }
             }
-            for l0 in &self.data.l0_tbls {
-                if let Some(tbl) = &l0.get_cf(WRITE_CF) {
-                    if tbl.max_ts > since_ts {
-                        iters.push(tbl.new_iterator(false, true));
-                    }
-                }
+            stats.candidate_l0s += 1;
+            if tbl.max_ts <= ts_threshold {
+                stats.pruned_l0s_by_max_ts += 1;
+                continue;
             }
-            Box::new(AsyncMergeIterator::new(iters, false, true)) as _
-        };
+            stats.surviving_l0s += 1;
+            iters.sync_iters.push(tbl.new_iterator(false, fill_cache));
+        }
 
-        let mut iters = vec![sync_merge_iter];
-
-        let scf = self.data.get_cf(WRITE_CF);
+        let scf = self.data.get_cf(cf);
         for lh in scf.levels.as_slice() {
-            if lh.tables.is_empty() || lh.max_ts <= since_ts {
+            if lh.tables.is_empty() {
                 continue;
             }
-            if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(false, true));
+            let (left, right) = if let Some(bound) = key_bound {
+                bound.get_overlap_data_sets(&lh.tables)
+            } else {
+                (0, lh.tables.len())
+            };
+            if left == right {
                 continue;
             }
-            let tables = lh
-                .tables
-                .iter()
-                .filter(|x| x.max_ts > since_ts)
-                .cloned()
-                .collect::<Vec<_>>();
-            debug_assert!(!tables.is_empty()); // Should not be empty.
-            if !tables.is_empty() {
-                iters.push(Box::new(ConcatIterator::new_with_tables(
-                    tables, false, true,
-                )));
+            if lh.max_ts <= ts_threshold {
+                let overlap_count = right - left;
+                stats.candidate_stables += overlap_count;
+                stats.pruned_stables_by_max_ts += overlap_count;
+                continue;
+            }
+            let mut level_tables = Vec::with_capacity(right.saturating_sub(left));
+            for tbl in &lh.tables[left..right] {
+                stats.candidate_stables += 1;
+                if tbl.max_ts <= ts_threshold {
+                    stats.pruned_stables_by_max_ts += 1;
+                    continue;
+                }
+                stats.surviving_stables += 1;
+                level_tables.push(tbl.clone());
+            }
+            match level_tables.len() {
+                0 => {}
+                1 => iters
+                    .stable_iters
+                    .push(level_tables.pop().unwrap().new_iterator(false, fill_cache)),
+                _ => iters
+                    .stable_iters
+                    .push(Box::new(ConcatIterator::new_with_tables(
+                        level_tables,
+                        false,
+                        fill_cache,
+                    ))),
             }
         }
-        Box::new(AsyncMergeIterator::new(iters, false, false))
+
+        iters
     }
 
     pub fn iter_tables(&self, cf: usize, mut f: impl FnMut(TableRef<'_>)) {
@@ -1016,8 +1392,6 @@ impl SnapAccessCore {
         false
     }
 
-    /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
-    /// get the accurate data sequence of ShardMeta from Shard.
     fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], write_cf_only: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
@@ -1035,13 +1409,25 @@ impl SnapAccessCore {
             properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
             properties.mut_values().push(encryption_meta_bytes.to_vec());
         }
+        if self.storage_class_spec.is_specified() {
+            set_shard_property(
+                STORAGE_CLASS_KEY,
+                &mut properties,
+                self.storage_class_spec.marshal(),
+            );
+        }
 
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.inner_key_off as u32);
+        // NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
+        // get the accurate data sequence of ShardMeta from Shard.
+        //
+        // snap.set_data_sequence(X);
         snap.set_properties(properties);
         let mut count = 0;
         let mut overlapped_count = 0;
+        let mut max_ts = 0;
         let mut l0_ids = HashSet::new();
         let mut range_bounds = Vec::with_capacity(outer_ranges.len());
         for (outer_start, outer_end) in outer_ranges {
@@ -1064,10 +1450,12 @@ impl SnapAccessCore {
                 continue;
             }
             overlapped_count += 1;
+            max_ts = max_ts.max(v.max_ts());
             snap.mut_l0_creates().push(v.to_l0_create());
             l0_ids.insert(v.id());
         }
-        for (k, v) in self.data.blob_tbl_map.iter() {
+        snap.blob_id_map = self.data.blob_tbl_map.id_map.clone();
+        for (k, v) in self.data.blob_tbl_map.files.iter() {
             assert_eq!(k, &v.id());
             count += 1;
             // FIXME: Overlap check
@@ -1091,6 +1479,7 @@ impl SnapAccessCore {
                 count += 1;
                 if overlap_ids.contains(&tbl.id()) {
                     overlapped_count += 1;
+                    max_ts = max_ts.max(tbl.max_ts);
                     snap.mut_table_creates()
                         .push(tbl.to_table_create(cf, lh.level));
                 }
@@ -1114,6 +1503,7 @@ impl SnapAccessCore {
                     continue;
                 }
                 overlapped_count += 1;
+                max_ts = max_ts.max(col_file.get_max_version());
                 snap.mut_columnar_creates()
                     .push(col_file.to_columnar_create(cl.level));
             }
@@ -1136,15 +1526,19 @@ impl SnapAccessCore {
         }
         let vector_indexes_count = vector_indexes.iter().map(|v| v.files.len()).sum::<usize>();
 
-        let fts_tracked_indexes = snap.mut_fts_indexes();
-        for (table_id, index_ids) in self.data.fts_levels.iter_tracked_indexes() {
-            for index_id in index_ids {
+        let mut fts_tracked_indexes = Vec::new();
+        let mut fts_index_metas = Vec::new();
+        for (table_id, index_metas) in self.data.fts_levels.iter_tracked_indexes() {
+            for (index_id, meta) in index_metas {
                 let mut tbl_idx_id = pb::fts::TableIndexId::new();
                 tbl_idx_id.set_table_id(*table_id);
                 tbl_idx_id.set_index_id(*index_id);
                 fts_tracked_indexes.push(tbl_idx_id);
+                fts_index_metas.push(meta.clone());
             }
         }
+        snap.set_fts_indexes(fts_tracked_indexes.into());
+        snap.set_fts_index_metas(fts_index_metas.into());
 
         let fts_l0_files = snap.mut_fts_l0_files();
         for file in self.data.fts_levels.l0() {
@@ -1191,6 +1585,7 @@ impl SnapAccessCore {
         }
         snap.set_fts_pending_l0_ids(self.data.fts_levels.pending_columnar_l0_ids().to_vec());
         snap.set_fts_l0_snap_version(self.data.fts_levels.l0_snap_version.into_inner());
+        snap.set_max_ts(max_ts);
 
         info!(
             "{} convert snap access to change set, total {}, overlapped {}, unconverted_l0s {}, columnar {}, vector {}",
@@ -1228,7 +1623,59 @@ impl SnapAccessCore {
         (key, cs.write_to_bytes().unwrap())
     }
 
-    pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
+    /// Serializes full-shard online snapshot metadata with the exact write
+    /// sequence used by the paired full-CF memtable payload and the source
+    /// shard's Raft term. Unresolved txn-file locks are derived from the same
+    /// captured shard data.
+    pub fn marshal_online_snapshot(&self, term: u64) -> Vec<u8> {
+        let ranges = [(self.clone_start_key(), self.clone_end_key())];
+        let mut cs = self.to_change_set(&ranges, false);
+        let snapshot = cs.mut_snapshot();
+        snapshot.set_base_version(self.base_version);
+        snapshot.set_data_sequence(self.write_sequence);
+        set_shard_property(
+            TERM_KEY,
+            snapshot.mut_properties(),
+            term.to_le_bytes().to_vec(),
+        );
+
+        let deleting_prefixes = self
+            .deleting_prefixes
+            .build_split(ranges[0].0.as_ref(), ranges[0].1.as_ref());
+        if !deleting_prefixes.is_empty() {
+            set_shard_property(
+                DEL_PREFIXES_KEY,
+                snapshot.mut_properties(),
+                deleting_prefixes.marshal(),
+            );
+        }
+
+        let mut lock_txn_file_refs = TxnFileRefs::default();
+        for txn_file in &self.data.lock_txn_files {
+            if let Some(txn_file_ref) = txn_file.to_txn_file_ref(None) {
+                lock_txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+            }
+        }
+        if !lock_txn_file_refs.get_txn_file_refs().is_empty() {
+            set_shard_property(
+                TXN_FILE_REF,
+                snapshot.mut_properties(),
+                lock_txn_file_refs.write_to_bytes().unwrap(),
+            );
+        }
+        cs.write_to_bytes().unwrap()
+    }
+
+    /// Builds remote memtable data and reports whether serialization skipped a
+    /// WRITE_CF version newer than `start_ts`.
+    ///
+    /// Remote cache admission needs this evidence because skipped versions are
+    /// intentionally absent from the serialized memtable data.
+    pub fn build_mem_data(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+    ) -> (Vec<u8>, bool) {
         let data_bounds: Vec<DataBound<'_>> = outer_ranges
             .iter()
             .map(|range| {
@@ -1243,9 +1690,100 @@ impl SnapAccessCore {
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &data_bounds);
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
-        self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
+        let met_newer_ts = self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
+        (mem_data, met_newer_ts)
+    }
+
+    /// Serializes a coherent full-shard, full-CF memtable snapshot for online
+    /// branch capture. All versions and tombstones are preserved.
+    ///
+    /// The writable memtable keeps changing while it is copied, so LOCK_CF is
+    /// copied first. `Engine::write` removes a lock only after inserting the
+    /// WRITE_CF or EXTRA_CF record that resolved it, so a lock that is gone by
+    /// the time LOCK_CF is copied has its record copied later. Copying LOCK_CF
+    /// last could miss both the record and the lock of a concurrent commit.
+    pub fn build_full_mem_data(&self) -> Vec<u8> {
+        let data_bounds = [DataBound::new(
+            self.get_inner_start(),
+            self.get_inner_end(),
+            false,
+        )];
+
+        let mut mem_data = Vec::with_capacity(U32_SIZE * 2);
+        mem_data.put_u32_le(ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION);
+        mem_data.put_u32_le(NUM_CFS as u32);
+        let mut write_txn_file_refs = TxnFileRefs::default();
+        // Each CF section carries its CF id, so the copy order does not change the
+        // format.
+        for cf in [LOCK_CF, WRITE_CF, EXTRA_CF] {
+            let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(cf, &data_bounds);
+            mem_data.put_u32_le(cf as u32);
+            self.build_raw_skl_data(cf, skls, &mut mem_data);
+            if cf == WRITE_CF {
+                write_txn_file_refs = txn_file_refs;
+            } else {
+                debug_assert!(txn_file_refs.get_txn_file_refs().is_empty());
+            }
+            fail::fail_point!("online_snapshot_after_copy_mem_table_cf");
+        }
+        self.build_txn_file_data(write_txn_file_refs, &mut mem_data);
         mem_data
+    }
+
+    /// Returns the cumulative skiplist KV bytes used to approximate the peak
+    /// memory of a full-CF online snapshot capture. Transaction-file contents
+    /// are excluded because the payload serializes only their references.
+    pub fn full_mem_table_kv_size(&self) -> usize {
+        self.data.mem_tbls.iter().fold(0, |size, mem_tbl| {
+            size.saturating_add(mem_tbl.skip_list_size())
+        })
+    }
+
+    fn build_raw_skl_data(&self, cf: usize, skls: Vec<SkipList>, mem_data: &mut Vec<u8>) {
+        let skl_iters = skls.iter().map(|skl| skl.new_iterator(false)).collect();
+        let mut merge_iter = table::new_merge_iterator(skl_iters, false);
+        let mut rows = Vec::new();
+        // LOCK_CF uses the physical SnapVersion assigned by the Raft write
+        // sequence. SnapAccess shares the writable memtable with apply, so a
+        // later write can become visible before its sequence is published.
+        // Exclude those later versions while retaining older versions of the
+        // same key. Managed CF versions are timestamps and are not comparable
+        // with this boundary.
+        let max_version = (cf == LOCK_CF).then(|| self.get_mem_table_snap_version().into_inner());
+
+        let inner_start = self.get_inner_start();
+        let inner_end = self.get_inner_end();
+        merge_iter.seek(inner_start);
+        while merge_iter.valid() && merge_iter.key() < inner_end {
+            let key = merge_iter.key().to_vec();
+            let mut versions = Vec::new();
+            loop {
+                let value = merge_iter.value();
+                if max_version.is_none_or(|max_version| value.version <= max_version) {
+                    versions.push(MemTableRowV3 {
+                        key: key.clone(),
+                        meta: value.meta,
+                        user_meta: value.user_meta().to_vec(),
+                        version: value.version,
+                        value: value.get_value().to_vec(),
+                    });
+                }
+                if !merge_iter.next_version() {
+                    break;
+                }
+            }
+            versions.reverse();
+            rows.extend(versions);
+            merge_iter.next();
+        }
+
+        let mem_size = bincode::serialized_size(&rows)
+            .map_err(|err| Error::Other(err))
+            .unwrap();
+        mem_data.reserve(U64_SIZE + mem_size as usize);
+        mem_data.put_u64_le(mem_size);
+        bincode::serialize_into(mem_data, &rows).unwrap();
     }
 
     fn build_skl_data(
@@ -1254,11 +1792,8 @@ impl SnapAccessCore {
         start_ts: u64,
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
-    ) {
-        let skl_iters = skls
-            .iter()
-            .map(|skl| Box::new(skl.new_iterator(false)) as _)
-            .collect();
+    ) -> bool {
+        let skl_iters = skls.iter().map(|skl| skl.new_iterator(false)).collect();
         let merge_iter = table::new_merge_iterator(skl_iters, false);
 
         let data = self.data.clone();
@@ -1267,9 +1802,11 @@ impl SnapAccessCore {
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
+            cf: WRITE_CF,
             all_versions,
             reversed: false,
             read_ts: start_ts,
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -1319,6 +1856,7 @@ impl SnapAccessCore {
         mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
         mem_data.put_u64_le(mem_size);
         bincode::serialize_into(mem_data, &rows).unwrap();
+        mem_iterator.met_newer_ts()
     }
 
     fn build_txn_file_data(&self, txn_file_refs: TxnFileRefs, mem_data: &mut Vec<u8>) {
@@ -1346,16 +1884,24 @@ impl SnapAccessCore {
                 txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
             }
 
-            let skl = skl_ext.get_skl();
-            if !skl.is_empty() {
-                skls.push(skl);
-            }
+            // Keep empty skiplists too. Skipping them by `is_empty` would read the
+            // Crossbeam length counter, which is `Relaxed`: a capture could see the
+            // writable LOCK_CF emptied by a commit yet a stale empty WRITE_CF, and
+            // drop both the lock and its record. Iterating the skiplist uses
+            // ordered loads, and an empty one costs almost nothing.
+            skls.push(skl_ext.get_skl());
         }
         (skls, txn_file_refs)
     }
 
     pub fn get_all_sst_files(&self) -> Vec<u64> {
         self.data.get_all_sst_files()
+    }
+
+    /// Returns typed immutable file references from the exact state captured by
+    /// this `SnapAccess`.
+    pub fn get_all_files_with_type(&self) -> Vec<(FileType, u64)> {
+        self.data.get_all_files_with_type()
     }
 
     pub fn has_schema_file(&self) -> bool {
@@ -1380,6 +1926,20 @@ impl SnapAccessCore {
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
+    }
+
+    /// Returns whether `key` has a version newer than `version`.
+    ///
+    /// This metadata-only probe deliberately leaves blob references unresolved.
+    /// Callers that only need version existence must not pay the object-store
+    /// IO or failure cost of materializing an invisible blob value.
+    #[maybe_async::both]
+    pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> bool {
+        let inner_key = InnerKey::from_outer_key(key);
+        let mut value_owner = vec![];
+        self.get_newer_val(cf, inner_key, version, &mut value_owner)
+            .await
+            .is_valid()
     }
 
     #[maybe_async::both]
@@ -1555,9 +2115,17 @@ impl SnapAccessCore {
         None
     }
 
-    // Get writes with `commit_ts` LARGER than `txn_file.start_ts()`.
-    // These writes are not seen by clients and should be considered as conflicts.
-    // Ref: `SnapAccessCore::get_newer`.
+    /// Finds writes with `commit_ts` greater than `txn_file.start_ts()`.
+    /// These writes are not seen by clients and should be considered conflicts.
+    /// See [`SnapAccessCore::get_newer`].
+    ///
+    /// # Concurrency
+    ///
+    /// Callers must serialize writes whose keys overlap `txn_file` until this
+    /// scan completes. The delta iterator can skip a writable WRITE_CF memtable
+    /// that is empty when its sources are collected, so an unordered caller
+    /// could otherwise miss a concurrently published write whose size metadata
+    /// has not been updated yet.
     #[maybe_async::both]
     pub async fn get_txn_file_conflict_write(
         &self,
@@ -1574,7 +2142,7 @@ impl SnapAccessCore {
         let mut outer_val_buf = vec![];
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
-                return None;
+                break;
             }
             let write_iter_val = write_iter.value();
             if !write_iter_val.is_deleted()
@@ -1597,6 +2165,77 @@ impl SnapAccessCore {
                 }
             }
             next!(write_iter).await;
+        }
+        self.get_txn_file_extra_cf_conflict_write(txn_file).await
+    }
+
+    #[maybe_async::both]
+    async fn get_txn_file_extra_cf_conflict_write(
+        &self,
+        txn_file: &TxnFile,
+    ) -> Option<(Vec<u8>, UserMeta)> {
+        self.check_sync(EXTRA_CF).await;
+        let mut stats = TsFilterStats::default();
+        let iters = self
+            .collect_cf_iters_above_ts(
+                EXTRA_CF,
+                txn_file.start_ts(),
+                None,
+                true,
+                EmptyWritableMemtablePolicy::Include,
+                |skl: &SkipListExt, _| skl.new_iterator(false),
+                &mut stats,
+            )
+            .into_iters();
+        let mut iter = AsyncMergeIterator::new(iters, false, false);
+        let lower_bound = txn_file
+            .smallest()
+            .max(txn_file.lower_bound())
+            .max(self.data.inner_start());
+        let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
+        iter.seek(lower_bound).await;
+        while iter.valid() {
+            let status_key = iter.key();
+            let value = iter.value();
+            if value.is_deleted() {
+                next!(iter).await;
+                continue;
+            }
+            if status_key.len() < U64_SIZE {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let (raw_key, mut start_ts_suffix) = status_key.split_at(status_key.len() - U64_SIZE);
+            let meta = value.user_meta();
+            if meta.len() != USER_META_SIZE || meta[0] != USER_META_FORMAT_V1 {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let user_meta = UserMeta::from_slice(meta);
+            let encoded_start_ts = start_ts_suffix.get_u64();
+            // This release still reads historical reverse-bit status keys.
+            if user_meta.start_ts != !encoded_start_ts
+                && user_meta.start_ts != encoded_start_ts.reverse_bits()
+            {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let raw_key = InnerKey::from_inner_buf(raw_key);
+            if raw_key >= upper_bound || raw_key > txn_file.biggest() {
+                break;
+            }
+            if raw_key >= lower_bound
+                && user_meta.commit_ts > txn_file.start_ts()
+                && txn_file.contains_key(raw_key)
+            {
+                let mut outer_key = self.data.keyspace_prefix().to_vec();
+                outer_key.extend_from_slice(raw_key.as_ref());
+                return Some((outer_key, user_meta));
+            }
+            next!(iter).await;
         }
         None
     }
@@ -1834,7 +2473,7 @@ impl SnapAccessCore {
         }
 
         let blob_tbls =
-            (!self.data.blob_tbl_map.is_empty()).then(|| self.data.blob_tbl_map.clone());
+            (!self.data.blob_tbl_map.files.is_empty()).then(|| self.data.blob_tbl_map.clone());
         let row_reader = RowMvccReader::new(
             schema.clone(),
             iters,
@@ -1844,6 +2483,65 @@ impl SnapAccessCore {
             read_ts,
         )?;
         Ok(vec![Box::new(row_reader)])
+    }
+
+    fn new_fts_delta_index_schema(
+        &self,
+        table_id: i64,
+        index_id: i64,
+        tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
+    ) -> Result<Option<Schema>> {
+        let Some(schema_file) = self.data.schema_file.as_ref() else {
+            return Ok(None);
+        };
+        let Some(table_schema) = schema_file.get_table(table_id) else {
+            return Ok(None);
+        };
+        let Some(index_def) = table_schema
+            .fulltext_indexes
+            .iter()
+            .find(|index_def| index_def.get_index_id() == index_id)
+        else {
+            return Ok(None);
+        };
+
+        let tracked_index_fields =
+            crate::table::fts::tracked_index_fields_from_layout_or_index_def(
+                tracked_index_layout,
+                index_def,
+            )
+            .map_err(|e| Error::Other(e.into()))?;
+        if tracked_index_fields.is_empty()
+            || tracked_index_fields.len() != tracked_index_layout.index_layout.fields().len()
+        {
+            return Ok(None);
+        }
+
+        let mut seen_col_ids = HashSet::with_capacity(tracked_index_fields.len());
+        let mut columns = Vec::with_capacity(tracked_index_fields.len());
+        for tracked_index_field in tracked_index_fields {
+            let col_id = tracked_index_field.get_col_id();
+            if !seen_col_ids.insert(col_id) {
+                continue;
+            }
+            let Some(col) = table_schema.find_column_by_id(col_id) else {
+                return Ok(None);
+            };
+            columns.push(col.clone());
+        }
+
+        Ok(Some(Schema::new(SchemaBuf::new(
+            table_id,
+            table_schema.handle_column.clone(),
+            table_schema.version_column.clone(),
+            columns,
+            table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
+            table_schema.vector_indexes.clone(),
+            table_schema.fulltext_indexes.clone(),
+            table_schema.get_storage_class_spec().clone(),
+            table_schema.partitions.clone(),
+        ))))
     }
 
     /// Construct a FTS reader for fallback purpose: It will always fulfill the
@@ -1857,10 +2555,25 @@ impl SnapAccessCore {
     fn new_fts_reader_fallback(
         &self,
         query: &clara_fts::Query,
-        schema: Schema,
+        output_schema: Schema,
         read_ts: u64,
     ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
-        let schema_row = FtsBruteForceReader::build_inner_schema(&schema, query)?;
+        let table_schema = self
+            .data
+            .schema_file
+            .as_ref()
+            .and_then(|schema_file| schema_file.get_table(output_schema.table_id))
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing table schema in schema_file for FTS fallback: table_id {}",
+                        output_schema.table_id
+                    )
+                    .into(),
+                )
+            })?;
+        let schema_row =
+            FtsBruteForceReader::build_inner_schema(&output_schema, table_schema, query)?;
         let mut r_row = self.collect_column_row_readers(&schema_row, read_ts)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
@@ -1888,7 +2601,7 @@ impl SnapAccessCore {
         }
         let r_merged = ColumnarMergeReader::new(schema_row.clone(), r_row);
         let r_mvcc = ColumnarMvccReader::new(Box::new(r_merged), &schema_row, read_ts);
-        Ok(FtsBruteForceReader::new(r_mvcc, &schema, query)?)
+        Ok(FtsBruteForceReader::new(r_mvcc, &output_schema, query)?)
     }
 
     fn new_fts_reader_inner(
@@ -1896,6 +2609,7 @@ impl SnapAccessCore {
         runtime: &Handle,
         table_id: i64,
         query: clara_fts::Query,
+        tracked_index_layout: crate::table::fts::TrackedIndexLayout,
         output_schema: Schema,
         read_ts: u64,
         // Optional handle bounds for pruning FTS index search.
@@ -1909,43 +2623,47 @@ impl SnapAccessCore {
         if !self.read_columnar {
             return Ok(None);
         }
-        if !self
-            .data
-            .fts_levels
-            .has_tracked_index(table_id, query.info().get_index_id())
-        {
+        let Some(delta_index_schema) = self.new_fts_delta_index_schema(
+            table_id,
+            query.info().get_index_id(),
+            &tracked_index_layout,
+        )?
+        else {
             return Ok(None);
-        }
-        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.into()))?;
-
+        };
         // FTS reader chain overview (handles are int/common depending on schema):
         //
-        //   A) Indexed hits (Text=NULL, Score=from index)
+        //   A) Indexed hits (source columns=ignored placeholders, Score=from index)
         //      FtsIndexReader -> FtsIndexColumnarReader
         //
-        //   B) Unindexed data (Text=from data, Score=NULL)
+        //   B) Unindexed data (source columns=from data, Score=NULL)
         //      memtables + unconverted row L0s + untracked columnar L0s
         //
         //   (A + B) -> ColumnarMergeReader
         //      -> ColumnarMvccReader
-        //      -> FtsBruteForceCondReader  (fill Score for rows with Score=NULL)
-        //      -> FtsDropScoreNullableReader     (Score becomes NOT NULL)
-        //      -> FtsJoinReader            (fill missing/NULL columns from row iter)
+        //      -> FtsBruteForceCondReader  (filter and consume query source columns)
+        //      -> FtsJoinReader            (load the final projection from row storage)
         //
         // Reader schema flow:
-        //   inner: (NullableText, NullableScore)
+        //   merge/MVCC: (QuerySourceColumn..., NullableScore)
+        //   conditional output: (NonNullableScore) or no data columns
         //   join output: `output_schema`
         //
         // Note: FTS index only covers columnar L0s up to `fts_levels.l0_snap_version`,
         // except `fts_levels.pending_l0_ids` which are explicitly not covered.
         //
-        // (NullableText, NullableScore)
-        let read_row_schema = FtsBruteForceCondReader::build_inner_schema(&output_schema, &query);
+        let read_row_schema = FtsBruteForceCondReader::build_inner_schema(
+            &output_schema,
+            &delta_index_schema,
+            &query,
+        )?;
         let readers = crate::table::fts::build_fts_delta_readers(
             &self.fts_delta_cache,
             &self.tag,
             table_id,
             &query,
+            tracked_index_layout,
+            delta_index_schema,
             read_row_schema.clone(),
             read_ts,
             Arc::clone(&self.data.fts_levels),
@@ -1962,15 +2680,16 @@ impl SnapAccessCore {
         let merged = ColumnarMergeReader::new(read_row_schema.clone(), readers);
         let mvcc = ColumnarMvccReader::new(Box::new(merged), &read_row_schema, read_ts);
 
-        // Do a conditional brute force after MVCC, drop nullable score, then join to
-        // output schema.
+        // Do conditional brute force after MVCC. It consumes query source
+        // columns and returns only handle/version plus an optional non-null
+        // score. Join then loads all projected physical columns from row
+        // storage.
         let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
-        let drop_score_null = FtsDropScoreNullableReader::new(cond)?;
 
         let row_iter =
             runtime.block_on(self.new_table_iterator_async(WRITE_CF, false, false, None));
         let join = FtsJoinReader::new(
-            drop_score_null,
+            cond,
             vec![row_iter],
             output_schema,
             self.data.blob_tbl_map.clone(),
@@ -1980,11 +2699,17 @@ impl SnapAccessCore {
         Ok(Some(Box::new(join)))
     }
 
+    /// Creates an FTS reader after building a fresh execution query against
+    /// this shard snapshot's physical index layout for `table_id`.
+    ///
+    /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
+    /// the resulting [`clara_fts::Query`] and its lazily prepared BM25 state
+    /// are scoped to this reader construction.
     pub fn new_fts_reader(
         &self,
         runtime: &Handle,
         table_id: i64,
-        query: clara_fts::Query,
+        query_info: &tipb::FtsQueryInfo,
         schema: Schema,
         read_ts: u64,
         // Optional handle bounds for pruning FTS index search.
@@ -1995,10 +2720,35 @@ impl SnapAccessCore {
         start_handle: Option<Bytes>,
         end_handle: Option<Bytes>,
     ) -> Result<Box<dyn ColumnarFilterReader>> {
+        let index_id = query_info.get_index_id();
+        let tracked_index_layout = self
+            .data
+            .fts_levels
+            .tracked_index_layout(table_id, index_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "fts query: layout resolution failed: unresolved tracked FTS layout for query: table_id {}, index_id {}",
+                        table_id, index_id
+                    )
+                    .into(),
+                )
+            })?;
+        let query = clara_fts::Query::new_with_index_layout(
+            query_info.clone(),
+            &tracked_index_layout.index_fields,
+            &tracked_index_layout.index_layout,
+        )
+        .map_err(|e| Error::Other(format!("fts query: construction failed: {e}").into()))?;
+        validate_schema(&schema, &query).map_err(|e| {
+            Error::Other(format!("fts query: output schema validation failed: {e}").into())
+        })?;
         if let Some(fts_reader) = self.new_fts_reader_inner(
             runtime,
             table_id,
             query.clone(),
+            tracked_index_layout,
             schema.clone(),
             read_ts,
             start_handle,
@@ -2090,7 +2840,7 @@ impl SnapAccessCore {
                 .map(|r| {
                     VectorDistanceProjector::new(r, schema.clone(), ann_query.clone())
                         .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
-                        .map_err(|e| Error::Other(e.into()))
+                        .map_err(|e| Error::Other(e.to_string().into()))
                 })
                 .collect::<Result<Vec<_>>>()?;
         }
@@ -2150,6 +2900,12 @@ impl SnapAccessCore {
         self.is_sync
     }
 
+    /// Returns whether this snapshot is from an IA/Auto-IA region.
+    #[inline]
+    pub fn from_ia_region(&self) -> bool {
+        self.storage_class_spec.can_be_ia()
+    }
+
     #[inline]
     pub fn is_cf_sync(&self, cf: usize) -> bool {
         cf != WRITE_CF || self.is_sync()
@@ -2198,8 +2954,8 @@ impl SnapAccessCore {
             }
         }
         let mut blob_tables = vec![];
-        for blob_table in self.data.blob_tbl_map.values() {
-            if !blob_table.is_sync() {
+        for blob_table in self.data.blob_tbl_map.files.values() {
+            if !blob_table.is_sync() && blob_table.data_bound().overlap_bound(data_bound) {
                 blob_tables.push(blob_table.clone());
             }
         }
@@ -2325,10 +3081,40 @@ impl SnapAccessCore {
     async fn check_sync_async(&self, _: usize) {}
 }
 
+struct ExtraCfPrefixBound {
+    lower: OwnedInnerKey,
+    upper: OwnedInnerKey,
+}
+
+impl ExtraCfPrefixBound {
+    // This helper accepts the raw user key, not the full EXTRA_CF key.
+    // EXTRA_CF physical keys are encoded as `raw_key + !start_ts`,
+    // so pruning by key prefix needs the timestamp-free raw key to cover
+    // all status records for the same user key.
+    // `OwnedInnerKey::new` normalizes the raw outer key into the table-layer inner
+    // key before comparing it with table data bounds. This relies on TiDB
+    // mem-comparable keys being prefix-free.
+    fn new(raw_key: &[u8]) -> Self {
+        let lower = OwnedInnerKey::new(Bytes::copy_from_slice(raw_key));
+        let mut upper_buf = Vec::with_capacity(raw_key.len() + U64_SIZE);
+        upper_buf.extend_from_slice(raw_key);
+        upper_buf.resize(raw_key.len() + U64_SIZE, 0xFF);
+        let upper = OwnedInnerKey::new(Bytes::from(upper_buf));
+        Self { lower, upper }
+    }
+
+    fn as_data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.lower.as_ref(), self.upper.as_ref(), true)
+    }
+}
+
 pub struct Iterator {
+    cf: usize,
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
+    // If true, the iterator has met a newer version than read_ts during iteration.
+    met_newer_ts: bool,
     pub(crate) key: BytesMut,
     val: table::Value,
     skipped_tombstones: usize,
@@ -2439,7 +3225,7 @@ impl Iterator {
         let blob_table = self
             .data
             .blob_tbl_map
-            .get(&blob_ref.fid)
+            .get_by_ref(&blob_ref)
             .unwrap_or_else(|| {
                 panic!("blob table not found, blob_ref: {:?}", blob_ref);
             });
@@ -2463,14 +3249,16 @@ impl Iterator {
                 break;
             }
             let val = self.inner.value();
-            if val.version > self.read_ts
-                && !self
+            if val.version > self.read_ts {
+                self.met_newer_ts = true;
+                if !self
                     .inner
                     .seek_to_version(self.read_ts, &mut self.iter_stats)
                     .await
-            {
-                next!(self.inner, &mut self.iter_stats).await;
-                continue;
+                {
+                    next!(self.inner, &mut self.iter_stats).await;
+                    continue;
+                }
             }
             if self.inner.value().is_deleted() {
                 self.skipped_tombstones += 1;
@@ -2590,21 +3378,28 @@ impl Iterator {
     ) -> bool {
         // Restrict the iterator range to the snapshot bounds, it's important to
         // ensure the iterator is within the snapshot range.
-        let snapshot_lower_bound = self.data.outer_start.clone();
-        let snapshot_upper_bound = self.data.outer_end.clone();
-        let inner_lower_bound = std::cmp::max(
-            InnerKey::from_outer_key(&snapshot_lower_bound),
-            InnerKey::from_outer_key(&outer_lower_bound_include),
+        // Own the clamped bounds before mutating the iterator, avoiding reference
+        // count contention on the snapshot's shared outer bounds.
+        let range = (
+            OwnedInnerKey::from(std::cmp::max(
+                self.data.inner_start(),
+                InnerKey::from_outer_key(&outer_lower_bound_include),
+            )),
+            OwnedInnerKey::from(std::cmp::min(
+                self.data.inner_end(),
+                InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
+            )),
         );
-        let inner_upper_bound = std::cmp::min(
-            InnerKey::from_outer_end_key(&snapshot_upper_bound),
-            InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
-        );
+        let (inner_lower_bound, inner_upper_bound) = (range.0.as_ref(), range.1.as_ref());
         let mut seeked = false;
-        // reset monotonic range can be optimized to avoid seek.
-        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) {
-            // If inner is not valid, the iterator has reached the end, there is no more
-            // data to return, we can avoid the seek.
+        // reset monotonic range can be optimized to avoid seek, unless the writable
+        // memtable has data in the new range. See `can_reuse_cursor_for_range`.
+        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound)
+            && self.can_reuse_cursor_for_range(inner_lower_bound, inner_upper_bound)
+        {
+            // If inner is not valid, the iterator has reached the end. As the writable
+            // memtable has no data in the new range either, there is no more data to
+            // return, we can avoid the seek.
             if self.inner.valid() {
                 if self.reversed {
                     // If the new inner_upper_bound is greater than the current key, we can
@@ -2642,9 +3437,41 @@ impl Iterator {
             }
             seeked = true;
         }
-        self.range = Some((inner_lower_bound.into(), inner_upper_bound.into()));
+        self.range = Some(range);
         self.parse_item().await;
         seeked
+    }
+
+    /// Returns whether a monotonic `set_range` can keep the current cursor
+    /// instead of seeking.
+    ///
+    /// The snapshot shares its writable memtable with the apply thread, so it
+    /// is the only source that can change after the cursor was positioned. A
+    /// key inserted behind a source cursor, or after the cursor reached EOF, is
+    /// invisible to the reused cursor but visible to a fresh seek.
+    ///
+    /// For example, a scanner validates the locks of a new range before
+    /// positioning WRITE_CF. If a lock in that range is resolved after the
+    /// previous range positioned the cursor, the validation no longer sees the
+    /// lock, while the reused cursor may miss its committed record and return a
+    /// stale version. `Engine::write` inserts WRITE_CF before removing the
+    /// lock, so the committed record is visible to this check, which runs
+    /// after the validation.
+    ///
+    /// If the writable memtable has no key in the new range at this point, the
+    /// reused cursor cannot miss any key that a fresh seek would find.
+    fn can_reuse_cursor_for_range(
+        &self,
+        inner_lower_bound: InnerKey<'_>,
+        inner_upper_bound: InnerKey<'_>,
+    ) -> bool {
+        // Transaction files of the writable memtable are immutable, so only its
+        // skiplist needs to be checked.
+        !self
+            .data
+            .get_writable_mem_table()
+            .get_cf(self.cf)
+            .has_skl_key_in_range(inner_lower_bound, inner_upper_bound)
     }
 
     fn is_reset_monotonic_range(
@@ -2674,6 +3501,14 @@ impl Iterator {
     pub fn take_iter_stats(&mut self) -> IterStats {
         std::mem::take(&mut self.iter_stats)
     }
+
+    pub fn iter_stats(&self) -> IterStats {
+        self.iter_stats
+    }
+
+    pub fn met_newer_ts(&self) -> bool {
+        self.met_newer_ts
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2691,7 +3526,7 @@ pub struct CloudColumnarReaders {
     columns: Arc<Vec<ColumnInfo>>,
     scan_ctx: TableScanCtx,
     ann_query: Option<Arc<tipb::AnnQueryInfo>>,
-    fts_query: Option<clara_fts::Query>,
+    fts_query_info: Option<Arc<tipb::FtsQueryInfo>>,
     ia_ctx: IaCtx,
     start_ts: u64,
     concurrency: usize,
@@ -2731,13 +3566,13 @@ impl CloudColumnarReaders {
             0
         };
 
-        let ann_query = ann_query_info.map(Arc::new);
-        let fts_query = fts_query_info
-            .map(crate::table::fts::wrap_fts_pb)
-            .transpose()
-            .map_err(|e| {
-                crate::Error::Other(format!("wrap_fts_pb failed: {e}").to_string().into())
+        if let Some(info) = fts_query_info.as_ref() {
+            clara_fts::Query::validate_info(info).map_err(|e| {
+                crate::Error::Other(format!("fts query: validation failed: {e}").into())
             })?;
+        }
+        let ann_query = ann_query_info.map(Arc::new);
+        let fts_query_info = fts_query_info.map(Arc::new);
 
         Ok(Self {
             runtime,
@@ -2746,7 +3581,7 @@ impl CloudColumnarReaders {
             columns: Arc::new(columns),
             scan_ctx,
             ann_query,
-            fts_query,
+            fts_query_info,
             ia_ctx,
             start_ts,
             concurrency,
@@ -2764,7 +3599,7 @@ impl CloudColumnarReaders {
         scan_ctx: &TableScanCtx,
         columns: &Arc<Vec<ColumnInfo>>,
         ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
-        fts_query: &Option<clara_fts::Query>,
+        fts_query_info: &Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
         err: &crate::Error,
     ) {
@@ -2806,7 +3641,9 @@ impl CloudColumnarReaders {
                 vec_f32_len,
             )
         });
-        let fts_query_info = fts_query.as_ref().map(|q| FtsQueryInfoRedacted(q.info()));
+        let fts_query_info = fts_query_info
+            .as_ref()
+            .map(|info| FtsQueryInfoRedacted(info));
         error!(
             "CloudColumnarReader::new failed, tag={} table_id={} ranges_len={} start_ts={} scan_ctx={:?} columns_len={} columns={:?} ann_query={:?} fts_query={:?} err={}",
             tag,
@@ -2946,6 +3783,7 @@ impl CloudColumnarReaders {
         let worker_count = std::cmp::min(self.concurrency, table_count);
         let active_workers = Arc::new(AtomicUsize::new(worker_count));
         let ann_query = self.ann_query.clone();
+        let fts_query_info = self.fts_query_info.clone();
         let columns = Arc::clone(&self.columns);
         let start_ts = self.start_ts;
 
@@ -2953,7 +3791,7 @@ impl CloudColumnarReaders {
             let tx_clone = tx.clone();
             let queue_clone = Arc::clone(&queue);
             let ann_query = ann_query.clone();
-            let fts_query = self.fts_query.clone();
+            let fts_query_info = fts_query_info.clone();
             let columns = Arc::clone(&columns);
             let snap_access = self.snap_access.clone();
             let ia_ctx = self.ia_ctx.clone();
@@ -2971,7 +3809,7 @@ impl CloudColumnarReaders {
                     &columns,
                     &scan_ctx,
                     &ann_query,
-                    &fts_query,
+                    &fts_query_info,
                     start_ts,
                     read_limit,
                 );
@@ -2996,7 +3834,7 @@ impl CloudColumnarReaders {
         columns: &Arc<Vec<ColumnInfo>>,
         scan_ctx: &TableScanCtx,
         ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
-        fts_query: &Option<clara_fts::Query>,
+        fts_query_info: &Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
         read_limit: usize,
     ) -> bool {
@@ -3011,7 +3849,7 @@ impl CloudColumnarReaders {
                 columns,
                 scan_ctx,
                 ann_query,
-                fts_query,
+                fts_query_info,
                 start_ts,
             ) {
                 return false;
@@ -3035,7 +3873,7 @@ impl CloudColumnarReaders {
         columns: &Arc<Vec<ColumnInfo>>,
         scan_ctx: &TableScanCtx,
         ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
-        fts_query: &Option<clara_fts::Query>,
+        fts_query_info: &Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
     ) -> bool {
         let mut reader = match CloudColumnarReader::new(
@@ -3047,7 +3885,7 @@ impl CloudColumnarReaders {
             columns,
             scan_ctx,
             ann_query.clone(),
-            fts_query.clone(),
+            fts_query_info.clone(),
             start_ts,
         ) {
             Ok(reader) => reader,
@@ -3058,7 +3896,7 @@ impl CloudColumnarReaders {
                     scan_ctx,
                     columns,
                     ann_query,
-                    fts_query,
+                    fts_query_info,
                     start_ts,
                     &err,
                 );
@@ -3112,7 +3950,7 @@ impl CloudColumnarReaders {
                 &self.columns,
                 &self.scan_ctx,
                 self.ann_query.clone(),
-                self.fts_query.clone(),
+                self.fts_query_info.clone(),
                 self.start_ts,
             ) {
                 Ok(reader) => reader,
@@ -3123,7 +3961,7 @@ impl CloudColumnarReaders {
                         &self.scan_ctx,
                         &self.columns,
                         &self.ann_query,
-                        &self.fts_query,
+                        &self.fts_query_info,
                         self.start_ts,
                         &err,
                     );
@@ -3151,7 +3989,7 @@ impl CloudColumnarReaders {
                     &self.columns,
                     &self.scan_ctx,
                     self.ann_query.clone(),
-                    self.fts_query.clone(),
+                    self.fts_query_info.clone(),
                     self.start_ts,
                 ) {
                     Ok(reader) => reader,
@@ -3162,7 +4000,7 @@ impl CloudColumnarReaders {
                             &self.scan_ctx,
                             &self.columns,
                             &self.ann_query,
-                            &self.fts_query,
+                            &self.fts_query_info,
                             self.start_ts,
                             &err,
                         );
@@ -3251,6 +4089,7 @@ pub struct CloudColumnarReader {
     schema: Schema,
     keyspace_id: u32,
     ia_ctx: IaCtx,
+    prefetched_segments: Vec<crate::ia::manager::PrefetchedSegment>,
     inited: bool,
 
     read_block_cost: f64,
@@ -3267,18 +4106,15 @@ impl CloudColumnarReader {
         columns: &[ColumnInfo],
         scan_ctx: &TableScanCtx,
         ann_query: Option<Arc<tipb::AnnQueryInfo>>,
-        fts_query: Option<clara_fts::Query>,
+        fts_query_info: Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
     ) -> Result<Self> {
-        let reader: Box<dyn ColumnarFilterReader> = if let Some(query) = fts_query {
+        let reader: Box<dyn ColumnarFilterReader> = if let Some(query_info) = fts_query_info {
             let schema = snap_access
                 .new_schema_from_columns(table_id, columns)
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string().into(),
                 ))?;
-            validate_schema(&schema, &query).map_err(|e| {
-                crate::Error::Other(format!("validate_schema failed: {e}").to_string().into())
-            })?;
 
             // Optional bounds for pruning the FTS index search.
             //
@@ -3319,7 +4155,7 @@ impl CloudColumnarReader {
             snap_access.new_fts_reader(
                 &runtime,
                 table_id,
-                query,
+                query_info.as_ref(),
                 schema,
                 start_ts,
                 fts_start_handle,
@@ -3413,6 +4249,7 @@ impl CloudColumnarReader {
             read_block_cost: 0.0,
             serialize_cost: 0.0,
             ia_ctx,
+            prefetched_segments: Vec::new(),
             inited: false,
         };
         // Do not call init here to avoid blocking the dispatch thread.
@@ -3423,7 +4260,7 @@ impl CloudColumnarReader {
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
-            let prefetch = self
+            let (prefetch, prefetched_segments) = self
                 .runtime
                 .block_on(self.reader.prefetch_ia_remote_segments(
                     &self.tag,
@@ -3436,8 +4273,11 @@ impl CloudColumnarReader {
                         format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
                     )
                 })?;
+            self.prefetched_segments = prefetched_segments;
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
-            COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
+            if let Some(prefetch) = prefetch {
+                COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch * 100.0);
+            }
         }
         let rt = self.runtime.clone();
         rt.block_on(self.update_range_handle())?;
@@ -3678,31 +4518,44 @@ mod tests {
 
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig};
+    use cloud_encryption::{
+        EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, MasterKeyConfig,
+        ToEncryptionState,
+    };
     use futures::executor::block_on;
-    use kvenginepb::TableCreate;
+    use kvenginepb::{TableCreate, TxnFileRefs};
     use proptest::prelude::*;
     use protobuf::Message;
-    use schema::schema::StorageClassSpec;
+    use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess,
-        UserMeta, WRITE_CF,
+        ChangeSet, DEL_PREFIXES_KEY, DeletePrefixes, ENCRYPTION_META_KEY, EXTRA_CF,
+        GLOBAL_SHARD_END_KEY, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange, SnapAccess,
+        TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
-        dfs::{self, Dfs, InMemFs},
-        read::MEM_DATA_FORMAT_V2,
-        shard::ShardDataBuilder,
+        dfs::{self, Dfs, FileType, InMemFs},
+        read::{MEM_DATA_FORMAT_V2, ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION},
+        shard::{
+            ShardCf, ShardCfBuilder, ShardDataBuilder, get_shard_property, set_shard_property,
+        },
         table::{
-            self, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
-            TxnFileId,
+            self, ChecksumType, DataBound, InnerKey, NO_COMPRESSION, OP_PUT, OwnedInnerKey,
+            TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+            blobtable::{BlobRef, blobtable::BlobTable, builder::BlobTableBuilder},
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
-            memtable::CfTable,
+            memtable::{CfTable, MemTableImplementation},
             schema_file::{Schema, SchemaBuf},
-            sstable::{BlockCache, test_util::build_test_table_with_kvs},
+            sstable::{
+                BlockCache, L0Builder, L0Table, SsTable,
+                test_util::{
+                    TEST_ID_ALLOC, build_test_table_with_kvs, new_table_builder_for_test,
+                    new_test_cache,
+                },
+            },
             vector_index::VectorIndexes,
         },
         txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
@@ -3710,6 +4563,440 @@ mod tests {
     };
 
     const KEYSPACE_ID: u32 = 42;
+    const TERM: u64 = 11;
+
+    #[test]
+    fn test_reconstruct_large_remote_memtable_with_crossbeam() {
+        let value = vec![b'x'; 16 * 1024 * 1024 + 1];
+        let rows = vec![table::Row {
+            key: b"large".to_vec(),
+            user_meta: UserMeta::new(1, 2),
+            value: value.clone(),
+        }];
+        let data = bincode::serialize(&rows).unwrap();
+        let mut memtable = CfTable::new();
+
+        SnapAccess::construct_skip_list(&data, &mut memtable, WRITE_CF).unwrap();
+
+        assert_eq!(memtable.implementation(), MemTableImplementation::Crossbeam);
+        let mut owner = Vec::new();
+        let stored =
+            memtable
+                .get_cf(WRITE_CF)
+                .get(InnerKey::from_outer_key(b"large"), u64::MAX, &mut owner);
+        assert_eq!(stored.get_value(), value);
+    }
+
+    #[test]
+    fn test_full_mem_data_v3_preserves_all_cfs_and_tombstones() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs,
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+        let outer_start = [keyspace_prefix.as_slice(), b"a"].concat();
+        let outer_end = [keyspace_prefix.as_slice(), b"z"].concat();
+        let range = ShardRange::new(&outer_start, &outer_end);
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            7,
+            range,
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(crate::options::Options::default()),
+            &master_key,
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let delete_prefix = [keyspace_prefix.as_slice(), b"deleted"].concat();
+        let outside_delete_prefix = [keyspace_prefix.as_slice(), b"zz-deleted"].concat();
+        let deleting_prefixes = DeletePrefixes::new_with_keyspace_id(KEYSPACE_ID)
+            .merge_prefix(&delete_prefix)
+            .merge_prefix(&outside_delete_prefix);
+        shard.set_property(DEL_PREFIXES_KEY, &deleting_prefixes.marshal());
+        let sst_max_ts = 50;
+        let mut l0_builder =
+            L0Builder::new(123, 1024, sst_max_ts.into(), ChecksumType::Crc32c, None);
+        let l0_key = [outer_start.as_slice(), b"sst"].concat();
+        l0_builder
+            .add(
+                WRITE_CF,
+                InnerKey::from_outer_key(&l0_key),
+                &table::Value::new_with_meta_version(0, sst_max_ts, 0, b"sst-value"),
+                None,
+            )
+            .unwrap();
+        let (_, l0_data) = l0_builder.finish().unwrap();
+        let l0 = L0Table::new(
+            Arc::new(InMemFile::new(123, l0_data)),
+            BlockCache::None,
+            false,
+            EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mem_tbl = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        let keys = [b"write".as_slice(), b"lock".as_slice(), b"extra".as_slice()];
+        let large_lock_value = vec![b'l'; 16 * 1024 * 1024 + 1];
+
+        let mut write_batch = table::memtable::WriteBatch::new();
+        write_batch.put(
+            InnerKey::from_outer_key(&[outer_start.as_slice(), keys[0]].concat()),
+            0,
+            &UserMeta::new(1, 10).to_array(),
+            10,
+            b"value",
+        );
+        write_batch.put(
+            InnerKey::from_outer_key(&[outer_start.as_slice(), keys[0]].concat()),
+            table::BIT_DELETE,
+            &[],
+            20,
+            &[],
+        );
+        write_batch.put(
+            InnerKey::from_outer_key(&[outer_end.as_slice(), b"out-of-range"].concat()),
+            0,
+            &[],
+            30,
+            b"out-of-range-value",
+        );
+        mem_tbl
+            .get_cf(WRITE_CF)
+            .put_batch_preserve_tombstones(&mut write_batch, WRITE_CF);
+
+        for (cf, key, version, value) in [
+            (LOCK_CF, keys[1], 30, large_lock_value.as_slice()),
+            (EXTRA_CF, keys[2], 40, b"extra-value".as_slice()),
+        ] {
+            let mut batch = table::memtable::WriteBatch::new();
+            batch.put(
+                InnerKey::from_outer_key(&[outer_start.as_slice(), key].concat()),
+                0,
+                &[],
+                version,
+                value,
+            );
+            mem_tbl.get_cf(cf).put_batch(&mut batch, None, cf);
+        }
+
+        let expected_mem_table_kv_size = mem_tbl.skip_list_size();
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![mem_tbl]);
+        builder.set_l0_tbls(vec![l0]);
+        shard.set_data(builder.build());
+        shard.update_write_sequence_on_recover(30);
+        let snap = shard.new_snap_access();
+        assert_eq!(snap.full_mem_table_kv_size(), expected_mem_table_kv_size);
+        let mem_data = snap.build_full_mem_data();
+        let mut online_snapshot = kvenginepb::ChangeSet::default();
+        online_snapshot
+            .merge_from_bytes(&snap.marshal_online_snapshot(TERM))
+            .unwrap();
+        assert_eq!(
+            online_snapshot.get_snapshot().get_data_sequence(),
+            snap.get_write_sequence()
+        );
+        assert_eq!(online_snapshot.get_snapshot().get_max_ts(), sst_max_ts);
+        assert_eq!(
+            get_shard_property(
+                DEL_PREFIXES_KEY,
+                online_snapshot.get_snapshot().get_properties()
+            ),
+            Some(
+                DeletePrefixes::new_with_keyspace_id(KEYSPACE_ID)
+                    .merge_prefix(&delete_prefix)
+                    .marshal()
+            )
+        );
+        assert_eq!(
+            mem_data.as_slice().get_u32_le(),
+            ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION
+        );
+
+        let restored = runtime
+            .block_on(SnapAccess::construct_memtables(
+                shard.id,
+                shard.ver,
+                &mem_data,
+                &txn_chunk_manager,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored[0].implementation(),
+            MemTableImplementation::Crossbeam
+        );
+        for cf in 0..NUM_CFS {
+            assert!(!restored[0].get_cf(cf).is_empty(), "CF {} is empty", cf);
+        }
+
+        let mut write_iter = restored[0].get_cf(WRITE_CF).new_iterator(false);
+        write_iter.rewind();
+        assert!(write_iter.valid());
+        assert_eq!(write_iter.value().version, 20);
+        assert!(write_iter.value().is_deleted());
+        assert!(write_iter.next_version());
+        assert_eq!(write_iter.value().version, 10);
+        assert_eq!(write_iter.value().get_value(), b"value");
+        write_iter.next();
+        assert!(!write_iter.valid(), "out-of-range row was captured");
+
+        for (cf, version, value) in [
+            (LOCK_CF, 30, large_lock_value.as_slice()),
+            (EXTRA_CF, 40, b"extra-value".as_slice()),
+        ] {
+            let mut iter = restored[0].get_cf(cf).new_iterator(false);
+            iter.rewind();
+            assert!(iter.valid());
+            assert_eq!(iter.value().version, version);
+            assert_eq!(iter.value().get_value(), value);
+        }
+    }
+
+    #[test]
+    fn test_full_mem_data_v3_filters_lock_versions_after_captured_sequence() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs,
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+        let outer_start = [keyspace_prefix.as_slice(), b"a"].concat();
+        let outer_end = [keyspace_prefix.as_slice(), b"z"].concat();
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            7,
+            ShardRange::new(&outer_start, &outer_end),
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        shard.set_base_version(1_000);
+        shard.update_write_sequence_on_recover(100);
+
+        let retained_key = [outer_start.as_slice(), b"-retained"].concat();
+        let future_only_key = [outer_start.as_slice(), b"-future-only"].concat();
+        let mem_tbl = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        let mut lock_batch = table::memtable::WriteBatch::new();
+        lock_batch.put(
+            InnerKey::from_outer_key(&retained_key),
+            0,
+            &[],
+            1_090,
+            b"lock-before-capture",
+        );
+        lock_batch.put(
+            InnerKey::from_outer_key(&retained_key),
+            0,
+            &[],
+            1_101,
+            b"lock-after-capture",
+        );
+        lock_batch.put(
+            InnerKey::from_outer_key(&future_only_key),
+            0,
+            &[],
+            1_102,
+            b"future-only-lock",
+        );
+        mem_tbl
+            .get_cf(LOCK_CF)
+            .put_batch(&mut lock_batch, None, LOCK_CF);
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![mem_tbl]);
+        shard.set_data(builder.build());
+        let snap = shard.new_snap_access();
+        assert_eq!(snap.get_mem_table_snap_version().into_inner(), 1_100);
+        let mut online_snapshot = kvenginepb::ChangeSet::default();
+        online_snapshot
+            .merge_from_bytes(&snap.marshal_online_snapshot(TERM))
+            .unwrap();
+        assert_eq!(online_snapshot.get_snapshot().get_base_version(), 1_000);
+
+        let restored = runtime
+            .block_on(SnapAccess::construct_memtables(
+                shard.id,
+                shard.ver,
+                &snap.build_full_mem_data(),
+                &txn_chunk_manager,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(restored.len(), 1);
+
+        let mut value_owner = Vec::new();
+        let retained = restored[0].get_cf(LOCK_CF).get(
+            InnerKey::from_outer_key(&retained_key),
+            u64::MAX,
+            &mut value_owner,
+        );
+        assert!(retained.is_valid());
+        assert_eq!(retained.version, 1_090);
+        assert_eq!(retained.get_value(), b"lock-before-capture");
+
+        value_owner.clear();
+        let future_only = restored[0].get_cf(LOCK_CF).get(
+            InnerKey::from_outer_key(&future_only_key),
+            u64::MAX,
+            &mut value_owner,
+        );
+        assert!(!future_only.is_valid());
+    }
+
+    #[test]
+    fn test_online_snapshot_preserves_unresolved_txn_file_locks() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+        let outer_start = [keyspace_prefix.as_slice(), b"a"].concat();
+        let outer_end = [keyspace_prefix.as_slice(), b"z"].concat();
+        let lock_key = [keyspace_prefix.as_slice(), b"lock-key"].concat();
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            7,
+            ShardRange::new(&outer_start, &outer_end),
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let chunk_id = 77;
+        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        chunk_builder
+            .add_entry(InnerKey::from_outer_key(&lock_key), OP_PUT, b"value")
+            .unwrap();
+        let mut chunk_data = Vec::new();
+        chunk_builder.finish(&mut chunk_data).unwrap();
+        runtime
+            .block_on(dfs.create(
+                chunk_id,
+                chunk_data.into(),
+                dfs::Options::default().with_type(FileType::TxnChunk),
+            ))
+            .unwrap();
+        txn_chunk_manager
+            .prepare(chunk_id, EncryptionState::Disabled)
+            .unwrap();
+        let txn_chunk = txn_chunk_manager.get(chunk_id).unwrap();
+
+        let start_ts = 100;
+        let mut lock = txn_types::Lock::new(
+            txn_types::LockType::Put,
+            lock_key.clone(),
+            start_ts.into(),
+            3000,
+            None,
+            0.into(),
+            0,
+            (start_ts + 1).into(),
+        );
+        lock.is_txn_file = true;
+        let lock_value = lock.to_bytes();
+        let shard_data = shard.get_data();
+        let txn_ctx = TxnCtx::new(
+            Bytes::new(),
+            lock_value.clone().into(),
+            start_ts,
+            shard_data.inner_start(),
+            shard_data.inner_end(),
+        );
+        let txn_file = TxnFile::new(
+            TxnFileId::new(shard.id, shard.ver, start_ts),
+            vec![txn_chunk],
+            txn_ctx,
+        )
+        .unwrap();
+        let mut shard_data_builder = ShardDataBuilder::new(shard_data);
+        shard_data_builder.set_lock_txn_files(vec![txn_file]);
+        shard.set_data(shard_data_builder.build());
+
+        // Loaded TxnFile objects in ShardData are the source of truth. Neither
+        // SnapAccess construction nor file enumeration should parse this
+        // property again.
+        shard.set_property(TXN_FILE_REF, &[0x0a]);
+        let source_snapshot = shard.new_snap_access();
+        assert_eq!(
+            source_snapshot.get_all_files_with_type(),
+            vec![(FileType::TxnChunk, chunk_id)]
+        );
+        let snapshot_data = source_snapshot.marshal_online_snapshot(TERM);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.merge_from_bytes(&snapshot_data).unwrap();
+        assert_eq!(
+            get_shard_property(TERM_KEY, change_set.get_snapshot().get_properties()),
+            Some(TERM.to_le_bytes().to_vec())
+        );
+        let txn_file_ref_data =
+            get_shard_property(TXN_FILE_REF, change_set.get_snapshot().get_properties())
+                .expect("online snapshot must carry unresolved txn-file refs");
+        let mut txn_file_refs = TxnFileRefs::default();
+        txn_file_refs.merge_from_bytes(&txn_file_ref_data).unwrap();
+        assert_eq!(txn_file_refs.get_txn_file_refs().len(), 1);
+        let txn_file_ref = &txn_file_refs.get_txn_file_refs()[0];
+        assert_eq!(txn_file_ref.get_start_ts(), start_ts);
+        assert_eq!(txn_file_ref.get_chunk_ids(), &[chunk_id]);
+        assert_eq!(txn_file_ref.get_lock_val_prefix(), lock_value);
+
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key: MasterKey::new(&[1u8; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        };
+        let restored_snapshot = block_on(SnapAccess::from_change_set(
+            "test-online-snapshot-txn-file-lock",
+            &snap_ctx,
+            change_set,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(restored_snapshot.get_lock_txn_files().len(), 1);
+        let restored_txn_file = &restored_snapshot.get_lock_txn_files()[0];
+        assert_eq!(restored_txn_file.start_ts(), start_ts);
+        assert_eq!(restored_txn_file.chunk_ids(), vec![chunk_id]);
+        assert_eq!(restored_txn_file.get_lock_val_prefix(), lock_value);
+    }
 
     fn build_encryption_meta_for_test(
         runtime: &tokio::runtime::Runtime,
@@ -3739,6 +5026,103 @@ mod tests {
         dk.set_ciphertext(data_key.export());
         meta.mut_data_keys().insert(data_key_id, dk);
         meta
+    }
+
+    #[test]
+    fn test_remote_snapshot_preserves_storage_class_spec() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key: MasterKey::new(&[1u8; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        };
+        let storage_class_specs = [
+            StorageClassSpec::default(),
+            StorageClass::Standard.into(),
+            StorageClass::Ia.into(),
+            StorageClassSpec {
+                default_tier: StorageClass::Unspecified,
+                transit_rules: vec![StorageClassTransitRule {
+                    tier: StorageClass::Ia,
+                    transit_after: std::time::Duration::from_secs(10),
+                }],
+            },
+        ];
+
+        for (shard_id, storage_class_spec) in storage_class_specs.iter().cloned().enumerate() {
+            let shard_id = shard_id as u64 + 1;
+            let mut properties = kvenginepb::Properties {
+                shard_id,
+                ..Default::default()
+            };
+            if storage_class_spec.is_specified() {
+                set_shard_property(
+                    STORAGE_CLASS_KEY,
+                    &mut properties,
+                    storage_class_spec.marshal(),
+                );
+            }
+            let master_key = MasterKey::new(&[1u8; 32]);
+            let shard = Shard::new(
+                1,
+                &properties,
+                1,
+                ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+                0,
+                Arc::new(crate::options::Options::default()),
+                &master_key,
+                Arc::new(EncryptionKeyManager::new()),
+            );
+            let snap_access = shard.new_snap_access();
+            let (_, snapshot_bytes) = snap_access.marshal(
+                &[(Bytes::new(), Bytes::copy_from_slice(GLOBAL_SHARD_END_KEY))],
+                false,
+                false,
+            );
+
+            let mut change_set = kvenginepb::ChangeSet::default();
+            change_set.merge_from_bytes(&snapshot_bytes).unwrap();
+            let serialized_spec = get_shard_property(
+                STORAGE_CLASS_KEY,
+                change_set.get_snapshot().get_properties(),
+            );
+            assert_eq!(serialized_spec.is_some(), storage_class_spec.is_specified());
+            assert_eq!(
+                StorageClassSpec::unmarshal(serialized_spec.as_deref()),
+                storage_class_spec
+            );
+
+            let remote_snap = block_on(SnapAccess::from_change_set(
+                "test", &snap_ctx, change_set, false,
+            ))
+            .unwrap();
+            assert_eq!(remote_snap.storage_class_spec, storage_class_spec);
+            assert_eq!(remote_snap.from_ia_region(), storage_class_spec.can_be_ia());
+        }
     }
 
     #[test]
@@ -3908,6 +5292,347 @@ mod tests {
         assert_eq!(blocks_size, 44548);
     }
 
+    #[test]
+    fn test_marshal_omits_snapshot_versions() {
+        let mut properties = kvenginepb::Properties::new();
+        properties.shard_id = 1;
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let opt = Arc::new(crate::options::Options::default());
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &properties,
+            1,
+            range,
+            0,
+            opt,
+            &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        shard.set_base_version(13);
+        shard
+            .meta_seq
+            .store(57, std::sync::atomic::Ordering::Release);
+        shard
+            .write_sequence
+            .store(89, std::sync::atomic::Ordering::Release);
+
+        let snap_access = shard.new_snap_access();
+        shard
+            .write_sequence
+            .store(144, std::sync::atomic::Ordering::Release);
+
+        let ranges = [(Bytes::new(), Bytes::from_static(GLOBAL_SHARD_END_KEY))];
+        let (_, snapshot_bytes) = snap_access.marshal(&ranges, true, false);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.merge_from_bytes(&snapshot_bytes).unwrap();
+        let snapshot = change_set.get_snapshot();
+
+        assert_eq!(change_set.get_sequence(), 57);
+        assert_eq!(snapshot.get_base_version(), 0);
+        assert_eq!(snapshot.get_data_sequence(), 0);
+    }
+
+    fn new_snap_access_with_sst(sst: SsTable) -> SnapAccess {
+        new_snap_access_with_sst_and_blobs(sst, vec![])
+    }
+
+    fn new_snap_access_with_sst_and_blobs(sst: SsTable, blobs: Vec<BlobTable>) -> SnapAccess {
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            range,
+            0,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+        write_cf_builder.add_table(sst, 1);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        // ShardData requires a writable memtable. Keep it empty so all records
+        // observed by the iterator still come from the SST.
+        builder.set_mem_tbls(vec![CfTable::new()]);
+        builder.set_cfs([
+            write_cf_builder.build(),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ]);
+        builder.set_blob_tbls(
+            blobs
+                .into_iter()
+                .map(|t| (t.id(), t))
+                .collect::<std::collections::HashMap<_, _>>()
+                .into(),
+        );
+        shard.set_data(builder.build());
+
+        shard.new_snap_access()
+    }
+
+    fn new_sst_read_iterator(kvs: &[(&[u8], u64, &[u8])], read_ts: u64) -> super::Iterator {
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        for &(key, version, value) in kvs {
+            let value = table::Value::new_with_meta_version(OP_PUT, version, 0, value);
+            sst_builder
+                .add(InnerKey::from_inner_buf(key), &value, None)
+                .unwrap();
+        }
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
+        let sst = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
+
+        // Every fixture contains both single-version keys in the normal data
+        // section and a multi-version key whose history is in old data.
+        assert!(sst.footer().data_len() > 0);
+        assert!(sst.footer().old_data_len() > 0);
+
+        new_snap_access_with_sst(sst).new_iterator(WRITE_CF, false, false, Some(read_ts), false)
+    }
+
+    #[test]
+    fn test_async_blob_prefetch_selects_only_overlapping_tables() {
+        let sst = build_test_table_with_kvs(&vec![("key00".to_owned(), "value".to_owned())]);
+        let first_id = TEST_ID_ALLOC.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+
+        // Three disjoint async tables and a sync table overlapping the middle.
+        let mut blobs = vec![];
+        for (offset, (begin, end, is_sync)) in [
+            (10, 19, false),
+            (30, 39, false),
+            (50, 59, false),
+            (30, 39, true),
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let id = first_id + offset as u64 + 1;
+            let mut builder = BlobTableBuilder::new(id, NO_COMPRESSION, 0, 0, 1024, None);
+            for i in begin..=end {
+                let key = format!("key{:02}", i);
+                builder
+                    .add_blob(InnerKey::from_inner_buf(key.as_bytes()), 10, b"value", None)
+                    .unwrap();
+            }
+            let data = builder.finish();
+            let file = if is_sync {
+                InMemFile::new(id, data)
+            } else {
+                block_on(InMemFile::new_async(id, data))
+            };
+            blobs.push(BlobTable::new(Arc::new(file)).unwrap());
+        }
+        let snap = new_snap_access_with_sst_and_blobs(sst, blobs);
+
+        // Include the last key, respect exclusive ends, and skip gaps and
+        // ranges outside every blob table.
+        for (start, end, upper_inclusive, offsets) in [
+            ("key00", "key10", false, vec![]),
+            ("key19", "key30", false, vec![1]),
+            ("key20", "key30", false, vec![]),
+            ("key20", "key30", true, vec![2]),
+            ("key39", "key40", false, vec![2]),
+            ("key10", "key60", false, vec![1, 2, 3]),
+            ("key60", "key70", false, vec![]),
+        ] {
+            let bound = DataBound::new(
+                InnerKey::from_inner_buf(start.as_bytes()),
+                InnerKey::from_inner_buf(end.as_bytes()),
+                upper_inclusive,
+            );
+            let (sstables, blob_tables) = snap.get_overlap_async_tables(bound);
+            assert!(sstables.is_empty());
+            let mut ids = blob_tables
+                .iter()
+                .map(|table| table.id())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            let expected = offsets
+                .into_iter()
+                .map(|offset| first_id + offset)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ids, expected,
+                "range {}..{} inclusive {}",
+                start, end, upper_inclusive
+            );
+        }
+    }
+
+    #[test]
+    fn test_delta_iterator_reads_async_blob_tables_asynchronously() {
+        // IA files are async-only: a sync read blocks the caller on remote IO.
+        // `InMemFile::new_async` asserts that only async reads reach it.
+        let sst_id = TEST_ID_ALLOC.fetch_add(2, std::sync::atomic::Ordering::Relaxed) + 1;
+        let blob_id = sst_id + 1;
+        let mut blob_builder = BlobTableBuilder::new(blob_id, NO_COMPRESSION, 0, 0, 1024, None);
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        let mut expected = vec![];
+        for i in 0..20 {
+            let key = format!("key{:03}", i).into_bytes();
+            let value = format!("value{:03}", i).repeat(10).into_bytes();
+            let blob_ref = blob_builder
+                .add_blob(InnerKey::from_inner_buf(&key), 10, &value, None)
+                .unwrap();
+            let mut val = table::Value::new_with_meta_version(OP_PUT, 10, 0, b"");
+            val.set_blob_ref();
+            sst_builder
+                .add(InnerKey::from_inner_buf(&key), &val, Some(blob_ref))
+                .unwrap();
+            expected.push((key, value));
+        }
+        let mut sst_buf = vec![];
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = block_on(InMemFile::new_async(sst_id, sst_buf.into()));
+        let sst = SsTable::new(
+            Arc::new(sst_file),
+            new_test_cache(),
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let blob_file = block_on(InMemFile::new_async(blob_id, blob_builder.finish()));
+        let blob_table = BlobTable::new(Arc::new(blob_file)).unwrap();
+        let snap = new_snap_access_with_sst_and_blobs(sst, vec![blob_table]);
+
+        let got = block_on(async {
+            let mut iter = snap.new_delta_iterator_async(false, 0).await;
+            let mut got = vec![];
+            iter.rewind_async().await;
+            while iter.valid() {
+                got.push((iter.key().to_vec(), iter.val().to_vec()));
+                iter.next_async().await;
+            }
+            got
+        });
+
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn test_has_newer_does_not_resolve_hidden_blob_value() {
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        let key = InnerKey::from_inner_buf(b"blob-key");
+
+        // The latest version references a blob table that is deliberately not
+        // installed in the snapshot. Resolving this value would panic.
+        let mut newer = table::Value::new_with_meta_version(OP_PUT, 30, 0, b"hidden");
+        newer.set_blob_ref();
+        let missing_blob_ref = BlobRef::new(u64::MAX, 0, 1, 1);
+        sst_builder
+            .add(key, &newer, Some(missing_blob_ref))
+            .unwrap();
+
+        let older = table::Value::new_with_meta_version(OP_PUT, 20, 0, b"visible");
+        sst_builder.add(key, &older, None).unwrap();
+
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
+        let sst = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
+        assert!(sst.footer().old_data_len() > 0);
+
+        let snap = new_snap_access_with_sst(sst);
+        let visible = snap.get(WRITE_CF, b"blob-key", 20);
+        assert_eq!(visible.version, 20);
+        assert_eq!(visible.get_value(), b"visible");
+
+        assert!(snap.has_newer(WRITE_CF, b"blob-key", 20));
+        assert!(!snap.has_newer(WRITE_CF, b"blob-key", 30));
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_stays_false_without_newer_versions() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 10, b"v10"),
+                (b"key2", 20, b"v20"),
+                (b"key2", 10, b"v10"),
+                (b"key3", 15, b"v15"),
+            ],
+            20,
+        );
+
+        assert!(!iter.met_newer_ts());
+        iter.rewind();
+        assert_eq!(iter.key(), b"key1");
+        assert_eq!(iter.version(), 10);
+        assert!(!iter.met_newer_ts());
+
+        iter.next();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(!iter.met_newer_ts());
+
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 15);
+        assert!(!iter.met_newer_ts());
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_tracks_newer_version_with_visible_history() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 10, b"v10"),
+                (b"key2", 30, b"v30"),
+                (b"key2", 20, b"v20"),
+                (b"key2", 10, b"v10"),
+                (b"key3", 20, b"v20"),
+            ],
+            20,
+        );
+
+        iter.rewind();
+        assert_eq!(iter.key(), b"key1");
+        assert_eq!(iter.version(), 10);
+        assert!(!iter.met_newer_ts());
+
+        // The latest key2 version is in the normal data section. Selecting its
+        // visible version crosses into the SST old-data section.
+        iter.next();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+
+        // The observation is iterator-wide and remains set after later reads.
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_tracks_skipped_newer_only_key() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 30, b"v30"),
+                (b"key2", 20, b"v20"),
+                (b"key3", 40, b"v40"),
+                (b"key3", 10, b"v10"),
+            ],
+            20,
+        );
+
+        // key1 has no visible version, so rewind skips it but records that a
+        // version newer than read_ts was observed.
+        iter.rewind();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+
+        // The observation is iterator-wide and remains set after later reads.
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 10);
+        assert!(iter.met_newer_ts());
+    }
+
     const MAX_I: usize = 100;
 
     fn mem_table_op_strategy() -> impl Strategy<Value = MemTableOp> {
@@ -4019,7 +5744,7 @@ mod tests {
                 shard.set_data(builder.build());
                 let snap_access = shard.new_snap_access();
 
-                snap_access.build_mem_data(&outer_ranges, u64::MAX)
+                snap_access.build_mem_data(&outer_ranges, u64::MAX).0
             };
             let format_ver = mem_bin.as_slice().get_u32_le();
             prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V2);
@@ -4181,15 +5906,17 @@ mod tests {
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);
-                            builder.add_entry(
-                                InnerKey::from_outer_key(&kb.i_to_key(i)),
-                                OP_PUT,
-                                val.as_bytes(),
-                            );
+                            builder
+                                .add_entry(
+                                    InnerKey::from_outer_key(&kb.i_to_key(i)),
+                                    OP_PUT,
+                                    val.as_bytes(),
+                                )
+                                .unwrap();
                             ref_store.put(key, commit_ts, val.clone());
                         }
                         let mut chunk_data = vec![];
-                        builder.finish(&mut chunk_data);
+                        builder.finish(&mut chunk_data).unwrap();
 
                         let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
                         block_on(dfs.create(next_txn_chunk_id, chunk_data.clone().into(), opts))
@@ -4197,8 +5924,9 @@ mod tests {
 
                         let chunk_file =
                             Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
+                        let encryption_state = enc_key.to_encryption_state();
                         let txn_chunk =
-                            TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap();
+                            TxnChunk::new(chunk_file, BlockCache::None, encryption_state).unwrap();
                         txn_chunks.push(txn_chunk);
                     }
 
@@ -4223,6 +5951,49 @@ mod tests {
             }
         }
         (mem_tbls, ref_store)
+    }
+
+    #[test]
+    fn test_build_mem_data_reports_filtered_newer_write() {
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let (mem_tbls, _) = make_mem_tables(
+            vec![MemTableOp::WriteBatch(vec![0], false, 0)],
+            &kb,
+            dfs,
+            None,
+        );
+
+        let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        let range = ShardRange::new(&outer_start, &outer_end);
+        let props = kvenginepb::Properties {
+            shard_id: 1,
+            ..Default::default()
+        };
+        let shard = Shard::new(
+            1,
+            &props,
+            1,
+            range,
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        shard.set_data(builder.build());
+        let snap = shard.new_snap_access();
+        let ranges = [(
+            Bytes::from(kb.i_to_outer_key(0)),
+            Bytes::from(kb.i_to_outer_key(1)),
+        )];
+
+        let (_, met_newer_ts) = snap.build_mem_data(&ranges, 50);
+        assert!(met_newer_ts);
+
+        let (_, met_newer_ts) = snap.build_mem_data(&ranges, 100);
+        assert!(!met_newer_ts);
     }
 
     fn verify_mem_tables(

@@ -9,3 +9,40 @@ To add or update panels on the dashboard, make your changes in
 `tikv_details.dashboard.py` and then run `./scripts/gen-tikv-details-dashboard`.
 
 Please avoid manually modifying `tikv_details.json`.
+
+## Keyspace scheduler panels
+
+The **Scheduler Keyspace Metrics** row in TiKV Details uses
+`name="sched-yatp-pool"` and preserves instance and keyspace attribution.
+Enable it with:
+
+```toml
+[storage]
+use-separated-scheduler-pool = true
+scheduler-use-tokio = false
+scheduler-enable-yatp-keyspace-metrics = true
+```
+
+This startup-only metrics switch is independent of scheduler fairness. Poll
+CPU/wall usage, dispatch queue wait and completed-task active wall time are
+available for ordinary YATP too; fair-queue metrics require
+`storage.scheduler-keyspace-fairness.enabled=true`.
+
+Dispatch wait measures queue enqueue to worker dispatch, including the first
+dispatch, wakeups and cooperative requeues. It excludes time suspended on I/O
+or latches and does not count immediate repolls as new dispatches. Panels prefer
+this metric and fall back to the old enqueue-to-fair-queue-pop histogram per
+original series before aggregation, so a mixed-version deployment includes
+each store once.
+
+Task active wall time sums time inside every poll and records one histogram
+sample when the task finishes, including work after an early RPC response.
+Cancelled, unfinished tasks have no completed-task sample. The poll wall counter
+continues updating after each poll for resource-occupancy rates; a completed-task
+histogram's `_sum` cannot replace it over short windows. Older TiKV versions do
+not provide the completed-task distribution.
+
+Queue-depth histograms sample before push; registered group counts include idle
+groups awaiting cleanup. Poll counts, dispatch counts, completed-task counts and
+RPC counts are different quantities. Keep the same metrics switch and
+instance/keyspace selection for off/on comparisons.

@@ -19,12 +19,17 @@ use hyper::{
 };
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
-    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
+    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
+    compaction::prefetch::{SegmentFetcher, StreamedInputs, open_inputs},
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
     local_compact,
-    metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+    metrics::{
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL,
+        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC, RemoteCompactMemoryLimitStage,
+        StreamingDecision,
+    },
     table::{
         ChecksumType,
         columnar::ColumnarMetaCache,
@@ -41,11 +46,14 @@ use protobuf::Message;
 use replication_worker::ReplicationScheduler;
 use resource_metering::{FutureExt, ResourceTagFactory};
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
-use security::HttpClient;
+use security::{
+    HttpClient, HttpServerConnection, SecurityConfig, TlsPeerIdentity, is_http_client_authorized,
+};
 use tikv::{
     coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
-        remote_dispatcher::decode_remote_cop_request,
+        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
+        decode_query_digest, remote_cop_request_type,
+        remote_dispatcher::{decode_remote_cop_request, large_topn_paging_size},
     },
     server::status_server::StatusServer,
 };
@@ -54,12 +62,12 @@ use tikv_util::{
     defer, error,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     http_response, info,
-    memory::MemoryLimiter,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
     metrics::{dump, dump_to},
-    quota_limiter::QuotaLimiter,
     time::Instant,
     warn,
 };
+use tipb::DagRequest;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
@@ -67,10 +75,12 @@ use tracker::{
 };
 
 use crate::{
-    Config,
+    CompactionStreamingConfig, Config,
+    encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
+    remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
@@ -93,15 +103,21 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-    pub quota_limiter: Arc<QuotaLimiter>,
+    pub keyspace_encryption_info_cache: KeyspaceEncryptionInfoCache,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub coprocessor_limiter: WorkerLimiter,
     pub compaction_limiter: WorkerLimiter,
+    pub txn_chunk_limiter: WorkerLimiter,
     pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
+    /// Where compaction reads input segments. Not an `Option`: the gate is per
+    /// request, in `pick_segment_fetcher`. Independent of `ia_ctx`, which is
+    /// the snapshot read path's cache — checksum and analyze stay on
+    /// whole-file reads under `strict_file_memory_quota` either way.
+    pub segment_fetcher: SegmentFetcher,
     pub read_columnar: bool,
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
@@ -114,6 +130,10 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    fn memory_pressure(&self) -> bool {
+        matches!(&self.ia_ctx, IaCtx::Enabled(manager, _) if manager.memory_pressure())
+    }
+
     pub(crate) fn get_snap_ctx(&self, dfs_remote_cache_addr: Option<&str>) -> SnapCtx {
         let dfs: Arc<dyn dfs::Dfs> = if let Some(dfs_cache_addr) = dfs_remote_cache_addr {
             Arc::new(dfs::RemoteCachedDfs::new(
@@ -177,15 +197,25 @@ pub(crate) fn start<I, C>(
 where
     I: Accept<Conn = C, Error = std::io::Error> + Send + Unpin + 'static,
     I::Error: Into<Box<dyn StdError + Send + Sync>>,
-    I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    I::Conn: HttpServerConnection + AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let server = builder.serve(make_service_fn(move |_| {
+    let server = builder.serve(make_service_fn(move |conn: &C| {
+        let peer_identity = conn.peer_identity();
         let ctx = ctx.clone();
         async move {
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
+                let peer_identity = peer_identity.clone();
                 let ctx = ctx.clone();
                 tikv_util::init_task_local(async move {
                     let path = req.uri().path().to_owned();
+                    if !is_authorized(
+                        &ctx.config.security,
+                        peer_identity.as_ref(),
+                        req.method(),
+                        &path,
+                    ) {
+                        return http_response!(StatusCode::FORBIDDEN, "certificate role error");
+                    }
                     match path.as_ref() {
                         "/healthz" => http_response!(hyper::StatusCode::OK, "ok"),
                         "/compact" => handle_compaction(ctx, req).await,
@@ -235,19 +265,35 @@ where
     Box::new(server)
 }
 
-// Helper function to spawn a task on the thread pool and await its result
-async fn spawn_and_await<F, T>(thread_pool: tokio::runtime::Handle, f: F) -> T
+fn is_authorized(
+    config: &SecurityConfig,
+    peer_identity: Option<&TlsPeerIdentity>,
+    method: &Method,
+    path: &str,
+) -> bool {
+    matches!(
+        (method, path),
+        (&Method::GET, "/healthz") | (&Method::GET, "/metrics")
+    ) || is_http_client_authorized(config, peer_identity)
+}
+
+/// Runs an HTTP handler on the worker runtime, preserving handler results and
+/// returning HTTP 500 on join failure. Dropping this waiter detaches the task
+/// without aborting it or releasing its owned resources.
+async fn spawn_and_await<F>(
+    thread_pool: tokio::runtime::Handle,
+    f: F,
+) -> hyper::Result<hyper::Response<Body>>
 where
-    F: Future<Output = T> + Send + 'static,
-    T: Send + 'static + std::fmt::Debug,
+    F: Future<Output = hyper::Result<hyper::Response<Body>>> + Send + 'static,
 {
-    let handle = thread_pool.spawn(tikv_util::init_task_local(f));
-    match handle.await {
-        Ok(res) => res,
-        Err(err) => {
-            panic!("spawn and await failed: {:?}", err);
-        }
-    }
+    thread_pool
+        .spawn(tikv_util::init_task_local(f))
+        .await
+        .unwrap_or_else(|err| {
+            error!("worker task failed"; "err" => %err);
+            http_response!(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        })
 }
 
 async fn handle_compaction(
@@ -269,7 +315,15 @@ async fn handle_compaction(
         tokio::time::timeout(timeout, ctx.compaction_limiter.acquire_permit(keyspace_id)).await;
 
     match res {
-        Ok(Some(_permit)) => handle_compaction_internal(ctx, comp_req).await,
+        Ok(Some(permit)) => {
+            // Detaching the HTTP waiter must not release admission while preparation
+            // or execution (including DFS retries) is still running.
+            spawn_and_await(ctx.thread_pool.clone(), async move {
+                let _permit = permit;
+                handle_compaction_internal(ctx, comp_req).await
+            })
+            .await
+        }
         Ok(None) => {
             // Queue is full
             REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
@@ -311,12 +365,175 @@ async fn handle_compaction_internal(
     resp
 }
 
+/// Decides whether a compaction reads its inputs by segment. `Err` carries why
+/// not, or `None` when the feature is off or the shape never has streamed
+/// inputs, which is not counted. `open_inputs` can still fall back for a file
+/// before `old_kv_size`.
+fn pick_segment_fetcher(
+    comp_req: &CompactionRequest,
+    streaming_config: &CompactionStreamingConfig,
+    segment_fetcher: &SegmentFetcher,
+) -> Result<SegmentFetcher, Option<StreamingDecision>> {
+    let can_stream = matches!(
+        comp_req.compaction_tp,
+        CompactionType::L0(_) | CompactionType::L1Plus(_) | CompactionType::Major(_)
+    );
+    if !streaming_config.enabled || !can_stream {
+        return Err(None);
+    }
+    let streamed_metas = comp_req.streamed_input_metas();
+    if streamed_metas.is_empty() {
+        return Err(Some(StreamingDecision::no_streamable_input));
+    }
+    // See `min_streamed_input_size` for why small requests read whole.
+    if streamed_metas.size() < streaming_config.min_streamed_input_size.0 {
+        return Err(Some(StreamingDecision::below_min_streamed_input_size));
+    }
+    Ok(segment_fetcher.clone())
+}
+
+/// One stage of the compaction's memory admission.
+fn acquire_compaction_memory(
+    memory_limiter: &MemoryLimiter,
+    request_size: u64,
+    stage: RemoteCompactMemoryLimitStage,
+    tag: &str,
+) -> Result<MemoryLimiterGuard, hyper::Response<hyper::Body>> {
+    memory_limiter
+        .acquire(request_size)
+        .map_err(|exceeded_size| {
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .get(stage)
+                .inc();
+            warn!("compaction memory limit exceeded";
+              "tag" => tag,
+              "stage" => stage.get_str(),
+              "request_size" => request_size,
+              "exceeded" => exceeded_size,
+              "limiter" => ?memory_limiter);
+            hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(hyper::Body::from("memory limit exceeded"))
+                .unwrap()
+        })
+}
+
+/// What a compaction reserves once it knows whether it has streamed inputs. A
+/// streaming request keeps its measured figure even above `input_size * 2`,
+/// because that figure sizes what its output builder holds and the 2x does not.
+/// Clamped to the limiter's capacity, so an oversized request runs alone on an
+/// idle pod instead of being refused on every retry. If it then outgrows the
+/// pod, the OOM is the accepted cost: never compacting the range is worse.
+fn compaction_reservation(
+    comp_req: &CompactionRequest,
+    max_inflight_upload_size: u64,
+    streamed_inputs: Option<&StreamedInputs>,
+    limiter_capacity: u64,
+) -> u64 {
+    let size = comp_req.estimated_peak_memory(max_inflight_upload_size, streamed_inputs);
+    if streamed_inputs.is_some() {
+        size.min(limiter_capacity)
+    } else {
+        size
+    }
+}
+
+/// Reserves the compaction's memory and opens its streamed inputs. The lower
+/// bound comes first, so a full pod answers 503 before downloading any meta
+/// tail; the measured figure follows once the inputs are open.
+async fn reserve_memory_and_open_inputs(
+    ctx: &Context,
+    comp_req: &CompactionRequest,
+) -> Result<(Option<StreamedInputs>, [MemoryLimiterGuard; 2]), hyper::Response<hyper::Body>> {
+    let tag = comp_req.get_tag();
+    let picked = pick_segment_fetcher(
+        comp_req,
+        &ctx.config.compaction_streaming,
+        &ctx.segment_fetcher,
+    );
+    let (segment_fetcher, mut decision) = match picked {
+        Ok(fetcher) => (Some(fetcher), Some(StreamingDecision::streamed)),
+        Err(reason) => (None, reason),
+    };
+    let max_inflight_upload_size = ctx.config.compaction_limiter.max_inflight_upload_size.0;
+    let unmeasured = segment_fetcher.is_some().then(StreamedInputs::unmeasured);
+    let capacity = ctx.memory_limiter.capacity();
+    // Neither outcome reserves less: a fallback takes `input_size * 2`.
+    let lower_bound = compaction_reservation(
+        comp_req,
+        max_inflight_upload_size,
+        unmeasured.as_ref(),
+        capacity,
+    )
+    .min(comp_req.input_size * 2);
+    let lower_bound_guard = acquire_compaction_memory(
+        &ctx.memory_limiter,
+        lower_bound,
+        RemoteCompactMemoryLimitStage::lower_bound,
+        &tag,
+    )?;
+
+    // Opened here rather than inside the compaction so the reservation can
+    // measure the real segment and block sizes.
+    let streamed_inputs = match segment_fetcher {
+        Some(fetcher) => {
+            let opts = dfs::Options::default().with_shard(comp_req.shard_id, comp_req.shard_ver);
+            let segment_size = ctx.config.ia.segment_size as u64;
+            let inputs = open_inputs(&fetcher, segment_size, comp_req, opts)
+                .await
+                .map_err(|e| {
+                    error!("failed to open compaction inputs"; "tag" => &tag, "err" => %e);
+                    hyper::Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(format!("failed to open compaction inputs: {}", e).into())
+                        .unwrap()
+                })?;
+            if inputs.is_none() {
+                decision = Some(StreamingDecision::no_old_kv_size);
+            }
+            inputs
+        }
+        None => None,
+    };
+    // The same estimate with the opened inputs. It never drops below
+    // `lower_bound` (kvengine's monotonicity test pins that), so the guard below
+    // takes only the difference and the two guards together hold `measured`.
+    let measured = compaction_reservation(
+        comp_req,
+        max_inflight_upload_size,
+        streamed_inputs.as_ref(),
+        capacity,
+    );
+    // A streaming figure at exactly the capacity is the clamp's.
+    if streamed_inputs.is_some() && measured == capacity {
+        decision = Some(StreamingDecision::streamed_clamped);
+    }
+    let measured_guard = acquire_compaction_memory(
+        &ctx.memory_limiter,
+        measured - lower_bound,
+        RemoteCompactMemoryLimitStage::measured,
+        &tag,
+    )?;
+    // Counted once admitted, so a 503 and its retries count once.
+    if let Some(decision) = decision {
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL
+            .get(decision)
+            .inc();
+    }
+    Ok((streamed_inputs, [lower_bound_guard, measured_guard]))
+}
+
+/// Execute a remote compaction request submitted by a tikv node.
+///
+/// Runs preparation and `local_compact` in the admitted worker task.
+/// Vector-index permits and memory guards stay owned here until execution
+/// finishes, even if the HTTP waiter disconnects.
 async fn execute_remote_compaction(
     ctx: Arc<Context>,
     comp_req: CompactionRequest,
     id_allocator: Arc<dyn IdAllocator>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let thread_pool = ctx.thread_pool.clone();
+    tikv_util::set_current_region(comp_req.shard_id);
     let dfs = ctx.dfs.clone();
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
@@ -339,6 +556,9 @@ async fn execute_remote_compaction(
         // TODO: `debug_assert!(false)`.
     }
 
+    // Vector-index throttle (only for `CompactionType::VectorIndex`): tries a
+    // non-blocking permit acquire; returns HTTP 503 immediately on failure so
+    // the tikv node can retry another worker instance.
     let _vector_index_permit =
         if let CompactionType::VectorIndex(vec_idx_update) = &comp_req.compaction_tp {
             // Try acquire permit without waiting. If failed, return ASAP to make the client
@@ -359,23 +579,12 @@ async fn execute_remote_compaction(
             None
         };
 
-    let memory_limiter = ctx.memory_limiter.clone();
-    // The memory usage is 2x input size for both reading and writing.
-    let request_size = comp_req.input_size * 2;
-    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
-        Ok(guard) => guard,
-        Err(exceeded_size) => {
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
-            warn!("{} memory limit exceeded", comp_req.get_tag();
-                "request_size" => request_size, "exceeded" => exceeded_size,
-                "limiter" => ?memory_limiter);
-            let body = hyper::Body::from("memory limit exceeded");
-            return Ok(hyper::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(body)
-                .unwrap());
-        }
-    };
+    let (streamed_inputs, _mem_limiter_guards) =
+        match reserve_memory_and_open_inputs(&ctx, &comp_req).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return Ok(resp),
+        };
+    let max_inflight_upload_size = ctx.config.compaction_limiter.max_inflight_upload_size.0;
 
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
         match cloud_encryption::current_data_key_from_encryption_meta_bytes(
@@ -385,16 +594,24 @@ async fn execute_remote_compaction(
         ) {
             Ok(key) => Some(key),
             Err(e) => {
+                let is_retryable = e.is_retryable();
                 warn!(
                     "failed to parse exported encryption meta in remote compaction request";
                     "tag" => comp_req.get_tag(),
                     "keyspace_id" => comp_req.keyspace_id(),
                     "err" => %e,
                 );
-                return Ok(hyper::Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(format!("invalid exported encryption meta: {}", e).into())
-                    .unwrap());
+                if is_retryable {
+                    return Ok(hyper::Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(format!("encryption key is not ready: {}", e).into())
+                        .unwrap());
+                } else {
+                    return Ok(hyper::Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(format!("invalid exported encryption meta: {}", e).into())
+                        .unwrap());
+                }
             }
         }
     } else if !comp_req.exported_encryption_key.is_empty() {
@@ -416,32 +633,45 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        streamed_inputs,
+        max_inflight_upload_size,
     };
 
-    let task = thread_pool.spawn(tikv_util::init_task_local(async move {
-        tikv_util::set_current_region(comp_ctx.req.shard_id);
-        let _guard = mem_limiter_guard;
-        local_compact(&comp_ctx).await
-    }));
-
-    match task.await {
-        Ok(Ok(cs)) => {
+    match local_compact(&comp_ctx).await {
+        Ok(cs) => {
+            // serialized as `pb::ChangeSet` in the HTTP response body.
             let data = cs.write_to_bytes().unwrap();
             Ok(hyper::Response::builder()
                 .status(StatusCode::OK)
                 .body(data.into())
                 .unwrap())
         }
-        err @ Err(_) | err @ Ok(Err(_)) => {
-            let err_str = format!("{:?}", err);
+        Err(e) => {
+            let err_str = e.to_string();
             error!("compaction failed {}", err_str);
-            let body = hyper::Body::from(err_str);
+            let (status, body) = match &e {
+                kvengine::Error::TableError(kvengine::table::Error::SchemaOutOfDate(info)) => (
+                    SCHEMA_OUT_OF_DATE_ERROR_CODE,
+                    hyper::Body::from(serde_json::to_string(info).unwrap()),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    hyper::Body::from(err_str),
+                ),
+            };
             Ok(hyper::Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .status(status)
                 .body(body)
                 .unwrap())
         }
     }
+}
+
+fn memory_pressure_response() -> hyper::Response<hyper::Body> {
+    crate::common::make_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "worker memory usage reached high water",
+    )
 }
 
 async fn handle_coprocessor(
@@ -449,6 +679,11 @@ async fn handle_coprocessor(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let (parts, body) = req.into_parts();
+    // Reject new requests before allocating their buffered body.
+    if ctx.memory_pressure() {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(memory_pressure_response());
+    }
     let body = hyper::body::to_bytes(body).await?;
     spawn_and_await(
         ctx.thread_pool.clone(),
@@ -488,11 +723,12 @@ async fn handle_txn_chunk(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let (parts, body) = req.into_parts();
-    let body = hyper::body::to_bytes(body).await?;
+    defer! {{
+        fail::fail_point!("worker_txn_chunk_http_waiter_dropped");
+    }}
     spawn_and_await(
         ctx.thread_pool.clone(),
-        txn_chunk::handle_txn_chunk(ctx, parts, body),
+        txn_chunk::handle_txn_chunk(ctx, req),
     )
     .await
 }
@@ -553,10 +789,13 @@ async fn handle_remote_coprocessor(
     let cop_ctx = cop_req.get_context();
     let keyspace_id = cop_ctx.keyspace_id;
     let handle_start = Instant::now_coarse();
+    let request_type = remote_cop_request_type(&cop_req);
+    REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(cop_req.get_ranges().len() as f64);
     let tag = get_cop_req_tag(&cop_req);
     if ctx.config.black_list.rejects_request(&cop_req) {
         warn!("request rejected by blacklist"; "tag" => &tag);
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(http::StatusCode::FORBIDDEN, "rejected");
     }
     let mut timeout = Duration::from_millis(cop_ctx.get_max_execution_duration_ms());
@@ -582,6 +821,7 @@ async fn handle_remote_coprocessor(
                 deadline,
                 tag,
                 accept_pb,
+                request_type,
             )
             .in_resource_metering_tag(resource_tag)
             .await
@@ -589,6 +829,7 @@ async fn handle_remote_coprocessor(
         Ok(None) => {
             // Queue is full
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             http_response!(
                 http::StatusCode::SERVICE_UNAVAILABLE,
                 "coprocessor request wait queue is full"
@@ -597,6 +838,7 @@ async fn handle_remote_coprocessor(
         Err(_) => {
             // Timeout
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.wait_timeout.inc();
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             http_response!(http::StatusCode::SERVICE_UNAVAILABLE, "wait permit timeout")
         }
     }
@@ -604,7 +846,7 @@ async fn handle_remote_coprocessor(
 
 async fn handle_remote_coprocessor_internal(
     ctx: Arc<Context>,
-    cop_req: kvproto::coprocessor::Request,
+    mut cop_req: kvproto::coprocessor::Request,
     req_len: usize,
     dfs_remote_cache_addr: Option<&str>,
     mem_data: &[u8],
@@ -614,13 +856,23 @@ async fn handle_remote_coprocessor_internal(
     deadline: Deadline,
     tag: String,
     accept_pb: bool,
+    request_type: RemoteCopRequestType,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    if ctx.memory_pressure() {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+        return Ok(memory_pressure_response());
+    }
     REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
     defer! {
         REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
     }
 
+    if set_topn_paging_size(&mut cop_req, ctx.config.cop_topn_max_pushdown_rows) {
+        REMOTE_COPR_TOPN_PAGING_REWRITE_TOTAL.inc();
+    }
     let req_type = cop_req.get_tp();
+    let query_digest = decode_query_digest(cop_req.get_context().get_resource_group_tag());
     let snap_start = Instant::now_coarse();
     let snap_ctx = ctx.get_snap_ctx(dfs_remote_cache_addr);
     let mem_limiter = ctx.memory_limiter.clone();
@@ -628,14 +880,21 @@ async fn handle_remote_coprocessor_internal(
         SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data, mem_limiter).await;
     if let Err(err) = snap_access_res.as_ref() {
         let status_code = if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
             http::StatusCode::SERVICE_UNAVAILABLE
         } else {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.snapshot_error.inc();
             http::StatusCode::INTERNAL_SERVER_ERROR
         };
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(status_code, format!("{:?}", err));
     }
     if handle_start.saturating_elapsed() > timeout {
         info!("construct snapshot timeout"; "tag" => tag);
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+            .snapshot_timeout
+            .inc();
+        record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
         return http_response!(
             http::StatusCode::SERVICE_UNAVAILABLE,
             "construct snapshot timeout"
@@ -655,38 +914,62 @@ async fn handle_remote_coprocessor_internal(
     }};
     TrackedFuture::new(async move {
         let prefetch_start = Instant::now_coarse();
+        let mut prefetched_segments = Vec::new();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
-            match tikv::coprocessor::prefetch_ia_remote_segments(
+            let prefetch_result = tikv::coprocessor::prefetch_ia_remote_segments(
                 &tag,
                 &snap_ctx,
                 &snap_access,
                 cop_req.get_ranges(),
                 deadline,
             )
-            .await
-            {
-                Ok(cache_hit) => {
+            .await;
+            match prefetch_result {
+                Ok((cache_hit, retained)) => {
+                    prefetched_segments = retained;
                     if let Some(cache_hit) = cache_hit {
                         REMOTE_COPR_PREFETCH_CACHE_HIT_PERCENT_HISTOGRAM.observe(cache_hit * 100.0);
                     }
                 }
                 Err(err) => {
                     error!("{} prefetch failed, error {:?}", tag, err);
+                    if matches!(err, tikv::coprocessor::Error::DeadlineExceeded) {
+                        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                            .prefetch_timeout
+                            .inc();
+                    } else {
+                        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.prefetch_error.inc();
+                    }
+                    record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+                    // Encode as a coprocessor pb error so DeadlineExceeded maps
+                    // to a server_is_busy region error and tidb-server retries.
+                    if accept_pb {
+                        let cop_resp = tikv::coprocessor::make_error_response(err);
+                        let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
+                        return Ok(hyper::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                            .body(body)
+                            .unwrap());
+                    }
                     return http_response!(
                         http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "prefetch segments failed"
+                        format!("prefetch segments failed: {:?}", err)
                     );
                 }
             }
             if deadline.check().is_err() {
                 info!("prefetch timeout"; "tag" => tag);
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .prefetch_timeout
+                    .inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 return http_response!(
                     http::StatusCode::SERVICE_UNAVAILABLE,
                     "prefetch segments timeout"
                 );
             }
         }
-
         let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
         let process_start = Instant::now_coarse();
         let before_duration = process_start.saturating_duration_since(handle_start);
@@ -695,6 +978,10 @@ async fn handle_remote_coprocessor_internal(
             Some(dur) => dur,
             None => {
                 info!("before process timeout"; "tag" => tag);
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .process_timeout
+                    .inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 let body = hyper::Body::from("before process timeout");
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -702,24 +989,30 @@ async fn handle_remote_coprocessor_internal(
                     .unwrap());
             }
         };
+        fail::fail_point!("worker_cop_before_execute");
         let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
             cop_req,
             None,
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
-            ctx.quota_limiter.clone(),
             snap,
         )
         .await;
+        drop(prefetched_segments);
         drop(mem_limiter_guard);
         if let Err(err) = result {
-            // Strict-file-memory-quota wait timeouts surface as
-            // `Error::Other(String)` after passing through the coprocessor /
-            // iterator layers. Return HTTP 503 so TiKV's remote_dispatcher
-            // maps it to RemoteServiceUnavailable and retries with backoff.
-            // This is an expected fast-fail path, so log at warn level.
-            if is_strict_file_memory_quota_err(&err) {
-                warn!("remote coprocessor hit strict file memory quota limit"; "tag" => &tag, "err" => ?err);
+            // IA exhaustion aborts execution with MemoryQuotaExceeded; legacy
+            // strict-file-quota errors arrive as Other(String). Both return
+            // HTTP 503 for remote_dispatcher to retry with backoff.
+            if matches!(err, tikv::coprocessor::Error::MemoryQuotaExceeded)
+                || is_strict_file_memory_quota_err(&err)
+            {
+                warn!("remote coprocessor hit memory quota limit";
+                    "tag" => &tag,
+                    "err" => ?err,
+                );
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 let body = hyper::Body::from(format!("{}", err));
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -727,6 +1020,14 @@ async fn handle_remote_coprocessor_internal(
                     .unwrap());
             }
             error!("{} remote coprocessor failed, error {:?}", tag, err);
+            if matches!(&err, tikv::coprocessor::Error::DeadlineExceeded) {
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .process_timeout
+                    .inc();
+            } else {
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
+            }
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             if accept_pb {
                 let cop_resp = tikv::coprocessor::make_error_response(err);
                 let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
@@ -749,14 +1050,17 @@ async fn handle_remote_coprocessor_internal(
         let prefetch_duration = process_start.saturating_duration_since(prefetch_start);
         let process_duration = finish_time.saturating_duration_since(process_start);
         let handle_duration = finish_time.saturating_duration_since(handle_start);
+        let result = result.unwrap();
         REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_duration.as_secs_f64());
         REMOTE_COPR_PREFETCH_HISTOGRAM.observe(prefetch_duration.as_secs_f64());
         REMOTE_COPR_PROCESS_HISTOGRAM.observe(process_duration.as_secs_f64());
         REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_duration.as_secs_f64());
-        let response = result.unwrap();
+        record_remote_cop_scan_stats(result.scan_stats);
+        let response = result.response;
         info!(
             "finished remote coprocessor";
             "tag" => &tag,
+            "query_digest" => &query_digest,
             "req_size" => req_len,
             "resp_size" => response.data.len(),
             "timeout" => ?timeout,
@@ -783,9 +1087,16 @@ async fn handle_remote_coprocessor_internal(
             _ => {}
         }
         match response.write_to_bytes() {
-            Ok(response_data) => http_response!(http::StatusCode::OK, response_data),
+            Ok(response_data) => {
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::success);
+                http_response!(http::StatusCode::OK, response_data)
+            }
             Err(err) => {
                 error!("{} serialize response failed, error {:?}", tag, err);
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                    .response_encode_error
+                    .inc();
+                record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
                 http_response!(
                     http::StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{:?}", err)
@@ -794,6 +1105,33 @@ async fn handle_remote_coprocessor_internal(
         }
     })
     .await
+}
+
+/// Applies the compatibility TopN paging policy to remote requests from TiKV
+/// versions that still send the paging sentinel. A zero threshold or a finite
+/// page returns before decoding the nested DAG.
+fn set_topn_paging_size(
+    cop_req: &mut kvproto::coprocessor::Request,
+    max_pushdown_rows: u64,
+) -> bool {
+    if max_pushdown_rows == 0
+        || cop_req.get_tp() != REQ_TYPE_DAG
+        || cop_req.get_paging_size() != u32::MAX as u64
+    {
+        return false;
+    }
+
+    // Leave malformed DAG requests unchanged so the normal request parser
+    // produces the canonical coprocessor error response.
+    let mut dag = DagRequest::default();
+    if dag.merge_from_bytes(cop_req.get_data()).is_err() {
+        return false;
+    }
+    if let Some(paging_size) = large_topn_paging_size(&dag, max_pushdown_rows) {
+        cop_req.set_paging_size(paging_size);
+        return true;
+    }
+    false
 }
 
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
@@ -871,4 +1209,264 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
 // `coprocessor::Error`.
 fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
     format!("{}", err).contains("strict file memory quota wait timeout")
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::coprocessor::Request;
+    use tikv_util::config::ReadableSize;
+    use tipb::{ExecType, Executor, TopN};
+
+    use super::*;
+
+    #[test]
+    fn test_tls_worker_authorization_restricts_anonymous_requests() {
+        for allowed_cn in [Vec::new(), vec!["allowed".to_owned()]] {
+            let config = SecurityConfig {
+                ca_path: "ca.pem".to_owned(),
+                cert_allowed_cn: allowed_cn.into_iter().collect(),
+                ..Default::default()
+            };
+            for (method, path, allowed) in [
+                (Method::GET, "/healthz", true),
+                (Method::GET, "/metrics", true),
+                (Method::GET, "/debug/pprof/profile", false),
+                (Method::GET, "/debug/pprof/heap", false),
+                (Method::GET, "/debug/pprof/cmdline", false),
+                (Method::GET, "/debug/pprof/symbol", false),
+                (Method::POST, "/debug/pprof/symbol", false),
+                (Method::POST, "/healthz", false),
+                (Method::HEAD, "/metrics", false),
+                (Method::POST, "/metrics", false),
+                (Method::GET, "/healthz/", false),
+                (Method::GET, "/debug/pprof", false),
+                (Method::GET, "/debug/pprof-other/profile", false),
+                (Method::GET, "/api/v1/backups", false),
+                (Method::POST, "/coprocessor", false),
+                (Method::POST, "/compact", false),
+                (Method::PUT, "/load_data", false),
+                (Method::PUT, "/txn_chunk", false),
+                (Method::PUT, "/cdc/unsafe_recover", false),
+            ] {
+                assert_eq!(
+                    is_authorized(&config, None, &method, path),
+                    allowed,
+                    "{method} {path}"
+                );
+                assert_eq!(
+                    is_authorized(&config, Some(&TlsPeerIdentity::default()), &method, path),
+                    allowed,
+                    "pending handshake: {method} {path}"
+                );
+            }
+        }
+    }
+
+    fn topn_request(limit: u64, partitioned: bool) -> Request {
+        let mut topn = TopN::default();
+        topn.set_limit(limit);
+        if partitioned {
+            topn.mut_partition_by().push(Default::default());
+        }
+
+        let mut executor = Executor::default();
+        executor.set_tp(ExecType::TypeTopN);
+        executor.set_top_n(topn);
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(executor);
+
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_data(dag.write_to_bytes().unwrap());
+        req.set_paging_size(u32::MAX as u64);
+        req
+    }
+
+    #[test]
+    fn test_set_topn_paging_size_for_large_topn() {
+        let mut req = topn_request(50_001, false);
+        assert!(set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 50_000);
+    }
+
+    #[test]
+    fn test_keep_paging_size_for_topn_at_threshold() {
+        let mut req = topn_request(50_000, false);
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_keep_paging_size_for_partition_topn() {
+        let mut req = topn_request(50_001, true);
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_keep_caller_paging_size() {
+        let mut req = topn_request(50_001, false);
+        req.set_paging_size(128);
+
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 128);
+    }
+
+    #[test]
+    fn test_zero_threshold_disables_topn_bypass() {
+        let mut req = topn_request(50_001, false);
+
+        assert!(!set_topn_paging_size(&mut req, 0));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_zero_threshold_keeps_malformed_dag_untouched() {
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_paging_size(u32::MAX as u64);
+        req.set_data(vec![0xff]);
+
+        assert!(!set_topn_paging_size(&mut req, 0));
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
+        assert_eq!(req.get_data(), &[0xff]);
+    }
+
+    #[test]
+    fn test_finite_page_keeps_malformed_dag_untouched() {
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_paging_size(50_000);
+        req.set_data(vec![0xff]);
+
+        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert_eq!(req.get_paging_size(), 50_000);
+        assert_eq!(req.get_data(), &[0xff]);
+    }
+
+    /// A streaming request measured above `input_size * 2` keeps its figure: it
+    /// is what the output builder holds for a hot row's old versions. The clamp
+    /// keeps it admissible on an idle pod instead of refused on every retry.
+    #[test]
+    fn test_streamed_reservation_keeps_its_measure_up_to_the_limiter_capacity() {
+        let input = ReadableSize::mb(200).0;
+        let upload_cap = ReadableSize::mb(64).0;
+        let req = CompactionRequest {
+            input_size: input,
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            ..Default::default()
+        };
+        let mut inputs = StreamedInputs::unmeasured();
+        inputs.max_sst_block_uncompressed = ReadableSize::gb(1).0;
+        let measured = req.estimated_peak_memory(upload_cap, Some(&inputs));
+        assert!(measured > input * 2);
+
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, Some(&inputs), u64::MAX),
+            measured
+        );
+        let capacity = ReadableSize::gb(2).0;
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, Some(&inputs), capacity),
+            capacity
+        );
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, None, capacity),
+            input * 2,
+            "a request without streamed inputs keeps today's figure"
+        );
+    }
+
+    /// Shapes that never have streamed inputs, and pools with the feature off,
+    /// are not counted; the rest name why they read whole.
+    #[test]
+    fn test_pick_segment_fetcher_names_why_a_request_reads_whole() {
+        let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);
+        let mut config = CompactionStreamingConfig {
+            enabled: true,
+            min_streamed_input_size: ReadableSize(0),
+        };
+        let l1_plus = CompactionRequest {
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            ..Default::default()
+        };
+        let reason = |req: &CompactionRequest, config: &CompactionStreamingConfig| {
+            pick_segment_fetcher(req, config, &fetcher).err()
+        };
+        assert_eq!(
+            reason(&l1_plus, &config),
+            Some(Some(StreamingDecision::no_streamable_input))
+        );
+        assert_eq!(reason(&CompactionRequest::default(), &config), Some(None));
+        config.enabled = false;
+        assert_eq!(reason(&l1_plus, &config), Some(None));
+    }
+
+    /// Only bytes read by segment count toward `min-streamed-input-size`: an
+    /// input downloaded whole, such as an L0 table, gains nothing from
+    /// streaming however large it is.
+    #[test]
+    fn test_pick_segment_fetcher_counts_only_streamed_bytes() {
+        let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);
+        let config = CompactionStreamingConfig::default();
+        let streamed_meta = |size: ReadableSize| kvengine::FileMeta {
+            cf: kvengine::WRITE_CF as i8,
+            level: 2,
+            file_type: kvengine::dfs::FileType::Sst,
+            table_meta_off: size.0 as u32,
+            ..Default::default()
+        };
+        // Id 1 has no `FileMeta`, so it is read whole and counts only in
+        // `input_size`.
+        let mut req = CompactionRequest {
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            input_size: ReadableSize::mb(210).0,
+            ..Default::default()
+        };
+        req.input_files
+            .insert(2, streamed_meta(ReadableSize::mb(10)));
+        assert_eq!(
+            pick_segment_fetcher(&req, &config, &fetcher).err(),
+            Some(Some(StreamingDecision::below_min_streamed_input_size))
+        );
+
+        req.input_files
+            .insert(2, streamed_meta(ReadableSize::mb(200)));
+        pick_segment_fetcher(&req, &config, &fetcher).unwrap();
+    }
+
+    #[test]
+    fn test_staged_acquire_releases_the_lower_bound_on_a_measured_rejection() {
+        let limiter = MemoryLimiter::new(150, None);
+        let lower = acquire_compaction_memory(
+            &limiter,
+            100,
+            RemoteCompactMemoryLimitStage::lower_bound,
+            "[1:1:1]",
+        )
+        .unwrap();
+        let rejected = ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+            .measured
+            .get();
+        let resp = acquire_compaction_memory(
+            &limiter,
+            150,
+            RemoteCompactMemoryLimitStage::measured,
+            "[1:1:1]",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .measured
+                .get(),
+            rejected + 1,
+            "the 503 must say which acquire refused the request"
+        );
+        assert_eq!(limiter.used(), 100, "the lower bound is still held");
+        drop(lower);
+        assert_eq!(limiter.used(), 0, "a 503 must leave nothing held");
+    }
 }

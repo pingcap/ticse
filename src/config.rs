@@ -52,6 +52,7 @@ use tikv_util::{
     config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
     logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
     sys::SysQuota,
+    task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
     time::duration_to_sec,
     yatp_pool,
 };
@@ -1417,6 +1418,68 @@ impl Default for MetricConfig {
         }
     }
 }
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct FairnessConfig {
+    #[online_config(skip)]
+    pub enabled: bool,
+    /// Online override for the fair global CPU gate's read CPU ratio.
+    ///
+    /// `0` inherits the startup-only
+    /// `resource-control.max-read-cpu-ratio`. A positive value affects only
+    /// the keyspace-fair YATP read pool; the legacy admission path continues
+    /// to use the resource-control value. It has no runtime effect unless
+    /// keyspace fairness and its global CPU gate are active.
+    pub max_read_cpu_ratio: f64,
+    /// Virtual time charged before polling one task.
+    ///
+    /// It is recommended to keep this much smaller than the YATP keyspace fair
+    /// queue's max virtual-time lag. Multiple read-pool workers can precharge
+    /// the same keyspace concurrently; a small value keeps the temporary global
+    /// max virtual-time advance bounded because later correction does not roll
+    /// back that global watermark.
+    pub slice_precharge_us: u64,
+    pub use_wall_time: bool,
+    pub max_tasks_per_keyspace: usize,
+    /// Wall-time slice a read-pool task may poll before it cooperatively
+    /// reschedules.
+    ///
+    /// A shorter slice lets a keyspace that is behind on virtual time reach the
+    /// worker sooner, which bounds the latency a bursting keyspace can add to
+    /// the others. It also reschedules long tasks more often, so the scheduling
+    /// overhead a task pays grows as the slice shrinks.
+    pub max_time_slice_us: u64,
+    /// Maximum number of keyspaces that get their own fair-queue group.
+    ///
+    /// `0` gives every keyspace its own group. A nonzero value `K` bounds the
+    /// groups to `K` heavy keyspaces plus `K / 2` lanes shared by all other
+    /// keyspaces, so scheduling cost does not grow with the keyspace count.
+    #[online_config(skip)]
+    pub max_active_keyspaces: usize,
+}
+
+impl Default for FairnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_read_cpu_ratio: 0.0,
+            slice_precharge_us: 0,
+            use_wall_time: true,
+            max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
+            max_time_slice_us: DEFAULT_MAX_TIME_SLICE_US,
+            max_active_keyspaces: 0,
+        }
+    }
+}
+
+const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
+const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 65536;
+const MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO: f64 = 0.01;
+const MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100;
+const MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100_000;
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1431,9 +1494,28 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
+    /// Enables per-keyspace YATP metrics independently of keyspace fairness.
+    /// Disabled by default to avoid unbounded metric cardinality.
+    #[online_config(skip)]
+    pub enable_yatp_keyspace_metrics: bool,
+    #[online_config(submodule)]
+    pub keyspace_fairness: FairnessConfig,
 }
 
 impl UnifiedReadPoolConfig {
+    fn adjust_cpu_limited_worker_count(&mut self, cpu_cores_quota: f64) {
+        let limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_cores_quota as usize);
+        if self.max_thread_count > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "readpool.unified.max-thread-count",
+                "configured" => self.max_thread_count,
+                "limit" => limit,
+            );
+            self.max_thread_count = limit;
+        }
+    }
+
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.min_thread_count == 0 {
             return Err("readpool.unified.min-thread-count should be > 0".into());
@@ -1463,7 +1545,53 @@ impl UnifiedReadPoolConfig {
         }
         // disable auto_adjust_pool_size when tokio is used.
         if self.use_tokio && self.auto_adjust_pool_size {
-            return Err("aauto_adjust_pool_size is not supported when tokio is used".into());
+            return Err("auto_adjust_pool_size is not supported when tokio is used".into());
+        }
+        if self.use_tokio && self.keyspace_fairness.enabled {
+            return Err("enable_keyspace_fairness is not supported when tokio is used".into());
+        }
+        let fairness_max_read_cpu_ratio = self.keyspace_fairness.max_read_cpu_ratio;
+        if fairness_max_read_cpu_ratio != 0.0
+            && !(MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO..1.0)
+                .contains(&fairness_max_read_cpu_ratio)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-read-cpu-ratio must be 0 (inherit) or a float in the range [{}, 1.0)",
+                MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO
+            )
+            .into());
+        }
+        if self.keyspace_fairness.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.slice-precharge-us should be <= {}",
+                MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US
+            )
+            .into());
+        }
+        if self.keyspace_fairness.max_tasks_per_keyspace <= 1 {
+            return Err(
+                "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
+            );
+        }
+        if self.keyspace_fairness.max_active_keyspaces != 0
+            && !yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE
+                .contains(&self.keyspace_fairness.max_active_keyspaces)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-active-keyspaces should be 0 or between {} and {}",
+                yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.start(),
+                yatp_pool::MAX_ACTIVE_KEYSPACES_RANGE.end()
+            )
+            .into());
+        }
+        if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
+            .contains(&self.keyspace_fairness.max_time_slice_us)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-time-slice-us should be between {} and {}",
+                MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US, MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US
+            )
+            .into());
         }
         Ok(())
     }
@@ -1483,7 +1611,9 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
-            use_tokio: true,
+            use_tokio: false,
+            enable_yatp_keyspace_metrics: false,
+            keyspace_fairness: FairnessConfig::default(),
         }
     }
 }
@@ -1493,7 +1623,30 @@ mod unified_read_pool_tests {
     use super::*;
 
     #[test]
+    fn test_default_uses_yatp() {
+        assert!(!UnifiedReadPoolConfig::default().use_tokio);
+    }
+
+    #[test]
+    fn test_fairness_max_read_cpu_ratio_is_online_config() {
+        let config = FairnessConfig::default();
+        assert_eq!(config.max_read_cpu_ratio, 0.0);
+
+        let parsed: FairnessConfig = toml::from_str("max-read-cpu-ratio = 0.3").unwrap();
+        assert_eq!(parsed.max_read_cpu_ratio, 0.3);
+
+        let mut changed = config;
+        changed.max_read_cpu_ratio = 0.3;
+        assert_eq!(
+            config.diff(&changed).get("max_read_cpu_ratio"),
+            Some(&ConfigValue::F64(0.3))
+        );
+    }
+
+    #[test]
     fn test_validate() {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        let limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_cores_quota as usize);
         let cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: 2,
@@ -1501,14 +1654,13 @@ mod unified_read_pool_tests {
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            enable_yatp_keyspace_metrics: false,
+            keyspace_fairness: FairnessConfig::default(),
         };
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
-            max_thread_count: cmp::max(
-                UNIFIED_READPOOL_MIN_CONCURRENCY,
-                SysQuota::cpu_cores_quota() as usize,
-            ),
+            max_thread_count: limit,
             ..cfg
         };
         cfg.validate().unwrap();
@@ -1537,15 +1689,143 @@ mod unified_read_pool_tests {
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
-        let invalid_cfg = UnifiedReadPoolConfig {
+
+        let mut oversized_cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
-            max_thread_count: cmp::max(
-                UNIFIED_READPOOL_MIN_CONCURRENCY,
-                SysQuota::cpu_cores_quota() as usize,
-            ) + 1,
+            max_thread_count: limit + 1,
+            ..cfg
+        };
+        oversized_cfg.validate().unwrap_err();
+        oversized_cfg.adjust_cpu_limited_worker_count(cpu_cores_quota);
+        oversized_cfg.validate().unwrap();
+        assert_eq!(oversized_cfg.max_thread_count, limit);
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            min_thread_count: limit + 1,
+            max_thread_count: limit + 2,
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            use_tokio: true,
+            keyspace_fairness: FairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let cfg = UnifiedReadPoolConfig {
+            use_tokio: false,
+            keyspace_fairness: FairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..cfg
+        };
+        cfg.validate().unwrap();
+
+        let cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        cfg.validate().unwrap();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                max_tasks_per_keyspace: 1,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        for max_read_cpu_ratio in [0.0, MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO, 0.999] {
+            let valid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_read_cpu_ratio,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            valid_cfg.validate().unwrap();
+        }
+
+        for max_read_cpu_ratio in [-0.1, 0.001, 1.0] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_read_cpu_ratio,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
+
+        for max_time_slice_us in [
+            MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US,
+            MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US,
+        ] {
+            let cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            cfg.validate().unwrap();
+        }
+
+        for max_time_slice_us in [
+            0,
+            MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US - 1,
+            MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US + 1,
+        ] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
+
+        for max_active_keyspaces in [0, 2, 16, 32] {
+            let valid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_active_keyspaces,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            valid_cfg.validate().unwrap();
+        }
+
+        for max_active_keyspaces in [1, 33] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_active_keyspaces,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
     }
 }
 
@@ -1822,10 +2102,13 @@ impl ReadPoolConfig {
         self.coprocessor.adjust_use_unified_pool();
     }
 
+    fn adjust_cpu_limited_worker_counts(&mut self, cpu_cores_quota: f64) {
+        self.unified
+            .adjust_cpu_limited_worker_count(cpu_cores_quota);
+    }
+
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.is_unified_pool_enabled() {
-            self.unified.validate()?;
-        }
+        self.unified.validate()?;
         self.storage.validate()?;
         self.coprocessor.validate()?;
         Ok(())
@@ -1838,7 +2121,8 @@ mod readpool_tests {
 
     #[test]
     fn test_unified_disabled() {
-        // Allow invalid yatp config when yatp is not used.
+        // The cloud_server binary always builds the unified read pool, so the
+        // unified config must be valid even when legacy gates are disabled.
         let unified = UnifiedReadPoolConfig {
             min_thread_count: 0,
             max_thread_count: 0,
@@ -1846,6 +2130,8 @@ mod readpool_tests {
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            enable_yatp_keyspace_metrics: false,
+            keyspace_fairness: FairnessConfig::default(),
         };
         unified.validate().unwrap_err();
         let storage = StorageReadPoolConfig {
@@ -1864,7 +2150,7 @@ mod readpool_tests {
             coprocessor,
         };
         assert!(!cfg.is_unified_pool_enabled());
-        cfg.validate().unwrap();
+        cfg.validate().unwrap_err();
 
         // Storage and coprocessor config must be valid when yatp is not used.
         let unified = UnifiedReadPoolConfig::default();
@@ -1886,6 +2172,33 @@ mod readpool_tests {
         };
         assert!(!invalid_cfg.is_unified_pool_enabled());
         invalid_cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_keyspace_fairness_validated_when_unified_gate_is_disabled() {
+        let cfg = ReadPoolConfig {
+            unified: UnifiedReadPoolConfig {
+                use_tokio: false,
+                keyspace_fairness: FairnessConfig {
+                    enabled: true,
+                    slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            storage: StorageReadPoolConfig {
+                use_unified_pool: Some(false),
+                ..Default::default()
+            },
+            coprocessor: CoprReadPoolConfig {
+                use_unified_pool: Some(false),
+                ..Default::default()
+            },
+        };
+
+        assert!(!cfg.is_unified_pool_enabled());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("slice-precharge-us"));
     }
 
     #[test]
@@ -2623,7 +2936,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub raftdb: RaftDbConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub rfengine: RfEngineConfig,
 
     #[online_config(submodule)]
@@ -2746,10 +3059,32 @@ impl TikvConfig {
         config::canonicalize_sub_path(data_dir, DEFAULT_ROCKSDB_SUB_DIR)
     }
 
+    /// Adjusts worker counts that are bounded by the current CPU quota.
+    ///
+    /// Call this after applying all config sources and compatibility
+    /// migrations, and before [`TikvConfig::validate`].
+    pub fn adjust_cpu_limited_worker_counts(&mut self) {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        self.readpool
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        self.storage
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        self.raft_store
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
+    }
+
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        if self.readpool.unified.keyspace_fairness.enabled
+            && !self.storage.use_separated_scheduler_pool
+        {
+            return Err(
+                "keyspace fairness is not supported when scheduler pool is merged with read pool"
+                    .into(),
+            );
+        }
 
         if self.cfg_path.is_empty() {
             self.cfg_path = Path::new(&self.storage.data_dir)
@@ -2860,6 +3195,13 @@ impl TikvConfig {
         self.quota.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
+        if !self.kvengine.enable_crossbeam_memtable
+            && self.raft_store.raft_entry_max_size > ReadableSize::mb(16)
+        {
+            return Err("raftstore.raft-entry-max-size above 16MiB requires \
+                 kvengine.enable-crossbeam-memtable = true"
+                .into());
+        }
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;
@@ -3389,6 +3731,7 @@ pub fn check_critical_config(config: &TikvConfig) -> Result<(), String> {
     // changes, user must guarantee relevant works have been done.
     if let Some(mut cfg) = get_last_config(&config.storage.data_dir) {
         cfg.compatible_adjust();
+        cfg.adjust_cpu_limited_worker_counts();
         if let Err(e) = cfg.validate() {
             warn!("last_tikv.toml is invalid but ignored: {:?}", e);
         }
@@ -3696,6 +4039,7 @@ pub enum Module {
     Rocksdb,
     Raftdb,
     RaftEngine,
+    Rfengine,
     Storage,
     Security,
     Encryption,
@@ -3730,6 +4074,7 @@ impl From<&str> for Module {
             "rocksdb" => Module::Rocksdb,
             "raftdb" => Module::Raftdb,
             "raft_engine" => Module::RaftEngine,
+            "rfengine" => Module::Rfengine,
             "storage" => Module::Storage,
             "security" => Module::Security,
             "import" => Module::Import,
@@ -3800,7 +4145,8 @@ impl ConfigController {
             let incoming = self.get_current();
             let mut updated = incoming.clone();
             updated.update(diff)?;
-            // Config might be adjusted in `validate`.
+            updated.adjust_cpu_limited_worker_counts();
+            // Other config values might still be adjusted in `validate`.
             updated.validate()?;
             incoming.diff(&updated)
         };
@@ -4216,6 +4562,27 @@ mod tests {
             change.insert(name, value);
             to_config_change(change).unwrap_err();
         }
+
+        let mut change = HashMap::new();
+        change.insert(
+            "resource-control.max-read-cpu-ratio".to_owned(),
+            "0.9".to_owned(),
+        );
+        let change = to_config_change(change).unwrap();
+        let ConfigValue::Module(resource_control) = &change["resource_control"] else {
+            panic!("resource-control change should be a module");
+        };
+        assert_eq!(
+            resource_control.get("max_read_cpu_ratio"),
+            Some(&ConfigValue::F64(0.9))
+        );
+
+        let mut change = HashMap::new();
+        change.insert(
+            "readpool.unified.keyspace-fairness.max-read-cpu-ratio".to_owned(),
+            "0.3".to_owned(),
+        );
+        to_config_change(change).unwrap();
     }
 
     #[test]
@@ -4499,15 +4866,12 @@ mod tests {
             cfg.quota.max_delay_duration,
             false,
         ));
-
         let cfg_controller = ConfigController::new(cfg.clone());
         cfg_controller.register(
             Module::Quota,
-            Box::new(QuotaLimitConfigManager::new(Arc::clone(&quota_limiter))),
+            Box::new(QuotaLimitConfigManager::new(quota_limiter.clone())),
         );
-        assert_eq!(cfg_controller.get_current(), cfg);
 
-        // u64::MAX ns casts to 213503d.
         cfg_controller
             .update_config("quota.max-delay-duration", "213504d")
             .unwrap_err();
@@ -4518,6 +4882,7 @@ mod tests {
             .unwrap();
         cfg.quota.foreground_cpu_time = 2000;
         assert_eq!(cfg_controller.get_current(), cfg);
+        assert_eq!(quota_limiter.cputime_limiter(true), 2_000_000.0);
 
         cfg_controller
             .update_config("quota.foreground-write-bandwidth", "256MB")
@@ -4545,6 +4910,7 @@ mod tests {
             .unwrap();
         cfg.quota.background_cpu_time = 2000;
         assert_eq!(cfg_controller.get_current(), cfg);
+        assert_eq!(quota_limiter.cputime_limiter(false), 2_000_000.0);
 
         cfg_controller
             .update_config("quota.background-write-bandwidth", "256MB")
@@ -4582,12 +4948,41 @@ mod tests {
         let should_delay = block_on(quota_limiter.consume_sample(sample, false));
         assert_eq!(should_delay, Duration::from_millis(50));
 
-        assert_eq!(cfg.quota.enable_auto_tune, false);
         cfg_controller
             .update_config("quota.enable-auto-tune", "true")
             .unwrap();
         cfg.quota.enable_auto_tune = true;
         assert_eq!(cfg_controller.get_current(), cfg);
+        assert!(quota_limiter.auto_tune_enabled());
+    }
+
+    #[test]
+    fn test_legacy_admission_config_round_trip() {
+        let cfg: TikvConfig = toml::from_str(
+            r#"
+                [quota]
+                foreground-cpu-time = 1000
+                foreground-read-bandwidth = "256MB"
+                max-delay-duration = "250ms"
+
+                [overload]
+                enable = true
+                max-keys = 100000000
+                max-data-size = "8GB"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.quota.foreground_cpu_time, 1000);
+        assert_eq!(cfg.quota.foreground_read_bandwidth, ReadableSize::mb(256));
+        assert_eq!(cfg.quota.max_delay_duration, ReadableDuration::millis(250));
+        assert!(cfg.overload.enable);
+        assert_eq!(cfg.overload.max_keys, 100_000_000);
+        assert_eq!(cfg.overload.max_data_size, ReadableSize::gb(8));
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        assert!(encoded.contains("[quota]"));
+        assert!(encoded.contains("[overload]"));
     }
 
     struct DummyCfgMgr;
@@ -4629,6 +5024,17 @@ mod tests {
             .unwrap();
         cfg.server.raft_msg_max_batch_size = 32;
         assert_eq!(cfg_controller.get_current(), cfg);
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.dfs-file-read-concurrency", "23")
+            .unwrap();
+        cfg.server.dfs_file_read_concurrency = 23;
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.dfs-file-read-concurrency", "0")
+            .unwrap_err();
         check_cfg(&cfg);
     }
 
@@ -4672,19 +5078,117 @@ mod tests {
     }
 
     #[test]
-    fn test_compatible_adjust_validate_equal() {
-        // After calling many time of `compatible_adjust` and `validate` should has
-        // the same effect as calling `compatible_adjust` and `validate` one time
+    fn test_config_adjustments_are_idempotent() {
+        // Repeated compatibility and CPU-limit adjustments should have the same
+        // effect as running them once.
         let mut c = TikvConfig::default();
         let mut cfg = c.clone();
         c.compatible_adjust();
+        c.adjust_cpu_limited_worker_counts();
         c.validate().unwrap();
 
         for _ in 0..10 {
             cfg.compatible_adjust();
+            cfg.adjust_cpu_limited_worker_counts();
             cfg.validate().unwrap();
             assert_eq!(c, cfg);
         }
+    }
+
+    #[test]
+    fn test_adjust_cpu_limited_worker_counts() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        let cpu_quota = SysQuota::cpu_cores_quota();
+        let read_pool_limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_quota as usize);
+        let scheduler_pool_limit = cmp::max(
+            crate::storage::config::SCHED_MIN_WORKER_POOL_SIZE,
+            cpu_quota as usize,
+        );
+        let rfstore_pool_limit = cmp::max((cpu_quota.ceil() as usize).div_ceil(2), 2);
+        let aux_worker_limit = cpu_quota.ceil() as usize;
+
+        cfg.readpool.unified.max_thread_count = read_pool_limit + 1;
+        cfg.storage.scheduler_worker_pool_size = scheduler_pool_limit + 1;
+        cfg.storage.scheduler_background_worker_pool_size = scheduler_pool_limit + 1;
+        cfg.raft_store.apply_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.store_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.aux_worker_count = aux_worker_limit + 1;
+
+        cfg.validate().unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts();
+        cfg.validate().unwrap();
+
+        assert_eq!(cfg.readpool.unified.max_thread_count, read_pool_limit);
+        assert_eq!(cfg.storage.scheduler_worker_pool_size, scheduler_pool_limit);
+        assert_eq!(
+            cfg.storage.scheduler_background_worker_pool_size,
+            scheduler_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.apply_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.store_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(cfg.raft_store.aux_worker_count, aux_worker_limit);
+    }
+
+    #[test]
+    fn test_online_config_adjusts_cpu_limited_worker_counts() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.adjust_cpu_limited_worker_counts();
+        cfg.validate().unwrap();
+
+        let cpu_quota = SysQuota::cpu_cores_quota();
+        let read_pool_limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_quota as usize);
+        let scheduler_pool_limit = cmp::max(
+            crate::storage::config::SCHED_MIN_WORKER_POOL_SIZE,
+            cpu_quota as usize,
+        );
+        let rfstore_pool_limit = cmp::max((cpu_quota.ceil() as usize).div_ceil(2), 2);
+        let aux_worker_limit = cpu_quota.ceil() as usize;
+
+        let mut change = HashMap::new();
+        change.insert(
+            "readpool.unified.max-thread-count".to_owned(),
+            (read_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "storage.scheduler-worker-pool-size".to_owned(),
+            (scheduler_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.apply-pool-size".to_owned(),
+            (rfstore_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.store-pool-size".to_owned(),
+            (rfstore_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.aux-worker-count".to_owned(),
+            (aux_worker_limit + 1).to_string(),
+        );
+
+        let controller = ConfigController::new(cfg);
+        controller.update(change).unwrap();
+        let current = controller.get_current();
+        assert_eq!(current.readpool.unified.max_thread_count, read_pool_limit);
+        assert_eq!(
+            current.storage.scheduler_worker_pool_size,
+            scheduler_pool_limit
+        );
+        assert_eq!(
+            current.raft_store.apply_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(
+            current.raft_store.store_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(current.raft_store.aux_worker_count, aux_worker_limit);
     }
 
     #[test]
@@ -4778,6 +5282,33 @@ mod tests {
         cfg.storage.block_cache.capacity = Some(ReadableSize(system * 3 / 4));
         cfg.validate().unwrap();
         assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(system));
+    }
+
+    #[test]
+    fn test_keyspace_fairness_rejects_merged_scheduler_pool() {
+        let mut cfg = TikvConfig::default();
+        cfg.readpool.storage.use_unified_pool = Some(true);
+        cfg.readpool.coprocessor.use_unified_pool = Some(true);
+        cfg.readpool.unified.use_tokio = false;
+        cfg.readpool.unified.keyspace_fairness.enabled = true;
+        cfg.resource_control.enabled = false;
+
+        cfg.storage.use_separated_scheduler_pool = false;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("scheduler pool is merged with read pool"));
+
+        cfg.storage.use_separated_scheduler_pool = true;
+        cfg.validate().unwrap();
+
+        let mut legacy_gate_cfg = TikvConfig::default();
+        legacy_gate_cfg.readpool.storage.use_unified_pool = Some(false);
+        legacy_gate_cfg.readpool.coprocessor.use_unified_pool = Some(false);
+        legacy_gate_cfg.readpool.unified.use_tokio = false;
+        legacy_gate_cfg.readpool.unified.keyspace_fairness.enabled = true;
+        legacy_gate_cfg.resource_control.enabled = false;
+        legacy_gate_cfg.storage.use_separated_scheduler_pool = false;
+        let err = legacy_gate_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("scheduler pool is merged with read pool"));
     }
 
     #[test]
@@ -4974,6 +5505,33 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_and_partial_raftstore_preserve_apply_pool_default() {
+        let default_pool_size = TikvConfig::default()
+            .raft_store
+            .apply_batch_system
+            .pool_size;
+
+        let without_raftstore: TikvConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            without_raftstore.raft_store.apply_batch_system.pool_size,
+            default_pool_size
+        );
+
+        let partial_raftstore: TikvConfig = toml::from_str(
+            r#"
+            [raftstore]
+            raft-log-gc-threshold = 99
+            "#,
+        )
+        .unwrap();
+        assert_eq!(partial_raftstore.raft_store.raft_log_gc_threshold, 99);
+        assert_eq!(
+            partial_raftstore.raft_store.apply_batch_system.pool_size,
+            default_pool_size
+        );
+    }
+
+    #[test]
     fn test_config_template_is_valid() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5030,6 +5588,8 @@ mod tests {
         cfg.server.background_thread_count = default_cfg.server.background_thread_count;
         cfg.server.end_point_max_concurrency = default_cfg.server.end_point_max_concurrency;
         cfg.storage.scheduler_worker_pool_size = default_cfg.storage.scheduler_worker_pool_size;
+        cfg.raft_store.apply_batch_system.pool_size =
+            default_cfg.raft_store.apply_batch_system.pool_size;
         cfg.rocksdb.max_background_jobs = default_cfg.rocksdb.max_background_jobs;
         cfg.rocksdb.max_background_flushes = default_cfg.rocksdb.max_background_flushes;
         cfg.rocksdb.max_sub_compactions = default_cfg.rocksdb.max_sub_compactions;
@@ -5399,6 +5959,7 @@ mod tests {
     fn test_kv_engine() {
         let content = r#"
             [kvengine]
+            enable-crossbeam-memtable = true
             per-keyspace-configs = [
                 {keyspace = 1, split-size-factor = 1.5},
                 {keyspace = 2, enable-blob = true},
@@ -5406,6 +5967,7 @@ mod tests {
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
+        assert!(cfg.kvengine.enable_crossbeam_memtable);
         let per_keyspace_configs = cfg.kvengine.get_per_keyspace_configs();
         assert_eq!(per_keyspace_configs.len(), 2);
         assert_eq!(per_keyspace_configs[&1].keyspace, 1);
@@ -5415,5 +5977,37 @@ mod tests {
         assert_eq!(per_keyspace_configs[&2].keyspace, 2);
         assert_eq!(per_keyspace_configs[&2].split_size_factor, 1.0);
         assert!(per_keyspace_configs[&2].enable_blob);
+    }
+
+    #[test]
+    fn test_large_raft_entry_requires_crossbeam_memtable() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.raft_entry_max_size = ReadableSize::mb(17);
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("kvengine.enable-crossbeam-memtable = true")
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        assert!(
+            controller
+                .update_config("raftstore.raft-entry-max-size", "17MiB")
+                .is_err()
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = true;
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("raftstore.raft-entry-max-size", "128MiB")
+            .unwrap();
+        assert_eq!(
+            controller.get_current().raft_store.raft_entry_max_size,
+            ReadableSize::mb(128)
+        );
     }
 }

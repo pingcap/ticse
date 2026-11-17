@@ -338,11 +338,11 @@ pub enum IaCapacity {
         main_queue: QueueOptions,
     },
     MemoryCap(AbsoluteOrPercentSize),
-    /// Small queue in memory & main queue in disk.
+    /// Small queue in memory and a configured main-queue target.
     MemoryAndDiskCap(
         AbsoluteOrPercentSize, // mem_cap
         Vec<PathBuf>,          // local_dirs
-        AbsoluteOrPercentSize, // disk_cap
+        AbsoluteOrPercentSize, // main_queue_cap
     ),
 }
 
@@ -561,6 +561,8 @@ impl IaManagerOptionsBuilder {
         }
 
         let mut options = IaManagerOptions {
+            bounded_memory_store: false,
+            memory_limiter: None,
             small_queue: QueueOptions::default(),
             main_queue: QueueOptions::default(),
             segment_size,
@@ -605,6 +607,11 @@ pub struct IaConfig {
     pub mem_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub disk_cap: AbsoluteOrPercentSize,
+    /// Main-queue capacity target for memory-backed IA. Percentages use the
+    /// process/container memory limit and are clamped by the shared retention
+    /// budget at manager startup. Ignored by disk-backed IA.
+    #[online_config(skip)]
+    pub memory_main_queue_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub segment_size: i64,
     #[online_config(skip)]
@@ -644,6 +651,7 @@ impl Default for IaConfig {
         Self {
             mem_cap: Default::default(),
             disk_cap: Default::default(),
+            memory_main_queue_cap: AbsoluteOrPercentSize::Percent(100.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
@@ -668,7 +676,15 @@ impl Default for IaConfig {
 
 impl IaConfig {
     pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
-        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
+        self.to_manager_options_with_main_queue_cap(data_paths, self.disk_cap)
+    }
+
+    pub fn to_manager_options_with_main_queue_cap(
+        &self,
+        data_paths: Vec<PathBuf>,
+        main_queue_cap: AbsoluteOrPercentSize,
+    ) -> Result<IaManagerOptions> {
+        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, main_queue_cap);
         let sync_read_concurrency = if self.disable_sync_read {
             0
         } else {
@@ -703,6 +719,7 @@ impl IaConfig {
         Self {
             mem_cap: 0.into(),
             disk_cap: 0.into(),
+            memory_main_queue_cap: 0.into(),
             ..Default::default()
         }
     }
@@ -727,8 +744,6 @@ pub mod test_util {
         "(disabled)"
     }
 
-    const SEGMENT_POS_MISMATCH_THRESHOLD: usize = 3;
-
     pub fn verify_local_segments(
         segments: &[(FileSegmentIdent, FileSegmentData, Option<QueueItem>)],
         small_cap: i64,
@@ -738,7 +753,7 @@ pub mod test_util {
         let mut total_size = 0;
         let mut small_cached_size = 0;
         let mut main_cached_size = 0;
-        let mut mismatch_segments = vec![];
+        let mut disk_backed_small_size = 0;
         for (ident, segment, queue_item) in segments {
             let history = dump_segment_action_history(*ident);
             debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment,
@@ -771,7 +786,7 @@ pub mod test_util {
                         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1993#issuecomment-2567583092.
                         warn!("pos mismatch, queue: {:?}, store: {:?}", queue_item.pos, segment;
                                 "ident" =>?ident, "segment" => ?segment, "queue_item" => ?queue_item, "history" => ?history);
-                        mismatch_segments.push(ident);
+                        disk_backed_small_size += ident.size();
                     }
                     (QueueItemPos::Main, FileSegmentData::InMem(_)) => {
                         panic!(
@@ -782,14 +797,6 @@ pub mod test_util {
                 },
             }
         }
-
-        assert!(
-            mismatch_segments.len() <= SEGMENT_POS_MISMATCH_THRESHOLD,
-            "pos mismatch: {:?}, segments: {:?}, threshold: {}",
-            mismatch_segments,
-            segments,
-            SEGMENT_POS_MISMATCH_THRESHOLD
-        );
 
         if let Some(expected_total_size) = expected_total_size {
             assert!(total_size <= expected_total_size);
@@ -802,20 +809,20 @@ pub mod test_util {
             "main_cap" => main_cap,
             "total_size" => total_size,
         );
+        // A delayed save can leave a re-admitted small-queue entry on disk.
+        // It still consumes small-queue capacity; bound bytes rather than an
+        // arbitrary number of entries, which depends on segment sizes.
+        let small_queue_size = small_cached_size + disk_backed_small_size;
         assert!(
-            small_cached_size as i64 <= small_cap,
-            "total_size: {}, small_cached_size: {}, small_cap: {}, segments: {:?}",
+            small_queue_size as i64 <= small_cap,
+            "total_size: {}, small_queue_size: {}, small_cap: {}, segments: {:?}",
             total_size,
-            small_cached_size,
+            small_queue_size,
             small_cap,
             segments
         );
-        let mismatch_size = mismatch_segments
-            .iter()
-            .map(|ident| ident.size())
-            .sum::<u64>();
         assert!(
-            main_cached_size as i64 <= main_cap + mismatch_size as i64,
+            main_cached_size as i64 <= main_cap + disk_backed_small_size as i64,
             "total_size: {}, main_cached_size: {}, main_cap: {}, segments: {:?}",
             total_size,
             main_cached_size,
@@ -830,6 +837,43 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::ia::{
+        queue::{QueueItem, QueueItemPos},
+        types::{FileSegmentData, FileSegmentIdent},
+        util::test_util::verify_local_segments,
+    };
+
+    // Model saves completing after the same segments were re-admitted to small.
+    fn disk_backed_small_segments(
+        count: u64,
+        size: u64,
+    ) -> Vec<(FileSegmentIdent, FileSegmentData, Option<QueueItem>)> {
+        (0..count)
+            .map(|i| {
+                (
+                    FileSegmentIdent::new(42, i * size, (i + 1) * size),
+                    FileSegmentData::InStore,
+                    Some(QueueItem {
+                        meta: Default::default(),
+                        pos: QueueItemPos::Small,
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_disk_backed_small_queue_within_capacity() {
+        // Four 66-byte entries fit; the old three-entry limit rejected this state.
+        verify_local_segments(&disk_backed_small_segments(4, 66), 300, 0, Some(264));
+    }
+
+    #[test]
+    #[should_panic(expected = "small_queue_size")]
+    fn test_disk_backed_small_queue_exceeding_capacity() {
+        // Even three entries must fail when their total exceeds small capacity.
+        verify_local_segments(&disk_backed_small_segments(3, 110), 300, 0, Some(330));
+    }
 
     #[test]
     fn test_ia_capacity() {

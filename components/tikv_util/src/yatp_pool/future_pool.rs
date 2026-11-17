@@ -15,7 +15,7 @@ use fail::fail_point;
 use futures::channel::oneshot::{self, Canceled};
 use prometheus::{IntCounter, IntGauge};
 use tracker::TrackedFuture;
-use yatp::task::future;
+use yatp::{queue::Extras, task::future};
 
 pub type ThreadPool = yatp::ThreadPool<future::TaskCell>;
 
@@ -82,7 +82,16 @@ impl FuturePool {
     where
         F: Future + Send + 'static,
     {
-        self.inner.spawn(TrackedFuture::new(future))
+        self.inner.spawn(TrackedFuture::new(future), None)
+    }
+
+    /// Spawns a task with explicit queue metadata, preserving the pool's task
+    /// tracking, admission and task-local initialization.
+    pub fn spawn_with_extras<F>(&self, future: F, extras: Extras) -> Result<(), Full>
+    where
+        F: Future + Send + 'static,
+    {
+        self.inner.spawn(TrackedFuture::new(future), Some(extras))
     }
 
     pub fn spawn_untracked<F>(&self, future: F) -> Result<(), Full>
@@ -160,7 +169,7 @@ impl PoolInner {
         }
     }
 
-    fn spawn<F>(&self, future: F) -> Result<(), Full>
+    fn spawn<F>(&self, future: F, extras: Option<Extras>) -> Result<(), Full>
     where
         F: Future + Send + 'static,
     {
@@ -171,11 +180,15 @@ impl PoolInner {
 
         metrics_running_task_count.inc();
 
-        self.pool.spawn(async move {
-            let _ = future.await;
+        let future = async move {
+            let _ = crate::init_task_local(future).await;
             metrics_handled_task_count.inc();
             metrics_running_task_count.dec();
-        });
+        };
+        match extras {
+            Some(extras) => self.pool.spawn(future::TaskCell::new(future, extras)),
+            None => self.pool.spawn(future),
+        }
         Ok(())
     }
 
@@ -183,7 +196,7 @@ impl PoolInner {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.pool.spawn(future);
+        self.pool.spawn(crate::init_task_local(future));
         Ok(())
     }
 
@@ -203,7 +216,7 @@ impl PoolInner {
         let (tx, rx) = oneshot::channel();
         metrics_running_task_count.inc();
         self.pool.spawn(async move {
-            let res = future.await;
+            let res = crate::init_task_local(future).await;
             metrics_handled_task_count.inc();
             metrics_running_task_count.dec();
             let _ = tx.send(res);
@@ -286,6 +299,31 @@ mod tests {
         fn on_tick(&mut self) {
             (self.tick)();
         }
+    }
+
+    #[test]
+    fn test_tasks_have_isolated_current_regions() {
+        let pool = Builder::new(DefaultTicker)
+            .thread_count(1, 1, 1)
+            .build_future_pool();
+
+        let first_region = block_on(
+            pool.spawn_handle(async {
+                assert_eq!(crate::get_current_region(), 0);
+                crate::set_current_region(42);
+                crate::get_current_region()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first_region, 42);
+
+        let second_region = block_on(
+            pool.spawn_handle(async { crate::get_current_region() })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second_region, 0);
     }
 
     #[test]

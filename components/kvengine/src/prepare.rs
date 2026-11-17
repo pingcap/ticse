@@ -16,7 +16,7 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use dashmap::mapref::entry::Entry;
 use fail::fail_point;
 use file_system::IoType;
@@ -41,6 +41,7 @@ use crate::{
     metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, Error as TableError,
+        blobtable::blobtable::BlobTable,
         file::{FdCache, File, InMemFile, LocalFile},
         fts::FtsCache,
         get_local_dir,
@@ -59,8 +60,8 @@ pub struct PrepareOpts<'a> {
     // The snap contains the current files that need to be reloaded.
     pub reload_snap: Option<kvenginepb::Snapshot>,
     pub table_filter: Option<LoadTableFilterFn>,
-    // encryption_key will be ignored if cs is snapshot or restore_shard.
-    pub encryption_key: Option<EncryptionKey>,
+    // encryption_state will be ignored if cs is snapshot or restore_shard.
+    pub encryption_state: EncryptionState,
     pub meta_pack_reader: Option<&'a MetaPackReader>,
 }
 
@@ -205,7 +206,7 @@ impl EngineCore {
             prepare_type,
             reload_snap,
             table_filter,
-            encryption_key,
+            mut encryption_state,
             meta_pack_reader,
         } = opts;
 
@@ -270,7 +271,7 @@ impl EngineCore {
         }
         if cs.has_initial_flush() {
             let snap = cs.get_initial_flush();
-            self.collect_snap_ids(snap, &mut ids);
+            self.collect_snap_ids(snap, &mut ids)?;
             // Load schema file when prepare initial_flush
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
@@ -304,7 +305,7 @@ impl EngineCore {
             schema_meta = Some(cs.get_update_schema_meta());
         }
         if let Some(reload_snap) = &reload_snap {
-            self.collect_snap_ids(reload_snap, &mut ids);
+            self.collect_snap_ids(reload_snap, &mut ids)?;
         }
         if cs.has_columnar_compaction() {
             let columnar_comp = cs.get_columnar_compaction();
@@ -330,12 +331,11 @@ impl EngineCore {
         for file in cs.get_fts_update().get_l2_add_files() {
             ids.insert(file.get_id(), FileMeta::from_fts_l2_file(file));
         }
-        let mut encryption_key = encryption_key;
         let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
-            self.collect_snap_ids(snap, &mut ids);
+            self.collect_snap_ids(snap, &mut ids)?;
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = encryption_key_from_shard_properties(
+            encryption_state = encryption_state_from_shard_properties(
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
@@ -390,7 +390,7 @@ impl EngineCore {
         info!(
             "{} is preparing change set, loading file by ids", tag;
             "ids" => ?ids.keys(),
-            "encryption_key" => ?encryption_key,
+            "encryption_state" => ?encryption_state,
             "prepare_type" => ?prepare_type,
         );
         self.load_tables_by_ids(
@@ -401,7 +401,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             prepare_type,
-            encryption_key.clone(),
+            encryption_state.clone(),
             meta_pack_reader,
         )?;
 
@@ -410,12 +410,12 @@ impl EngineCore {
                 cs.shard_id,
                 cs.shard_ver,
                 &lock_txn_file_refs,
-                encryption_key.clone(),
+                encryption_state.clone(),
             )?;
             info!(
                 "{} is preparing change set, load lock txn files", tag;
                 "lock_txn_files" => ?cs.lock_txn_files,
-                "encryption_key" => ?encryption_key,
+                "encryption_state" => ?encryption_state,
             );
         }
 
@@ -426,7 +426,15 @@ impl EngineCore {
         Ok(cs)
     }
 
-    fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, FileMeta>) {
+    fn collect_snap_ids(
+        &self,
+        snap: &kvenginepb::Snapshot,
+        ids: &mut HashMap<u64, FileMeta>,
+    ) -> Result<()> {
+        crate::table::blobtable::validate_blob_id_map(
+            &snap.blob_id_map,
+            snap.get_blob_creates().iter().map(|b| b.id),
+        )?;
         for blob in snap.get_blob_creates() {
             ids.insert(blob.id, FileMeta::from_blob_table(blob));
         }
@@ -456,6 +464,7 @@ impl EngineCore {
         for file in snap.get_fts_l2_files() {
             ids.insert(file.id, FileMeta::from_fts_l2_file(file));
         }
+        Ok(())
     }
 
     fn load_tables_by_ids(
@@ -467,7 +476,7 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
         shard_prepare_type: FilePrepareType,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         meta_pack_reader: Option<&MetaPackReader>,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
@@ -540,7 +549,7 @@ impl EngineCore {
                     None,
                     None,
                     FtsCache::disabled(),
-                    encryption_key.clone(),
+                    encryption_state.clone(),
                     self.columnar_meta_cache.clone(),
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
@@ -587,11 +596,11 @@ impl EngineCore {
             if msg_count < self.opts.dfs_load_concurrency_per_request {
                 msg_count += 1;
             } else {
-                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
             }
         }
         for _ in 0..msg_count {
-            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
         }
         PREPARE_COUNTER_VEC.total_files.inc_by(ids.len() as u64);
         info!("{} load tables by ids", tag; "ids" => ids.len(),
@@ -702,7 +711,7 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
         result_rx: &Receiver<Result<LoadRemoteResult>>,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<()> {
         let LoadRemoteResult {
             id,
@@ -745,7 +754,7 @@ impl EngineCore {
             None,
             None,
             FtsCache::disabled(),
-            encryption_key,
+            encryption_state,
             self.columnar_meta_cache.clone(),
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
@@ -785,7 +794,7 @@ impl EngineCore {
             FilePrepareType::Local {
                 transit_from_ia: false,
             },
-            shard.get_encryption_key(),
+            shard.get_encryption_state(),
             None,
         )?;
 
@@ -833,7 +842,7 @@ impl EngineCore {
                 }
                 FileType::Blob => {
                     let blob_file = cs.blob_tables.get(&id).unwrap().clone();
-                    new_blob_tbl_map.insert(id, blob_file);
+                    new_blob_tbl_map.files.insert(id, blob_file);
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
                 FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
@@ -949,6 +958,10 @@ impl EngineCore {
         data: Bytes,
         file_type: FileType,
     ) -> Result<()> {
+        // Schema uploads must be parseable before they can seed the local cache.
+        if file_type == FileType::Schema {
+            SchemaFile::open(Arc::new(InMemFile::new(id, data.clone())))?;
+        }
         let file_path = self.local_file_path(id, file_type);
         let _guard = self.lock_file(id);
         if !file_path.exists() {
@@ -1039,11 +1052,13 @@ impl EngineCore {
         };
         let data_dir = get_local_dir(&data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+        // Stat the file even on a tiny-meta hit: a cached size would let the FD
+        // cache defer opening a missing file until after recovery has finished.
         let mut table_meta_file = self.open_local_file_with_file_path(
             id,
             ia_mgr.get_meta_fd_cache(),
             meta_file_path.clone(),
-            tiny_meta.meta_size(),
+            None,
         );
         if table_meta_file.is_err()
             && let Ok(local_file) = self.open_local_file(id, fm.file_type, tiny_meta.file_size())
@@ -1069,9 +1084,14 @@ impl EngineCore {
             };
         }
         if let Ok(table_meta_file) = table_meta_file {
-            if let Ok(ia_file) =
-                IaFile::open_with_tiny_meta(id, fm, Arc::new(table_meta_file), ia_mgr, tiny_meta)
-            {
+            if let Ok(ia_file) = IaFile::open_with_tiny_meta(
+                id,
+                fm,
+                Arc::new(table_meta_file),
+                ia_mgr,
+                tiny_meta,
+                true,
+            ) {
                 return Ok(Some(ia_file));
             }
         }
@@ -1154,7 +1174,7 @@ impl EngineCore {
             Some(data_len),
         )?;
         let table_meta_file = Arc::new(meta_file);
-        Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?)
+        Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true)?)
     }
 
     fn try_open_local_auto_ia_file(
@@ -1170,16 +1190,12 @@ impl EngineCore {
         Option<IaAutoFile>,
         Option<Arc<dyn File>>, // table_meta_file
     )> {
-        debug_assert_eq!(fm.file_type, FileType::Sst);
         let ia_file = self.try_open_local_ia_file(tag, id, fm, use_direct_io, tiny_meta)?;
         let Some(ia_file) = ia_file else {
             return Ok((None, None));
         };
 
-        let SsTableProperty::MaxTs(max_ts) = SsTableCore::extract_property_from_table_meta_file(
-            ia_file.table_meta_file().as_ref(),
-            PROP_KEY_MAX_TS,
-        )?;
+        let max_ts = read_max_ts_from_table_meta_file(fm, ia_file.table_meta_file().as_ref())?;
         let elapsed = TimeStamp::new(current_ts).duration_since(max_ts.into());
         let target_sc = spec.target_storage_class(elapsed);
         Ok(if target_sc.is_ia() {
@@ -1205,8 +1221,6 @@ impl EngineCore {
         current_ts: u64,
         spec: StorageClassSpec,
     ) -> Result<PreparedFileResult> {
-        debug_assert_eq!(fm.file_type, FileType::Sst);
-
         let table_meta_file = if let Some(table_meta_file) = table_meta_file {
             table_meta_file
         } else {
@@ -1214,10 +1228,7 @@ impl EngineCore {
             Arc::new(InMemFile::new(id, table_meta.clone()))
         };
 
-        let SsTableProperty::MaxTs(max_ts) = SsTableCore::extract_property_from_table_meta_file(
-            table_meta_file.as_ref(),
-            PROP_KEY_MAX_TS,
-        )?;
+        let max_ts = read_max_ts_from_table_meta_file(fm, table_meta_file.as_ref())?;
         let elapsed = TimeStamp::new(current_ts).duration_since(max_ts.into());
         let target_sc = spec.target_storage_class(elapsed);
         let table_data = if target_sc.is_ia() {
@@ -1257,7 +1268,7 @@ impl EngineCore {
             let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx else {
                 unreachable!("ia_ctx should be enabled");
             };
-            IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?
+            IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true)?
         };
 
         let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
@@ -1389,6 +1400,25 @@ pub fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFi
 
 // For safety. Table meta offset should have been fixed. See
 // `ShardMeta::fix_table_meta_offset`.
+/// Reads the `max_ts` property of an auto IA file from its table meta file.
+/// Only L1+ WRITE_CF SSTs and blob tables are auto IA files.
+fn read_max_ts_from_table_meta_file(fm: &FileMeta, table_meta_file: &dyn File) -> Result<u64> {
+    match fm.file_type {
+        FileType::Sst => {
+            let SsTableProperty::MaxTs(max_ts) =
+                SsTableCore::extract_property_from_table_meta_file(
+                    table_meta_file,
+                    PROP_KEY_MAX_TS,
+                )?;
+            Ok(max_ts)
+        }
+        FileType::Blob => Ok(BlobTable::read_max_ts_from_table_meta_file(
+            table_meta_file,
+        )?),
+        file_type => unreachable!("{:?} files are never auto IA", file_type),
+    }
+}
+
 fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -> Result<Bytes> {
     debug_assert!(fm.can_use_ia(), "{}: {}: {:?}", tag, id, fm);
     if fm.table_meta_off > 0 {
@@ -1407,6 +1437,11 @@ fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -
             debug_assert!(false);
             Ok(data)
         }
+        FileType::Blob => BlobTable::get_meta_data(&data).map_err(|err| {
+            error!("{} validate_table_meta_off: get blob meta data failed", tag;
+                "err" => ?err, "id" => id, "fm" => ?fm);
+            Error::TableError(err)
+        }),
         FileType::VectorIndex => VectorIndexFile::get_meta_data(&data).map_err(|err| {
             error!("{} validate_table_meta_off: vector index must have meta offset", tag;
                 "id" => id, "fm" => ?fm);
@@ -1505,7 +1540,7 @@ impl FilePrepareType {
 
     pub fn convert_for_prepare_table(&self, fm: &FileMeta, force_ia: bool) -> Self {
         match fm.file_type {
-            FileType::Sst if fm.can_use_ia() => {
+            FileType::Sst | FileType::Blob if fm.can_use_ia() => {
                 if force_ia {
                     Self::Ia
                 } else {
@@ -1658,7 +1693,7 @@ mod tests {
                             FilePrepareType::Local {
                                 transit_from_ia: false,
                             },
-                            None, // encryption_key
+                            EncryptionState::Disabled,
                             None, // meta_pack_reader
                         )
                     })

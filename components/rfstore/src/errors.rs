@@ -7,7 +7,11 @@ use kvproto::{errorpb, metapb};
 use protobuf::ProtobufError;
 use raftstore::coprocessor::Error as CopError;
 use thiserror::Error;
-use tikv_util::{codec, deadline::set_deadline_exceeded_busy_error};
+use tikv_util::{
+    codec,
+    deadline::set_deadline_exceeded_busy_error,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 
 use crate::store::PeerMsg;
 
@@ -176,6 +180,12 @@ pub enum Error {
 
     #[error("Key errors {0:?}")]
     KeyErrors(Vec<kvproto::kvrpcpb::KeyError>),
+
+    #[error("mismatch peer id {} != {}", .request_peer_id, .store_peer_id)]
+    MismatchPeerId {
+        request_peer_id: u64,
+        store_peer_id: u64,
+    },
 }
 
 impl From<Error> for errorpb::Error {
@@ -240,9 +250,10 @@ impl From<Error> for errorpb::Error {
                 errorpb.mut_read_index_not_ready().set_region_id(region_id);
             }
             Error::Transport(DiscardReason::Full) => {
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason(RAFTSTORE_IS_BUSY.to_owned());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::Raftstore,
+                    RAFTSTORE_IS_BUSY,
+                ));
             }
             Error::Engine(engine_traits::Error::NotInRange {
                 key,
@@ -302,6 +313,15 @@ impl From<Error> for errorpb::Error {
             Error::DeadlineExceeded => {
                 set_deadline_exceeded_busy_error(&mut errorpb);
             }
+            Error::MismatchPeerId {
+                request_peer_id,
+                store_peer_id,
+            } => {
+                let mut e = errorpb::MismatchPeerId::default();
+                e.set_request_peer_id(request_peer_id);
+                e.set_store_peer_id(store_peer_id);
+                errorpb.set_mismatch_peer_id(e);
+            }
             _ => {}
         };
 
@@ -338,6 +358,7 @@ impl ErrorCodeExt for Error {
             Error::Encryption(e) => e.error_code(),
             Error::DataIsNotReady { .. } => error_code::raftstore::DATA_IS_NOT_READY,
             Error::DeadlineExceeded => error_code::raftstore::DEADLINE_EXCEEDED,
+            Error::MismatchPeerId { .. } => error_code::raftstore::MISMATCH_PEER_ID,
 
             Error::Other(_) => error_code::raftstore::UNKNOWN,
             Error::SendPeerMsgError(_) => error_code::raftstore::UNKNOWN,

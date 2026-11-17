@@ -13,6 +13,7 @@ use tidb_query_common::{
     Result, execute_stats::ExecSummaryCollectorEnabled, storage::IntervalRange,
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalWarnings};
+pub(crate) use tikv_util::cooperative_checkpoint;
 use tipb::FieldType;
 
 /// Combines an `ExecSummaryCollector` with another type. This inner type `T`
@@ -87,6 +88,10 @@ pub trait BatchExecutor: Send {
     /// less than `next_batch()`.
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats);
 
+    /// Returns the cumulative bytes scanned by the underlying storage without
+    /// draining execution or storage statistics.
+    fn peek_scanned_bytes_sum(&self) -> usize;
+
     /// Collects underlying storage statistics accumulated during execution and
     /// prepares for next collection.
     ///
@@ -137,11 +142,19 @@ impl<T: BatchExecutor + ?Sized> BatchExecutor for Box<T> {
     }
 
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        (**self).next_batch(scan_rows).await
+        let result = (**self).next_batch(scan_rows).await;
+        // Production executor trees connect every parent and child through a
+        // boxed executor, making this the common post-next_batch checkpoint.
+        cooperative_checkpoint().await;
+        result
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         (**self).collect_exec_stats(dest);
+    }
+
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        (**self).peek_scanned_bytes_sum()
     }
 
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
@@ -192,6 +205,10 @@ impl<C: ExecSummaryCollector + Send, T: BatchExecutor> BatchExecutor
         self.summary_collector
             .collect(&mut dest.summary_per_executor);
         self.inner.collect_exec_stats(dest);
+    }
+
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.inner.peek_scanned_bytes_sum()
     }
 
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {

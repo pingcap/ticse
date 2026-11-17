@@ -19,6 +19,9 @@ use time::Duration as TimeDuration;
 use crate::Result;
 
 pub const SPLIT_REGION_MAX_KEYS_DEF: usize = 1024;
+const RAFT_ENTRY_MAX_SIZE_DEFAULT: ReadableSize = ReadableSize::mb(16);
+/// Maximum configurable Raft entry size.
+pub const MAX_RAFT_ENTRY_SIZE: ReadableSize = ReadableSize::mb(128);
 
 lazy_static! {
     pub static ref CONFIG_RAFTSTORE_GAUGE: prometheus::GaugeVec = register_gauge_vec!(
@@ -330,8 +333,6 @@ pub struct Config {
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
-    /// Whether to tick slower in idle worker.
-    pub idle_worker_tick_slow: bool,
 
     /// Whether to enable kv engine meta diff.
     pub enable_kv_engine_meta_diff: bool,
@@ -357,7 +358,7 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(16),
+            raft_entry_max_size: RAFT_ENTRY_MAX_SIZE_DEFAULT,
             raft_log_compact_sync_interval: ReadableDuration::secs(2),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             raft_log_gc_threshold: 50,
@@ -464,7 +465,6 @@ impl Default for Config {
             // TODO: make its value reasonable
             check_peers_availability_interval: ReadableDuration::secs(30),
             ia_kv_size_discount: 0.5,
-            idle_worker_tick_slow: true,
             // The kv engine meta diff optimization is disabled by default since
             // it adds new meta keys and breaks downgrade compatibility.
             enable_kv_engine_meta_diff: false,
@@ -601,9 +601,10 @@ impl Config {
             ));
         }
 
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
+        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > MAX_RAFT_ENTRY_SIZE.0 {
             return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
+                "raft entry max size should be greater than 0 and less than or equal to {}MiB",
+                MAX_RAFT_ENTRY_SIZE.as_mb()
             ));
         }
 
@@ -1154,9 +1155,9 @@ mod tests {
         cfg.raft_entry_max_size = ReadableSize(0);
         cfg.validate(split_size, false, ReadableSize(0))
             .unwrap_err();
-        cfg.raft_entry_max_size = ReadableSize::mb(16);
+        cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
         cfg.validate(split_size, false, ReadableSize(0)).unwrap();
-        cfg.raft_entry_max_size = ReadableSize::gb(3);
+        cfg.raft_entry_max_size = ReadableSize(MAX_RAFT_ENTRY_SIZE.0 + 1);
         cfg.validate(split_size, false, ReadableSize(0))
             .unwrap_err();
 

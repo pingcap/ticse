@@ -192,7 +192,7 @@ lazy_static! {
     ).unwrap();
     pub static ref COPR_REMOTE_DECISION_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_remote_decision_total",
-        "Total number of remote coprocessor offload decisions",
+        "Total number of remote coprocessor routing decisions by result and reason",
         &["result", "reason"],
     )
     .unwrap();
@@ -200,6 +200,11 @@ lazy_static! {
         "tikv_coprocessor_remote_fallback_total",
         "Total number of remote coprocessor requests that fall back to local execution",
         &["reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_topn_paging_rewrite_total",
+        "Total number of remote TopN requests whose paging size is rewritten before dispatch",
     )
     .unwrap();
     pub static ref COPR_REMOTE_TOTAL_CPU_RATIO: Gauge = register_gauge!(

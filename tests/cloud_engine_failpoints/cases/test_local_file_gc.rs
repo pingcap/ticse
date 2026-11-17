@@ -16,6 +16,7 @@ use security::SecurityConfig;
 use test_cloud_server::{
     ServerClusterBuilder, TikvWorkerOptions, alloc_node_id,
     client::{ClusterClientOptions, CommitAction, MutateOptions, TxnWriteMethod},
+    must_wait,
     oss::prepare_dfs,
 };
 use test_pd_client::PdWrapper;
@@ -205,11 +206,6 @@ fn test_no_mistakenly_delete_txn_files() {
 
     // Enable failpoint to pause after load local files before apply.
     fail::cfg("after_load_local_txn_files", "pause").unwrap();
-    // Leader preloads txn files to local during Scheduler module processing.
-    // During preprocess, we should skip txn file exist-checks, to ensure that our
-    // tests actually cover the logic where the local files are loaded but not
-    // yet applied.
-    fail::cfg("skip_check_txn_file_exists_when_preprocess", "return").unwrap();
 
     let mut client = cluster.new_client_opt(ClusterClientOptions {
         txn_file_max_chunk_size: Some(1024),
@@ -240,6 +236,8 @@ fn test_no_mistakenly_delete_txn_files() {
     // Wait for GC to run (while txn file apply is paused)
     thread::sleep(Duration::from_secs(1));
 
+    // Async prepare tracks unapplied txn files before apply resumes, so GC
+    // must not delete the downloaded files while apply is paused here.
     // Check txn directory: <temp_dir>/cluster_<id>/<node_id>/db/txn/ Assert txn
     // files should NOT be empty (should be protected from GC)
     let config = cluster.get_node_config(node_id);
@@ -283,9 +281,6 @@ fn test_no_mistakenly_delete_txn_files_when_region_split() {
     // Enable failpoint to pause after file download but before apply
     fail::cfg("after_load_local_txn_files", "pause").unwrap();
     fail::cfg("after_gc_collect_kvengine_files", "pause").unwrap();
-    // See the comment in test_no_mistakenly_delete_txn_files for the purpose of
-    // this line.
-    fail::cfg("skip_check_txn_file_exists_when_preprocess", "return").unwrap();
 
     // Create client with txn file support and write data using txn file method
     let mut client = cluster.new_client_opt(ClusterClientOptions {
@@ -543,24 +538,32 @@ fn test_no_pending_files_leak_when_abort_change_set_apply() {
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
     });
 
-    // This test generates at least 2 changeset log, and 1 write log. We skip the
-    // first two cleanups to ensure that at least one changeset log is aborted
-    // early.
-    fail::cfg("before_cleanup_unapplied_pending_files", "2*return").unwrap();
+    // Keep cleanup disabled until a flushed change set has definitely left
+    // pending files behind.
+    fail::cfg("before_cleanup_unapplied_pending_files", "return").unwrap();
 
     let mut client = cluster.new_client();
     let shard_id = client.get_region_id(&i_to_key(0));
-    // Will generate several flush change sets.
     client.put_kv(0..100, i_to_key, i_to_val);
-    // Wait change set apply finish.
-    thread::sleep(Duration::from_secs(1));
+    cluster.flush_memtable(shard_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(shard_id, Duration::from_secs(10)));
 
     let engine = cluster.get_kvengine(node_id);
     let shard = engine.get_shard(shard_id).unwrap();
-    let pending_files = shard.get_unapplied_pending_files();
-    assert!(
-        pending_files.is_empty(),
-        "pending files should be empty after cleanup"
+    must_wait(
+        || !shard.get_unapplied_pending_files().is_empty(),
+        10,
+        || "aborted change set did not leave pending files".to_string(),
+    );
+
+    fail::remove("before_cleanup_unapplied_pending_files");
+    client.put_kv(100..101, i_to_key, i_to_val);
+    cluster.flush_memtable(shard_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(shard_id, Duration::from_secs(10)));
+    must_wait(
+        || shard.get_unapplied_pending_files().is_empty(),
+        10,
+        || "pending files were not cleaned up by the next change set".to_string(),
     );
 }
 

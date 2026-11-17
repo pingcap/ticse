@@ -15,7 +15,6 @@ use arrow_buffer::i256;
 use async_trait::async_trait;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
-use futures::future::try_join_all;
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -39,7 +38,7 @@ use tikv_util::{
         bytes::{decode_bytes, decode_compact_bytes},
         number::{decode_f64, decode_i64, decode_u64, decode_var_i64, decode_var_u64},
     },
-    deadline::Deadline,
+    deadline::{Deadline, timeout_at},
 };
 use tipb::ColumnInfo;
 
@@ -47,11 +46,14 @@ use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
     WRITE_CF,
     dfs::FileType,
-    ia::{manager::IaManager, types::FileSegmentIdent},
+    ia::{
+        manager::{IaManager, PrefetchedSegment},
+        types::FileSegmentIdent,
+    },
     next_async, next_version_async,
     table::{
         self, InnerKey,
-        blobtable::blobtable::BlobTable,
+        blobtable::BlobTables,
         columnar::{
             columnar::{
                 Block, ColumnBuffer, ColumnMeta, ColumnarFile, TableMeta, decompress_pack,
@@ -67,6 +69,8 @@ use crate::{
 
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
+
+pub type ColumnarPrefetchResult = crate::table::Result<(Option<f64>, Vec<PrefetchedSegment>)>;
 
 #[async_trait]
 pub trait ColumnarReader: Send {
@@ -104,12 +108,14 @@ impl ColumnarTableReader {
             .map(|op| Arc::new(op.rough_check(&table_meta)));
         let file = columnar_file.get_file();
         let encryption_ver = columnar_file.get_encryption_ver();
+        let encryption_fid = columnar_file.encryption_fid();
         let handle_reader = ColumnarColumnReader::new(
             file.clone(),
             table_meta.handle_column.clone(),
             false,
             encryption_key.clone(),
             encryption_ver,
+            encryption_fid,
             packs_filter.clone(),
         )?;
         let version_reader = ColumnarColumnReader::new(
@@ -118,6 +124,7 @@ impl ColumnarTableReader {
             false,
             encryption_key.clone(),
             encryption_ver,
+            encryption_fid,
             packs_filter.clone(),
         )?;
         let columns_readers = schema
@@ -137,6 +144,7 @@ impl ColumnarTableReader {
                         false,
                         encryption_key.clone(),
                         encryption_ver,
+                        encryption_fid,
                         packs_filter,
                     )
                 } else {
@@ -147,6 +155,7 @@ impl ColumnarTableReader {
                         true,
                         encryption_key.clone(),
                         encryption_ver,
+                        encryption_fid,
                         packs_filter,
                     )
                 }
@@ -335,9 +344,16 @@ impl ColumnarColumnReader {
         is_default_val: bool,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
+        encryption_fid: u64,
         packs_filter: Option<Arc<FilterOpResults>>,
     ) -> table::Result<ColumnarColumnReader> {
-        let pack_loader = PackLoader::new(file, col_meta.clone(), encryption_key, encryption_ver);
+        let pack_loader = PackLoader::new(
+            file,
+            col_meta.clone(),
+            encryption_key,
+            encryption_ver,
+            encryption_fid,
+        );
         let pack_buffer = ColumnBuffer::new_from_col_info(&col_meta.col_info);
         let default_val = if is_default_val {
             parse_default_val(&col_meta.col_info)?
@@ -514,6 +530,7 @@ struct PackLoader {
     uncompressed_buf: AVec<u8>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
+    encryption_fid: u64,
 }
 
 impl PackLoader {
@@ -522,6 +539,7 @@ impl PackLoader {
         col_meta: Arc<ColumnMeta>,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
+        encryption_fid: u64,
     ) -> PackLoader {
         PackLoader {
             file,
@@ -531,6 +549,7 @@ impl PackLoader {
             segment_content_offset: 0,
             encryption_key,
             encryption_ver,
+            encryption_fid,
             compressed_buf: vec![],
             uncompressed_buf: avec![],
         }
@@ -618,10 +637,14 @@ impl PackLoader {
             self.compressed_buf.clear();
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(self.encryption_ver)
-                .unwrap();
+                .map_err(|_| {
+                    crate::table::Error::EncryptionKeyUnavailable(
+                        "encryption key is not ready".to_owned(),
+                    )
+                })?;
             encryption_key.decrypt(
                 decryption_buf,
-                self.file.id(),
+                self.encryption_fid,
                 pack_offset,
                 &mut self.compressed_buf,
             );
@@ -664,8 +687,8 @@ pub trait ColumnarFilterReader: Send {
         _ia_mgr: &IaManager,
         _keyspace_id: u32,
         _timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
-        Ok(None)
+    ) -> ColumnarPrefetchResult {
+        Ok((None, Vec::new()))
     }
 
     // Try read block, return the number of rows read and whether the reader is
@@ -846,39 +869,64 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         ia_mgr: &IaManager,
         keyspace_id: u32,
         timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> ColumnarPrefetchResult {
         let (idents, total_segments) = self.src.get_remote_segments()?;
         if idents.is_empty() {
             // No need to prefetch, return 1.0 cache hit.
-            return Ok(Some(1.0));
+            return Ok((Some(1.0), Vec::new()));
         }
 
-        let _enter = ia_mgr.enter_runtime();
-        let mut tasks = vec![];
         let deadline = Deadline::from_now(timeout);
-        let prefetch_segments = idents.len();
-        for ident in idents {
+        let mut segments = idents
+            .into_iter()
+            .map(|ident| (ident, FileType::Columnar))
+            .collect::<Vec<_>>();
+        segments.sort_unstable();
+        segments.dedup();
+        let Some(reservations) = timeout_at(deadline, ia_mgr.reserve_prefetch(&segments))
+            .await
+            .map_err(|_| {
+                crate::table::Error::DeadlineExceeded(format!("{} reserve prefetch timeout", tag))
+            })?
+            .map_err(|err| {
+                crate::table::Error::Other(format!("reserve prefetch failed: {err:?}"))
+            })?
+        else {
+            return Ok((None, Vec::new()));
+        };
+        let mut reservations = reservations.into_iter();
+        let mut tasks = tokio::task::JoinSet::new();
+        let prefetch_segments = segments.len();
+        let _enter = ia_mgr.enter_runtime();
+        for (ident, ftype) in segments {
             let mgr = ia_mgr.clone();
+            let reservation = reservations.next();
             let task = async move {
-                mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None)
+                mgr.prefetch_segment(ident, ftype, keyspace_id, deadline, None, true, reservation)
                     .await
             };
-            tasks.push(tokio::spawn(task));
+            tasks.spawn(task);
         }
+        drop(_enter);
 
-        match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
-            Ok(res) => {
-                let res = res.map_err(|err| -> crate::table::Error {
-                    crate::table::Error::Other(format!(
-                        "{} prefetch segment failed: {:?}",
-                        tag, err
-                    ))
+        let collect = async move {
+            let mut results = Vec::with_capacity(tasks.len());
+            while let Some(result) = tasks.join_next().await {
+                let result = result.map_err(|err| {
+                    crate::table::Error::Other(format!("prefetch task failed: {err:?}"))
                 })?;
-                res.into_iter().collect::<crate::table::Result<()>>()?;
+                results.push(result?);
+            }
+            Ok::<_, crate::table::Error>(results)
+        };
+
+        match timeout_at(deadline, collect).await {
+            Ok(res) => {
+                let retained = res?.into_iter().flatten().collect();
                 let cache_hit = (total_segments - prefetch_segments) as f64 / total_segments as f64;
                 info!("{} prefetch ia remote segments", tag;
                     "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
-                Ok(Some(cache_hit))
+                Ok((Some(cache_hit), retained))
             }
             Err(_) => Err(crate::table::Error::DeadlineExceeded(format!(
                 "{} prefetch ia remote segments timeout",
@@ -1515,12 +1563,13 @@ pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<V
 pub struct ColumnarRowTableReader {
     schema: Schema,
     iter: Box<dyn table::Iterator>,
-    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    blob_tbls: Option<Arc<BlobTables>>,
     prefix: Vec<u8>,
     default_vals: Vec<Option<Vec<u8>>>,
     is_int_handle: bool,
     check_schema: bool,
     max_col_id: i32,
+    schema_version: i64,
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
 }
@@ -1529,9 +1578,20 @@ impl ColumnarRowTableReader {
     pub fn new(
         schema: Schema,
         iter: Box<dyn table::Iterator>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
+    ) -> table::Result<ColumnarRowTableReader> {
+        Self::new_with_schema_version(schema, iter, blob_tbls, check_schema, encryption_key, 0)
+    }
+
+    pub fn new_with_schema_version(
+        schema: Schema,
+        iter: Box<dyn table::Iterator>,
+        blob_tbls: Option<Arc<BlobTables>>,
+        check_schema: bool,
+        encryption_key: Option<EncryptionKey>,
+        schema_version: i64,
     ) -> table::Result<ColumnarRowTableReader> {
         let mut prefix = encode_row_key(schema.table_id, 0);
         prefix.truncate(PREFIX_LEN);
@@ -1552,8 +1612,18 @@ impl ColumnarRowTableReader {
             is_int_handle,
             check_schema,
             max_col_id,
+            schema_version,
             encryption_key,
             decryption_buf: vec![],
+        })
+    }
+
+    fn schema_out_of_date(&self, column_id: i64, detail: impl Into<String>) -> table::Error {
+        table::Error::SchemaOutOfDate(table::SchemaOutOfDateInfo {
+            schema_ver: self.schema_version,
+            table_id: self.schema.table_id,
+            column_id,
+            detail: detail.into(),
         })
     }
 
@@ -1609,7 +1679,7 @@ impl ColumnarRowTableReader {
             let blob_tbl = self
                 .blob_tbls
                 .as_ref()
-                .and_then(|tbls| tbls.get(&blob_ref.fid))
+                .and_then(|tbls| tbls.get_by_ref(&blob_ref))
                 .ok_or_else(|| {
                     table::Error::Other(format!(
                         "{ctx} blob table not found (fid={})",
@@ -1661,11 +1731,7 @@ impl ColumnarRowTableReader {
                     && matches!(datums_map.get(&col_id).unwrap(), Datum::Null)
                     && !col_buf.nullable
                 {
-                    let err_info = format!(
-                        "tbl:{} col:{} null_in_not_null",
-                        self.schema.table_id, col_id
-                    );
-                    return Err(table::Error::SchemaOutOfDate(err_info));
+                    return Err(self.schema_out_of_date(col_id, "null_in_not_null"));
                 }
                 Self::push_col_buf_with_row_v1_datum(
                     col_buf,
@@ -1705,11 +1771,7 @@ impl ColumnarRowTableReader {
             } else {
                 // The column is skipped in row data and should be read as NULL value, but the
                 // ColumnBuffer is not nullable.
-                let err_info = format!(
-                    "tbl:{} col:{} read null for not null column",
-                    self.schema.table_id, col_id
-                );
-                return Err(table::Error::SchemaOutOfDate(err_info));
+                return Err(self.schema_out_of_date(col_id, "read null for not null column"));
             }
         }
 
@@ -1721,8 +1783,10 @@ impl ColumnarRowTableReader {
         if self.check_schema {
             let row_max_col_id = row_slice.max_col_id();
             if self.max_col_id < row_max_col_id {
-                let err_info = format!("tbl:{} col:{}", self.schema.table_id, row_max_col_id);
-                return Err(table::Error::SchemaOutOfDate(err_info));
+                return Err(self.schema_out_of_date(
+                    row_max_col_id as i64,
+                    "row contains newer column".to_owned(),
+                ));
             }
         }
 
@@ -1733,11 +1797,7 @@ impl ColumnarRowTableReader {
             assert_eq!(col_buf.col_id as i64, col_id);
             if row_slice.search_in_null_ids(col_id) {
                 if self.check_schema && !col_buf.nullable {
-                    let err_info = format!(
-                        "tbl:{} col:{} null_in_not_null",
-                        self.schema.table_id, col_id
-                    );
-                    return Err(table::Error::SchemaOutOfDate(err_info));
+                    return Err(self.schema_out_of_date(col_id, "null_in_not_null"));
                 }
                 col_buf.push_null();
                 continue;
@@ -1790,11 +1850,7 @@ impl ColumnarRowTableReader {
             } else {
                 // The column is skipped in row data and should be read as NULL value, but the
                 // ColumnBuffer is not nullable.
-                let err_info = format!(
-                    "tbl:{} col:{} read null for not null column",
-                    self.schema.table_id, col_id
-                );
-                return Err(table::Error::SchemaOutOfDate(err_info));
+                return Err(self.schema_out_of_date(col_id, "read null for not null column"));
             }
         }
         Ok(())
@@ -2149,19 +2205,20 @@ impl RowMvccReader {
     pub fn new(
         schema: Schema,
         iters: Vec<Box<dyn table::Iterator>>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         read_ts: u64,
     ) -> table::Result<Self> {
         let merge_iter = build_prefixed_row_merge_iter(schema.table_id, iters);
         Ok(Self {
-            row_reader: ColumnarRowTableReader::new(
+            row_reader: ColumnarRowTableReader::new_with_schema_version(
                 schema,
                 merge_iter,
                 blob_tbls,
                 check_schema,
                 encryption_key,
+                0,
             )?,
             read_ts,
         })
@@ -2256,20 +2313,22 @@ impl RowToColumnarReader {
     pub fn new(
         schema: Schema,
         iters: Vec<Box<dyn table::Iterator>>,
-        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        blob_tbls: Option<Arc<BlobTables>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
+        schema_version: i64,
         safe_ts: u64,
         level: u32,
     ) -> table::Result<Self> {
         let merge_iter = build_prefixed_row_merge_iter(schema.table_id, iters);
         Ok(Self {
-            row_reader: ColumnarRowTableReader::new(
+            row_reader: ColumnarRowTableReader::new_with_schema_version(
                 schema,
                 merge_iter,
                 blob_tbls,
                 check_schema,
                 encryption_key,
+                schema_version,
             )?,
             safe_ts,
             level,
@@ -2965,6 +3024,40 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn test_encrypted_columnar_uses_origin_fid_after_file_id_remap() {
+        const ORIGIN_FILE_ID: u64 = 10;
+        const REMAPPED_FILE_ID: u64 = 20;
+
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let encryption_key = new_test_encryption_key();
+        let (file, mut ref_rows) = build_table_with_encryption(
+            ORIGIN_FILE_ID,
+            std::slice::from_ref(&schema),
+            100,
+            150,
+            100,
+            false,
+            Some(encryption_key.clone()),
+        );
+        let file_data = file.read_all().unwrap();
+        let remapped_file: Arc<dyn File> = Arc::new(InMemFile::new(REMAPPED_FILE_ID, file_data));
+        let columnar_file =
+            ColumnarFile::open(remapped_file, None, ColumnarMetaCache::default()).unwrap();
+
+        assert_eq!(columnar_file.id(), REMAPPED_FILE_ID);
+        assert_eq!(columnar_file.get_origin_fid(), Some(ORIGIN_FILE_ID));
+
+        let mut reader =
+            ColumnarTableReader::new(&columnar_file, schema.clone(), None, Some(encryption_key))
+                .unwrap();
+        block_on(reader.seek(&0u64.to_le_bytes())).unwrap();
+        let mut block = Block::new(&schema);
+        block_on(reader.read(&mut block, 100)).unwrap();
+        verify_with_ref_rows(&block, &ref_rows.pop().unwrap());
+    }
+
     fn new_mvcc_reader(
         schema: &Schema,
         files: &[Arc<dyn File>],
@@ -3495,7 +3588,7 @@ pub mod tests {
             .decode_row_columns_v2(&mut block, &row_val)
             .unwrap_err();
         match err {
-            table::Error::SchemaOutOfDate(info) => assert!(info.contains("null_in_not_null")),
+            table::Error::SchemaOutOfDate(info) => assert_eq!(info.detail, "null_in_not_null"),
             other => panic!("unexpected error: {:?}", other),
         }
     }
@@ -3519,7 +3612,7 @@ pub mod tests {
             .decode_row_columns_v1(&mut block, &row_val)
             .unwrap_err();
         match err {
-            table::Error::SchemaOutOfDate(info) => assert!(info.contains("null_in_not_null")),
+            table::Error::SchemaOutOfDate(info) => assert_eq!(info.detail, "null_in_not_null"),
             other => panic!("unexpected error: {:?}", other),
         }
     }
@@ -3553,7 +3646,9 @@ pub mod tests {
         let mut block = Block::new(&schema);
         let err = block_on(row_tbl_reader.read(&mut block, 16)).unwrap_err();
         match err {
-            table::Error::SchemaOutOfDate(info) => assert!(info.contains("read null")),
+            table::Error::SchemaOutOfDate(info) => {
+                assert_eq!(info.detail, "read null for not null column")
+            }
             other => panic!("unexpected error: {:?}", other),
         }
 
@@ -3645,6 +3740,7 @@ pub mod tests {
             None,
             true,
             None,
+            0,
             safe_ts,
             0,
         )
@@ -3688,7 +3784,8 @@ pub mod tests {
 
         let iter = cf_tbl.get_cf(WRITE_CF).new_iterator(false);
         let mut row_reader =
-            RowToColumnarReader::new(schema.clone(), vec![iter], None, true, None, 200, 2).unwrap();
+            RowToColumnarReader::new(schema.clone(), vec![iter], None, true, None, 0, 200, 2)
+                .unwrap();
         block_on(row_reader.set_unbounded_handle_range()).unwrap();
 
         let mut block = Block::new(&schema);
@@ -3768,6 +3865,7 @@ pub mod tests {
             None,
             true,
             None,
+            0,
             safe_ts,
             0,
         )

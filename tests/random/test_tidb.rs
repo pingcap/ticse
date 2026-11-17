@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     io::Write as _,
     ops::Div,
     path::{Path, PathBuf},
@@ -15,15 +16,15 @@ use kvengine::{
     dfs::DFSConfig,
     ia::util::IaConfig,
     metrics::{
-        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
-        ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
+        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
+        ENGINE_STORAGE_CLASS_TRANSITION_COUNTER, ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER,
     },
     table::blobtable::builder::BlobTableBuildOptions,
 };
 use native_br::metrics::NATIVE_BR_BACKUP_SUCCESS;
 use pd_client::{
     pd_control,
-    pd_control::{OpKind, PdControl, PdScheduleConfig},
+    pd_control::{KeyspaceGroupParams, OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
 use schema::schema::{StorageClassSpec, StorageClassTransitionInfo};
@@ -35,13 +36,17 @@ use test_cloud_server::{
     TikvWorkerOptions, oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url,
     try_wait_async,
 };
-use test_pd_client::PdWrapper;
-use tikv::{config::TikvConfig, server::config::GrpcCompressionType};
+use test_pd_client::{PdClientExt, PdWrapper};
+use tikv::{
+    config::TikvConfig, server::config::GrpcCompressionType,
+    storage::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER,
+};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
     sys::SysQuota,
     time::Instant,
+    warn,
 };
 use tokio::runtime::Runtime;
 
@@ -76,13 +81,14 @@ pub(crate) const TIKV_WORKERS_COUNT: usize = 5;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
+const PD_NEXTGEN_BIN_ENV_KEY: &str = "PD_NEXTGEN_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const PD_TSO_SVC_COUNT: usize = 2;
 
-const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
-const TIDB_NEXT_GEN_BIN_ENV_KEY: &str = "TIDB_NEXT_GEN_BIN";
+pub(crate) const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
+const TIDB_NEXTGEN_BIN_ENV_KEY: &str = "TIDB_NEXTGEN_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
@@ -91,6 +97,7 @@ pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(600); // T
 pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 pub(crate) const TIDB_GC_INTERVAL: &str = "60s";
 pub(crate) const TIDB_GC_LIFETIME: &str = "90s";
+const TIDB_POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
 pub(crate) const TIKV_WORKER_BIN_ENV_KEY: &str = "TIKV_WORKER_BIN";
@@ -107,13 +114,10 @@ pub(crate) const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 
 pub(crate) const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
 pub(crate) const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
-pub(crate) const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
 pub(crate) const UNIQUE_WORKLOAD_SWITCH_ENV_KEY: &str = "UNIQUE_WORKLOAD";
-pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
 pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
-pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE_NODE";
 pub(crate) const ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY: &str =
     "ENABLE_COLUMNAR_FULLTEXT_WORKLOAD";
@@ -137,6 +141,9 @@ const DFS_LOAD_MEMORY_USAGE: u64 = 256 * 1024 * 1024; // 256MB
 #[test]
 fn test_random_with_tidb() {
     init_logger();
+    let temp_dir = std::env::temp_dir();
+    tikv_util::set_panic_hook(false, temp_dir.to_str().unwrap()); // To prevent temp dirs from being dropped on error.
+
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -148,13 +155,13 @@ fn test_random_with_tidb() {
 
     let test_duration = Duration::from_secs(env_param("TEST_DURATION", TEST_DURATION));
 
-    let switches = Switches::from_env();
+    let switches = normalized_switches();
     info!("switches: {:?}", switches);
 
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, INITIAL_KEYSPACE_COUNT);
     let mut cluster = prepare_cluster(
         &dfs_config,
         &security_conf,
@@ -168,7 +175,14 @@ fn test_random_with_tidb() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_config,
+        &runtime,
+        INITIAL_KEYSPACE_COUNT,
+    );
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
@@ -196,6 +210,10 @@ fn test_random_with_tidb() {
         running.stop();
         for handle in async_handles {
             handle.await.unwrap();
+        }
+        if switches.tpc_switch_on {
+            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+            final_check_tpcc(&tc, &keyspace_manager, &tpc_bin, TPCC_WORKLOAD_CONCURRENCY).await;
         }
 
         // Make stats stable
@@ -233,8 +251,14 @@ fn test_random_with_tidb() {
 pub(crate) fn prepare_tidb_cluster(
     security_config: &SecurityConfig,
     switches: &Switches,
+    initial_keyspace_count: usize,
 ) -> TidbCluster {
-    let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
+    let pd_bin_env = if !switches.tidb_next_gen {
+        PD_BIN_ENV_KEY
+    } else {
+        PD_NEXTGEN_BIN_ENV_KEY
+    };
+    let pd_bin = std::env::var(pd_bin_env).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(PD_PORT_DEFAULT);
@@ -242,7 +266,7 @@ pub(crate) fn prepare_tidb_cluster(
     let tidb_bin_env = if !switches.tidb_next_gen {
         TIDB_BIN_ENV_KEY
     } else {
-        TIDB_NEXT_GEN_BIN_ENV_KEY
+        TIDB_NEXTGEN_BIN_ENV_KEY
     };
     let tidb_bin = std::env::var(tidb_bin_env).expect("env TIDB_BIN is not set");
     let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
@@ -265,8 +289,7 @@ pub(crate) fn prepare_tidb_cluster(
         ..Default::default()
     };
 
-    let mut rng = rand::thread_rng();
-    let pd_mode = if rng.gen_ratio(1, 10) {
+    let pd_mode = if !switches.enable_pd_microservices {
         PdServerMode::Normal
     } else {
         PdServerMode::MicroServices {
@@ -282,7 +305,7 @@ pub(crate) fn prepare_tidb_cluster(
         tidb_port_base,
         tidb_status_port_base,
         tiflash_bin.map(PathBuf::from),
-        INITIAL_KEYSPACE_COUNT as u16,
+        initial_keyspace_count as u16,
         security_config,
         switches.tidb_next_gen,
     );
@@ -325,7 +348,7 @@ pub(crate) fn prepare_cluster(
             ..Default::default()
         },
     );
-    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
+    if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);
@@ -334,6 +357,15 @@ pub(crate) fn prepare_cluster(
     // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
     let (keyspace_ids, keyspace_names) =
         get_pre_alloc_keyspaces(initial_keyspace_count, &pd_control);
+    if switches.enable_keyspace_group {
+        assert!(
+            switches.enable_pd_microservices,
+            "keyspace group requires PD microservices"
+        );
+        // Assign user keyspaces to a dedicated TSO keyspace group before any
+        // component (TiDB/CDC) allocates TSO for them.
+        setup_tso_keyspace_group(&pd_control, &cluster.get_pd_client_ext(), &keyspace_names);
+    }
 
     // TODO: create by API to be uniform with test PD.
     // TODO: enable encryption.
@@ -463,6 +495,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
         conf.gc.enable_safe_point_v2 = true;
 
+        conf.cdc.enable = switches.enable_tikv_cdc;
+
         if switches.remote_cop_min_block_size > 0 {
             let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
             let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
@@ -471,6 +505,80 @@ pub(crate) fn generate_update_conf_fn<'a>(
             conf.kvengine.remote_coprocessor_min_blocks_size = switches.remote_cop_min_block_size;
         }
     }
+}
+
+/// TSO keyspace group id that pre-allocated user keyspaces are assigned to
+/// when `switches.enable_keyspace_group` is on. Fresh PD per iteration
+/// guarantees group 0 is the only existing group. See
+/// https://github.com/tidbcloud/cloud-storage-engine/issues/6276.
+pub(crate) const USER_TSO_KEYSPACE_GROUP_ID: u32 = 1;
+
+/// Creates a `basic` TSO keyspace group, allocates TSO service nodes to it,
+/// and assigns the given user keyspaces to it, so their transactions allocate
+/// TSO from an independent TSO domain. Pre-allocated keyspaces initially land
+/// in group 0, so explicit reassignment is required; using `basic` avoids the
+/// user-kind-match constraint.
+///
+/// Requires PD API-service mode; must run before TiDB bootstrap so the
+/// keyspaces' first TSO allocations already come from the new group. Blocks
+/// until `get_min_tso` succeeds, which proves every group (including the new
+/// one) has an elected primary serving TSO.
+pub(crate) fn setup_tso_keyspace_group(
+    pd_control: &PdControl,
+    pd_client: &Arc<dyn PdClientExt>,
+    keyspace_names: &[String],
+) {
+    block_on(pd_control.create_keyspace_groups(&[KeyspaceGroupParams {
+        id: USER_TSO_KEYSPACE_GROUP_ID,
+        user_kind: "basic".to_string(),
+        members: vec![],
+        keyspaces: vec![],
+    }]))
+    .unwrap();
+    block_on(
+        pd_control.alloc_keyspace_group_nodes(USER_TSO_KEYSPACE_GROUP_ID, PD_TSO_SVC_COUNT as u32),
+    )
+    .unwrap();
+    for name in keyspace_names {
+        block_on(pd_control.update_keyspace_config(
+            name,
+            HashMap::from([(
+                "tso_keyspace_group_id".to_string(),
+                USER_TSO_KEYSPACE_GROUP_ID.to_string(),
+            )]),
+        ))
+        .unwrap();
+        let meta = block_on(pd_control.get_keyspace_by_name_fresh_group(name)).unwrap();
+        assert_eq!(
+            meta.config.get("tso_keyspace_group_id"),
+            Some(&USER_TSO_KEYSPACE_GROUP_ID.to_string()),
+            "keyspace {name} is not assigned to TSO keyspace group {USER_TSO_KEYSPACE_GROUP_ID}",
+        );
+    }
+    // The new group's primary may not be elected yet, and `get_min_tso` errors
+    // while any group's primary is unelected.
+    let start = Instant::now_coarse();
+    let min_tso = loop {
+        match block_on(pd_client.get_min_tso()) {
+            Ok(min_tso) => break min_tso,
+            Err(e) => {
+                assert!(
+                    start.saturating_elapsed() < Duration::from_secs(30),
+                    "TSO keyspace group {} is not serving after 30s: {:?}",
+                    USER_TSO_KEYSPACE_GROUP_ID,
+                    e,
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    };
+    let group0_tso = block_on(pd_client.get_tso()).unwrap();
+    info!("user keyspaces assigned to TSO keyspace group";
+        "group_id" => USER_TSO_KEYSPACE_GROUP_ID,
+        "keyspaces" => ?keyspace_names,
+        "min_tso" => min_tso.into_inner(),
+        "group0_tso" => group0_tso.into_inner(),
+    );
 }
 
 pub(crate) fn get_pre_alloc_keyspaces(
@@ -498,6 +606,7 @@ pub(crate) fn start_components(
     switches: &Switches,
     dfs_config: &DFSConfig,
     runtime: &Runtime,
+    initial_keyspace_count: usize,
 ) {
     let mut tasks = vec![];
 
@@ -508,7 +617,7 @@ pub(crate) fn start_components(
         let gc_lifetime = switches.tidb_gc_lifetime.clone();
         runtime.spawn(async move {
             tc.start_tidb(
-                INITIAL_KEYSPACE_COUNT as u16,
+                initial_keyspace_count as u16,
                 TIDB_HEALTHY_TIMEOUT,
                 TIDB_LOG_LEVEL,
                 StartTidbOptions {
@@ -557,6 +666,9 @@ pub(crate) fn prepare_workloads(
 ) {
     runtime.block_on(prepare_tidb_variables(tc, keyspace_manager, switches));
 
+    let first_keyspace_id = keyspace_manager
+        .get_first_keyspace()
+        .expect("no workload keyspace");
     let mut prepare_tasks = vec![];
     if switches.tpc_switch_on {
         let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
@@ -576,7 +688,7 @@ pub(crate) fn prepare_workloads(
         prepare_tasks.push(runtime.spawn(prepare_jepsen_bank(
             tc.clone(),
             keyspace_manager.clone(),
-            JEPSEN_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             switches.tiflash_switch_on.then_some(TIFLASH_SERVER_COUNT),
         )));
     }
@@ -584,7 +696,7 @@ pub(crate) fn prepare_workloads(
         prepare_tasks.push(runtime.spawn(prepare_unique_workload(
             tc.clone(),
             keyspace_manager.clone(),
-            UNIQUE_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
         )));
     }
     if switches.columnar_switch_on {
@@ -592,7 +704,7 @@ pub(crate) fn prepare_workloads(
         prepare_tasks.push(runtime.spawn(prepare_columnar(
             tc.clone(),
             keyspace_manager.clone(),
-            COLUMNAR_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             switches.vector_common_handle,
             switches.enable_columnar_fulltext_workload,
         )));
@@ -602,7 +714,7 @@ pub(crate) fn prepare_workloads(
         .unwrap();
 }
 
-async fn prepare_tidb_variables(
+pub(crate) async fn prepare_tidb_variables(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
@@ -647,9 +759,14 @@ pub(crate) async fn collect_tables(
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
 ) -> Vec<Arc<TableMeta>> {
-    if switches.ia_table_ratio <= 0.0 {
+    if !switches.ia_table_enabled() {
+        // TiDB `release-nextgen-202603` does not have column `TIDB_STORAGE_CLASS` in
+        // `INFORMATION_SCHEMA.TABLES`.
         return vec![];
     }
+    let first_keyspace_id = keyspace_manager
+        .get_first_keyspace()
+        .expect("no workload keyspace");
     let mut tables = vec![];
     let all_keyspaces = keyspace_manager.get_all_keyspaces();
 
@@ -673,7 +790,7 @@ pub(crate) async fn collect_tables(
             query_table_meta(
                 tc,
                 keyspace_manager,
-                JEPSEN_WORKLOAD_KEYSPACE,
+                first_keyspace_id,
                 BANK_DB_NAME,
                 ACCOUNTS_TABLE_NAME,
             )
@@ -687,7 +804,7 @@ pub(crate) async fn collect_tables(
             query_table_meta(
                 tc,
                 keyspace_manager,
-                UNIQUE_WORKLOAD_KEYSPACE,
+                first_keyspace_id,
                 UNIQUE_DB_NAME,
                 UNIQUE_TABLE_NAME,
             )
@@ -727,6 +844,9 @@ pub(crate) fn start_workloads(
     tables: &[Arc<TableMeta>],
     running: Running,
 ) -> Vec<tokio::task::JoinHandle<()>> {
+    let first_keyspace_id = keyspace_manager
+        .get_first_keyspace()
+        .expect("no workload keyspace");
     let mut async_handles = vec![];
     if switches.tpc_switch_on {
         let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).unwrap();
@@ -745,7 +865,7 @@ pub(crate) fn start_workloads(
         async_handles.push(runtime.spawn(run_jepsen_bank(
             tc.clone(),
             keyspace_manager.clone(),
-            JEPSEN_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             switches.global_use_txn_file && switches.jepsen_use_txn_file,
             switches.tiflash_switch_on,
             running.clone(),
@@ -755,7 +875,7 @@ pub(crate) fn start_workloads(
         async_handles.push(runtime.spawn(run_unique_workload(
             tc.clone(),
             keyspace_manager.clone(),
-            UNIQUE_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             switches.global_use_txn_file,
             switches.unique_ddl_switch_on,
             running.clone(),
@@ -766,12 +886,12 @@ pub(crate) fn start_workloads(
             tc.clone(),
             pd_client.clone(),
             keyspace_manager.clone(),
-            COLUMNAR_WORKLOAD_KEYSPACE,
+            first_keyspace_id,
             running.clone(),
             switches.clone(),
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if switches.ia_table_enabled() && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),
@@ -870,6 +990,7 @@ pub(crate) async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 pub(crate) async fn check_and_stop_components(tc: &TidbCluster) {
     tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
     tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+    close_all_tidb_pools().await;
     tc.tidb.stop_all(); // To stop background tasks.
     if let Some(tiflash) = tc.tiflash.as_ref() {
         tiflash.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
@@ -883,10 +1004,24 @@ pub(crate) async fn verify_cluster(
     switches: &Switches,
     tables: &[Arc<TableMeta>],
 ) {
-    if switches.ia_table_ratio > 0.0 {
+    if switches.ia_table_enabled() {
         check_storage_class(cluster, tables, Duration::from_secs(240));
     }
-    assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
+    assert_eq!(
+        ENGINE_IA_SYNC_READ_COUNTER.get(),
+        0,
+        "unexpected IA sync reads"
+    );
+    assert_eq!(
+        TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER.get(),
+        0,
+        "unexpected txn-file lock rejects on normal path"
+    );
+    assert_eq!(
+        ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.get(),
+        0,
+        "unexpected EXTRA_CF entry in txn-file conflict scan"
+    );
 
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
@@ -954,12 +1089,14 @@ pub(crate) fn get_tidb_conn_params(
 #[derive(Clone, Copy)]
 pub(crate) struct ConnectTidbOptions {
     pub statements_log_level: log::LevelFilter,
+    acquire_timeout: Duration,
 }
 
 impl Default for ConnectTidbOptions {
     fn default() -> Self {
         Self {
             statements_log_level: log::LevelFilter::Debug,
+            acquire_timeout: tidb_conn_acquire_timeout(),
         }
     }
 }
@@ -968,8 +1105,21 @@ impl ConnectTidbOptions {
     pub(crate) fn log_statements() -> Self {
         Self {
             statements_log_level: log::LevelFilter::Info,
+            ..Default::default()
         }
     }
+}
+
+fn tidb_conn_acquire_timeout() -> Duration {
+    std::env::var("TIDB_CONN_ACQUIRE_TIMEOUT")
+        .map(|value| value.parse::<ReadableDuration>().unwrap())
+        .unwrap_or(ReadableDuration::secs(30))
+        .0
+}
+
+pub(crate) fn tidb_pool_options() -> sqlx::mysql::MySqlPoolOptions {
+    sqlx::mysql::MySqlPoolOptions::new()
+        .connect_timeout(ConnectTidbOptions::default().acquire_timeout)
 }
 
 async fn connect_tidb_impl(
@@ -988,9 +1138,14 @@ async fn connect_tidb_impl(
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
+        .connect_timeout(tidb_opts.acquire_timeout)
         .connect_with(opts)
         .await
         .unwrap()
+}
+
+lazy_static::lazy_static! {
+    static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
 }
 
 pub(crate) async fn connect_tidb_opts(
@@ -999,10 +1154,6 @@ pub(crate) async fn connect_tidb_opts(
     keyspace_id: u32,
     tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
-    lazy_static::lazy_static! {
-        static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
-    }
-
     match POOLS.entry(keyspace_id) {
         DashMapEntry::Occupied(entry) => entry.get().clone(),
         DashMapEntry::Vacant(entry) => {
@@ -1010,6 +1161,31 @@ pub(crate) async fn connect_tidb_opts(
             entry.insert(pool.clone());
             pool
         }
+    }
+}
+
+/// Best-effort close of cached TiDB pools before shutting down TiDB. An
+/// outstanding connection can prevent a pool from closing, so the total wait
+/// is bounded and shutdown proceeds even when a close times out. A later
+/// `connect_tidb*` call creates a fresh pool instead of using a closed one.
+/// Call this only once all TiDB traffic is done; a concurrent `connect_tidb*`
+/// may race and insert a pool that stays open.
+pub(crate) async fn close_all_tidb_pools() {
+    let keyspace_ids = POOLS.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
+    let mut pools = Vec::with_capacity(keyspace_ids.len());
+    for keyspace_id in keyspace_ids {
+        if let Some((_, pool)) = POOLS.remove(&keyspace_id) {
+            pools.push(pool);
+        }
+    }
+    if tokio::time::timeout(
+        TIDB_POOL_CLOSE_TIMEOUT,
+        futures::future::join_all(pools.iter().map(|pool| pool.close())),
+    )
+    .await
+    .is_err()
+    {
+        warn!("timed out closing TiDB pools; proceeding with shutdown"; "timeout" => ?TIDB_POOL_CLOSE_TIMEOUT);
     }
 }
 
@@ -1113,9 +1289,15 @@ pub(crate) struct Switches {
     pub enable_columnar_partition_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
     pub enable_blob: bool,
+    pub enable_tikv_cdc: bool,
+    pub enable_pd_microservices: bool,
+    pub enable_keyspace_group: bool,
+
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
     pub rep_resolve_locks_fp_ratio: f64,
     pub rep_lazy_load_shards: bool,
+    pub rep_cdc_newarch: bool,
+    pub cdc_keyspace_count: usize,
 }
 
 impl Switches {
@@ -1153,10 +1335,19 @@ impl Switches {
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
+        let enable_tikv_cdc = false;
+
+        let enable_pd_microservices = rng.gen_ratio(9, 10);
+        let enable_keyspace_group = enable_pd_microservices && env_switch("ENABLE_KEYSPACE_GROUP");
+
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
-        let rep_lazy_load_shards = rng.gen_bool(0.5);
+        let rep_lazy_load_shards =
+            rng.gen_bool(env_param("REP_LAZY_LOAD_SHARDS_RATIO", 0.5f64).clamp(0.0, 1.0));
+        let rep_cdc_newarch = env_switch_opt("REP_CDC_NEWARCH", 0);
+        let cdc_keyspace_count = env_param("CDC_KEYSPACE_COUNT", 2);
+
         Self {
             for_serverless,
             remote_cop_min_block_size,
@@ -1184,11 +1375,45 @@ impl Switches {
             enable_columnar_partition_workload,
             enable_columnar_fulltext_workload,
             enable_blob,
+            enable_tikv_cdc,
+            enable_pd_microservices,
+            enable_keyspace_group,
             rep_log_level,
             rep_resolve_locks_fp_ratio,
             rep_lazy_load_shards,
+            rep_cdc_newarch,
+            cdc_keyspace_count,
         }
     }
+
+    pub fn ia_table_enabled(&self) -> bool {
+        self.ia_table_ratio > 0.0
+    }
+}
+
+pub(crate) fn normalized_switches() -> Switches {
+    let mut switches = Switches::from_env();
+    if switches.tidb_next_gen {
+        if switches.global_use_txn_file {
+            warn!(
+                "normalize switch";
+                "switch" => "global_use_txn_file",
+                "old" => true,
+                "new" => false,
+            );
+            switches.global_use_txn_file = false;
+        }
+        if switches.ia_table_enabled() {
+            warn!(
+                "normalize switch";
+                "switch" => "ia_table_ratio",
+                "old" => switches.ia_table_ratio,
+                "new" => 0.0,
+            );
+            switches.ia_table_ratio = 0.0;
+        }
+    }
+    switches
 }
 
 #[allow(dead_code)]
@@ -1222,7 +1447,12 @@ impl WorkloadStats {
         let unique_ddl = UNIQUE_TABLE_DDL_COUNTER.load(Ordering::SeqCst);
         let async_shards = ASYNC_SHARD_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .lower_bound
+                .get()
+                + ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                    .measured
+                    .get();
         let backup_count = NATIVE_BR_BACKUP_SUCCESS.get();
         let alter_tables = (
             ALTER_TABLE_NON_IA_COUNTER.load(Ordering::SeqCst),

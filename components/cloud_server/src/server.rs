@@ -147,7 +147,6 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     local_addr: SocketAddr,
     // Transport.
     trans: ServerTransport<T, S>,
-    trans_idle: ServerTransport<T, S>,
     _raft_router: T,
 
     // Currently load statistics is done in the thread.
@@ -265,11 +264,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             raft_router.clone(),
             grpc_thread_load.clone(),
         );
-        let raft_client = RaftClient::new(conn_builder.clone());
+        let raft_client = RaftClient::new(conn_builder);
         let trans = ServerTransport::new(raft_client);
-
-        let raft_idle_client = RaftClient::new(conn_builder);
-        let trans_idle = ServerTransport::new(raft_idle_client);
 
         let svr = Server {
             env: Arc::clone(&env),
@@ -277,7 +273,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             grpc_mem_quota: mem_quota,
             local_addr: addr,
             trans,
-            trans_idle,
             _raft_router: raft_router,
             stats_pool,
             grpc_thread_load,
@@ -297,10 +292,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
     pub fn transport(&self) -> ServerTransport<T, S> {
         self.trans.clone()
-    }
-
-    pub fn transport_idle(&self) -> ServerTransport<T, S> {
-        self.trans_idle.clone()
     }
 
     pub fn env(&self) -> Arc<Environment> {

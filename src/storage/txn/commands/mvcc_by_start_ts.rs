@@ -44,7 +44,7 @@ impl<S: Snapshot + 'static> ReadCommand<S> for MvccByStartTs {
     #[maybe_async]
     async fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult> {
         let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
-        match reader.seek_ts(self.start_ts)? {
+        match reader.seek_ts(self.start_ts).await? {
             Some(key) => {
                 let result = find_mvcc_infos_by_key(&mut reader, &key, TimeStamp::max()).await;
                 statistics.add(&reader.take_statistics());

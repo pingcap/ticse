@@ -16,7 +16,6 @@ async-trait = { workspace = true }
 bstr = { workspace = true }
 builtin_dfs = { workspace = true }
 bytes = { workspace = true }
-causal_ts = { workspace = true }
 chrono = { workspace = true }
 cloud_server = { workspace = true, features = ["testexport"] }
 cloud_worker = { workspace = true, features = ["testexport"] }
@@ -40,6 +39,7 @@ kvproto = { workspace = true }
 lazy_static = { workspace = true }
 libc = { workspace = true }
 load_data = { workspace = true }
+log = { workspace = true }
 log_wrappers = { workspace = true }
 native_br = { workspace = true }
 nix = { workspace = true }
@@ -76,7 +76,7 @@ tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 txn_types = { workspace = true }
 url = { workspace = true }

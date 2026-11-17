@@ -12,7 +12,6 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use causal_ts::CausalTsProviderImpl;
 use cloud_server::{RaftKv, TikvServer, server::GRPC_THREAD_PREFIX};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
@@ -55,7 +54,7 @@ use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    error, info,
+    debug, error, info,
     store::find_peer,
     sys::SysQuota,
     thd_name,
@@ -63,6 +62,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use tokio_util::context::TokioContext;
 
 use crate::{
     alloc_node_id_vec,
@@ -112,6 +112,7 @@ pub struct ServerCluster {
     nodes_count: usize,
     tikv_worker_configs: HashMap<u16 /* idx */, cloud_worker::Config>,
     tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
+    tikv_api_worker: Option<CloudWorker>,
     schema_manager: Option<CloudWorker>,
     stopped: bool,
 
@@ -168,6 +169,7 @@ impl ServerCluster {
             nodes_count,
             tikv_worker_configs: Default::default(),
             tikv_workers: Default::default(),
+            tikv_api_worker: None,
             schema_manager: None,
             stopped: false,
             memory_capacity_ratio,
@@ -357,6 +359,9 @@ impl ServerCluster {
         for (_, worker) in self.tikv_workers.drain() {
             worker.shutdown();
         }
+        if let Some(worker) = self.tikv_api_worker.take() {
+            worker.shutdown();
+        }
         if let Some(schema_manager) = self.schema_manager.take() {
             schema_manager.shutdown()
         }
@@ -515,17 +520,22 @@ impl ServerCluster {
 
     pub fn wait_region_replicated_ext(&self, key: &[u8], replica_cnt: usize, accept_learner: bool) {
         let encoded_key = encode_bytes(key);
-        for _ in 0..30 {
+        let timeout = Duration::from_secs(30);
+        let max_retry_interval = Duration::from_millis(100);
+        let start = Instant::now_coarse();
+        let mut retry_interval = Duration::from_millis(10);
+        while start.saturating_elapsed() < timeout {
             let region_info = match self.pd_client.get_region_info(&encoded_key) {
                 Ok(region_info) => region_info,
                 Err(err) => {
                     // The region may not exist during split. Retry.
                     warn!("get_region_info failed"; "encoded_key" => Value::key(&encoded_key), "err" => ?err);
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(retry_interval);
+                    retry_interval = retry_interval.saturating_mul(2).min(max_retry_interval);
                     continue;
                 }
             };
-            info!("wait region replicated"; "region" => ?region_info);
+            debug!("wait region replicated"; "region" => ?region_info);
             let region_id = region_info.id;
             let region_ver = region_info.get_region_epoch().version;
             let peer_count = region_info
@@ -554,7 +564,8 @@ impl ServerCluster {
                     return;
                 }
             }
-            std::thread::sleep(Duration::from_millis(1000));
+            std::thread::sleep(retry_interval);
+            retry_interval = retry_interval.saturating_mul(2).min(max_retry_interval);
         }
         panic!("region is not replicated");
     }
@@ -569,7 +580,7 @@ impl ServerCluster {
             if self.pd_client.get_regions_number() == count {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "pd region count not match, {} != {}",
@@ -587,7 +598,7 @@ impl ServerCluster {
             if region_count >= min_count {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "pd region count {} < min_count({})",
@@ -596,13 +607,13 @@ impl ServerCluster {
     }
 
     pub fn wait_keys_split(&self, key1: &[u8], key2: &[u8]) {
-        for _ in 0..10 {
+        for _ in 0..100 {
             let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
             let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
             if r1.id != r2.id {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "key {} and {} expected to be split into different regions but didn't. all regions: {:?}",
@@ -613,13 +624,13 @@ impl ServerCluster {
     }
 
     pub fn wait_keys_merged(&self, key1: &[u8], key2: &[u8]) {
-        for _ in 0..100 {
+        for _ in 0..1000 {
             let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
             let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
             if r1.id == r2.id {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!(
             "key {} and {} expected to be merged into the same region but didn't. all regions: {:?}",
@@ -687,11 +698,11 @@ impl ServerCluster {
             }
         }
         let server = self.servers.get(&node_id).unwrap();
-        for _ in 0..30 {
+        for _ in 0..300 {
             if server.get_kv_engine().get_all_shard_id_vers().is_empty() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!("kvengine is not empty");
     }
@@ -974,6 +985,10 @@ impl ServerCluster {
         let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
             panic!("no tikv config found");
         });
+        let pd_endpoints = opts
+            .pd_control_endpoints
+            .clone()
+            .unwrap_or_else(|| self.pd_endpoints().to_vec());
         let worker_count = worker_ids.len();
         let first_worker_idx = worker_ids[0];
         let last_worker_idx = worker_ids[worker_count - 1];
@@ -982,12 +997,11 @@ impl ServerCluster {
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 
-            let memory_upper_threshold = if worker_count > 1 && idx == last_worker_idx {
-                // Small threshold to cover the process of handling memory limit exceeded.
-                (opts.kv_target_file_size.0 * 32).into()
-            } else {
-                AbsoluteOrPercentSize::Percent(20.0)
-            };
+            let memory_upper_threshold = tikv_worker_memory_upper_threshold(
+                worker_count > 1 && idx == last_worker_idx,
+                opts.kv_target_file_size,
+                opts.cop_block_cache_size,
+            );
 
             // Timeouts of `tikv_config.dfs.conn_options` is small to cover DFS worker
             // unhealthy. Reset to normal values for tikv workers.
@@ -1005,7 +1019,7 @@ impl ServerCluster {
             let mut tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
-                pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
+                pd: pd_client::Config::new(pd_endpoints.clone()),
                 update_interval: TIKV_WORKER_UPDATE_INTERVAL,
                 security: tikv_config.security.clone(),
                 dfs,
@@ -1030,6 +1044,7 @@ impl ServerCluster {
                     restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
                     ..Default::default()
                 },
+                ia_segment_store: opts.ia_segment_store,
                 ia: IaConfig {
                     segment_size: opts.ia_segment_size,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
@@ -1045,6 +1060,11 @@ impl ServerCluster {
                 memory_upper_threshold,
                 ..Default::default()
             };
+
+            tikv_worker_conf
+                .compaction_streaming
+                .min_streamed_input_size = opts.streaming_min_streamed_input_size;
+            tikv_worker_conf.compaction_streaming.enabled = opts.streaming_enabled;
 
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
             // The value is not used as replication worker is disabled.
@@ -1082,6 +1102,45 @@ impl ServerCluster {
         for (_, child) in self.tikv_workers.drain() {
             child.shutdown();
         }
+    }
+
+    /// Starts a CloudWorker dedicated to native backup and restore APIs.
+    pub fn start_tikv_api_worker(&mut self, worker_id: u16, native_br: NativeBrConfig) {
+        assert!(self.tikv_api_worker.is_none());
+        let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
+            panic!("no tikv config found");
+        });
+        let data_dir = self.tmp_dir.path().join(format!("tikv-api-{worker_id}"));
+        std::fs::create_dir_all(&data_dir)
+            .unwrap_or_else(|err| panic!("create dir {data_dir:?} failed: {err:?}"));
+
+        // Store-side tests use aggressive DFS timeouts to exercise failures. The API
+        // worker itself should use the normal client defaults, like other CloudWorkers.
+        let mut dfs = tikv_config.dfs.clone();
+        dfs.conn_options = DFSConnOptions::default();
+        let config = cloud_worker::Config {
+            addr: tikv_worker_addr(worker_id),
+            cop_addr: String::new(),
+            pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
+            security: tikv_config.security.clone(),
+            dfs,
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            native_br,
+            memory_upper_threshold: TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF,
+            ..Default::default()
+        };
+
+        let mut worker = CloudWorker::new(config, None, 2, self.get_pure_pd_client());
+        worker.start();
+        self.tikv_api_worker = Some(worker);
+    }
+
+    /// Returns the fixed endpoint of the dedicated native-BR API worker.
+    pub fn tikv_api_endpoint(&self) -> &str {
+        self.tikv_api_worker
+            .as_ref()
+            .expect("tikv-api worker is not started")
+            .addr()
     }
 
     pub async fn tikv_workers_must_healthy(&self, timeout: Duration) {
@@ -1166,14 +1225,14 @@ impl ServerCluster {
             ),
         };
 
-        let _enter = self.get_dfs().unwrap().get_runtime().enter();
+        let runtime = self.get_dfs().unwrap().get_runtime().handle().clone();
 
         let pd_client = self.get_pure_pd_client();
         let stores = pd_client.get_all_stores(true).unwrap();
         let mut handles = vec![];
         for store in stores {
             let security_mgr = self.security_mgr.clone();
-            handles.push(tokio::spawn(Self::request_major_compaction_on_store(
+            handles.push(runtime.spawn(Self::request_major_compaction_on_store(
                 security_mgr,
                 store,
                 query.clone(),
@@ -1223,7 +1282,7 @@ impl ServerCluster {
             timeout.as_secs() as usize,
         )
         .await
-        .unwrap_or_else(|err: hyper::Error| {
+        .unwrap_or_else(|err: security::HttpClientError| {
             panic!("request major compaction failed: {:?}: {:?}", query, err);
         });
     }
@@ -1276,22 +1335,28 @@ impl ServerCluster {
             let schema_file_id = pd_client.alloc_id().unwrap();
 
             let fs = self.get_dfs().unwrap();
-            let _enter = fs.get_runtime().enter();
-            fs.create(
-                schema_file_id,
-                schema_data.clone(),
-                dfs::Options::default().with_type(FileType::Schema),
+            let runtime = fs.get_runtime().handle().clone();
+            TokioContext::new(
+                fs.create(
+                    schema_file_id,
+                    schema_data.clone(),
+                    dfs::Options::default().with_type(FileType::Schema),
+                ),
+                runtime.clone(),
             )
             .await
             .unwrap();
             let schema_file =
                 SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
             let stores = pd_client.get_all_stores(true).unwrap();
-            broadcast_schema_file_request_and_check(
-                &stores,
-                keyspace_id,
-                &schema_file,
-                Duration::from_secs(30),
+            TokioContext::new(
+                broadcast_schema_file_request_and_check(
+                    &stores,
+                    keyspace_id,
+                    &schema_file,
+                    Duration::from_secs(30),
+                ),
+                runtime,
             )
             .await;
         }
@@ -1372,7 +1437,7 @@ impl ServerCluster {
                                                                * tolerance. */
                 store_cache_ttl: ReadableDuration::secs(5),
             };
-            let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime)
+            let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime, 0)
                 .expect("create ThroughputLimiter failed");
             Arc::new(limiter)
         })
@@ -1396,13 +1461,6 @@ impl ServerCluster {
         if let Err(e) = fs::remove_file(&path) {
             warn!("remove panic region mark failed: {:?}", e; "path" => ?path);
         }
-    }
-
-    pub fn get_causal_ts_provider(&self, store_id: u64) -> Option<&Arc<CausalTsProviderImpl>> {
-        self.servers
-            .values()
-            .find(|s| s.get_store_id() == store_id)
-            .and_then(|s| s.get_causal_ts_provider())
     }
 }
 
@@ -1719,16 +1777,28 @@ pub struct TikvWorkerOptions {
     pub cop_block_cache_size: ReadableSize,
     pub register: bool,
 
+    pub ia_segment_store: cloud_worker::IaSegmentStore,
     pub ia_segment_size: i64,
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
+    /// Turns on compaction input streaming, as `[compaction-streaming]
+    /// enabled` does in production. Off by default in tests.
+    pub streaming_enabled: bool,
+    /// Streamable inputs below this are never streamed; lower it so tiny test
+    /// inputs are.
+    pub streaming_min_streamed_input_size: ReadableSize,
 
     pub backup_interval: Duration,
     pub backup_delay: Duration,
     pub backup_skip_keyspace_meta: bool,
 
     pub restore_timeout_pd_control: Duration,
+
+    /// Overrides `cloud_worker::Config::pd` for tests that provide a separate
+    /// PD HTTP control shim. The worker still receives its gRPC `PdClient`
+    /// directly from `ServerCluster`.
+    pub pd_control_endpoints: Option<Vec<String>>,
 }
 
 impl Default for TikvWorkerOptions {
@@ -1738,14 +1808,18 @@ impl Default for TikvWorkerOptions {
             kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
             register: true,
+            ia_segment_store: cloud_worker::IaSegmentStore::Disk,
             ia_segment_size: IA_SEGMENT_SIZE_DEF,
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
+            streaming_enabled: false,
+            streaming_min_streamed_input_size: ReadableSize::mb(128),
             backup_interval: Duration::ZERO,
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
+            pd_control_endpoints: None,
         }
     }
 }
@@ -1754,6 +1828,25 @@ impl TikvWorkerOptions {
     pub fn disable_ia(&mut self) {
         self.ia_mem_cap = 0;
         self.ia_disk_cap = 0;
+    }
+}
+
+fn tikv_worker_memory_upper_threshold(
+    memory_limited: bool,
+    kv_target_file_size: ReadableSize,
+    cop_block_cache_size: ReadableSize,
+) -> AbsoluteOrPercentSize {
+    if memory_limited {
+        // Keep a small dynamic-memory budget to cover memory-limit handling.
+        // `memory_upper_threshold` is the total worker budget, so it must also
+        // reserve the block cache that cloud_worker subtracts at startup.
+        let dynamic_memory_limit = kv_target_file_size.0.saturating_mul(32);
+        cop_block_cache_size
+            .0
+            .saturating_add(dynamic_memory_limit)
+            .into()
+    } else {
+        AbsoluteOrPercentSize::Percent(20.0)
     }
 }
 
@@ -1774,7 +1867,7 @@ impl Default for TryWaiter {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(5),
-            interval: Duration::from_millis(100),
+            interval: Duration::from_millis(10),
         }
     }
 }
@@ -1892,7 +1985,7 @@ where
         if f(&t, retry_idx) {
             return Some(true);
         }
-        sleep(Duration::from_millis(100));
+        sleep(Duration::from_millis(10));
         retry_idx += 1;
     }
     Some(false)
@@ -1930,7 +2023,7 @@ where
         if f().await {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     false
 }
@@ -1947,7 +2040,7 @@ where
             Ok(t) => return Ok(t),
             Err(err) => {
                 last_err = Some(err);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
     }
@@ -2284,5 +2377,19 @@ mod tests {
 
         let ok = try_wait(|| true, 1);
         assert!(ok);
+    }
+    #[test]
+    fn test_tikv_worker_memory_limit_reserves_block_cache() {
+        let kv_target_file_size = ReadableSize::kb(32);
+        let cop_block_cache_size = ReadableSize::mb(16);
+
+        let total_memory_limit =
+            tikv_worker_memory_upper_threshold(true, kv_target_file_size, cop_block_cache_size)
+                .as_memory_size();
+
+        assert_eq!(
+            total_memory_limit - cop_block_cache_size.0,
+            kv_target_file_size.0 * 32
+        );
     }
 }

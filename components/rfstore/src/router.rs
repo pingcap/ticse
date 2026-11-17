@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crossbeam::channel::SendError;
 use kvproto::{
     errorpb, metapb,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
@@ -21,6 +22,7 @@ use crate::{
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
         SignificantMsg, StoreMsg, StoreRouter, cmd_resp::message_error,
+        metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL,
     },
 };
 
@@ -101,6 +103,10 @@ impl RaftStoreRouter for LocalReader {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         RaftStoreRouter::significant_send(&self.router, region_id, msg)
     }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        RaftStoreRouter::broadcast_unreachable(&self.router, store_id)
+    }
 }
 
 #[derive(Clone)]
@@ -142,9 +148,27 @@ impl RaftRouter {
     }
 
     pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
-        if let Err(err) = self.peer_sender.send((id, Box::new(msg))) {
-            warn!("send failed {:?}", err)
+        match self.peer_sender.send((id, Box::new(msg))) {
+            Ok(()) => {}
+            // TODO: uncomment this when we cherry-pick tidbcloud/cloud-storage-engine#5316
+            //
+            // Err(TrySendError::Full(_)) => {
+            //     CHANNEL_FULL_COUNTER_VEC
+            //         .with_label_values(&["normal"])
+            //         .inc();
+            //     RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.inc();
+            // }
+            // Err(TrySendError::Disconnected(_)) => {
+            Err(SendError(_)) => {
+                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.disconnected.inc();
+            }
         }
+    }
+
+    /// Sends a peer message directly for integration tests.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn send_peer_msg_for_test(&self, id: u64, msg: PeerMsg) {
+        self.send(id, msg);
     }
 
     pub(crate) fn send_engine_change_set(&self, id: u64, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -230,6 +254,10 @@ impl RaftStoreRouter for RaftRouter {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         let msg = PeerMsg::SignificantMsg(msg);
         self.send(region_id, msg);
+    }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        self.send_store_msg(StoreMsg::StoreUnreachable { store_id });
     }
 }
 

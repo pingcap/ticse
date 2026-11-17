@@ -204,6 +204,7 @@ make_static_metric! {
         region_nonexistent,
         applying_snap,
         disk_full,
+        encryption_apply_paused,
     }
 
     pub label_enum ProposalType {
@@ -245,6 +246,8 @@ make_static_metric! {
         raft_engine_purge,
         peer_msg,
         store_msg,
+        update_gc_safe_point,
+        local_file_gc,
     }
 
     pub label_enum RaftLogGcSkippedReason {
@@ -846,6 +849,13 @@ lazy_static! {
         "Total snapshot generate limit used",
     )
     .unwrap();
+
+    pub static ref KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC: IntGaugeVec =
+    register_int_gauge_vec!(
+        "tikv_raftstore_keyspace_gc_safe_points",
+        "GC safe points by keyspace that has been received by TiKV",
+        &["keyspace_name"]
+    ).unwrap();
 }
 
 lazy_static! {

@@ -222,6 +222,7 @@ impl<T: Simulator> Cluster<T> {
     }
 
     pub fn pre_start_check(&mut self) -> result::Result<(), Box<dyn StdError>> {
+        self.cfg.adjust_cpu_limited_worker_counts();
         for path in &self.paths {
             self.cfg.storage.data_dir = path.path().to_str().unwrap().to_owned();
             self.cfg.validate()?
@@ -234,7 +235,8 @@ impl<T: Simulator> Cluster<T> {
         let master_key = self
             .dfs
             .get_runtime()
-            .block_on(self.cfg.security.new_master_key());
+            .block_on(self.cfg.security.new_master_key())
+            .unwrap_or_else(|e| panic!("failed to decrypt test master key: {}", e));
         let engines = self.do_create_engine(&dir, master_key);
         (engines, dir)
     }
@@ -1476,6 +1478,7 @@ impl<T: Simulator> Cluster<T> {
                         if error.has_epoch_not_match()
                             || error.has_not_leader()
                             || error.has_stale_command()
+                            || error.has_server_is_busy()
                             || error
                                 .get_message()
                                 .contains("peer has not applied to current term")

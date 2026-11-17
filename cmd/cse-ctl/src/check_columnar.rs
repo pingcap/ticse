@@ -143,7 +143,7 @@ async fn check_columnar(
     config: &CheckColumnarConfig,
     max_concurrency: usize,
 ) {
-    let (stores, _) = schema_manager.get_tikv_stores();
+    let stores = schema_manager.get_tikv_stores();
     if stores.is_empty() {
         panic!("no tikv stores found");
     }
@@ -201,7 +201,11 @@ async fn check_columnar(
         total_keyspace_count, total_regions
     );
 
-    let master_key = config.security.new_master_key().await;
+    let master_key = config
+        .security
+        .new_master_key()
+        .await
+        .unwrap_or_else(|err| panic!("failed to decrypt master key: {}", err));
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         ctx.dfs.clone(),

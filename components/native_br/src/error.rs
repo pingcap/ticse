@@ -76,6 +76,12 @@ pub enum Error {
     RfEngine(rfengine::Error),
     #[error("Region version not match expected:{} actual:{}", .expected, .actual)]
     RegionVerNotMatch { expected: u64, actual: u64 },
+    #[error("Region conf version not match expected:{} actual:{}", .expected, .actual)]
+    RegionConfVerNotMatch { expected: u64, actual: u64 },
+    #[error("Region {0} has an unapplied conf change before RestoreShard")]
+    RegionConfChangePending(u64),
+    #[error("source Region {0} epoch changed during online snapshot observation")]
+    SourceRegionEpochChanged(u64),
     #[error("Region {0} not found or no leader")]
     RegionNotFoundOrNoLeader(u64 /* region id */),
     #[error("TiKV store disk full {0:?}")]
@@ -112,6 +118,8 @@ pub enum Error {
     NoSnapshotAvailableError(String),
     #[error("WAL chunk integrity error {0}")]
     WalChunkIntegrityError(String),
+    #[error("Shard range integrity error {0}")]
+    ShardRangeIntegrityError(String),
     #[error("Fetch RfEngine WAL chunk HTTP request error {0}")]
     RfengineHttpRequestError(HttpRequestError),
     #[error("Fetch RfEngine WAL chunk service error {0}")]
@@ -135,7 +143,7 @@ pub enum HttpRequestError {
     #[error("{0} timeout({1:?})")]
     Timeout(String /* message */, std::time::Duration),
     #[error("HTTP request error {0}: {1}")]
-    Http(String /* uri */, hyper::Error),
+    Http(String /* uri */, security::HttpClientError),
 }
 
 impl From<dfs::Error> for Error {

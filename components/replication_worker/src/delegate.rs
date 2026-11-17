@@ -19,7 +19,12 @@ use kvproto::cdcpb;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use resolved_ts::{Resolver, TsSource};
-use tikv_util::{debug, error, info, memory::MemoryQuota, warn};
+use tikv_util::{
+    debug, error, info,
+    memory::MemoryQuota,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+    warn,
+};
 use txn_types::TimeStamp;
 
 use crate::{Error, error::Result, util::build_request_range};
@@ -553,9 +558,10 @@ impl RegionDelegate {
             self.resolver = None;
 
             let mut cdc_err = cdcpb::Error::default();
-            cdc_err
-                .mut_server_is_busy()
-                .set_reason(format!("scan locks failed: {:?}", err));
+            cdc_err.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::ReplicationWorker,
+                format!("scan locks failed: {:?}", err),
+            ));
             self.broadcast_error(cdc_err, conns);
         } else {
             info!("{} handle_scan_locks: drop stale scan error", self.tag(); "snap_version" => snap_version, "err" => ?err);

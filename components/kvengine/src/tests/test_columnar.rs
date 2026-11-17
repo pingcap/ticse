@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     iter::FromIterator,
     rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
@@ -12,8 +13,14 @@ use bytes::{Buf, Bytes};
 use collections::HashSet;
 use futures::executor::block_on;
 use rand::prelude::*;
+use schema::schema::StorageClassSpec;
 use tidb_query_datatype::{
-    codec::table::{encode_row_key, encode_row_key_prefix},
+    FieldTypeAccessor, FieldTypeTp,
+    codec::{
+        data_type::VectorFloat32,
+        mysql::VectorFloat32Encoder,
+        table::{encode_row_key, encode_row_key_prefix},
+    },
     expr::EvalContext,
 };
 
@@ -26,18 +33,21 @@ use crate::{
     shard::{ShardCf, ShardDataBuilder},
     table,
     table::{
-        ChecksumType, SnapVersion,
+        ChecksumType, LZ4_COMPRESSION, SnapVersion,
+        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
         columnar::{
             Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarMetaCache,
-            ColumnarReader, ColumnarRowTableReader, MinMaxIndex,
+            ColumnarReader, ColumnarRowTableReader, MinMaxIndex, new_int_handle_column_info,
+            new_version_column_info,
             tests::{
                 build_table, i_to_common_handle, merge_refs, new_schema, new_schema_with_nullable,
                 verify_with_ref_rows,
             },
         },
         file::{File, InMemFile},
-        schema_file::{SchemaFile, build_schema_file},
+        schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
         sstable::{BlockCache, SsTable},
+        vector_index::{VectorIndexBuilder, VectorIndexFile, VectorIndexes},
     },
     tests::{
         DEF_BLOCK_SIZE, KEYSPACE_ID, Splitter, TestEngine, keyspace_prefix, new_test_engine_opt,
@@ -1324,7 +1334,146 @@ fn new_sst_table_for_columnar(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(
+        Arc::new(file),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap()
+}
+
+/// Builds a row SST whose values are stored in a separate blob table, and
+/// persists both files to DFS.
+fn new_blob_sst_table_for_columnar(
+    engine: &TestEngine,
+    table_id: i64,
+    begin: usize,
+    end: usize,
+    version: u64,
+    remap: bool,
+) -> (SsTable, table::blobtable::BlobTables) {
+    let sst_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let blob_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let physical_id = if remap {
+        engine.id_allocator.alloc_id(1).unwrap()[0]
+    } else {
+        blob_id
+    };
+    let block_size = engine.opts.table_builder_options.block_size;
+    let mut sst_builder = table::sstable::builder::Builder::new(
+        sst_id,
+        block_size,
+        engine.opts.table_builder_options.compression_tps[0],
+        engine.opts.table_builder_options.compression_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    let mut blob_builder = BlobTableBuilder::new(blob_id, LZ4_COMPRESSION, 0, 0, 1024, None);
+    let ctx = Mutex::new(EvalContext::default());
+    for i in begin..end {
+        let key = engine.key_builder.gen_row_inner_key(table_id, i);
+        let row = engine.key_builder.gen_row_val(&ctx, i);
+        let blob_ref = blob_builder
+            .add_blob(key.as_ref(), version, &row, None)
+            .unwrap();
+        let mut val = table::Value::new_with_meta_version(0, version, 0, &[]);
+        val.set_blob_ref();
+        sst_builder.add(key.as_ref(), &val, Some(blob_ref)).unwrap();
+    }
+    let mut sst_buf = Vec::new();
+    sst_builder.finish(0, &mut sst_buf).unwrap();
+    let sst_data = Bytes::from(sst_buf);
+    let blob_data = blob_builder.finish();
+    let fs = engine.fs.clone();
+    let runtime = fs.get_runtime();
+    runtime
+        .block_on(fs.create(sst_id, sst_data.clone(), dfs::Options::default()))
+        .unwrap();
+    runtime
+        .block_on(fs.create(
+            physical_id,
+            blob_data.clone(),
+            dfs::Options::default().with_type(FileType::Blob),
+        ))
+        .unwrap();
+    let sst = SsTable::new(
+        Arc::new(InMemFile::new(sst_id, sst_data)),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap();
+    let blob_table = BlobTable::new(Arc::new(InMemFile::new(physical_id, blob_data))).unwrap();
+    let mut tables = table::blobtable::BlobTables::from(HashMap::from([(physical_id, blob_table)]));
+    if remap {
+        tables.id_map.insert(blob_id, physical_id);
+    }
+    (sst, tables)
+}
+
+#[rstest::rstest]
+#[case::identity(false)]
+#[case::mapped(true)]
+fn test_columnar_major_compaction_reads_blob_values(#[case] remap: bool) {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 30;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    engine.opts.set_build_columnar(true);
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
+    let schema_file_id = allocate_id();
+    let fs = engine.fs.clone();
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_file_id,
+            Bytes::from(schema_file_data.clone()),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(Arc::new(InMemFile::new(
+        schema_file_id,
+        Bytes::from(schema_file_data),
+    )))
+    .unwrap();
+
+    // Install row data whose values all live in a blob table, as if an
+    // earlier compaction had separated them.
+    let (sst, blob_table) = new_blob_sst_table_for_columnar(&engine, table_id, 0, 500, 100, remap);
+    let mut write_cf = ShardCf::new(WRITE_CF);
+    write_cf.set_level(LevelHandler::new(2, vec![sst]));
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    builder.set_blob_tbls(blob_table);
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
+    builder.set_persisted_version(SnapVersion::new(0, 1));
+    shard.set_data(builder.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    // Adding the table to columnar converts its existing row data.
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarMajor {
+        table_ids_to_add: vec![table_id],
+        table_ids_to_clear: vec![],
+        is_manual: false,
+        schema_version: schema_file.get_version(),
+    });
+    let cs = fs
+        .get_runtime()
+        .block_on(engine.compact(shard.clone()))
+        .unwrap()
+        .unwrap();
+
+    let columnar_creates = cs
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_creates();
+    assert!(
+        !columnar_creates.is_empty(),
+        "no columnar file built from blob values: {:?}",
+        cs
+    );
 }
 
 #[test]
@@ -1411,4 +1560,232 @@ fn test_columnar_not_nullable_to_nullable() {
         .unwrap();
     let mut block = Block::new(&schema);
     block_on(mvcc_reader.read_block(&mut block, usize::MAX)).unwrap();
+}
+
+#[test]
+fn test_store_usage_stats_excludes_columnar_from_row_size() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 40;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = new_schema(table_id, true);
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (col_file, _) = build_table(allocate_id(), &schema, 0, 100, 50);
+    let columnar_size = col_file.size();
+    engine
+        .fs
+        .get_runtime()
+        .block_on(engine.fs.create(
+            col_file.id(),
+            col_file.read(0, col_file.size() as usize).unwrap(),
+            opts,
+        ))
+        .unwrap();
+
+    let before = engine.collect_store_usage_stats();
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(col_file, None, ColumnarMetaCache::default()).unwrap(),
+    );
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    shard.set_data(builder.build());
+    shard.set_active(true);
+    shard.refresh_estimated_size_and_entries();
+
+    let after = engine.collect_store_usage_stats();
+    assert_eq!(
+        after.row_size, before.row_size,
+        "row_size must stay row-only when columnar files are added"
+    );
+    assert_eq!(
+        after.leader_columnar_size,
+        before.leader_columnar_size + columnar_size
+    );
+    assert_eq!(after.leader_fts_size, before.leader_fts_size);
+    assert_eq!(after.leader_vector_size, before.leader_vector_size);
+    assert_eq!(after.leader_row_size, after.row_size);
+
+    let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
+    assert_eq!(
+        after.row_size
+            + engine_stats
+                .columnar_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats
+                .fts_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats.vector_indexes.data_size,
+        engine_stats.total_data_size
+    );
+    assert_eq!(
+        after.leader_columnar_size,
+        engine_stats
+            .columnar_levels
+            .iter()
+            .map(|l| l.data_size)
+            .sum::<u64>()
+    );
+
+    shard.set_active(false);
+    let inactive = engine.collect_store_usage_stats();
+    assert_eq!(inactive.row_size, after.row_size);
+    assert_eq!(inactive.leader_row_size, 0);
+    assert_eq!(inactive.leader_columnar_size, 0);
+    assert_eq!(inactive.leader_fts_size, 0);
+    assert_eq!(inactive.leader_vector_size, 0);
+    // total_data_size still includes inactive-shard format sizes; do not sum
+    // leader_*.
+    assert_eq!(
+        inactive.row_size
+            + engine_stats
+                .columnar_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats
+                .fts_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats.vector_indexes.data_size,
+        engine_stats.total_data_size
+    );
+}
+
+fn build_test_vector_index_file(file_id: u64, table_id: i64) -> (VectorIndexFile, Bytes) {
+    const DIMENSION: usize = 3;
+    let snap_version = SnapVersion::from(1);
+    let mut builder =
+        VectorIndexBuilder::new(DIMENSION, "cosine", snap_version, table_id, 1, 1, false).unwrap();
+    let mut vec_col_info = tipb::ColumnInfo::new();
+    vec_col_info.set_column_id(1);
+    vec_col_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+    vec_col_info.set_flen(DIMENSION as isize);
+    let schema = Schema::new(SchemaBuf::new(
+        table_id,
+        new_int_handle_column_info(),
+        new_version_column_info(),
+        vec![vec_col_info],
+        vec![],
+        0,
+        vec![],
+        vec![],
+        StorageClassSpec::default(),
+        None,
+    ));
+    let mut block = Block::new(&schema);
+    for i in 0i64..4 {
+        block.handles.push_value(&i.to_le_bytes());
+        block
+            .versions
+            .push_version(snap_version.into_inner(), false);
+        let vec_f32 = VectorFloat32::copy_from_f32(&[i as f32, (i + 1) as f32, (i + 2) as f32]);
+        let mut buf = vec![];
+        buf.write_vector_float32(vec_f32.as_ref()).unwrap();
+        block.columns[0].push_value(&buf);
+    }
+    builder.add_block(&block, 0).unwrap();
+    let data = Bytes::from(builder.build().unwrap());
+    let vec_file =
+        VectorIndexFile::new(Arc::new(InMemFile::new(file_id, data.clone())), 0, None).unwrap();
+    (vec_file, data)
+}
+
+#[test]
+fn test_store_usage_stats_excludes_vector_from_row_size() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 42;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let file_id = allocate_id();
+    let (vec_file, data) = build_test_vector_index_file(file_id, table_id);
+    let vector_size = data.len() as u64;
+    engine
+        .fs
+        .get_runtime()
+        .block_on(engine.fs.create(
+            file_id,
+            data,
+            dfs::Options::default().with_type(FileType::VectorIndex),
+        ))
+        .unwrap();
+
+    let before = engine.collect_store_usage_stats();
+    let mut vector_indexes = VectorIndexes::default();
+    vector_indexes.add_index_file(vec_file);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_vector_indexes(vector_indexes);
+    shard.set_data(builder.build());
+    shard.set_active(true);
+    shard.refresh_estimated_size_and_entries();
+
+    let after = engine.collect_store_usage_stats();
+    assert_eq!(
+        after.row_size, before.row_size,
+        "row_size must stay row-only when vector index files are added"
+    );
+    assert_eq!(
+        after.leader_vector_size,
+        before.leader_vector_size + vector_size
+    );
+    assert_eq!(after.leader_columnar_size, before.leader_columnar_size);
+    assert_eq!(after.leader_fts_size, before.leader_fts_size);
+    assert_eq!(after.leader_row_size, after.row_size);
+
+    let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
+    assert_eq!(
+        after.row_size
+            + engine_stats
+                .columnar_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats
+                .fts_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats.vector_indexes.data_size,
+        engine_stats.total_data_size
+    );
+    assert_eq!(
+        after.leader_vector_size,
+        engine_stats.vector_indexes.data_size
+    );
+
+    shard.set_active(false);
+    let inactive = engine.collect_store_usage_stats();
+    assert_eq!(inactive.row_size, after.row_size);
+    assert_eq!(inactive.leader_row_size, 0);
+    assert_eq!(inactive.leader_vector_size, 0);
+    assert_eq!(
+        inactive.row_size
+            + engine_stats
+                .columnar_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats
+                .fts_levels
+                .iter()
+                .map(|l| l.data_size)
+                .sum::<u64>()
+            + engine_stats.vector_indexes.data_size,
+        engine_stats.total_data_size
+    );
 }

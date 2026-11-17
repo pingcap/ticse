@@ -2,7 +2,10 @@
 
 mod http;
 mod metrics;
-pub use crate::http::{Error as HttpClientError, HttpClient, RestfulClient, Result as HttpResult};
+pub use crate::http::{
+    Error as HttpClientError, HttpClient, HttpClientOptions, HttpServerConnection, RestfulClient,
+    Result as HttpResult, TlsAcceptor, TlsPeerIdentity, TlsStream, is_http_client_authorized,
+};
 
 #[macro_use]
 extern crate serde_derive;
@@ -15,7 +18,7 @@ use std::{
     time::SystemTime,
 };
 
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyError, MasterKey};
 use collections::HashSet;
 use encryption::EncryptionConfig;
 use grpcio::{
@@ -150,8 +153,9 @@ impl SecurityConfig {
         Ok(true)
     }
 
-    pub async fn new_master_key(&self) -> MasterKey {
-        self.master_key.decrypt().await.unwrap()
+    /// Decrypts and returns the configured master key.
+    pub async fn new_master_key(&self) -> Result<MasterKey, EncryptionKeyError> {
+        self.master_key.decrypt(true).await
     }
 
     pub fn override_from_env(&mut self) {
@@ -400,5 +404,42 @@ mod tests {
         writeln!(file, "something").unwrap();
         assert!(cfg.is_modified(&mut last).unwrap());
         assert!(!cfg.is_modified(&mut last).unwrap());
+    }
+    #[test]
+    fn test_new_master_key_returns_decrypt_error() {
+        let cfg = SecurityConfig {
+            master_key: cloud_encryption::MasterKeyConfig {
+                vendor: "aws".to_owned(),
+                key_id: "test-key".to_owned(),
+                cipher_text: "%%%not-base64%%%".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let err = match rt.block_on(cfg.new_master_key()) {
+            Ok(_) => panic!("invalid master key config should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            cloud_encryption::EncryptionKeyError::InvalidEncryptionMeta(_)
+        ));
+    }
+
+    #[test]
+    fn test_new_master_key_preserves_empty_vendor_legacy_sentinel() {
+        let cfg = SecurityConfig::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let master_key = rt.block_on(cfg.new_master_key()).unwrap();
+        assert!(!master_key.is_valid());
     }
 }

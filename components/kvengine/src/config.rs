@@ -10,15 +10,17 @@ use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
+    compaction::CURRENT_COMPACTOR_VERSION,
     ia::util::IaConfig,
     table::{
-        ChecksumType, blobtable::builder::BlobTableBuildOptions,
-        columnar::ColumnarTableBuildOptions, fts::FtsBuildOptions, sstable::BlockCacheType,
+        ChecksumType, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
+        blobtable::builder::BlobTableBuildOptions, columnar::ColumnarTableBuildOptions,
+        fts::FtsBuildOptions, sstable::BlockCacheType, tiny_meta::MetaPackConfig,
         vector_index::VectorIndexBuildOptions,
     },
 };
 
-pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
+pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = CURRENT_COMPACTOR_VERSION;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
@@ -37,9 +39,8 @@ pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::
 /// disables the rate limit.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS: u64 = 5;
 
-/// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
-/// to use up arena blocks and lead to panic.
-/// See `kvengine::table::memtable::arena::block_cap`.
+/// The maximum configured memtable target size. An individual write can exceed
+/// this target and will cause the memtable to be switched afterward.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 pub const DEFAULT_BASE_SIZE: u64 = 16 << 20; // 16MB
@@ -50,8 +51,13 @@ pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
 pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
+pub const DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS: u64 = 50_000;
 
 pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
+
+/// The largest `blob-table-build-options.max-blob-table-size`, a quarter of
+/// the addressable blob table size.
+const MAX_BLOB_TABLE_SIZE: usize = 1 << 30;
 
 // If the number of panic regions of a table exceeds this threshold, the table
 // will be auto blacklisted.
@@ -142,6 +148,11 @@ pub struct Config {
     /// dynamically determines whether to run on remote or local.
     pub remote_coprocessor_min_process_duration: ReadableDuration,
 
+    /// Maximum non-partition TopN limit executed by the remote cop-worker.
+    /// Larger TopN operators receive `limit - 1` paging so the worker returns
+    /// resumable source rows instead. Zero disables the TiKV-side rewrite.
+    pub remote_coprocessor_topn_max_pushdown_rows: u64,
+
     /// If enabled, TiKV keeps coprocessor requests local when the load-aware
     /// signal is low, even if they match the existing remote offload rules.
     /// The current implementation depends on CPU signals collected through
@@ -177,6 +188,11 @@ pub struct Config {
     /// If enabled, flush large L0 file will split into multiple files.
     #[online_config(skip)]
     pub flush_split_l0: bool,
+
+    /// Use the Crossbeam-backed memtable instead of the original Arena
+    /// implementation. This is a startup-only rollout switch.
+    #[online_config(skip)]
+    pub enable_crossbeam_memtable: bool,
 
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
     #[online_config(skip)]
@@ -227,8 +243,10 @@ pub struct Config {
     #[online_config(skip)]
     pub keyspace_auto_blacklist_threshold: u64,
 
-    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
-    /// memory limit for file loading based on system memory.
+    /// Memory ratio for required DFS file loading (0.0-1.0), used to
+    /// calculate its memory limit from system memory. Best-effort cache reads
+    /// use spare process-memory headroom, with their burst ceiling and bounded
+    /// unreserved allowance derived from this value.
     #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 
@@ -255,6 +273,10 @@ pub struct Config {
 
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
+
+    /// Local SST metadata cache for TiKV startup. Changes require a restart.
+    #[online_config(skip)]
+    pub meta_pack: MetaPackConfig,
 
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
     #[online_config(submodule)]
@@ -298,12 +320,15 @@ impl Default for Config {
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_topn_max_pushdown_rows:
+                DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
             remote_coprocessor_load_aware: false,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
+            enable_crossbeam_memtable: false,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
@@ -318,6 +343,7 @@ impl Default for Config {
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
+            meta_pack: MetaPackConfig::default(),
             ia: IaConfig {
                 mem_cap: AbsoluteOrPercentSize::Percent(15.0),
                 disk_cap: AbsoluteOrPercentSize::Percent(70.0),
@@ -343,6 +369,33 @@ impl Default for Config {
 }
 
 impl Config {
+    fn validate_blob_table_build_options(&self) -> Result<(), Box<dyn Error>> {
+        let opts = &self.blob_table_build_options;
+        if ![NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION].contains(&opts.compression_type) {
+            return Err(format!(
+                "invalid blob-table-build-options.compression-type {}",
+                opts.compression_type
+            )
+            .into());
+        }
+        // A zero threshold would also move empty values and tombstones into
+        // blob tables.
+        if opts.min_blob_size == 0 {
+            return Err("blob-table-build-options.min-blob-size must be positive".into());
+        }
+        // Blob offsets are `BlobOffset`s, and a table grows beyond this size by
+        // its record headers, the last key's versions and its meta, so keep
+        // plenty of headroom.
+        if opts.max_blob_table_size == 0 || opts.max_blob_table_size > MAX_BLOB_TABLE_SIZE {
+            return Err(format!(
+                "blob-table-build-options.max-blob-table-size {} must be in (0, {}]",
+                opts.max_blob_table_size, MAX_BLOB_TABLE_SIZE
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
@@ -385,6 +438,7 @@ impl Config {
                     .into(),
             );
         }
+        self.validate_blob_table_build_options()?;
         let mut keyspace_set = HashSet::new();
         for cfg in &self.per_keyspace_configs {
             if cfg.split_size_factor > 10.0 || cfg.split_size_factor < 0.1 {
@@ -443,6 +497,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_remote_coprocessor_topn_max_pushdown_rows_default() {
+        assert_eq!(
+            Config::default().remote_coprocessor_topn_max_pushdown_rows,
+            DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS
+        );
+    }
+
+    #[test]
+    fn test_crossbeam_memtable_is_disabled_and_startup_only() {
+        let cfg = Config::default();
+        assert!(!cfg.enable_crossbeam_memtable);
+
+        let mut enabled = cfg.clone();
+        enabled.enable_crossbeam_memtable = true;
+        assert!(cfg.diff(&enabled).is_empty());
+    }
 
     #[test]
     fn test_validate_rejects_invalid_ia_to_standard_transition_config() {
@@ -522,6 +594,8 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.remote_coprocessor_topn_max_pushdown_rows =
+            cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
@@ -533,6 +607,7 @@ mod tests {
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
+            "remote_coprocessor_topn_max_pushdown_rows",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
@@ -542,6 +617,35 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_blob_table_build_options() {
+        // An unknown compression type panics the compactor on the first blob.
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.compression_type = 9;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("blob-table-build-options.compression-type"));
+
+        // A zero threshold would move empty values and tombstones into blobs.
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.min_blob_size = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("blob-table-build-options.min-blob-size"));
+
+        // A zero size divides by zero when estimating compaction output files,
+        // and blob offsets are u32 while a table overshoots its target size.
+        for max_blob_table_size in [0, (1 << 30) + 1] {
+            let mut cfg = Config::default();
+            cfg.blob_table_build_options.max_blob_table_size = max_blob_table_size;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("blob-table-build-options.max-blob-table-size"));
+        }
+
+        let mut cfg = Config::default();
+        cfg.blob_table_build_options.max_blob_table_size = 1 << 30;
+        cfg.validate().unwrap();
+        Config::default().validate().unwrap();
     }
 
     #[test]

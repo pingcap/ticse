@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
     path::{Path, PathBuf},
     sync::Arc,
@@ -25,7 +25,7 @@ use rfenginepb::ClusterBackupMeta;
 use rfstore::store::PdIdAllocator;
 use security::SecurityConfig;
 use tempdir::TempDir;
-use tikv_util::{box_err, box_try, info, warn};
+use tikv_util::{box_err, box_try, config::ReadableSize, info, warn};
 use tokio::runtime::RuntimeFlavor;
 use txn_types::TimeStamp;
 use uuid::Uuid;
@@ -37,6 +37,7 @@ use crate::{
     backup::packed_backup_prefixed,
     common::{PACKED_META_NAME_FORMAT, create_pd_client},
     error::Error,
+    limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER},
     lock::LockResolver,
     restore::RestoreConfig,
     restore_keyspace::{
@@ -46,6 +47,73 @@ use crate::{
 };
 
 const WORKING_PATH_PREFIX: &str = "pack";
+
+const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1024 * 1024; // 1MiB
+
+fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
+    let mut sizes = HashMap::new();
+    for cs in packed.get_shards() {
+        if !cs.has_snapshot() {
+            continue;
+        }
+        let snap = cs.get_snapshot();
+
+        for l0 in snap.get_l0_creates() {
+            sizes.insert(l0.id, l0.size as u64);
+        }
+        for table in snap.get_table_creates() {
+            let size = (table.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(table.id, size);
+            }
+        }
+        for blob in snap.get_blob_creates() {
+            let size = blob.meta_offset as u64;
+            if size > 0 {
+                sizes.insert(blob.id, size);
+            }
+        }
+        for col in snap.get_columnar_creates() {
+            let size = (col.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(col.id, size);
+            }
+        }
+        for vec_idx in snap.get_vector_indexes() {
+            for vfile in vec_idx.get_files() {
+                let size = (vfile.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+                if size > 0 {
+                    sizes.insert(vfile.id, size);
+                }
+            }
+        }
+        for file in snap
+            .get_fts_l0_files()
+            .iter()
+            .chain(snap.get_fts_l1_files())
+        {
+            let size = (file.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(file.id, size);
+            }
+        }
+        for file in snap.get_fts_l2_files() {
+            let size = (file.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(file.id, size);
+            }
+        }
+
+        // TODO: Schema and TxnChunk files are not in the size map, so they
+        // fall back to DEFAULT_UNKNOWN_FILE_SIZE_BYTES (1 MiB) at rate-limit
+        // time. Schema files are typically ~360 KB so the default is
+        // conservative enough; TxnChunk files may be larger depending on
+        // TiDB-side txn_chunk_max_size config. To get accurate sizes,
+        // either add a DFS::size_by_key() method, or store chunk size in
+        // the backup metadata.
+    }
+    sizes
+}
 
 pub struct PackContext {
     dfs: Arc<OverlaidFs>,
@@ -388,6 +456,8 @@ pub struct MigratePackEnv {
     dfs: Arc<dyn Dfs>,
     packed: PackedBackup,
     exotic_path: String,
+    limiter: Option<Arc<ByteLimiter>>,
+    file_sizes: HashMap<u64, u64>,
 }
 
 impl MigratePackEnv {
@@ -468,11 +538,43 @@ impl MigratePackEnv {
         if let Err(err) = dfs.delete_object(tmp, format!("temp({uuid})")).await {
             warn!("failed to delete tempfile during loading exotic packed backup."; "err" => ?err);
         }
+        let file_sizes = build_file_size_map(&packed);
         Ok(Self {
             dfs,
             packed,
             exotic_path: exotic_path.to_owned(),
+            limiter: None,
+            file_sizes,
         })
+    }
+
+    pub fn with_rate_limit(
+        mut self,
+        max_throughput: ReadableSize,
+        source: &'static str,
+        request_id: u64,
+    ) -> Self {
+        self.limiter = (max_throughput.0 > 0)
+            .then(|| Arc::new(ByteLimiter::new(max_throughput.0, source, request_id)));
+        self
+    }
+
+    /// Sets an externally-created ByteLimiter (e.g. one sharing a global token
+    /// bucket).
+    pub fn with_byte_limiter(mut self, limiter: Arc<ByteLimiter>) -> Self {
+        self.limiter = Some(limiter);
+        self
+    }
+
+    pub fn limiter(&self) -> Option<Arc<ByteLimiter>> {
+        self.limiter.clone()
+    }
+
+    pub fn estimate_file_size(&self, file: &FileRef) -> u64 {
+        self.file_sizes
+            .get(&file.file_id)
+            .copied()
+            .unwrap_or(DEFAULT_UNKNOWN_FILE_SIZE_BYTES)
     }
 }
 
@@ -505,6 +607,7 @@ impl RestorePackEnv<'_> {
             self.restore_config.clone(),
             self.target_keyspace,
             self.truncate_ts.unwrap_or(packed.backup_ts),
+            None,
         )?;
 
         let restored = restore_keyspace::prepare_and_restore_cluster(
@@ -512,6 +615,8 @@ impl RestorePackEnv<'_> {
             self.restore_config.clone(),
             self.dfs.get_runtime(),
             self.reporter.clone(),
+            None,
+            None,
             None,
         )?;
         Ok(restored)
@@ -627,7 +732,17 @@ impl CopyPackedRun {
             );
             let target_key = self.prefixed(file_key);
             let mut new_file = file.clone();
+            let file_size = self.menv.estimate_file_size(file);
+            let limiter = self.menv.limiter();
+            // NOTE: No unconsume on failure. raw_copy_object is a server-side
+            // S3 copy — data never flows through this process, so we cannot
+            // know how many bytes were actually transferred before the error.
+            // Consuming the budget upfront and not rolling back is intentional:
+            // it keeps the limiter conservative under transient S3 errors.
             futures.push(async move {
+                if let Some(limiter) = limiter.as_ref() {
+                    limiter.consume(file_size).await;
+                }
                 self.menv
                     .dfs
                     .raw_copy_object(&source_key, &target_key, None, None)
@@ -725,26 +840,15 @@ impl UnpackRun {
 
     pub async fn unpack_ssts(&mut self) -> Result<()> {
         let total = self.menv.packed.shards.len();
-        let mut finished = 0usize;
-        let max_conc = 128;
-        let mut futures = FuturesUnordered::new();
-        for cs in self.menv.packed.get_shards().iter() {
+        for (finished, cs) in self.menv.packed.get_shards().iter().enumerate() {
             self.reporter
                 .report_step(UnpackStep::VerifyBackup { total, finished });
-            futures.push(self.verify_changeset_recoverable(cs));
-            if futures.len() >= max_conc {
-                futures.try_next().await?;
-                finished += 1;
-            }
+            Self::verify_changeset_recoverable(cs)?;
         }
-        futures
-            .try_for_each(|()| {
-                finished += 1;
-                self.reporter
-                    .report_step(UnpackStep::VerifyBackup { total, finished });
-                futures::future::ok(())
-            })
-            .await?;
+        self.reporter.report_step(UnpackStep::VerifyBackup {
+            total,
+            finished: total,
+        });
         self.move_files().await?;
         let mut shards = self.menv.packed.take_shards();
         for shard in shards.iter_mut() {
@@ -756,7 +860,14 @@ impl UnpackRun {
 
     async fn paged_allocate_new_ids(&self) -> Result<Vec<u64>> {
         let id_alloc = PdIdAllocator::new(self.pd_client.clone());
-        let to_allocate = self.menv.packed.get_content_file_refs().len();
+        let to_allocate = self
+            .menv
+            .packed
+            .get_content_file_refs()
+            .iter()
+            .map(|file| file.file_id)
+            .collect::<HashSet<_>>()
+            .len();
         let mut new_ids = Vec::with_capacity(to_allocate);
         while new_ids.len() < to_allocate {
             // PD's default configuration allows allocate 1 << 18 tso per `tso` call.
@@ -766,10 +877,7 @@ impl UnpackRun {
             let allocate_batch = Ord::min(MAX_ID_BATCH, need_to_allocate);
             new_ids.extend(id_alloc.alloc_id_async(allocate_batch).await?);
         }
-        assert_eq!(
-            new_ids.len(),
-            self.menv.packed.get_content_file_refs().len()
-        );
+        assert_eq!(new_ids.len(), to_allocate);
         Ok(new_ids)
     }
 
@@ -778,14 +886,16 @@ impl UnpackRun {
         let mut futures = FuturesUnordered::new();
         self.reporter.report_step(UnpackStep::AllocateNewIds);
         let new_ids = self.paged_allocate_new_ids().await?;
-        let total = self.menv.packed.content_file_refs.len();
+        let total = new_ids.len();
         let mut finished = 0usize;
 
+        let mut seen_files = HashSet::with_capacity(total);
         for (file, new_id) in self
             .menv
             .packed
             .get_content_file_refs()
             .iter()
+            .filter(|file| seen_files.insert(file.file_id))
             .zip(new_ids.iter())
         {
             self.reporter
@@ -799,12 +909,9 @@ impl UnpackRun {
                 self.menv.packed.content_bucket,
                 file.get_file_abs_path()
             );
-            let new_id = if file.file_type == FileType::Blob as u32 {
-                file.file_id
-            } else {
-                self.id_remap.insert(file.file_id, *new_id);
-                *new_id
-            };
+            let file_size = self.menv.estimate_file_size(file);
+            self.id_remap.insert(file.file_id, *new_id);
+            let new_id = *new_id;
             let target_key = self.menv.dfs.file_key(
                 new_id,
                 FileType::from_u8(file.file_type as u8).ok_or_else(|| {
@@ -812,7 +919,12 @@ impl UnpackRun {
                 })?,
             );
             let dfs = self.menv.dfs.as_ref();
+            let limiter = self.menv.limiter();
+            // NOTE: Same as copy — no unconsume on failure; see comment above.
             futures.push(async move {
+                if let Some(limiter) = limiter.as_ref() {
+                    limiter.consume(file_size).await;
+                }
                 dfs.raw_copy_object(&source_key, &target_key, None, None)
                     .await?;
                 Result::Ok(())
@@ -831,7 +943,7 @@ impl UnpackRun {
         Ok(())
     }
 
-    async fn verify_changeset_recoverable(&self, changeset: &ChangeSet) -> Result<()> {
+    fn verify_changeset_recoverable(changeset: &ChangeSet) -> Result<()> {
         macro_rules! zz_compatible_check {
             ($e:expr) => {
                 if !$e {
@@ -858,19 +970,14 @@ impl UnpackRun {
         zz_compatible_check!(!changeset.has_update_vector_index());
         zz_compatible_check!(!changeset.clear_columnar);
 
-        // NOTE: maybe parallelize this? this might be slow once there are many blob
-        // files.
-        for blob_file in changeset.get_snapshot().get_blob_creates() {
-            let key = self.menv.dfs.file_key(blob_file.id, FileType::Blob);
-            let conflicting_blob = self.menv.dfs.exist(key.clone(), key).await?;
-            if conflicting_blob {
-                // Note: after a failed restoration this may make the backup cannot be
-                // restored forever, perhaps we need to compare the sha256 between the files.
-                return Err(Error::Incompatible(format!(
-                    "the blob create {:?} conflicts",
-                    blob_file
-                )));
-            }
+        let snap = changeset.get_snapshot();
+        kvengine::table::blobtable::validate_blob_id_map(
+            &snap.blob_id_map,
+            snap.get_blob_creates().iter().map(|b| b.id),
+        )
+        .map_err(|err| Error::Incompatible(err.to_string()))?;
+        if changeset.has_parent() {
+            Self::verify_changeset_recoverable(changeset.get_parent())?;
         }
         Ok(())
     }
@@ -894,7 +1001,26 @@ impl UnpackRun {
             Ok(())
         };
 
-        // Blob files cannot be rewritten as they are referenced by KV pairs directly.
+        // Compose existing reference mappings directly to the new physical IDs.
+        let mapped_files: HashSet<_> = snap.blob_id_map.values().copied().collect();
+        let mut blob_id_map = std::mem::take(&mut snap.blob_id_map);
+        for physical_id in blob_id_map.values_mut() {
+            remap(physical_id, "BlobTable")?;
+        }
+        for blob in snap.mut_blob_creates().iter_mut() {
+            let old_id = blob.id;
+            remap(&mut blob.id, "BlobTable")?;
+            if !mapped_files.contains(&old_id) {
+                blob_id_map.insert(old_id, blob.id);
+            }
+        }
+        blob_id_map.retain(|reference_id, physical_id| reference_id != physical_id);
+        snap.blob_id_map = blob_id_map;
+        kvengine::table::blobtable::validate_blob_id_map(
+            &snap.blob_id_map,
+            snap.get_blob_creates().iter().map(|b| b.id),
+        )
+        .map_err(|err| Error::Incompatible(err.to_string()))?;
         for table_create in snap.mut_table_creates().iter_mut() {
             remap(&mut table_create.id, "NormalTable")?;
         }
@@ -911,6 +1037,18 @@ impl UnpackRun {
             for vfile in vector_index.mut_files().iter_mut() {
                 remap(&mut vfile.id, "VectorIndexFile")?;
             }
+        }
+        for file in snap.mut_fts_l0_files().iter_mut() {
+            remap(&mut file.id, "FtsPackedFile")?;
+        }
+        for file in snap.mut_fts_l1_files().iter_mut() {
+            remap(&mut file.id, "FtsPackedFile")?;
+        }
+        for file in snap.mut_fts_l2_files().iter_mut() {
+            remap(&mut file.id, "FtsDedicatedFile")?;
+        }
+        for pending_l0_id in snap.mut_fts_pending_l0_ids() {
+            remap(pending_l0_id, "FtsPendingColumnarL0")?;
         }
 
         let properties = kvengine::shard::Properties::new().apply_pb(snap.get_properties());
@@ -1058,5 +1196,83 @@ pub mod offline_pd {
 
     fn keyspace_prefix_key(cluster_id: u64) -> Vec<u8> {
         format!("/pd/{}/keyspaces/id/", cluster_id).into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unpack_composes_blob_mappings_across_migrations() {
+        let pd = Arc::new(futures::executor::block_on(OfflinePd::new(1, HashMap::new())).unwrap());
+        let env = MigratePackEnv {
+            dfs: Arc::new(kvengine::dfs::InMemFs::new()),
+            packed: PackedBackup::default(),
+            exotic_path: String::new(),
+            limiter: None,
+            file_sizes: HashMap::new(),
+        };
+        let mut run = UnpackRun::new(env, pd, Arc::new(NoopReporter));
+        let mut cs = ChangeSet::new();
+        for id in [900, 901] {
+            let mut blob = kvenginepb::BlobCreate::new();
+            blob.id = id;
+            cs.mut_snapshot().mut_blob_creates().push(blob);
+        }
+        cs.mut_snapshot().blob_id_map.insert(100, 900);
+        cs.set_parent(cs.clone());
+
+        for (old_ids, new_ids) in [([900, 901], [1200, 1201]), ([1200, 1201], [1500, 1501])] {
+            run.id_remap = old_ids
+                .iter()
+                .copied()
+                .zip(new_ids.iter().copied())
+                .collect();
+            run.rewrite_changeset(&mut cs).unwrap();
+            assert_eq!(
+                cs.get_snapshot().blob_id_map,
+                HashMap::from([(100, new_ids[0]), (901, new_ids[1])])
+            );
+            assert_eq!(
+                cs.get_snapshot().blob_id_map,
+                cs.get_parent().get_snapshot().blob_id_map
+            );
+            assert_eq!(
+                cs.get_snapshot()
+                    .get_blob_creates()
+                    .iter()
+                    .map(|b| b.id)
+                    .collect::<Vec<_>>(),
+                new_ids
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_file_size_map_includes_fts_files() {
+        let mut packed = PackedBackup::new();
+        let mut change_set = ChangeSet::new();
+        let snap = change_set.mut_snapshot();
+
+        let mut l0 = kvenginepb::FtsPackedFileInfo::new();
+        l0.set_id(10);
+        l0.set_meta_offset(100);
+        snap.mut_fts_l0_files().push(l0);
+        let mut l1 = kvenginepb::FtsPackedFileInfo::new();
+        l1.set_id(11);
+        l1.set_meta_offset(200);
+        snap.mut_fts_l1_files().push(l1);
+        let mut l2 = kvenginepb::FtsDedFileInfo::new();
+        l2.set_id(12);
+        l2.set_meta_offset(300);
+        snap.mut_fts_l2_files().push(l2);
+        packed.mut_shards().push(change_set);
+
+        let sizes = build_file_size_map(&packed);
+
+        assert_eq!(sizes[&10], (100.0 * TABLE_SIZE_MULTIPLIER) as u64);
+        assert_eq!(sizes[&11], (200.0 * TABLE_SIZE_MULTIPLIER) as u64);
+        assert_eq!(sizes[&12], (300.0 * TABLE_SIZE_MULTIPLIER) as u64);
     }
 }

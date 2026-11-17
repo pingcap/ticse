@@ -18,7 +18,7 @@ failpoints = ["tikv/failpoints"]
 [dependencies]
 api_version = { workspace = true }
 bitflags = { workspace = true }
-causal_ts = { workspace = true }
+cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crossbeam = { workspace = true }
@@ -30,6 +30,7 @@ getset = { workspace = true }
 grpcio = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true }
+kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
@@ -47,6 +48,7 @@ semver = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 thiserror = { workspace = true }
+tidb_query_datatype = { workspace = true }
 tikv = { workspace = true }
 tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
@@ -55,6 +57,7 @@ txn_types = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+bytes = { workspace = true }
 cloud_server = { workspace = true, features = ["testexport"] }
 criterion = "0.3"
 engine_rocks = { workspace = true }

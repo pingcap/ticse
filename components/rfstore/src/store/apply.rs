@@ -14,15 +14,17 @@ use std::{
 
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, current_data_key_from_encryption_meta_bytes};
+use cloud_encryption::{
+    EncryptionKeyError, EncryptionState, ToEncryptionState, encryption_state_from_meta_bytes,
+};
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
     PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
     TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
-    encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc,
-    table::{InnerKey, memtable::WriteBatchEntry},
+    encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
+    table::{InnerKey, TxnFile, memtable::WriteBatchEntry},
     util::PropertiesHelper,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
@@ -46,7 +48,9 @@ use raft::{
 };
 use raft_proto::eraftpb;
 use raftstore::{
-    coprocessor::{Cmd, CmdBatch, CmdObserveInfo, CoprocessorHost, ObserveHandle},
+    coprocessor::{
+        CdcExtra, Cmd, CmdBatch, CmdObserveInfo, CoprocessorHost, ObserveHandle, TxnFileCdcRecord,
+    },
     store::{
         fsm::{ChangeObserver, ObserverType, apply::confchange_cmd_metric, metrics::*},
         metrics::*,
@@ -55,6 +59,7 @@ use raftstore::{
     },
 };
 use rand::Rng;
+use tidb_query_datatype::codec::table::is_index_key;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     Either, box_err, debug, error, info,
@@ -79,14 +84,21 @@ use crate::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
         metrics::{
-            APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
-            LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+            APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM, APPLY_HANDLE_BATCH_COUNT_HISTOGRAM,
+            APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN,
+            STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
         },
         worker::SchemaTask,
     },
 };
 
 const TXN_FILE_AVERAGE_ENTRY_SIZE: usize = 1024; // 1KB
+
+struct DeferredCallback {
+    callback: Callback,
+    response: RaftCmdResponse,
+    deferred_at: std::time::Instant,
+}
 
 pub(crate) struct PendingCmd {
     pub(crate) index: u64,
@@ -281,6 +293,8 @@ impl ApplyMsgs {
 pub struct Applier {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
+    /// Runtime-only token identifying the current in-memory applier lifetime.
+    pub(crate) apply_generation: u64,
     pub(crate) region: metapb::Region,
 
     /// If the applier should be stopped from polling.
@@ -315,6 +329,7 @@ pub struct Applier {
     pub(crate) scheduled_change_sets: VecDeque<ScheduledChangeSet>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
+    prepared_txn_files: PreparedTxnFileQueue,
 
     pub(crate) role: raft::StateRole,
 
@@ -324,8 +339,9 @@ pub struct Applier {
 
     buckets: Option<BucketStat>,
 
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
     decryption_buf: Vec<u8>,
+    encryption_pause: Option<EncryptionApplyPause>,
 
     /// Shard is waiting to be active/inactive until the raft logs of previous
     /// term are all been preprocessed, so that all change sets proposed by
@@ -350,6 +366,53 @@ pub(crate) enum ChangeSetType {
     InitialFlush,
     DestroyRange,
     Compaction { shard_ver: u64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EncryptionApplyPause {
+    raft_index: u64,
+    encryption_header: u32,
+}
+
+fn encrypted_entry_header(data: &[u8], context: &[u8]) -> u32 {
+    let proposal_ctx = ProposalContext::from_bytes(context);
+    if !proposal_ctx.contains(ProposalContext::ENCRYPTED) {
+        return 0;
+    }
+    let mut data = data;
+    if data.remaining() >= std::mem::size_of::<u32>() {
+        data.get_u32()
+    } else {
+        0
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ApplyLogError {
+    Error(Error),
+    EncryptionPause(EncryptionApplyPause),
+}
+
+impl From<Error> for ApplyLogError {
+    fn from(err: Error) -> Self {
+        Self::Error(err)
+    }
+}
+
+fn take_new_role_for_paused_suffix(
+    apply: &mut MsgApply,
+    applied_count: usize,
+) -> Option<StateRole> {
+    // `process_apply_msg` applies `new_role` after this function returns. If
+    // encryption pauses before any entry is applied, keep the role change with
+    // the queued suffix so it is applied only after retry. If a prefix was
+    // applied, keep the existing behavior and let the role change apply with
+    // that prefix.
+    if applied_count == 0 {
+        apply.new_role.take()
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -395,6 +458,15 @@ impl ChangeSetType {
     }
 }
 
+/// Frees the table of an emptied map holding change sets. Such maps are used
+/// only around split, merge and change set apply, so on a store with many
+/// small regions an idle table of large entries per peer adds up.
+fn release_if_empty<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() {
+        map.shrink_to_fit();
+    }
+}
+
 fn is_storage_class_change_set(cs: &kvenginepb::ChangeSet) -> bool {
     cs.get_property_key() == STORAGE_CLASS_KEY
 }
@@ -420,8 +492,9 @@ impl Applier {
 
     pub fn new_from_reg(reg: MsgRegistration) -> Self {
         let mut applier = Self::default(reg.peer, reg.region, reg.apply_state);
-        applier.encryption_key = reg.encryption_key;
+        applier.encryption_state = reg.encryption_state;
         applier.term = reg.term;
+        applier.apply_generation = reg.apply_generation;
         applier
     }
 
@@ -431,13 +504,15 @@ impl Applier {
         Self {
             peer: metapb::Peer::default(),
             term: 1,
+            apply_generation: 0,
             region,
             apply_state: RaftApplyState {
                 applied_index: 5,
                 applied_index_term: 1,
             },
-            encryption_key: None,
+            encryption_state: EncryptionState::Disabled,
             decryption_buf: vec![],
+            encryption_pause: None,
             shard_pending_active: None,
             trace: ApplyMemoryTrace::default(),
             stopped: false,
@@ -453,6 +528,7 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            prepared_txn_files: PreparedTxnFileQueue::default(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
             last_property_term: 0,
@@ -462,7 +538,11 @@ impl Applier {
     }
 
     pub fn is_paused(&self) -> bool {
-        !self.paused_apply_queue.paused_sequences.is_empty()
+        self.paused_apply_queue.paused_sequence().is_some()
+    }
+
+    pub fn encryption_paused_index(&self) -> Option<u64> {
+        self.encryption_pause.map(|pause| pause.raft_index)
     }
 
     pub fn get_apply_state(&self) -> RaftApplyState {
@@ -472,6 +552,52 @@ impl Applier {
     fn tag(&self) -> PeerTag {
         let id_ver = RegionIdVer::new(self.region.id, self.region.get_region_epoch().version);
         PeerTag::new(self.peer.store_id, id_ver)
+    }
+
+    fn pause_for_encryption(
+        &self,
+        raft_index: u64,
+        encryption_header: u32,
+    ) -> EncryptionApplyPause {
+        EncryptionApplyPause {
+            raft_index,
+            encryption_header,
+        }
+    }
+
+    fn pause_for_parse_error(
+        &self,
+        entry: &eraftpb::Entry,
+        _err: EncryptionKeyError,
+    ) -> EncryptionApplyPause {
+        let encryption_header = encrypted_entry_header(entry.get_data(), entry.get_context());
+        self.pause_for_encryption(entry.get_index(), encryption_header)
+    }
+
+    fn checked_snap_for_apply(
+        &self,
+        kv: &kvengine::Engine,
+        log_index: u64,
+    ) -> std::result::Result<SnapAccess, EncryptionApplyPause> {
+        match kv.try_get_snap_access(self.region_id(), self.region_version()) {
+            Ok(Some(snap)) => Ok(snap),
+            Ok(None) => panic!(
+                "{} snapshot missing while applying log {}, region version {}",
+                self.tag(),
+                log_index,
+                self.region_version()
+            ),
+            Err(kvengine::Error::EncryptionKeyUnavailable(_)) => Err(self.pause_for_encryption(
+                log_index,
+                self.encryption_state.encryption_header().unwrap_or(0),
+            )),
+            Err(err) => panic!(
+                "{} failed to get checked snapshot while applying log {}, err {:?}",
+                self.tag(),
+                log_index,
+                err
+            ),
+        }
     }
 
     pub(crate) fn new_for_recover(
@@ -496,7 +622,7 @@ impl Applier {
             .clone();
         let encryption_key = snap.get_encryption_key();
         let mut applier = Self::default(peer, region, apply_state);
-        applier.encryption_key = encryption_key;
+        applier.encryption_state = encryption_key.to_encryption_state();
         applier.snap = Some(snap);
         applier.term = RAFT_INIT_LOG_TERM;
         applier
@@ -504,13 +630,14 @@ impl Applier {
 
     pub fn new_for_replication(
         region: metapb::Region,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         apply_state: RaftApplyState,
     ) -> Self {
         let peer = region.peers.first().cloned().unwrap();
         let mut applier = Self::default(peer, region, apply_state);
-        applier.encryption_key = encryption_key;
+        applier.encryption_state = encryption_state;
         applier.term = apply_state.applied_index_term;
+        applier.apply_generation = 0;
         applier
     }
 
@@ -518,11 +645,13 @@ impl Applier {
         Self {
             peer,
             term: 0,
+            apply_generation: 0,
             region,
             apply_state,
             snap: None,
-            encryption_key: None,
+            encryption_state: EncryptionState::Disabled,
             decryption_buf: vec![],
+            encryption_pause: None,
             shard_pending_active: None,
             trace: ApplyMemoryTrace::default(),
             stopped: false,
@@ -537,6 +666,7 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            prepared_txn_files: PreparedTxnFileQueue::default(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
             last_property_term: 0,
@@ -549,6 +679,15 @@ impl Applier {
         self.snap.take();
         self.lock_cache = HashMap::new();
         self.mem_table_state.take();
+    }
+
+    fn discard_prepared_txn_files_le(&mut self, watermark: u64) {
+        self.prepared_txn_files.discard_le(watermark);
+    }
+
+    fn take_prepared_txn_file(&mut self, log_index: u64) -> Option<TxnFile> {
+        self.discard_prepared_txn_files_le(log_index.saturating_sub(1));
+        self.prepared_txn_files.take(log_index)
     }
 
     fn update_lock_cache_metrics(&mut self) {
@@ -582,17 +721,17 @@ impl Applier {
         self.region.get_region_epoch().version
     }
 
-    pub(crate) fn commit_lock(
+    fn commit_lock(
         &mut self,
         kv: &kvengine::Engine,
         wb: &mut kvengine::WriteBatch,
         key: &[u8],
         commit_ts: u64,
         log_index: u64,
-    ) {
-        let lock_val = self.get_lock_for_commit(kv, key, commit_ts, log_index);
+    ) -> std::result::Result<(), EncryptionApplyPause> {
+        let lock_val = self.get_lock_for_commit(kv, key, commit_ts, log_index)?;
         if lock_val.is_empty() {
-            return;
+            return Ok(());
         }
         // Shared-lock lifecycle batches must replay through SharedLockModifies.
         // If shared-lock bytes reach this legacy compact commit path, panic so
@@ -648,35 +787,35 @@ impl Applier {
             }
         }
         wb.delete(mvcc::LOCK_CF, key, 0);
+        Ok(())
     }
 
-    pub(crate) fn get_lock_for_commit(
+    fn get_lock_for_commit(
         &mut self,
         kv: &kvengine::Engine,
         key: &[u8],
         commit_ts: u64,
         log_index: u64,
-    ) -> Vec<u8> {
+    ) -> std::result::Result<Vec<u8>, EncryptionApplyPause> {
         if let Some((_, v)) = self.lock_cache.remove_entry(key) {
-            return v;
+            return Ok(v);
         }
-        let region_id = self.region.get_id();
         if self.snap.is_none() {
-            self.snap = Some(kv.get_snap_access(region_id).unwrap());
+            self.snap = Some(self.checked_snap_for_apply(kv, log_index)?);
         }
         let mut snap = self.snap.clone().unwrap();
         let item = snap.get(mvcc::LOCK_CF, key, u64::MAX);
         if item.value_len() > 0 {
-            return item.get_value().to_vec();
+            return Ok(item.get_value().to_vec());
         }
         // Maybe snap is stale, try to get snap access again.
-        snap = kv.get_snap_access(region_id).unwrap();
+        snap = self.checked_snap_for_apply(kv, log_index)?;
         self.snap = Some(snap.clone());
         // If the lock is txn file, the commit will be executed in exec_txn_file_ref.
         // So we don't need to read the txn files here.
         let item = snap.get_non_txn_file_lock(key);
         if item.value_len() > 0 {
-            return item.get_value().to_vec();
+            return Ok(item.get_value().to_vec());
         }
         // TODO: investigate why there is duplicated commit.
         if snap.has_unloaded_tables() {
@@ -692,7 +831,7 @@ impl Applier {
                     err,
                 );
             });
-            snap = kv.get_snap_access(region_id).unwrap();
+            snap = self.checked_snap_for_apply(kv, log_index)?;
             self.snap = Some(snap.clone());
         }
         let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
@@ -712,7 +851,7 @@ impl Applier {
             );
         }
         warn!("duplicated commit for key {:?}, {}", key, snap.get_tag());
-        vec![]
+        Ok(vec![])
     }
 
     pub(crate) fn rollback(
@@ -756,7 +895,7 @@ impl Applier {
         commit_ts: u64,
         value: &[u8],
         log_index: u64,
-    ) {
+    ) -> std::result::Result<(), EncryptionApplyPause> {
         let write = WriteRef::parse(value).unwrap_or_else(|err| {
             panic!(
                 "{} unexpected shared-lock write-put replay error: expected a valid WriteRef payload for key {:?}, commit_ts {}; seen malformed value, value_len {}, parse_err {:?}",
@@ -802,13 +941,14 @@ impl Applier {
                     // Shared-lock replay can carry a normal commit entry from a mixed
                     // transaction batch. Reuse the compact commit path so ordinary Put
                     // commits keep their existing lock-based apply behavior.
-                    self.commit_lock(kv, wb, key, commit_ts, log_index);
-                    return;
+                    self.commit_lock(kv, wb, key, commit_ts, log_index)?;
+                    return Ok(());
                 };
                 let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
                 wb.put(mvcc::WRITE_CF, key, short_value, 0, &user_meta, commit_ts);
             }
         }
+        Ok(())
     }
 
     fn apply_shared_lock_modify(
@@ -817,13 +957,13 @@ impl Applier {
         wb: &mut kvengine::WriteBatch,
         modify: SharedLockModifyRef<'_>,
         log_index: u64,
-    ) {
+    ) -> std::result::Result<(), EncryptionApplyPause> {
         match modify {
             SharedLockModifyRef::WritePut {
                 key,
                 commit_ts,
                 value,
-            } => self.apply_shared_lock_write_put(kv, wb, key, commit_ts, value, log_index),
+            } => self.apply_shared_lock_write_put(kv, wb, key, commit_ts, value, log_index)?,
             SharedLockModifyRef::LockPut { key, value } => {
                 wb.put(mvcc::LOCK_CF, key, value, 0, &[], 0);
                 self.lock_cache.insert(key.to_vec(), value.to_vec());
@@ -833,6 +973,7 @@ impl Applier {
                 self.lock_cache.remove(key);
             }
         }
+        Ok(())
     }
 
     pub(crate) fn exec_txn_file_ref(
@@ -840,20 +981,19 @@ impl Applier {
         engine: &Engine,
         wb: &mut kvengine::WriteBatch,
         txn_file_ref: TxnFileRef,
-    ) {
+        prepared_txn_file: Option<TxnFile>,
+        log_index: u64,
+    ) -> std::result::Result<(), EncryptionApplyPause> {
         debug!("{} apply txn file ref {:?}", self.tag(), txn_file_ref);
         if !txn_file_ref.user_meta.is_empty() {
             let txn_file_um = UserMeta::from_slice(&txn_file_ref.user_meta);
-            let snap = engine
-                .get_shard(self.region_id())
-                .unwrap()
-                .new_snap_access();
+            let snap = self.checked_snap_for_apply(engine, log_index)?;
             let start_ts = txn_file_ref.start_ts;
             let lock_txn_file_opt = snap.get_lock_txn_file(start_ts);
             if lock_txn_file_opt.is_none() {
                 error!("{} lock txn file not found, maybe duplicated", self.tag());
                 // TODO: verify it is duplicated
-                return;
+                return Ok(());
             }
             let lock_txn_file = lock_txn_file_opt.unwrap();
             let lock =
@@ -907,7 +1047,11 @@ impl Applier {
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+        if let Some(txn_file) = prepared_txn_file {
+            wb.set_prepared_txn_file(txn_file);
+        }
         wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
+        Ok(())
     }
 
     fn exec_admin_cmd(
@@ -976,21 +1120,41 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
-    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>)> {
+    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>, CdcExtra)> {
+        match self.exec_custom_log_may_pause(ctx, cl, cs) {
+            Ok(res) => Ok(res),
+            Err(ApplyLogError::Error(err)) => Err(err),
+            Err(ApplyLogError::EncryptionPause(_)) => Err(box_err!(
+                "[CMEK] {} cannot execute custom log because KMS key is unavailable at index {}",
+                self.tag(),
+                ctx.exec_log_index
+            )),
+        }
+    }
+
+    pub(crate) fn exec_custom_log_may_pause(
+        &mut self,
+        ctx: &mut ApplyContext,
+        cl: &CustomRaftLog<'_>,
+        cs: Option<kvenginepb::ChangeSet>,
+    ) -> std::result::Result<(RaftCmdResponse, ApplyResult, Vec<Request>, CdcExtra), ApplyLogError>
+    {
         let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;
         let engine = &ctx.engine;
         let log_index = ctx.exec_log_index;
         wb.set_sequence(log_index);
-        if ctx.exec_log_term != self.last_property_term {
+        let should_update_term_property = ctx.exec_log_term != self.last_property_term;
+        if should_update_term_property {
             wb.set_property(TERM_KEY, &ctx.exec_log_term.to_le_bytes());
-            self.last_property_term = ctx.exec_log_term;
         }
-        inc_apply_custom_log_metric(cl.get_type());
+        let log_type = cl.get_type();
+        inc_apply_custom_log_metric(log_type);
         let timer = Instant::now();
         let mut sync_encryption_meta = false;
-        match cl.get_type() {
+        let mut encryption_pause = None;
+        match log_type {
             CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
                 self.record_write_stat(k, v);
@@ -1000,10 +1164,16 @@ impl Applier {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
             }),
             CustomRaftLogType::Commit => cl.iterate_commit(|k, commit_ts| {
-                self.commit_lock(engine, wb, k, commit_ts, log_index);
+                if encryption_pause.is_none() {
+                    encryption_pause = self.commit_lock(engine, wb, k, commit_ts, log_index).err();
+                }
             }),
             CustomRaftLogType::SharedLockModifies => cl.iterate_shared_lock_modifies(|modify| {
-                self.apply_shared_lock_modify(engine, wb, modify, log_index);
+                if encryption_pause.is_none() {
+                    encryption_pause = self
+                        .apply_shared_lock_modify(engine, wb, modify, log_index)
+                        .err();
+                }
             }),
             CustomRaftLogType::OnePc => {
                 cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
@@ -1041,12 +1211,11 @@ impl Applier {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
-                                self.encryption_key = current_data_key_from_encryption_meta_bytes(
+                                self.encryption_state = encryption_state_from_meta_bytes(
                                     ctx.engine.get_encryption_key_manager(),
                                     cs.get_property_value(),
                                     ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
-                                )
-                                .ok();
+                                );
                                 info!(
                                     "{} exec custom log: encryption_key updated after sync",
                                     self.tag();
@@ -1064,15 +1233,27 @@ impl Applier {
             CustomRaftLogType::ResolveLock => {
                 cl.iterate_resolve_lock_entries(|entry| match entry {
                     ResolveLockLogEntry::Commit { key, commit_ts } => {
-                        self.commit_lock(engine, wb, key, commit_ts, log_index)
+                        if encryption_pause.is_none() {
+                            encryption_pause = self
+                                .commit_lock(engine, wb, key, commit_ts, log_index)
+                                .err();
+                        }
                     }
                     ResolveLockLogEntry::Rollback {
                         key,
                         start_ts,
                         delete_lock,
-                    } => self.rollback(wb, key, start_ts, delete_lock),
+                    } => {
+                        if encryption_pause.is_none() {
+                            self.rollback(wb, key, start_ts, delete_lock);
+                        }
+                    }
                     ResolveLockLogEntry::SharedLockModify(modify) => {
-                        self.apply_shared_lock_modify(engine, wb, modify, log_index)
+                        if encryption_pause.is_none() {
+                            encryption_pause = self
+                                .apply_shared_lock_modify(engine, wb, modify, log_index)
+                                .err();
+                        }
                     }
                 })
             }
@@ -1088,19 +1269,55 @@ impl Applier {
             }
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                self.exec_txn_file_ref(engine, wb, txn_file_ref);
+                let prepared_txn_file = self.take_prepared_txn_file(log_index);
+                encryption_pause = self
+                    .exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file, log_index)
+                    .err();
             }
             CustomRaftLogType::SharedLockWritePut
             | CustomRaftLogType::SharedLockLockPut
             | CustomRaftLogType::SharedLockLockDelete => {
-                self.apply_shared_lock_modify(engine, wb, cl.get_shared_lock_modify(), log_index)
+                encryption_pause = self
+                    .apply_shared_lock_modify(engine, wb, cl.get_shared_lock_modify(), log_index)
+                    .err();
             }
         }
-        let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
+        if let Some(pause) = encryption_pause {
+            drop(wb_ref);
+            self.clear_caches();
+            ctx.observer = observer;
+            return Err(ApplyLogError::EncryptionPause(pause));
+        }
+        let writable_mem_tbl_state = match ctx.engine.write_checked(wb, cl.get_raw()) {
+            Ok(state) => state,
+            Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
+                drop(wb_ref);
+                self.clear_caches();
+                ctx.observer = observer;
+                return Err(ApplyLogError::EncryptionPause(self.pause_for_encryption(
+                    log_index,
+                    self.encryption_state.encryption_header().unwrap_or(0),
+                )));
+            }
+            Err(err) => {
+                drop(wb_ref);
+                ctx.observer = observer;
+                panic!(
+                    "{} failed to write custom raft log at index {}, err {:?}",
+                    self.tag(),
+                    log_index,
+                    err
+                );
+            }
+        };
+        if should_update_term_property {
+            self.last_property_term = ctx.exec_log_term;
+        }
         if let Some(observer) = &mut observer {
             observer.on_apply(self.region_id(), self.region_version(), log_index, wb);
         }
         let mut kv_requests = vec![];
+        let mut cdc_extra = CdcExtra::default();
         if self.observe_info.cdc_id.is_observing() {
             let shard = ctx.engine.get_shard(self.region_id()).unwrap_or_else(|| {
                 panic!(
@@ -1110,6 +1327,7 @@ impl Applier {
             });
             let reqs = wb_to_requests(wb, shard.keyspace_id);
             kv_requests = reqs;
+            cdc_extra.txn_file = wb_to_txn_file_cdc_record(wb, self.region_version());
         }
         drop(wb_ref);
         ctx.observer = observer;
@@ -1134,7 +1352,7 @@ impl Applier {
         } else {
             ApplyResult::None
         };
-        Ok((resp, apply_result, kv_requests))
+        Ok((resp, apply_result, kv_requests, cdc_extra))
     }
 
     /// Applies raft command.
@@ -1153,7 +1371,7 @@ impl Applier {
         mut req: RaftCmdRequest,
         index: u64,
         term: u64,
-    ) -> (Cmd, ApplyResult) {
+    ) -> std::result::Result<(Cmd, ApplyResult), EncryptionApplyPause> {
         if let Err(err) = check_region_epoch(&req, &self.region, true) {
             let mut check_in_region_worker = false;
             if let Some(custom) = rlog::get_custom_log(&req) {
@@ -1162,29 +1380,40 @@ impl Applier {
                 }
             }
             if !check_in_region_worker {
-                return (
+                return Ok((
                     Cmd::new(index, term, req, err_resp(err, ctx.exec_log_term)),
                     ApplyResult::None,
-                );
+                ));
             }
         }
-        let res = if req.has_admin_request() {
-            self.exec_admin_cmd(ctx, &req)
+        let mut cdc_extra = CdcExtra::default();
+        let (resp, result) = if req.has_admin_request() {
+            match self.exec_admin_cmd(ctx, &req) {
+                Ok((resp, result)) => (resp, result),
+                Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
+            }
         } else {
             let custom = rlog::get_custom_log(&req).unwrap();
-            self.exec_custom_log(ctx, &custom, None)
-                .map(|(resp, res, requests)| {
+            match self.exec_custom_log_may_pause(ctx, &custom, None) {
+                Ok((resp, res, requests, cdc_extra_out)) => {
                     req.set_requests(requests.into());
+                    cdc_extra = cdc_extra_out;
                     (resp, res)
-                })
+                }
+                Err(ApplyLogError::Error(e)) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
+                Err(ApplyLogError::EncryptionPause(pause)) => return Err(pause),
+            }
         };
-        let (resp, result) = match res {
-            Ok((resp, result)) => (resp, result),
-            Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
-        };
-        (Cmd::new(index, term, req, resp), result)
+        Ok((
+            Cmd::new_with_extra(index, term, req, resp, cdc_extra),
+            result,
+        ))
     }
 
+    /// Handles the result of one applied command. When the pass-entry CDC
+    /// observation snapshot sets `defer_callbacks_for_cdc`, a matched
+    /// callback is queued in the context so the outer loop can release it
+    /// after the terminal observer flush; otherwise it is invoked here.
     fn handle_apply_result(
         &mut self,
         ctx: &mut ApplyContext,
@@ -1244,7 +1473,15 @@ impl Applier {
             for tracker in cmd_cb.write_trackers() {
                 tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
             }
-            cmd_cb.invoke_with_response(response);
+            if ctx.defer_callbacks_for_cdc {
+                ctx.deferred_cbs.push(DeferredCallback {
+                    callback: cmd_cb,
+                    response,
+                    deferred_at: now,
+                });
+            } else {
+                cmd_cb.invoke_with_response(response);
+            }
         }
     }
 
@@ -1280,11 +1517,14 @@ impl Applier {
         None
     }
 
-    pub(crate) fn parse_cmd(&mut self, entry: &eraftpb::Entry) -> RaftCmdRequest {
-        parse_raft_cmd(
+    pub(crate) fn parse_cmd(
+        &mut self,
+        entry: &eraftpb::Entry,
+    ) -> std::result::Result<RaftCmdRequest, EncryptionKeyError> {
+        crate::store::util::try_parse_raft_cmd_with_encryption_state(
             self.tag(),
             entry,
-            self.encryption_key.as_ref(),
+            &mut self.encryption_state,
             &mut self.decryption_buf,
         )
     }
@@ -1293,7 +1533,7 @@ impl Applier {
         &mut self,
         ctx: &mut ApplyContext,
         entry: &eraftpb::Entry,
-    ) -> ApplyResult {
+    ) -> std::result::Result<ApplyResult, EncryptionApplyPause> {
         // fail_point!(
         // "yield_apply_first_region",
         // self.region.get_start_key().is_empty() &&
@@ -1304,13 +1544,18 @@ impl Applier {
         let term = entry.get_term();
 
         if !entry.get_data().is_empty() {
-            let cmd = self.parse_cmd(entry);
+            let cmd = match self.parse_cmd(entry) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    return Err(self.pause_for_parse_error(entry, err));
+                }
+            };
             assert!(index > 0);
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
-            let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
+            let (resp, result) = self.apply_raft_log(ctx, cmd, index, term)?;
             self.handle_apply_result(ctx, resp, &result, false);
-            return result;
+            return Ok(result);
         }
         self.apply_state.applied_index = index;
         self.apply_state.applied_index_term = term;
@@ -1321,7 +1566,7 @@ impl Applier {
             cmd.cb
                 .invoke_with_response(err_resp(Error::StaleCommand, term));
         }
-        ApplyResult::None
+        Ok(ApplyResult::None)
     }
 
     pub(crate) fn exec_change_peer(
@@ -1444,7 +1689,16 @@ impl Applier {
         let index = entry.get_index();
         let term = entry.get_term();
         let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
-        let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
+        let (resp, result) = self
+            .apply_raft_log(ctx, cmd, index, term)
+            .unwrap_or_else(|pause| {
+                panic!(
+                    "{} unexpected encryption apply pause on conf change at index {}, pause {:?}",
+                    self.tag(),
+                    index,
+                    pause
+                )
+            });
         self.handle_apply_result(ctx, resp, &result, true);
         match result {
             ApplyResult::None => {
@@ -1483,26 +1737,27 @@ impl Applier {
         // Write the engine before run finish split, or we will get shard not match
         // error.
         let cs = self.pending_split.remove(&ctx.exec_log_index);
+        release_if_empty(&mut self.pending_split);
         if cs.is_none() {
             return Err(box_err!("split conflict with conf change"));
         }
         let cs = cs.unwrap();
         // Applier `encryption_key` should be updated after split to a whole keyspace
         // with encryption enabled.
-        let encryption_key = if let Some(properties) = cs
+        let encryption_state = if let Some(properties) = cs
             .get_split()
             .get_new_shards()
             .iter()
             .find(|s| s.get_shard_id() == self.region_id())
         {
-            encryption_key_from_shard_properties(
+            encryption_state_from_shard_properties(
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
                 ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
             )
         } else {
-            None
+            EncryptionState::Disabled
         };
         let mut resp = AdminResponse::default();
         if let Err(err) = ctx.engine.split(cs, RAFT_INIT_LOG_INDEX) {
@@ -1514,7 +1769,7 @@ impl Applier {
                 err
             );
         }
-        self.encryption_key = encryption_key;
+        self.encryption_state = encryption_state;
 
         self.snap.take(); // snapshot is outdated.
         // clear the cache here or the locks doesn't belong to the new range would never
@@ -1604,6 +1859,7 @@ impl Applier {
             .commit_merge_source_tables
             .remove(&source_id)
             .unwrap_or_else(|| panic!("{} source_id not exists {}", self.tag(), source_id));
+        release_if_empty(&mut self.commit_merge_source_tables);
         let region_ver = self.region.get_region_epoch().get_version();
         ctx.engine.commit_merge(
             self.region_id(),
@@ -1656,16 +1912,20 @@ impl Applier {
         APPLY_PROPOSAL.observe(propose_num as f64);
     }
 
-    /// Handles all the committed_entries, namely, applies the committed
+    /// Handles all the committed entries in `apply`, namely, applies the
     /// entries.
-    fn handle_raft_committed_entries(
-        &mut self,
-        ctx: &mut ApplyContext,
-        committed_entries_drainer: Drain<'_, eraftpb::Entry>,
-    ) {
-        if committed_entries_drainer.len() == 0 {
+    fn handle_raft_committed_entries(&mut self, ctx: &mut ApplyContext, apply: &mut MsgApply) {
+        if apply.entries.is_empty() {
             return;
         }
+        // Use one callback policy for the whole apply pass. This handle may only
+        // transition from observing to stopped concurrently; a new observing handle
+        // is installed by a serialized ApplyMsg::Change, while ApplyMsg::Registration
+        // replaces the whole applier through the same serialized queue. A false
+        // snapshot therefore cannot miss CDC becoming active in this pass. Keeping a
+        // true snapshot after a stop only defers matched callbacks conservatively.
+        ctx.defer_callbacks_for_cdc = self.observe_info.cdc_id.is_observing();
+        debug_assert!(ctx.deferred_cbs.is_empty());
         if ctx.coprocessor_host.is_some() {
             ctx.cmd_batch
                 .push(CmdBatch::new(&self.observe_info, self.region_id()));
@@ -1675,7 +1935,9 @@ impl Applier {
         // correctly, others will be saved as a normal entry with no data, so we
         // must re-propose these commands again.
         let mut results = VecDeque::<ExecResult>::new();
-        for entry in committed_entries_drainer {
+        let mut applied_count = 0usize;
+        let mut encryption_pause = None;
+        for (pos, entry) in apply.entries.iter().enumerate() {
             if self.pending_remove {
                 // This peer is about to be destroyed, skip everything.
                 break;
@@ -1692,9 +1954,17 @@ impl Applier {
             ctx.exec_log_index = entry.index;
             ctx.exec_log_term = entry.term;
             let result = match entry.get_entry_type() {
-                eraftpb::EntryType::EntryNormal => self.handle_raft_entry_normal(ctx, &entry),
+                eraftpb::EntryType::EntryNormal => {
+                    match self.handle_raft_entry_normal(ctx, entry) {
+                        Ok(res) => res,
+                        Err(pause) => {
+                            encryption_pause = Some(pause);
+                            break;
+                        }
+                    }
+                }
                 eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => {
-                    self.handle_raft_entry_conf_change(ctx, &entry)
+                    self.handle_raft_entry_conf_change(ctx, entry)
                 }
             };
             match result {
@@ -1703,6 +1973,39 @@ impl Applier {
                     results.push_back(res);
                 }
             }
+            applied_count = pos + 1;
+        }
+
+        if let Some(pause) = encryption_pause {
+            let pause_seq = pause.raft_index;
+            self.paused_apply_queue
+                .pause_encryption(pause_seq, &format!("[CMEK] {} encryption", self.tag()));
+            // Keep the failed entry and everything after it in the paused queue.
+            // Maintenance will retry key resolution in `maybe_resume_encryption_apply`.
+            // Once KMS becomes available, it unpauses this queue and apply restarts
+            // from `pause_seq`, so the encrypted raft entry is parsed again with a
+            // ready data key.
+            let remaining_entries = apply.entries.split_off(applied_count);
+            debug_assert!(
+                apply.cbs.is_empty(),
+                "callbacks must be moved into pending_cmds before entries are executed"
+            );
+            let paused_apply = MsgApply {
+                term: apply.term,
+                entries: remaining_entries,
+                new_role: take_new_role_for_paused_suffix(apply, applied_count),
+                // Callbacks for this entry suffix are already in `pending_cmds`.
+                // They stay pending until their raft indexes are actually applied.
+                cbs: vec![],
+                bucket_meta: apply.bucket_meta.clone(),
+            };
+            self.paused_apply_queue.queue.push_front(paused_apply);
+            self.encryption_pause = Some(pause);
+            apply.entries.clear();
+        } else if applied_count > 0 {
+            // Drop entries that were consumed by this apply pass. If we paused,
+            // the unconsumed suffix was moved into `paused_apply_queue` above.
+            apply.entries.drain(..applied_count);
         }
 
         if let Some(host) = &ctx.coprocessor_host {
@@ -1711,6 +2014,20 @@ impl Applier {
                 host.on_flush_applied_cmd_batch(batches[0].level, batches);
             }
         }
+        // Matched callbacks of an active-CDC pass are released only after the
+        // observer flush above; the pass-entry snapshot keeps this ordering
+        // even if the shared observing bit stops mid-pass.
+        let cb_time = std::time::Instant::now();
+        for deferred_cb in ctx.deferred_cbs.drain(..) {
+            let dur = cb_time
+                .saturating_duration_since(deferred_cb.deferred_at)
+                .as_secs_f64();
+            ctx.deferred_cbs_duration.observe(dur);
+            deferred_cb
+                .callback
+                .invoke_with_response(deferred_cb.response);
+        }
+        ctx.defer_callbacks_for_cdc = false;
         ctx.finish_for(self, results);
     }
 
@@ -1762,7 +2079,7 @@ impl Applier {
         }
         self.term = apply.term;
         self.append_proposal(apply.cbs.drain(..));
-        self.handle_raft_committed_entries(ctx, apply.entries.drain(..));
+        self.handle_raft_committed_entries(ctx, &mut apply);
         self.snap.take();
         if let Some(state) = apply.new_role {
             self.on_role_changed(state);
@@ -1814,6 +2131,7 @@ impl Applier {
                 // clear_caches to avoid memory leak.
                 self.clear_caches();
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
+                self.discard_prepared_txn_files_le(self.apply_state.applied_index);
                 ctx.engine.ingest(cs, false)
             } else {
                 PEER_WRITE_CMD_COUNTER.change_set.inc();
@@ -1868,13 +2186,12 @@ impl Applier {
             // Applier encryption_key may be updated after branching with encryption
             // enabled.
             let snap = cs.get_restore_shard();
-            let encryption_key = encryption_key_from_shard_properties(
+            self.encryption_state = encryption_state_from_shard_properties(
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
-            self.encryption_key = encryption_key;
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
         }
@@ -1899,19 +2216,21 @@ impl Applier {
     fn take_prepared_change_set(&mut self) -> Option<ChangeSet> {
         if let Some(scheduled) = self.scheduled_change_sets.front().copied() {
             let sequence = scheduled.sequence;
-            if let Some(paused_seq) = self.paused_apply_queue.paused_sequence() {
-                if sequence > paused_seq {
-                    debug!(
-                        "{} prepared change set is hold by paused, sequence {}, paused_seq {}",
-                        self.tag(),
-                        sequence,
-                        paused_seq,
-                    );
-                    return None;
-                }
+            if let Some(paused_seq) = self
+                .paused_apply_queue
+                .change_set_blocked_by_pause_sequence(sequence)
+            {
+                debug!(
+                    "{} prepared change set is hold by paused, sequence {}, paused_seq {}",
+                    self.tag(),
+                    sequence,
+                    paused_seq,
+                );
+                return None;
             }
 
             if let Some(cs) = self.prepared_change_sets.remove(&sequence) {
+                release_if_empty(&mut self.prepared_change_sets);
                 self.scheduled_change_sets.pop_front();
                 return Some(cs);
             }
@@ -1974,6 +2293,7 @@ impl Applier {
 
         self.pending_cmds.normals.clear();
         self.pending_cmds.normals.shrink_to_fit();
+        self.prepared_txn_files.clear();
         let mut event = TraceEvent::default();
         if let Some(e) = self.trace.reset(ApplyMemoryTrace::default()) {
             event = event + e;
@@ -1995,7 +2315,7 @@ impl Applier {
         &mut self,
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
@@ -2024,7 +2344,7 @@ impl Applier {
                     use_direct_io: !is_leader,
                     prepare_type,
                     reload_snap,
-                    encryption_key,
+                    encryption_state,
                     ..Default::default()
                 },
             );
@@ -2068,6 +2388,33 @@ impl Applier {
         assert_eq!(self.region_id(), region_id);
         self.lock_cache.shrink_to_fit();
         self.maybe_propose_switch_mem_table(ctx, Instant::now());
+        self.maybe_resume_encryption_apply(ctx);
+    }
+
+    fn maybe_resume_encryption_apply(&mut self, ctx: &mut ApplyContext) {
+        let Some(pause) = self.encryption_pause else {
+            return;
+        };
+        // Success means the key for the paused entry is ready. Failure keeps
+        // the queue paused until a later maintenance tick.
+        if self
+            .encryption_state
+            .switch_if_header_mismatch_and_cache(pause.encryption_header)
+            .is_err()
+        {
+            return;
+        }
+        if !self.paused_apply_queue.try_unpause_encryption(
+            pause.raft_index,
+            &format!("[CMEK] {} encryption", self.tag()),
+        ) {
+            return;
+        }
+        self.encryption_pause = None;
+        self.resume_handle_apply(ctx);
+        if self.encryption_pause.is_none() {
+            self.apply_prepared_change_set(ctx);
+        }
     }
 
     fn new_raft_cmd_request(&self) -> RaftCmdRequest {
@@ -2096,7 +2443,7 @@ impl Applier {
 
         let region_id = self.region_id();
         let router = ctx.router.as_ref().unwrap().clone();
-        let encryption_key = self.encryption_key.clone();
+        let encryption_state = self.encryption_state.clone();
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
             let res = engine.prepare_change_set(
@@ -2106,7 +2453,7 @@ impl Applier {
                     prepare_type: FilePrepareType::Local {
                         transit_from_ia: false,
                     }, // reset by snapshot
-                    encryption_key,
+                    encryption_state,
                     ..Default::default()
                 },
             );
@@ -2204,33 +2551,34 @@ impl Applier {
         ctx: &mut ApplyContext,
         txn_file_ref: TxnFileRef,
         entry_index: u64,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) {
         let tag = self.tag();
         self.paused_apply_queue
             .pause(entry_index, &format!("{} txn file", tag));
+        // Record GC protection before dispatching async preparation so
+        // re-registration and destroy cleanup can always observe it.
+        ctx.engine.track_unapplied_pending_files_txn_file(
+            self.region_id(),
+            entry_index,
+            PendingFileType::TxnFile,
+            txn_file_ref.get_chunk_ids().to_vec(),
+        );
         let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
         let router = ctx.router.clone().unwrap();
         let region_id = self.region_id();
         let peer_id = self.id();
+        let apply_generation = self.apply_generation;
         let worker_pool = txn_chunk_manager.worker_pool().clone();
-        let engine = ctx.engine.clone();
         let start = Instant::now();
         worker_pool.spawn_blocking(move || {
             tikv_util::set_current_region(region_id);
             PREPARE_TASK_WAIT_TIME_HISTOGRAM
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
-            // Track pending txn files to avoid GC mistakenly deleting them before they are
-            // applied to KvEngine. Will be untracked in KvEngine::Write().
-            engine.track_unapplied_pending_files_txn_file(
-                region_id,
-                entry_index,
-                PendingFileType::TxnFile,
-                txn_file_ref.get_chunk_ids().to_vec(),
-            );
-            if let Err(err) =
-                txn_chunk_manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
+            fail_point!("before_prepare_txn_file_worker", |_| {});
+            if let Err(err) = txn_chunk_manager
+                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state.clone())
             {
                 // We can't handle the error here, just panic.
                 panic!(
@@ -2238,18 +2586,53 @@ impl Applier {
                     tag, err, txn_file_ref, entry_index
                 );
             }
+            let txn_file = txn_chunk_manager
+                .load_txn_file_from_ref(
+                    region_id,
+                    txn_file_ref.shard_ver,
+                    &txn_file_ref,
+                    true,
+                    encryption_state,
+                )
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "{} failed to load txn file from ref, err {:?}, txn_file_ref {:?}, entry_index {}",
+                        tag, err, txn_file_ref, entry_index
+                    )
+                });
             fail_point!("after_load_local_txn_files");
             router.send(
                 region_id,
                 PeerMsg::PrepareTxnFileResult {
                     entry_index,
                     peer_id,
+                    apply_generation,
+                    txn_file,
                 },
             );
         });
     }
 
-    fn handle_resume_txn_file(&mut self, ctx: &mut ApplyContext, commit_index: u64) {
+    fn handle_resume_txn_file(
+        &mut self,
+        ctx: &mut ApplyContext,
+        commit_index: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
+    ) {
+        if apply_generation != self.apply_generation {
+            info!(
+                "ignore stale resume txn file from old applier generation";
+                "tag" => %self.tag(),
+                "region_id" => self.region_id(),
+                "peer_id" => self.id(),
+                "commit_index" => commit_index,
+                "result_generation" => apply_generation,
+                "current_generation" => self.apply_generation,
+            );
+            return;
+        }
+
         // Resume txn file would be stale after restore snapshot.
         if self.apply_state.applied_index >= commit_index {
             info!(
@@ -2258,9 +2641,11 @@ impl Applier {
                 self.apply_state.applied_index,
                 commit_index
             );
+            self.discard_prepared_txn_files_le(commit_index);
             return;
         }
 
+        self.prepared_txn_files.insert(commit_index, txn_file);
         if !self
             .paused_apply_queue
             .pick_unpause(commit_index, &format!("{} txn file", self.tag()))
@@ -2311,10 +2696,11 @@ impl Applier {
             true,  // include_region
         )
         .and_then(|_| {
-            ctx.engine
+            let shard = ctx
+                .engine
                 .get_shard(region_id)
-                .map(|s| s.new_snap_access())
-                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))
+                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
+            shard.try_new_snap_access().map_err(Error::from)
         }) {
             Ok(s) => ReadResponse {
                 response: Default::default(),
@@ -2385,11 +2771,17 @@ impl Applier {
             }
             ApplyMsg::PrepareChangeSet {
                 cs,
-                encryption_key,
+                encryption_state,
                 reload_snap,
                 prepare_type,
             } => {
-                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, prepare_type);
+                self.handle_prepare_change_set(
+                    ctx,
+                    cs,
+                    encryption_state,
+                    reload_snap,
+                    prepare_type,
+                );
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
@@ -2418,12 +2810,16 @@ impl Applier {
             ApplyMsg::PrepareTxnFile {
                 txn_file_ref,
                 commit_index,
-                encryption_key,
+                encryption_state,
             } => {
-                self.handle_prepare_txn_file(ctx, txn_file_ref, commit_index, encryption_key);
+                self.handle_prepare_txn_file(ctx, txn_file_ref, commit_index, encryption_state);
             }
-            ApplyMsg::ResumeTxnFile(commit_index) => {
-                self.handle_resume_txn_file(ctx, commit_index);
+            ApplyMsg::ResumeTxnFile {
+                commit_index,
+                apply_generation,
+                txn_file,
+            } => {
+                self.handle_resume_txn_file(ctx, commit_index, apply_generation, txn_file);
             }
             ApplyMsg::TriggerRefreshShardStates => {
                 self.trigger_refresh_shard_states(ctx);
@@ -3008,6 +3404,11 @@ pub struct ApplyContext {
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
     pub(crate) coprocessor_host: Option<CoprocessorHost>,
     pub(crate) cmd_batch: Vec<CmdBatch>,
+    // Pass-local CDC fence state, drained and reset at the committed-entry tail
+    // before this worker context can be reused by another region.
+    defer_callbacks_for_cdc: bool,
+    deferred_cbs: Vec<DeferredCallback>,
+    deferred_cbs_duration: LocalHistogram,
 }
 
 impl ApplyContext {
@@ -3032,6 +3433,9 @@ impl ApplyContext {
             observer: None,
             coprocessor_host,
             cmd_batch: vec![],
+            defer_callbacks_for_cdc: false,
+            deferred_cbs: vec![],
+            deferred_cbs_duration: APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM.local(),
         }
     }
 
@@ -3069,6 +3473,7 @@ impl ApplyContext {
                 apply_state: applier.apply_state,
                 metrics: applier.metrics.clone(),
                 bucket_stat: applier.buckets.take().map(Box::new),
+                encryption_paused_index: applier.encryption_paused_index(),
             };
             let region_id = applier.region.get_id();
             let msg = Box::new(PeerMsg::ApplyResult(apply_res));
@@ -3087,6 +3492,7 @@ impl ApplyContext {
             self.apply_time.flush();
             self.fut_handle_batch_count.flush();
             self.future_exec_dur.flush();
+            self.deferred_cbs_duration.flush();
         }
     }
 }
@@ -3103,13 +3509,14 @@ pub struct ApplyMetrics {
 pub(crate) struct PausedApplyQueue {
     queue: VecDeque<MsgApply>,
     paused_sequences: Vec<u64>,
+    encryption_pause_seq: Option<u64>,
 }
 
 impl PausedApplyQueue {
     /// Note that if `must_not_paused` is false, there would be part of entries
     /// can be applied.
     pub fn must_not_paused(&self) -> bool {
-        let not_paused = self.paused_sequences.is_empty();
+        let not_paused = self.effective_pause_seq().is_none();
         if not_paused {
             // If queue is not empty, the entries in it would have no chance to apply.
             // It should be caused by missing to call `resume_handle_apply` after unpause.
@@ -3123,12 +3530,17 @@ impl PausedApplyQueue {
     }
 
     pub fn paused_sequence(&self) -> Option<u64> {
-        self.paused_sequences.first().cloned()
+        self.effective_pause_seq()
     }
 
     pub fn pause(&mut self, seq: u64, label: &str) {
         info!("{} pause apply at {}", label, seq);
         self.paused_sequences.push(seq);
+    }
+
+    pub fn pause_encryption(&mut self, seq: u64, label: &str) {
+        info!("{} pause apply at {}", label, seq);
+        self.encryption_pause_seq = Some(seq);
     }
 
     pub fn unpause(&mut self, label: &str) -> Option<u64> {
@@ -3155,8 +3567,18 @@ impl PausedApplyQueue {
     /// Return true when the seq is un-paused.
     /// Otherwise false.
     pub fn try_unpause(&mut self, seq: u64, label: &str) -> bool {
-        if self.paused_sequence() == Some(seq) {
+        if self.effective_pause_seq() == Some(seq) {
             self.unpause(label);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn try_unpause_encryption(&mut self, seq: u64, label: &str) -> bool {
+        if self.encryption_pause_seq == Some(seq) {
+            self.encryption_pause_seq = None;
+            info!("{} unpause apply at {}", label, seq);
             true
         } else {
             false
@@ -3174,7 +3596,7 @@ impl PausedApplyQueue {
         if self.queue.is_empty() {
             return None;
         }
-        if let Some(&seq) = self.paused_sequences.first() {
+        if let Some(seq) = self.effective_pause_seq() {
             let front = self.queue.front_mut().unwrap();
             // Treat message with empty entries as not paused.
             // Otherwise, this message would block following available entries.
@@ -3210,6 +3632,32 @@ impl PausedApplyQueue {
     pub fn sort_and_dedup_paused_seqs(&mut self) {
         self.paused_sequences.sort();
         self.paused_sequences.dedup();
+    }
+
+    fn effective_pause_seq(&self) -> Option<u64> {
+        match (
+            self.paused_sequences.first().copied(),
+            self.encryption_pause_seq,
+        ) {
+            (Some(seq), Some(encryption_seq)) => Some(std::cmp::min(seq, encryption_seq)),
+            (Some(seq), None) => Some(seq),
+            (None, Some(encryption_seq)) => Some(encryption_seq),
+            (None, None) => None,
+        }
+    }
+
+    fn change_set_blocked_by_pause_sequence(&self, sequence: u64) -> Option<u64> {
+        if let Some(encryption_seq) = self.encryption_pause_seq {
+            if sequence >= encryption_seq {
+                return Some(encryption_seq);
+            }
+        }
+        if let Some(paused_seq) = self.paused_sequences.first().copied() {
+            if sequence > paused_seq {
+                return Some(paused_seq);
+            }
+        }
+        None
     }
 }
 
@@ -3293,6 +3741,7 @@ fn to_request(
     cf: usize,
     entry: &WriteBatchEntry,
     buf: &[u8],
+    value: &[u8],
     requests: &mut Vec<Request>,
     keyspace_id: u32,
 ) {
@@ -3323,8 +3772,7 @@ fn to_request(
         }
         _ => unreachable!(),
     };
-    let val = entry.value(buf);
-    let is_delete = val.is_empty();
+    let is_delete = value.is_empty();
 
     match (is_delete, cf) {
         (true, WRITE_CF) => {
@@ -3354,7 +3802,7 @@ fn to_request(
                 let default_key = Key::from_raw(&key).append_ts(user_meta.start_ts.into());
 
                 default_put_req.set_key(default_key.into_encoded());
-                default_put_req.set_value(entry.value(buf).to_vec());
+                default_put_req.set_value(value.to_vec());
                 default_req.set_cmd_type(CmdType::Put);
                 default_req.set_put(default_put_req);
                 requests.push(default_req);
@@ -3362,7 +3810,7 @@ fn to_request(
             let write = Write::new(
                 txn_types::WriteType::Put,
                 user_meta.start_ts.into(),
-                (!has_default).then(|| entry.value(buf).to_vec()),
+                (!has_default).then(|| value.to_vec()),
             );
             put_req.set_cf(CF_WRITE.to_string());
             put_req.set_key(key);
@@ -3376,7 +3824,7 @@ fn to_request(
             let mut put_req = PutRequest::default();
             put_req.set_cf(CF_LOCK.to_string());
             put_req.set_key(key);
-            put_req.set_value(val.to_vec());
+            put_req.set_value(value.to_vec());
             req.set_cmd_type(CmdType::Put);
             req.set_put(put_req);
             requests.push(req);
@@ -3418,47 +3866,207 @@ fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
     let lock_cf = wb.get_cf(LOCK_CF);
     let extra_cf = wb.get_cf(EXTRA_CF);
     let mut requests = Vec::with_capacity(write_cf.len() + lock_cf.len());
-    write_cf.iterate(|entry, buf| {
+    write_cf.iterate(|entry, buf, value| {
         if is_index_key(entry.key(buf)) {
             // Skip index keys as CDC does not need them.
             return;
         }
-        to_request(WRITE_CF, entry, buf, &mut requests, keyspace_id);
+        to_request(WRITE_CF, entry, buf, value, &mut requests, keyspace_id);
     });
-    lock_cf.iterate(|entry, buf| {
+    lock_cf.iterate(|entry, buf, value| {
         let entry_key = entry.key(buf);
         if is_index_key(entry_key) {
             // Skip index keys as CDC does not need them.
             return;
         }
-        to_request(LOCK_CF, entry, buf, &mut requests, keyspace_id);
+        to_request(LOCK_CF, entry, buf, value, &mut requests, keyspace_id);
     });
-    extra_cf.iterate(|entry, buf| {
+    extra_cf.iterate(|entry, buf, value| {
         let entry_key = entry.key(buf);
         if is_index_key(entry_key) {
             // Skip index keys as CDC does not need them.
             return;
         }
-        to_request(EXTRA_CF, entry, buf, &mut requests, keyspace_id);
+        to_request(EXTRA_CF, entry, buf, value, &mut requests, keyspace_id);
     });
     requests
 }
 
-pub(crate) fn is_index_key(key: &[u8]) -> bool {
-    use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
+fn wb_to_txn_file_cdc_record(wb: &WriteBatch, region_version: u64) -> Option<TxnFileCdcRecord> {
+    wb.get_property(TXN_FILE_REF)
+        .map(|txn_file_refs| TxnFileCdcRecord::new(region_version, txn_file_refs.clone()))
+}
 
-    if key.len() < PREFIX_LEN {
-        return false;
+#[derive(Default)]
+struct PreparedTxnFileQueue {
+    entries: VecDeque<(u64, TxnFile)>,
+}
+
+impl PreparedTxnFileQueue {
+    fn insert(&mut self, commit_index: u64, txn_file: TxnFile) {
+        match self
+            .entries
+            .iter()
+            .position(|(idx, _)| *idx >= commit_index)
+        {
+            Some(pos) if self.entries[pos].0 == commit_index => {
+                self.entries[pos] = (commit_index, txn_file);
+            }
+            Some(pos) => self.entries.insert(pos, (commit_index, txn_file)),
+            None => self.entries.push_back((commit_index, txn_file)),
+        }
     }
-    let trimmed_key = &key[..PREFIX_LEN];
-    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+
+    fn discard_le(&mut self, watermark: u64) {
+        while self
+            .entries
+            .front()
+            .is_some_and(|(idx, _)| *idx <= watermark)
+        {
+            self.entries.pop_front();
+        }
+    }
+
+    fn take(&mut self, log_index: u64) -> Option<TxnFile> {
+        if self
+            .entries
+            .front()
+            .is_some_and(|(idx, _)| *idx == log_index)
+        {
+            return self.entries.pop_front().map(|(_, txn_file)| txn_file);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> vec_deque::Iter<'_, (u64, TxnFile)> {
+        self.entries.iter()
+    }
+}
+
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util {
+    use super::*;
+
+    pub(crate) fn new_test_txn_file_ref(chunk_ids: Vec<u64>) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::default();
+        txn_file_ref.set_start_ts(123);
+        txn_file_ref.set_shard_ver(1);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    pub(crate) fn new_test_apply_ctx(engine: Engine) -> ApplyContext {
+        let (peer_sender, _) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        ApplyContext::new(
+            engine,
+            Some(RaftRouter::new(peer_sender, store_sender)),
+            None,
+            None,
+        )
+    }
+
+    fn new_test_txn_file(start_ts: u64) -> TxnFile {
+        TxnFile::new(
+            kvengine::table::TxnFileId::new(1, 1, start_ts),
+            vec![],
+            kvengine::table::TxnCtx::new(
+                vec![].into(),
+                vec![].into(),
+                start_ts,
+                InnerKey::from_inner_buf(b"a"),
+                InnerKey::from_inner_buf(b"z"),
+            ),
+        )
+        .unwrap()
+    }
+
+    struct ScopedFailPoint(&'static str);
+
+    impl ScopedFailPoint {
+        fn new(name: &'static str, actions: &str) -> Self {
+            fail::cfg(name, actions).unwrap();
+            Self(name)
+        }
+    }
+
+    impl Drop for ScopedFailPoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+
+    /// Test helper that verifies a stale txn-file result from the old
+    /// applier generation is ignored after re-registration and does not touch
+    /// the new generation's paused state or pending-file tracking.
+    pub fn assert_stale_prepare_txn_file_result_is_ignored_after_registration() {
+        let _guard = ScopedFailPoint::new("before_prepare_txn_file_worker", "return");
+
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let engine = test_engine.engine.clone();
+        let mut ctx = new_test_apply_ctx(engine.clone());
+        let mut applier = Applier::new_for_test();
+
+        applier.handle_prepare_txn_file(
+            &mut ctx,
+            new_test_txn_file_ref(vec![11, 12]),
+            9,
+            EncryptionState::Disabled,
+        );
+        let old_generation = applier.apply_generation;
+
+        let reg = MsgRegistration {
+            peer: applier.peer.clone(),
+            term: applier.term + 1,
+            apply_generation: old_generation + 1,
+            apply_state: applier.apply_state,
+            region: applier.region.clone(),
+            encryption_state: EncryptionState::Disabled,
+        };
+        applier.handle_registration(reg);
+
+        applier.handle_prepare_txn_file(
+            &mut ctx,
+            new_test_txn_file_ref(vec![21, 22]),
+            12,
+            EncryptionState::Disabled,
+        );
+        applier.handle_resume_txn_file(&mut ctx, 9, old_generation, new_test_txn_file(9));
+
+        assert!(applier.prepared_txn_files.entries.is_empty());
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![12]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashSet, sync::Mutex};
+
+    use kvengine::table::{InnerKey, TxnCtx, TxnFile, TxnFileId};
     use raft_proto::eraftpb::Entry;
+    use raftstore::coprocessor::{BoxCmdObserver, CmdObserver, Coprocessor, ObserveLevel};
 
     use super::*;
+    use crate::store::tests::new_test_engines;
+    fn new_test_txn_file(start_ts: u64) -> TxnFile {
+        TxnFile::new(
+            TxnFileId::new(1, 1, start_ts),
+            vec![],
+            TxnCtx::new(
+                vec![].into(),
+                vec![].into(),
+                start_ts,
+                InnerKey::from_inner_buf(b"a"),
+                InnerKey::from_inner_buf(b"z"),
+            ),
+        )
+        .unwrap()
+    }
 
     #[test]
     fn test_change_set_type_compaction_includes_fts_and_vector_index_update() {
@@ -3726,6 +4334,128 @@ mod tests {
         assert!(queue.pick_unpause(2, ""));
         assert!(!queue.pick_unpause(2, ""));
         assert!(queue.must_not_paused());
+    }
+
+    #[test]
+    fn test_paused_apply_queue_encryption_pause_is_effective_pause() {
+        let mut queue = PausedApplyQueue::default();
+        assert!(queue.must_not_paused());
+
+        queue.pause_encryption(10, "encryption");
+        assert_eq!(queue.paused_sequence(), Some(10));
+        assert!(!queue.must_not_paused());
+        assert_eq!(queue.change_set_blocked_by_pause_sequence(9), None);
+        assert_eq!(queue.change_set_blocked_by_pause_sequence(10), Some(10));
+
+        queue.pause(20, "change set");
+        assert_eq!(queue.paused_sequence(), Some(10));
+        assert_eq!(queue.change_set_blocked_by_pause_sequence(20), Some(10));
+        assert!(!queue.try_unpause(20, "change set"));
+        assert!(queue.try_unpause_encryption(10, "encryption"));
+        assert_eq!(queue.paused_sequence(), Some(20));
+        assert_eq!(queue.change_set_blocked_by_pause_sequence(20), None);
+        assert!(queue.try_unpause(20, "change set"));
+        assert!(queue.must_not_paused());
+
+        queue.pause(5, "change set");
+        queue.pause_encryption(10, "encryption");
+        assert_eq!(queue.paused_sequence(), Some(5));
+        assert!(queue.try_unpause(5, "change set"));
+        assert_eq!(queue.paused_sequence(), Some(10));
+    }
+
+    #[test]
+    fn test_encryption_pause_new_role_follows_unapplied_suffix() {
+        fn new_apply() -> MsgApply {
+            MsgApply {
+                term: 1,
+                entries: vec![
+                    Entry {
+                        index: 10,
+                        ..Default::default()
+                    },
+                    Entry {
+                        index: 11,
+                        ..Default::default()
+                    },
+                ],
+                new_role: Some(StateRole::Leader),
+                cbs: vec![],
+                bucket_meta: None,
+            }
+        }
+
+        let mut all_paused = new_apply();
+        assert_eq!(
+            take_new_role_for_paused_suffix(&mut all_paused, 0),
+            Some(StateRole::Leader)
+        );
+        assert_eq!(all_paused.new_role, None);
+
+        let mut prefix_applied = new_apply();
+        assert_eq!(
+            take_new_role_for_paused_suffix(&mut prefix_applied, 1),
+            None
+        );
+        assert_eq!(prefix_applied.new_role, Some(StateRole::Leader));
+    }
+
+    #[test]
+    fn test_prepared_txn_file_queue_orders_and_consumes_by_log_index() {
+        let mut queue = PreparedTxnFileQueue::default();
+        queue.insert(9, new_test_txn_file(9));
+        queue.insert(7, new_test_txn_file(7));
+        queue.insert(11, new_test_txn_file(11));
+        queue.insert(9, new_test_txn_file(90));
+
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![7, 9, 11]);
+
+        queue.discard_le(8);
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![9, 11]);
+
+        let txn_file = queue.take(9).unwrap();
+        assert_eq!(txn_file.start_ts(), 90);
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![11]);
+    }
+
+    #[test]
+    fn test_handle_resume_txn_file_discards_stale_generation_by_exact_sequence() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let engine = test_engine.engine.clone();
+        let mut ctx = test_util::new_test_apply_ctx(engine.clone());
+        let mut applier = Applier::new_for_test();
+        applier.apply_generation = 2;
+        applier.paused_apply_queue.pause(12, "current txn file");
+        applier.prepared_txn_files.insert(15, new_test_txn_file(15));
+
+        let expected_remaining = HashSet::from([11, 12, 21, 22]);
+        engine.track_unapplied_pending_files_txn_file(
+            applier.region_id(),
+            9,
+            PendingFileType::TxnFile,
+            vec![11, 12],
+        );
+        engine.track_unapplied_pending_files_txn_file(
+            applier.region_id(),
+            12,
+            PendingFileType::TxnFile,
+            vec![21, 22],
+        );
+
+        applier.handle_resume_txn_file(&mut ctx, 9, 1, new_test_txn_file(9));
+
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![12]);
+        let prepared_indexes = applier
+            .prepared_txn_files
+            .iter()
+            .map(|(idx, _)| *idx)
+            .collect::<Vec<_>>();
+        assert_eq!(prepared_indexes, vec![15]);
+        let shard = engine.get_shard(applier.region_id()).unwrap();
+        assert_eq!(shard.get_unapplied_pending_files(), expected_remaining);
     }
 
     #[test]
@@ -4068,5 +4798,323 @@ mod tests {
             "unexpected panic: {:?}",
             panic_message
         );
+    }
+
+    #[test]
+    fn test_cdc_callback_policy_uses_pass_snapshot() {
+        use std::sync::{Arc, Mutex};
+
+        // Records the order of observer `on_apply` calls and matched callback
+        // invocations across one apply pass.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Apply(u64),
+            Callback(u64),
+        }
+
+        // Stops the shared CDC observing bit while the first entry of a pass
+        // is being applied, i.e. after the pass snapshotted the bit and
+        // before any matched callback of the pass is returned.
+        struct StopCdcOnFirstApply {
+            cdc_id: raftstore::coprocessor::ObserveHandle,
+            events: Arc<Mutex<Vec<Event>>>,
+            stopped: bool,
+        }
+
+        impl ApplyObserver for StopCdcOnFirstApply {
+            fn on_apply(
+                &mut self,
+                _region_id: u64,
+                _region_version: u64,
+                log_index: u64,
+                _wb: &WriteBatch,
+            ) {
+                self.events.lock().unwrap().push(Event::Apply(log_index));
+                if !self.stopped {
+                    self.stopped = true;
+                    self.cdc_id.stop_observing();
+                }
+            }
+
+            fn on_apply_admin(
+                &mut self,
+                _region_id: u64,
+                _region_version: u64,
+                _log_index: u64,
+                _admin: &AdminRequest,
+            ) {
+            }
+
+            fn flush(&mut self) {}
+
+            fn flush_region(&mut self, _region_id: u64) {}
+        }
+
+        fn prewrite_pass(
+            term: u64,
+            indexes: &[u64],
+            events: &Arc<Mutex<Vec<Event>>>,
+            epoch: &metapb::RegionEpoch,
+        ) -> MsgApply {
+            let mut entries = Vec::new();
+            let mut cbs = Vec::new();
+            for &index in indexes {
+                let key = format!("k-callback-policy-{index}").into_bytes();
+                let mut builder = crate::store::rlog::CustomBuilder::new();
+                builder.set_type(crate::store::rlog::CustomRaftLogType::Prewrite);
+                builder.append_lock(&key, b"lock");
+                let mut req = RaftCmdRequest::default();
+                req.mut_header().set_region_id(1);
+                req.mut_header().set_region_epoch(epoch.clone());
+                req.set_custom_request(builder.build());
+                entries.push(Entry {
+                    index,
+                    term,
+                    data: req.write_to_bytes().unwrap().into(),
+                    ..Default::default()
+                });
+                let events = Arc::clone(events);
+                cbs.push(Proposal {
+                    is_conf_change: false,
+                    index,
+                    term,
+                    cb: Callback::write(Box::new(move |_| {
+                        events.lock().unwrap().push(Event::Callback(index));
+                    })),
+                    propose_time: None,
+                    must_pass_epoch_check: false,
+                });
+            }
+            MsgApply {
+                term,
+                entries,
+                new_role: None,
+                cbs,
+                bucket_meta: None,
+            }
+        }
+
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cdc_id = raftstore::coprocessor::ObserveHandle::new();
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+        applier.observe_info.cdc_id = cdc_id.clone();
+        let epoch = applier.region.get_region_epoch().clone();
+
+        let mut ctx = test_util::new_test_apply_ctx(engine.clone());
+        ctx.set_apply_observer(Box::new(StopCdcOnFirstApply {
+            cdc_id,
+            events: Arc::clone(&events),
+            stopped: false,
+        }));
+
+        // The pass starts observing, so both matched callbacks stay deferred
+        // until the common tail even though the handle stops mid-pass.
+        applier.handle_apply(&mut ctx, prewrite_pass(1, &[6, 7], &events, &epoch));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Apply(6),
+                Event::Apply(7),
+                Event::Callback(6),
+                Event::Callback(7)
+            ],
+        );
+
+        // The next pass snapshots the stopped state and invokes immediately.
+        events.lock().unwrap().clear();
+        applier.handle_apply(&mut ctx, prewrite_pass(1, &[8, 9], &events, &epoch));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Apply(8),
+                Event::Callback(8),
+                Event::Apply(9),
+                Event::Callback(9)
+            ],
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Flush,
+        Callback(u64, u64),
+    }
+
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<Event>>>);
+
+    impl Coprocessor for Events {}
+
+    impl CmdObserver for Events {
+        fn on_flush_applied_cmd_batch(&self, _: ObserveLevel, _: &mut Vec<CmdBatch>) {
+            self.0.lock().unwrap().push(Event::Flush);
+        }
+
+        fn on_applied_current_term(&self, _: StateRole, _: &metapb::Region) {}
+    }
+
+    fn new_applier(region_id: u64, observing: bool) -> Applier {
+        let mut applier = Applier::new_for_test();
+        applier.region.set_id(region_id);
+        applier.peer.set_id(1);
+        applier.peer.set_store_id(1);
+        applier.region.mut_peers().push(applier.peer.clone());
+        applier.region.mut_region_epoch().set_version(1);
+        if observing {
+            applier.observe_info.cdc_id = ObserveHandle::new();
+        }
+        applier
+    }
+
+    fn new_context(engine: Engine, events: &Events) -> ApplyContext {
+        let mut host = CoprocessorHost::default();
+        host.registry
+            .register_cmd_observer(1, BoxCmdObserver::new(events.clone()));
+        ApplyContext::new(engine, None, None, Some(host))
+    }
+
+    // TransferLeader exercises successful command callbacks without requiring a
+    // second engine shard for the context-reuse test.
+    fn new_pass(applier: &mut Applier, events: &Events) -> MsgApply {
+        let region_id = applier.region_id();
+        let entries = (6..=8)
+            .map(|index| {
+                let mut req = RaftCmdRequest::default();
+                req.mut_header().set_region_id(region_id);
+                req.mut_header()
+                    .set_region_epoch(applier.region.get_region_epoch().clone());
+                req.mut_admin_request()
+                    .set_cmd_type(AdminCmdType::TransferLeader);
+                req.mut_admin_request()
+                    .mut_transfer_leader()
+                    .set_peer(applier.peer.clone());
+                let events = events.clone();
+                applier.pending_cmds.append_normal(PendingCmd {
+                    index,
+                    term: 1,
+                    cb: Callback::write(Box::new(move |resp| {
+                        assert!(!resp.response.get_header().has_error());
+                        events
+                            .0
+                            .lock()
+                            .unwrap()
+                            .push(Event::Callback(region_id, index));
+                    })),
+                });
+                Entry {
+                    index,
+                    term: 1,
+                    data: req.write_to_bytes().unwrap().into(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        MsgApply {
+            term: 1,
+            entries,
+            new_role: None,
+            cbs: vec![],
+            bucket_meta: None,
+        }
+    }
+
+    #[test]
+    fn test_cdc_context_reuse_observing_then_unobserved_region() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let events = Events::default();
+        let mut ctx = new_context(engines.kv, &events);
+        for (region_id, observing) in [(1, true), (2, false)] {
+            let mut applier = new_applier(region_id, observing);
+            let mut pass = new_pass(&mut applier, &events);
+            applier.handle_raft_committed_entries(&mut ctx, &mut pass);
+            assert!(pass.entries.is_empty());
+            assert!(ctx.deferred_cbs.is_empty());
+            assert!(!ctx.defer_callbacks_for_cdc);
+        }
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [
+                Event::Flush,
+                Event::Callback(1, 6),
+                Event::Callback(1, 7),
+                Event::Callback(1, 8),
+                Event::Callback(2, 6),
+                Event::Callback(2, 7),
+                Event::Callback(2, 8),
+                Event::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cdc_context_cleanup_after_encryption_pause() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let events = Events::default();
+        let mut ctx = new_context(engines.kv, &events);
+        let mut applier = new_applier(1, true);
+        let mut pass = new_pass(&mut applier, &events);
+        // A nonzero encryption header cannot be resolved by Disabled encryption.
+        pass.entries[1].set_context(ProposalContext::ENCRYPTED.to_vec().into());
+        pass.entries[1].set_data(1u32.to_be_bytes().to_vec().into());
+        applier.handle_raft_committed_entries(&mut ctx, &mut pass);
+        assert_eq!(applier.encryption_paused_index(), Some(7));
+        assert!(ctx.deferred_cbs.is_empty());
+        assert!(!ctx.defer_callbacks_for_cdc);
+        assert_eq!(applier.apply_state.applied_index, 6);
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [Event::Flush, Event::Callback(1, 6)]
+        );
+        let suffix = applier.paused_apply_queue.queue.front().unwrap();
+        assert_eq!(
+            suffix.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            [7, 8]
+        );
+        for index in [7, 8] {
+            assert!(applier.find_callback(index, 1, false).is_some());
+        }
+    }
+
+    #[test]
+    fn test_cdc_context_cleanup_after_peer_removal() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let events = Events::default();
+        let mut ctx = new_context(engines.kv, &events);
+        let mut applier = new_applier(1, true);
+        let mut pass = new_pass(&mut applier, &events);
+        let mut req = RaftCmdRequest::default();
+        req.merge_from_bytes(&pass.entries[1].data).unwrap();
+        let admin = req.mut_admin_request();
+        admin.set_cmd_type(AdminCmdType::ChangePeer);
+        admin
+            .mut_change_peer()
+            .set_change_type(eraftpb::ConfChangeType::RemoveNode);
+        admin.mut_change_peer().set_peer(applier.peer.clone());
+        let mut conf_change = eraftpb::ConfChange::default();
+        conf_change.set_change_type(eraftpb::ConfChangeType::RemoveNode);
+        conf_change.set_node_id(applier.peer.id);
+        conf_change.set_context(req.write_to_bytes().unwrap().into());
+        pass.entries[1].set_entry_type(eraftpb::EntryType::EntryConfChange);
+        pass.entries[1].set_data(conf_change.write_to_bytes().unwrap().into());
+        let cmd = applier.pending_cmds.normals.remove(1).unwrap();
+        applier.pending_cmds.set_conf_change(cmd);
+        applier.handle_raft_committed_entries(&mut ctx, &mut pass);
+        assert!(applier.pending_remove);
+        assert!(ctx.deferred_cbs.is_empty());
+        assert!(!ctx.defer_callbacks_for_cdc);
+        assert_eq!(applier.apply_state.applied_index, 7);
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [Event::Flush, Event::Callback(1, 6), Event::Callback(1, 7)]
+        );
+        assert_eq!(
+            pass.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            [8]
+        );
+        assert!(applier.find_callback(8, 1, false).is_some());
     }
 }

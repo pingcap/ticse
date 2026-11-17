@@ -60,6 +60,11 @@ harness = false
 path = "cloud_engine_benches/storage_class/mod.rs"
 
 [[bench]]
+name = "cdc_apply_fence"
+harness = false
+path = "cloud_engine_benches/cdc_apply_fence/mod.rs"
+
+[[bench]]
 name = "memory"
 harness = false
 path = "benches/memory/mod.rs"
@@ -155,6 +160,7 @@ native_br = { workspace = true }
 online_config = { workspace = true }
 paste = { workspace = true }
 pd_client = { workspace = true }
+prometheus = { workspace = true }
 protobuf = { workspace = true }
 raft = { workspace = true }
 raft-proto = { workspace = true }
@@ -184,6 +190,7 @@ tipb = { workspace = true }
 toml = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
@@ -231,6 +238,7 @@ test_storage = { workspace = true }
 test_util = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv-client = { workspace = true }
+tikv_alloc = { workspace = true }
 tikv_kv = { workspace = true }
 tipb_helper = { workspace = true }
 tokio = { workspace = true }

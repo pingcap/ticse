@@ -1,8 +1,12 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, thread};
+use std::{cmp, sync::Arc, thread};
 
+use cloud_server::mock_kv_engine::TestKvEngine;
+use concurrency_manager::ConcurrencyManager;
 use engine_traits::CF_LOCK;
+use futures::executor::{block_on, block_on_stream};
+use kvengine::KvEngineConfig;
 use kvproto::{
     coprocessor::{Request, Response, StoreBatchTask},
     errorpb,
@@ -10,6 +14,8 @@ use kvproto::{
     metapb::{Peer, Region},
 };
 use protobuf::{Message, SingularPtrField};
+use resource_metering::ResourceTagFactory;
+use security::SecurityManager;
 use test_coprocessor::*;
 use test_raftstore::{Cluster, ServerCluster};
 use test_storage::*;
@@ -19,15 +25,22 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv::{
-    coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM},
+    config::CoprReadPoolConfig,
+    coprocessor::{Endpoint, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, readpool_impl},
+    read_pool::ReadPool,
     server::Config,
     storage::TestEngineBuilder,
 };
-use tikv_kv::{RocksEngine, destroy_tls_engine, set_tls_engine, with_tls_engine};
-use tikv_util::{codec::number::*, config::ReadableSize};
+use tikv_kv::{
+    Engine, RocksEngine, Snapshot, SnapshotExt, destroy_tls_engine, set_tls_engine, with_tls_engine,
+};
+use tikv_util::{
+    codec::number::*,
+    config::{ReadableDuration, VersionTrack},
+};
 use tipb::{
-    AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, Expr, ExprType,
-    ScalarFuncSig, SelectResponse,
+    AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, DagRequest, ExecType, Expr,
+    ExprType, ScalarFuncSig, SelectResponse,
 };
 use tipb_helper::ExprDefBuilder;
 use txn_types::{Key, Lock, LockType, TimeStamp};
@@ -67,15 +80,10 @@ fn test_select() {
     ];
 
     let product = ProductTable::new();
-    let (_, endpoint, limiter) = init_with_data_ext(&product, &data);
-    limiter.set_read_bandwidth_limit(ReadableSize::kb(1), true);
+    let (_, endpoint) = init_with_data_ext(&product, &data);
     // for dag selection
     let req = DagSelect::from(&product).build();
     let mut resp = handle_select(&endpoint, req);
-    let mut total_chunk_size = 0;
-    for chunk in resp.get_chunks() {
-        total_chunk_size += chunk.get_rows_data().len();
-    }
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(data) {
         let name_datum = name.map(|s| s.as_bytes()).into();
@@ -87,7 +95,6 @@ fn test_select() {
         let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
         assert_eq!(result_encoded, &*expected_encoded);
     }
-    assert_eq!(limiter.total_read_bytes_consumed(true), total_chunk_size); // the consume_sample is called due to read bytes quota
 }
 
 #[test]
@@ -101,7 +108,7 @@ fn test_batch_row_limit() {
     let batch_row_limit = 3;
     let chunk_datum_limit = batch_row_limit * 3; // we have 3 fields.
     let product = ProductTable::new();
-    let (_, endpoint, _) = {
+    let (_, endpoint) = {
         let engine = TestEngineBuilder::new().build().unwrap();
         let mut cfg = Config::default();
         cfg.end_point_batch_row_limit = batch_row_limit;
@@ -137,7 +144,7 @@ fn test_stream_batch_row_limit() {
 
     let product = ProductTable::new();
     let stream_row_limit = 2;
-    let (_, endpoint, _) = {
+    let (_, endpoint) = {
         let engine = TestEngineBuilder::new().build().unwrap();
         let mut cfg = Config::default();
         cfg.end_point_stream_batch_row_limit = stream_row_limit;
@@ -210,7 +217,7 @@ fn test_select_after_lease() {
 
     let product = ProductTable::new();
     let (cluster, raft_engine, ctx) = new_raft_engine(1, "");
-    let (_, endpoint, _) =
+    let (_, endpoint) =
         init_data_with_engine_and_commit(ctx.clone(), raft_engine, &product, &data, true);
 
     // Sleep until the leader lease is expired.
@@ -240,7 +247,7 @@ fn test_scan_detail() {
     ];
 
     let product = ProductTable::new();
-    let (_, endpoint, _) = {
+    let (_, endpoint) = {
         let engine = TestEngineBuilder::new().build().unwrap();
         let mut cfg = Config::default();
         cfg.end_point_batch_row_limit = 50;
@@ -1619,7 +1626,7 @@ fn test_key_is_locked_for_primary() {
     ];
 
     let product = ProductTable::new();
-    let (_, endpoint, _) = init_data_with_commit(&product, &data, false);
+    let (_, endpoint) = init_data_with_commit(&product, &data, false);
 
     let req = DagSelect::from(&product).build();
     let resp = handle_request(&endpoint, req);
@@ -1637,7 +1644,7 @@ fn test_key_is_locked_for_index() {
     ];
 
     let product = ProductTable::new();
-    let (_, endpoint, _) = init_data_with_commit(&product, &data, false);
+    let (_, endpoint) = init_data_with_commit(&product, &data, false);
 
     let req = DagSelect::from_index(&product, &product["name"]).build();
     let resp = handle_request(&endpoint, req);
@@ -1715,7 +1722,7 @@ fn test_snapshot_failed() {
     let product = ProductTable::new();
     let (_cluster, raft_engine, ctx) = new_raft_engine(1, "");
 
-    let (_, endpoint, _) = init_data_with_engine_and_commit(ctx, raft_engine, &product, &[], true);
+    let (_, endpoint) = init_data_with_engine_and_commit(ctx, raft_engine, &product, &[], true);
 
     // Use an invalid context to make errors.
     let req = DagSelect::from(&product).build_with(Context::default(), &[0]);
@@ -1736,7 +1743,7 @@ fn test_cache() {
     let product = ProductTable::new();
     let (_cluster, raft_engine, ctx) = new_raft_engine(1, "");
 
-    let (_, endpoint, _) =
+    let (_, endpoint) =
         init_data_with_engine_and_commit(ctx.clone(), raft_engine, &product, &data, true);
 
     let req = DagSelect::from(&product).build_with(ctx, &[0]);
@@ -1789,6 +1796,114 @@ fn test_cache() {
     assert_eq!(resp.get_data(), resp4.get_data());
 }
 
+fn make_remote_cache_test_dag_request(
+    snapshot: &<TestKvEngine as Engine>::Snap,
+    cache_version: u64,
+) -> Request {
+    let mut scan = tipb::Executor::default();
+    scan.set_tp(ExecType::TypeTableScan);
+    scan.mut_tbl_scan().set_table_id(1);
+    let mut column = tipb::ColumnInfo::default();
+    column.set_column_id(1);
+    scan.mut_tbl_scan().mut_columns().push(column);
+
+    let mut dag = DagRequest::default();
+    dag.mut_executors().push(scan);
+
+    let snap_access = snapshot.get_kvengine_snap().unwrap();
+    let mut key_range = kvproto::coprocessor::KeyRange::default();
+    key_range.set_start(snap_access.clone_start_key().to_vec());
+    key_range.set_end(snap_access.clone_end_key().to_vec());
+
+    let mut req = Request::default();
+    req.set_tp(REQ_TYPE_DAG);
+    req.set_start_ts(u64::MAX);
+    req.set_is_cache_enabled(true);
+    req.set_cache_if_match_version(cache_version);
+    req.mut_context().set_isolation_level(IsolationLevel::Si);
+    req.mut_context().set_region_id(snap_access.get_id());
+    req.mut_ranges().push(key_range);
+    req.set_data(dag.write_to_bytes().unwrap());
+    req
+}
+
+fn build_kvengine_test_endpoint(engine: TestKvEngine) -> Endpoint<TestKvEngine> {
+    let read_pool = ReadPool::from(readpool_impl::build_read_pool_for_test(
+        &CoprReadPoolConfig::default_for_test(),
+        engine,
+    ));
+    Endpoint::new(
+        &Config::default(),
+        read_pool.handle(),
+        ConcurrencyManager::new(1.into()),
+        None,
+        ResourceTagFactory::new_for_test(),
+        Arc::new(SecurityManager::default()),
+    )
+}
+
+#[test]
+fn test_cache_hit_skips_remote_coprocessor_dispatch() {
+    let mut engine = TestKvEngine::new().unwrap();
+    let mut endpoint = build_kvengine_test_endpoint(engine.clone());
+    let snapshot = block_on(engine.async_snapshot(Default::default())).unwrap();
+    let data_version = snapshot.ext().get_data_version().unwrap();
+
+    endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+        remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+        remote_coprocessor_min_blocks_size: 0,
+        remote_coprocessor_num_ranges: 1,
+        remote_coprocessor_min_process_duration: ReadableDuration::millis(1),
+        ..KvEngineConfig::default()
+    })));
+
+    let resp = handle_request(
+        &endpoint,
+        make_remote_cache_test_dag_request(&snapshot, data_version),
+    );
+    assert!(
+        resp.get_other_error().is_empty(),
+        "cache hit should not reach invalid remote URL: {}",
+        resp.get_other_error()
+    );
+    assert!(resp.get_is_cache_hit());
+    assert_eq!(resp.get_cache_last_version(), data_version);
+    assert!(resp.get_data().is_empty());
+
+    let remote_resp = handle_request(
+        &endpoint,
+        make_remote_cache_test_dag_request(&snapshot, data_version.saturating_add(1)),
+    );
+    assert!(!remote_resp.get_is_cache_hit());
+    assert!(
+        remote_resp.get_other_error().contains("invalid"),
+        "mismatched cache version should still exercise the remote path, got: {}",
+        remote_resp.get_other_error()
+    );
+}
+
+#[test]
+fn test_stream_cache_match_does_not_use_coprocessor_cache_hit() {
+    let mut engine = TestKvEngine::new().unwrap();
+    let endpoint = build_kvengine_test_endpoint(engine.clone());
+    let snapshot = block_on(engine.async_snapshot(Default::default())).unwrap();
+    let data_version = snapshot.ext().get_data_version().unwrap();
+
+    let responses = block_on_stream(endpoint.parse_and_handle_stream_request(
+        make_remote_cache_test_dag_request(&snapshot, data_version),
+        None,
+    ))
+    .collect::<Vec<_>>();
+
+    assert!(!responses.is_empty());
+    assert!(
+        responses
+            .iter()
+            .all(|response| !response.get_is_cache_hit()),
+        "streaming requests must not use the coprocessor cache-hit response"
+    );
+}
+
 #[test]
 fn test_copr_bypass_or_access_locks() {
     let data = vec![
@@ -1811,7 +1926,7 @@ fn test_copr_bypass_or_access_locks() {
         (8, Some("name:8"), 8),
     ];
     // lock row 3, 4, 6
-    let (mut store, endpoint, _) = init_data_with_engine_and_commit(
+    let (mut store, endpoint) = init_data_with_engine_and_commit(
         Default::default(),
         store.get_engine(),
         &product,
@@ -1927,7 +2042,7 @@ fn test_rc_read() {
     ];
 
     // uncommitted lock to be ignored
-    let (store, ..) = init_data_with_engine_and_commit(
+    let (store, _) = init_data_with_engine_and_commit(
         Default::default(),
         store.get_engine(),
         &product,
@@ -1936,7 +2051,7 @@ fn test_rc_read() {
     );
 
     // committed lock to be read
-    let (mut store, endpoint, _) = init_data_with_engine_and_commit(
+    let (mut store, endpoint) = init_data_with_engine_and_commit(
         Default::default(),
         store.get_engine(),
         &product,
@@ -1993,7 +2108,7 @@ fn test_batch_request() {
 
     let product = ProductTable::new();
     let (mut cluster, raft_engine, ctx) = new_raft_engine(1, "");
-    let (_, endpoint, _) =
+    let (_, endpoint) =
         init_data_with_engine_and_commit(ctx.clone(), raft_engine, &product, &data, true);
 
     // Split the region into [1, 2], [4, 5], [9, 10].
@@ -2264,7 +2379,7 @@ fn test_index_lookup_select() {
         r
     };
 
-    let (_, endpoint, _) = unsafe {
+    let (_, endpoint) = unsafe {
         with_tls_engine(|e: &mut RocksEngine| {
             init_data_with_details(
                 Context::default(),

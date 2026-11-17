@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
 use tikv_util::defer;
@@ -21,7 +21,7 @@ use crate::{
     metrics::*,
     table::{
         BoundedDataSet, SnapVersion, TxnFile,
-        blobtable::blobtable::BlobTable,
+        blobtable::{BlobTables, blobtable::BlobTable},
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
         fts::{EDedicatedFile, FtsCache, FtsLevels, PackedFile},
@@ -129,7 +129,7 @@ impl ChangeSet {
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
         columnar_file_cache: Option<ColumnarFileCache>,
         fts_cache: FtsCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         columnar_meta_cache: ColumnarMetaCache,
         tiny_meta: TypedTinyMeta,
         meta_pack_scheduler: Option<&MetaPackScheduler>,
@@ -137,14 +137,14 @@ impl ChangeSet {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new(file, cache, false, encryption_key)?;
+                    let l0_table = L0Table::new(file, cache, false, encryption_state)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
                     let mut ctx = NewSsTableCtx {
                         tiny_meta: tiny_meta.into_sst(),
                         ..Default::default()
                     };
-                    let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;
+                    let ln_table = SsTable::new_with_ctx(file, cache, encryption_state, &mut ctx)?;
 
                     try_pack_sstable_meta(&ln_table, meta_pack_scheduler, ctx);
                     self.ln_tables.insert(id, ln_table);
@@ -261,7 +261,10 @@ pub(crate) fn create_snapshot_tables(
     // to load from DFS.
     // Should only happen in restoration.
     let blob_creates = snap.get_blob_creates();
-    let mut blob_tbl_map = HashMap::new();
+    let mut blob_tbl_map = BlobTables {
+        files: HashMap::new(),
+        id_map: snap.blob_id_map.clone(),
+    };
     let mut scf_builders = vec![];
     let mut l0_tbls = vec![];
     let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
@@ -287,7 +290,7 @@ pub(crate) fn create_snapshot_tables(
     if prepare_sst {
         for blob_create in blob_creates {
             if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
-                blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
+                blob_tbl_map.files.insert(blob_create.id, blob_tbl.clone());
             } else {
                 assert!(
                     not_all_tables_loaded,
@@ -404,8 +407,11 @@ pub(crate) fn create_snapshot_tables(
                 None
             }
         }));
+        for meta in snap.get_fts_index_metas() {
+            fts_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for tbl_idx_id in snap.get_fts_indexes() {
-            fts_levels.track_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
+            fts_levels.track_legacy_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
         }
         fts_levels.l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
         fts_levels.mut_pending_columnar_l0_ids(|ids| {
@@ -441,9 +447,13 @@ pub(crate) fn estimate_tables_size_from_snapshot(
         tables_size += l0_create.size as usize;
     }
     if prepare_sst {
-        // TODO: handle blob.
         tables_size += snap
             .get_table_creates()
+            .iter()
+            .map(|t| t.meta_offset as usize)
+            .sum::<usize>();
+        tables_size += snap
+            .get_blob_creates()
             .iter()
             .map(|t| t.meta_offset as usize)
             .sum::<usize>();
@@ -725,8 +735,10 @@ impl EngineCore {
                 return;
             }
             for create in comp.get_table_creates() {
-                let cover = shard.contains_bound(create.data_bound());
-                del_files.insert(create.id, cover);
+                del_files.insert(create.id, FileType::Sst);
+            }
+            for blob_create in comp.get_blob_tables() {
+                del_files.insert(blob_create.id, FileType::Blob);
             }
             self.remove_dfs_files(shard, del_files);
             return;
@@ -740,11 +752,10 @@ impl EngineCore {
             new_l0s.retain(|x| {
                 let is_deleted = comp.get_top_deletes().contains(&x.id());
                 if is_deleted && !is_move_down {
-                    del_files.insert(x.id(), shard.contains_bound(x.data_bound()));
+                    del_files.insert(x.id(), FileType::Sst);
                 }
                 !is_deleted
             });
-            new_blob_tbl_map.extend(cs.blob_tables.clone());
             for cf in 0..NUM_CFS {
                 let new_l1 = self.new_level(shard, cs, &data, cf, &mut del_files, true);
                 new_cfs[cf].set_level(new_l1);
@@ -763,6 +774,9 @@ impl EngineCore {
                 del_files.remove(&create.id);
             }
         }
+        // Any compaction that rewrites values may separate them into new blob
+        // tables.
+        new_blob_tbl_map.files.extend(cs.blob_tables.clone());
         let mut builder = ShardDataBuilder::new(data);
         builder.set_l0_tbls(new_l0s);
         builder.set_blob_tbls(new_blob_tbl_map);
@@ -773,17 +787,15 @@ impl EngineCore {
 
     fn apply_major_compaction(&self, shard: &Shard, cs: &ChangeSet) {
         let comp = cs.get_major_compaction();
-        let mut del_file_is_subrange = HashMap::new();
+        let mut del_files = HashMap::new();
         if comp.conflicted {
             for sst_create in comp.get_sstable_change().get_table_creates() {
-                let is_subrange = shard.contains_bound(sst_create.data_bound());
-                del_file_is_subrange.insert(sst_create.get_id(), is_subrange);
+                del_files.insert(sst_create.get_id(), FileType::Sst);
             }
             for blob_tbl_create in comp.get_new_blob_tables() {
-                let is_subrange = shard.contains_bound(blob_tbl_create.data_bound());
-                del_file_is_subrange.insert(blob_tbl_create.get_id(), is_subrange);
+                del_files.insert(blob_tbl_create.get_id(), FileType::Blob);
             }
-            self.remove_dfs_files(shard, del_file_is_subrange);
+            self.remove_dfs_files(shard, del_files);
             return;
         }
         let mut to_be_deleted = HashSet::new();
@@ -801,20 +813,21 @@ impl EngineCore {
         new_l0s.retain(|x| {
             let del = to_be_deleted.contains(&x.id());
             if del {
-                del_file_is_subrange.insert(x.id(), shard.contains_bound(x.data_bound()));
+                del_files.insert(x.id(), FileType::Sst);
             }
             !del
         });
-        new_blob_tbl_map.retain(|id, v| {
+        new_blob_tbl_map.files.retain(|id, _| {
             let del = to_be_deleted.contains(id);
             if del {
-                del_file_is_subrange.insert(*id, shard.contains_bound(v.data_bound()));
+                del_files.insert(*id, FileType::Blob);
             }
             !del
         });
 
+        new_blob_tbl_map.retain_id_map();
         for new_blob_table in comp.get_new_blob_tables() {
-            new_blob_tbl_map.insert(
+            new_blob_tbl_map.files.insert(
                 new_blob_table.get_id(),
                 cs.blob_tables
                     .get(&new_blob_table.get_id())
@@ -828,7 +841,7 @@ impl EngineCore {
                 tables.retain(|x| {
                     let del = to_be_deleted.contains(&x.id());
                     if del {
-                        del_file_is_subrange.insert(x.id(), shard.contains_bound(x.data_bound()));
+                        del_files.insert(x.id(), FileType::Sst);
                     }
                     !del
                 });
@@ -850,7 +863,7 @@ impl EngineCore {
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(new_cfs);
         shard.set_data(builder.build());
-        self.remove_dfs_files(shard, del_file_is_subrange);
+        self.remove_dfs_files(shard, del_files);
         shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
     }
 
@@ -860,7 +873,7 @@ impl EngineCore {
         data: &ShardData,
         cs: &ChangeSet,
         tc: &pb::TableChange,
-        del_files: &mut HashMap<u64, bool>,
+        del_files: &mut HashMap<u64, FileType>,
     ) {
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
@@ -886,7 +899,7 @@ impl EngineCore {
                 new_l0s.retain(|l0| {
                     let is_deleted = deletes.contains(&l0.id());
                     if is_deleted {
-                        del_files.insert(l0.id(), data.contains_bound(l0.data_bound()));
+                        del_files.insert(l0.id(), FileType::Sst);
                     }
                     !is_deleted
                 });
@@ -903,7 +916,7 @@ impl EngineCore {
                 new_level_tables.retain(|t| {
                     let is_deleted = deletes.contains(&t.id());
                     if is_deleted {
-                        del_files.insert(t.id(), data.contains_bound(t.data_bound()));
+                        del_files.insert(t.id(), FileType::Sst);
                     }
                     !is_deleted
                 });
@@ -1022,7 +1035,7 @@ impl EngineCore {
         cs: &ChangeSet,
         data: &ShardData,
         cf: usize,
-        del_files: &mut HashMap<u64, bool>,
+        del_files: &mut HashMap<u64, FileType>,
         is_bottom: bool,
     ) -> LevelHandler {
         let old_scf = data.get_cf(cf);
@@ -1041,7 +1054,7 @@ impl EngineCore {
         new_level_tables.retain(|x| {
             let is_deleted = deletes.contains(&x.id());
             if is_deleted {
-                del_files.insert(x.id(), shard.contains_bound(x.data_bound()));
+                del_files.insert(x.id(), FileType::Sst);
             }
             !is_deleted
         });
@@ -1078,21 +1091,21 @@ impl EngineCore {
         new_level
     }
 
-    fn remove_dfs_files(&self, shard: &Shard, del_files: HashMap<u64, bool>) {
+    fn remove_dfs_files(&self, shard: &Shard, del_files: HashMap<u64, FileType>) {
         if !shard.is_active() {
             return;
         }
         let shard_use_ia = shard.get_storage_class_spec().can_be_ia();
-        for (id, _cover) in del_files {
-            self.set_local_file_mtime(id, shard_use_ia);
+        for (id, file_type) in del_files {
+            self.set_local_file_mtime(id, file_type, shard_use_ia);
         }
     }
 
     // On remove local file, we need to retain the file for a while as SnapAccess
     // hold the file may reopen it, update the mtime so local file gc worker
     // will delay the remove.
-    fn set_local_file_mtime(&self, file_id: u64, shard_use_ia: bool) {
-        let path = self.local_sst_file_path(file_id);
+    fn set_local_file_mtime(&self, file_id: u64, file_type: FileType, shard_use_ia: bool) {
+        let path = self.local_file_path(file_id, file_type);
         if !path.exists() && shard_use_ia {
             // Ia file may not exists.
             return;
@@ -1129,7 +1142,9 @@ impl EngineCore {
         let mut new_blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
         for blob_table_create in ingest_files.get_blob_creates() {
             let id = blob_table_create.get_id();
-            new_blob_tbl_map.insert(id, cs.blob_tables.get(&id).unwrap().clone());
+            new_blob_tbl_map
+                .files
+                .insert(id, cs.blob_tables.get(&id).unwrap().clone());
         }
         let mut new_l0s = old_data.l0_tbls.clone();
         for l0_create in ingest_files.get_l0_creates() {
@@ -1264,20 +1279,29 @@ impl EngineCore {
     fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
         assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
         info!("{} apply update storage class", shard.tag(); "cs" => ?cs);
-        if !cs.ln_tables.is_empty() {
+        if !cs.ln_tables.is_empty() || !cs.blob_tables.is_empty() {
             let old_data = shard.get_data();
-            let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
-            for level in &old_data.cfs[WRITE_CF].levels {
-                for old_tbl in level.tables.as_ref() {
-                    let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
-                    scf_builder.add_table(new_tbl, level.level);
+            let mut builder = ShardDataBuilder::new(old_data.clone());
+            if !cs.ln_tables.is_empty() {
+                let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
+                for level in &old_data.cfs[WRITE_CF].levels {
+                    for old_tbl in level.tables.as_ref() {
+                        let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
+                        scf_builder.add_table(new_tbl, level.level);
+                    }
                 }
+                let mut new_cfs = old_data.cfs.clone();
+                new_cfs[WRITE_CF] = scf_builder.build();
+                builder.set_cfs(new_cfs);
             }
-            let new_cf = scf_builder.build();
-            let mut new_cfs = old_data.cfs.clone();
-            new_cfs[WRITE_CF] = new_cf;
-            let mut builder = ShardDataBuilder::new(old_data);
-            builder.set_cfs(new_cfs);
+            // Publish the reloaded SSTs and blob tables in one file view.
+            if !cs.blob_tables.is_empty() {
+                let mut new_blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
+                for (id, table) in &mut new_blob_tbl_map.files {
+                    *table = cs.blob_tables.get(id).unwrap().clone();
+                }
+                builder.set_blob_tbls(new_blob_tbl_map);
+            }
             shard.set_data(builder.build());
         }
         let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
@@ -1287,7 +1311,7 @@ impl EngineCore {
             info!(
                 "{} del storage class property, reload files {}",
                 shard.tag(),
-                cs.ln_tables.len(),
+                cs.ln_tables.len() + cs.blob_tables.len(),
             );
             shard.del_property(STORAGE_CLASS_KEY);
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -1298,7 +1322,7 @@ impl EngineCore {
                 "{} set storage class spec to {:?}, reload files {}",
                 shard.tag(),
                 sc_spec,
-                cs.ln_tables.len(),
+                cs.ln_tables.len() + cs.blob_tables.len(),
             );
         }
     }
@@ -1430,11 +1454,11 @@ impl EngineCore {
             &update_vector_index.removed,
         );
         if update_vector_index.snap_version == 0 {
-            vector_indexes.retain(|idx| {
-                idx.table_id != update_vector_index.table_id
-                    || idx.index_id != update_vector_index.index_id
-                    || idx.col_id != update_vector_index.col_id
-            });
+            vector_indexes.remove_index(
+                update_vector_index.table_id,
+                update_vector_index.index_id,
+                update_vector_index.col_id,
+            );
         } else {
             vector_indexes.update_snap_version(
                 update_vector_index.table_id,
@@ -1464,9 +1488,11 @@ impl EngineCore {
         for table_index_id in update.get_remove_tracked_indexes() {
             new_levels.untrack_index(table_index_id.table_id, table_index_id.index_id);
         }
-
+        for meta in update.get_add_tracked_index_metas() {
+            new_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for table_index_id in update.get_add_tracked_indexes() {
-            new_levels.track_index(table_index_id.table_id, table_index_id.index_id);
+            new_levels.track_legacy_index(table_index_id.table_id, table_index_id.index_id);
         }
 
         // Apply remove files first to avoid overlapping with add files.
@@ -1641,6 +1667,30 @@ mod tests {
         assert_eq!(
             estimate_tables_size_from_snapshot(&snap, PrepareType::All),
             10 + 20 + 100 + 200 + 1000 + 10000 + 20000 + 30000
+        );
+    }
+
+    #[test]
+    fn test_estimate_tables_size_from_snapshot_counts_blob_tables() {
+        // Blob tables are loaded with the row files, so remote-read memory
+        // admission must reserve their size too.
+        let mut snap = pb::Snapshot::default();
+        snap.mut_table_creates().push(pb::TableCreate {
+            meta_offset: 100,
+            ..Default::default()
+        });
+        snap.mut_blob_creates().push(pb::BlobCreate {
+            meta_offset: 5000,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            estimate_tables_size_from_snapshot(&snap, PrepareType::SstOnly),
+            100 + 5000
+        );
+        assert_eq!(
+            estimate_tables_size_from_snapshot(&snap, PrepareType::ColumnarOnly),
+            0
         );
     }
 }

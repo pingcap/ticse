@@ -443,6 +443,7 @@ impl<'a> PrewriteMutation<'a> {
                     start_ts: self.txn_props.start_ts,
                     key: self.key.to_raw()?,
                     pessimistic: true,
+                    is_txn_file: false,
                 }
                 .into());
             }
@@ -477,8 +478,9 @@ impl<'a> PrewriteMutation<'a> {
         reader: &mut SnapshotReader<S>,
         need_load_data: bool,
     ) -> Result<LastWrite> {
-        // Check EXTRA_CF first.
-        let max_allowed_write = Some(self.determine_conflict_check_params().0);
+        // Check EXTRA_CF first
+        // Determine the threshold for newer conflict checking
+        let max_allowed_write = self.determine_conflict_check_params().0;
 
         find_extra_cf_conflict(
             &mut reader.cloud_reader,
@@ -1028,8 +1030,8 @@ async fn amend_pessimistic_lock<S: Snapshot>(
     // lost. Check both self-rollback and newer LOCK records in a single scan.
     if let Some(user_meta) = reader.cloud_reader.find_extra_cf_conflict_record(
         &mutation.key,
-        Some(mutation.txn_props.start_ts),
-        Some(mutation.txn_props.start_ts), // Any LOCK > start_ts is a conflict
+        mutation.txn_props.start_ts,
+        mutation.txn_props.start_ts, // Any LOCK > start_ts is a conflict
     )? {
         if user_meta.is_rollback() {
             warn!(
@@ -1114,13 +1116,13 @@ fn find_extra_cf_conflict(
     cloud_reader: &mut crate::storage::mvcc::CloudReader,
     key: &Key,
     start_ts: TimeStamp,
-    max_allowed_write: Option<TimeStamp>,
+    max_allowed_write: TimeStamp,
     txn_kind: &TransactionKind,
     pessimistic_action: PrewriteRequestPessimisticAction,
     primary: &[u8],
 ) -> Result<()> {
     if let Some(user_meta) =
-        cloud_reader.find_extra_cf_conflict_record(key, Some(start_ts), max_allowed_write)?
+        cloud_reader.find_extra_cf_conflict_record(key, start_ts, max_allowed_write)?
     {
         if user_meta.is_rollback() {
             // Self-rollback

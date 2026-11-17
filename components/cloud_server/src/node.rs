@@ -16,7 +16,7 @@ use raftstore::{
     RegionInfoAccessor, coprocessor::dispatcher::CoprocessorHost, store::FlowStatsReporter,
 };
 use resource_control::ResourceController;
-use resource_metering::ResourceTagFactory;
+use resource_metering::{CollectorRegHandle, ResourceTagFactory};
 use rfstore::{
     RaftRouter,
     store::{
@@ -56,11 +56,11 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     flow_controller: Arc<FlowController>,
     reporter: R,
     resource_tag_factory: ResourceTagFactory,
-    quota_limiter: Arc<QuotaLimiter>,
+    quota_limiter: Option<Arc<QuotaLimiter>>,
     feature_gate: FeatureGate,
     region_info_accessor: Option<RegionInfoAccessor>,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
-    let store = Storage::from_engine(
+    let store = Storage::from_engine_with_quota(
         engine,
         config,
         read_pool,
@@ -169,7 +169,6 @@ impl Node {
         &mut self,
         engines: Engines,
         trans: Box<dyn Transport>,
-        trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         store_meta: Arc<Mutex<StoreMeta>>,
@@ -178,6 +177,7 @@ impl Node {
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = self.id();
         if let Some(first_region) = self.check_or_prepare_bootstrap_cluster(&engines, store_id)? {
@@ -203,7 +203,6 @@ impl Node {
         self.start_store(
             engines,
             trans,
-            trans_idle,
             pd_worker,
             txn_file_lock_resolve_scheduler,
             store_meta,
@@ -212,6 +211,7 @@ impl Node {
             concurrency_manager,
             resource_controller,
             health_controller,
+            collector_reg_handle,
         )?;
 
         Ok(())
@@ -379,7 +379,6 @@ impl Node {
         &mut self,
         engines: Engines,
         trans: Box<dyn Transport>,
-        trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         store_meta: Arc<Mutex<StoreMeta>>,
@@ -388,6 +387,7 @@ impl Node {
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
@@ -403,7 +403,6 @@ impl Node {
             store,
             engines,
             trans,
-            trans_idle,
             pd_client,
             pd_worker,
             txn_file_lock_resolve_scheduler,
@@ -414,6 +413,7 @@ impl Node {
             health_controller,
             concurrency_manager,
             resource_controller,
+            collector_reg_handle,
         )?;
         Ok(())
     }

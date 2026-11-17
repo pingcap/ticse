@@ -138,6 +138,27 @@ make_static_metric! {
     pub struct IaIoThroughputCapVec: IntGauge {
         "type" => IaIoType,
     }
+
+    pub label_enum RemoteCompactMemoryLimitStage {
+        lower_bound,
+        measured,
+    }
+
+    pub struct RemoteCompactMemoryLimitCounterVec: IntCounter {
+        "stage" => RemoteCompactMemoryLimitStage,
+    }
+
+    pub label_enum StreamingDecision {
+        streamed,
+        streamed_clamped,
+        below_min_streamed_input_size,
+        no_streamable_input,
+        no_old_kv_size,
+    }
+
+    pub struct StreamingDecisionCounterVec: IntCounter {
+        "result" => StreamingDecision,
+    }
 }
 
 make_auto_flush_static_metric! {
@@ -306,6 +327,12 @@ lazy_static! {
         "Number of transaction file locks",
     )
     .unwrap();
+    pub static ref ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER: IntCounter =
+        register_int_counter!(
+            "kv_engine_txn_file_extra_cf_unexpected_entries_total",
+            "Non-deleted EXTRA_CF entries skipped by txn-file conflict scans for a missing timestamp suffix, invalid user metadata, or mismatched start timestamp",
+        )
+        .unwrap();
     pub static ref ENGINE_COLUMNAR_FILES_COUNT: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_columnar_files_count",
         "Number of columnar files in the engine",
@@ -444,7 +471,12 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_USAGE: IntGauge = register_int_gauge!(
         "kv_engine_dfs_load_memory_usage_bytes",
-        "kv engine dfs load memory usage in bytes",
+        "Required DFS load memory reservations in bytes",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_memory_waiting_required_loads",
+        "Number of required DFS loads waiting for memory admission",
     )
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
@@ -550,9 +582,11 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER: IntCounter = register_int_counter!(
+    pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC: RemoteCompactMemoryLimitCounterVec = register_static_int_counter_vec!(
+        RemoteCompactMemoryLimitCounterVec,
         "kv_engine_remote_compact_exceed_memory_limit_counter",
-        "Total number of remote compaction requests that exceed memory limit",
+        "Total number of remote compaction requests that exceed memory limit, by admission stage",
+        &["stage"]
     ).unwrap();
     pub static ref ENGINE_VECTOR_INDEX_CACHE_HIT: IntCounter = register_int_counter!(
         "kv_engine_vector_index_cache_hit",
@@ -578,19 +612,9 @@ lazy_static! {
         "kv_engine_value_cache_hit",
         "Total number of value cache hit",
     ).unwrap();
-    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_compaction_trigger_counter",
-        "Total number of kvengine compaction with a label of compaction type triggered",
-        &["type"]
-    ).unwrap();
     pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_duplicated_changeset_counter",
         "Total number of kvengine duplicated change set",
-    ).unwrap();
-    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_compaction_result_counter",
-        "Total number of kvengine compaction with a label of compaction result",
-        &["result"]
     ).unwrap();
     pub static ref COLUMNAR_PREFETCH_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_columnar_prefetch_duration_seconds",
@@ -641,6 +665,51 @@ lazy_static! {
 
     pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
+}
+
+// Keep compaction metrics in their own `lazy_static!` block to keep the
+// TT-muncher recursion depth within the default limit.
+lazy_static! {
+    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_trigger_counter",
+        "Total number of kvengine compaction with a label of compaction type triggered",
+        &["type"]
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_result_counter",
+        "Total number of kvengine compaction with a label of compaction result",
+        &["result"]
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_process_bytes_total",
+            "Total bytes processed by compaction",
+            &["type", "kind", "format"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_PROCESS_ROWS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_process_rows_total",
+            "Total rows processed by compaction",
+            &["type", "kind", "format"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_task_handled_bytes_throughput",
+            "Per-task compaction handled input kv size (uncompressed) throughput in bytes per second",
+            &["type"],
+            exponential_buckets(1024.0, 2.0, 22).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_task_handled_rows_throughput",
+            "Per-task compaction handled input rows throughput in rows per second",
+            &["type"],
+            exponential_buckets(1024.0, 2.0, 22).unwrap()
+        )
+        .unwrap();
 }
 
 // Keep file-GC metrics in their own `lazy_static!` block. The macro is a
@@ -708,6 +777,7 @@ make_static_metric! {
     pub label_enum MetaPackActionMetric {
         pack,
         compact,
+        pending_count_drop,
     }
 
     pub struct MetaPackActionCounterVec: IntCounter {
@@ -734,6 +804,90 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+}
+
+// Streamed compaction inputs, in their own block because the blocks above are
+// at the macro recursion limit. `wait_seconds` records every read that had to
+// block on a late prefetch: many short waits point at too little read-ahead,
+// long waits at slow S3.
+lazy_static! {
+    pub static ref ENGINE_COMPACTION_STREAMING_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_streaming_wait_seconds",
+        "Time a compaction read blocked because its segment's prefetch was late",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_streaming_inflight_segments",
+        "Segments held or being fetched across all compaction prefetch buffers",
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_DECISION_TOTAL: StreamingDecisionCounterVec =
+        register_static_int_counter_vec!(
+            StreamingDecisionCounterVec,
+            "kv_engine_compaction_streaming_decision_total",
+            "Admitted remote L0, L1Plus and Major compactions, by whether they have streamed inputs",
+            &["result"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_streaming_resident_bytes",
+        "Bytes fetched and resident in memory across all compaction prefetch buffers, \
+         excluding in-flight downloads",
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "kv_engine_compaction_streaming_wasted_bytes_total",
+            "Bytes fetched for compaction and then skipped past without being read",
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_streaming_backward_read_total",
+            "Compaction reads that went backwards over a streamed input. Should stay at zero; \
+             non-zero means the monotonic-read invariant is broken.",
+            &["file_type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_META_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_streaming_meta_seconds",
+        "Time to download every input file's meta tail before a streaming compaction starts",
+        exponential_buckets(0.001, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "kv_engine_compaction_streaming_fetched_bytes_total",
+            "Bytes fetched from DFS by streamed compaction inputs",
+        )
+        .unwrap();
+}
+
+lazy_static! {
+    pub static ref ENGINE_IA_MEMORY_STORE_BACKING_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_memory_store_backing_bytes",
+        "Live IA payload backing, including readers after eviction",
+        &["pool"]
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_ia_memory_store_read_reserved_bytes",
+        "Expected IA download bytes reserved until consumption or cancellation"
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_ADMISSION_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_ia_memory_store_admission_total",
+            "IA memory backend admission outcomes",
+            &["outcome"]
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_MEMORY_STORE_MAIN_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_ia_memory_store_main_bytes",
+        "Logical IA main queue bytes in the bounded memory backend"
     )
     .unwrap();
 }

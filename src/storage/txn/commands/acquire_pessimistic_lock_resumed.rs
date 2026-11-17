@@ -107,7 +107,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let mut new_locked_keys = Vec::with_capacity(total_keys);
         let mut shared_lock_lifecycle = false;
 
-        for item in self.items.into_iter() {
+        for (index, item) in self.items.into_iter().enumerate() {
             let ResumedPessimisticLockItem {
                 key,
                 should_not_exist,
@@ -132,11 +132,14 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 }
                 // TODO: Is it possible to reuse the same reader but change the start_ts stored
                 // in it?
-                if let Some(mut prev_reader) = reader.replace(SnapshotReader::new_with_ctx(
-                    params.start_ts,
-                    snapshot.clone(),
-                    &self.ctx,
-                )) {
+                if let Some(mut prev_reader) =
+                    reader.replace(SnapshotReader::new_with_ctx_and_scan_mode(
+                        params.start_ts,
+                        snapshot.clone(),
+                        &self.ctx,
+                        context.extra_cf_scan_mode,
+                    ))
+                {
                     context.statistics.add(&prev_reader.take_statistics());
                 }
             }
@@ -187,6 +190,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     ));
                 }
             };
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let mut new_acquired_locks = vec![];
@@ -296,6 +300,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: Default::default(),
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -391,6 +396,7 @@ mod tests {
                 lock_mgr: &MockLockManager::new(),
                 concurrency_manager: cm,
                 extra_op: Default::default(),
+                extra_cf_scan_mode: Default::default(),
                 statistics: &mut Default::default(),
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),

@@ -5,10 +5,11 @@ use std::{
     iter::Iterator as StdIterator,
     mem,
     ops::Deref,
+    time::Duration,
 };
 
 use bytes::{Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use fail::fail_point;
 use file_system::IoType;
 use kvenginepb as pb;
@@ -35,13 +36,15 @@ pub enum Persisted {
     Blob { table: Option<pb::BlobCreate> },
 }
 
+const ENCRYPTION_KEY_UNAVAILABLE_FLUSH_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 pub(crate) struct FlushTask {
     pub(crate) id_ver: IdVer,
     pub(crate) range: ShardRange,
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_state: EncryptionState,
 }
 
 impl FlushTask {
@@ -49,14 +52,14 @@ impl FlushTask {
         shard: &Shard,
         normal: Option<memtable::CfTable>,
         initial: Option<InitialFlush>,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Self {
         Self {
             id_ver: IdVer::new(shard.id, shard.ver),
             range: shard.range.clone(),
             normal,
             initial,
-            encryption_key,
+            encryption_state,
         }
     }
 
@@ -69,21 +72,11 @@ impl FlushTask {
     }
 
     pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {
-        Self::new(
-            shard,
-            Some(mem_tbl),
-            None,
-            shard.get_encryption_key().clone(),
-        )
+        Self::new(shard, Some(mem_tbl), None, shard.get_encryption_state())
     }
 
     pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Self {
-        Self::new(
-            shard,
-            None,
-            Some(initial),
-            shard.get_encryption_key().clone(),
-        )
+        Self::new(shard, None, Some(initial), shard.get_encryption_state())
     }
 
     pub(crate) fn table_double_overbound(
@@ -99,6 +92,32 @@ impl FlushTask {
             (Some(normal), None) => normal.get_snap_version(),
             (None, Some(initial)) => initial.snap_version(),
             _ => unreachable!(),
+        }
+    }
+
+    fn resolve_encryption_key(&mut self) -> Result<()> {
+        self.encryption_state
+            .resolve_ready_key_and_cache()
+            .map(|_| ())
+            .map_err(|_| {
+                Error::EncryptionKeyUnavailable(format!(
+                    "[CMEK] KMS key is unavailable for keyspace {}, shard {}; defer flush before accessing encrypted data",
+                    self.range.keyspace_id,
+                    self.id_ver,
+                ))
+            })
+    }
+
+    fn encryption_key_for_builder(&self) -> Result<Option<EncryptionKey>> {
+        match &self.encryption_state {
+            EncryptionState::Ready(key) => Ok(Some(key.clone())),
+            EncryptionState::Disabled => Ok(None),
+            EncryptionState::Pending { .. } | EncryptionState::Invalid { .. } => {
+                Err(Error::EncryptionKeyUnavailable(format!(
+                    "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject flush before accessing encrypted data",
+                    self.range.keyspace_id, self.id_ver,
+                )))
+            }
         }
     }
 }
@@ -271,7 +290,8 @@ impl Engine {
             }
         }
 
-        for blob in flush.shard_data.blob_tbl_map.values() {
+        initial_flush.blob_id_map = flush.shard_data.blob_tbl_map.id_map.clone();
+        for blob in flush.shard_data.blob_tbl_map.files.values() {
             initial_flush.mut_blob_creates().push(blob.to_blob_create());
         }
         if let Some(schema_file) = &flush.shard_data.schema_file {
@@ -328,9 +348,9 @@ impl Engine {
                             .shard_data
                             .fts_levels
                             .iter_tracked_indexes()
-                            .flat_map(|(table_id, index_ids)| {
-                                index_ids
-                                    .iter()
+                            .flat_map(|(table_id, index_metas)| {
+                                index_metas
+                                    .keys()
                                     .map(|index_id| {
                                         let mut tbl_idx_id = kvenginepb::fts::TableIndexId::new();
                                         tbl_idx_id.set_table_id(*table_id);
@@ -339,6 +359,15 @@ impl Engine {
                                     })
                                     .collect::<Vec<_>>()
                             })
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_index_metas(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .iter_tracked_index_metas()
+                            .map(|(_, _, meta)| meta.clone())
                             .collect::<Vec<_>>()
                             .into(),
                     );
@@ -430,6 +459,7 @@ impl Engine {
         m: &CfTable,
         task: &FlushTask,
     ) -> Result<Vec<(L0Create, Bytes)>> {
+        let encryption_key = task.encryption_key_for_builder()?;
         let start = task.inner_start();
         let end = task.inner_end();
         let opts = &self.opts.table_builder_options;
@@ -442,6 +472,7 @@ impl Engine {
                 (1, WRITE_CF)
             };
         let checksum_type = self.comp_client.checksum_type;
+        let min_blob_size = self.opts.blob_table_build_options.min_blob_size;
         let mut l0s = vec![];
         let mut fids = self.id_allocator.alloc_id_async(fid_count as usize).await?;
         let l0_fid = fids.pop().unwrap();
@@ -452,9 +483,10 @@ impl Engine {
                 NO_COMPRESSION,
                 0,
                 checksum_type,
-                task.encryption_key.clone(),
+                encryption_key.clone(),
             );
             write_cf_builder.set_snap_version(m.get_snap_version());
+            write_cf_builder.set_min_blob_size(min_blob_size);
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
             it.seek(start);
             let mut last_key = vec![];
@@ -492,8 +524,9 @@ impl Engine {
             self.opts.table_builder_options.block_size,
             m.get_snap_version(),
             checksum_type,
-            task.encryption_key.clone(),
+            encryption_key,
         );
+        l0_builder.set_min_blob_size(min_blob_size);
         for cf in l0_builder_start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
@@ -659,16 +692,22 @@ impl FlushWorker {
             .or_insert_with(|| ShardTaskManager::new())
     }
 
-    fn spawn_flush_task(&mut self, task: FlushTask, term: u64) {
+    fn spawn_flush_task(&mut self, mut task: FlushTask, term: u64) {
         let engine = self.engine.clone();
         self.pool.spawn(tikv_util::init_task_local(async move {
             let snap_version = task.snap_version();
             let id_ver = task.id_ver;
             tikv_util::set_current_region(id_ver.id);
-            let res = if task.normal.is_some() {
-                engine.flush_normal(task).await
-            } else {
-                engine.flush_initial(task).await
+            let res = match task.resolve_encryption_key() {
+                Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
+                Ok(()) => engine.flush_initial(task).await,
+                Err(err @ Error::EncryptionKeyUnavailable(_)) => {
+                    // Sending an error result retries immediately. Encryption
+                    // key failures need minute-level backoff, so wait here.
+                    tokio::time::sleep(ENCRYPTION_KEY_UNAVAILABLE_FLUSH_RETRY_INTERVAL).await;
+                    Err(err)
+                }
+                Err(err) => Err(err),
             };
             engine.send_flush_msg(FlushMsg::Result(FlushResult {
                 id_ver,
@@ -694,8 +733,9 @@ pub(crate) struct ShardTaskManager {
     /// finished contains tasks that successfully flushed, but not yet notified
     /// to the meta listener.
     finished: HashMap<SnapVersion, kvenginepb::ChangeSet>,
-    /// The flush notified the meta listener but not yet committed.
-    notified: Option<kvenginepb::ChangeSet>,
+    /// The flush notified the meta listener but not yet committed. Boxed
+    /// because it's usually `None`, and the worker keeps one manager per shard.
+    notified: Option<Box<kvenginepb::ChangeSet>>,
     /// committed_snap_version is updated when the notified change set is
     /// committed in the raft group.
     committed_snap_version: SnapVersion,
@@ -788,11 +828,24 @@ impl ShardTaskManager {
         if let Some(task) = self.task_queue.front() {
             if let Some(cs) = self.finished.remove(&task.snap_version()) {
                 self.task_queue.pop_front();
-                self.notified = Some(cs.clone());
+                self.release_idle_buffers();
+                self.notified = Some(Box::new(cs.clone()));
                 return Some(cs);
             }
         }
         None
+    }
+
+    /// Frees the queues once they are drained. The worker keeps one manager
+    /// per shard, and most shards of a store with many small keyspaces are
+    /// idle, so retained capacity would cost memory for every shard.
+    fn release_idle_buffers(&mut self) {
+        if self.task_queue.is_empty() {
+            self.task_queue.shrink_to_fit();
+        }
+        if self.finished.is_empty() {
+            self.finished.shrink_to_fit();
+        }
     }
 }
 
@@ -822,4 +875,70 @@ pub(crate) struct FlushResult {
     snap_version: SnapVersion,
     term: u64,
     res: Result<kvenginepb::ChangeSet>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cloud_encryption::EncryptionKeyManager;
+
+    use super::*;
+
+    fn pending_encryption_state() -> EncryptionState {
+        EncryptionState::Pending {
+            keyspace_id: 1,
+            data_key_id: 1,
+            encryption_meta: Arc::new(kvenginepb::EncryptionMeta::default()),
+            key_manager: Arc::new(EncryptionKeyManager::new()),
+        }
+    }
+
+    #[test]
+    fn test_pending_encryption_flush_task_can_enqueue_but_not_build() {
+        let mem_table = CfTable::new();
+        mem_table.set_snap_version(SnapVersion::from(1));
+        let task = FlushTask {
+            id_ver: IdVer::new(10, 1),
+            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            normal: Some(mem_table),
+            initial: None,
+            encryption_state: pending_encryption_state(),
+        };
+
+        let mut task_manager = ShardTaskManager::new();
+        assert!(task_manager.enqueue_task(&task));
+        assert_eq!(task_manager.task_queue.len(), 1);
+        assert!(matches!(
+            task.encryption_key_for_builder(),
+            Err(Error::EncryptionKeyUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn test_flush_task_manager_releases_drained_queues() {
+        let mem_table = CfTable::new();
+        mem_table.set_snap_version(SnapVersion::from(1));
+        let task = FlushTask {
+            id_ver: IdVer::new(10, 1),
+            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            normal: Some(mem_table),
+            initial: None,
+            encryption_state: pending_encryption_state(),
+        };
+        let mut task_manager = ShardTaskManager::new();
+        assert!(task_manager.enqueue_task(&task));
+
+        let res = FlushResult {
+            id_ver: task.id_ver,
+            snap_version: task.snap_version(),
+            term: task_manager.term,
+            res: Ok(kvenginepb::ChangeSet::default()),
+        };
+        let notified = task_manager.handle_flush_result(ShardTag::new(1, task.id_ver), res);
+        assert!(matches!(notified, Either::Left(Some(_))));
+        // An idle manager must not keep the capacity of its drained queues.
+        assert_eq!(task_manager.task_queue.capacity(), 0);
+        assert_eq!(task_manager.finished.capacity(), 0);
+    }
 }

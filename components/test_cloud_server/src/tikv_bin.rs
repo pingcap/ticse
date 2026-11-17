@@ -213,6 +213,7 @@ impl StatusClient {
     }
 }
 
+/// External legacy worker processes used by the upgrade test.
 pub struct TikvWorkers {
     tag: String,
     bin_path: PathBuf,
@@ -249,7 +250,7 @@ impl TikvWorkers {
         for (idx, conf) in confs {
             let log_file = self.working_path.join(format!("tikv-worker-{idx}.log"));
             let config_file = self.working_path.join(format!("tikv-worker-{idx}.toml"));
-            let toml = toml::to_string(conf).unwrap();
+            let toml = serialize_legacy_worker_config(conf);
             fs::write(&config_file, toml).unwrap();
 
             let mut cmd = Command::new(&self.bin_path);
@@ -305,6 +306,26 @@ impl TikvWorkers {
     }
 }
 
+/// Exports a worker config without changing the config shared with current
+/// workers.
+/// TODO: remove after legacy workers no longer require the old config format
+fn serialize_legacy_worker_config(conf: &cloud_worker::Config) -> String {
+    assert_eq!(
+        conf.compaction_limiter.max_inflight_upload_size.0,
+        kvengine::DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
+        "legacy workers do not support a custom max-inflight-upload-size"
+    );
+    let mut value = toml::Value::try_from(conf).unwrap();
+    // Legacy workers reject this field even when input streaming is disabled.
+    value
+        .get_mut("compaction-limiter")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .remove("max-inflight-upload-size");
+    toml::to_string(&value).unwrap()
+}
+
 pub async fn wait_tikv_worker_healthy(
     endpoint: String,
     security_mgr: Arc<SecurityManager>,
@@ -327,7 +348,18 @@ pub async fn wait_tikv_worker_healthy(
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::config::{ReadableDuration, ReadableSize};
+
     use super::*;
+
+    // Limiter fields supported by the legacy worker.
+    #[derive(serde_derive::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct LegacyCompactionLimiterConfig {
+        global_concurrency_factor: f64,
+        max_queue_size: usize,
+        wait_timeout: ReadableDuration,
+    }
 
     #[test]
     fn test_generate_toml() {
@@ -336,5 +368,93 @@ mod tests {
 
         let worker_configs = cloud_worker::Config::default();
         toml::to_string(&worker_configs).unwrap();
+    }
+
+    #[test]
+    fn test_legacy_worker_config_preserves_supported_settings() {
+        let mut conf = cloud_worker::Config::default();
+        conf.addr = "127.0.0.1:17009".to_owned();
+        conf.compaction_limiter.global_concurrency_factor = 2.5;
+        conf.compaction_limiter.max_queue_size = 17;
+        conf.compaction_limiter.wait_timeout = ReadableDuration::secs(7);
+
+        let current = toml::Value::try_from(&conf).unwrap();
+        assert!(
+            current["compaction-limiter"]
+                .get("max-inflight-upload-size")
+                .is_some()
+        );
+
+        let serialized = serialize_legacy_worker_config(&conf);
+        let legacy: toml::Value = toml::from_str(&serialized).unwrap();
+        assert!(
+            legacy["compaction-limiter"]
+                .get("max-inflight-upload-size")
+                .is_none()
+        );
+        let limiter: LegacyCompactionLimiterConfig =
+            legacy["compaction-limiter"].clone().try_into().unwrap();
+        assert_eq!(
+            limiter.global_concurrency_factor,
+            conf.compaction_limiter.global_concurrency_factor
+        );
+        assert_eq!(
+            limiter.max_queue_size,
+            conf.compaction_limiter.max_queue_size
+        );
+        assert_eq!(limiter.wait_timeout, conf.compaction_limiter.wait_timeout);
+
+        // Restoring the omitted default must recover every original setting.
+        let restored: cloud_worker::Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored, conf);
+        assert_eq!(toml::Value::try_from(&conf).unwrap(), current);
+    }
+
+    #[test]
+    fn test_worker_config_preserves_custom_upload_limit() {
+        let mut conf = cloud_worker::Config::default();
+        conf.compaction_limiter.max_inflight_upload_size = ReadableSize::mb(128);
+
+        let serialized = toml::to_string(&conf).unwrap();
+        let value: toml::Value = toml::from_str(&serialized).unwrap();
+        assert_eq!(
+            value["compaction-limiter"]["max-inflight-upload-size"].as_str(),
+            Some("128MiB")
+        );
+        let restored: cloud_worker::Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored, conf);
+    }
+
+    #[test]
+    fn test_worker_config_ignores_unknown_compaction_limiter_fields() {
+        let conf: cloud_worker::Config = toml::from_str(
+            r#"
+[compaction-limiter]
+global-concurrency-factor = 2.5
+max-queue-size = 17
+wait-timeout = "7s"
+max-inflight-upload-size = "128MiB"
+future-option = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(conf.compaction_limiter.global_concurrency_factor, 2.5);
+        assert_eq!(conf.compaction_limiter.max_queue_size, 17);
+        assert_eq!(
+            conf.compaction_limiter.wait_timeout,
+            ReadableDuration::secs(7)
+        );
+        assert_eq!(
+            conf.compaction_limiter.max_inflight_upload_size,
+            ReadableSize::mb(128)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "legacy workers do not support a custom max-inflight-upload-size")]
+    fn test_legacy_worker_config_rejects_custom_upload_limit() {
+        let mut conf = cloud_worker::Config::default();
+        conf.compaction_limiter.max_inflight_upload_size = ReadableSize::mb(128);
+        serialize_legacy_worker_config(&conf);
     }
 }

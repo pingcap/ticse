@@ -3,22 +3,31 @@
 use api_version::ApiV2;
 use rand::Rng;
 use security::SecurityConfig;
+use tikv_util::info;
+use tokio::sync::oneshot::{Receiver, Sender};
 
 mod gc;
 mod test_async_fetch;
 mod test_async_io;
+mod test_builtin_dfs;
 mod test_busy_apply_peers;
 mod test_cdc;
+mod test_cold_region;
 mod test_compaction;
 mod test_disk_usage;
+mod test_extra_cf_iterator;
 mod test_load_data;
 mod test_merge;
 mod test_native_br;
+mod test_online_snapshot_capture;
+mod test_read_pool_task_details;
+mod test_remote_coprocessor;
 mod test_rfengine;
 mod test_rfstore_online_config;
 mod test_split_region;
 mod test_transaction;
 mod test_trim_over_bound;
+mod test_txn_chunk_admission;
 
 mod test_local_file_gc;
 mod test_sst_io_error;
@@ -70,7 +79,7 @@ fn new_security_config() -> SecurityConfig {
     conf
 }
 
-struct FailpointGuard {
+pub(crate) struct FailpointGuard {
     names: Vec<&'static str>,
 }
 
@@ -85,6 +94,16 @@ impl FailpointGuard {
         self.names.push(name);
         self
     }
+
+    #[must_use]
+    fn cfg_callback<F>(mut self, name: &'static str, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        fail::cfg_callback(name, f).unwrap();
+        self.names.push(name);
+        self
+    }
 }
 
 impl Drop for FailpointGuard {
@@ -93,4 +112,58 @@ impl Drop for FailpointGuard {
             fail::remove(name);
         }
     }
+}
+
+pub(crate) fn cfg_notify_once(name: &'static str) -> (Receiver<Sender<()>>, FailpointGuard) {
+    let name_clone = name.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let pack = std::sync::Mutex::new(Some(tx));
+    let guard = FailpointGuard::new().cfg_callback(name, move || {
+        info!("injecting failpoint: {}", name_clone);
+        let mut v = pack.lock().unwrap();
+        if v.is_none() {
+            return;
+        }
+        let tx = v.take().unwrap();
+        drop(v);
+        let (tx2, rx) = tokio::sync::oneshot::channel();
+
+        let _ = tx.send(tx2);
+        tokio::task::block_in_place(|| {
+            let _ = rx.blocking_recv();
+        })
+    });
+
+    (rx, guard)
+}
+
+pub(crate) fn cfg_notify_after(
+    name: &'static str,
+    skipped_hits: usize,
+) -> (Receiver<Sender<()>>, FailpointGuard) {
+    let name_clone = name.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let pack = std::sync::Mutex::new(Some(tx));
+    let hit_count = std::sync::atomic::AtomicUsize::new(0);
+    let guard = FailpointGuard::new().cfg_callback(name, move || {
+        if hit_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < skipped_hits {
+            return;
+        }
+        info!(
+            "injecting failpoint after {} hits: {}",
+            skipped_hits, name_clone
+        );
+        let mut v = pack.lock().unwrap();
+        let Some(tx) = v.take() else {
+            return;
+        };
+        drop(v);
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(resume_tx);
+        tokio::task::block_in_place(|| {
+            let _ = resume_rx.blocking_recv();
+        })
+    });
+
+    (rx, guard)
 }

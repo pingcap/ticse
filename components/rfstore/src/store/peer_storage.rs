@@ -9,10 +9,10 @@ use std::{
 use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{ShardMeta, encryption_key_from_shard_properties};
+use kvengine::{ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -184,7 +184,9 @@ pub(crate) struct PeerStorage {
     pub(crate) snap_state: SnapState,
 
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
-    pub(crate) restored_snapshot: Option<(kvenginepb::ChangeSet, u64)>,
+    /// Boxed because it's set only while a snapshot is being applied. Inline,
+    /// it would push every `PeerFsm` into a larger allocation size class.
+    pub(crate) restored_snapshot: Option<Box<(kvenginepb::ChangeSet, u64)>>,
     pub(crate) on_apply_snapshot_msgs: Vec<RaftMessage>,
     /// !initial_flushed peer can't generate snapshot until initial_flush change
     /// set is committed. If majority followers are created by raft msg
@@ -832,7 +834,7 @@ impl PeerStorage {
         self.shard_meta = Some(shard_meta);
         self.region = region;
         self.snap_state = SnapState::Applying;
-        self.restored_snapshot = Some((change_set, ready.number()));
+        self.restored_snapshot = Some(Box::new((change_set, ready.number())));
         Ok(())
     }
 
@@ -876,9 +878,11 @@ impl PeerStorage {
             .unwrap_or(true)
     }
 
-    pub(crate) fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        let meta = self.shard_meta.as_ref()?;
-        encryption_key_from_shard_properties(
+    pub(crate) fn get_encryption_state(&self) -> EncryptionState {
+        let Some(meta) = self.shard_meta.as_ref() else {
+            return EncryptionState::Disabled;
+        };
+        encryption_state_from_shard_properties(
             &meta.get_properties_pb(),
             self.engines.kv.get_encryption_key_manager(),
             &self.engines.kv.get_master_key(),

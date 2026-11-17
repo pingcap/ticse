@@ -672,8 +672,14 @@ impl MergedEngine {
         let store_limiter = Arc::new(StoreLimiter::dummy());
         let mut meta_packer = if ctx.config.meta_pack.enabled {
             let path = ctx.local_dir.join("metas.pack");
-            let meta_packer = MetaPacker::new(path, ctx.config.meta_pack.clone())?;
-            Some(meta_packer)
+            match MetaPacker::new(path.clone(), ctx.config.meta_pack.clone()) {
+                Ok(meta_packer) => Some(meta_packer),
+                Err(err) => {
+                    warn!("failed to open MetaPacker, disable MetaPack";
+                        "path" => ?path, "err" => ?err);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -702,9 +708,7 @@ impl MergedEngine {
         ));
         kv.set_loaded();
 
-        if let Some(meta_pack) = meta_packer.as_mut() {
-            box_try!(meta_pack.start_worker(kv.clone()));
-        }
+        Self::start_meta_packer(&mut meta_packer, kv.clone());
 
         // Should be invoked after dependency setup (`load_shards_on_startup`).
         let delay_destroy_regions =
@@ -1036,6 +1040,17 @@ impl MergedEngine {
         }
     }
 
+    /// Starts the cache writer after recovery, discarding the cache owner on
+    /// failure.
+    fn start_meta_packer(meta_packer: &mut Option<MetaPacker>, kv: kvengine::Engine) {
+        if let Some(packer) = meta_packer.as_mut() {
+            if let Err(err) = packer.start_worker(kv) {
+                warn!("failed to start MetaPacker, disable MetaPack"; "err" => ?err);
+                meta_packer.take();
+            }
+        }
+    }
+
     pub fn close(&mut self) {
         if self.closed {
             return;
@@ -1043,7 +1058,7 @@ impl MergedEngine {
         self.closed = true;
 
         self.region_info_accessor.stop();
-        if let Some(meta_packer) = self.meta_packer.take() {
+        if let Some(mut meta_packer) = self.meta_packer.take() {
             meta_packer.stop();
         }
         self.raft.stop_worker(false);
@@ -1494,20 +1509,7 @@ impl MergedEngine {
         if !kv_engine_path.exists() {
             fs::create_dir_all(&kv_engine_path)?;
         }
-        let mut kv_opts = kvengine::Options::default();
-        kv_opts.local_dirs = vec![kv_engine_path];
-        kv_opts.max_mem_table_size = ctx.config.mem_table_size.0;
-        kv_opts.max_block_cache_size = ctx.config.block_cache_size.as_memory_size() as i64;
-        kv_opts.for_restore = true;
-        if ctx.config.force_ia {
-            kv_opts.ia = IaConfig {
-                mem_cap: AbsoluteOrPercentSize::Percent(10.0),
-                disk_cap: AbsoluteOrPercentSize::Percent(60.0),
-                dynamic_capacity: false,
-                force_ia: true,
-                ..Default::default()
-            };
-        }
+        let kv_opts = Self::replay_kv_engine_options(&ctx.config, kv_engine_path);
         let kv_conf = kvengine::KvEngineConfig::default();
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
@@ -1530,6 +1532,30 @@ impl MergedEngine {
         )?;
         kv_engine.set_engine_id(ctx.config.merged_store_id);
         Ok(kv_engine)
+    }
+
+    fn replay_kv_engine_options(
+        config: &MergedEngineConfig,
+        kv_engine_path: PathBuf,
+    ) -> kvengine::Options {
+        let mut kv_opts = kvengine::Options::default();
+        kv_opts.local_dirs = vec![kv_engine_path];
+        kv_opts.max_mem_table_size = config.mem_table_size.0;
+        // Replay must accept every entry that an online Crossbeam-enabled
+        // cluster accepted. merged_engine has no serving-path rollout cost.
+        kv_opts.enable_crossbeam_memtable = true;
+        kv_opts.max_block_cache_size = config.block_cache_size.as_memory_size() as i64;
+        kv_opts.for_restore = true;
+        if config.force_ia {
+            kv_opts.ia = IaConfig {
+                mem_cap: AbsoluteOrPercentSize::Percent(10.0),
+                disk_cap: AbsoluteOrPercentSize::Percent(60.0),
+                dynamic_capacity: false,
+                force_ia: true,
+                ..Default::default()
+            };
+        }
+        kv_opts
     }
 
     pub fn get_kv(&self) -> kvengine::Engine {
@@ -2359,12 +2385,12 @@ impl MergedEngine {
         preprocess_ref: PreprocessRef<'_>,
         applied_index: u64,
     ) -> Applier {
-        let encryption_key = shard.get_encryption_key();
+        let encryption_state = shard.get_encryption_state();
         let term_val = shard.get_property(TERM_KEY).unwrap();
         let term = term_val.chunk().get_u64_le();
         Applier::new_for_replication(
             preprocess_ref.region.clone(),
-            encryption_key,
+            encryption_state,
             RaftApplyState::new(applied_index, term),
         )
     }
@@ -2379,6 +2405,102 @@ impl MergedEngine {
         }
         ctx.pre_ctx
             .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
+    }
+}
+
+#[cfg(test)]
+mod large_memtable_tests {
+    use cloud_encryption::{EncryptionKeyManager, MasterKey};
+    use kvengine::{
+        dfs::{DFSConfig, new_dfs_from_config},
+        table::tiny_meta::TinyMeta,
+    };
+    use security::SecurityConfig;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct DummyPdClient;
+
+    impl security::GetSecurityManager for DummyPdClient {}
+    impl PdClient for DummyPdClient {}
+
+    fn new_meta_pack_test_context(prefix: &str) -> (TempDir, MergedEngineContext) {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let mut manifest = Manifest::open(&dir.path().join(MANIFEST_DIR_NAME)).unwrap();
+        manifest.update_store_progress(1, 1, 0);
+        manifest.update_synced_target_ts(TimeStamp::new(1));
+        manifest.persist().unwrap();
+
+        let ctx = MergedEngineContext {
+            pd: Arc::new(DummyPdClient),
+            fs: new_dfs_from_config(DFSConfig::default()),
+            local_dir: dir.path().to_path_buf(),
+            master_key: MasterKey::new(&[1u8; 32]),
+            config: MergedEngineConfig {
+                force_ia: false,
+                meta_pack: MetaPackConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            security_config: Arc::new(SecurityConfig::default()),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            force_stop: Default::default(),
+        };
+        (dir, ctx)
+    }
+
+    #[test]
+    fn test_meta_pack_open_failure_does_not_fail_merged_engine_initialization() {
+        let (_dir, ctx) = new_meta_pack_test_context("meta-pack-open-failure");
+        std::fs::create_dir(ctx.local_dir.join("metas.pack")).unwrap();
+        let result = MergedEngine::new(ctx, None, MergedEngineInitOpts::default());
+
+        let mut engine = result.expect("MetaPack open failure must not fail engine startup");
+        assert!(engine.meta_packer.is_none());
+        assert!(engine.get_meta_pack_compact_keeper().is_none());
+        engine.close();
+    }
+
+    #[test]
+    fn test_meta_pack_start_failure_disables_cache_and_rejects_updates() {
+        let (_dir, mut ctx) = new_meta_pack_test_context("meta-pack-start-failure");
+        let pack_path = ctx.local_dir.join("metas.pack");
+        ctx.config.meta_pack.enabled = false;
+        let mut engine = MergedEngine::new(ctx, None, MergedEngineInitOpts::default()).unwrap();
+
+        // Cache records can be queued during recovery before the writer starts.
+        engine.meta_packer =
+            Some(MetaPacker::new(pack_path.clone(), MetaPackConfig::default()).unwrap());
+        let scheduler = engine.meta_packer.as_ref().unwrap().get_scheduler();
+        let meta = TinyMeta {
+            file_id: 1,
+            footer_and_properties: Bytes::new(),
+            segment_offsets: None,
+        };
+        assert!(scheduler.try_pack(meta.clone()));
+
+        // Make the append open fail after the pack has been read successfully.
+        std::fs::remove_file(&pack_path).unwrap();
+        std::fs::create_dir(&pack_path).unwrap();
+        MergedEngine::start_meta_packer(&mut engine.meta_packer, engine.kv.clone());
+
+        assert!(engine.meta_packer.is_none());
+        assert!(engine.get_meta_pack_compact_keeper().is_none());
+        assert!(!scheduler.try_pack(meta));
+        engine.close();
+    }
+
+    #[test]
+    fn test_replay_engine_enables_crossbeam_memtable() {
+        let options = MergedEngine::replay_kv_engine_options(
+            &MergedEngineConfig::default(),
+            PathBuf::from("db"),
+        );
+
+        assert!(options.enable_crossbeam_memtable);
     }
 }
 

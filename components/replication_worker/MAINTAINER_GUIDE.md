@@ -108,6 +108,28 @@
 - Both modes run `bootstrap` against the keyspace PD to ensure the cluster is
   initialized with the merged store ID.
 
+### LocalProvider test harness
+- `provisioned.rs::local_provider::LocalProvider` is a separate test-only helper
+  behind `testexport`; it is used by random replication tests to run local
+  `rep-pd`, `rep-cdc`, and `rep-tidb` binaries.
+- Each helper process is supervised by exactly one watcher thread that owns the
+  `Child`. The shared watcher implementation now lives in
+  `tikv_util::sys::process`; `LocalProvider` only builds process-specific spawn
+  specs and keeps synchronous supervisor handles.
+- Any unexpected helper-process exit is fatal, even if the exit status is `0`.
+- `destroy()` and `restart_local_pd()` use bounded stop/restart paths:
+  - they snapshot liveness with `try_wait()` before `SIGTERM`
+  - they reject any non-zero intentional stop status
+  - they fall back to `SIGKILL` after a fixed timeout and still report failure
+- TiCDC exit code `1` is not special-cased anymore; intentional stop is success
+  only for all three helper processes.
+- The random replication test must install `tikv_util::set_panic_hook(false, ...)`
+  before starting `LocalProvider`, otherwise a watcher-thread panic would not
+  terminate the whole test process reliably during the early startup window.
+- On Linux, child spawn uses `PR_SET_PDEATHSIG=SIGKILL` so a fail-fast parent
+  exit does not leave local helper processes orphaned. Other Unix targets skip
+  this best-effort hook because `prctl` is unavailable there.
+
 ### Add keyspace flow (high level)
 - The scheduler receives `POST /cdc/keyspace` and sends `CdcMsg::AddKeyspace`.
 - The worker starts the keyspace service asynchronously on the runtime.
@@ -523,7 +545,8 @@
 
 ## Error handling patterns and invariants
 - Many operations return `server_is_busy` to force client retries instead of
-  accepting inconsistent state.
+  accepting inconsistent state. These constructions increment the shared
+  `tikv_server_is_busy_total{type="replication_worker"}` counter.
 - Delegate version mismatches are treated as stale and trigger retries.
 - `InitId` prevents a stale scan from completing a newer registration.
 - Store progress mismatches are treated as fatal because they imply WAL

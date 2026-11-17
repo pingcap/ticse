@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use engine_traits::ListObjectContent;
 use file_system::{IoOp, IoRateLimitMode, IoRateLimiter, IoType};
 use filetime::FileTime;
@@ -52,7 +52,9 @@ struct MultipartUploadState {
     uploads: Arc<Mutex<HashMap<String, MultipartUpload>>>, // upload_id -> upload
 }
 
-const OSS_SERVER_THREADS: usize = 64; // It's large as we are using sync io.
+// Keep enough workers for the largest multi-store backup tests without
+// creating hundreds of mock-server threads across parallel test processes.
+const OSS_SERVER_THREADS: usize = 16;
 
 const READ_IO_TYPE: IoType = IoType::ForegroundRead;
 const WRITE_IO_TYPE: IoType = IoType::ForegroundWrite;
@@ -88,6 +90,7 @@ struct ServiceContext {
     tagging: Mutex<HashMap<String, Tagging>>, // file path -> Tagging
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
+    put_failure_keywords: Arc<DashSet<String>>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
@@ -258,6 +261,7 @@ pub struct ObjectStorageService {
     runtime: Runtime,
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
+    put_failure_keywords: Arc<DashSet<String>>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
@@ -285,6 +289,7 @@ impl ObjectStorageService {
             runtime,
             delay_ms: Default::default(),
             put_delay_rules: Default::default(),
+            put_failure_keywords: Default::default(),
             as_if_date: Arc::new(Mutex::new(None)),
             read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
@@ -306,6 +311,16 @@ impl ObjectStorageService {
     pub fn set_put_delay(&self, keyword: &str, delay: Duration) {
         self.put_delay_rules
             .insert(keyword.to_string(), delay.as_millis() as u64);
+    }
+
+    /// Return HTTP 500 for PUT requests whose object path contains `keyword`.
+    /// Other objects remain available, independently of request timing.
+    pub fn set_put_failure(&self, keyword: &str, fail: bool) {
+        if fail {
+            self.put_failure_keywords.insert(keyword.to_owned());
+        } else {
+            self.put_failure_keywords.remove(keyword);
+        }
     }
 
     pub fn set_as_if_date(&self, as_if_date: Option<DateTime<Utc>>) {
@@ -1120,6 +1135,14 @@ impl ObjectStorageService {
         if ctx.should_fail() {
             return Ok(Self::internal_error("fail_all enabled".to_string()));
         }
+        if req.method() == Method::PUT
+            && ctx
+                .put_failure_keywords
+                .iter()
+                .any(|keyword| req.uri().path().contains(keyword.as_str()))
+        {
+            return Ok(Self::internal_error("injected PUT failure".to_string()));
+        }
         // Debug logging
         info!(
             "service: method={}, uri={}, query={:?}",
@@ -1206,6 +1229,7 @@ impl ObjectStorageService {
             tagging: Default::default(),
             delay_ms: self.delay_ms.clone(),
             put_delay_rules: self.put_delay_rules.clone(),
+            put_failure_keywords: self.put_failure_keywords.clone(),
             as_if_date: self.as_if_date.clone(),
             read_limiter: self.read_limiter.clone(),
             write_limiter: self.write_limiter.clone(),
@@ -1255,7 +1279,7 @@ impl ObjectStorageService {
 
         let start = Instant::now();
         while self.port() == 0 {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
             if start.saturating_elapsed() > Duration::from_secs(3) {
                 panic!("start_server failed");
             }

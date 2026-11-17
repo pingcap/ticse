@@ -9,7 +9,7 @@ use tidb_query_common::{
     Result,
     storage::{
         IntervalRange, Range, Storage,
-        scanner::{RangesScanner, RangesScannerOptions},
+        scanner::{RangesScanner, RangesScannerOptions, ScanRescheduleOptions},
     },
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
@@ -70,6 +70,7 @@ pub struct ScanExecutorOptions<S, I> {
     pub accept_prefix_next_point: bool,
     /// Optional limiter applied after each scanned batch.
     pub scan_limiter: Option<Arc<dyn ScanLimiter>>,
+    pub reschedule: ScanRescheduleOptions,
 }
 
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
@@ -82,6 +83,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             is_key_only,
             accept_prefix_next_point,
             scan_limiter,
+            reschedule,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
     ) -> Result<Self> {
@@ -99,6 +101,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     .collect(),
                 scan_backward_in_range: is_backward,
                 is_key_only,
+                reschedule,
             }),
             columnar_scanner,
             is_ended: false,
@@ -261,6 +264,11 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.scanner
             .collect_scanned_rows_per_range(&mut dest.scanned_rows_per_range);
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.scanner.peek_scanned_bytes_sum()
     }
 
     #[inline]

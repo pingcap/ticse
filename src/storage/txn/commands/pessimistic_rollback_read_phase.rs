@@ -54,6 +54,7 @@ impl<S: Snapshot + 'static> ReadCommand<S> for PessimisticRollbackReadPhase {
                 },
                 RESOLVE_LOCK_BATCH_SIZE,
             )
+            .await
             .map_err(txn::Error::from);
         statistics.add(&reader.take_statistics());
         let (locks, has_remain) = res?;

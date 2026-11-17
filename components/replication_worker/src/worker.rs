@@ -54,6 +54,7 @@ use tikv_util::{
     AsyncSafeRuntime, box_err, box_try, codec, debug, error,
     future::paired_future_callback,
     info,
+    metrics::{ServerIsBusyType, new_server_is_busy},
     mpsc::{Receiver, SendError, Sender},
     thd_name,
     time::Instant,
@@ -188,7 +189,7 @@ impl ReplicationWorker {
         let worker_dir = data_dir.join("rep_worker");
         box_try!(fs::create_dir_all(&worker_dir));
         cleanup_stale_wal_spool_dirs(&worker_dir);
-        let master_key = runtime.block_on(security.new_master_key());
+        let master_key = box_try!(runtime.block_on(security.new_master_key()));
         let force_stop = ForceStop::default();
         let ctx = MergedEngineContext {
             pd,
@@ -1227,7 +1228,10 @@ impl ReplicationWorker {
 
     fn send_server_is_busy(&self, conn_id: ConnId, request: &ChangeDataRequest, reason: String) {
         let mut error = cdcpb::Error::new();
-        error.mut_server_is_busy().set_reason(reason);
+        error.set_server_is_busy(new_server_is_busy(
+            ServerIsBusyType::ReplicationWorker,
+            reason,
+        ));
         self.send_error_event(conn_id, request, error);
     }
 
@@ -1244,7 +1248,10 @@ impl ReplicationWorker {
                 err_event.mut_congested().set_region_id(region_id);
             }
             _ => {
-                err_event.mut_server_is_busy().set_reason(err.to_string());
+                err_event.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::ReplicationWorker,
+                    err.to_string(),
+                ));
             }
         }
         self.handle_deregister_region(conn_id, request_id, region_id, Some(err_event));

@@ -60,14 +60,14 @@ fn test_random_upgrade() {
         .unwrap();
     let _guard = runtime.enter();
 
-    let switches = Switches::from_env();
+    let switches = normalized_switches();
     let upgrade_switches = UpgradeTestSwitches::from_env();
     info!("switches: {:?}, {:?}", switches, upgrade_switches);
 
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, INITIAL_KEYSPACE_COUNT);
     let (cluster, tikv_servers, tikv_workers) = prepare_cluster(
         &dfs_config,
         &security_conf,
@@ -82,7 +82,14 @@ fn test_random_upgrade() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = tikv_workers.endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_config,
+        &runtime,
+        INITIAL_KEYSPACE_COUNT,
+    );
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
@@ -118,7 +125,7 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::TikvServers(&tikv_servers),
         Servers::ServerCluster(&cluster),
-        |_, _conf| {},
+        apply_current_version_config_overrides,
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -140,7 +147,7 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::ServerCluster(&cluster),
         Servers::TikvServers(&tikv_servers),
-        |_, _conf| {},
+        apply_old_version_config_overrides,
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -162,7 +169,7 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::TikvServers(&tikv_servers),
         Servers::ServerCluster(&cluster),
-        |_, _conf| {},
+        apply_current_version_config_overrides,
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -177,6 +184,12 @@ fn test_random_upgrade() {
 
     // NOTE: Start cluster for verify it's NOT up.
     runtime.block_on(async {
+        if switches.tpc_switch_on {
+            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+            test_tpc::final_check_tpcc(&tc, &keyspace_manager, &tpc_bin, TPCC_WORKLOAD_CONCURRENCY)
+                .await;
+        }
+
         // Make stats stable
         info!("stop TiDB and schedulers");
         check_and_stop_components(&tc).await;
@@ -250,6 +263,17 @@ fn prepare_tikv_workers(
     )
 }
 
+fn apply_old_version_config_overrides(_: u16, conf: &mut TikvConfig) {
+    // The old release defaults to Tokio and its DFS reads are incompatible with
+    // YATP.
+    // See #5791.
+    conf.readpool.unified.use_tokio = true;
+}
+
+fn apply_current_version_config_overrides(_: u16, conf: &mut TikvConfig) {
+    conf.readpool.unified.use_tokio = false;
+}
+
 fn prepare_cluster(
     dfs_config: &DFSConfig,
     security_conf: &SecurityConfig,
@@ -275,6 +299,8 @@ fn prepare_cluster(
 
         // Old version (release build) will check the config value (see #3494).
         conf.rfengine.rlog_file_size = ReadableSize(rfengine::engine::MIN_RLOG_FILE_SIZE);
+
+        apply_old_version_config_overrides(node_id, conf);
     };
     let pd_wrapper =
         PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
@@ -317,7 +343,7 @@ fn prepare_cluster(
     tikv_workers.start_all(cluster.tikv_worker_configs());
     block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
 
-    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
+    if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);

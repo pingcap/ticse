@@ -11,6 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use dyn_clone::DynClone;
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableSize};
 
 use self::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
@@ -48,7 +49,9 @@ pub struct Options {
 
     pub max_block_cache_size: i64,
 
-    /// Memory limit in bytes for DFS file loading operations.
+    /// Memory limit in bytes for required DFS file loading operations.
+    /// Best-effort cache reads derive their burst ceiling and bounded
+    /// unreserved allowance from it.
     pub dfs_load_memory_limit: u64,
 
     /// Number of compaction workers to run concurrently.
@@ -75,9 +78,19 @@ pub struct Options {
 
     pub max_mem_table_size: u64,
 
+    /// Use the Crossbeam-backed memtable. The original Arena implementation is
+    /// retained as the default rollout path.
+    pub enable_crossbeam_memtable: bool,
+
     pub allow_fallback_local: bool,
 
-    pub blob_table_gc_ratio: f64,
+    /// Blob garbage is reclaimed only by a major compaction, which rewrites
+    /// every SST and blob table of the shard. It is triggered when the garbage
+    /// reaches `blob_gc_min_garbage_size` bytes and `blob_gc_garbage_ratio` of
+    /// the shard's SST plus blob bytes, so that a small blob table cannot pull
+    /// a rewrite of a shard whose data is mostly inline.
+    pub blob_gc_garbage_ratio: f64,
+    pub blob_gc_min_garbage_size: u64,
 
     pub blob_prefetch_size: usize,
 
@@ -137,9 +150,11 @@ pub struct Options {
     /// Enable gc lock & extra cf.
     pub gc_lock_extra_cf: bool,
 
-    /// Threshold of low available space. Reject some requests when available
-    /// space is lower than this.
-    pub low_space_threshold: u64,
+    /// Low-space threshold, evaluated against the latest disk capacity and
+    /// capped by `low_space_threshold_max` for ingest and restore admission.
+    pub low_space_threshold: AbsoluteOrPercentSize,
+    /// Absolute upper bound on the ingest and restore low-space threshold.
+    pub low_space_threshold_max: ReadableSize,
 
     /// File TTL in seconds for idle file expiration.
     pub file_ttl: u64,
@@ -163,8 +178,12 @@ impl Default for Options {
             preparation_concurrency: Default::default(),
             dfs_load_concurrency_per_request: 16,
             max_mem_table_size: 96 << 20,
+            enable_crossbeam_memtable: false,
             allow_fallback_local: true,
-            blob_table_gc_ratio: 0.5,
+            // Reclaiming 30% of the shard costs about 2.3 bytes written per
+            // byte freed, in line with the old-data major compaction trigger.
+            blob_gc_garbage_ratio: 0.3,
+            blob_gc_min_garbage_size: 64 << 20,
             blob_prefetch_size: 256 * 1024,
             max_del_range_delay: Duration::from_secs(3600),
             for_restore: false,
@@ -198,7 +217,8 @@ impl Default for Options {
             // lock & extra CF, and enabling it will cause compatibility issues
             // during upgrading.
             gc_lock_extra_cf: false,
-            low_space_threshold: 0,
+            low_space_threshold: AbsoluteOrPercentSize::default(),
+            low_space_threshold_max: ReadableSize::gb(200),
             file_ttl: 1800, // 30 minutes
         }
     }

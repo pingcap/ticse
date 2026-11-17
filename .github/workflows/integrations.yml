@@ -23,16 +23,10 @@ jobs:
       CARGO_UNSTABLE_SPARSE_REGISTRY: true
     steps:
       - uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GIT_ACTION_BOT }}
       - name: Check cmake & protoc # use local to work around github rate limit
         run: |
           cmake --version
           protoc --version
-      - name: Configure git for private modules
-        env:
-          TOKEN: ${{ secrets.GIT_ACTION_BOT }}
-        run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
       - name: Install `rust` toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -52,3 +46,11 @@ jobs:
         working-directory: ./
         run: |
           make test-cloud-engine-integration
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-junit-attempt-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
+    permissions:
+      contents: read

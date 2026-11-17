@@ -131,12 +131,17 @@ fn restore_cluster(
     }
 
     let pd = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
+    // Restoring stores requires an already bootstrapped PD. Otherwise the first
+    // store can create an empty full-range region before restored peers report
+    // their heartbeats, and reads can be routed to that empty region.
+    pd.test_client().unwrap().set_bootstrap(true);
     let mut cluster = ServerClusterBuilder::new(nodes, |node_id, conf: &mut TikvConfig| {
         conf.storage.data_dir = get_storage_path(node_id).to_str().unwrap().to_string();
         conf.dfs = dfs_config.clone();
     })
     .pd(pd)
     .build();
+    cluster.wait_pd_region_count(3);
     cluster.wait_region_replicated(&[], 3);
 
     let mut client = cluster.new_client();
@@ -214,14 +219,14 @@ fn test_periodic_backup() {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
+        backup_delay: ReadableDuration::millis(1),
         ..Default::default()
     };
     let mut backup_worker = backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
         Duration::from_secs(2),
-        Duration::from_secs(2),
+        Duration::from_secs(1),
     );
 
     let now = Utc::now().date_naive();
@@ -313,24 +318,20 @@ fn test_batch_backup() {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
+        backup_delay: ReadableDuration::millis(1),
         ..Default::default()
     };
     let backup_worker = Arc::new(backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
-        Duration::from_secs(4),
-        Duration::from_secs(2),
+        Duration::ZERO,
+        Duration::from_secs(1),
     ));
 
     let mut js = tokio::task::JoinSet::new();
     for _ in 0..50 {
         let backup_worker = backup_worker.clone();
-        let task = async move {
-            let sleep_secs = thread_rng().gen_range(0..6);
-            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
-            backup_worker.instant_backup().await.unwrap()
-        };
+        let task = async move { backup_worker.instant_backup().await.unwrap() };
         js.spawn_on(task, runtime.handle());
     }
 

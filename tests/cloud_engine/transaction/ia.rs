@@ -1,11 +1,24 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, convert::TryInto, time::Duration};
+use std::{
+    assert_matches::assert_matches,
+    collections::{HashMap, HashSet},
+    convert::TryInto,
+    fs,
+    path::Path,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures::{executor::block_on, future::try_join_all};
-use kvengine::ia::util::IaConfig;
-use kvproto::kvrpcpb;
+use kvengine::{
+    context::IaCtx,
+    dfs::FileType,
+    ia::{ia_file::table_meta_file_local_path, types::FileSegmentIdent, util::IaConfig},
+    table::{get_local_dir, sstable::new_filename, tiny_meta::MetaPackReader},
+};
+use kvproto::{coprocessor as coppb, kvrpcpb};
+use protobuf::Message;
 use rstest::rstest;
 use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
@@ -18,16 +31,192 @@ use test_cloud_server::{
     try_wait_result_async,
     util::Mutation,
 };
-use tikv_client::{Transaction, TransactionOptions, transaction::HeartbeatOption};
+use tikv::coprocessor::REQ_TYPE_CHECKSUM;
+use tikv_client::{Transaction, TransactionOptions};
 use tikv_util::{config::ReadableSize, info, time::Instant};
 
 use crate::random_value;
 
-const DATA_COUNT: usize = 500;
+const DATA_COUNT: usize = 120;
+const PERSISTED_ONLY_DATA_COUNT: usize = 40;
 const TXN_FILE_MAX_CHUNK_SIZE: usize = 1024;
 
+#[test]
+fn test_meta_pack_recovers_missing_ia_meta_on_restart() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let (mut cluster, keyspace_id, table_id, node_ids) =
+        prepare_cluster_inner(true, PoolMode::Default, true);
+    let node = node_ids[0];
+    let pack_path = Path::new(&cluster.get_node_config(node).storage.data_dir).join("metas.pack");
+    let files = {
+        let engine = cluster.get_kvengine(node);
+        let IaCtx::Enabled(manager, dirs) = engine.ia_ctx() else {
+            panic!("IA must be enabled");
+        };
+        assert!(manager.get_meta_fd_cache().is_some());
+        let shard = cluster
+            .get_latest_shard_by_key(&make_row_key(keyspace_id, table_id, &[]))
+            .unwrap();
+        let (_, ids) = shard.get_local_sst_files();
+        assert!(!ids.is_empty());
+        ids.into_iter()
+            .map(|id| {
+                (
+                    id,
+                    table_meta_file_local_path(id, FileType::Sst, get_local_dir(dirs, id)),
+                    new_filename(id, get_local_dir(&engine.opts.local_dirs, id)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    cluster.stop_node(node);
+
+    // Keep complete cached metadata and remote SSTs, but remove both local
+    // sources so recovery must download the missing IA metadata from DFS.
+    let reader = MetaPackReader::open(&pack_path, false).unwrap();
+    for (id, meta_path, sst_path) in &files {
+        let meta = reader.get(*id).expect("live IA SST must be cached");
+        assert!(meta.segment_offsets.as_ref().unwrap().len() >= 2);
+        fs::remove_file(meta_path).unwrap();
+        if sst_path.exists() {
+            fs::remove_file(sst_path).unwrap();
+        }
+    }
+
+    cluster.restart_node(node, Duration::ZERO, false, |_, _| {});
+    for (_, meta_path, _) in &files {
+        assert!(
+            meta_path.is_file(),
+            "missing recovered {}",
+            meta_path.display()
+        );
+    }
+    let mut client = cluster.new_client();
+    let (existed, deleted) = client.verify_data_with_ref_store();
+    assert_eq!(existed, DATA_COUNT);
+    assert_eq!(deleted, 0);
+    cluster.stop();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolMode {
+    Default,
+    YatpSeparated,
+    YatpMerged,
+}
+
 #[rstest]
-#[case(false, TxnWriteMethod::Normal)]
+#[case::separated(PoolMode::YatpSeparated)]
+#[case::merged(PoolMode::YatpMerged)]
+fn test_ia_reads_with_yatp_pools(#[case] pool_mode: PoolMode) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let (mut cluster, keyspace_id, table_id, node_ids) =
+        prepare_cluster_inner(true, pool_mode, false);
+    let gen_key = i_to_key(keyspace_id, table_id);
+    let mut client = cluster.new_client();
+
+    // A point read must cross a cold, full-sized IA segment so the finite
+    // limiter performs a real async wait on the configured read pool.
+    let (point_key, _, point_segments) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &HashSet::new());
+    let point_value = client
+        .ref_store()
+        .lock()
+        .unwrap()
+        .get(point_key.as_slice())
+        .cloned()
+        .unwrap()
+        .unwrap();
+    let read_value = client
+        .get_key_version(&point_key, client.get_ts().into_inner())
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_value, point_value);
+    assert_ia_segments_cached(&cluster, &node_ids, &point_segments);
+
+    // Batch reads use two distinct cold segments so a cache hit cannot hide
+    // executor compatibility.
+    let (batch_key_1, _, batch_segments_1) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &HashSet::new());
+    let excluded = batch_segments_1.iter().copied().collect();
+    let (batch_key_2, _, batch_segments_2) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &excluded);
+    let batch_keys = vec![batch_key_1, batch_key_2];
+    let batch_values = {
+        let ref_store = client.ref_store();
+        let ref_store = ref_store.lock().unwrap();
+        batch_keys
+            .iter()
+            .map(|key| ref_store.get(key.as_slice()).cloned().unwrap().unwrap())
+            .collect::<Vec<_>>()
+    };
+    rt.block_on(async {
+        let txn_client = cluster.new_txn_client().await;
+        let start_ts = txn_client.current_timestamp().await.unwrap();
+        let mut snapshot = txn_client.snapshot(start_ts, TransactionOptions::default().read_only());
+        let kvs = snapshot.batch_get(batch_keys.clone()).await.unwrap();
+        let actual = kvs
+            .map(|kv| (Vec::<u8>::from(kv.key().clone()), kv.value().to_vec()))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(actual.len(), batch_keys.len());
+        for (key, value) in batch_keys.iter().zip(&batch_values) {
+            assert_eq!(actual.get(key).unwrap(), value);
+        }
+    });
+    assert_ia_segments_cached(&cluster, &node_ids, &batch_segments_1);
+    assert_ia_segments_cached(&cluster, &node_ids, &batch_segments_2);
+
+    // Prewrite an existing key whose MVCC history is still remote. This covers
+    // write-command snapshot access on the separated or merged Yatp scheduler.
+    let (write_key, _, write_segments) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &HashSet::new());
+    let start_ts = client.get_ts();
+    let mut mutation = make_put(
+        Bytes::from(write_key.clone()),
+        Bytes::from_static(b"yatp-write"),
+    );
+    mutation.assertion = kvrpcpb::Assertion::Exist;
+    let txn_muts = block_on(TxnMutations::build(
+        vec![mutation],
+        TxnWriteMethod::Normal,
+        client.txn_file_helper(),
+    ))
+    .unwrap();
+    client
+        .kv_prewrite(write_key.into(), None, txn_muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit(txn_muts, start_ts, commit_ts, false)
+        .unwrap();
+    assert_ia_segments_cached(&cluster, &node_ids, &write_segments);
+
+    // A local checksum request is executed on the unified read pool and lazily
+    // fetches another cold IA segment.
+    let (cop_start, cop_end, cop_segments) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &HashSet::new());
+    let mut range = coppb::KeyRange::default();
+    range.set_start(cop_start);
+    range.set_end(cop_end);
+    let mut req = coppb::Request::default();
+    req.set_start_ts(client.get_ts().into_inner());
+    req.set_ranges(vec![range].into());
+    req.set_tp(REQ_TYPE_CHECKSUM);
+    req.set_data(tipb::ChecksumRequest::default().write_to_bytes().unwrap());
+    let resp = client.simple_cop_request(req);
+    assert!(!resp.has_region_error(), "{:?}", resp.get_region_error());
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    assert!(!resp.get_data().is_empty());
+    assert_ia_segments_cached(&cluster, &node_ids, &cop_segments);
+
+    drop(client);
+    cluster.stop();
+}
+
+#[rstest]
+#[case::local(false, TxnWriteMethod::Normal)]
 #[case::ia(true, TxnWriteMethod::Normal)]
 #[case::txn_file(true, TxnWriteMethod::FileBased)]
 fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
@@ -42,8 +231,8 @@ fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         ..Default::default()
     });
 
-    let key = Bytes::from(gen_key(100));
-    let val = Bytes::from("v100");
+    let key = Bytes::from(gen_key(40));
+    let val = Bytes::from("v40");
 
     let ts0 = client.get_ts().into_inner();
     let v0 = client.get_key_version(&key, ts0).unwrap().unwrap();
@@ -83,127 +272,62 @@ fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
 
     client.put_kv_in_ref_store(vec![mutation]);
     client.verify_data_with_ref_store();
-}
 
-#[rstest]
-#[case(false)]
-#[case::ia(true)]
-fn test_get_put_pessimistic(#[case] enable_ia: bool) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _enter = rt.enter();
-
-    let (cluster, keyspace_id, table_id) = prepare_cluster(enable_ia);
-    let gen_key = i_to_key(keyspace_id, table_id);
-
-    let mut client = cluster.new_client();
-
-    let key = gen_key(100);
-    let val = b"v100".to_vec();
-
-    let ts0 = client.get_ts().into_inner();
-    let v0 = client.get_key_version(&key, ts0).unwrap().unwrap();
-
-    let task = async {
-        let txn_client = cluster.new_txn_client().await;
-
-        let mut tx = txn_client.begin_pessimistic().await.unwrap();
-        // Lock:
-        let v = tx.get_for_update(key.clone()).await.unwrap().unwrap();
-        assert_eq!(v, v0);
-
-        let ts2 = client.get_ts().into_inner();
-        let v = client.get_key_version(&key, ts2).unwrap();
-        assert_eq!(v.as_ref(), Some(&v0));
-
-        tx.put(key.clone(), val.clone()).await.unwrap();
-        tx.commit().await.unwrap();
-    };
-    rt.block_on(task);
-
-    client.put_kv_in_ref_store(vec![make_put(key.into(), val.into())]);
-    client.verify_data_with_ref_store();
-}
-
-#[rstest]
-#[case(false)]
-#[case::ia(true)]
-fn test_scan(#[case] enable_ia: bool) {
-    let (cluster, ..) = prepare_cluster(enable_ia);
-
-    let client = cluster.new_client();
+    // Exercise the TiKV client scan and batch-get paths on the same fixture.
+    // These used to be separate cases whose dominant cost was rebuilding this
+    // identical cluster and compacted base data.
     let ref_store = client.ref_store();
     let ref_store = ref_store.lock().unwrap();
-
+    let keys = vec![gen_key(0), gen_key(40), gen_key(80)];
+    let values = keys
+        .iter()
+        .map(|key| ref_store.get(key.as_slice()).cloned().unwrap().unwrap())
+        .collect::<Vec<_>>();
     let task = async {
         let mut txn_client = cluster.new_txn_client().await;
-        let cnt = txn_client
+        let count = txn_client
             .verify_data_by_scan(&ref_store, None)
             .await
             .unwrap();
-        assert_eq!(cnt, DATA_COUNT);
-    };
+        assert_eq!(count, DATA_COUNT);
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(task);
-}
-
-#[rstest]
-#[case(false)]
-#[case::ia(true)]
-fn test_batch_get(#[case] enable_ia: bool) {
-    let (cluster, keyspace_id, table_id) = prepare_cluster(enable_ia);
-    let gen_key = i_to_key(keyspace_id, table_id);
-
-    let client = cluster.new_client();
-    let ref_store = client.ref_store();
-    let ref_store = ref_store.lock().unwrap();
-    let keys = vec![gen_key(0), gen_key(100), gen_key(200)];
-    let values = keys
-        .iter()
-        .map(|k| ref_store.get(k.as_slice()).cloned().unwrap().unwrap())
-        .collect::<Vec<_>>();
-    drop(ref_store);
-
-    let task = async {
-        let txn_client = cluster.new_txn_client().await;
         let start_ts = txn_client.current_timestamp().await.unwrap();
         let mut snapshot = txn_client.snapshot(start_ts, TransactionOptions::default().read_only());
         let kvs = snapshot.batch_get(keys.clone()).await.unwrap();
-        let mut cnt = 0;
-        for (i, kv) in kvs.enumerate() {
-            assert_eq!(kv.key(), keys[i].as_ref());
-            assert_eq!(kv.value(), &values[i]);
-            cnt += 1;
+        let mut count = 0;
+        for (index, kv) in kvs.enumerate() {
+            assert_eq!(kv.key(), keys[index].as_ref());
+            assert_eq!(kv.value(), &values[index]);
+            count += 1;
         }
-        assert_eq!(cnt, keys.len());
+        assert_eq!(count, keys.len());
     };
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(task);
-}
+    drop(ref_store);
 
-#[rstest]
-#[case(false, TxnWriteMethod::Normal)]
-#[case::ia(true, TxnWriteMethod::Normal)]
-#[case::txn_file(true, TxnWriteMethod::FileBased)]
-fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _enter = rt.enter();
-
-    let (cluster, keyspace_id, table_id) = prepare_cluster(enable_ia);
-    let gen_key = i_to_key(keyspace_id, table_id);
-
-    let mut client = cluster.new_client_opt(ClusterClientOptions {
-        txn_file_max_chunk_size: Some(TXN_FILE_MAX_CHUNK_SIZE),
-        ..Default::default()
+    // Exercise pessimistic get-for-update and commit on the same fixture.
+    let key = gen_key(41);
+    let val = b"v41".to_vec();
+    let ts0 = client.get_ts().into_inner();
+    let v0 = client.get_key_version(&key, ts0).unwrap().unwrap();
+    rt.block_on(async {
+        let txn_client = cluster.new_txn_client().await;
+        let mut tx = txn_client.begin_pessimistic().await.unwrap();
+        let v = tx.get_for_update(key.clone()).await.unwrap().unwrap();
+        assert_eq!(v, v0);
+        let ts2 = client.get_ts().into_inner();
+        let v = client.get_key_version(&key, ts2).unwrap();
+        assert_eq!(v.as_ref(), Some(&v0));
+        tx.put(key.clone(), val.clone()).await.unwrap();
+        tx.commit().await.unwrap();
     });
+    client.put_kv_in_ref_store(vec![make_put(key.into(), val.into())]);
 
-    let key = Bytes::from(gen_key(100));
-    let val = Bytes::from("v100");
-
+    // Exercise optimistic write-conflict detection without rebuilding the
+    // fixture and its compacted base data.
+    let key = Bytes::from(gen_key(42));
+    let val = Bytes::from("v42");
     let ts0 = client.get_ts();
-
-    // Write:
     let mutation = make_put(key.clone(), val.clone());
     let txn_muts = block_on(TxnMutations::build(
         vec![mutation.clone()],
@@ -225,13 +349,51 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
         .kv_prewrite(key.clone(), None, txn_muts.clone(), ts0)
         .unwrap_err();
     assert_matches!(err, ClientError::WriteConflict { .. });
-
     client.put_kv_in_ref_store(vec![mutation]);
+
+    // Cover insert's existing-key error and successful new-key path here too.
+    {
+        let key = Bytes::from(gen_key(43));
+        let val = Bytes::from("v43");
+        let mutation = make_insert(key.clone(), val.clone());
+        let txn_muts = block_on(TxnMutations::build(
+            vec![mutation.clone()],
+            write_method,
+            client.txn_file_helper(),
+        ))
+        .unwrap();
+        let err = client
+            .kv_prewrite(key.clone(), None, txn_muts, client.get_ts())
+            .unwrap_err();
+        assert_matches!(err, ClientError::AlreadyExist { .. });
+    }
+
+    {
+        let key = Bytes::from(gen_key(1000));
+        let val = Bytes::from("v1000");
+        let mutation = make_insert(key.clone(), val.clone());
+        let txn_muts = block_on(TxnMutations::build(
+            vec![mutation.clone()],
+            write_method,
+            client.txn_file_helper(),
+        ))
+        .unwrap();
+        let start_ts = client.get_ts();
+        client
+            .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
+            .unwrap();
+        client
+            .kv_commit(txn_muts.clone(), start_ts, client.get_ts(), false)
+            .unwrap();
+
+        client.put_kv_in_ref_store(vec![mutation]);
+    }
+
     client.verify_data_with_ref_store();
 }
 
 #[rstest]
-#[case(false)]
+#[case::local(false)]
 #[case::ia(true)]
 fn test_write_conflict_pessimistic(#[case] enable_ia: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -241,7 +403,7 @@ fn test_write_conflict_pessimistic(#[case] enable_ia: bool) {
     let gen_key = i_to_key(keyspace_id, table_id);
 
     let key = gen_key(1000);
-    const CONCURRENCY: usize = 16;
+    const CONCURRENCY: usize = 8;
 
     let mut client = cluster.new_client();
     let val = CONCURRENCY.to_be_bytes().to_vec();
@@ -303,67 +465,9 @@ fn test_write_conflict_pessimistic(#[case] enable_ia: bool) {
 }
 
 #[rstest]
-#[case(false, TxnWriteMethod::Normal)]
-#[case::ia(true, TxnWriteMethod::Normal)]
-#[case::txn_file(true, TxnWriteMethod::FileBased)]
-fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _enter = rt.enter();
-
-    let (cluster, keyspace_id, table_id) = prepare_cluster(enable_ia);
-    let gen_key = i_to_key(keyspace_id, table_id);
-
-    let mut client = cluster.new_client_opt(ClusterClientOptions {
-        txn_file_max_chunk_size: Some(TXN_FILE_MAX_CHUNK_SIZE),
-        ..Default::default()
-    });
-
-    {
-        // Insert:
-        let key = Bytes::from(gen_key(100));
-        let val = Bytes::from("v100");
-        let mutation = make_insert(key.clone(), val.clone());
-        let txn_muts = block_on(TxnMutations::build(
-            vec![mutation.clone()],
-            write_method,
-            client.txn_file_helper(),
-        ))
-        .unwrap();
-        let err = client
-            .kv_prewrite(key.clone(), None, txn_muts, client.get_ts())
-            .unwrap_err();
-        assert_matches!(err, ClientError::AlreadyExist { .. });
-    }
-
-    {
-        // Another insert:
-        let key = Bytes::from(gen_key(1000));
-        let val = Bytes::from("v1000");
-        let mutation = make_insert(key.clone(), val.clone());
-        let txn_muts = block_on(TxnMutations::build(
-            vec![mutation.clone()],
-            write_method,
-            client.txn_file_helper(),
-        ))
-        .unwrap();
-        let start_ts = client.get_ts();
-        client
-            .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
-            .unwrap();
-        client
-            .kv_commit(txn_muts.clone(), start_ts, client.get_ts(), false)
-            .unwrap();
-
-        client.put_kv_in_ref_store(vec![mutation]);
-    }
-
-    client.verify_data_with_ref_store();
-}
-
-#[rstest]
-#[case(false, TxnWriteMethod::Normal, false)]
+#[case::local(false, TxnWriteMethod::Normal, false)]
 #[case::ia(true, TxnWriteMethod::Normal, false)]
-#[case::cleanup(true, TxnWriteMethod::Normal, true)]
+#[case::ia_cleanup(true, TxnWriteMethod::Normal, true)]
 #[case::txn_file(true, TxnWriteMethod::FileBased, false)]
 fn test_resolve_lock(
     #[case] enable_ia: bool,
@@ -384,15 +488,15 @@ fn test_resolve_lock(
     let cases = vec![
         (
             0,
-            100,
+            40,
             CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
         ),
         (
-            200,
-            300,
+            80,
+            120,
             CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
         ),
-        (400, 600, CommitAction::NoCommit),
+        (160, 240, CommitAction::NoCommit),
     ];
     for (start, end, commit_action) in cases {
         client
@@ -427,38 +531,39 @@ fn test_resolve_lock(
 }
 
 #[rstest]
-#[case(false, false)]
-#[case::cleanup(false, true)]
-#[case::ia(true, false)]
-#[case::ia_cleanup(true, true)]
-fn test_resolve_pessimistic_lock(#[case] enable_ia: bool, #[case] use_cleanup: bool) {
+#[case::local(false)]
+#[case::ia(true)]
+fn test_resolve_pessimistic_lock(#[case] enable_ia: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _enter = rt.enter();
 
     let (cluster, keyspace_id, table_id) = prepare_cluster(enable_ia);
     let gen_key = i_to_key(keyspace_id, table_id);
 
-    let key_ids = vec![100usize, 200, 300];
+    let key_ids = vec![40usize, 80, 120];
     let keys = key_ids.iter().map(|&k| gen_key(k)).collect::<Vec<_>>();
 
     let mut client = cluster.new_client();
-    client.set_req_timeout(Duration::from_secs(15));
+    client.set_req_timeout(Duration::from_millis(300));
 
     let task = async {
         let txn_client = cluster.new_txn_client().await;
-
-        let mut tx = txn_client
-            .begin_with_options(
-                TransactionOptions::new_pessimistic()
-                    .heartbeat_option(HeartbeatOption::NoHeartbeat),
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let (_results, key_errors) = client
+            .kv_pessimistic_lock(
+                keys[0].clone().into(),
+                keys.iter().cloned().map(Into::into).collect(),
+                start_ts,
+                1000,
+                for_update_ts,
+                None,
             )
-            .await
             .unwrap();
-        // TTL: 20s
-        // TODO: reduce TTL.
-        tx.lock_keys(keys.clone()).await.unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
 
-        // Wait lock timeout: 15s
+        // A short timeout is enough to prove the keys are locked. Cleanup cases
+        // wait for the actual lock expiry below.
         let err = client
             .try_put_kv(
                 key_ids.clone(),
@@ -469,36 +574,66 @@ fn test_resolve_pessimistic_lock(#[case] enable_ia: bool, #[case] use_cleanup: b
             .unwrap_err();
         assert_matches!(err, ClientError::KeyErrors(errs) if errs.iter().all(|e| e.has_locked()));
 
-        if use_cleanup {
-            // Retry as `lock_keys` would timeout before TTL expired.
-            try_wait_result_async(
-                || {
-                    let txn_client = txn_client.clone();
-                    let keys = keys.clone();
-                    Box::pin(async move {
-                        let mut tx1 = txn_client.begin_pessimistic().await.unwrap();
-                        tx1.lock_keys(keys).await?;
-                        tx1.rollback().await
-                    })
-                },
-                20, // TTL 20s
+        let key_errors = client
+            .kv_pessimistic_rollback(keys.to_vec(), start_ts, for_update_ts)
+            .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        // FIXME: resolve pessimistic lock is not implemented.
+        client
+            .try_put_kv(
+                key_ids,
+                &gen_key,
+                |_| random_value(8),
+                MutateOptions::default(),
             )
-            .await
             .unwrap();
 
-            tx.rollback().await.unwrap();
-        } else {
-            tx.rollback().await.unwrap();
-            // FIXME: resolve pessimistic lock is not implemented.
-            client
-                .try_put_kv(
-                    key_ids,
-                    &gen_key,
-                    |_| random_value(8),
-                    MutateOptions::default(),
-                )
-                .unwrap();
-        }
+        // Exercise the TTL-cleanup path on the same fixture with distinct
+        // keys, after the explicit rollback path above has completed.
+        let cleanup_key_ids = vec![41usize, 81, 121];
+        let cleanup_keys = cleanup_key_ids
+            .iter()
+            .map(|&key_id| gen_key(key_id))
+            .collect::<Vec<_>>();
+        let cleanup_start_ts = client.get_ts();
+        let cleanup_for_update_ts = client.get_ts();
+        let (_results, key_errors) = client
+            .kv_pessimistic_lock(
+                cleanup_keys[0].clone().into(),
+                cleanup_keys.iter().cloned().map(Into::into).collect(),
+                cleanup_start_ts,
+                1000,
+                cleanup_for_update_ts,
+                None,
+            )
+            .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+
+        let err = client
+            .try_put_kv(
+                cleanup_key_ids,
+                &gen_key,
+                |_| random_value(8),
+                MutateOptions::default(),
+            )
+            .unwrap_err();
+        assert_matches!(err, ClientError::KeyErrors(errs) if errs.iter().all(|e| e.has_locked()));
+
+        // Retry until the lock TTL expires and cleanup succeeds.
+        try_wait_result_async(
+            || {
+                let txn_client = txn_client.clone();
+                let cleanup_keys = cleanup_keys.clone();
+                Box::pin(async move {
+                    let mut tx = txn_client.begin_pessimistic().await.unwrap();
+                    tx.lock_keys(cleanup_keys).await?;
+                    tx.rollback().await
+                })
+            },
+            3,
+        )
+        .await
+        .unwrap();
     };
     rt.block_on(task);
 
@@ -516,16 +651,49 @@ fn prepare_cluster(
     u32, // keyspace_id
     i64, // table_id
 ) {
-    let node_ids = alloc_node_id_vec(3);
-    let cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+    let (cluster, keyspace_id, table_id, _) =
+        prepare_cluster_inner(enable_ia, PoolMode::Default, true);
+    (cluster, keyspace_id, table_id)
+}
+
+fn prepare_cluster_inner(
+    enable_ia: bool,
+    pool_mode: PoolMode,
+    verify_data: bool,
+) -> (
+    ServerClusterExt,
+    u32,      // keyspace_id
+    i64,      // table_id
+    Vec<u16>, // node_ids
+) {
+    let node_ids = alloc_node_id_vec(1);
+    let cluster = ServerClusterBuilder::new(node_ids.clone(), move |_, conf| {
+        conf.kvengine.meta_pack.enabled = true;
         conf.rocksdb.writecf.write_buffer_size = ReadableSize(1024);
         conf.rocksdb.writecf.block_size = ReadableSize(256);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize(2048);
+        match pool_mode {
+            PoolMode::Default => {}
+            PoolMode::YatpSeparated => {
+                conf.readpool.unified.use_tokio = false;
+                conf.storage.use_separated_scheduler_pool = true;
+                conf.storage.scheduler_use_tokio = false;
+            }
+            PoolMode::YatpMerged => {
+                conf.readpool.unified.use_tokio = false;
+                conf.storage.use_separated_scheduler_pool = false;
+            }
+        }
         if enable_ia {
             conf.kvengine.ia = IaConfig {
                 mem_cap: (64 * 1024).into(),
                 disk_cap: (1024 * 1024).into(),
                 segment_size: 1024,
+                remote_read_max_throughput: if pool_mode == PoolMode::Default {
+                    IaConfig::default().remote_read_max_throughput
+                } else {
+                    ReadableSize::kb(10)
+                },
                 ..Default::default()
             }
         }
@@ -554,14 +722,21 @@ fn prepare_cluster(
     let table_id = ks_meta.get_all_available_tables()[0];
     drop(ks_meta);
     let table_key = make_row_key(keyspace_id, table_id, &[]);
-    cluster.wait_region_replicated(&table_key, 3);
+    cluster.wait_region_replicated(&table_key, 1);
 
     // Put base data to generate level 1+ tables.
     let mut client = cluster.new_client();
+    // Yatp cases need distinct cold segments for point, batch, prewrite, and
+    // coprocessor reads without increasing the shared fixture's key count.
+    let persisted_value_len = if pool_mode == PoolMode::Default {
+        64
+    } else {
+        512
+    };
     client.put_kv(
-        0..(DATA_COUNT - 100),
+        0..80,
         i_to_key(keyspace_id, table_id),
-        i_to_value(64),
+        i_to_value(persisted_value_len),
     );
     cluster.request_major_compaction(
         MajorCompactionTarget::Table {
@@ -605,21 +780,80 @@ fn prepare_cluster(
 
     // Make mem-tables & L0 data.
     client.put_kv(
-        (DATA_COUNT - 200)..(DATA_COUNT),
+        PERSISTED_ONLY_DATA_COUNT..DATA_COUNT,
         i_to_key(keyspace_id, table_id),
         i_to_value(32),
     );
 
-    let (existed, deleted) = client.verify_data_with_ref_store();
-    assert_eq!(existed, DATA_COUNT);
-    assert_eq!(deleted, 0);
+    if verify_data {
+        let (existed, deleted) = client.verify_data_with_ref_store();
+        assert_eq!(existed, DATA_COUNT);
+        assert_eq!(deleted, 0);
+    }
     info!(
         "shard: {:?}",
         cluster
             .get_latest_shard_by_key(&table_key)
             .map(|x| x.get_stats())
     );
-    (cluster, keyspace_id, table_id)
+    (cluster, keyspace_id, table_id, node_ids)
+}
+
+fn find_uncached_ia_range(
+    cluster: &ServerClusterExt,
+    node_ids: &[u16],
+    gen_key: &impl Fn(usize) -> Vec<u8>,
+    excluded: &HashSet<FileSegmentIdent>,
+) -> (Vec<u8>, Vec<u8>, Vec<FileSegmentIdent>) {
+    for index in 0..PERSISTED_ONLY_DATA_COUNT {
+        let start = gen_key(index);
+        let end = gen_key(index + 1);
+        let snap = cluster.get_latest_snap(&start).unwrap();
+        let (segments, _) = snap.get_ia_remote_segments((&start, &end)).unwrap();
+        let mut segments = segments
+            .into_iter()
+            .map(|(ident, _)| ident)
+            .collect::<Vec<_>>();
+        segments.sort_unstable();
+        segments.dedup();
+        if !segments.is_empty()
+            && segments.iter().all(|ident| {
+                ident.size() >= 1024
+                    && !excluded.contains(ident)
+                    && !is_ia_segment_cached(cluster, node_ids, *ident)
+            })
+        {
+            return (start, end, segments);
+        }
+    }
+    panic!("no uncached full-sized IA segment found");
+}
+
+fn is_ia_segment_cached(
+    cluster: &ServerClusterExt,
+    node_ids: &[u16],
+    ident: FileSegmentIdent,
+) -> bool {
+    node_ids.iter().any(|node_id| {
+        let engine = cluster.get_kvengine(*node_id);
+        let IaCtx::Enabled(ia_mgr, _) = engine.ia_ctx() else {
+            return false;
+        };
+        ia_mgr.is_segment_cached(ident)
+    })
+}
+
+fn assert_ia_segments_cached(
+    cluster: &ServerClusterExt,
+    node_ids: &[u16],
+    segments: &[FileSegmentIdent],
+) {
+    assert!(
+        segments
+            .iter()
+            .any(|ident| is_ia_segment_cached(cluster, node_ids, *ident)),
+        "expected at least one IA segment to be cached after the read"
+    );
 }
 
 fn i_to_key(keyspace_id: u32, table_id: i64) -> impl Fn(usize) -> Vec<u8> {

@@ -55,8 +55,10 @@ pub struct EngineStats {
     pub old_entries: usize,
     pub tombs: usize,
     pub kv_size: u64,
-    /// Total size of all data, including SST files, blobs, columnar files,
-    /// vector indexes, and FTS files.
+    /// Total physical size across row SST (L0 + CF), columnar, FTS,
+    /// and vector index files. This is a diagnostic aggregate and is not the
+    /// store `used_size` / PD used input; that path uses
+    /// `StoreUsageStats.row_size` (row-only) plus raft.
     pub total_data_size: u64,
     pub txn_file_locks: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
@@ -143,7 +145,14 @@ pub struct ObsoleteFileBuckets {
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShardStoreUsageStats {
     pub l0_table_size: u64,
-    pub total_data_size: u64,
+    /// Row-format physical size only (L0 + CF SST).
+    pub row_size: u64,
+    /// Physical size of columnar files.
+    pub columnar_size: u64,
+    /// Physical size of FTS files.
+    pub fts_size: u64,
+    /// Physical size of vector index files.
+    pub vector_size: u64,
     pub ia: StorageClassStats,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     pub obsolete_file_buckets: ObsoleteFileBuckets,
@@ -152,7 +161,24 @@ pub(crate) struct ShardStoreUsageStats {
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct StoreUsageStats {
     pub mem_tables_size: u64,
-    pub total_data_size: u64,
+    /// Estimated bytes charged to memtable memory limiters.
+    pub mem_tables_memory_usage: u64,
+    /// Row-format physical size (L0 + CF SST), summed over all peers on this
+    /// store. Store `used_size` / PD used is this value plus raft disk
+    /// size.
+    pub row_size: u64,
+    /// Row physical size summed over active (region leader) shards only.
+    /// Unique when summed across stores.
+    pub leader_row_size: u64,
+    /// Columnar physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_columnar_size: u64,
+    /// FTS physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_fts_size: u64,
+    /// Vector physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_vector_size: u64,
     pub ia: StorageClassStats,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
@@ -336,10 +362,22 @@ impl super::Engine {
                 .iter()
                 .map(|mem_tbl| mem_tbl.size())
                 .sum::<u64>();
+            let mem_table_memory_usage = data
+                .mem_tbls
+                .iter()
+                .map(|mem_tbl| mem_tbl.memory_usage())
+                .sum::<u64>();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
 
             store_stats.mem_tables_size += mem_table_size;
-            store_stats.total_data_size += cached_stats.total_data_size;
+            store_stats.mem_tables_memory_usage += mem_table_memory_usage;
+            store_stats.row_size += cached_stats.row_size;
+            if shard.is_active() {
+                store_stats.leader_row_size += cached_stats.row_size;
+                store_stats.leader_columnar_size += cached_stats.columnar_size;
+                store_stats.leader_fts_size += cached_stats.fts_size;
+                store_stats.leader_vector_size += cached_stats.vector_size;
+            }
             store_stats.ia.merge(&cached_stats.ia);
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {
@@ -488,10 +526,10 @@ impl super::Engine {
     ) -> crate::Result<Vec<super::ColumnarIndexStats>> {
         let mut res_map = super::ColumnarIndexStatsByTableIndex::default();
         if let Some(shard_ids) = self.get_keyspace_shards(keyspace_id) {
-            for shard_id in shard_ids.iter() {
-                if let Some(shard) = self.get_shard(*shard_id) {
+            for shard_id in shard_ids {
+                if let Some(shard) = self.get_shard(shard_id) {
                     if shard.is_active() {
-                        set_current_region(*shard_id);
+                        set_current_region(shard_id);
                         res_map.merge_from(shard.collect_columnar_index_stats()?);
                     }
                 }
@@ -733,7 +771,7 @@ impl ShardStats {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ShardStatsLite {
@@ -753,6 +791,24 @@ pub struct ShardStatsLite {
     )]
     pub storage_class_spec: StorageClassSpec,
     pub columnar_tables: usize,
+}
+
+impl std::fmt::Debug for ShardStatsLite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardStatsLite")
+            .field("id", &self.id)
+            .field("ver", &self.ver)
+            .field("start", &log_wrappers::Value::key(&self.start))
+            .field("end", &log_wrappers::Value::key(&self.end))
+            .field("inner_key_off", &self.inner_key_off)
+            .field("total_size", &self.total_size)
+            .field("schema_version", &self.schema_version)
+            .field("schema_restore_version", &self.schema_restore_version)
+            .field("write_sequence", &self.write_sequence)
+            .field("storage_class_spec", &self.storage_class_spec)
+            .field("columnar_tables", &self.columnar_tables)
+            .finish()
+    }
 }
 
 impl From<ShardStats> for ShardStatsLite {
@@ -965,18 +1021,22 @@ impl super::Shard {
         let mut total_blob_size = 0;
         let mut in_use_blob_size = 0;
         let mut keyspace_prefix_tables = 0;
-        let blob_table_count = data.blob_tbl_map.len();
+        let blob_table_count = data.blob_tbl_map.files.len();
         // FIXME: Calculate the total size of blob files.
         let mut blob_table_size = 0;
         let mut ia_stats = StorageClassStats::default();
         let pending_ops = self.pending_ops.read().unwrap().clone();
         let shard_bound = self.data_bound();
-        for v in data.blob_tbl_map.values() {
-            if shard_bound.contains_bound(v.data_bound()) {
-                blob_table_size += v.size();
+        for v in data.blob_tbl_map.files.values() {
+            let size = if shard_bound.contains_bound(v.data_bound()) {
+                v.size()
             } else {
-                blob_table_size += v.size() / 2;
                 shared_blob_tables += 1;
+                v.size() / 2
+            };
+            blob_table_size += size;
+            if v.is_storage_class_ia() && shard_bound.overlap_bound(v.data_bound()) {
+                ia_stats.data_size += size;
             }
         }
         total_blob_size += blob_table_size;

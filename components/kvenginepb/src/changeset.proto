@@ -127,12 +127,15 @@ message Snapshot {
   repeated VectorIndex vector_indexes = 16;
   repeated int64 columnar_table_ids = 17;
   uint64 columnar_l2_snap_version = 18;
+  // BlobRef file ID -> physical blob file ID. Missing entries mean identity.
+  map<uint64, uint64> blob_id_map = 19;
 
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;
   uint64 fts_l0_snap_version = 41;
   // Columnar L0 ids that still need incremental FTS processing after merge.
   repeated uint64 fts_pending_l0_ids = 42;
+  repeated FtsTrackedIndexMeta fts_index_metas = 43;
   repeated FtsPackedFileInfo fts_l0_files = 45;
   repeated FtsPackedFileInfo fts_l1_files = 46;
   repeated FtsDedFileInfo fts_l2_files = 47;
@@ -330,6 +333,8 @@ message FtsUpdate {
   // Removal - remove pending columnar l0 files which are now indexed
   // (this field allows ids even not in pending list, they will be skipped)
   repeated uint64 pending_columnar_l0_remove_files = 10;
+  // Addition - add tracked index metadata with explicit physical layout.
+  repeated FtsTrackedIndexMeta add_tracked_index_metas = 12;
 }
 
 message ClearColumnar { uint64 restore_version = 1; }

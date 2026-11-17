@@ -43,4 +43,5 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 keys = { workspace = true }
+kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }

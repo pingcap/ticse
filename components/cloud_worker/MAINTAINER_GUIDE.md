@@ -244,7 +244,7 @@ stress different resources.
 
 ### MemoryLimiter
 
-- Constructed from `memory_upper_threshold`.
+- Shares request and IA memory-mode accounting; RSS protection is independent.
 - Used when building snapshots for remote coprocessor.
 - Used when performing remote compaction.
 - Returns `SERVICE_UNAVAILABLE` for memory exhaustion.
@@ -265,11 +265,6 @@ Design rationale:
 - Keyspace fairness is required for multi-tenant environments.
 - Vector-index compaction is CPU heavy and must not queue long.
 - Use semaphores instead of queues to keep timeouts simple.
-
-### QuotaLimiter
-
-- Used in remote coprocessor execution paths.
-- Limits per-request resource usage inside coprocessor.
 
 ### Thread pools and runtime separation
 
@@ -316,6 +311,14 @@ based on size or policy.
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
 - `cop_max_resp_size` limits response size during execution.
+- TiKV normally applies `kvengine.remote_coprocessor_topn_max_pushdown_rows`
+  while it still has the parsed DAG, sending `TopN.limit - 1` as the page for a
+  larger non-partition TopN. The worker's `cop_topn_max_pushdown_rows` is a
+  rolling-upgrade compatibility override for older TiKV requests carrying the
+  `u32::MAX` paging sentinel. It defaults to zero, which returns before parsing
+  the nested DAG. A finite page from a newer TiKV also skips worker parsing.
+  Rewritten responses stop at the row cap, `cop_max_resp_size`, or source drain,
+  whichever comes first; the byte cap is checked after a complete batch.
 - If the request includes `DFS_REMOTE_CACHE_ADDR_HEADER`,
   the worker wraps S3Fs with `RemoteCachedDfs`.
 - The remote cache path uses `cop_remote_dfs_cache_ttl`
@@ -338,15 +341,9 @@ Behavior:
 
 ### IA prefetch (when enabled)
 
-If IA is enabled and the request is DAG:
-- The worker prefetches IA segments for the requested key ranges.
-- Cache hit ratios are tracked for observability.
-- If prefetch exceeds the request deadline,
-  the handler returns `503 Service Unavailable`.
-
-Rationale:
-- IA prefetch is helpful when the DFS cache misses.
-- It avoids partially executing large DAG requests.
+DAG prefetch is skipped when memory quota is insufficient. In memory mode,
+prefetched segments stay accessible until execution finishes, so FIFO eviction
+cannot force the same request to download them again.
 
 ### Error handling
 
@@ -354,7 +351,9 @@ Errors are mapped to:
 - `500` for internal failures.
 - `503` for retryable failures (permit timeout, memory limit, deadline).
 - If the client accepted protobuf, error responses are serialized
-  in protobuf format to avoid client-side parsing issues.
+  in protobuf format to avoid client-side parsing issues. This covers
+  both prefetch and processing errors; a prefetch deadline error becomes
+  a `server_is_busy` region error so tidb-server retries it.
 
 ### Observability
 
@@ -362,10 +361,14 @@ Key metrics:
 - `tikv_worker_remote_cop_snapshot_duration_seconds`
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
-- Request counters and response size counters by request type.
+- Request and failure metrics use bounded top-level request types and
+  stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+- Completed scan work is recorded before RU discounting. HTTP request and stage
+  duration histograms retain their success-path semantics.
 
 Key log context:
 - request tag (keyspace, region, epoch, start_ts)
+- query digest on successful remote-coprocessor send/finish logs
 - snapshot duration
 - prefetch duration
 - processing duration
@@ -420,7 +423,6 @@ which then proxies a request back to TiKV.
 ### Concurrency and memory protection
 
 - MemoryLimiter is applied to snapshot construction.
-- QuotaLimiter is used for coprocessor execution.
 - The gRPC server has explicit channel settings to avoid
   default low limits for message size.
 
@@ -455,13 +457,15 @@ Design rationale:
 
 Key steps in `/compact`:
 - Parse JSON `CompactionRequest`.
+- Acquire a compaction permit and hand the request to the worker runtime.
 - Validate compactor version for compatibility.
 - Special-case vector-index compaction: try to acquire a
   vector-index permit without waiting.
-- Acquire a memory guard for `input_size * 2`.
+- Reserve compaction memory and prepare inputs.
 - Decrypt exported encryption key if present.
 - Build `CompactionCtx` with DFS, checksum and compression.
-- Spawn `local_compact` on the worker runtime.
+- Run `local_compact` in the same task. Keep permits and memory guards until
+  the worker finishes, even if the HTTP waiter disconnects.
 - Serialize `CompactionResponse` or return errors.
 
 Why the memory multiplier is 2x:
@@ -670,13 +674,19 @@ and store them in DFS for later commit.
 ### Key flow
 
 1. Client sends `/txn_chunk` POST with keyspace id.
-2. Worker acquires per-keyspace permit.
-3. Worker fetches keyspace shard meta from PD / TiKV.
-4. Worker derives encryption key from shard properties (if any).
+2. Worker validates the request and acquires dedicated global and per-keyspace
+   txn admission before reading the body.
+3. Worker resolves the keyspace encryption state through PD and DFS, falling
+   back to shard metadata when PD has no encryption-meta file id.
+4. Worker decrypts the selected encryption key (if any).
 5. Worker validates checksum and parses entries.
 6. Worker builds a `TxnChunk` file with target block size.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
+
+Admission remains held through metadata lookup and upload, including after a
+client disconnect. Legacy GET follows the same admission and metadata flow
+without reading its body.
 
 ### Why per-keyspace permits
 
@@ -685,19 +695,34 @@ and store them in DFS for later commit.
 
 ### Encryption key handling
 
-- Key is retrieved from shard properties.
+- The normal next-generation CMEK path selects the current encryption-meta file
+  through PD and reads its stable `EncryptionMeta` from DFS.
+- Shard metadata is used only when PD reports the encryption-meta file id as
+  unavailable.
 - Master key decrypts the exported key.
-- The derived key is cached per keyspace.
+- Only next-generation keyspace-level encryption results are cached per worker
+  and keyspace; legacy per-shard keys are not cached by keyspace.
 
 Reasoning:
-- Avoid repeated PD or TiKV lookups.
-- Keep encryption consistent with store metadata.
+- Avoid repeated PD/DFS or fallback TiKV-store lookups.
+- Use encryption metadata that has rolled out consistently across regions.
 
 ### Integrity checks
 
 - The request body includes a trailing CRC32 checksum.
 - The worker verifies checksum before parsing.
 - Checksum mismatch returns `400`.
+- After CRC verification, txn fields are decoded with checked slices; truncated
+  fields, unsupported operations and descending inner keys return `400`
+  without publishing a file. Sorted keys are required by block prefix encoding.
+- Txn uploads check entry lengths and u16 block/key addresses on insertion, then
+  actual encoded section lengths and u32 file offsets during finalization.
+  A format error aborts the upload without publishing a file. These limits are
+  independent of memory admission; upload payload memory is not charged to the
+  shared limiter.
+  Rejections are counted by endpoint and bounded
+  `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
+  txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 
 --------------------------------------------------------------------------
 ## Native BR (Backup and Restore)
@@ -709,6 +734,11 @@ It runs inside the worker process and handles:
 - Tracking restore progress and state.
 - Enforcing concurrency and task conflict rules.
 
+Cluster backup ownership is an exception to the general multi-worker deployment
+model: cluster backup requests are routed to one designated cloud worker. Its
+`BackupWorker` owns periodic and instant backups, including instant requests
+made while a client temporarily enables DFS workers.
+
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.
@@ -716,6 +746,14 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
+- `POST /api/v1/x/cluster/lightweight_backup`: enqueue an ordinary instant
+  backup and flush every store's WAL before returning its backup name.
+- `POST /api/v1/x/cluster/flush_wal`: flush every store's WAL explicitly.
+
+There is no cluster DFS-worker proxy or dedicated on-demand-backup task API. A
+caller that needs temporary remote durability updates each TiKV through
+`POST /config`, polls each TiKV's `GET /rfengine/dfs_worker`, calls the ordinary
+instant-backup API, and restores the initial configuration afterwards.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
@@ -724,15 +762,29 @@ The key correctness points are in the restore state machine.
 
 - **Normal**: restore from a specific backup file.
 - **PiTR**: restore to a point-in-time.
+- **OnlineSnapshot**: create a near-current branch from a live source
+  keyspace. It is selected only by the explicit
+  `restore_mode=online_snapshot` query parameter and rejects backup/PiTR
+  parameters.
 
 A PiTR request can select:
 - An existing incremental backup after the target time.
 - An instant backup if no later backup exists.
 
-Why instant backup is always taken:
-- PiTR needs a consistent boundary for WAL replay.
-- Even normal restore uses instant backup to protect new data.
-- This avoids data loss between last backup and restore start.
+When instant backup is taken:
+- PiTR needs a consistent boundary for WAL replay, so restore normally takes an
+  instant backup to protect data written after the selected backup.
+- Restore skips this backup only when every non-tombstone TiKV store reports
+  that its DFS worker is disabled. PiTR is already unavailable in this state,
+  so the extra backup provides no recovery guarantee.
+- Mixed or unknown DFS-worker state does not qualify for skipping; restore
+  keeps the conservative instant-backup behavior.
+- A PiTR request with no later incremental backup still needs an instant backup
+  as its restore source and fails if all DFS workers are disabled.
+
+OnlineSnapshot is the exception: it skips instant backup and rfengine/WAL
+reconstruction, then enters the shared native BR pipeline with captured leader
+snapshots.
 
 ### Restore task state machine
 
@@ -753,6 +805,12 @@ Transitions (simplified):
 State is stored in memory and persisted on disk.
 On restart, tasks are reloaded and marked `Error` with `interrupted`.
 This prevents silent partial restores.
+
+OnlineSnapshot deliberately has the same non-resumable semantics. Only task
+inputs and start metadata are persisted. A retry removes its attempt
+subdirectory, chooses a new `branch_ts`, and reruns every source and target
+range from the beginning; runtime phase state and `restore_ts` are not
+persisted.
 
 ### Task conflict and keyspace locking
 
@@ -782,10 +840,13 @@ Why persistence is needed:
 ### Restore execution
 
 Main steps (simplified):
-1. Register rfengine cache if enabled.
-2. Run instant backup.
+1. For PiTR with rfengine cache enabled, resolve the source keyspace through
+   the PD HTTP control endpoint and register it with the cache.
+2. Query each TiKV's DFS-worker status and run instant backup unless every
+   worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
-4. Build restore config and start restore core.
+4. Resolve source and target keyspace names through the PD HTTP control
+   endpoint, build restore config, and start restore core.
 5. Update progress reporter at key steps.
 6. Mark task as Succeed or Error.
 7. Clean working directory on success.
@@ -876,8 +937,9 @@ Why a meta file:
 ### Main loop overview
 
 Each loop iteration:
-1. Get stores from PD and optionally filter by tier.
-2. Fetch shard stats from all stores.
+1. Get all TiKV stores from PD.
+2. Fetch shard stats from all TiKV stores with a shared HTTP client and bounded
+   concurrency. Keep successful responses when individual stores fail.
 3. Group shard stats by keyspace id.
 4. For each keyspace:
    - Validate whether it should be processed.
@@ -898,6 +960,13 @@ A keyspace is skipped if:
 - Its total size is zero (empty or tombstone).
 - The keyspace restore version is inconsistent across shards.
 - A single-shard keyspace has unchanged write sequence.
+
+Stats-dependent validation requires the latest observed leader shards to form
+an exact partition of the full transactional keyspace range. Duplicate shard
+IDs use the highest observed epoch; visible gaps, overlaps, and equal-epoch
+conflicts skip that keyspace. All-store stats support coverage and restore
+checks and decide rebroadcasts. Blacklist cleanup does not depend on stats
+coverage.
 
 Why these checks:
 - Avoids work for irrelevant keyspaces.
@@ -946,6 +1015,9 @@ Steps:
 Key rationale:
 - Schema files are incremental but must remain self-contained.
 - Removing obsolete tables prevents stale metadata use.
+- CSE preserves TiDB's full-text `index_fields` order because each array
+  position is the Tantivy field ID. The `column_id` values do not need to be
+  sorted, and multiple fields may reference the same column.
 
 ### Upload and broadcast
 
@@ -1109,7 +1181,11 @@ Why these are local:
 ## Security and Networking
 
 The worker relies on `SecurityManager` for:
-- TLS settings.
+- TLS settings; client certificates are optional during the HTTP handshake,
+  but presented certificates must be trusted. Only `GET /healthz` and
+  `GET /metrics` allow anonymous requests. Other routes, including profiling,
+  require a trusted client certificate and, when `cert_allowed_cn` is nonempty,
+  an exact subject CN match. Authorization runs per request before dispatch.
 - Building HTTPS URIs for store status endpoints.
 - Creating HTTP clients for internal calls.
 - Binding gRPC servers with TLS settings.
@@ -1128,6 +1204,9 @@ The worker exposes multiple signals:
 
 Key metric groups:
 - Remote coprocessor durations and sizes.
+- `tikv_worker_remote_cop_topn_paging_rewrite_total` counts compatibility
+  rewrites performed by the worker. New TiKV servers count dispatch-side
+  rewrites in `tikv_coprocessor_remote_topn_paging_rewrite_total`.
 - Remote compaction durations.
 - Native BR durations and counters.
 - Worker scaler query failures.
@@ -1237,8 +1316,12 @@ If you merge the runtimes:
 
 ### Txn chunk encryption
 
-- Encryption keys are retrieved from shard metadata.
-- The key is cached per keyspace to avoid repeated calls.
+- Next-generation encryption keys normally come from the current
+  `EncryptionMeta` selected through PD and read from DFS; shard metadata is the
+  fallback when PD has no encryption-meta file id.
+- Only next-generation keyspace-level results are cached per worker and
+  keyspace. Legacy per-shard keys are not cached by keyspace, and cache state
+  does not leak across worker lifecycles.
 - If you change keyspace metadata, consider cache invalidation.
 
 --------------------------------------------------------------------------
@@ -1294,6 +1377,11 @@ Use targeted tests during iteration:
   - Unit tests in `worker_scaler.rs`.
 - Native BR and restore keyspace:
   - Integration tests under `tests/cloud_engine/`.
+  - The random-test harness starts one dedicated `tikv_api_worker` for instant
+    backup and DFS-worker runtime control. The random backup workload
+    temporarily enables DFS workers through the client helper and owns, stops,
+    and rebuilds its regular `BackupWorker` around those requests. Ordinary
+    `tikv_workers` continue serving non-BR worker workloads.
 - Txn chunk:
   - Unit tests in `txn_chunk.rs`.
 

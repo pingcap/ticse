@@ -10,7 +10,7 @@ use itertools::izip;
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::{
     Result,
-    storage::{IntervalRange, Storage},
+    storage::{IntervalRange, Storage, scanner::ScanRescheduleOptions},
 };
 use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
@@ -54,6 +54,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         unique: bool,
         is_fill_extra_common_handle_key: bool,
         scan_limiter: Option<Arc<dyn ScanLimiter>>,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         // Note 1: `unique = true` doesn't completely mean that it is a unique index
         // scan. Instead it just means that we can use point-get for this index.
@@ -159,6 +160,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_key_only: false,
                 accept_prefix_next_point: unique,
                 scan_limiter,
+                reschedule,
             },
             None,
         )?;
@@ -196,6 +198,11 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchIndexScanExecutor<S, F> {
     #[inline]
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.0.collect_exec_stats(dest);
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.0.peek_scanned_bytes_sum()
     }
 
     #[inline]
@@ -1185,6 +1192,7 @@ mod tests {
                 false,
                 false,
                 None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1243,6 +1251,7 @@ mod tests {
                 false,
                 false,
                 None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1304,6 +1313,7 @@ mod tests {
                 false,
                 false,
                 None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1350,6 +1360,7 @@ mod tests {
                 false,
                 false,
                 None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1403,6 +1414,7 @@ mod tests {
                 false,
                 false,
                 None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1481,6 +1493,7 @@ mod tests {
                 false,
                 false,
                 None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1539,6 +1552,7 @@ mod tests {
                 true,
                 false,
                 None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1650,6 +1664,7 @@ mod tests {
             true,
             true,
             None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1696,6 +1711,7 @@ mod tests {
             true,
             false,
             None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1793,6 +1809,7 @@ mod tests {
             false,
             true,
             None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1896,6 +1913,7 @@ mod tests {
             true,
             false,
             None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1991,6 +2009,7 @@ mod tests {
             true,
             false,
             None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -2085,6 +2104,7 @@ mod tests {
             true,
             true,
             None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -2219,6 +2239,7 @@ mod tests {
             true,
             true,
             None,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -3994,6 +4015,7 @@ mod tests {
                                     false,
                                     false,
                                     None,
+                                    ScanRescheduleOptions::default(),
                                 )
                                 .unwrap();
 
@@ -4191,6 +4213,7 @@ mod tests {
                 false,
                 false,
                 None,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 

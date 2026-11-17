@@ -168,7 +168,9 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
 
                 result
             }
-            Some(Either::Right(shared_locks)) => {
+            // Shared locks are secondary-only. Unrelated holders must not hide this
+            // transaction's commit or rollback record.
+            Some(Either::Right(shared_locks)) if shared_locks.contains_start_ts(self.lock_ts) => {
                 return Err(crate::storage::mvcc::Error::from(
                     crate::storage::mvcc::ErrorInner::PrimaryMismatch(
                         shared_locks.into_lock_info(self.primary_key.clone().into_raw()?),
@@ -345,6 +347,7 @@ pub mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: Default::default(),
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -403,6 +406,7 @@ pub mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: cm,
                     extra_op: Default::default(),
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),

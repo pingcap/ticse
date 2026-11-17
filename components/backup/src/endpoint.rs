@@ -315,8 +315,13 @@ impl BackupRange {
         BACKUP_RANGE_HISTOGRAM_VEC
             .with_label_values(&["snapshot"])
             .observe(start_snapshot.saturating_elapsed().as_secs_f64());
-        let cloud_store =
-            CloudStore::new(snapshot, backup_ts.into_inner(), Default::default(), false);
+        let cloud_store = CloudStore::new(
+            snapshot,
+            backup_ts.into_inner(),
+            Default::default(),
+            false,
+            false,
+        );
         let start_key = self.start_key.clone();
         let end_key = self.end_key.clone();
         // Incremental backup needs to output delete records.

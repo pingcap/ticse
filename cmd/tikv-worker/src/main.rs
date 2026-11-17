@@ -31,6 +31,8 @@ fn main() {
     tikv_util::metrics::monitor_process()
         .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
     tikv_util::metrics::warn_if_kernel_metrics_disabled();
+    tikv_util::metrics::monitor_threads("tikv_worker")
+        .unwrap_or_else(|e| panic!("failed to start thread monitor: {}", e));
     tikv_util::set_panic_hook(false, "/tmp");
     CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
     let matches = App::new("tikv-worker")
@@ -225,13 +227,20 @@ fn main() {
     let build_timestamp = option_env!("TIKV_BUILD_TIME");
     tikv::log_tikv_info("TiKV worker", build_timestamp);
 
+    let log_config = config_for_logging(&config);
     info!(
         "using config";
-        "config" => serde_json::to_string(&config).unwrap(),
+        "config" => serde_json::to_string(&log_config).unwrap(),
     );
     config.memory.init();
     cloud_worker::run_cloud_worker(config, config_file_path, pd);
     info!("TiKV worker exit");
+}
+
+fn config_for_logging(config: &Config) -> Config {
+    let mut log_config = config.clone();
+    log_config.dfs = config.dfs.redacted_for_logging();
+    log_config
 }
 
 fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {
@@ -322,5 +331,38 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
     if let Some(push_metrics_interval) = matches.value_of("push-metrics-interval") {
         config.push_metrics_interval =
             ReadableDuration::secs(push_metrics_interval.parse().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_startup_config_json_redacts_dfs_credentials() {
+        let mut config = Config::default();
+        config.dfs.s3_key_id = "worker-s3-id-6503".to_string();
+        config.dfs.s3_secret_key = "worker-s3-secret-6503".to_string();
+        config.dfs.s3_bucket = "worker-bucket".to_string();
+        config.dfs.azure.connection_string = "worker-azure-connection-6503".to_string();
+        config.dfs.azure.account_key = "worker-azure-key-6503".to_string();
+
+        let log_json = serde_json::to_string(&config_for_logging(&config)).unwrap();
+        let original_json = serde_json::to_string(&config).unwrap();
+        for credential in [
+            &config.dfs.s3_key_id,
+            &config.dfs.s3_secret_key,
+            &config.dfs.azure.connection_string,
+            &config.dfs.azure.account_key,
+        ] {
+            assert!(!log_json.contains(credential));
+            assert!(original_json.contains(credential));
+        }
+        let logged: serde_json::Value = serde_json::from_str(&log_json).unwrap();
+        assert_eq!(logged["dfs"]["s3-key-id"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["s3-secret-key"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["azure"]["connection-string"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["azure"]["account-key"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["s3-bucket"], "worker-bucket");
     }
 }

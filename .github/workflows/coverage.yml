@@ -37,8 +37,6 @@ jobs:
       - name: Check out Code
         if: steps.check-update.outputs.run != 'false'
         uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GIT_ACTION_BOT }}
       - name: Generate Coverage Report
         if: steps.check-update.outputs.run != 'false'
         run: |
@@ -60,3 +58,5 @@ jobs:
         with:
           name: coverage-report-${{ github.sha }}
           path: ${{ env.COVERAGE_OUTPUT_DIR }}
+    permissions:
+      contents: read
