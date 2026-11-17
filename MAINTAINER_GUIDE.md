@@ -878,6 +878,8 @@ Design rationale:
   allowance stays held. These estimates are not a peak heap bound. After the
   builder drops, only output capacity remains charged through DFS completion,
   including after an HTTP disconnect; admission also remains held.
+  Failed growth retries once after bounded idle IA memory-cache reclamation,
+  preserving the upload's existing charge without waiting for pinned readers.
   See the
   [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 

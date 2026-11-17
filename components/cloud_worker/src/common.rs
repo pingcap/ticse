@@ -24,6 +24,7 @@ use std::{
 
 use http::{Response, StatusCode, header};
 use hyper::Body;
+use kvengine::context::IaCtx;
 use tikv_util::memory::{MemoryLimiter, MemoryLimiterGuard};
 
 /// One upload charge, including endpoint attribution. Payload owners must drop
@@ -34,6 +35,8 @@ pub(crate) struct UploadMemoryReservation {
     guard: MemoryLimiterGuard,
     metric: UploadReservedBytes,
     endpoint: &'static str,
+    capacity: u64,
+    ia_ctx: IaCtx,
 }
 
 struct UploadReservedBytes {
@@ -45,6 +48,7 @@ impl UploadMemoryReservation {
     pub(crate) fn new(
         limiter: &MemoryLimiter,
         endpoint: &'static str,
+        ia_ctx: &IaCtx,
     ) -> Result<Self, Response<Body>> {
         let guard = limiter
             .acquire(0)
@@ -56,15 +60,18 @@ impl UploadMemoryReservation {
                 gauge: crate::metrics::UPLOAD_RESERVED_BYTES.with_label_values(&[endpoint]),
             },
             endpoint,
+            capacity: limiter.capacity(),
+            ia_ctx: ia_ctx.clone(),
         })
     }
 
-    pub(crate) fn try_grow_to(
+    pub(crate) async fn try_grow_to(
         &mut self,
         total: usize,
         reason: &'static str,
     ) -> Result<(), Response<Body>> {
         self.try_resize_to(total.max(self.metric.bytes), reason)
+            .await
     }
 
     /// Release up to `bytes` of the held charge after its payload owner has
@@ -77,8 +84,10 @@ impl UploadMemoryReservation {
     }
 
     /// Resize the charge to exactly `total`, preserving it if growth fails.
+    /// Failed growth reclaims idle IA memory once before retrying, without
+    /// waiting for pinned readers or other requests to release quota.
     /// Payload owners must drop before reducing their charge.
-    pub(crate) fn try_resize_to(
+    pub(crate) async fn try_resize_to(
         &mut self,
         total: usize,
         reason: &'static str,
@@ -86,9 +95,23 @@ impl UploadMemoryReservation {
         if total > i64::MAX as usize {
             return Err(Self::reject(self.endpoint, reason));
         }
-        self.guard
-            .try_resize_to(total as u64)
-            .map_err(|_| Self::reject(self.endpoint, reason))?;
+        if let Err(exceeded) = self.guard.try_resize_to(total as u64) {
+            // An impossible target must not evict useful cache entries.
+            if total as u64 > self.capacity {
+                return Err(Self::reject(self.endpoint, reason));
+            }
+            let IaCtx::Enabled(manager, _) = &self.ia_ctx else {
+                return Err(Self::reject(self.endpoint, reason));
+            };
+            if manager.reclaim_memory(exceeded).await.is_err() {
+                crate::metrics::UPLOAD_MEMORY_RECLAIM_ERRORS_COUNTER_VEC
+                    .with_label_values(&[self.endpoint])
+                    .inc();
+            }
+            self.guard
+                .try_resize_to(total as u64)
+                .map_err(|_| Self::reject(self.endpoint, reason))?;
+        }
         self.metric
             .gauge
             .add(total as i64 - self.metric.bytes as i64);
@@ -186,17 +209,176 @@ impl Running {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use kvengine::{
+        dfs::{Dfs, FileType, InMemFs, Options},
+        ia::{
+            types::{FileSegmentIdent, SegmentHandle},
+            util::IaConfig,
+        },
+    };
+    use tikv_util::config::{ReadableDuration, ReadableSize};
+
     use super::*;
 
+    struct MemoryStoreFixture {
+        ia_ctx: IaCtx,
+        limiter: MemoryLimiter,
+        fs: Arc<InMemFs>,
+        runtime: tokio::runtime::Runtime,
+        _dir: tempfile::TempDir,
+    }
+
+    impl MemoryStoreFixture {
+        fn new() -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = crate::Config {
+                data_dir: dir.path().to_str().unwrap().into(),
+                ia_segment_store: crate::IaSegmentStore::Memory,
+                ia: IaConfig {
+                    mem_cap: ReadableSize(4).into(),
+                    memory_main_queue_cap: ReadableSize(60).into(),
+                    segment_size: 1,
+                    freq_update_interval: ReadableDuration::millis(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let fs = Arc::new(InMemFs::new());
+            let limiter = MemoryLimiter::new(64, None);
+            let ia_ctx =
+                crate::create_ia_ctx(&config, fs.clone(), runtime.handle(), &limiter).unwrap();
+            Self {
+                ia_ctx,
+                limiter,
+                fs,
+                runtime,
+                _dir: dir,
+            }
+        }
+
+        async fn warm_cache(&self) -> Vec<SegmentHandle> {
+            let IaCtx::Enabled(manager, _) = &self.ia_ctx else {
+                panic!("expected memory store");
+            };
+            let mut handles = Vec::new();
+            for id in 1..=48 {
+                self.fs
+                    .create(id, Bytes::from_static(b"x"), Options::default())
+                    .await
+                    .unwrap();
+                // Promote entries so the small queue cannot trim this backing.
+                for _ in 0..3 {
+                    let handle = manager
+                        .get_segment_handle(
+                            FileSegmentIdent::new(id, 0, 1),
+                            FileType::Sst,
+                            None,
+                            true,
+                            true,
+                        )
+                        .await
+                        .unwrap();
+                    manager.flush_tasks(Duration::from_secs(5)).await.unwrap();
+                    handles.push(handle);
+                }
+            }
+            assert_eq!(self.limiter.used(), 48);
+            handles
+        }
+
+        fn reservation(&self) -> UploadMemoryReservation {
+            let mut memory =
+                UploadMemoryReservation::new(&self.limiter, "txn_chunk", &self.ia_ctx).unwrap();
+            memory.metric.gauge =
+                prometheus::IntGauge::new("test_upload_reserved_bytes", "test").unwrap();
+            memory
+        }
+    }
+
     #[test]
-    fn test_upload_reservation_release_updates_quota_and_attribution() {
+    fn test_upload_reservation_reclaims_idle_cache_for_each_growth_phase() {
+        for reason in ["memory_receive", "memory_build", "memory_finish"] {
+            let fixture = MemoryStoreFixture::new();
+            fixture.runtime.block_on(async {
+                drop(fixture.warm_cache().await);
+                let mut memory = fixture.reservation();
+                memory.try_grow_to(8, "memory_receive").await.unwrap();
+                assert_eq!(fixture.limiter.used(), 56);
+
+                // Impossible targets reject without evicting otherwise useful cache.
+                assert!(memory.try_grow_to(65, reason).await.is_err());
+                assert_eq!(fixture.limiter.used(), 56);
+                assert_eq!(memory.metric.gauge.get(), 8);
+
+                // Growth needs sixteen bytes from idle cache, not a fresh full charge.
+                memory.try_grow_to(32, reason).await.unwrap();
+                assert_eq!(fixture.limiter.used(), 64);
+                assert_eq!(memory.metric.gauge.get(), 32);
+                memory.try_resize_to(16, "memory_finish").await.unwrap();
+                assert_eq!(fixture.limiter.used(), 48);
+                assert_eq!(memory.metric.gauge.get(), 16);
+                drop(memory);
+                assert_eq!(fixture.limiter.used(), 32);
+                drop(fixture.limiter.acquire(32).unwrap());
+            });
+        }
+    }
+
+    #[test]
+    fn test_upload_reservation_rejects_pinned_cache_without_losing_existing_charge() {
+        let fixture = MemoryStoreFixture::new();
+        fixture.runtime.block_on(async {
+            let pinned = fixture.warm_cache().await;
+            let mut memory = fixture.reservation();
+            memory.try_grow_to(8, "memory_receive").await.unwrap();
+
+            // A bounded reclaim must finish even while all backing remains pinned.
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                memory.try_grow_to(32, "memory_build"),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                "memory_build"
+            );
+            assert_eq!(fixture.limiter.used(), 56);
+            assert_eq!(memory.metric.gauge.get(), 8);
+
+            // Evicted backing releases its quota only after its readers drop.
+            drop(pinned);
+            assert_eq!(fixture.limiter.used(), 8);
+            memory.try_grow_to(64, "memory_build").await.unwrap();
+            assert_eq!(memory.metric.gauge.get(), 64);
+            let gauge = memory.metric.gauge.clone();
+            drop(memory);
+            assert_eq!(gauge.get(), 0);
+            assert_eq!(fixture.limiter.used(), 0);
+            drop(fixture.limiter.acquire(64).unwrap());
+        });
+    }
+
+    #[tokio::test]
+    async fn test_upload_reservation_release_updates_quota_and_attribution() {
         let limiter = MemoryLimiter::new(1024, None);
-        let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+        let mut memory = UploadMemoryReservation::new(
+            &limiter,
+            "txn_chunk",
+            &IaCtx::disabled(&Default::default()),
+        )
+        .unwrap();
         // Isolate attribution assertions from concurrently running upload tests.
         memory.metric.gauge =
             prometheus::IntGauge::new("test_upload_reserved_bytes", "test").unwrap();
         let gauge = memory.metric.gauge.clone();
-        memory.try_grow_to(320, "memory_build").unwrap();
+        memory.try_grow_to(320, "memory_build").await.unwrap();
         let other = limiter.acquire(704).unwrap();
 
         // Releasing dropped payload storage never needs additional headroom.
@@ -216,40 +398,46 @@ mod tests {
         assert_eq!(limiter.used(), 0);
     }
 
-    #[test]
-    fn test_upload_reservation_resize_updates_quota_and_attribution() {
+    #[tokio::test]
+    async fn test_upload_reservation_resize_updates_quota_and_attribution() {
         let limiter = MemoryLimiter::new(1024, None);
-        let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+        let mut memory = UploadMemoryReservation::new(
+            &limiter,
+            "txn_chunk",
+            &IaCtx::disabled(&Default::default()),
+        )
+        .unwrap();
         // Isolate attribution assertions from concurrently running upload tests.
         memory.metric.gauge =
             prometheus::IntGauge::new("test_upload_reserved_bytes", "test").unwrap();
         let gauge = memory.metric.gauge.clone();
-        memory.try_grow_to(1024, "memory_receive").unwrap();
-        memory.try_resize_to(256, "memory_finish").unwrap();
+        memory.try_grow_to(1024, "memory_receive").await.unwrap();
+        memory.try_resize_to(256, "memory_finish").await.unwrap();
         assert_eq!(limiter.used(), 256);
         assert_eq!(gauge.get(), 256);
         let other = limiter.acquire(768).unwrap();
-        assert!(memory.try_resize_to(257, "memory_finish").is_err());
+        assert!(memory.try_resize_to(257, "memory_finish").await.is_err());
         assert_eq!(limiter.used(), 1024);
         assert_eq!(gauge.get(), 256);
-        memory.try_resize_to(256, "memory_finish").unwrap();
-        memory.try_grow_to(0, "memory_receive").unwrap();
+        memory.try_resize_to(256, "memory_finish").await.unwrap();
+        memory.try_grow_to(0, "memory_receive").await.unwrap();
         assert_eq!(gauge.get(), 256);
         drop(other);
-        memory.try_resize_to(512, "memory_finish").unwrap();
+        memory.try_resize_to(512, "memory_finish").await.unwrap();
         assert_eq!(limiter.used(), 512);
         assert_eq!(gauge.get(), 512);
         assert!(
             memory
                 .try_resize_to(i64::MAX as usize + 1, "memory_finish")
+                .await
                 .is_err()
         );
         assert_eq!(limiter.used(), 512);
         assert_eq!(gauge.get(), 512);
-        memory.try_resize_to(0, "memory_finish").unwrap();
+        memory.try_resize_to(0, "memory_finish").await.unwrap();
         assert_eq!(limiter.used(), 0);
         assert_eq!(gauge.get(), 0);
-        memory.try_grow_to(128, "memory_receive").unwrap();
+        memory.try_grow_to(128, "memory_receive").await.unwrap();
         drop(memory);
         assert_eq!(limiter.used(), 0);
         assert_eq!(gauge.get(), 0);
