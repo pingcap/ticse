@@ -176,9 +176,12 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
                 .sum();
             assert!(resident_weight >= quick.planned_weight - quick.planned_weight / 10);
 
-            // Foreground reads can populate the cache before warmup reaches it.
+            // Fully cached replay must not open or stat the backing file.
             populate(&table);
+            let hidden = path.with_extension("hidden");
+            fs::rename(&path, &hidden).unwrap();
             let cached = replay(&engine, manifest).unwrap();
+            fs::rename(&hidden, &path).unwrap();
             assert_eq!(cached.read_operations, 0);
             assert_eq!(cached.failed_blocks, 0);
             assert!(cached.mostly_warmed());

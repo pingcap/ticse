@@ -34,7 +34,7 @@ use crate::{
     Engine, WRITE_CF,
     table::{
         self,
-        file::{File, LocalFile},
+        file::{FdCache, File, LocalFile},
         sstable::{BlockCache, BlockCacheKey, CacheItem, Index, SsTable},
     },
 };
@@ -436,16 +436,22 @@ impl Engine {
         // Select live, local, decodable blocks that fit the actual cache,
         // including their index and filter dependencies. No IO or key resolution here.
         let mut remaining = self.cache.warmup_capacity();
+        let mut last_source = None;
+        let mut last_table = None;
         let mut last_file = None;
         let mut index_selected = false;
         let mut filter_selected = false;
         manifest.records.retain(|record| {
-            let Some(table) = replay.resolve(&record.source) else {
+            if last_source.as_ref() != Some(&record.source) {
+                last_source = Some(record.source.clone());
+                last_table = replay
+                    .resolve(&record.source)
+                    .filter(|table| table.warmup_local_file().is_some());
+            }
+            let Some(table) = &last_table else {
                 return false;
             };
-            if table.warmup_local_file().is_none()
-                || (record.position.is_some() && table.warmup_encryption_key().is_err())
-            {
+            if record.position.is_some() && table.warmup_encryption_key().is_err() {
                 return false;
             }
             if last_file != Some(table.id()) {
@@ -624,9 +630,16 @@ impl Replay {
             };
             // Opening through the shared FD cache would claim its initializer
             // and could make foreground reads wait behind a slow open. Use a
-            // private descriptor for this batch instead.
+            // private cache instead, opening only on a cache miss and reusing
+            // the known immutable file size.
             let file: Arc<dyn File> = if let Some(path) = file.path() {
-                match LocalFile::open(file.id(), path) {
+                match LocalFile::open_ext(
+                    file.id(),
+                    path,
+                    Some(file.size()),
+                    Some(FdCache::new(2)),
+                    false,
+                ) {
                     Ok(local) => Arc::new(local),
                     Err(_) => {
                         self.report.lock().failed_blocks += records.len() as u64;
@@ -747,10 +760,12 @@ impl Replay {
             table.warmup_decode_block(raw, key, offset, record.decoded_len)?
         };
         let weight = BlockCache::warmup_payload_weight(record.decoded_len);
-        if self.publish(&record.source, key, CacheItem::Block(block)) {
-            self.report.lock().warmed_weight += weight;
+        let warmed = self.publish(&record.source, key, CacheItem::Block(block));
+        let mut report = self.report.lock();
+        if warmed {
+            report.warmed_weight += weight;
         }
-        self.report.lock().completed_blocks += 1;
+        report.completed_blocks += 1;
         Ok(())
     }
 }
