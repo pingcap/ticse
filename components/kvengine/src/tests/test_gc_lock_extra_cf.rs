@@ -95,8 +95,20 @@ fn new_old_version_table(
 fn test_compaction_old_data_triggers_when_thresholds_pass() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-    engine.opts.set_compaction_old_data_ratio(0.0001);
-    engine.opts.set_compaction_old_data_size(1);
+    use online_config::{ConfigChange, ConfigManager, ConfigValue};
+    use tikv_util::config::VersionTrack;
+
+    let mut manager = crate::config_manager::KvEngineConfigManager::new(
+        Arc::new(VersionTrack::new(crate::KvEngineConfig::default())),
+        engine.ia_ctx().clone(),
+        engine.opts.clone(),
+    );
+    let change = ConfigChange::from([
+        ("compaction_old_data_ratio".into(), ConfigValue::F64(0.0001)),
+        ("compaction_old_data_size".into(), ConfigValue::Size(1)),
+    ]);
+    assert!(manager.precheck_reload(&change).unwrap().is_empty());
+    manager.dispatch(change).unwrap();
     let table = new_old_version_table(&engine, 101, 0, 100, &[100, 90, 80]);
     let table_old_data_size = table.old_data_size();
     assert!(table_old_data_size > 0);

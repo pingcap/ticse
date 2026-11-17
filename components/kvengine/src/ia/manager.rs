@@ -4871,7 +4871,33 @@ pub mod tests {
             ReadableSize::mb(64).0 as f64
         );
 
-        mgr.update_io_rate_limits(ReadableSize::mb(32), ReadableSize(0));
+        use online_config::{ConfigChange, ConfigManager, ConfigValue};
+        use tikv_util::config::VersionTrack;
+
+        let mut manager = crate::config_manager::KvEngineConfigManager::new(
+            Arc::new(VersionTrack::new(crate::KvEngineConfig::default())),
+            crate::context::IaCtx::Enabled(mgr.clone(), Arc::new(vec![])),
+            Arc::new(crate::options::Options::default()),
+        );
+        let change = ConfigChange::from([(
+            "ia".to_owned(),
+            ConfigValue::Module(ConfigChange::from([
+                (
+                    "remote_read_max_throughput".to_owned(),
+                    ConfigValue::Size(ReadableSize::mb(32).0),
+                ),
+                (
+                    "local_write_max_throughput".to_owned(),
+                    ConfigValue::Size(0),
+                ),
+            ])),
+        )]);
+        assert!(manager.precheck_reload(&change).unwrap().is_empty());
+        assert_eq!(
+            mgr.core.io_limiter.remote_read_speed_limit(),
+            ReadableSize::mb(128).0 as f64
+        );
+        manager.dispatch(change).unwrap();
         assert_eq!(
             mgr.core.io_limiter.remote_read_speed_limit(),
             ReadableSize::mb(32).0 as f64

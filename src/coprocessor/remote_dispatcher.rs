@@ -2705,6 +2705,61 @@ mod tests {
     }
 
     #[test]
+    fn test_reload_precheck_publishes_remote_request_consumers() {
+        use online_config::{ConfigManager, OnlineConfig};
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cfg = KvEngineConfig::default();
+        let track = Arc::new(VersionTrack::new(cfg.clone()));
+        let mut manager = kvengine::config_manager::KvEngineConfigManager::new(
+            track.clone(),
+            kvengine::context::IaCtx::disabled(&cfg.ia),
+            Arc::new(kvengine::Options::default()),
+        );
+        let context = |track| {
+            RemoteContext::new(
+                track,
+                Arc::new(security::SecurityManager::default()),
+                runtime.handle().clone(),
+                None,
+                String::new(),
+            )
+        };
+        let live = context(track);
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1]));
+        let ranges = vec![KeyRange {
+            start: vec![1],
+            end: vec![2],
+            ..Default::default()
+        }];
+        assert!(live.active_worker_addr().is_none());
+        assert!(live.cop_worker_provider.get(1, 1).is_none());
+        assert!(live.extract(1, &ranges, &dag).is_none());
+
+        let mut candidate = cfg.clone();
+        candidate.remote_worker_addr = "http://worker:1".into();
+        candidate.remote_coprocessor_addr = "http://cop:2".into();
+        candidate.remote_coprocessor_num_ranges = 1;
+        let change = cfg.diff(&candidate);
+        assert!(manager.precheck_reload(&change).unwrap().is_empty());
+        assert!(live.active_worker_addr().is_none());
+        manager.dispatch(change).unwrap();
+        let cold = context(Arc::new(VersionTrack::new(candidate)));
+        assert_eq!(live.active_worker_addr(), cold.active_worker_addr());
+        assert_eq!(
+            live.cop_worker_provider.get(1, 1),
+            cold.cop_worker_provider.get(1, 1)
+        );
+        assert!(live.extract(1, &ranges, &dag).is_some());
+        assert_eq!(
+            live.extract(1, &ranges, &dag),
+            cold.extract(1, &ranges, &dag)
+        );
+    }
+
+    #[test]
     fn test_remote_patten() {
         let mut dag = DagRequest::default();
         dag.mut_executors()

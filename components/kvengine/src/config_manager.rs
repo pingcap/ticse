@@ -46,6 +46,17 @@ struct CacheCapacityUpdate {
 }
 
 impl KvEngineConfigManager {
+    fn prepare_update(
+        &self,
+        change: &ConfigChange,
+    ) -> CfgResult<(KvEngineConfig, Option<IaSideEffects>)> {
+        let mut config = self.config.value().clone();
+        config.update(change.clone())?;
+        config.validate()?;
+        let effects = Self::collect_ia_side_effects(change, &config)?;
+        Ok((config, effects))
+    }
+
     pub fn new(
         config: Arc<VersionTrack<KvEngineConfig>>,
         ia_ctx: IaCtx,
@@ -199,20 +210,41 @@ impl KvEngineConfigManager {
 }
 
 impl ConfigManager for KvEngineConfigManager {
+    fn precheck_reload(&self, change: &ConfigChange) -> CfgResult<ConfigChange> {
+        let mut supported = vec![
+            "remote_worker_addr",
+            "remote_coprocessor_addr",
+            "remote_coprocessor_min_blocks_size",
+            "remote_coprocessor_num_ranges",
+            "remote_coprocessor_min_process_duration",
+            "remote_coprocessor_topn_max_pushdown_rows",
+            "compaction_old_data_ratio",
+            "compaction_old_data_size",
+            "file_gc_compaction_min_interval",
+            "ia.ia_to_standard_transition_max_throughput",
+            "ia.ia_to_standard_transition_max_regions",
+            "ia.ia_to_standard_transition_wait_timeout",
+        ];
+        if matches!(self.ia_ctx, IaCtx::Enabled(..)) {
+            supported.extend([
+                "ia.remote_read_max_throughput",
+                "ia.local_write_max_throughput",
+            ]);
+        }
+        let unsupported = online_config::unsupported_reload_changes(change, &supported);
+        if unsupported.is_empty() {
+            // Share dispatch's existing validation/preparation, without applying
+            // any effects. Deferred capacity updates are deliberately excluded.
+            self.prepare_update(change)?;
+        }
+        Ok(unsupported)
+    }
+
     fn dispatch(&mut self, change: ConfigChange) -> CfgResult<()> {
         if change.is_empty() {
             return Ok(());
         }
-        warn!(
-            "kvengine online config changed";
-            "change" => ?change,
-        );
-
-        let mut new_config = self.config.value().clone();
-        new_config.update(change.clone())?;
-        new_config.validate()?;
-
-        let ia_side_effects = Self::collect_ia_side_effects(&change, &new_config)?;
+        let (new_config, ia_side_effects) = self.prepare_update(&change)?;
         let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
             || change.contains_key("compaction_old_data_size");
         let update_file_gc_ratio_opts = change.contains_key("file_gc_compaction_ratio")
@@ -274,6 +306,38 @@ mod tests {
             util::{IaCapacity, IaManagerOptionsBuilder},
         },
     };
+
+    #[test]
+    fn test_reload_precheck_rejects_deferred_capacity_and_disabled_ia_rates() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, manager) = new_manager(cfg.clone());
+        let mut candidate = cfg.clone();
+        candidate.ia.disk_cap = 100_u64.into();
+        candidate.ia.remote_read_max_throughput = ReadableSize(0);
+        candidate.compaction_old_data_ratio = 0.5;
+        let unsupported = manager.precheck_reload(&cfg.diff(&candidate)).unwrap();
+        let ConfigValue::Module(ia) = &unsupported["ia"] else {
+            panic!("expected IA changes");
+        };
+        assert_eq!(ia.len(), 2);
+        assert!(ia.contains_key("disk_cap"));
+        assert!(ia.contains_key("remote_read_max_throughput"));
+        assert!(!unsupported.contains_key("compaction_old_data_ratio"));
+        assert_eq!(*track.value(), cfg);
+        assert_eq!(opts.compaction_old_data_ratio(), 0.3);
+    }
+
+    #[test]
+    fn test_reload_precheck_validates_transition_before_any_effects() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, manager) = new_manager(cfg.clone());
+        let mut candidate = cfg.clone();
+        candidate.compaction_old_data_ratio = 0.5;
+        candidate.ia.ia_to_standard_transition_max_regions = 0;
+        manager.precheck_reload(&cfg.diff(&candidate)).unwrap_err();
+        assert_eq!(*track.value(), cfg);
+        assert_eq!(opts.compaction_old_data_ratio(), 0.3);
+    }
 
     fn new_manager(
         cfg: KvEngineConfig,
@@ -786,7 +850,10 @@ mod tests {
             ConfigValue::Duration(120_000),
         );
 
-        manager.dispatch(change_ia(ia_change)).unwrap();
+        let change = change_ia(ia_change);
+        assert!(manager.precheck_reload(&change).unwrap().is_empty());
+        assert_ne!(limiter.max_regions(), 2);
+        manager.dispatch(change).unwrap();
 
         assert_eq!(
             track.value().ia.ia_to_standard_transition_max_throughput,
@@ -842,6 +909,8 @@ mod tests {
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         let change = cfg.diff(&new_cfg);
 
+        assert!(manager.precheck_reload(&change).unwrap().is_empty());
+        assert_ne!(opts.compaction_old_data_ratio(), 0.5);
         manager.dispatch(change).unwrap();
 
         assert_eq!(track.value().compaction_old_data_ratio, 0.5);
@@ -896,6 +965,7 @@ mod tests {
         new_cfg.file_gc_compaction_min_interval = ReadableDuration::secs(7);
         let change = cfg.diff(&new_cfg);
 
+        assert!(manager.precheck_reload(&change).unwrap().is_empty());
         manager.dispatch(change).unwrap();
 
         assert_eq!(
