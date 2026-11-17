@@ -112,26 +112,23 @@ Note that for alive transactions, table iterator only return keys of locks. Othe
 
 ## Appendix: Buffered builder memory calibration
 
-The opt-in
-[calibration test](../../components/cloud_worker/src/txn_chunk/memory_bench.rs)
-measures the current buffered receive/build/finalize flow. It uses the production
-receiver, decoder, admission helpers and builder, with the checked insertion loop
-mirrored from `create_txn_chunk`. Unlike the historical streaming comparison below,
-it receives incrementally without preallocating the known fixture size.
+These historical results were collected with a temporary calibration test whose
+source is no longer retained in this repository. The test measured the buffered
+receive/build/finalize flow using the production receiver, decoder, admission
+helpers and builder, with the checked insertion loop mirrored from
+`create_txn_chunk`. It received incrementally without preallocating the known
+fixture size and ran without concurrent tests.
 
-Run without concurrent tests:
-
-```sh
-cargo test -p cloud_worker --features tikv/jemalloc --lib \
-  measure_txn_chunk_builder_memory -- --ignored --nocapture --test-threads=1
-```
-
-The default is three repetitions per workload and encryption mode; override with
-`TXN_MEMORY_BENCH_REPEATS`. Inputs include the historical workloads, 512-KiB values
+Each workload and encryption mode was measured three times. Inputs included
+100k × 256-B entries, 64 × 512-KiB entries, exact-128-MiB inputs, 512-KiB values
 around vector-growth boundaries, index-heavy entries with 0/16/64-byte values,
-64-KiB values, and 1/8-MiB values. Input generation retains at most one encoded
-entry plus the current fragment. Output length and CRC32 must match across
-repetitions with the same encryption key; every run must release its reservation.
+64-KiB values, and 1/8-MiB values. Input generation retained at most one encoded
+entry plus the current fragment. Output length and CRC32 matched across
+repetitions with the same encryption key; every run released its reservation.
+
+The exact-128-MiB inputs contained 134,217,728 encoded bytes before CRC32. Their
+final values were shortened to 109 bytes (488,065-entry workload) and 519,424
+bytes (256-entry workload), respectively; all other values had the nominal size.
 
 Heap peaks are baseline-subtracted jemalloc allocated-byte samples every 1 ms
 and at phase boundaries, not RSS or exact allocation-event peaks. Receive, build,
@@ -205,7 +202,7 @@ finalization peak - 4 × body length)`. The 4 × 8-MiB workload is the largest
 observed absolute shortfall and a notable exception to the small-overhead cases.
 Overall, 4.0 underestimated sampled build/finalization heap in **54/150 runs**.
 The matrix deliberately stresses allocation-growth boundaries; this count is
-not a production exceedance rate. Even the historical 64 × 512-KiB workload
+not a production exceedance rate. Even the 64 × 512-KiB workload
 needs slightly more than 4.0 after subtracting the *charged* body capacity,
 rather than its larger allocator-rounded allocation.
 
@@ -223,60 +220,3 @@ old and new allocations and incur allocator rounding. The exact-128-MiB inputs
 reached about **288 MiB** of sampled receive heap before builder admission.
 Changing this factor does not cover that receive-phase transient, HTTP/DFS
 allocations, or turn the shared limiter into an RSS ceiling.
-
-## Appendix: Historical streaming benchmark results
-
-All 12 cases were rerun on 2026-11-17 with exact receive-reservation changes
-applied to revision `276be34f13`, on Linux x86-64 with an Intel Xeon Gold 6240
-CPU, `nightly-2026-01-30`, and the unoptimized test profile. These replace the
-previous measurements from different revisions. The historical opt-in
-[benchmark](../../components/cloud_worker/src/txn_chunk/streaming_bench.rs)
-compared receiving the complete body before building with the streaming receiver
-at that revision. Each arrow means **buffered → streaming**. The current worker
-uses buffered construction; these results do not measure its receive allocation
-policy.
-
-The buffered baseline reserves the known fixture body size, including CRC32,
-once; streaming requests only the bytes needed for each arriving batch and
-reuses existing capacity. Neither deliberately doubles receive capacity.
-Allocator size-class rounding can still make allocated heap exceed requested
-capacity. Production streaming does not preallocate from declared entry lengths.
-
-Input is generated lazily, retaining at most one encoded entry plus the current
-fragment. Receive/build timing includes generation and checksum validation.
-Heap peaks are baseline-subtracted jemalloc allocated-byte samples at 1 ms
-intervals, with samples at phase boundaries—not RSS or exact allocation-event
-peaks. These single-run diagnostics exclude HTTP transport and DFS costs and are
-not production performance guarantees.
-
-Encoded input excludes the trailing CRC32. Multipliers divide each phase's peak
-heap by the unrounded encoded input size. Final txn chunk size is the serialized
-output length, including file metadata and encryption overhead where enabled,
-not its allocation capacity; buffered and streaming output lengths and CRC32
-fingerprints must match. Each run must release its memory reservation.
-
-The 128 MiB workloads contain exactly 134,217,728 encoded bytes. Their final
-values are shortened to 109 bytes (488,065-entry workload) and 519,424 bytes
-(256-entry workload), respectively; all other values have the nominal size.
-
-At the measured revision, run the benchmark without concurrent tests:
-
-```sh
-cargo test -p cloud_worker --features tikv/jemalloc --lib \
-  measure_txn_chunk_streaming -- --ignored --nocapture --test-threads=1
-```
-
-| Entries × nominal value size | Encoded input MiB | Final txn chunk MiB | Fragment KiB | Encrypted | Receive/build peak MiB | Receive/build multiplier | Finalization peak MiB | Finalization multiplier | Receive/build MiB/s | Finalization ms |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 100k × 256 B | 26.23 | 26.77 | 4 | no | 62.28 → 48.79 | 2.37× → 1.86× | 63.74 → 63.22 | 2.43× → 2.41× | 42.65 → 40.82 | 105.55 → 107.37 |
-| 100k × 256 B | 26.23 | 26.77 | 4 | yes | 62.06 → 49.04 | 2.37× → 1.87× | 63.48 → 63.47 | 2.42× → 2.42× | 44.17 → 38.83 | 216.45 → 219.16 |
-| 100k × 256 B | 26.23 | 26.77 | 64 | no | 62.10 → 49.17 | 2.37× → 1.87× | 63.52 → 63.47 | 2.42× → 2.42× | 44.53 → 42.58 | 105.96 → 106.36 |
-| 100k × 256 B | 26.23 | 26.77 | 64 | yes | 62.11 → 49.17 | 2.37× → 1.87× | 63.53 → 63.47 | 2.42× → 2.42× | 44.81 → 39.89 | 220.11 → 226.43 |
-| 64 × 512 KiB | 32.00 | 32.00 | 4 | no | 160.50 → 121.15 | 5.02× → 3.79× | 120.50 → 120.53 | 3.77× → 3.77× | 71.23 → 70.70 | 21.13 → 21.12 |
-| 64 × 512 KiB | 32.00 | 32.00 | 4 | yes | 160.52 → 121.15 | 5.02× → 3.79× | 120.53 → 120.53 | 3.77× → 3.77× | 71.15 → 71.47 | 162.21 → 157.83 |
-| 64 × 512 KiB | 32.00 | 32.00 | 64 | no | 160.52 → 121.21 | 5.02× → 3.79× | 120.52 → 120.53 | 3.77× → 3.77× | 70.53 → 74.84 | 21.99 → 20.77 |
-| 64 × 512 KiB | 32.00 | 32.00 | 64 | yes | 160.53 → 121.21 | 5.02× → 3.79× | 120.53 → 120.53 | 3.77× → 3.77× | 72.52 → 72.92 | 157.71 → 157.59 |
-| 488,065 × 256 B | 128.00 | 130.55 | 64 | no | 356.17 → 196.15 | 2.78× → 1.53× | 302.88 → 302.78 | 2.37× → 2.37× | 42.76 → 42.66 | 564.60 → 568.61 |
-| 488,065 × 256 B | 128.00 | 130.55 | 64 | yes | 356.09 → 196.14 | 2.78× → 1.53× | 302.83 → 302.73 | 2.37× → 2.37× | 43.62 → 42.97 | 1079.75 → 1106.19 |
-| 256 × 512 KiB | 128.00 | 128.01 | 64 | no | 400.47 → 241.80 | 3.13× → 1.89× | 320.51 → 320.52 | 2.50× → 2.50× | 75.47 → 79.76 | 85.10 → 86.26 |
-| 256 × 512 KiB | 128.00 | 128.01 | 64 | yes | 400.50 → 241.81 | 3.13× → 1.89× | 320.52 → 320.53 | 2.50× → 2.50× | 75.66 → 79.68 | 641.60 → 629.58 |
