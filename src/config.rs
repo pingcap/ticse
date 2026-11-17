@@ -51,7 +51,7 @@ use tikv_util::{
 use crate::{
     import::Config as ImportConfig,
     server::{
-        CONFIG_ROCKSDB_GAUGE, Config as ServerConfig, gc_worker::GcConfig,
+        CONFIG_ROCKSDB_GAUGE, Config as ServerConfig, config::RpcWorkerTasks, gc_worker::GcConfig,
         lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{Config as StorageConfig, DEFAULT_DATA_DIR},
@@ -3212,6 +3212,16 @@ impl TikvConfig {
         }
 
         self.readpool.adjust_use_unified_pool();
+
+        // RPC streams on the read pool share its CPU budget with reads.
+        let rpc_streams_on_read_pool = self
+            .server
+            .rpc_worker
+            .tasks
+            .intersects(RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND);
+        self.resource_control
+            .max_read_cpu_ratio
+            .get_or_insert(if rpc_streams_on_read_pool { 0.8 } else { 0.6 });
     }
 
     pub fn check_critical_cfg_with(&self, last_cfg: &Self) -> Result<(), String> {
@@ -4801,6 +4811,60 @@ mod tests {
     }
 
     #[test]
+    fn test_resource_control_read_cpu_ratio_default_follows_rpc_stream_tasks() {
+        for (tasks, expected) in [
+            ("", 0.6),
+            ("heavy-codec", 0.6),
+            ("stream-recv", 0.8),
+            ("stream-send", 0.8),
+            ("stream-recv,stream-send", 0.8),
+            ("stream-recv,heavy-codec", 0.8),
+            ("stream-send,heavy-codec", 0.8),
+            ("all", 0.8),
+        ] {
+            let mut cfg: TikvConfig =
+                toml::from_str(&format!("[server.rpc-worker]\ntasks = {tasks:?}\n")).unwrap();
+            assert_eq!(cfg.resource_control.max_read_cpu_ratio, None);
+            cfg.compatible_adjust();
+            cfg.validate().unwrap();
+            assert_eq!(
+                cfg.resource_control.max_read_cpu_ratio,
+                Some(expected),
+                "{tasks}"
+            );
+            assert_eq!(
+                cfg.resource_control.global_cpu_us_per_interval(10),
+                ResourceControlConfig::global_cpu_us_per_interval_for(expected, 10),
+                "{tasks}"
+            );
+
+            let persisted = toml::to_string(&cfg).unwrap();
+            let restored: TikvConfig = toml::from_str(&persisted).unwrap();
+            assert_eq!(restored.resource_control.max_read_cpu_ratio, Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_resource_control_explicit_read_cpu_ratio_overrides_rpc_default() {
+        for tasks in ["", "stream-recv", "stream-send", "all", "heavy-codec"] {
+            for ratio in [0.4, 0.6, 0.8, 0.9] {
+                let mut cfg: TikvConfig = toml::from_str(&format!(
+                    "[server.rpc-worker]\ntasks = {tasks:?}\n\
+                     [resource-control]\nmax-read-cpu-ratio = {ratio}\n"
+                ))
+                .unwrap();
+                cfg.compatible_adjust();
+                cfg.validate().unwrap();
+                assert_eq!(
+                    cfg.resource_control.max_read_cpu_ratio,
+                    Some(ratio),
+                    "tasks={tasks}, ratio={ratio}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_rpc_worker_codec_concurrency_uses_default_and_configured_readpool_workers() {
         let default_workers =
             (SysQuota::cpu_cores_quota() as usize).max(UNIFIED_READPOOL_MIN_CONCURRENCY);
@@ -4853,6 +4917,7 @@ mod tests {
     fn test_rpc_worker_codec_online_updates_persist_and_reject_invalid_values() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.readpool.unified.max_thread_count = 4;
+        cfg.compatible_adjust();
         cfg.validate().unwrap();
         let default_concurrency = (cfg.readpool.unified.max_thread_count / 2).max(1);
         write_config(&cfg.cfg_path, toml::to_string(&cfg).unwrap().as_bytes()).unwrap();
@@ -4898,6 +4963,19 @@ mod tests {
             let persisted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
             assert_eq!(persisted.server.rpc_worker, *expected);
         };
+
+        // Online stream placement changes must not change the startup CPU budget.
+        for tasks in [RpcWorkerTasks::ALL, RpcWorkerTasks::empty()] {
+            controller
+                .update_config("server.rpc-worker.tasks", &String::from(tasks))
+                .unwrap();
+            cfg.server.rpc_worker.tasks = tasks;
+            assert_eq!(
+                controller.get_current().resource_control.max_read_cpu_ratio,
+                Some(0.6)
+            );
+            check_config(&cfg);
+        }
 
         // Update all codec settings together, including increases and decreases.
         for (threshold, concurrency, backlog_limit) in [

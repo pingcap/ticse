@@ -990,6 +990,9 @@ Key behaviors.
   A stream without `tikv-keyspace-id` remains on the gRPC executor. Proxy
   forwarding preserves the header and generated client wire format; its response
   bridge uses the same caller-provided codec strategy as local responses.
+  If `resource-control.max-read-cpu-ratio` is omitted, startup resolves it to 0.8
+  when `stream-recv` or `stream-send` is selected, and 0.6 otherwise. Explicit
+  values take precedence; online task changes do not resize the startup budget.
 - Responses are multiplexed by request id.
 - A batcher may coalesce get requests into batch_get.
 

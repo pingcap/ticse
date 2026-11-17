@@ -1469,6 +1469,9 @@
 # ignore-keyspace-ids = "[]"
 
 ## Maximum CPU ratio for read operations.
+## When omitted, defaults to 0.8 if server.rpc-worker.tasks includes stream-recv
+## or stream-send (including all), and 0.6 otherwise. An explicit value overrides
+## this startup default. Selecting only heavy-codec keeps the 0.6 default.
 ## This is a startup-only setting because it sizes the CPU token bucket and is
 ## also the denominator used by the legacy admission path. Online config rejects
 ## changes to it; change the static configuration and restart the process.
