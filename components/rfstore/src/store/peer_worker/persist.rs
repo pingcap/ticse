@@ -18,6 +18,7 @@ use kvengine::ShardMeta;
 use raft_proto::eraftpb::{Entry, EntryType};
 use raftstore::store::local_metrics::TimeTracker;
 use rfengine::{WriteBatch, raft_state_key};
+use tikv_util::time::Instant;
 
 use crate::store::{
     PersistReady, ProposalContext, RaftState, recovery_dependency::DependencyRelease,
@@ -90,6 +91,9 @@ impl BarrierReason {
 pub struct PersistBatch {
     raft_wb: WriteBatch,
     readies: Vec<PersistReady>,
+    // Observation only; never read by mutation or persistence policy.
+    observe_delivery: bool,
+    first_write_at: Option<Instant>,
     raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     remove_dependents: Vec<DependencyRelease>,
     maintenance_entries: Vec<(u64, u64)>,
@@ -104,12 +108,32 @@ pub(super) struct PersistBatchParts {
     pub(super) remove_dependents: Vec<DependencyRelease>,
     pub(super) maintenance_entries: Vec<(u64, u64)>,
     pub(super) barrier: Option<BarrierReason>,
+    /// Observation only: when this envelope first received work.
+    ///
+    /// Set from the first reachable mutation entry point. A caller that only
+    /// mutates the batch through `unclassified_writes` is timestamped when the
+    /// reference is taken, which is the closest hook available.
+    pub(super) first_write_at: Option<Instant>,
 }
 
 impl PersistBatch {
     /// Starts a new, empty persistence envelope.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts an envelope whose delivery stages are tracked on the fair path.
+    pub fn with_delivery_timing(observe_delivery: bool) -> Self {
+        Self {
+            observe_delivery,
+            ..Self::new()
+        }
+    }
+
+    fn mark_queued(&mut self) {
+        if self.observe_delivery {
+            self.first_write_at.get_or_insert_with(Instant::now);
+        }
     }
 
     /// Borrows arbitrary writes while conservatively retaining submission
@@ -119,6 +143,7 @@ impl PersistBatch {
     /// before or after this borrow cannot authorize the caller's metadata
     /// writes.
     pub fn unclassified_writes(&mut self) -> &mut WriteBatch {
+        self.mark_queued();
         self.require_barrier(BarrierReason::UnclassifiedWrite);
         &mut self.raft_wb
     }
@@ -154,6 +179,7 @@ impl PersistBatch {
         keyspace_id: u32,
         entry: &Entry,
     ) -> i64 {
+        self.mark_queued();
         if let Some(reason) = BarrierReason::for_entry(entry) {
             self.require_barrier(reason);
         } else if ProposalContext::is_independent_switch(&entry.context) {
@@ -207,6 +233,7 @@ impl PersistBatch {
     /// another peer or a shared object. Snapshot and lifecycle callers
     /// retain their veto.
     pub fn write_raft_state(&mut self, peer_id: u64, meta: &ShardMeta, raft_state: &RaftState) {
+        self.mark_queued();
         self.raft_wb.set_state(
             peer_id,
             meta.id,
@@ -222,12 +249,14 @@ impl PersistBatch {
     /// than an empty-log permission check. Messages must belong to that peer;
     /// arbitrary post-persist actions use their own conservative entry points.
     pub fn record_ready(&mut self, ready: PersistReady, trackers: Vec<TimeTracker>) {
+        self.mark_queued();
         // Keep this exhaustive so a new continuation field requires a policy
         // choice here, rather than inheriting the current permission silently.
         let PersistReady {
             region_id,
             peer_id,
             keyspace_id: _,
+            io_metrics_role: _,
             ready_number: _,
             _commit_idx: _,
             raft_messages,
@@ -255,6 +284,8 @@ impl PersistBatch {
             remove_dependents,
             maintenance_entries,
             barrier,
+            observe_delivery: _,
+            first_write_at,
         } = self;
         PersistBatchParts {
             raft_wb,
@@ -263,6 +294,7 @@ impl PersistBatch {
             remove_dependents,
             maintenance_entries,
             barrier,
+            first_write_at,
         }
     }
 }
@@ -428,6 +460,7 @@ mod tests {
                     ready_number: 1,
                     _commit_idx: 0,
                     raft_messages: vec![message],
+                    io_metrics_role: None,
                 },
                 vec![],
             );

@@ -4180,6 +4180,16 @@ def TenantStoreLimiter() -> RowPanel:
             labels + ["event"],
         )
 
+    wal_available = expr_operator(
+        expr_max(
+            prefix + "state",
+            label_selectors=instance + ['field="wal_source_available"'],
+            skip_default_instance=True,
+        ),
+        "==",
+        "1",
+    )
+
     layout.row(
         [
             panel(
@@ -4188,11 +4198,15 @@ def TenantStoreLimiter() -> RowPanel:
                 + "Managed is 1 when the managed ledger owns accounting. Observe uses "
                 "the legacy ledger. Transition indicates a handoff. Emergency means "
                 "currently unsafe pressure, while global fallback includes the recovery hold. "
+                "Raft IO binding indicates the applied cap is limiting the Store budget. "
                 "The active pressure reason is shown at 1.",
                 UNITS.SHORT,
                 [
                     target(
-                        state("managed|transition|global_fallback|emergency_active")
+                        state(
+                            "managed|transition|global_fallback|emergency_active|"
+                            "raft_io_rate_control_enabled|raft_io_rate_binding"
+                        )
                     ),
                     target(
                         expr_operator(
@@ -4212,11 +4226,18 @@ def TenantStoreLimiter() -> RowPanel:
             panel(
                 "Store Admission Budget",
                 policy_note
-                + "The effective budget (total) uses memory feedback and growth protection. "
-                "Estimated bypass demand and the remaining "
+                + "The Raft IO candidate cap can appear with Raft IO rate control off. "
+                "The effective budget (total) combines the memory-derived budget and "
+                "any applied Raft IO cap. Estimated bypass demand and the remaining "
                 "limited rate share a finite budget. Unbounded rates are omitted.",
                 UNITS.BYTES_SEC_IEC,
                 [
+                    budget_rate(
+                        "candidate_rate_bytes_per_sec",
+                        "Raft IO candidate cap",
+                        family="raft_io_shadow_state",
+                    ),
+                    budget_rate("raft_io_rate_limit_bytes", "Raft IO applied cap"),
                     budget_rate(
                         "source_rate_bytes", "Original StoreLimiter memory cap"
                     ),
@@ -4393,6 +4414,69 @@ def TenantStoreLimiter() -> RowPanel:
                 "cancellations, and writes with unknown completion.",
                 UNITS.OPS_PER_SEC,
                 [target(rate("events_total", instance, ["instance", "event"]))],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Raft IO Batch Latency",
+                "Requires the Raft IO batch observer. Shows local physical batch "
+                "P95, learned pressure and recovery thresholds, and age of the current "
+                "unfinished batch. Closed-window P95 updates on valid enforce windows. "
+                "A nonzero baseline marks readiness.",
+                UNITS.SECONDS,
+                [
+                    target(
+                        state(
+                            "window_p95_seconds|inflight_age_seconds|"
+                            "baseline_seconds|high_seconds|low_seconds",
+                            family="raft_io_shadow_state",
+                        )
+                    )
+                ],
+            ),
+            panel(
+                "Raft IO Feedback Decisions",
+                "Candidate cuts, probes, rollbacks, releases, and key blockers. "
+                "Candidate decisions can occur with Raft IO rate control off. "
+                "Missing window indicates an invalid or missed evaluation window. "
+                "Read baseline readiness in Raft IO Batch Latency and the applied "
+                "cap in Store Admission Budget.",
+                UNITS.OPS_PER_SEC,
+                [
+                    target(
+                        rate(
+                            "raft_io_shadow_decisions_total",
+                            instance
+                            + [
+                                'decision=~"would_cut|would_probe|would_rollback|'
+                                "would_release|wal_learning_blocked|wal_recovery_blocked|"
+                                "memory_protection|missing_window|baseline_unqualified|"
+                                'insufficient_samples|awaiting_grant_history|at_floor|safety_binding"'
+                            ],
+                            ["instance", "decision"],
+                        )
+                    )
+                ],
+            ),
+            panel(
+                "WAL Reuse Headroom",
+                policy_note
+                + "Reusable slots and effective ring length from the local WAL source. "
+                "At least three reusable slots for five seconds satisfies the WAL "
+                "eligibility check for a higher-budget probe.",
+                UNITS.SHORT,
+                [
+                    target(
+                        expr_operator(
+                            state("wal_reuse_headroom|wal_ring_len"),
+                            "and on(instance)",
+                            wal_available,
+                        ),
+                        legend_format="{{instance}} / {{field}}",
+                    )
+                ],
             ),
         ]
     )

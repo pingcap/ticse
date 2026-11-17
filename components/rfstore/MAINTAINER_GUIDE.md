@@ -334,6 +334,13 @@ IO batching.
   barriers. Predecessors may co-batch with a barrier; successors cannot pass it.
 - Pending lookahead counts expanded units, not just channel envelopes. Stop
   draining an envelope snapshot when the pending threshold has been reached.
+- IO fairness automatically enables physical batch observation and detailed
+  unit metrics for at most 128 active tenants across both roles. Pending and
+  in-flight units pin their enqueue-time label; overflow stays under `other`.
+  Reclaim unpinned tenants and all their series after five idle minutes, with
+  a 30-second sweep even when the worker is idle. Capture the Ready role and
+  preserve the same submitted/selected/persisted cohort; exclude barriers.
+  Metric reclamation must never alter scheduling or feedback attribution.
 - See the [Raft IO fairness contract](../../doc/features/raft-io-keyspace-fairness.md)
   for scheduling guarantees and metrics.
 

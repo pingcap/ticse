@@ -504,6 +504,17 @@
 ## Online positive credit window, between 1ms and 1s. A legal request
 ## larger than this window uses one full byte debt, not an extra token bucket.
 # tenant-aware-burst-window = "10ms"
+## Online Raft IO rate feedback in tenant-aware enforce mode. It uses the
+## existing byte bucket and the Store's physical batch observations.
+## Requires raftstore.io-worker-keyspace-fairness at startup, which also
+## enables batch observation. Disabling feedback removes the Raft IO cap
+## and keeps batch observation active.
+# tenant-aware-raft-io-rate-control-enabled = false
+
+## Online minimum fraction of the grant rate at the first Raft IO cut, from
+## 0.10 to 1.0 inclusive. Store minimum and bypass demand can raise this floor.
+# tenant-aware-raft-io-min-anchor-rate-ratio = 0.70
+
 ## When the number of immutable memtables of kvdb reaches the threshold, the flow controller begins to work
 # memtables-threshold = 5
 
