@@ -484,7 +484,7 @@ fn reserve_build_memory(
 mod tests {
     use std::{convert::TryInto, ops::Deref, sync::Arc};
 
-    use bytes::{Buf, BufMut};
+    use bytes::BufMut;
     use cloud_encryption::EncryptionState;
     use futures::{FutureExt, StreamExt, executor::block_on};
     use http::Method;
@@ -496,12 +496,128 @@ mod tests {
             sstable::BlockCache,
         },
     };
+    use tikv_util::memory::MemoryLimiter;
 
-    use super::upload_tests::create_txn_chunk;
+    use super::{UploadMemoryReservation, reserve_build_memory, reserve_receive_storage};
     use crate::{
         txn_chunk::{CreateTxnChunkResp, KeyspaceInfo, TARGET_BLOCK_SIZE_DEF},
         worker_limiter::{WorkerLimiter, WorkerType},
     };
+
+    /// Supply an unlimited reservation for tests concerned only with file
+    /// validation.
+    async fn create_txn_chunk(
+        chunk_id: u64,
+        dfs: Arc<dyn Dfs>,
+        parts: http::request::Parts,
+        body: bytes::Bytes,
+        keyspace_info: &KeyspaceInfo,
+        target_block_size: usize,
+        api_version: u32,
+    ) -> hyper::Result<http::Response<hyper::Body>> {
+        let limiter = MemoryLimiter::new(u64::MAX, None);
+        let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+        let response = super::create_txn_chunk(
+            chunk_id,
+            dfs,
+            parts,
+            body.to_vec(),
+            keyspace_info,
+            target_block_size,
+            api_version,
+            4.0,
+            &mut memory,
+        )
+        .await;
+        drop(memory);
+        assert_eq!(limiter.used(), 0);
+        response
+    }
+
+    fn encode_entry(data: &mut Vec<u8>, key: &[u8], value: &[u8], version: u32) {
+        data.put_u16_le(key.len() as u16);
+        data.extend_from_slice(key);
+        data.push(super::OP_PUT);
+        if version == super::TXN_CHUNK_API_V2 {
+            data.push(0);
+        }
+        data.put_u32_le(value.len() as u32);
+        data.extend_from_slice(value);
+    }
+
+    fn request_data(version: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        encode_entry(&mut data, b"key00001", &[42; 100], version);
+        data.put_u32_le(crc32fast::hash(&data));
+        data
+    }
+
+    async fn create_buffered_txn_chunk(
+        dfs: Arc<dyn Dfs>,
+        body: Vec<u8>,
+        version: u32,
+        factor: f64,
+        memory: &mut UploadMemoryReservation,
+    ) -> http::Response<hyper::Body> {
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .body(())
+            .unwrap();
+        super::create_txn_chunk(
+            155,
+            dfs,
+            req.into_parts().0,
+            body,
+            &KeyspaceInfo {
+                encryption_key: None,
+            },
+            TARGET_BLOCK_SIZE_DEF,
+            version,
+            factor,
+            memory,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Exercise receive and build together without PD or a running worker.
+    async fn upload_txn_chunk(
+        dfs: Arc<dyn Dfs>,
+        body: hyper::Body,
+        version: u32,
+        factor: f64,
+        memory: &mut UploadMemoryReservation,
+    ) -> http::Response<hyper::Body> {
+        let body = match super::receive_body(body, memory).await {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        create_buffered_txn_chunk(dfs, body, version, factor, memory).await
+    }
+
+    async fn assert_error(
+        dfs: &dyn Dfs,
+        response: http::Response<hyper::Body>,
+        status: http::StatusCode,
+        reason: &str,
+    ) {
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+            reason
+        );
+        assert!(
+            !dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk))
+                .await
+                .unwrap()
+        );
+    }
+
+    fn assert_quota_recovered(memory: UploadMemoryReservation, limiter: &MemoryLimiter) {
+        drop(memory);
+        assert_eq!(limiter.used(), 0);
+        drop(limiter.acquire(limiter.capacity()).unwrap());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn test_txn_chunk_permit_deadline_covers_keyspace_and_global_waits() {
@@ -571,7 +687,7 @@ mod tests {
         }
     }
 
-    pub(super) fn txn_chunk_format_version(chunk_data: &[u8]) -> u16 {
+    fn txn_chunk_format_version(chunk_data: &[u8]) -> u16 {
         // Footer layout:
         // u32 index_offset, u32 hash_index_offset, u32 properties_offset, u8 reserved,
         // u8 checksum_type, u16 format_version, u32 magic.
@@ -757,166 +873,469 @@ mod tests {
 
     #[test]
     fn test_create_txn_chunk() {
-        let mut req_body = vec![];
-        let buf = &mut req_body;
-        for i in 0..100 {
-            let key = format!("key{:03}", i);
-            let val = format!("val{:03}", i);
-            buf.put_u16_le(key.len() as u16);
-            buf.extend_from_slice(key.as_bytes());
-            buf.put_u8(1);
-            buf.put_u32_le(val.len() as u32);
-            buf.extend_from_slice(val.as_bytes());
-        }
-        let check_sum = crc32fast::hash(buf);
-        buf.put_u32_le(check_sum);
-        let chunk_id = 155;
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let req = http::Request::builder()
-            .method(Method::POST)
-            .body(hyper::Body::from(req_body))
-            .unwrap();
-        let keyspace_info = KeyspaceInfo {
-            encryption_key: None,
-        };
-        let (parts, body) = req.into_parts();
-        let body = block_on(hyper::body::to_bytes(body)).unwrap();
-        let mut res = dfs
-            .get_runtime()
-            .block_on(create_txn_chunk(
-                chunk_id,
-                dfs.clone(),
-                parts,
-                body,
-                &keyspace_info,
-                TARGET_BLOCK_SIZE_DEF,
-                super::TXN_CHUNK_API_V1,
-            ))
-            .unwrap();
-        assert!(res.status().is_success());
-        let body = dfs
-            .get_runtime()
-            .block_on(res.body_mut().next())
-            .unwrap()
-            .unwrap();
-        let resp: CreateTxnChunkResp = serde_json::from_slice(body.chunk()).unwrap();
-        assert_eq!(resp.chunk_id, 155);
-        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-        let chunk_data = dfs
-            .get_runtime()
-            .block_on(dfs.read_file(chunk_id, opts))
-            .unwrap();
-        assert!(!chunk_data.is_empty());
-        assert_eq!(
-            txn_chunk_format_version(&chunk_data),
-            kvengine::table::TXN_FILE_FORMAT_V1
-        );
-        let txn_chunk = TxnChunk::new(
-            Arc::new(InMemFile::new(155, chunk_data)),
-            BlockCache::None,
-            EncryptionState::Disabled,
-        )
-        .unwrap();
-        let user_meta = UserMeta::new(1, 2).to_array().to_vec();
-        let lower_bound = InnerKey::from_inner_buf(b"");
-        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
-        let txn_ctx = TxnCtx::new(user_meta.into(), vec![].into(), 2, lower_bound, upper_bound);
-        let txn_file = TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
-        let mut iter = TxnFileIterator::new(txn_file, false);
-        iter.rewind();
-        let mut i = 0;
-        while iter.valid() {
-            assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
-            assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
-            assert_eq!(iter.get_op(), 1);
-            iter.next();
-            i += 1;
-        }
-        assert_eq!(i, 100);
+        dfs.get_runtime().block_on(async {
+            for version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
+                for encrypted in [false, true] {
+                    let encryption_key = encrypted.then(|| {
+                        cloud_encryption::MasterKey::new(&[42; 32]).generate_encryption_key()
+                    });
+                    let mut req_body = vec![];
+                    for i in 0..100 {
+                        encode_entry(
+                            &mut req_body,
+                            format!("key{i:03}").as_bytes(),
+                            format!("val{i:03}").as_bytes(),
+                            version,
+                        );
+                    }
+                    req_body.put_u32_le(crc32fast::hash(&req_body));
+                    let chunk_id = 155;
+                    // A byte per transport fragment splits every field and checksum.
+                    let body = hyper::Body::wrap_stream(futures::stream::iter(
+                        req_body
+                            .into_iter()
+                            .map(|byte| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![byte]))),
+                    ));
+                    assert_eq!(hyper::body::HttpBody::size_hint(&body).exact(), None);
+                    let req = http::Request::builder()
+                        .method(Method::POST)
+                        .body(body)
+                        .unwrap();
+                    let keyspace_info = KeyspaceInfo {
+                        encryption_key: encryption_key.clone(),
+                    };
+                    let (parts, body) = req.into_parts();
+                    let limiter = MemoryLimiter::new(65536, None);
+                    let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                    let body = super::receive_body(body, &mut memory).await.unwrap();
+                    let res = super::create_txn_chunk(
+                        chunk_id,
+                        dfs.clone(),
+                        parts,
+                        body,
+                        &keyspace_info,
+                        TARGET_BLOCK_SIZE_DEF,
+                        version,
+                        4.0,
+                        &mut memory,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(res.status().is_success());
+                    let body = hyper::body::to_bytes(res.into_body()).await.unwrap();
+                    let resp: CreateTxnChunkResp = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(resp.chunk_id, 155);
+                    let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+                    let chunk_data = dfs.read_file(chunk_id, opts).await.unwrap();
+                    assert!(!chunk_data.is_empty());
+                    assert!(limiter.used() >= chunk_data.len() as u64);
+                    assert_quota_recovered(memory, &limiter);
+                    assert_eq!(
+                        txn_chunk_format_version(&chunk_data),
+                        super::api_version_to_txn_file_format_version(version)
+                    );
+                    let txn_chunk = TxnChunk::new(
+                        Arc::new(InMemFile::new(155, chunk_data)),
+                        BlockCache::None,
+                        encryption_key.map_or(EncryptionState::Disabled, EncryptionState::Ready),
+                    )
+                    .unwrap();
+                    let user_meta = UserMeta::new(1, 2).to_array().to_vec();
+                    let lower_bound = InnerKey::from_inner_buf(b"");
+                    let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+                    let txn_ctx =
+                        TxnCtx::new(user_meta.into(), vec![].into(), 2, lower_bound, upper_bound);
+                    let txn_file =
+                        TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
+                    let mut iter = TxnFileIterator::new(txn_file, false);
+                    iter.rewind();
+                    let mut i = 0;
+                    while iter.valid() {
+                        assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
+                        assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
+                        assert_eq!(iter.get_op(), super::OP_PUT);
+                        iter.next();
+                        i += 1;
+                    }
+                    assert_eq!(i, 100);
+                }
+            }
+        });
     }
 
     #[test]
-    fn test_create_txn_chunk_v1() {
-        let mut req_body = vec![];
-        let buf = &mut req_body;
-        for i in 0..100 {
-            let key = format!("key{:03}", i);
-            let val = format!("val{:03}", i);
-            buf.put_u16_le(key.len() as u16);
-            buf.extend_from_slice(key.as_bytes());
-            buf.put_u8(1);
-            // pessimistic_action
-            buf.put_u8(0);
-            buf.put_u32_le(val.len() as u32);
-            buf.extend_from_slice(val.as_bytes());
-        }
-        let check_sum = crc32fast::hash(buf);
-        buf.put_u32_le(check_sum);
-        let chunk_id = 155;
+    fn test_receive_rejection_stops_polling_and_never_publishes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let req = http::Request::builder()
-            .method(Method::POST)
-            .body(hyper::Body::from(req_body))
-            .unwrap();
-        let keyspace_info = KeyspaceInfo {
-            encryption_key: None,
-        };
-        let (parts, body) = req.into_parts();
-        let body = block_on(hyper::body::to_bytes(body)).unwrap();
-        let mut res = dfs
-            .get_runtime()
-            .block_on(create_txn_chunk(
-                chunk_id,
-                dfs.clone(),
-                parts,
-                body,
-                &keyspace_info,
-                TARGET_BLOCK_SIZE_DEF,
-                super::TXN_CHUNK_API_V2,
-            ))
-            .unwrap();
-        assert!(res.status().is_success());
-        let body = dfs
-            .get_runtime()
-            .block_on(res.body_mut().next())
-            .unwrap()
-            .unwrap();
-        let resp: CreateTxnChunkResp = serde_json::from_slice(body.chunk()).unwrap();
-        assert_eq!(resp.chunk_id, 155);
-        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-        let chunk_data = dfs
-            .get_runtime()
-            .block_on(dfs.read_file(chunk_id, opts))
-            .unwrap();
-        assert!(!chunk_data.is_empty());
-        assert_eq!(
-            txn_chunk_format_version(&chunk_data),
-            kvengine::table::TXN_FILE_FORMAT_V2
+        dfs.get_runtime().block_on(async {
+            for (budget, expected_polls) in [(100, 1), (300, 3)] {
+                let polls = Arc::new(AtomicUsize::new(0));
+                let count = polls.clone();
+                let data = bytes::Bytes::from(request_data(1));
+                let body = hyper::Body::wrap_stream(futures::stream::repeat_with(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(data.clone())
+                }));
+                let limiter = MemoryLimiter::new(budget, None);
+                let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                let response = upload_txn_chunk(dfs.clone(), body, 1, 4.0, &mut memory).await;
+                assert_error(
+                    dfs.as_ref(),
+                    response,
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "memory_receive",
+                )
+                .await;
+                assert_eq!(polls.load(Ordering::SeqCst), expected_polls);
+                assert_quota_recovered(memory, &limiter);
+            }
+        });
+    }
+
+    #[test]
+    fn test_body_error_after_complete_payload_never_publishes() {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        dfs.get_runtime().block_on(async {
+            let body = hyper::Body::wrap_stream(futures::stream::iter([
+                Ok(bytes::Bytes::from(request_data(1))),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated body",
+                )),
+            ]));
+            let limiter = MemoryLimiter::new(1024, None);
+            let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+            let response = upload_txn_chunk(dfs.clone(), body, 1, 4.0, &mut memory).await;
+            assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+            assert!(
+                !dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk))
+                    .await
+                    .unwrap()
+            );
+            assert!(limiter.used() > 0);
+            assert_quota_recovered(memory, &limiter);
+        });
+    }
+
+    #[tokio::test]
+    async fn test_receive_waits_for_eof_without_builder_reservation() {
+        let data = request_data(1);
+        let limiter = MemoryLimiter::new(data.len() as u64, None);
+        let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+        let body = hyper::Body::wrap_stream(
+            futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(data.clone()))])
+                .chain(futures::stream::pending()),
         );
-        let txn_chunk = TxnChunk::new(
-            Arc::new(InMemFile::new(155, chunk_data)),
-            BlockCache::None,
-            EncryptionState::Disabled,
-        )
-        .unwrap();
-        let user_meta = UserMeta::new(1, 2).to_array().to_vec();
-        let lower_bound = InnerKey::from_inner_buf(b"");
-        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
-        let txn_ctx = TxnCtx::new(user_meta.into(), vec![].into(), 2, lower_bound, upper_bound);
-        let txn_file = TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
-        let mut iter = TxnFileIterator::new(txn_file, false);
-        iter.rewind();
-        let mut i = 0;
-        while iter.valid() {
-            assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
-            assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
-            assert_eq!(iter.get_op(), 1);
-            iter.next();
-            i += 1;
+        {
+            let receive = super::receive_body(body, &mut memory);
+            tokio::pin!(receive);
+            assert!(futures::poll!(&mut receive).is_pending());
+            assert_eq!(limiter.used(), data.len() as u64);
         }
-        assert_eq!(i, 100);
+        let body = hyper::Body::wrap_stream(futures::stream::iter(
+            data.clone()
+                .into_iter()
+                .map(|byte| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![byte]))),
+        ));
+        let buffer = super::receive_body(body, &mut memory).await.unwrap();
+        assert_eq!(buffer, data);
+        assert_eq!(limiter.used(), data.len() as u64);
+        drop(buffer);
+        assert_quota_recovered(memory, &limiter);
+    }
+
+    #[test]
+    fn test_receive_capacity_is_admitted_before_allocation() {
+        for fragment_len in [1, 2] {
+            for admitted in [false, true] {
+                let mut buffer = vec![0; 32];
+                buffer.truncate(31);
+                let charge = 32.max(buffer.len() + fragment_len);
+                let limiter = MemoryLimiter::new((charge - usize::from(!admitted)) as u64, None);
+                let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                let result = reserve_receive_storage(&mut buffer, fragment_len, &mut memory);
+                if admitted {
+                    result.unwrap();
+                    assert_eq!(limiter.used(), charge as u64);
+                    assert!(buffer.capacity() >= charge);
+                    assert_eq!(buffer.len(), 31);
+                    buffer.clear();
+                    reserve_receive_storage(&mut buffer, 1, &mut memory).unwrap();
+                    assert_eq!(limiter.used(), charge as u64);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().status(),
+                        http::StatusCode::SERVICE_UNAVAILABLE
+                    );
+                    assert_eq!(buffer.capacity(), 32);
+                    assert_eq!(buffer.len(), 31);
+                    assert_eq!(limiter.used(), 0);
+                }
+                drop(buffer);
+                assert_quota_recovered(memory, &limiter);
+            }
+        }
+    }
+
+    #[test]
+    fn test_memory_estimate_overflows_reject_without_allocation() {
+        let limiter = MemoryLimiter::new(u64::MAX, None);
+        for fragment_len in [usize::MAX, usize::MAX - 8, usize::MAX / 2] {
+            let mut buffer = vec![0; 8];
+            let capacity = buffer.capacity();
+            let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+            let response =
+                reserve_receive_storage(&mut buffer, fragment_len, &mut memory).unwrap_err();
+            assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                block_on(hyper::body::to_bytes(response.into_body())).unwrap(),
+                "memory_receive"
+            );
+            assert_eq!(buffer.len(), 8);
+            assert_eq!(buffer.capacity(), capacity);
+            assert_quota_recovered(memory, &limiter);
+        }
+        for (body_len, capacity, factor) in [
+            (1, 8, f64::MAX),
+            (1, 8, usize::MAX as f64),
+            (1, usize::MAX, 1.0),
+        ] {
+            let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+            let response =
+                reserve_build_memory(body_len, capacity, factor, &mut memory).unwrap_err();
+            assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                block_on(hyper::body::to_bytes(response.into_body())).unwrap(),
+                "memory_build"
+            );
+            assert_quota_recovered(memory, &limiter);
+        }
+    }
+
+    #[test]
+    fn test_build_memory_estimate_rounds_up_before_admission() {
+        for (factor, charge) in [(1.0, 13), (2.5, 21), (4.0, 28)] {
+            for budget in [charge - 1, charge] {
+                let limiter = MemoryLimiter::new(budget, None);
+                let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                // ceil(5 body bytes * factor), plus 8 bytes of capacity.
+                let result = reserve_build_memory(5, 8, factor, &mut memory);
+                if budget < charge {
+                    assert_eq!(
+                        result.unwrap_err().status(),
+                        http::StatusCode::SERVICE_UNAVAILABLE
+                    );
+                    assert_eq!(limiter.used(), 0);
+                } else {
+                    result.unwrap();
+                    assert_eq!(limiter.used(), charge);
+                }
+                assert_quota_recovered(memory, &limiter);
+            }
+        }
+    }
+
+    #[test]
+    fn test_builder_memory_factor_controls_upload_admission() {
+        for version in [1, 2] {
+            for (factor, admitted) in [(2.5, true), (4.0, false)] {
+                let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+                dfs.get_runtime().block_on(async {
+                    let data = request_data(version);
+                    let limiter = MemoryLimiter::new((data.len() * 4) as u64, None);
+                    let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                    let counter = crate::metrics::UPLOAD_REJECTIONS_COUNTER_VEC
+                        .with_label_values(&["txn_chunk", "memory_build"]);
+                    let before = counter.get();
+                    let response =
+                        upload_txn_chunk(dfs.clone(), data.into(), version, factor, &mut memory)
+                            .await;
+                    if admitted {
+                        assert_eq!(response.status(), http::StatusCode::OK);
+                        assert!(
+                            dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk))
+                                .await
+                                .unwrap()
+                        );
+                    } else {
+                        assert_error(
+                            dfs.as_ref(),
+                            response,
+                            http::StatusCode::SERVICE_UNAVAILABLE,
+                            "memory_build",
+                        )
+                        .await;
+                        assert!(counter.get() > before);
+                    }
+                    assert_quota_recovered(memory, &limiter);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn test_finish_releases_receive_high_water_and_retains_output_charge() {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        dfs.get_runtime().block_on(async {
+            for empty in [false, true] {
+                let limiter = MemoryLimiter::new(65536, None);
+                let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                let data = if empty { vec![0; 4] } else { request_data(2) };
+                let body = super::receive_body(hyper::Body::from(data), &mut memory)
+                    .await
+                    .unwrap();
+                memory.try_grow_to(32768, "memory_receive").unwrap();
+                // Finalization must work even if concurrent work takes all headroom.
+                let other_charge = limiter.capacity() - limiter.used();
+                let other = limiter.acquire(other_charge).unwrap();
+                let response =
+                    create_buffered_txn_chunk(dfs.clone(), body, 2, 4.0, &mut memory).await;
+                assert_eq!(response.status(), http::StatusCode::OK);
+                let output = dfs
+                    .read_file(155, dfs::Options::default().with_type(FileType::TxnChunk))
+                    .await
+                    .unwrap();
+                assert!(limiter.used() >= other_charge + output.len() as u64);
+                assert!(limiter.used() < other_charge + 32768);
+                drop(memory);
+                assert_eq!(limiter.used(), other_charge);
+                drop(other);
+                assert_eq!(limiter.used(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn test_finish_memory_rejection_never_publishes() {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        dfs.get_runtime().block_on(async {
+            for version in [1, 2] {
+                // The empty request fits build admission but its output is larger.
+                let data = vec![0; 4];
+                let budget = (data.capacity() + data.len() * 4) as u64;
+                let limiter = MemoryLimiter::new(budget, None);
+                let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                memory
+                    .try_grow_to(data.capacity(), "memory_receive")
+                    .unwrap();
+                let response =
+                    create_buffered_txn_chunk(dfs.clone(), data, version, 4.0, &mut memory).await;
+                assert_error(
+                    dfs.as_ref(),
+                    response,
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "memory_finish",
+                )
+                .await;
+                assert_eq!(limiter.used(), 16);
+                assert_quota_recovered(memory, &limiter);
+            }
+        });
+    }
+
+    #[test]
+    fn test_invalid_payloads_never_publish_and_checksum_precedes_admission() {
+        for version in [1, 2] {
+            let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+            dfs.get_runtime().block_on(async {
+                let mut mismatch = request_data(version);
+                *mismatch.last_mut().unwrap() ^= 1;
+                let checksum_budget = (mismatch.len() * 2) as u64;
+                let mut duplicate = Vec::new();
+                encode_entry(&mut duplicate, b"", b"", version);
+                encode_entry(&mut duplicate, b"", b"", version);
+                duplicate.put_u32_le(crc32fast::hash(&duplicate));
+                for (data, reason, budget) in [
+                    (vec![], "body is invalid", 1024),
+                    (vec![0; 3], "body is invalid", 1024),
+                    // Reception fits, but builder admission would fail.
+                    (mismatch, "checksum mismatch", checksum_budget),
+                    (duplicate, "out-of-order transaction keys", 1024),
+                ] {
+                    let limiter = MemoryLimiter::new(budget, None);
+                    let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                    let response =
+                        upload_txn_chunk(dfs.clone(), data.into(), version, 4.0, &mut memory).await;
+                    assert_error(
+                        dfs.as_ref(),
+                        response,
+                        http::StatusCode::BAD_REQUEST,
+                        reason,
+                    )
+                    .await;
+                    assert_quota_recovered(memory, &limiter);
+                }
+                let mut empty_key = Vec::new();
+                encode_entry(&mut empty_key, b"", b"", version);
+                empty_key.put_u32_le(crc32fast::hash(&empty_key));
+                let limiter = MemoryLimiter::new(1024, None);
+                let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+                // Empty keys are valid; only repeated empty keys violate ordering.
+                let response =
+                    upload_txn_chunk(dfs.clone(), empty_key.into(), version, 4.0, &mut memory)
+                        .await;
+                assert_eq!(response.status(), http::StatusCode::OK);
+                assert_quota_recovered(memory, &limiter);
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn test_declared_length_mismatch_releases_quota() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        struct DeclaredBody {
+            data: Option<bytes::Bytes>,
+            len: u64,
+        }
+
+        impl hyper::body::HttpBody for DeclaredBody {
+            type Data = bytes::Bytes;
+            type Error = std::io::Error;
+
+            fn poll_data(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<std::io::Result<Self::Data>>> {
+                Poll::Ready(self.data.take().map(Ok))
+            }
+
+            fn poll_trailers(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<Option<http::HeaderMap>>> {
+                Poll::Ready(Ok(None))
+            }
+
+            fn size_hint(&self) -> hyper::body::SizeHint {
+                hyper::body::SizeHint::with_exact(self.len)
+            }
+        }
+
+        let data = bytes::Bytes::from(request_data(1));
+        for len in [data.len() as u64 - 1, data.len() as u64 + 1, u64::MAX] {
+            let limiter = MemoryLimiter::new(1024, None);
+            let mut memory = UploadMemoryReservation::new(&limiter, "txn_chunk").unwrap();
+            let response = super::receive_body(
+                DeclaredBody {
+                    data: Some(data.clone()),
+                    len,
+                },
+                &mut memory,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+            assert_eq!(
+                hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                "body length mismatch"
+            );
+            assert_quota_recovered(memory, &limiter);
+        }
     }
 }
-
-#[cfg(test)]
-mod upload_tests;

@@ -1611,7 +1611,7 @@ Use targeted tests during iteration:
     and rebuilds its regular `BackupWorker` around those requests. Ordinary
     `tikv_workers` continue serving non-BR worker workloads.
 - Txn chunk:
-  - Unit tests in `txn_chunk.rs` and `txn_chunk/upload_tests.rs`.
+  - Unit tests in `txn_chunk.rs`.
 
 When adding new functionality:
 - Add tests in the subsystem module when possible.
