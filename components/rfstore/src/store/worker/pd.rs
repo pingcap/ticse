@@ -1334,6 +1334,7 @@ impl PdRunner {
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
         cold_store_liveness: Arc<ColdStoreLiveness>,
+        split_validator: SplitValidator,
         scheduler: Scheduler<PdTask>,
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
@@ -1412,7 +1413,7 @@ impl PdRunner {
             health_reporter,
             _health_controller: health_controller,
 
-            split_validator: SplitValidator::new(),
+            split_validator,
 
             ia_kv_size_discount: cfg.ia_kv_size_discount,
         }

@@ -18,6 +18,7 @@ use kvengine::{
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
     MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, ShardRange, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
+    read::TableRef,
     table::{
         DataBound, InnerKey,
         fts::{TrackedFtsIndexMap, new_legacy_tracked_index_meta},
@@ -2238,11 +2239,11 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        let split_key = self
+        let mut split_key = self
             .fsm
             .peer
             .buckets
-            .as_mut()
+            .as_ref()
             .map(|buckets| {
                 let length = buckets.meta.keys.len();
                 if length > 2 {
@@ -2252,14 +2253,38 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             })
             .unwrap_or_default();
-        if !split_key.is_empty() {
+        if split_key.is_empty() {
+            if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
+                if let Some(key) = shard
+                    .get_suggest_split_key(self.ctx.cfg.region_bucket_size.0)
+                    .or_else(|| {
+                        if policy == CheckPolicy::Scan {
+                            // Sample L0 block indexes even below the bucket size.
+                            shard.get_suggest_split_key(0)
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    split_key = Key::from_raw(key.chunk()).into_encoded();
+                }
+                if split_key.is_empty()
+                    && policy == CheckPolicy::Scan
+                    && shard.get_estimated_size() <= 4 * 1024 * 1024
+                {
+                    split_key = self.scan_half_split_key(&shard).unwrap_or_default();
+                }
+            }
+        }
+        if !split_key.is_empty()
+            && util::check_key_in_region_exclusive(&split_key, self.region()).is_ok()
+        {
             info!(
                 "schedule ask split";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
                 "split_key" => log_wrappers::hex_encode(split_key.clone()),
             );
-            // The split key comes from the bucket key, which is the encoded key.
             self.schedule_ask_split(vec![split_key], "half_split", SplitReason::Admin);
         } else {
             warn!(
@@ -2268,6 +2293,48 @@ impl<'a> PeerMsgHandler<'a> {
                 "peer_id" => self.fsm.peer_id(),
             );
         }
+    }
+
+    // Tiny shards may have no SST boundary or block index candidate. Bound the
+    // scan even if their size estimate is stale, and avoid reading blob values.
+    fn scan_half_split_key(&self, shard: &Shard) -> Option<Vec<u8>> {
+        const MAX_SCAN_KEYS: usize = 1024;
+        let snap = shard.try_new_snap_access().ok()?;
+        if !snap.is_cf_sync(kvengine::WRITE_CF)
+            || shard
+                .get_estimated_size()
+                .saturating_add(snap.full_mem_table_kv_size() as u64)
+                > 4 * 1024 * 1024
+        {
+            return None;
+        }
+        // Use physical keys so tombstone skipping cannot bypass the scan limit.
+        let mut iters = Vec::new();
+        snap.iter_tables(kvengine::WRITE_CF, |table| {
+            iters.push(match table {
+                TableRef::Memtable(table) => table.get_cf(kvengine::WRITE_CF).new_iterator(false),
+                TableRef::L0(table) => table
+                    .get_cf(kvengine::WRITE_CF)
+                    .as_ref()
+                    .unwrap()
+                    .new_iterator(false, false),
+                TableRef::SsTable(table) => table.new_iterator(false, false),
+            });
+        });
+        let mut iter = kvengine::table::new_merge_iterator(iters, false);
+        iter.seek(snap.get_inner_start());
+        let mut keys = Vec::new();
+        while iter.valid() && iter.key() < snap.get_inner_end() {
+            if keys.len() == MAX_SCAN_KEYS {
+                return None;
+            }
+            keys.push(ShardRange::to_outer_key(shard, iter.key()));
+            iter.next();
+        }
+        if keys.len() < 2 {
+            return None;
+        }
+        Some(Key::from_raw(&keys[keys.len() / 2]).into_encoded())
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
@@ -2315,13 +2382,6 @@ impl<'a> PeerMsgHandler<'a> {
             if self.ctx.global.importer.get_mode() == SwitchMode::Import {
                 return false;
             }
-            if self.ctx.cfg.region_split_keys < 10 {
-                // For some tests to be effective, we need to split tiny regions.
-                // But tiny region only has mem-table, get_suggest_split_key will return None.
-                // So we handle it specially.
-                self.split_by_iterate(shard);
-                return true;
-            }
             if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
                 // In case the region is under heavy write, we need to update the bucket more
                 // frequently than pd heartbeat.
@@ -2330,6 +2390,22 @@ impl<'a> PeerMsgHandler<'a> {
                 if self.fsm.peer.update_buckets(self.ctx) {
                     self.fsm.peer.heartbeat_pd(self.ctx, false);
                 }
+            }
+            // Keep size and bucket reporting above this check so PD can lift suppression.
+            if self
+                .ctx
+                .global
+                .split_validator
+                .is_disabled(self.region_id())
+            {
+                return false;
+            }
+            if self.ctx.cfg.region_split_keys < 10 {
+                // For some tests to be effective, we need to split tiny regions.
+                // But tiny region only has mem-table, get_suggest_split_key will return None.
+                // So we handle it specially.
+                self.split_by_iterate(shard);
+                return true;
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;

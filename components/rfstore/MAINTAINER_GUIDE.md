@@ -837,6 +837,14 @@ They involve preprocess, apply, store FSM updates, and PD coordination.
 
 Split flow (high level).
 - A split is scheduled by PD or by local key count checks.
+- PD half splits prefer bucket keys, then SST boundaries and, for Scan requests,
+  L0 block indexes below the bucket-size threshold. Scan can fall back to a
+  midpoint scan only for synchronous shards of at most 4 MiB including memtables,
+  aborting after 1024 physical keys, including tombstones.
+  Half splits use the Admin reason and require an encoded key strictly inside
+  the region. Automatic split checks share the PD worker's SplitValidator and
+  skip split calculations after refreshing size statistics and buckets when
+  splitting is disabled; bucket-triggered heartbeats still reach PD.
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
