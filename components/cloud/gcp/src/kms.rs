@@ -12,41 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cloud KMS master key decryption.
+//! Cloud KMS wrapping of CSE master keys.
 //!
-//! Decrypt only, matching the tencentcloud and volcengine crates. The master
-//! key ciphertext is minted out of band and handed to the process in
-//! configuration; at runtime the only KMS operation the storage engine needs is
-//! `Decrypt`, so nothing here generates a key and `cloud_encryption` reports
-//! `UnsupportedVendor` if something asks it to.
-//!
-//! That split buys a narrower grant on GCP than the equivalent AWS deployment
-//! has: the workload identity only needs `roles/cloudkms.cryptoKeyDecrypter`,
-//! while whoever mints the ciphertext holds the encrypter role separately.
-//!
-//! Cloud KMS has no `GenerateDataKeyWithoutPlaintext`, so minting is two steps
-//! out of band - obtain 32 random bytes, then `Encrypt` them - and the wrapped
-//! key does pass through the minting process in plaintext, which the AWS flow
-//! avoids. That is a deliberate, documented tradeoff made when the key is
-//! created, and it does not affect this path.
+//! Cloud KMS encrypts locally generated master keys and decrypts persisted
+//! ciphertext. The engine uses CryptoKey names, so Google selects the primary
+//! version when encrypting and recovers the original version when decrypting.
+//! Nonempty encryption contexts are encoded as sorted-key JSON and
+//! authenticated as additional data. Empty contexts retain the legacy
+//! ciphertext format.
 
-use std::convert::TryInto;
+use std::{collections::BTreeMap, convert::TryInto, time::Duration};
 
 use hyper::{Body, Client, Request, client::HttpConnector};
 use hyper_tls::HttpsConnector;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tame_oauth::gcp::{TokenOrRequest, TokenProvider, TokenProviderWrapper};
 
 use crate::gcs::{to_hyper_request, to_oauth_response};
 
-/// Cloud KMS is a global service with regional endpoints; the key's own
-/// resource name carries its location, so the default needs no region.
 const DEFAULT_KMS_ENDPOINT: &str = "https://cloudkms.googleapis.com";
-
-/// `cloudkms.cryptoKeyDecrypter` is granted on the key, not through a scope,
-/// but the access token still has to carry a scope wide enough to reach the
-/// API. cloud-platform is the only one Cloud KMS accepts.
 const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+const KMS_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, thiserror::Error)]
 pub enum GcpKmsError {
@@ -62,109 +48,186 @@ pub enum GcpKmsError {
     Serde(#[from] serde_json::Error),
     #[error("base64 error: {0}")]
     Base64(#[from] base64::DecodeError),
+    #[error("Cloud KMS request timed out")]
+    Timeout,
+    #[error("Cloud KMS HTTP {status}: {code}")]
+    Service { status: u16, code: String },
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptRequest {
+    plaintext: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_authenticated_data: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DecryptRequest<'a> {
-    /// Base64 of the wrapped key. `MasterKeyConfig::cipher_text` is already
-    /// base64 and Cloud KMS wants base64 in JSON, so it passes straight
-    /// through rather than being decoded and re-encoded.
     ciphertext: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_authenticated_data: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DecryptResponse {
-    plaintext: Option<String>,
+struct EncryptResponse {
+    ciphertext: String,
 }
 
-/// Decrypts a master key with Cloud KMS.
-///
-/// `key_id` is the full CryptoKey resource name,
-/// Rejects a KMS endpoint that is not https.
-fn require_https(endpoint: &str) -> Result<(), GcpKmsError> {
-    let uri: http::Uri = endpoint.parse().map_err(|e| {
-        GcpKmsError::InvalidRequest(format!("invalid kms endpoint {endpoint}: {e}"))
-    })?;
-    match uri.scheme_str() {
-        Some("https") => Ok(()),
-        _ => Err(GcpKmsError::InvalidRequest(format!(
-            "kms endpoint must be https, got {endpoint}"
-        ))),
+#[derive(Deserialize)]
+struct DecryptResponse {
+    plaintext: String,
+}
+
+fn authenticated_data(context: &BTreeMap<String, String>) -> Result<Option<String>, GcpKmsError> {
+    if context.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(base64::encode(serde_json::to_vec(context)?)))
     }
 }
 
-/// `projects/*/locations/*/keyRings/*/cryptoKeys/*`. Unlike AWS there is no
-/// alias indirection - the resource path is the identity - and unlike the
-/// other vendors here there is no separate region argument, because the
-/// location is part of that path.
-///
-/// `endpoint` overrides the API host; empty means the global endpoint. A
-/// regional one (`https://us-east4-cloudkms.googleapis.com`) is the reason this
-/// is configurable at all.
+/// Wraps a 32-byte master key with a Cloud KMS CryptoKey's primary version.
+/// The returned bytes are Google's opaque ciphertext, compatible with legacy
+/// externally generated ciphertext. A nonempty context must also be supplied
+/// when decrypting the key.
+pub async fn encrypt_master_key(
+    plaintext: &[u8],
+    key_id: &str,
+    endpoint: &str,
+    encryption_context: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, GcpKmsError> {
+    if plaintext.len() != 32 {
+        return Err(GcpKmsError::InvalidRequest(
+            "master key must be 32 bytes".to_owned(),
+        ));
+    }
+    let response: EncryptResponse = request(
+        "encrypt",
+        &EncryptRequest {
+            plaintext: base64::encode(plaintext),
+            additional_authenticated_data: authenticated_data(encryption_context)?,
+        },
+        key_id,
+        endpoint,
+    )
+    .await?;
+    let ciphertext = base64::decode(response.ciphertext)?;
+    if ciphertext.is_empty() {
+        return Err(GcpKmsError::InvalidResponse(
+            "empty master key ciphertext".to_owned(),
+        ));
+    }
+    Ok(ciphertext)
+}
+
+/// Unwraps a master key using a full CryptoKey resource name:
+/// `projects/*/locations/*/keyRings/*/cryptoKeys/*`.
+/// Google selects the original key version from the ciphertext. Empty endpoint
+/// selects the global Cloud KMS API; overrides must use HTTPS.
 pub async fn decrypt_master_key(
     cipher_text: &str,
     key_id: &str,
     endpoint: &str,
+    encryption_context: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, GcpKmsError> {
-    validate_key_name(key_id)?;
+    let response: DecryptResponse = request(
+        "decrypt",
+        &DecryptRequest {
+            ciphertext: cipher_text,
+            additional_authenticated_data: authenticated_data(encryption_context)?,
+        },
+        key_id,
+        endpoint,
+    )
+    .await?;
+    let plaintext = base64::decode(response.plaintext)?;
+    if plaintext.len() != 32 {
+        return Err(GcpKmsError::InvalidResponse(
+            "master key must be 32 bytes".to_owned(),
+        ));
+    }
+    Ok(plaintext)
+}
 
+async fn request<T: DeserializeOwned>(
+    operation: &str,
+    payload: &impl Serialize,
+    key_id: &str,
+    endpoint: &str,
+) -> Result<T, GcpKmsError> {
+    validate_key_name(key_id)?;
     let endpoint = if endpoint.is_empty() {
         DEFAULT_KMS_ENDPOINT
     } else {
-        endpoint.trim_end_matches('/')
+        endpoint
     };
-    // Before a token is fetched, not after: HttpsConnector serves plain HTTP
-    // too, so an http:// override would put the bearer token on the wire in
-    // clear text. This covers the KMS API host only - the GCE metadata server
-    // the token itself comes from is http by design.
+    // Validate before fetching credentials or sending plaintext to an override.
     require_https(endpoint)?;
-    let uri = format!("{}/v1/{}:decrypt", endpoint, key_id);
-
+    let uri = format!(
+        "{}/v1/{}:{}",
+        endpoint.trim_end_matches('/'),
+        key_id,
+        operation
+    );
     let client = Client::builder().build(HttpsConnector::new());
-    let auth = access_token(&client).await?;
+    tokio::time::timeout(KMS_REQUEST_TIMEOUT, async {
+        let auth = access_token(&client).await?;
+        send_request(&client, &uri, auth, payload).await
+    })
+    .await
+    .map_err(|_| GcpKmsError::Timeout)?
+}
 
-    let payload = serde_json::to_vec(&DecryptRequest {
-        ciphertext: cipher_text,
-    })?;
-    let req = Request::post(&uri)
+async fn send_request<T: DeserializeOwned>(
+    client: &Client<HttpsConnector<HttpConnector>, Body>,
+    uri: &str,
+    auth: hyper::header::HeaderValue,
+    payload: &impl Serialize,
+) -> Result<T, GcpKmsError> {
+    let req = Request::post(uri)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .header(hyper::header::AUTHORIZATION, auth)
-        .body(Body::from(payload))
+        .body(Body::from(serde_json::to_vec(payload)?))
         .map_err(|e| GcpKmsError::InvalidRequest(e.to_string()))?;
-
     let resp = client.request(req).await?;
     let status = resp.status();
     let body = hyper::body::to_bytes(resp.into_body()).await?;
     if !status.is_success() {
-        // The body carries Google's structured error, which distinguishes the
-        // cases an operator has to tell apart: PERMISSION_DENIED on the key,
-        // the key not existing, and a ciphertext that was wrapped by a
-        // different key. Passing it through verbatim is worth more than any
-        // classification this function could invent.
-        return Err(GcpKmsError::InvalidResponse(format!(
-            "kms http error {}: {}",
-            status,
-            String::from_utf8_lossy(&body)
-        )));
+        // Keep the structured error code without logging an arbitrary body
+        // that might echo plaintext submitted by the encrypt operation.
+        let code = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error")?.get("status")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown Cloud KMS error".to_owned());
+        return Err(GcpKmsError::Service {
+            status: status.as_u16(),
+            code,
+        });
     }
-
-    let resp: DecryptResponse = serde_json::from_slice(&body)?;
-    // Cloud KMS omits `plaintext` rather than returning an empty string when
-    // the wrapped key was empty, so an absent field is a real error and not a
-    // zero-length key.
-    let plaintext = resp
-        .plaintext
-        .ok_or_else(|| GcpKmsError::InvalidResponse("kms response missing plaintext".to_owned()))?;
-    Ok(base64::decode(plaintext)?)
+    Ok(serde_json::from_slice(&body)?)
 }
 
-/// Fails fast on anything that is not a CryptoKey resource name.
-///
-/// Without this an AWS-style `alias/...` key id, or a CryptoKeyVersion path
-/// copied from the console, produces a 404 from a URL the operator never sees.
-/// Symmetric decrypt takes the key, not the version: Cloud KMS picks the
-/// version from the ciphertext itself.
+fn require_https(endpoint: &str) -> Result<(), GcpKmsError> {
+    let url = url::Url::parse(endpoint)
+        .map_err(|e| GcpKmsError::InvalidRequest(format!("invalid kms endpoint: {e}")))?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(GcpKmsError::InvalidRequest(
+            "kms endpoint must be an HTTPS origin without credentials, path, query or fragment"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_key_name(key_id: &str) -> Result<(), GcpKmsError> {
     let parts: Vec<&str> = key_id.split('/').collect();
     let shaped = parts.len() == 8
@@ -172,16 +235,16 @@ fn validate_key_name(key_id: &str) -> Result<(), GcpKmsError> {
         && parts[2] == "locations"
         && parts[4] == "keyRings"
         && parts[6] == "cryptoKeys"
-        && !parts[1].is_empty()
-        && !parts[3].is_empty()
-        && !parts[5].is_empty()
-        && !parts[7].is_empty();
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
     if !shaped {
-        return Err(GcpKmsError::InvalidRequest(format!(
-            "master key id must be a Cloud KMS CryptoKey resource name \
-             (projects/*/locations/*/keyRings/*/cryptoKeys/*), got {:?}",
-            key_id
-        )));
+        return Err(GcpKmsError::InvalidRequest(
+            "master key id must be a Cloud KMS CryptoKey resource name (projects/*/locations/*/keyRings/*/cryptoKeys/*)".to_owned()
+        ));
     }
     Ok(())
 }
@@ -261,6 +324,17 @@ async fn access_token(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        convert::Infallible,
+        sync::{Arc, Mutex},
+    };
+
+    use hyper::{
+        Response, Server, StatusCode,
+        service::{make_service_fn, service_fn},
+    };
+    use serde_json::json;
+
     use super::*;
 
     const KEY: &str = "projects/p/locations/us-east4/keyRings/serverless/cryptoKeys/k";
@@ -288,7 +362,11 @@ mod tests {
 
     #[test]
     fn test_decrypt_request_is_camel_case_json() {
-        let payload = serde_json::to_string(&DecryptRequest { ciphertext: "Zm9v" }).unwrap();
+        let payload = serde_json::to_string(&DecryptRequest {
+            ciphertext: "Zm9v",
+            additional_authenticated_data: None,
+        })
+        .unwrap();
         assert_eq!(payload, r#"{"ciphertext":"Zm9v"}"#);
     }
 
@@ -296,9 +374,8 @@ mod tests {
     fn test_decrypt_response_parses_plaintext() {
         let resp: DecryptResponse =
             serde_json::from_str(r#"{"plaintext":"Zm9v","plaintextCrc32c":"1"}"#).unwrap();
-        assert_eq!(resp.plaintext.as_deref(), Some("Zm9v"));
-        let resp: DecryptResponse = serde_json::from_str(r#"{"usedPrimary":true}"#).unwrap();
-        assert!(resp.plaintext.is_none());
+        assert_eq!(resp.plaintext, "Zm9v");
+        assert!(serde_json::from_str::<DecryptResponse>(r#"{"usedPrimary":true}"#).is_err());
     }
 
     #[test]
@@ -312,9 +389,142 @@ mod tests {
             "http://cloudkms.googleapis.com",
             "cloudkms.googleapis.com",
             "",
+            "https://user:password@cloudkms.googleapis.com",
+            "https://cloudkms.googleapis.com?redirect=elsewhere",
+            "https://cloudkms.googleapis.com/other-api",
+            "https://cloudkms.googleapis.com#fragment",
         ] {
             let err = require_https(rejected).unwrap_err().to_string();
             assert!(err.contains("kms endpoint"), "unexpected error: {}", err);
         }
+    }
+
+    #[tokio::test]
+    async fn test_encrypt_decrypt_protocol_preserves_authenticated_context() {
+        let plaintext = [7; 32];
+        let ciphertext = [9; 64];
+        let context = BTreeMap::from([
+            ("keyspace".to_owned(), "42".to_owned()),
+            ("tenant".to_owned(), "customer".to_owned()),
+        ]);
+        let aad = authenticated_data(&context).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let received = calls.clone();
+        let service = make_service_fn(move |_| {
+            let received = received.clone();
+            async move {
+                Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+                    let received = received.clone();
+                    async move {
+                        assert_eq!(request.headers()["authorization"], "Bearer test-token");
+                        let path = request.uri().path().to_owned();
+                        let body = hyper::body::to_bytes(request.into_body()).await.unwrap();
+                        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        received.lock().unwrap().push((path.clone(), payload));
+                        let result = if path.ends_with(":encrypt") {
+                            json!({"ciphertext": base64::encode(ciphertext)})
+                        } else {
+                            json!({"plaintext": base64::encode(plaintext)})
+                        };
+                        Ok::<_, Infallible>(Response::new(Body::from(result.to_string())))
+                    }
+                }))
+            }
+        });
+        let server = Server::bind(&([127, 0, 0, 1], 0).into()).serve(service);
+        let endpoint = format!("http://{}", server.local_addr());
+        let task = tokio::spawn(server);
+        let client = Client::builder().build(HttpsConnector::new());
+        let auth = hyper::header::HeaderValue::from_static("Bearer test-token");
+
+        // Exercise the transport without fetching real cloud credentials.
+        let encrypted: EncryptResponse = send_request(
+            &client,
+            &format!("{endpoint}/v1/{KEY}:encrypt"),
+            auth.clone(),
+            &EncryptRequest {
+                plaintext: base64::encode(plaintext),
+                additional_authenticated_data: aad.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let decrypted: DecryptResponse = send_request(
+            &client,
+            &format!("{endpoint}/v1/{KEY}:decrypt"),
+            auth,
+            &DecryptRequest {
+                ciphertext: &encrypted.ciphertext,
+                additional_authenticated_data: aad.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(base64::decode(decrypted.plaintext).unwrap(), plaintext);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, format!("/v1/{KEY}:encrypt"));
+        assert_eq!(calls[0].1["plaintext"], base64::encode(plaintext));
+        assert_eq!(calls[1].1["ciphertext"], base64::encode(ciphertext));
+        for (_, payload) in calls.iter() {
+            assert_eq!(
+                payload["additionalAuthenticatedData"],
+                aad.as_ref().unwrap().as_str()
+            );
+        }
+        let encoded_context = base64::decode(aad.unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<BTreeMap<String, String>>(&encoded_context).unwrap(),
+            context
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_kms_permission_failure_is_not_treated_as_key_material() {
+        let server = Server::bind(&([127, 0, 0, 1], 0).into()).serve(make_service_fn(|_| async {
+            Ok::<_, Infallible>(service_fn(|_| async {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(Body::from(r#"{"error":{"status":"PERMISSION_DENIED"}}"#))
+                        .unwrap(),
+                )
+            }))
+        }));
+        let uri = format!("http://{}/v1/{KEY}:encrypt", server.local_addr());
+        let task = tokio::spawn(server);
+        let client = Client::builder().build(HttpsConnector::new());
+        let result: Result<EncryptResponse, _> = send_request(
+            &client,
+            &uri,
+            hyper::header::HeaderValue::from_static("Bearer test-token"),
+            &EncryptRequest {
+                plaintext: base64::encode([7; 32]),
+                additional_authenticated_data: None,
+            },
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("accepted a permission error")
+        };
+        assert!(error.to_string().contains("PERMISSION_DENIED"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_invalid_key_name_fails_before_loading_credentials() {
+        for key in [
+            format!("{KEY}?alt=media"),
+            format!("{KEY}#fragment"),
+            format!("{KEY}%2fother"),
+            "projects/p/locations/global/keyRings/r/cryptoKeys/..".to_owned(),
+        ] {
+            let error = encrypt_master_key(&[7; 32], &key, "", &BTreeMap::new())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, GcpKmsError::InvalidRequest(_)));
+        }
+        assert!(authenticated_data(&BTreeMap::new()).unwrap().is_none());
     }
 }

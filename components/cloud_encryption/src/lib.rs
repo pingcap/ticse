@@ -40,7 +40,7 @@ use tikv_util::{
     AsyncSafeRuntime, backoff::ExponentialBackoff, defer, metrics::CRITICAL_ERROR, time::Instant,
 };
 use tokio::sync::watch;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::metrics::*;
 
@@ -828,6 +828,7 @@ impl Drop for EncryptionKeyCore {
 pub enum KmsVendor {
     Aws,
     Aliyun,
+    Azure,
     Tencentcloud,
     Volcengine,
     Gcp,
@@ -940,14 +941,19 @@ impl MasterKeyConfig {
                         cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
                     Ok((master_key, master_key_ciphertext))
                 }
-                // Decrypt-only vendors. The master key is minted out of band and
-                // only ever unwrapped here, so there is no generate path to
-                // implement. Cloud KMS additionally has no data-key API at all -
-                // no GenerateDataKey, no GenerateDataKeyWithoutPlaintext - so for
-                // Gcp this is not a gap but the shape of the service.
-                Some(KmsVendor::Tencentcloud)
-                | Some(KmsVendor::Volcengine)
-                | Some(KmsVendor::Gcp) => {
+                Some(vendor @ (KmsVendor::Gcp | KmsVendor::Azure)) => {
+                    // These services wrap locally generated keys. Check both
+                    // wrapping and unwrapping permissions before publishing
+                    // metadata that will depend on the customer's key.
+                    let mut plaintext = Zeroizing::new([0; 32]);
+                    rand_priv_bytes(plaintext.as_mut())
+                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    let master_key = MasterKey::new_with_kms_vendor(plaintext.as_ref(), vendor);
+                    let ciphertext = self.wrap_master_key(&master_key).await?;
+                    Ok((master_key, ciphertext))
+                }
+                // These vendors currently unwrap keys provisioned out of band.
+                Some(KmsVendor::Tencentcloud) | Some(KmsVendor::Volcengine) => {
                     Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
                 }
                 #[cfg(any(test, feature = "testexport"))]
@@ -979,23 +985,51 @@ impl MasterKeyConfig {
         defer! {
             MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
         };
+        self.wrap_master_key(master_key).await
+    }
+
+    async fn wrap_master_key(&self, master_key: &MasterKey) -> Result<cloud::EncryptedKey> {
         let vendor = self.parsed_vendor();
         if vendor == Some(KmsVendor::Test) && master_key.uses_real_kms_vendor() {
             return Err(EncryptionKeyError::InvalidEncryptionState(
                 "cannot rewrap a KMS-protected master key with the test vendor".to_owned(),
             ));
         }
-        let plain_text = master_key.export();
+        let plain_text = master_key.master_key.as_slice();
         match vendor {
             Some(KmsVendor::Aws) => {
                 let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                kms.encrypt_data_key(plain_text.as_ref())
-                    .await
-                    .map_err(Into::into)
+                kms.encrypt_data_key(plain_text).await.map_err(Into::into)
             }
             Some(KmsVendor::Aliyun) => {
                 // TODO: support Aliyun master key encryption.
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+            }
+            Some(KmsVendor::Gcp | KmsVendor::Azure) => {
+                let ciphertext = if vendor == Some(KmsVendor::Gcp) {
+                    gcp::encrypt_master_key(
+                        plain_text,
+                        &self.key_id,
+                        &self.endpoint,
+                        &self.encryption_context,
+                    )
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?
+                } else {
+                    self.validate_azure_context()?;
+                    azure::encrypt_master_key(plain_text, &self.key_id, &self.endpoint)
+                        .await
+                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?
+                };
+                let mut wrapped_config = self.clone();
+                wrapped_config.cipher_text = base64::encode(&ciphertext);
+                let recovered = wrapped_config.decrypt(false).await?;
+                if recovered.master_key.as_slice() != plain_text {
+                    return Err(EncryptionKeyError::InvalidEncryptionState(
+                        "KMS did not recover the wrapped master key".to_owned(),
+                    ));
+                }
+                cloud::EncryptedKey::new(ciphertext).map_err(Into::into)
             }
             #[cfg(any(test, feature = "testexport"))]
             Some(KmsVendor::Test) => {
@@ -1003,6 +1037,15 @@ impl MasterKeyConfig {
             }
             _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
         }
+    }
+
+    fn validate_azure_context(&self) -> Result<()> {
+        if !self.encryption_context.is_empty() {
+            return Err(EncryptionKeyError::InvalidEncryptionMeta(
+                "Azure RSA key wrapping does not support encryption-context".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Decrypts the encrypted master key using the configured KMS vendor.
@@ -1083,13 +1126,28 @@ impl MasterKeyConfig {
                     // key_id is the full CryptoKey resource name and carries the
                     // location, so region is unused here; endpoint stays
                     // configurable for the regional Cloud KMS hosts.
+                    let master_key_plain_text = gcp::decrypt_master_key(
+                        &self.cipher_text,
+                        &self.key_id,
+                        &self.endpoint,
+                        &self.encryption_context,
+                    )
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    Ok(MasterKey::new_with_kms_vendor(
+                        &master_key_plain_text,
+                        KmsVendor::Gcp,
+                    ))
+                }
+                Some(KmsVendor::Azure) => {
+                    self.validate_azure_context()?;
                     let master_key_plain_text =
-                        gcp::decrypt_master_key(&self.cipher_text, &self.key_id, &self.endpoint)
+                        azure::decrypt_master_key(&self.cipher_text, &self.key_id, &self.endpoint)
                             .await
                             .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
                     Ok(MasterKey::new_with_kms_vendor(
                         &master_key_plain_text,
-                        KmsVendor::Gcp,
+                        KmsVendor::Azure,
                     ))
                 }
                 Some(KmsVendor::Test) => {
@@ -2579,6 +2637,9 @@ mod tests {
 
     #[test]
     fn test_probe_current_data_key_does_not_install_failed_candidate() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let keyspace_id = 77;
         let (mut installed_meta, installed_key) = build_test_encryption_meta(keyspace_id);
         installed_meta.mut_current().set_file_id(10);
@@ -2626,6 +2687,8 @@ mod tests {
     }
 
     lazy_static! {
+        // Hold this lock when triggering master key decryption failures or
+        // updating CMEK health metrics, even in tests that do not assert metrics.
         static ref METRICS_TEST_LOCK: StdMutex<()> = StdMutex::new(());
     }
 
@@ -2641,6 +2704,9 @@ mod tests {
             ("AWS", KmsVendor::Aws),
             ("aliyun", KmsVendor::Aliyun),
             ("Aliyun", KmsVendor::Aliyun),
+            ("azure", KmsVendor::Azure),
+            ("Azure", KmsVendor::Azure),
+            ("AZURE", KmsVendor::Azure),
             ("tencentcloud", KmsVendor::Tencentcloud),
             ("volcengine", KmsVendor::Volcengine),
             ("gcp", KmsVendor::Gcp),
@@ -2651,6 +2717,58 @@ mod tests {
 
         for (input, expected) in cases {
             assert_eq!(expected, input.parse::<KmsVendor>().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_azure_rejects_unsupported_context_before_accessing_kms() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let config = MasterKeyConfig {
+            vendor: "azure".to_owned(),
+            key_id: "https://test-vault.vault.azure.net/keys/key/version1".to_owned(),
+            encryption_context: BTreeMap::from([("tenant".to_owned(), "customer".to_owned())]),
+            ..Default::default()
+        };
+        let runtime = new_test_runtime();
+        let master_key = MasterKey::new_with_kms_vendor(&[7; 32], KmsVendor::Azure);
+        for result in [
+            runtime
+                .block_on(config.generate_new_master_key())
+                .map(|_| ()),
+            runtime
+                .block_on(config.rewrap_master_key(&master_key))
+                .map(|_| ()),
+            runtime.block_on(config.decrypt(false)).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(EncryptionKeyError::InvalidEncryptionMeta(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_gcp_and_azure_generation_and_rewrap_reach_provider_validation() {
+        let runtime = new_test_runtime();
+        for vendor in [KmsVendor::Gcp, KmsVendor::Azure] {
+            let config = MasterKeyConfig {
+                vendor: vendor.to_string(),
+                key_id: "invalid-key-id".to_owned(),
+                ..Default::default()
+            };
+            let master_key = MasterKey::new_with_kms_vendor(&[7; 32], vendor);
+            for result in [
+                runtime
+                    .block_on(config.generate_new_master_key())
+                    .map(|_| ()),
+                runtime
+                    .block_on(config.rewrap_master_key(&master_key))
+                    .map(|_| ()),
+            ] {
+                assert!(matches!(result, Err(EncryptionKeyError::Cloud(_))));
+            }
         }
     }
 
@@ -2774,6 +2892,9 @@ mod tests {
 
     #[test]
     fn test_master_key_config_decrypt_rejects_invalid_aws_ciphertext() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let config = MasterKeyConfig {
             vendor: "aws".to_owned(),
             key_id: "test-key".to_owned(),
@@ -2815,6 +2936,9 @@ mod tests {
 
     #[test]
     fn test_master_key_config_decrypt_empty_vendor_only_allowed_for_legacy() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let config = MasterKeyConfig::default();
         let master_key = new_test_runtime().block_on(config.decrypt(true)).unwrap();
         assert!(!master_key.is_valid());
@@ -3060,7 +3184,12 @@ mod tests {
     #[test]
     fn test_rewrap_master_key_rejects_kms_to_test_downgrade() {
         let runtime = new_test_runtime();
-        for vendor in [KmsVendor::Aws, KmsVendor::Aliyun, KmsVendor::Gcp] {
+        for vendor in [
+            KmsVendor::Aws,
+            KmsVendor::Aliyun,
+            KmsVendor::Gcp,
+            KmsVendor::Azure,
+        ] {
             let master_key = MasterKey::new_with_kms_vendor(&[7; 32], vendor);
             for target_vendor in ["test", "Test", "TEST"] {
                 let config = MasterKeyConfig {
@@ -3077,6 +3206,9 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let mut config = MasterKeyConfig::default();
         config.vendor = "test".to_owned();
         let (master_key, master_key_ciphertext) = new_test_runtime()
@@ -3778,6 +3910,9 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager_returns_pending_state_on_kms_failure() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let mut source_config = MasterKeyConfig::default();
         source_config.vendor = "test".to_owned();
         let (source_master_key, source_master_key_ciphertext) = new_test_runtime()
