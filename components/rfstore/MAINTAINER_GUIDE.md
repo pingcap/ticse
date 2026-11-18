@@ -837,10 +837,19 @@ They involve preprocess, apply, store FSM updates, and PD coordination.
 
 Split flow (high level).
 - A split is scheduled by PD or by local key count checks.
-- PD half splits prefer bucket keys, then SST boundaries and, for Scan requests,
-  L0 block indexes below the bucket-size threshold. Scan can fall back to a
-  midpoint scan only for synchronous shards of at most 4 MiB including memtables,
-  aborting after 1024 physical keys, including tombstones.
+- PD half splits first filter bucket keys against the live region's open
+  interval, then choose the valid midpoint. Stale parent buckets must not
+  suppress the shard fallback on split children.
+  Scan requests use sorted, distinct interior block-index keys from all
+  WRITE_CF/LOCK_CF L1+ and L0 SSTs, without a minimum file size, plus later
+  distinct SST starts. The first block and earliest SST start are excluded
+  to avoid empty-left splits. Filter encoded candidates against the live region
+  before selecting the midpoint. Non-Scan requests retain the existing
+  `get_suggest_split_key` behavior.
+  With no candidate, Scan can scan synchronous WRITE_CF tables when that CF's
+  memtable plus SST size is at most 4 MiB, aborting after 1024 physical keys,
+  including tombstones. Blob values, remote IA data blocks, and other CFs are
+  never scanned; blob bytes do not suppress a small WRITE_CF fallback.
   Half splits use the Admin reason and require an encoded key strictly inside
   the region. Automatic split checks share the PD worker's SplitValidator and
   skip split calculations after refreshing size statistics and buckets when

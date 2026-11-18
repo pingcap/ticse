@@ -687,6 +687,14 @@ Why this matters:
 Splits and merges are coordinated through Raft proposals.
 rfstore tracks dependents to prevent unsafe truncation or destruction.
 
+PD Scan half splits filter stale bucket keys against the live region, then
+sample local index metadata from all WRITE_CF/LOCK_CF SST levels. They exclude
+the first data key, filter and deduplicate candidates before taking a midpoint,
+and fall back to scanning synchronous WRITE_CF only within 4 MiB and 1024
+physical keys. Blob values and remote IA data blocks are never read; blob size
+does not consume the WRITE_CF scan budget. Approximate split heuristics retain
+their existing behavior.
+
 Why dependents are necessary:
 - After a split, the parent log must be retained until child data is safe.
 - Merges require coordinating state across regions to avoid data loss.

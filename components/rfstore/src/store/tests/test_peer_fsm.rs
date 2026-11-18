@@ -10,7 +10,7 @@ use kvengine::{
     ShardMeta,
     table::{
         InnerKey,
-        file::InMemFile,
+        file::{File, InMemFile},
         schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
         txn_file::{TxnCtx, TxnFile, TxnFileId},
     },
@@ -2893,7 +2893,9 @@ fn test_half_split_region_scan_l0_below_bucket_size(
             .get_suggest_split_key(raft_ctx.cfg.region_bucket_size.0)
             .is_none()
     );
-    let expected_key = shard.get_suggest_split_key(0).unwrap();
+    assert!(shard.get_suggest_split_key(0).is_some());
+    let scan_keys = shard.get_scan_split_keys();
+    let expected_key = &scan_keys[scan_keys.len() / 2];
 
     PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
         region.get_region_epoch().clone(),
@@ -2909,16 +2911,456 @@ fn test_half_split_region_scan_l0_below_bucket_size(
             PdTask::AskBatchSplit {
                 split_keys, reason, ..
             } => {
-                assert_eq!(
-                    split_keys,
-                    vec![Key::from_raw(&expected_key).into_encoded()]
-                );
+                assert_eq!(split_keys, vec![Key::from_raw(expected_key).into_encoded()]);
                 assert_eq!(reason, SplitReason::Admin);
             }
             other => panic!("unexpected PD task: {}", other),
         }
     }
     assert!(pd_receiver.recv_timeout(Duration::from_millis(10)).is_err());
+}
+
+fn receive_half_split_key(
+    pd_receiver: &mut ReceiverWrapper<PdTask>,
+    region: &metapb::Region,
+) -> Vec<u8> {
+    match pd_receiver
+        .recv_timeout(TASK_RECV_TIMEOUT)
+        .unwrap()
+        .unwrap()
+    {
+        PdTask::AskBatchSplit {
+            split_keys, reason, ..
+        } => {
+            assert_eq!(split_keys.len(), 1);
+            util::check_key_in_region_exclusive(&split_keys[0], region).unwrap();
+            assert_eq!(reason, SplitReason::Admin);
+            split_keys.into_iter().next().unwrap()
+        }
+        other => panic!("unexpected PD task: {}", other),
+    }
+}
+
+// Blob metadata is readable, but every payload access fails the test.
+struct HalfSplitMetadataOnlyFile(InMemFile);
+
+#[async_trait::async_trait]
+impl File for HalfSplitMetadataOnlyFile {
+    fn id(&self) -> u64 {
+        self.0.id
+    }
+    fn size(&self) -> u64 {
+        self.0.size
+    }
+    fn read(&self, _: u64, _: usize) -> kvengine::table::Result<bytes::Bytes> {
+        panic!("half split must not read blob data");
+    }
+    fn read_at(&self, _: &mut [u8], _: u64) -> kvengine::table::Result<()> {
+        panic!("half split must not read blob data");
+    }
+    fn read_table_meta(&self, off: u64, length: usize) -> kvengine::table::Result<bytes::Bytes> {
+        self.0.read_table_meta(off, length)
+    }
+    fn mmap(&self) -> kvengine::table::Result<kvengine::table::file::MmapData> {
+        panic!("half split must not read blob data");
+    }
+    fn mmap2(&self) -> kvengine::table::Result<bytes::Bytes> {
+        panic!("half split must not read blob data");
+    }
+    async fn mmap_range(
+        &self,
+        _: u64,
+        _: usize,
+    ) -> kvengine::table::Result<(bytes::Bytes, kvengine::table::file::FileMmapGuard)> {
+        Ok((self.mmap2()?, kvengine::table::file::FileMmapGuard::None))
+    }
+    fn storage_class(&self) -> ::schema::schema::StorageClass {
+        self.0.storage_class()
+    }
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+
+#[rstest::rstest]
+#[case::at_start(&[b"".as_slice(), b"a", b"a"], b"m")]
+#[case::before_start(&[b"".as_slice(), b"0", b"a"], b"m")]
+#[case::at_end(&[b"z".as_slice(), b"z", b"zz"], b"m")]
+#[case::after_end(&[b"z".as_slice(), b"zz", b"zzz"], b"m")]
+#[case::one_valid_key(&[b"".as_slice(), b"a", b"c", b"z", b"zz"], b"c")]
+#[case::stale_midpoint_with_valid_key(&[b"".as_slice(), b"a", b"m"], b"m")]
+fn test_half_split_region_scan_stale_buckets(
+    #[case] bucket_keys: &[&[u8]],
+    #[case] expected: &[u8],
+    #[values(false, true)] use_ssts: bool,
+) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!(mark_shutdown());
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let mut region = cold_test_region();
+    let prefix = raw_start_key(&region);
+    region.set_start_key(encode_bytes(&[prefix.as_slice(), b"a"].concat()));
+    region.set_end_key(encode_bytes(&[prefix.as_slice(), b"z"].concat()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_region(
+        TestConfig {
+            pd_scheduler: Some(pd_scheduler),
+        },
+        region.clone(),
+    );
+    fsm.peer.raft_group.raft.state = Leader;
+    if use_ssts {
+        install_half_split_test_ssts(&raft_ctx, &region, &[[b"a", b"c"], [b"m", b"n"]]);
+    } else {
+        let mut wb = kvengine::WriteBatch::default();
+        wb.reset(region.get_id());
+        for key in [b"a", b"c", b"m", b"n"] {
+            wb.put(
+                kvengine::WRITE_CF,
+                &[prefix.as_slice(), key].concat(),
+                b"v",
+                0,
+                &[],
+                1,
+            );
+        }
+        raft_ctx.global.engines.kv.write(&mut wb, &[]);
+    }
+    let meta = pd_client::BucketMeta::new(
+        &region,
+        bucket_keys
+            .iter()
+            .map(|key| encode_bytes(&[prefix.as_slice(), key].concat()))
+            .collect(),
+        raft_ctx.cfg.region_bucket_size.0,
+    );
+    fsm.peer.buckets = Some(pd_client::BucketStat {
+        meta: Arc::new(meta),
+        ..Default::default()
+    });
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        "pd",
+    );
+    assert_eq!(
+        receive_half_split_key(&mut pd_receiver, &region),
+        encode_bytes(&[prefix.as_slice(), expected].concat())
+    );
+}
+
+#[rstest::rstest]
+fn test_half_split_region_scan_large_single_l1(
+    #[values(false, true)] right_child: bool,
+    #[values(false, true)] is_async: bool,
+) {
+    use kvengine::table::{
+        ChecksumType, NO_COMPRESSION, Value,
+        sstable::{BlockCache, SsTable, builder::Builder},
+    };
+
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!(mark_shutdown());
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let mut region = cold_test_region();
+    let prefix = raw_start_key(&region);
+    let start: &[u8] = if right_child { b"t1_b_000" } else { b"t1_a" };
+    region.set_start_key(encode_bytes(&[prefix.as_slice(), start].concat()));
+    region.set_end_key(encode_bytes(&[prefix.as_slice(), b"t1_z"].concat()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_region(
+        TestConfig {
+            pd_scheduler: Some(pd_scheduler),
+        },
+        region.clone(),
+    );
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut builder = Builder::new(100, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
+    let value_buf = Value::encode_buf(0, &[], 1, &vec![b'v'; 64 * 1024]);
+    for i in 0..100 {
+        builder
+            .add(
+                InnerKey::from_inner_buf(format!("t1_b_{i:03}").as_bytes()),
+                &Value::decode(&value_buf),
+                None,
+            )
+            .unwrap();
+    }
+    let mut buf = Vec::new();
+    let result = builder.finish(0, &mut buf).unwrap();
+    let file = if is_async {
+        futures::executor::block_on(InMemFile::new_async(100, buf.into()))
+    } else {
+        InMemFile::new(100, buf.into())
+    };
+    let table = SsTable::new(
+        Arc::new(file),
+        BlockCache::None,
+        kvengine::EncryptionState::Disabled,
+    )
+    .unwrap();
+    assert_eq!(table.load_index(true).num_blocks(), 100);
+    let mut cs = kvengine::ChangeSet::new(kvengine::new_change_set(
+        region.get_id(),
+        region.get_region_epoch().get_version(),
+    ));
+    cs.change_set.set_sequence(10);
+    cs.change_set
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(kvengine::util::new_table_create_pb(
+            100,
+            1,
+            kvengine::WRITE_CF as i32,
+            [prefix.as_slice(), b"t1_b_000"].concat(),
+            [prefix.as_slice(), b"t1_b_099"].concat(),
+            result.meta_offset,
+        ));
+    cs.ln_tables.insert(100, table);
+    raft_ctx.global.engines.kv.apply_change_set(&cs).unwrap();
+    let shard = raft_ctx
+        .global
+        .engines
+        .kv
+        .get_shard(region.get_id())
+        .unwrap();
+    assert!(shard.get_estimated_size() > 4 * 1024 * 1024);
+    assert!(shard.get_estimated_size() < 16 * 1024 * 1024);
+    // Approximate callers retain their original boundary-only behavior.
+    assert_eq!(
+        shard.get_suggest_split_key(0).map(|key| key.to_vec()),
+        (!right_child).then(|| [prefix.as_slice(), b"t1_b_000"].concat())
+    );
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        "pd",
+    );
+    assert_eq!(
+        receive_half_split_key(&mut pd_receiver, &region),
+        encode_bytes(&[prefix.as_slice(), b"t1_b_050"].concat())
+    );
+}
+
+#[test]
+fn test_half_split_region_scan_small_l0_tables() {
+    use kvengine::table::{
+        ChecksumType, Value,
+        sstable::{BlockCache, L0Builder, L0Table},
+    };
+
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!(mark_shutdown());
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler),
+    });
+    fsm.peer.raft_group.raft.state = Leader;
+    let region = fsm.peer.region().clone();
+    let prefix = raw_start_key(&region);
+    let mut cs = kvengine::ChangeSet::new(kvengine::new_change_set(
+        region.get_id(),
+        region.get_region_epoch().get_version(),
+    ));
+    cs.change_set.set_sequence(10);
+    let value_buf = Value::encode_buf(0, &[], 1, &vec![b'v'; 48 * 1024]);
+    for t in 0..3 {
+        let id = 100 + t as u64;
+        let mut builder =
+            L0Builder::new(id, 4096, (t as u64 + 1).into(), ChecksumType::Crc32, None);
+        for i in t * 40..(t + 1) * 40 {
+            builder
+                .add(
+                    kvengine::WRITE_CF,
+                    InnerKey::from_inner_buf(format!("key_{i:03}").as_bytes()),
+                    &Value::decode(&value_buf),
+                    None,
+                )
+                .unwrap();
+        }
+        let (create, buf) = builder.finish().unwrap();
+        let table = L0Table::new(
+            Arc::new(InMemFile::new(id, buf)),
+            BlockCache::None,
+            false,
+            kvengine::EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(table.size() < 16 * 1024 * 1024);
+        cs.change_set
+            .mut_ingest_files()
+            .mut_l0_creates()
+            .push(create);
+        cs.l0_tables.insert(id, table);
+    }
+    raft_ctx.global.engines.kv.apply_change_set(&cs).unwrap();
+    let shard = raft_ctx
+        .global
+        .engines
+        .kv
+        .get_shard(region.get_id())
+        .unwrap();
+    assert!(shard.get_estimated_size() > 4 * 1024 * 1024);
+    assert!(shard.get_suggest_split_key(0).is_none());
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        "pd",
+    );
+    assert_eq!(
+        receive_half_split_key(&mut pd_receiver, &region),
+        encode_bytes(&[prefix.as_slice(), b"key_060"].concat())
+    );
+}
+
+#[rstest::rstest]
+fn test_half_split_region_scan_large_blob_small_write_cf(
+    #[values(false, true)] right_child: bool,
+    #[values(false, true)] is_async: bool,
+) {
+    use kvengine::table::{
+        ChecksumType, NO_COMPRESSION, Value,
+        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
+        sstable::{BlockCache, SsTable, builder::Builder},
+    };
+
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!(mark_shutdown());
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let mut region = cold_test_region();
+    let prefix = raw_start_key(&region);
+    let start: &[u8] = if right_child { b"key_000" } else { b"a" };
+    region.set_start_key(encode_bytes(&[prefix.as_slice(), start].concat()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_region(
+        TestConfig {
+            pd_scheduler: Some(pd_scheduler),
+        },
+        region.clone(),
+    );
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut blob_builder = BlobTableBuilder::new(101, NO_COMPRESSION, 0, 0, 1024, None);
+    let mut builder = Builder::new(100, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
+    let blob_value = vec![b'v'; 2 * 1024 * 1024];
+    let value_buf = Value::encode_buf(0, &[], 1, b"");
+    for i in 0..50 {
+        let key_buf = format!("key_{i:03}");
+        let key = InnerKey::from_inner_buf(key_buf.as_bytes());
+        let blob_ref = blob_builder.add_blob(key, 1, &blob_value, None).unwrap();
+        let mut value = Value::decode(&value_buf);
+        value.set_blob_ref();
+        builder.add(key, &value, Some(blob_ref)).unwrap();
+    }
+    let mut buf = Vec::new();
+    let result = builder.finish(0, &mut buf).unwrap();
+    let file = if is_async {
+        futures::executor::block_on(InMemFile::new_async(100, buf.into()))
+    } else {
+        InMemFile::new(100, buf.into())
+    };
+    let table = SsTable::new(
+        Arc::new(file),
+        BlockCache::None,
+        kvengine::EncryptionState::Disabled,
+    )
+    .unwrap();
+    assert_eq!(table.load_index(true).num_blocks(), 1);
+    let blob = BlobTable::new(Arc::new(HalfSplitMetadataOnlyFile(InMemFile::new(
+        101,
+        blob_builder.finish(),
+    ))))
+    .unwrap();
+    let mut cs = kvengine::ChangeSet::new(kvengine::new_change_set(
+        region.get_id(),
+        region.get_region_epoch().get_version(),
+    ));
+    cs.change_set.set_sequence(10);
+    cs.change_set
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(kvengine::util::new_table_create_pb(
+            100,
+            1,
+            kvengine::WRITE_CF as i32,
+            [prefix.as_slice(), b"key_000"].concat(),
+            [prefix.as_slice(), b"key_049"].concat(),
+            result.meta_offset,
+        ));
+    cs.change_set
+        .mut_ingest_files()
+        .mut_blob_creates()
+        .push(blob.to_blob_create());
+    cs.ln_tables.insert(100, table);
+    cs.blob_tables.insert(101, blob);
+    // These in-memory files are deliberately not published to DFS. Keep
+    // background blob rewriting out of this half-split test.
+    raft_ctx.global.engines.kv.pause_compaction(
+        kvengine::IdVer::new(region.get_id(), region.get_region_epoch().get_version()),
+        u64::MAX,
+    );
+    raft_ctx.global.engines.kv.apply_change_set(&cs).unwrap();
+    let shard = raft_ctx
+        .global
+        .engines
+        .kv
+        .get_shard(region.get_id())
+        .unwrap();
+    assert!(shard.get_estimated_size() >= 100 * 1024 * 1024);
+    assert_eq!(shard.get_suggest_split_key(0).is_some(), !right_child);
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        "pd",
+    );
+    if is_async {
+        assert!(pd_receiver.recv_timeout(Duration::from_millis(10)).is_err());
+    } else {
+        assert_eq!(
+            receive_half_split_key(&mut pd_receiver, &region),
+            encode_bytes(&[prefix.as_slice(), b"key_025"].concat())
+        );
+    }
+}
+
+#[test]
+fn test_half_split_region_scan_ignores_other_cf_bytes() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!(mark_shutdown());
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler),
+    });
+    fsm.peer.raft_group.raft.state = Leader;
+    let region = fsm.peer.region().clone();
+    let prefix = raw_start_key(&region);
+    let mut wb = kvengine::WriteBatch::default();
+    wb.reset(region.get_id());
+    let lock_value = vec![b'v'; 512 * 1024];
+    for i in 0..10 {
+        let key = [prefix.as_slice(), format!("key_{i:03}").as_bytes()].concat();
+        wb.put(kvengine::WRITE_CF, &key, b"v", 0, &[], 1);
+        wb.put(kvengine::LOCK_CF, &key, &lock_value, 0, &[], 0);
+    }
+    raft_ctx.global.engines.kv.write(&mut wb, &[]);
+    let shard = raft_ctx
+        .global
+        .engines
+        .kv
+        .get_shard(region.get_id())
+        .unwrap();
+    assert!(shard.get_writable_mem_table_state().0 > 4 * 1024 * 1024);
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        "pd",
+    );
+    assert_eq!(
+        receive_half_split_key(&mut pd_receiver, &region),
+        encode_bytes(&[prefix.as_slice(), b"key_005"].concat())
+    );
 }
 
 #[rstest::rstest]

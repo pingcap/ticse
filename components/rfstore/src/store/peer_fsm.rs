@@ -2245,33 +2245,41 @@ impl<'a> PeerMsgHandler<'a> {
             .buckets
             .as_ref()
             .map(|buckets| {
-                let length = buckets.meta.keys.len();
-                if length > 2 {
-                    buckets.meta.keys[length / 2].clone()
-                } else {
-                    Vec::new()
-                }
+                // Split children can retain their parent's buckets until the
+                // next update. Invalid keys must not short-circuit fallbacks.
+                let valid: Vec<_> = buckets
+                    .meta
+                    .keys
+                    .iter()
+                    .filter(|key| util::check_key_in_region_exclusive(key, self.region()).is_ok())
+                    .collect();
+                valid
+                    .get(valid.len() / 2)
+                    .map(|key| (*key).clone())
+                    .unwrap_or_default()
             })
             .unwrap_or_default();
         if split_key.is_empty() {
             if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-                if let Some(key) = shard
-                    .get_suggest_split_key(self.ctx.cfg.region_bucket_size.0)
-                    .or_else(|| {
-                        if policy == CheckPolicy::Scan {
-                            // Sample L0 block indexes even below the bucket size.
-                            shard.get_suggest_split_key(0)
-                        } else {
-                            None
-                        }
-                    })
+                if policy == CheckPolicy::Scan {
+                    let candidates: Vec<_> = shard
+                        .get_scan_split_keys()
+                        .into_iter()
+                        .map(|key| Key::from_raw(&key).into_encoded())
+                        .filter(|key| {
+                            util::check_key_in_region_exclusive(key, self.region()).is_ok()
+                        })
+                        .collect();
+                    split_key = candidates
+                        .get(candidates.len() / 2)
+                        .cloned()
+                        .unwrap_or_default();
+                } else if let Some(key) =
+                    shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0)
                 {
                     split_key = Key::from_raw(key.chunk()).into_encoded();
                 }
-                if split_key.is_empty()
-                    && policy == CheckPolicy::Scan
-                    && shard.get_estimated_size() <= 4 * 1024 * 1024
-                {
+                if split_key.is_empty() && policy == CheckPolicy::Scan {
                     split_key = self.scan_half_split_key(&shard).unwrap_or_default();
                 }
             }
@@ -2295,17 +2303,24 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    // Tiny shards may have no SST boundary or block index candidate. Bound the
-    // scan even if their size estimate is stale, and avoid reading blob values.
+    // Small WRITE_CFs may have no SST boundary or block index candidate even
+    // when referenced blobs are large. Bound only the data we actually scan.
     fn scan_half_split_key(&self, shard: &Shard) -> Option<Vec<u8>> {
         const MAX_SCAN_KEYS: usize = 1024;
         let snap = shard.try_new_snap_access().ok()?;
-        if !snap.is_cf_sync(kvengine::WRITE_CF)
-            || shard
-                .get_estimated_size()
-                .saturating_add(snap.full_mem_table_kv_size() as u64)
-                > 4 * 1024 * 1024
-        {
+        if !snap.is_cf_sync(kvengine::WRITE_CF) {
+            return None;
+        }
+        let mut write_cf_size = 0u64;
+        snap.iter_tables(kvengine::WRITE_CF, |table| {
+            let size = match table {
+                TableRef::Memtable(table) => table.get_cf(kvengine::WRITE_CF).size() as u64,
+                TableRef::L0(table) => table.get_cf(kvengine::WRITE_CF).as_ref().unwrap().size(),
+                TableRef::SsTable(table) => table.size(),
+            };
+            write_cf_size = write_cf_size.saturating_add(size);
+        });
+        if write_cf_size > 4 * 1024 * 1024 {
             return None;
         }
         // Use physical keys so tombstone skipping cannot bypass the scan limit.

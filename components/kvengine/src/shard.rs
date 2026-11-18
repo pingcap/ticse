@@ -1027,6 +1027,50 @@ impl Shard {
         Some(self.to_outer_key(candidate_keys[split_idx].as_ref()))
     }
 
+    /// Returns sorted, distinct outer keys for a Scan half split. Only SST
+    /// index metadata is read, including for IA tables; data blocks and blob
+    /// values are never read. The caller must filter against its live region
+    /// before choosing the midpoint, since the shard range may be wider.
+    pub fn get_scan_split_keys(&self) -> Vec<Bytes> {
+        let data = self.get_data();
+        let mut boundaries = Vec::new();
+        let mut candidates = Vec::new();
+        for cf in WRITE_CF..=LOCK_CF {
+            let tables = data
+                .get_cf(cf)
+                .levels
+                .iter()
+                .flat_map(|level| level.tables.iter())
+                .chain(data.l0_tbls.iter().filter_map(|l0| l0.get_cf(cf).as_ref()));
+            for tbl in tables {
+                if tbl.biggest() < data.inner_start() || tbl.smallest() >= data.inner_end() {
+                    continue;
+                }
+                boundaries.push(OwnedInnerKey::new(tbl.clone_smallest()));
+                let idx = tbl.load_index(true);
+                let step = (idx.num_blocks() / 64).max(1);
+                // Block zero can be the first data key of the entire region.
+                // Interior blocks also work for a single SST or a small L0.
+                for i in (1..idx.num_blocks()).step_by(step) {
+                    candidates.push(idx.clone_block_key(i));
+                }
+            }
+        }
+        boundaries.sort_by(|a, b| a.as_ref().cmp(&b.as_ref()));
+        boundaries.dedup();
+        // With multiple distinct SST starts, all but the earliest have data
+        // before them. Never offer the lone SST's first key as a split point.
+        candidates.extend(boundaries.into_iter().skip(1));
+        candidates
+            .retain(|key| key.as_ref() > data.inner_start() && key.as_ref() < data.inner_end());
+        candidates.sort_by(|a, b| a.as_ref().cmp(&b.as_ref()));
+        candidates.dedup();
+        candidates
+            .into_iter()
+            .map(|key| self.to_outer_key(key.as_ref()))
+            .collect()
+    }
+
     fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Bytes {
         [self.keyspace_prefix(), inner_key.deref()].concat().into()
     }
@@ -5102,6 +5146,185 @@ mod tests {
         shard.set_data(builder.build());
         shard.refresh_states();
         shard
+    }
+
+    fn scan_split_test_table(
+        id: u64,
+        keys: &[Vec<u8>],
+        block_size: usize,
+        is_async: bool,
+    ) -> SsTable {
+        let mut builder = crate::table::sstable::Builder::new(
+            id,
+            block_size,
+            NO_COMPRESSION,
+            0,
+            table::ChecksumType::Crc32,
+            None,
+        );
+        let value_buf = [b'v'; 128];
+        let value = Value::new_with_meta_version(0, 1, 0, &value_buf);
+        for key in keys {
+            builder
+                .add(InnerKey::from_inner_buf(key), &value, None)
+                .unwrap();
+        }
+        let mut buf = Vec::new();
+        builder.finish(0, &mut buf).unwrap();
+        let file = if is_async {
+            // Any synchronous data-block read panics; metadata remains local.
+            futures::executor::block_on(InMemFile::new_async(id, buf.into()))
+        } else {
+            InMemFile::new(id, buf.into())
+        };
+        SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
+    }
+
+    fn scan_split_test_shard(range: ShardRange, tables: &[(usize, usize, SsTable)]) -> Shard {
+        let shard = Shard::new(
+            1,
+            &pb::Properties::new(),
+            1,
+            range,
+            0,
+            Arc::new(Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut cfs = [
+            ShardCfBuilder::new(WRITE_CF),
+            ShardCfBuilder::new(LOCK_CF),
+            ShardCfBuilder::new(EXTRA_CF),
+        ];
+        for (cf, level, table) in tables {
+            cfs[*cf].add_table(table.clone(), *level);
+        }
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_cfs(cfs.map(|mut cf| cf.build()));
+        shard.set_data(builder.build());
+        shard
+    }
+
+    #[rstest::rstest]
+    #[case::write_l1(WRITE_CF, 1)]
+    #[case::write_l2(WRITE_CF, 2)]
+    #[case::write_l3(WRITE_CF, 3)]
+    #[case::lock_l1(LOCK_CF, 1)]
+    #[case::lock_l2(LOCK_CF, 2)]
+    fn test_scan_split_keys_single_sst_and_children(
+        #[case] cf: usize,
+        #[case] level: usize,
+        #[values(false, true)] is_async: bool,
+        #[values(false, true)] with_keyspace: bool,
+    ) {
+        let keys: Vec<_> = (0..100).map(|i| format!("b_{i:03}").into_bytes()).collect();
+        let table = scan_split_test_table(100, &keys, 128, is_async);
+        assert_eq!(table.load_index(true).num_blocks(), 100);
+        let prefix = if with_keyspace {
+            vec![b'x', 0, 0, 1]
+        } else {
+            vec![]
+        };
+        let outer_key = |key: &[u8]| [prefix.as_slice(), key].concat();
+        for (start, expected) in [
+            (b"a".as_slice(), b"b_050"),
+            (b"b_000", b"b_050"),
+            (b"b_050", b"b_075"),
+        ] {
+            let shard = scan_split_test_shard(
+                ShardRange::new(&outer_key(start), &outer_key(b"z")),
+                &[(cf, level, table.clone())],
+            );
+            let candidates = shard.get_scan_split_keys();
+            assert!(!candidates.is_empty());
+            assert_eq!(
+                candidates[candidates.len() / 2].as_ref(),
+                outer_key(expected)
+            );
+            assert!(candidates.windows(2).all(|pair| pair[0] < pair[1]));
+            for key in &candidates {
+                assert!(key.as_ref() > outer_key(start).as_slice());
+                assert!(key.as_ref() < outer_key(b"z").as_slice());
+            }
+            // Keep the legacy API's first-key behavior for Approximate callers.
+            assert_eq!(shard.get_suggest_split_key(0).is_some(), start == b"a");
+        }
+    }
+
+    #[test]
+    fn test_scan_split_keys_single_block_and_duplicate_boundaries() {
+        let first = scan_split_test_table(100, &[b"b".to_vec(), b"c".to_vec()], 4096, true);
+        let second = scan_split_test_table(101, &[b"m".to_vec(), b"n".to_vec()], 4096, true);
+        assert_eq!(first.load_index(true).num_blocks(), 1);
+        let range = ShardRange::new(b"a", b"z");
+        let shard = scan_split_test_shard(range.clone(), &[(WRITE_CF, 1, first.clone())]);
+        assert_eq!(shard.get_suggest_split_key(0).unwrap().as_ref(), b"b");
+        assert!(shard.get_scan_split_keys().is_empty());
+
+        let shard = scan_split_test_shard(
+            range,
+            &[
+                (WRITE_CF, 1, first),
+                (
+                    WRITE_CF,
+                    2,
+                    scan_split_test_table(102, &[b"b".to_vec(), b"c".to_vec()], 4096, true),
+                ),
+                (WRITE_CF, 1, second),
+                (
+                    LOCK_CF,
+                    1,
+                    scan_split_test_table(103, &[b"m".to_vec(), b"n".to_vec()], 4096, true),
+                ),
+            ],
+        );
+        assert_eq!(shard.get_scan_split_keys(), vec![Bytes::from_static(b"m")]);
+    }
+
+    #[test]
+    fn test_scan_split_keys_small_l0_and_exclusive_range() {
+        let shard = scan_split_test_shard(ShardRange::new(b"b_020", b"b_080"), &[]);
+        let mut l0s = Vec::new();
+        let value_buf = [b'v'; 128];
+        let value = Value::new_with_meta_version(0, 1, 0, &value_buf);
+        for (id, cf) in [(100, WRITE_CF), (101, LOCK_CF)] {
+            let mut builder = table::sstable::L0Builder::new(
+                id,
+                128,
+                id.into(),
+                table::ChecksumType::Crc32,
+                None,
+            );
+            for i in 0..100 {
+                builder
+                    .add(
+                        cf,
+                        InnerKey::from_inner_buf(format!("b_{i:03}").as_bytes()),
+                        &value,
+                        None,
+                    )
+                    .unwrap();
+            }
+            let (_, buf) = builder.finish().unwrap();
+            let l0 = L0Table::new(
+                Arc::new(InMemFile::new(id, buf)),
+                BlockCache::None,
+                false,
+                EncryptionState::Disabled,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(l0.size() < 16 * 1024 * 1024);
+            l0s.push(l0);
+        }
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_l0_tbls(l0s);
+        shard.set_data(builder.build());
+        assert!(shard.get_suggest_split_key(0).is_none());
+        let candidates = shard.get_scan_split_keys();
+        assert_eq!(candidates.len(), 59);
+        assert_eq!(candidates[candidates.len() / 2].as_ref(), b"b_050");
+        assert!(candidates.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

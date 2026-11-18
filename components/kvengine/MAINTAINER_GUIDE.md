@@ -1441,6 +1441,23 @@ Why:
 - Sharing files avoids expensive re-compaction during split;
 - Initial flush ensures future compactions are shard-local.
 
+Half-split candidates:
+
+- `get_suggest_split_key` retains its size thresholds and SST-boundary behavior
+  for Approximate and other existing callers.
+- Scan half splits use `get_scan_split_keys`: sample interior block keys from
+  every WRITE_CF/LOCK_CF SST, including L1+ and L0 files below 16 MiB, using
+  bounded per-table steps. Index metadata is locally available even for IA;
+  this path never reads data blocks or blob values.
+- Exclude block zero and the earliest distinct SST start to avoid a split
+  before the first physical key. Later distinct SST starts are also candidates.
+  Sort, deduplicate, and filter against the shard's open interval; rfstore must
+  filter the encoded outer keys against the live region before taking a midpoint.
+- With no index candidate, rfstore may scan synchronous WRITE_CF tables only
+  when that CF's memtable plus SST bytes are at most 4 MiB, with a hard limit
+  of 1024 physical keys including tombstones. Blob bytes and other CFs do not
+  consume this budget because their data is not scanned.
+
 ### 22.2 Merge Preconditions
 
 `check_merge` enforces constraints before merge:
