@@ -814,22 +814,29 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Retry shared memory admission in the FIFO after a direct
-    /// `limiter.acquire` fails. For memory stores, `limiter` must be the
-    /// manager's shared limiter. Disk stores and requests above capacity
-    /// return `Error::MemoryLimitExceeded(bytes)` without reclamation.
-    ///
-    /// The FIFO reserves quota before replying. If quota is still exhausted,
-    /// its `Error::MemoryLimitExceeded` reports the remaining shortfall.
+    /// Acquire shared request memory, reclaiming idle memory-store cache once
+    /// if needed. `limiter` must be the manager's shared limiter for a memory
+    /// store; disk stores acquire directly without cache reclamation.
     pub async fn acquire_memory(
         &self,
         bytes: u64,
         limiter: &MemoryLimiter,
-    ) -> Result<MemoryLimiterGuard> {
-        if self.memory_budget.is_none() || bytes > limiter.capacity() {
-            return Err(Error::MemoryLimitExceeded(bytes));
+    ) -> std::result::Result<MemoryLimiterGuard, u64> {
+        match limiter.acquire(bytes) {
+            Ok(memory) => return Ok(memory),
+            Err(exceeded) if self.memory_budget.is_none() || bytes > limiter.capacity() => {
+                return Err(exceeded);
+            }
+            Err(_) => {}
         }
-        self.fifo.acquire_memory(limiter.clone(), bytes).await
+        match self.fifo.acquire_memory(limiter.clone(), bytes).await {
+            Ok(memory) => Ok(memory),
+            Err(Error::MemoryLimitExceeded(exceeded)) => Err(exceeded),
+            Err(err) => {
+                warn!("reclaim IA memory for shared admission failed"; "err" => ?err);
+                limiter.acquire(bytes)
+            }
+        }
     }
 
     /// Reclaim cache references under memory pressure. Pinned readers retain
@@ -1607,12 +1614,6 @@ impl IaManagerCore {
 
 #[cfg(any(test, feature = "testexport"))]
 impl IaManager {
-    /// Pause FIFO before it processes subsequently submitted work. Dropping
-    /// the sender resumes it, including if the caller panics.
-    pub fn pause_fifo(&self) -> Result<tokio::sync::oneshot::Sender<()>> {
-        self.fifo.pause_tasks()
-    }
-
     // Flush all tasks and wait for completion.
     pub async fn flush_tasks(&self, timeout: Duration) -> Result<()> {
         let start_time = Instant::now_coarse();

@@ -935,14 +935,10 @@ Reasoning:
   builder/output allowance stays held through finalization.
   After the builder drops, the charge is reconciled to actual output capacity
   and retained through DFS retries, even after a disconnect.
-   When initial zero-byte admission or growth fails, the memory-backed IA FIFO
-   can reserve the requested delta in one bounded idle-cache reclamation pass.
-   Growth merges the returned guard into the existing charge. Pinned backing
-   stays charged; impossible targets do not reclaim cache. Admission failure
-   returns `503` without waiting for other requests to release quota.
+   Txn uploads use the shared memory limiter directly, without IA cache
+   reclamation. Admission failure returns `503` without waiting for quota.
   `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
   `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
-   FIFO failures log a warning; ordinary quota exhaustion does not.
   This accounts application payloads, not connection buffers or an RSS ceiling.
   See [the calibration methodology and results](../../doc/features/txn_file.md#appendix-buffered-builder-memory-calibration)
   when revisiting the factor.

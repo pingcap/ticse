@@ -204,16 +204,6 @@ impl S3FifoHandle {
             .map_err(|e| Error::IaMgr(format!("flush_tasks: send failed: {e:?}")))?;
         Ok(rx.await.unwrap())
     }
-
-    pub(crate) fn pause_tasks(&self) -> Result<tokio::sync::oneshot::Sender<()>> {
-        let (resume, wait) = tokio::sync::oneshot::channel();
-        self.task_tx
-            .send(FifoTask::Flush(Box::new(move |_| {
-                let _ = wait.blocking_recv();
-            })))
-            .map_err(|e| Error::IaMgr(format!("pause tasks: {e:?}")))?;
-        Ok(resume)
-    }
 }
 
 impl Drop for S3FifoHandle {

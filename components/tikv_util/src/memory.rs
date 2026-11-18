@@ -312,11 +312,6 @@ impl MemoryLimiterGuard {
         other.request = 0;
     }
 
-    /// Get the limiter backing this reservation.
-    pub fn limiter(&self) -> &MemoryLimiter {
-        &self.limiter
-    }
-
     /// Transfer part of this reservation without releasing or reacquiring
     /// quota.
     pub fn split(&mut self, bytes: u64) -> Self {

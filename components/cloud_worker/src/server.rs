@@ -41,7 +41,7 @@ use kvengine::{
         StreamingDecision,
     },
     table::{
-        ChecksumType, Error as TableError,
+        ChecksumType,
         columnar::ColumnarMetaCache,
         file::File,
         fts::{FtsCache, FtsDeltaCache},
@@ -719,17 +719,11 @@ async fn read_coprocessor_body(
                 (Some(data), length)
             }
         };
-        let admission = match limiter.acquire(length) {
-            Ok(guard) => Ok(guard),
-            Err(exceeded) => match ia_ctx {
-                IaCtx::Enabled(manager, _) => manager.acquire_memory(length, limiter).await,
-                _ => Err(TableError::MemoryLimitExceeded(exceeded)),
-            },
+        let admission = match ia_ctx {
+            IaCtx::Enabled(manager, _) => manager.acquire_memory(length, limiter).await,
+            _ => limiter.acquire(length),
         };
-        let memory_guard = admission.map_err(|err| {
-            if !matches!(err, TableError::MemoryLimitExceeded(_)) {
-                warn!("reclaim IA memory for shared admission failed"; "err" => ?err);
-            }
+        let memory_guard = admission.map_err(|_| {
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
             crate::common::make_response(
                 StatusCode::SERVICE_UNAVAILABLE,
