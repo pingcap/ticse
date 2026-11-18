@@ -7397,6 +7397,121 @@ def RaftEngine() -> RowPanel:
 
 def CloudWorkerService() -> RowPanel:
     layout = Layout(title="Cloud Worker Service")
+    fair_selectors = [
+        'name="cop-worker"',
+        'instance=~"$worker_instance"',
+        'keyspace_id=~"$keyspace_id"',
+    ]
+    fair_groups = ["instance", "keyspace_id"]
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Worker Fair Queue Length",
+                description="Per-keyspace queued slices sampled before enqueue. These are histogram quantiles, not instantaneous queue depth.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                metric="tikv_yatp_pool_keyspace_fair_queue_length",
+                label_selectors=fair_selectors,
+                by_labels=fair_groups,
+                skip_default_instance=True,
+                hide_count=True,
+                hide_p9999=True,
+                additional_groupby=False,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Worker Dispatch Queue Wait",
+                description="Enqueue to worker dispatch for each task slice, by worker and keyspace. Excludes suspended time.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds",
+                label_selectors=fair_selectors,
+                by_labels=fair_groups,
+                skip_default_instance=True,
+                hide_count=True,
+                hide_p9999=True,
+                additional_groupby=False,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Worker Fair Keyspace Groups",
+                description="Keyspace groups retained in the worker fair queue, including idle groups until periodic cleanup.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_yatp_pool_keyspace_fair_queue_group_count",
+                            label_selectors=[
+                                'name="cop-worker"',
+                                'instance=~"$worker_instance"',
+                            ],
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{instance}}",
+                    )
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Worker Keyspace CPU Slice",
+                description="Thread CPU time per worker task poll, by worker and keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
+                label_selectors=fair_selectors,
+                by_labels=fair_groups,
+                skip_default_instance=True,
+                hide_count=True,
+                hide_p9999=True,
+                additional_groupby=False,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Worker Keyspace CPU / Poll Wall Time Rate",
+                description="CPU and wall seconds spent inside execution polls per second. Excludes queue and asynchronous IO wait, not request E2E latency.",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            metric,
+                            label_selectors=fair_selectors,
+                            by_labels=fair_groups,
+                            skip_default_instance=True,
+                        ),
+                        legend_format=label + "-{{instance}}-KSID-{{keyspace_id}}",
+                    )
+                    for metric, label in [
+                        (
+                            "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum",
+                            "cpu",
+                        ),
+                        ("tikv_yatp_pool_keyspace_task_wall_seconds_total", "wall"),
+                    ]
+                ],
+            ),
+            graph_panel(
+                title="Worker Synchronous IA Reads",
+                description="Cumulative synchronous IA reads entered on the cop-worker fair pool since process start. Any positive value is unexpected. Uses the total so the first observed event is visible. Zero counters are omitted by /metrics, so no data does not prove zero reads. Check scrape health and metric retention. Keyspace and backtrace are in the worker warning log.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_cop_worker_sync_read_total",
+                            label_selectors=[
+                                'job=~"coprocessor-worker"',
+                                'instance=~"$worker_instance"',
+                            ],
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{instance}}",
+                    )
+                ],
+            ),
+        ]
+    )
     layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="Compaction Request duration",

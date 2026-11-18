@@ -3606,14 +3606,9 @@ mod tests {
     fn new_test_active_set_queue(
         pool_name: &str,
         max_active_keyspaces: usize,
+        policy: KeyspaceQueuePolicy,
     ) -> YatpKeyspaceFairQueue {
-        YatpKeyspaceFairQueue::new(
-            pool_name,
-            None,
-            None,
-            KeyspaceQueuePolicy::Multilevel,
-            max_active_keyspaces,
-        )
+        YatpKeyspaceFairQueue::new(pool_name, None, None, policy, max_active_keyspaces)
     }
 
     /// Promotes every keyspace whose usage in a one-second window reaches the
@@ -3638,103 +3633,109 @@ mod tests {
 
     #[test]
     fn test_active_set_routes_long_tail_keyspaces_into_bounded_lanes() {
-        let queue = new_test_active_set_queue("test-active-set-routes-long-tail", 4);
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            let queue = new_test_active_set_queue("test-active-set-routes-long-tail", 4, policy);
 
-        // Many distinct keyspaces share the two lanes of a K=4 active set and
-        // report to the aggregated tail metrics target.
-        for keyspace_id in 0..1_000 {
-            queue.push(new_test_task(u64::from(keyspace_id), Some(keyspace_id)));
-            assert_eq!(queue.metrics_key(keyspace_id), KeyspaceMetricsKey::Tail);
+            // Many distinct keyspaces share the two lanes of a K=4 active set and
+            // report to the aggregated tail metrics target.
+            for keyspace_id in 0..1_000 {
+                queue.push(new_test_task(u64::from(keyspace_id), Some(keyspace_id)));
+                assert_eq!(queue.metrics_key(keyspace_id), KeyspaceMetricsKey::Tail);
+            }
+            assert_eq!(queue.inner.group_count(), 2);
+            for _ in 0..1_000 {
+                pop_task_id(&queue);
+            }
+            assert!(queue.pop().is_empty());
         }
-        assert_eq!(queue.inner.group_count(), 2);
-        for _ in 0..1_000 {
-            pop_task_id(&queue);
-        }
-        assert!(queue.pop().is_empty());
     }
 
     #[test]
     fn test_active_set_promotion_starts_group_without_credit_and_resets_lane() {
-        const HEAVY_KEYSPACE_ID: u32 = 1;
-        let queue = new_test_active_set_queue("test-active-set-promotion", 4);
-        let recorder = queue.get_fairness_ledger();
-        let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            const HEAVY_KEYSPACE_ID: u32 = 1;
+            let queue = new_test_active_set_queue("test-active-set-promotion", 4, policy);
+            let recorder = queue.get_fairness_ledger();
+            let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
 
-        // The heavy keyspace's usage is charged to its lane before promotion.
-        queue.push(new_test_task(1, Some(HEAVY_KEYSPACE_ID)));
-        assert_eq!(pop_task_id(&queue), 1);
-        recorder.increase_vt(queue.route(HEAVY_KEYSPACE_ID), 500_000);
-        recorder.record_usage(HEAVY_KEYSPACE_ID, 500_000);
-        tick_active_set(&queue);
-        assert_eq!(
-            queue.route(HEAVY_KEYSPACE_ID),
-            KeyspaceGroupKey::Keyspace(HEAVY_KEYSPACE_ID)
-        );
-        assert_eq!(
-            queue.metrics_key(HEAVY_KEYSPACE_ID),
-            KeyspaceMetricsKey::Keyspace(HEAVY_KEYSPACE_ID)
-        );
+            // The heavy keyspace's usage is charged to its lane before promotion.
+            queue.push(new_test_task(1, Some(HEAVY_KEYSPACE_ID)));
+            assert_eq!(pop_task_id(&queue), 1);
+            recorder.increase_vt(queue.route(HEAVY_KEYSPACE_ID), 500_000);
+            recorder.record_usage(HEAVY_KEYSPACE_ID, 500_000);
+            tick_active_set(&queue);
+            assert_eq!(
+                queue.route(HEAVY_KEYSPACE_ID),
+                KeyspaceGroupKey::Keyspace(HEAVY_KEYSPACE_ID)
+            );
+            assert_eq!(
+                queue.metrics_key(HEAVY_KEYSPACE_ID),
+                KeyspaceMetricsKey::Keyspace(HEAVY_KEYSPACE_ID)
+            );
 
-        // The promoted keyspace starts at the maximum virtual time, while its
-        // former lane returns to the lower bound, so the lane neighbor runs
-        // first even though it was pushed later.
-        queue.push(new_test_task(2, Some(HEAVY_KEYSPACE_ID)));
-        queue.push(new_test_task(3, Some(neighbor)));
-        assert_eq!(pop_task_id(&queue), 3);
-        assert_eq!(pop_task_id(&queue), 2);
+            // The promoted keyspace starts at the maximum virtual time, while its
+            // former lane returns to the lower bound, so the lane neighbor runs
+            // first even though it was pushed later.
+            queue.push(new_test_task(2, Some(HEAVY_KEYSPACE_ID)));
+            queue.push(new_test_task(3, Some(neighbor)));
+            assert_eq!(pop_task_id(&queue), 3);
+            assert_eq!(pop_task_id(&queue), 2);
+        }
     }
 
     #[test]
     fn test_active_set_pop_moves_promoted_backlog_out_of_lane() {
-        const HEAVY_KEYSPACE_ID: u32 = 1;
-        let queue = new_test_active_set_queue("test-active-set-backlog-migration", 4);
-        let recorder = queue.get_fairness_ledger();
-        let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
-        let migrations = &queue
-            .classifier
-            .as_ref()
-            .unwrap()
-            .metrics_for_test()
-            .lane_task_migrations;
-        let migrations_before = migrations.get();
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            const HEAVY_KEYSPACE_ID: u32 = 1;
+            let queue = new_test_active_set_queue("test-active-set-backlog-migration", 4, policy);
+            let recorder = queue.get_fairness_ledger();
+            let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
+            let migrations = &queue
+                .classifier
+                .as_ref()
+                .unwrap()
+                .metrics_for_test()
+                .lane_task_migrations;
+            let migrations_before = migrations.get();
 
-        // A burst from the heavy keyspace queues in its lane ahead of a
-        // neighbor's task before the heavy keyspace is promoted.
-        for task_id in 1..=3 {
-            queue.push(new_test_task(task_id, Some(HEAVY_KEYSPACE_ID)));
-        }
-        queue.push(new_test_task(10, Some(neighbor)));
-        recorder.increase_vt(queue.route(HEAVY_KEYSPACE_ID), 500_000);
-        recorder.record_usage(HEAVY_KEYSPACE_ID, 500_000);
-        tick_active_set(&queue);
-
-        // The first pop moves the queued burst to the heavy keyspace's own
-        // group and returns the neighbor's task instead. Moves are not
-        // dispatches, so the neighbor waited behind no dispatched slice.
-        match queue.pop() {
-            PopResult::Ready(mut task) => {
-                assert_eq!(task.task_cell.mut_extras().task_id(), 10);
-                let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
-                let waited = YatpDispatchContext::with_tls(|ctx| {
-                    ctx.unwrap().fair_queue_waited_task_slices()
-                });
-                assert_eq!(waited, Some(0));
+            // A burst from the heavy keyspace queues in its lane ahead of a
+            // neighbor's task before the heavy keyspace is promoted.
+            for task_id in 1..=3 {
+                queue.push(new_test_task(task_id, Some(HEAVY_KEYSPACE_ID)));
             }
-            _ => panic!("the neighbor's task should be ready"),
-        }
-        assert_eq!(
-            queue.fair_queue_popped_task_count.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(migrations.get() - migrations_before, 3);
-        assert_eq!(queue.inner.len(), 3);
-        for task_id in 1..=3 {
+            queue.push(new_test_task(10, Some(neighbor)));
+            recorder.increase_vt(queue.route(HEAVY_KEYSPACE_ID), 500_000);
+            recorder.record_usage(HEAVY_KEYSPACE_ID, 500_000);
+            tick_active_set(&queue);
+
+            // The first pop moves the queued burst to the heavy keyspace's own
+            // group and returns the neighbor's task instead. Moves are not
+            // dispatches, so the neighbor waited behind no dispatched slice.
+            match queue.pop() {
+                PopResult::Ready(mut task) => {
+                    assert_eq!(task.task_cell.mut_extras().task_id(), 10);
+                    let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
+                    let waited = YatpDispatchContext::with_tls(|ctx| {
+                        ctx.unwrap().fair_queue_waited_task_slices()
+                    });
+                    assert_eq!(waited, Some(0));
+                }
+                _ => panic!("the neighbor's task should be ready"),
+            }
             assert_eq!(
-                pop_task_id_and_keyspace(&queue),
-                (task_id, HEAVY_KEYSPACE_ID)
+                queue.fair_queue_popped_task_count.load(Ordering::Relaxed),
+                1
             );
+            assert_eq!(migrations.get() - migrations_before, 3);
+            assert_eq!(queue.inner.len(), 3);
+            for task_id in 1..=3 {
+                assert_eq!(
+                    pop_task_id_and_keyspace(&queue),
+                    (task_id, HEAVY_KEYSPACE_ID)
+                );
+            }
+            assert!(queue.pop().is_empty());
         }
-        assert!(queue.pop().is_empty());
     }
 
     /// Pops one slice and charges `used` wall time for it the way a pool
@@ -3761,109 +3762,115 @@ mod tests {
 
     #[test]
     fn test_active_set_evicted_backlog_is_charged_to_its_dispatch_group() {
-        const EVICTED_KEYSPACE_ID: u32 = 1;
-        const PROMOTED_KEYSPACE_ID: u32 = 2;
-        const BUSY_KEYSPACE_ID: u32 = 3;
-        const TAIL_KEYSPACE_ID: u32 = 5;
-        let queue = new_test_active_set_queue("test-active-set-evicted-backlog", 2);
-        let ledger = queue.get_fairness_ledger();
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            const EVICTED_KEYSPACE_ID: u32 = 1;
+            const PROMOTED_KEYSPACE_ID: u32 = 2;
+            const BUSY_KEYSPACE_ID: u32 = 3;
+            const TAIL_KEYSPACE_ID: u32 = 5;
+            let queue = new_test_active_set_queue("test-active-set-evicted-backlog", 2, policy);
+            let ledger = queue.get_fairness_ledger();
 
-        // Fill both active slots.
-        ledger.record_usage(EVICTED_KEYSPACE_ID, 1_000_000);
-        ledger.record_usage(BUSY_KEYSPACE_ID, 1_000_000);
-        tick_active_set(&queue);
+            // Fill both active slots.
+            ledger.record_usage(EVICTED_KEYSPACE_ID, 1_000_000);
+            ledger.record_usage(BUSY_KEYSPACE_ID, 1_000_000);
+            tick_active_set(&queue);
 
-        // A backlog queues in a member's dedicated group, and the member is
-        // replaced because it was idle in the window.
-        for task_id in 0..50 {
-            queue.push(new_test_task(task_id, Some(EVICTED_KEYSPACE_ID)));
+            // A backlog queues in a member's dedicated group, and the member is
+            // replaced because it was idle in the window.
+            for task_id in 0..50 {
+                queue.push(new_test_task(task_id, Some(EVICTED_KEYSPACE_ID)));
+            }
+            ledger.record_usage(BUSY_KEYSPACE_ID, 1_000_000);
+            ledger.record_usage(PROMOTED_KEYSPACE_ID, 1_000_000);
+            tick_active_set(&queue);
+            assert!(matches!(
+                queue.route(EVICTED_KEYSPACE_ID),
+                KeyspaceGroupKey::Lane(_)
+            ));
+
+            // The backlog competes with an active keyspace and a lane keyspace.
+            // Each slice is charged to the group it was dispatched from, so the old
+            // group's virtual time advances and its backlog does not run ahead.
+            for task_id in 100..120 {
+                queue.push(new_test_task(task_id, Some(BUSY_KEYSPACE_ID)));
+                queue.push(new_test_task(task_id + 100, Some(TAIL_KEYSPACE_ID)));
+            }
+            let dispatched: Vec<u32> = (0..30)
+                .map(|_| dispatch_and_charge(&queue, Duration::from_millis(1)))
+                .collect();
+            let count =
+                |keyspace_id: u32| dispatched.iter().filter(|id| **id == keyspace_id).count();
+            assert!(count(EVICTED_KEYSPACE_ID) <= 15, "{:?}", dispatched);
+            assert!(count(BUSY_KEYSPACE_ID) >= 5, "{:?}", dispatched);
+            assert!(count(TAIL_KEYSPACE_ID) >= 5, "{:?}", dispatched);
         }
-        ledger.record_usage(BUSY_KEYSPACE_ID, 1_000_000);
-        ledger.record_usage(PROMOTED_KEYSPACE_ID, 1_000_000);
-        tick_active_set(&queue);
-        assert!(matches!(
-            queue.route(EVICTED_KEYSPACE_ID),
-            KeyspaceGroupKey::Lane(_)
-        ));
-
-        // The backlog competes with an active keyspace and a lane keyspace.
-        // Each slice is charged to the group it was dispatched from, so the old
-        // group's virtual time advances and its backlog does not run ahead.
-        for task_id in 100..120 {
-            queue.push(new_test_task(task_id, Some(BUSY_KEYSPACE_ID)));
-            queue.push(new_test_task(task_id + 100, Some(TAIL_KEYSPACE_ID)));
-        }
-        let dispatched: Vec<u32> = (0..30)
-            .map(|_| dispatch_and_charge(&queue, Duration::from_millis(1)))
-            .collect();
-        let count = |keyspace_id: u32| dispatched.iter().filter(|id| **id == keyspace_id).count();
-        assert!(count(EVICTED_KEYSPACE_ID) <= 15, "{:?}", dispatched);
-        assert!(count(BUSY_KEYSPACE_ID) >= 5, "{:?}", dispatched);
-        assert!(count(TAIL_KEYSPACE_ID) >= 5, "{:?}", dispatched);
     }
 
     #[test]
     fn test_active_set_membership_changes_do_not_lose_concurrent_tasks() {
-        const PRODUCER_COUNT: u64 = 4;
-        const TASKS_PER_PRODUCER: u64 = 2_000;
-        const KEYSPACE_COUNT: u64 = 64;
-        let total_tasks = PRODUCER_COUNT * TASKS_PER_PRODUCER;
-        let queue = Arc::new(new_test_active_set_queue(
-            "test-active-set-concurrent-membership",
-            4,
-        ));
-        let done = Arc::new(AtomicBool::new(false));
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            const PRODUCER_COUNT: u64 = 4;
+            const TASKS_PER_PRODUCER: u64 = 2_000;
+            const KEYSPACE_COUNT: u64 = 64;
+            let total_tasks = PRODUCER_COUNT * TASKS_PER_PRODUCER;
+            let queue = Arc::new(new_test_active_set_queue(
+                "test-active-set-concurrent-membership",
+                4,
+                policy,
+            ));
+            let done = Arc::new(AtomicBool::new(false));
 
-        // Keep promoting a different heavy keyspace, so that groups are
-        // created, replaced and drained while tasks are pushed, moved out of
-        // lanes and popped.
-        let classifier_handle = {
-            let queue = queue.clone();
-            let done = done.clone();
-            std::thread::spawn(move || {
-                let recorder = queue.get_fairness_ledger();
-                let mut keyspace_id = 0;
-                while !done.load(Ordering::Acquire) {
-                    recorder.record_usage(keyspace_id, 1_000_000);
-                    tick_active_set(&queue);
-                    keyspace_id = (keyspace_id + 1) % KEYSPACE_COUNT as u32;
-                    std::thread::yield_now();
-                }
-            })
-        };
-        let (tx, rx) = mpsc::channel();
-        let producer_handles: Vec<_> = (0..PRODUCER_COUNT)
-            .map(|producer| {
+            // Keep promoting a different heavy keyspace, so that groups are
+            // created, replaced and drained while tasks are pushed, moved out of
+            // lanes and popped.
+            let classifier_handle = {
                 let queue = queue.clone();
-                let tx = tx.clone();
+                let done = done.clone();
                 std::thread::spawn(move || {
-                    for index in 0..TASKS_PER_PRODUCER {
-                        let task_id = producer * TASKS_PER_PRODUCER + index;
-                        let keyspace_id = (task_id % KEYSPACE_COUNT) as u32;
-                        queue.push(new_test_task(task_id, Some(keyspace_id)));
-                        tx.send(()).unwrap();
+                    let recorder = queue.get_fairness_ledger();
+                    let mut keyspace_id = 0;
+                    while !done.load(Ordering::Acquire) {
+                        recorder.record_usage(keyspace_id, 1_000_000);
+                        tick_active_set(&queue);
+                        keyspace_id = (keyspace_id + 1) % KEYSPACE_COUNT as u32;
+                        std::thread::yield_now();
                     }
                 })
-            })
-            .collect();
-        drop(tx);
+            };
+            let (tx, rx) = mpsc::channel();
+            let producer_handles: Vec<_> = (0..PRODUCER_COUNT)
+                .map(|producer| {
+                    let queue = queue.clone();
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        for index in 0..TASKS_PER_PRODUCER {
+                            let task_id = producer * TASKS_PER_PRODUCER + index;
+                            let keyspace_id = (task_id % KEYSPACE_COUNT) as u32;
+                            queue.push(new_test_task(task_id, Some(keyspace_id)));
+                            tx.send(()).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            drop(tx);
 
-        // Pop only after push-return notifications, matching the queue's
-        // bounded consistency contract.
-        let mut popped = Vec::with_capacity(total_tasks as usize);
-        for _ in 0..total_tasks {
-            rx.recv().unwrap();
-            popped.push(pop_task_id(&queue));
-        }
-        for handle in producer_handles {
-            handle.join().unwrap();
-        }
-        done.store(true, Ordering::Release);
-        classifier_handle.join().unwrap();
+            // Pop only after push-return notifications, matching the queue's
+            // bounded consistency contract.
+            let mut popped = Vec::with_capacity(total_tasks as usize);
+            for _ in 0..total_tasks {
+                rx.recv().unwrap();
+                popped.push(pop_task_id(&queue));
+            }
+            for handle in producer_handles {
+                handle.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            classifier_handle.join().unwrap();
 
-        popped.sort_unstable();
-        assert_eq!(popped, (0..total_tasks).collect::<Vec<_>>());
-        assert!(queue.pop().is_empty());
+            popped.sort_unstable();
+            assert_eq!(popped, (0..total_tasks).collect::<Vec<_>>());
+            assert!(queue.pop().is_empty());
+        }
     }
 
     #[test]

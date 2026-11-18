@@ -310,7 +310,90 @@ based on size or policy.
 - The worker reads data from DFS/S3 and can use a remote DFS cache
   to avoid repeated network reads.
 - Timeouts at multiple stages prevent worker overload.
-- Per-keyspace permits ensure fairness.
+- Per-keyspace permits bound concurrency.
+
+### Optional keyspace fair execution
+
+`coprocessor-fairness.enabled` is a startup-only switch, default off. When on,
+snapshot construction, IA prefetch, coprocessor execution and response encoding
+run in one request on the worker-owned `cop-worker` YATP pool. HTTP IO, initial
+request decode, blacklist and limiter waits stay on Tokio. This covers DAG,
+Analyze and checksum. The separate gRPC delegate path keeps its execution policy.
+`SnapCtx::prepare_on_caller` keeps file preparation and segment prefetch futures
+on the caller. Each poll enters the appropriate Tokio IO runtime. Independent
+downloads and blocking file operations retain their existing executors.
+
+The pool reuses the effective Tokio execution-thread count, including explicit
+`CloudWorker::new` test counts. Production derives that count from CPU quota times
+`thread-pool-size-factor`, with the existing clamp and integer conversion. The
+pool uses the shared 10 MiB read-pool stack default, fixed concurrency, Normal
+priority, equal keyspace weights and per-keyspace task admission. Within each
+keyspace, ready task slices run in FIFO order. Yielded or woken tasks join the
+tail, without multilevel demotion or query-history priority. Scheduling IDs still
+use the request start timestamp and task ID. Cancellation registrations remain
+independent. There is no global admission controller or per-keyspace CPU
+cap. The existing coprocessor limiter still bounds in-flight requests and memory.
+
+`coprocessor-fairness.max-active-keyspaces` defaults to `0`. A nonzero value
+uses the shared [active-set policy](../../doc/features/large-scale-keyspace-fairness.md),
+with FIFO inside both dedicated groups and shared lanes. Preserve dispatch-group
+charging and count migrated slices only when dispatched. Tail metrics aggregate
+under `keyspace_id="tail"`, and rejection counters use the stable `keyspace="-"` label.
+
+Each execution poll enters the worker Tokio runtime and scopes tracker and
+resource-metering TLS to that poll. This supports Tokio timers and DFS/IA IO
+without keeping thread-local guards across migration. Execution futures are also
+destroyed inside that runtime context on cancellation. A queued request can be
+cancelled before snapshot construction. Started snapshot construction drains before
+cancellation destroys its owners: txn-file loads and IA-meta reads/writes use
+`spawn_blocking`, whose work can outlive a dropped join handle. Prefetch uses
+caller-owned async DFS futures and is cancellable, as are scan and encoding.
+Cancellation is checked at poll boundaries, after preparation drains (including
+errors), and before publishing a success. The task
+owns the permit and tracker through encoding and owns snapshot accounting until
+scan ends. The processing gauge counts started tasks until they finish, even
+after an HTTP disconnect. Queue wait and preparation consume the original deadline.
+Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
+including protobuf encoding and local file reads, cannot be preempted.
+Pool saturation returns HTTP 503. Both modes create the deadline before waiting
+for a permit. ON anchors it to `handle_start` and uses the remaining budget for
+permit acquisition and execution through encoding. Permit wait timeout remains
+HTTP 503 with `wait_timeout`. After admission, ON deadline failures use
+`process_timeout` and HTTP 500, with protobuf `server_is_busy` when requested.
+OFF retains its existing stage-specific timeout responses and starts tracker
+accounting after snapshot construction. ON includes caller-polled snapshot work
+in request accounting.
+
+The service owner closes admission, cancels and drains tasks, stops the periodic
+maintenance thread, and joins YATP before Tokio and resource metering shut down.
+Idle maintenance uses the existing shared queue/metric cleanup intervals without
+TiKV's automatic scaling manager. Request handles cannot submit after owner
+shutdown. Snapshot draining has no hard time bound: neither per-chunk S3 timeouts
+nor retry limits bound every admission wait or blocking file operation. A shutdown
+timeout must not release resource accounting while those operations still run.
+
+`kv_engine_ia_cop_worker_sync_read_total` records entry into the synchronous IA
+bridge during a fair-pool poll, before it can block. One warning includes keyspace,
+file ID and backtrace. It detects missing async paths without changing read
+results. Ordinary local file reads are still synchronous. The Cloud Worker
+Service dashboard shows this counter per instance as a cumulative total. Any
+positive value is unexpected. `/metrics` omits zero counters, so a rate-only
+alert can miss the first observed read. The scraper must retain
+`kv_engine_ia_cop_worker_sync_read_total`. Missing data is not proof of zero reads.
+
+`coprocessor-keyspace-metrics` is a separate startup-only switch, default false.
+Enable it for the Cloud Worker Service fairness panels, which select
+`name="cop-worker"` and the worker instance/keyspace. Cardinality grows with the
+active worker/keyspace pairs. The scraper must retain `tikv_yatp_.*` and
+`tikv_unified_read_pool_.*`. Queue length is sampled on enqueue and group count
+includes idle groups until cleanup. Response details and finished logs report
+cumulative queue wait, poll wall and poll CPU durations through scan completion.
+Pool metrics also include encoding. `process_duration` remains scan-stage wall
+time, including rescheduling and asynchronous IO waits.
+The response uses the existing `ExecDetailsV2.read_pool_task_details` field.
+The originating CSE node can overwrite it with its own read-pool details, so use
+worker logs and metrics for worker attribution. A separate protobuf field is
+deferred.
 
 ### Timeouts, response size, and DFS cache
 
@@ -371,6 +454,10 @@ Key metrics:
 - `tikv_worker_remote_cop_request_duration_seconds`
 - Request and failure metrics use bounded top-level request types and
   stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+- Fair-execution cancellation uses failure reason `cancelled`, separate from
+  `process_error`. Execution and HTTP cancellation share one atomic decision
+  for the terminal outcome and failure reason. The first recorded result wins,
+  even if a disconnect races the final execution poll. OFF records directly.
 - Completed scan work is recorded before RU discounting. HTTP request and stage
   duration histograms retain their success-path semantics.
 
