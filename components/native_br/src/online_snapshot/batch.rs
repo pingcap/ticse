@@ -45,9 +45,9 @@ use tikv_util::{box_err, box_try};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
-    KeyspaceSafePointLease, ONLINE_SNAPSHOT_REQUEST_CONCURRENCY, PreparedOnlinePackSource,
-    SOURCE_REGION_RETRY_INTERVAL, SourceRegionVersion, SourceRegionVersionRef,
-    decode_captured_snapshot, decode_source_region_range, prepare_store,
+    KeyspaceSafePointLease, ONLINE_SNAPSHOT_REQUEST_CONCURRENCY, OnlineSnapshotBarrier,
+    PreparedOnlinePackSource, SOURCE_REGION_RETRY_INTERVAL, SourceRegionVersion,
+    SourceRegionVersionRef, decode_captured_snapshot, decode_source_region_range,
     scan_source_regions_after_operator_drain, validate_captured_source_versions,
     validate_source_region_descendants, wait_while_schedule_guards_healthy,
 };
@@ -307,6 +307,39 @@ pub(super) async fn capture_online_pack_sources(
             Err(err) => initial_errors.push(Some(err)),
         }
     }
+    // Failed discovery needs no Store barrier. In particular, retain the
+    // original per-source deadline errors without starting more requests.
+    if pending.is_empty() {
+        return sources
+            .into_iter()
+            .zip(initial_errors)
+            .map(|(source, error)| {
+                let error =
+                    error.unwrap_or(Error::BackupEmptyForKeyspace(source.keyspace.get_id()));
+                (source.keyspace, Err(error))
+            })
+            .collect();
+    }
+    let barrier = match OnlineSnapshotBarrier::prepare(
+        context.pd_client.as_ref(),
+        context.security_manager,
+        context.client,
+        context.branch_ts,
+        context.timeout,
+        context.deadline,
+    )
+    .await
+    {
+        Ok(barrier) => barrier,
+        Err(err) => {
+            let err = SharedError::from(err);
+            return sources
+                .into_iter()
+                .map(|source| (source.keyspace, Err(err.clone().into())))
+                .collect();
+        }
+    };
+    fail::fail_point!("online_pack_after_store_barrier");
     let states = sources
         .iter()
         .map(|source| source.scheduling_guard.state())
@@ -322,14 +355,24 @@ pub(super) async fn capture_online_pack_sources(
             config.online_snapshot_capture_concurrency,
             config.max_retry,
             &states,
+            &barrier,
         )
         .await;
+    fail::fail_point!("online_pack_before_store_barrier_validation");
+    let barrier_error = barrier
+        .validate(context.pd_client.as_ref(), context.deadline)
+        .await
+        .err()
+        .map(SharedError::from);
     sources
         .into_iter()
         .zip(snapshots)
         .zip(leases)
         .zip(initial_errors)
         .map(|(((source, snapshots), lease), initial_error)| {
+            if let Some(err) = &barrier_error {
+                return (source.keyspace, Err(err.clone().into()));
+            }
             let result = match initial_error {
                 Some(err) => Err(err),
                 None => snapshots.and_then(|snapshots| {
@@ -352,6 +395,7 @@ impl CaptureContext<'_> {
         capture_concurrency: usize,
         max_retry: usize,
         guards: &[RestoreScheduleGuardState],
+        barrier: &OnlineSnapshotBarrier,
     ) -> Vec<Result<Vec<OnlinePackSnapshotShard>>> {
         let mut snapshots = (0..baselines.len()).map(|_| Vec::new()).collect::<Vec<_>>();
         let mut failures: Vec<Option<Error>> = (0..baselines.len()).map(|_| None).collect();
@@ -422,7 +466,7 @@ impl CaptureContext<'_> {
             // Bound Store requests independently of Region receive admission.
             // Each admitted Store still sends all of its batches serially.
             let mut requests = stream::iter(stores.into_values())
-                .map(|regions| self.capture_store(regions, guards))
+                .map(|regions| self.capture_store(regions, guards, barrier))
                 .buffer_unordered(capture_concurrency);
             pending = deferred;
             while let Some((captured, holes, error)) = requests.next().await {
@@ -591,6 +635,7 @@ impl CaptureContext<'_> {
         &self,
         regions: Vec<PendingCapture>,
         guards: &[RestoreScheduleGuardState],
+        barrier: &OnlineSnapshotBarrier,
     ) -> (
         Vec<(usize, OnlinePackSnapshotShard)>,
         Vec<PendingCapture>,
@@ -612,7 +657,9 @@ impl CaptureContext<'_> {
                 .into_iter()
                 .map(|source| guards[source].clone())
                 .collect::<Vec<_>>();
-            let (completed, pending, error) = self.capture_store_batch(batch, &batch_guards).await;
+            let (completed, pending, error) = self
+                .capture_store_batch(batch, &batch_guards, barrier)
+                .await;
             captured.extend(completed);
             holes.extend(pending);
             if error.is_some() {
@@ -626,6 +673,7 @@ impl CaptureContext<'_> {
         &self,
         regions: Vec<PendingCapture>,
         guards: &[RestoreScheduleGuardState],
+        barrier: &OnlineSnapshotBarrier,
     ) -> (
         Vec<(usize, OnlinePackSnapshotShard)>,
         Vec<PendingCapture>,
@@ -638,21 +686,17 @@ impl CaptureContext<'_> {
             .collect::<HashMap<_, _>>();
         let mut captured = Vec::with_capacity(holes.len());
         let result = wait_while_schedule_guards_healthy(guards, async {
+            if !barrier.prepared_store_ids.contains(&store_id) {
+                return Err(box_err!(
+                    "Store {} is outside the online snapshot barrier; retry the entire attempt",
+                    store_id
+                ));
+            }
             let timeout = self
                 .deadline
                 .cap_timeout(self.timeout, "Store batch capture")?;
             let response = tokio::time::timeout(timeout, async {
                 let store = self.pd_client.get_store_async(store_id).await?;
-                // Cheap after successful preparation; repeating also handles
-                // Store restarts and newly discovered leader Stores.
-                prepare_store(
-                    self.security_manager,
-                    self.client,
-                    &store,
-                    self.branch_ts,
-                    timeout,
-                )
-                .await?;
                 let request = OnlineSnapshotBatchRequest {
                     branch_ts: self.branch_ts,
                     regions: holes
@@ -933,6 +977,52 @@ mod tests {
 
     use super::*;
 
+    fn store_barrier(store_ids: impl IntoIterator<Item = u64>) -> OnlineSnapshotBarrier {
+        let store_ids = store_ids.into_iter().collect::<HashSet<_>>();
+        OnlineSnapshotBarrier {
+            prepared_store_ids: store_ids.clone(),
+            store_ids,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_capture_rejects_store_outside_barrier_before_request() {
+        use test_pd_client::TestPdClient;
+
+        let pd = Arc::new(TestPdClient::new(1, false));
+        pd.set_bootstrap(true);
+        let security = pd.get_security_mgr();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let context = CaptureContext {
+            pd_client: pd,
+            security_manager: &security,
+            client: &client,
+            branch_ts: 100,
+            timeout: Duration::from_secs(5),
+            deadline: RestoreDeadline::after(Duration::from_secs(5)).unwrap(),
+            buffer: CaptureBuffer::new(dir.path().to_path_buf(), 0).unwrap(),
+            discovery_limit: Semaphore::new(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY),
+        };
+        let guard = RestoreScheduleGuardState::with_valid_until_for_test(
+            Instant::now() + Duration::from_secs(60),
+        );
+        let mut region = pending(1);
+        region.leader.set_store_id(2);
+        // PD has no Store 2: reaching Store lookup would return a different error.
+        let (captured, holes, error) = context
+            .capture_store_batch(vec![region], &[guard], &store_barrier([1]))
+            .await;
+        assert!(captured.is_empty());
+        assert_eq!(holes.len(), 1);
+        assert!(
+            error
+                .unwrap()
+                .to_string()
+                .contains("outside the online snapshot barrier")
+        );
+    }
+
     #[tokio::test]
     async fn test_capture_limits_concurrent_stores_and_completes_serial_batches() {
         use std::{
@@ -1001,9 +1091,6 @@ mod tests {
                         first_batches.clone(),
                     );
                     async move {
-                        if request.uri().path() == "/kvengine/online-snapshot/prepare" {
-                            return Ok::<_, Infallible>(Response::new(Body::empty()));
-                        }
                         assert_eq!(
                             request.uri().path(),
                             "/kvengine/online-snapshot/capture-batch"
@@ -1043,13 +1130,15 @@ mod tests {
                             active_total.fetch_sub(1, Ordering::SeqCst);
                             Ok::<_, Infallible>(Bytes::from(bytes))
                         }));
-                        Ok(Response::builder()
-                            .header(
-                                http::header::CONTENT_TYPE,
-                                ONLINE_SNAPSHOT_BATCH_CONTENT_TYPE,
-                            )
-                            .body(body)
-                            .unwrap())
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .header(
+                                    http::header::CONTENT_TYPE,
+                                    ONLINE_SNAPSHOT_BATCH_CONTENT_TYPE,
+                                )
+                                .body(body)
+                                .unwrap(),
+                        )
                     }
                 }))
             }
@@ -1084,7 +1173,14 @@ mod tests {
             Instant::now() + Duration::from_secs(60),
         );
         let result = context
-            .capture_regions(regions, &[&baseline], capture_concurrency, 1, &[guard])
+            .capture_regions(
+                regions,
+                &[&baseline],
+                capture_concurrency,
+                1,
+                &[guard],
+                &store_barrier(1..=counts.len() as u64),
+            )
             .await;
         server.abort();
         assert_eq!(result.len(), 1);
@@ -1200,7 +1296,9 @@ mod tests {
                 Instant::now() + Duration::from_secs(60),
             ),
         ];
-        let (captured, holes, error) = context.capture_store(regions, &guards).await;
+        let (captured, holes, error) = context
+            .capture_store(regions, &guards, &store_barrier([1]))
+            .await;
         server.abort();
         assert!(error.unwrap().to_string().contains("lease expired"));
         assert_eq!(holes.len(), ONLINE_SNAPSHOT_BATCH_MAX_REGIONS);
@@ -1346,7 +1444,7 @@ mod tests {
             Instant::now() + Duration::from_secs(60),
         );
         let result = context
-            .capture_regions(regions, &[&baseline], 1, 4, &[guard])
+            .capture_regions(regions, &[&baseline], 1, 4, &[guard], &store_barrier([1]))
             .await;
         server.abort();
         assert_eq!(result.into_iter().next().unwrap().unwrap().len(), 2);

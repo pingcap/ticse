@@ -30,11 +30,12 @@ use kvenginepb::ChangeSet;
 use kvproto::{
     coprocessor::DelegateResponse,
     keyspacepb::KeyspaceMeta,
-    metapb::{Peer, Region, Store},
+    metapb::{Peer, Region, Store, StoreState},
 };
 use pd_client::{
     PdClient,
     pd_control::{OpKind, Operator, PdControl},
+    util::get_all_stores_except_tiflash_async,
 };
 use protobuf::Message;
 use security::{HttpClient, SecurityManager};
@@ -208,6 +209,81 @@ async fn prepare_store(
     let request = Request::post(uri).body(Body::empty()).unwrap();
     send_request_to_store(request, store, client, timeout).await?;
     Ok(())
+}
+
+/// Protects online packed captures with a cluster-wide commit barrier.
+/// Followers must be prepared too: they can become leaders after another Region
+/// was captured. Membership is checked after the last capture, before accepting
+/// any result. Late preparation of a newly joined Store cannot repair an
+/// earlier capture.
+struct OnlineSnapshotBarrier {
+    store_ids: HashSet<u64>,
+    prepared_store_ids: HashSet<u64>,
+}
+
+impl OnlineSnapshotBarrier {
+    async fn prepare(
+        pd_client: &dyn PdClient,
+        security_manager: &SecurityManager,
+        client: &HttpClient,
+        branch_ts: u64,
+        timeout: Duration,
+        deadline: RestoreDeadline,
+    ) -> Result<Self> {
+        let stores = deadline
+            .run("online snapshot barrier Store discovery", async {
+                Ok(get_all_stores_except_tiflash_async(pd_client, false).await?)
+            })
+            .await?;
+        let store_ids = stores.iter().map(Store::get_id).collect();
+        let prepared_store_ids = stream::iter(
+            stores
+                .into_iter()
+                .filter(|store| store.get_state() != StoreState::Tombstone),
+        )
+        .map(|store| async move {
+            deadline
+                .run(
+                    "online snapshot Store barrier",
+                    prepare_store(
+                        security_manager,
+                        client,
+                        &store,
+                        branch_ts,
+                        deadline.cap_timeout(timeout, "online snapshot Store barrier")?,
+                    ),
+                )
+                .await?;
+            Ok::<_, Error>(store.get_id())
+        })
+        .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
+        .try_collect::<HashSet<_>>()
+        .await?;
+        if prepared_store_ids.is_empty() {
+            return Err(box_err!("online snapshot barrier has no active Stores"));
+        }
+        Ok(Self {
+            store_ids,
+            prepared_store_ids,
+        })
+    }
+
+    async fn validate(&self, pd_client: &dyn PdClient, deadline: RestoreDeadline) -> Result<()> {
+        // Include tombstones so a Store that joined and left during capture is
+        // still detected. Store IDs are never reused within a cluster.
+        let stores = deadline
+            .run("online snapshot barrier Store validation", async {
+                Ok(get_all_stores_except_tiflash_async(pd_client, false).await?)
+            })
+            .await?;
+        let store_ids = stores.iter().map(Store::get_id).collect::<HashSet<_>>();
+        if self.store_ids != store_ids {
+            return Err(box_err!(
+                "Store membership changed during online snapshot capture; retry the entire attempt"
+            ));
+        }
+        Ok(())
+    }
 }
 
 async fn scan_source_regions(

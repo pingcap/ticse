@@ -384,10 +384,10 @@ keyspaces at one live-PD timestamp without lightweight backups or WAL replay.
 Boundary preparation, pre-T Region scans, and scheduling-guard installation run
 concurrently across keyspaces before selecting the shared timestamp. GC
 safe-point leases then protect all sources until publication completes. Source
-scheduling guards fence capture. Keyspace preparation, initial GC-lease
-acquisition, topology scans, and retry scans use an internal request concurrency
-limit of 32. `online-snapshot-capture-concurrency` bounds concurrent Store
-captures, including Store preparation, independently of metadata requests.
+scheduling guards fence capture. Keyspace and Store barrier preparation,
+initial GC-lease acquisition, topology scans, and retry scans use an internal
+request concurrency limit of 32. `online-snapshot-capture-concurrency` bounds
+concurrent Store captures independently of preparation and metadata requests.
 The client buffers and decodes at most two Region payloads at a time.
 Completed memtable allocations stay in memory
 within the request's `online-pack-memtable-memory-limit` (default 1 GiB);
@@ -403,6 +403,9 @@ Each keyspace's local engine cache is reclaimed after materialization,
 so completed keyspaces do not accumulate disk usage.
 Temporary disk capacity must accommodate pending capture spills and the current
 keyspace's engine cache.
+Store-side capture checks local leadership before acquiring a KVEngine snapshot;
+it does not validate the leader lease or use ReadIndex. Replica freshness is a
+separate requirement that the cluster-wide commit barrier alone cannot prove.
 Each capture's validated leader-local Region version and range are compared
 with the pre-T baseline, allowing only split transitions. Packing needs no
 post-capture source scan or file-reference dump: subsequent source changes do
@@ -431,7 +434,13 @@ nearby holes or scanning a whole keyspace when worthwhile. At equal page counts,
 a whole-keyspace scan may read at most twice the estimated local metadata.
 Broader responses are filtered to holes before split-only validation and
 recapture; changes to already captured ranges do not invalidate their snapshots.
-Store restarts and leader moves repeat Store preparation.
+Before capture, every non-TiFlash, non-tombstone Store completes the backup-ts
+barrier, including follower-only Stores. Capture accepts only prepared Store IDs;
+a final membership check includes tombstones to detect Stores that joined and
+left during the attempt. Membership changes fail the entire capture attempt:
+late preparation cannot repair an earlier snapshot. `storage.check_backup_ts`
+must stay enabled. A restart loses the capture preparation marker and may
+require a new attempt; capture failures use the existing outer retry budget.
 Transient missing leaders and retryable PD failures during rediscovery keep
 the original holes pending within the same retry budget. Topology violations
 remain terminal even if another concurrent scan fails transiently. Initial

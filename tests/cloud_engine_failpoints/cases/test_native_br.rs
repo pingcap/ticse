@@ -2038,6 +2038,197 @@ fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
 }
 
 #[test]
+fn test_online_pack_store_barrier_prepares_followers_before_capture() {
+    run_online_pack_store_barrier(StoreBarrierChange::TransferLeader);
+}
+
+#[test]
+fn test_online_pack_store_barrier_rejects_new_store() {
+    run_online_pack_store_barrier(StoreBarrierChange::AddStore);
+}
+
+#[test]
+fn test_online_pack_store_barrier_detects_new_tombstone_store() {
+    run_online_pack_store_barrier(StoreBarrierChange::AddTombstone);
+}
+
+#[derive(Clone, Copy)]
+enum StoreBarrierChange {
+    TransferLeader,
+    AddStore,
+    AddTombstone,
+}
+
+fn run_online_pack_store_barrier(change: StoreBarrierChange) {
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packing::{PackConfig, ReportPackBackupStepTrait},
+    };
+
+    struct Reporter;
+    impl ReportPackBackupStepTrait for Reporter {}
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("online_pack_store_barrier_");
+    let transfer = matches!(change, StoreBarrierChange::TransferLeader);
+    let node_ids = alloc_node_id_vec(if transfer { 3 } else { 1 });
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = false;
+        conf.storage.check_backup_ts = true;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .build();
+    cluster.wait_region_replicated(&[], node_ids.len());
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        1,
+        "ks1".into(),
+        &Default::default(),
+        false,
+    ));
+    let mut client = cluster.new_client();
+    client.split_keyspace(1);
+    let primary = i_to_keyspace_key(1)(0);
+    let secondary = i_to_keyspace_key(1)(16);
+    client.split(&i_to_keyspace_key(1)(8));
+    for key in [&primary, &secondary] {
+        cluster.wait_region_replicated(key, node_ids.len());
+    }
+    let pd_client = cluster.get_pd_client();
+    let primary_region = pd_client.get_region(&primary).unwrap();
+    let original_leader = cluster.leader_of_region(primary_region.get_id()).unwrap();
+    // Keep all source Regions on one leader Store. The other source replicas
+    // must receive the barrier even though they will not serve a capture yet.
+    if transfer {
+        let secondary_region = pd_client.get_region(&secondary).unwrap();
+        let peer = secondary_region
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_store_id() == original_leader.get_store_id())
+            .unwrap()
+            .clone();
+        cluster.transfer_leader(secondary_region.get_id(), peer);
+    }
+    let mutations = TxnMutations::from_normal(vec![
+        put(primary.clone(), b"primary".to_vec()),
+        put(secondary, b"secondary".to_vec()),
+    ]);
+    let start_ts = client.get_ts();
+    client
+        .kv_prewrite(primary.clone().into(), None, mutations, start_ts)
+        .unwrap();
+    // Allocate the commit timestamp before the backup selects its timestamp,
+    // but leave the primary commit pending until leadership has moved.
+    let commit_ts = client.get_ts();
+    let control = TestPdControlServer::start(&runtime, pd_client.clone(), |_| None);
+    let config = RestoreConfig {
+        pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+        online_snapshot_attempt_timeout: ReadableDuration::secs(120),
+        ..RestoreConfig::default_for_test()
+    };
+    let pause_point = if transfer {
+        "online_pack_after_store_barrier"
+    } else {
+        "online_pack_before_store_barrier_validation"
+    };
+    let (paused, _pause) = cfg_notify_once(pause_point);
+    let pack_config = PackConfig {
+        dfs: dfs_config.clone(),
+        ..Default::default()
+    };
+    let backup_pd = pd_client.clone();
+    let backup = thread::spawn(move || {
+        pack_backups_from_online_snapshot_with_cfg(
+            Arc::new(Reporter),
+            pack_config,
+            &["ks1".into()],
+            config,
+            backup_pd,
+            None,
+            std::convert::identity,
+        )
+    });
+    let resume = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), paused)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    match change {
+        StoreBarrierChange::TransferLeader => {
+            let peer = primary_region
+                .get_peers()
+                .iter()
+                .find(|peer| peer.get_store_id() != original_leader.get_store_id())
+                .unwrap()
+                .clone();
+            cluster.transfer_leader(primary_region.get_id(), peer.clone());
+            // Send the delayed request directly: the ordinary test client
+            // retries CommitTsExpired with a newer timestamp and masks the bug.
+            let mut context = kvproto::kvrpcpb::Context::default();
+            context.set_region_id(primary_region.get_id());
+            context.set_region_epoch(primary_region.get_region_epoch().clone());
+            context.set_peer(peer.clone());
+            let mut request = kvproto::kvrpcpb::CommitRequest::default();
+            request.set_context(context);
+            request.set_start_version(start_ts.into_inner());
+            request.set_commit_version(commit_ts.into_inner());
+            request.set_keys(vec![primary].into());
+            let response = client
+                .get_kv_client(peer.get_store_id())
+                .kv_commit(&request)
+                .unwrap();
+            assert!(!response.has_region_error(), "{:?}", response);
+            assert!(
+                response.get_error().has_commit_ts_expired(),
+                "{:?}",
+                response
+            );
+            assert!(
+                response
+                    .get_error()
+                    .get_commit_ts_expired()
+                    .get_min_commit_ts()
+                    > commit_ts.into_inner()
+            );
+        }
+        StoreBarrierChange::AddStore => {
+            cluster.start_node(alloc_node_id(), |_, conf| {
+                conf.dfs = dfs_config.clone();
+                conf.rfengine.lightweight_backup = false;
+            });
+        }
+        StoreBarrierChange::AddTombstone => {
+            // PD retains tombstones. A Store that joins and leaves while the
+            // job runs must not disappear from the final membership check.
+            let mut store = metapb::Store::default();
+            store.set_id(pd_client.alloc_id().unwrap());
+            store.set_state(Tombstone);
+            pd_client.put_store(store).unwrap();
+        }
+    }
+    resume.send(()).unwrap();
+    let mut outcomes = backup.join().unwrap().unwrap();
+    let outcome = outcomes.pop().unwrap().result;
+    if transfer {
+        outcome.unwrap();
+    } else {
+        let error = outcome.err().unwrap().to_string();
+        assert!(error.contains("Store membership changed"), "{}", error);
+        let (objects, _) = new_dfs_from_config(dfs_config)
+            .list_objects("", Some("packed_backup/online/"), Some(1000))
+            .unwrap();
+        assert!(
+            objects.is_empty(),
+            "failed captures must not publish a manifest"
+        );
+    }
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
 fn test_online_pack_batch_retries_only_holes_after_split() {
     run_online_pack_batch_hole_retry(true, 1, false);
 }
