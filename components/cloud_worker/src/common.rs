@@ -93,6 +93,9 @@ impl UploadMemoryReservation {
         total: usize,
         reason: &'static str,
     ) -> Result<(), Response<Body>> {
+        if total == self.metric.bytes {
+            return Ok(());
+        }
         if total > i64::MAX as usize {
             return Err(Self::reject(self.endpoint, reason));
         }
