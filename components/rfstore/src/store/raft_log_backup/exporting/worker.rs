@@ -436,7 +436,15 @@ impl PublishContext {
         if update.state.exported_index >= target.target_index {
             return Ok(update);
         }
-        let entries = self.fetch_region_entries(target, &mut update)?;
+        let mut entries = Vec::new();
+        self.raft.fetch_raft_entries_to(
+            target.peer_id,
+            update.state.exported_index + 1,
+            target.target_index + 1,
+            None,
+            &mut entries,
+            None,
+        )?;
         let dependencies = FileDependencies::from_entries(&entries)?;
         writer.append(target.region.id, entries)?;
         update.state.join(
@@ -449,38 +457,6 @@ impl PublishContext {
             .into(),
         );
         Ok(update)
-    }
-
-    /// Rebuilds the initial snapshot when the selected log range is compacted.
-    /// A second compaction error is returned if the frozen metadata still
-    /// cannot provide a readable baseline.
-    fn fetch_region_entries(
-        &self,
-        target: &Target,
-        update: &mut RegionUpdate,
-    ) -> Result<Vec<Entry>> {
-        let mut regenerated_snapshot = false;
-        loop {
-            let mut entries = Vec::new();
-            match self.raft.fetch_raft_entries_to(
-                target.peer_id,
-                update.state.exported_index + 1,
-                target.target_index + 1,
-                None,
-                &mut entries,
-                None,
-            ) {
-                Ok(_) => return Ok(entries),
-                Err(rfengine::Error::EntriesCompacted) if !regenerated_snapshot => {
-                    let initial = self.initial_snapshot_state(target, SnapshotReason::LogGc)?;
-                    let previous = std::mem::replace(&mut update.state, initial);
-                    update.state.join(previous);
-                    update.generated_initial_snapshot = true;
-                    regenerated_snapshot = true;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
     }
 
     /// Selects complete coverage for the frozen Region, including an existing

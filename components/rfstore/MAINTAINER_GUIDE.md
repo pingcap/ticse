@@ -562,8 +562,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   keyspace config. Export requires a complete single-keyspace shard range and
   a positive interval from a synced provider. Committed progress and backup
   requests reconsider eligibility without policy-driven peer wakeups.
-- Policy changes preserve published progress. A newer truncated boundary or a
-  Region version change requires a fresh initial snapshot. The provider
+- Policy changes preserve published progress. Publication builds a fresh
+  initial snapshot before reading logs when the truncated index has advanced
+  past published coverage or the Region version has changed. The provider
   retains its last synced config until it receives a fresh full list from PD.
 - Export follows the committed, preprocessed prefix so version changes are
   classified before publication. It reuses the apply scheduling position, with
