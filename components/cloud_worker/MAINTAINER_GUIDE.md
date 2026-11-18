@@ -144,7 +144,8 @@ Shutdown behavior:
   services: `Accepting -> Draining -> Drained`. `/readyz` then returns 503;
   HTTP dispatch rejects requests after authorization, except `/healthz`,
   `/metrics`, `/debug`, and `/debug/*`. `/healthz` remains 200 for liveness
-  compatibility. Permit waiters wake and reject, and compactor registration stops.
+  compatibility. Permit waiters and pre-admission coprocessor, compaction, and
+  load-data uploads wake and reject. Compactor registration stops.
 - Drain counts execution ownership, not connections or semaphore occupancy:
   detached preparation/compaction and batch item cancellation retain their
   guards; the batch coordinator retains a separate guard through merge/encode.

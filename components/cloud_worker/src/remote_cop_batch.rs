@@ -34,6 +34,7 @@ use crate::{
     server::{
         Context, DEFAULT_COP_TIMEOUT, get_cop_req_tag, get_dfs_remote_cache_addr,
         is_strict_file_memory_quota_err, make_coprocessor_response, memory_pressure_response,
+        receive_body_while_accepting,
     },
     worker_limiter::{AcceptedWork, Permit},
 };
@@ -149,8 +150,13 @@ pub(crate) async fn handle_remote_coprocessor_batch(
         );
     };
     let (parts, body) = request.into_parts();
+    let Some(bytes) =
+        receive_body_while_accepting(&ctx.lifecycle, hyper::body::to_bytes(body)).await
+    else {
+        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+    };
     let body = BoundedCoprocessorBatchBody {
-        bytes: hyper::body::to_bytes(body).await?,
+        bytes: bytes?,
         _guard: guard,
     };
     let Some(work) = ctx.lifecycle.try_admit() else {

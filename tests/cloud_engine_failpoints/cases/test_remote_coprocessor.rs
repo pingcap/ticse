@@ -921,6 +921,64 @@ fn test_worker_close_rejects_reused_http_connection_and_drains_unary() {
 }
 
 #[test]
+fn test_worker_shutdown_rejects_incomplete_uploads() {
+    use std::sync::mpsc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let worker = fixture.restart_with_memory_limit(1 << 30);
+    let uploads = fixture.runtime.block_on(async {
+        let mut uploads = Vec::new();
+        for path in ["/coprocessor/batch", "/compact", "/load_data", "/coprocessor"] {
+            let mut stream = tokio::net::TcpStream::connect(&fixture.worker_config().addr)
+                .await
+                .unwrap();
+            let headers = format!(
+                "POST {path} HTTP/1.1\r\nHost: worker\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n"
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            // Hyper sends 100 Continue when the handler starts reading the body.
+            let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+            let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut interim))
+                .await
+                .unwrap_or_else(|_| panic!("{} did not start reading the upload", path))
+                .unwrap();
+            assert_eq!(&interim, expected, "{path}");
+            stream.write_all(b"x").await.unwrap();
+            uploads.push((path, stream));
+        }
+        uploads
+    });
+
+    let (stopped, stopped_rx) = mpsc::channel();
+    let shutdown = std::thread::spawn(move || {
+        worker.shutdown();
+        let _ = stopped.send(());
+    });
+    // Keep each upload incomplete and connected until the worker responds and
+    // closes it.
+    fixture.runtime.block_on(async {
+        for (path, mut stream) in uploads {
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+                .await
+                .unwrap_or_else(|_| panic!("{} kept waiting for the rest of the upload", path))
+                .unwrap();
+            assert!(
+                response.starts_with(b"HTTP/1.1 503 "),
+                "{path}: {}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+    });
+    stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    shutdown.join().unwrap();
+    assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+}
+
+#[test]
 fn test_worker_shutdown_drains_detached_compaction() {
     use std::sync::mpsc;
 

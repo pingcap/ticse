@@ -317,6 +317,19 @@ fn should_reject_while_draining(lifecycle: &WorkerLifecycle, path: &str) -> bool
         && !lifecycle.is_accepting()
 }
 
+/// Returns `None` on closure, dropping the pending upload. Callers must still
+/// acquire execution admission after a successful read.
+pub(crate) async fn receive_body_while_accepting<T>(
+    lifecycle: &WorkerLifecycle,
+    receive: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = lifecycle.closed() => None,
+        result = receive => Some(result),
+    }
+}
+
 /// Runs an HTTP handler on the worker runtime, preserving handler results and
 /// returning HTTP 500 on join failure. Dropping this waiter detaches the task
 /// without aborting it or releasing its owned resources.
@@ -344,8 +357,12 @@ async fn handle_compaction(
     req: Request<Body>,
 ) -> hyper::Result<hyper::Response<Body>> {
     // Parse the request body to get the compaction request.
-    let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
-    let result: Result<CompactionRequest, _> = serde_json::from_slice(&body_bytes);
+    let Some(body_bytes) =
+        receive_body_while_accepting(&ctx.lifecycle, hyper::body::to_bytes(req.into_body())).await
+    else {
+        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+    };
+    let result: Result<CompactionRequest, _> = serde_json::from_slice(&body_bytes?);
     if let Err(err) = &result {
         return http_response!(http::StatusCode::BAD_REQUEST, err.to_string());
     }
@@ -850,7 +867,15 @@ async fn handle_coprocessor(
         );
         return Ok(memory_pressure_response());
     }
-    let body = match read_coprocessor_body(body, &ctx.memory_limiter, &ctx.ia_ctx).await {
+    let Some(body) = receive_body_while_accepting(
+        &ctx.lifecycle,
+        read_coprocessor_body(body, &ctx.memory_limiter, &ctx.ia_ctx),
+    )
+    .await
+    else {
+        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+    };
+    let body = match body {
         Ok(body) => body,
         Err(response) => {
             if response.status().is_server_error() {
@@ -884,10 +909,14 @@ async fn handle_load_data(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let load_data_manager = ctx.load_manager.clone();
     let (parts, body) = req.into_parts();
-    let body = hyper::body::to_bytes(body).await?;
+    let Some(body) =
+        receive_body_while_accepting(&ctx.lifecycle, hyper::body::to_bytes(body)).await
+    else {
+        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+    };
     spawn_and_await(
         ctx.clone(),
-        load_data::handle_load_data(load_data_manager, parts, body),
+        load_data::handle_load_data(load_data_manager, parts, body?),
     )
     .await
 }
