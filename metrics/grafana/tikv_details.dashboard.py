@@ -4297,6 +4297,31 @@ def TenantStoreLimiter() -> RowPanel:
                     )
                 ],
             ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Keyspace Store Wait P99",
+                tenant_note
+                + "Store wait for granted writes. Legacy is the original StoreLimiter "
+                "used in Observe. Limited and bypass are managed admission paths in Enforce. "
+                "Stable Legacy emits no samples. Region eligibility and ledger handoff "
+                "are excluded.",
+                UNITS.SECONDS,
+                [
+                    target(
+                        expr_histogram_quantile(
+                            0.99,
+                            prefix + "wait_seconds",
+                            label_selectors=keyspace,
+                            by_labels=tenant_labels + ["path"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format=tenant_legend + " / {{path}}",
+                    )
+                ],
+            ),
             panel(
                 "Keyspace Granted Acquisition P99",
                 tenant_note
