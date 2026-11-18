@@ -1041,7 +1041,7 @@ mod tests {
                 ..Default::default()
             });
         // Retain flush and txn files while omitting compaction outputs.
-        let (_, mut committed) = History::new(&a, 11, 7)
+        let (_, mut committed) = History::new(dfs.clone(), &a, 11, 7)
             .txn_file(&kvenginepb::TxnFileRef {
                 chunk_ids: vec![839, 853],
                 ..Default::default()

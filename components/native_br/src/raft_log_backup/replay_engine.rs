@@ -15,7 +15,7 @@
 //! Owns the temporary replay engine and materializes its durable output.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -23,8 +23,8 @@ use std::{
 
 use cloud_encryption::MasterKey;
 use cloud_server::TikvServer;
-use file_system::{IoRateLimitMode, IoRateLimiter, IoType};
-use kvengine::{Engine, PrepareOpts, ShardMeta, dfs::Dfs, limiter::StoreLimiter};
+use file_system::{IoRateLimitMode, IoRateLimiter};
+use kvengine::{Engine, ShardMeta, dfs::Dfs, limiter::StoreLimiter};
 use kvenginepb::ChangeSet;
 use pd_client::PdClient;
 use rfstore::store::StoreMsg;
@@ -39,8 +39,8 @@ use crate::{
 };
 
 /// Keeps replay state separate from restore initialization. Shards stay
-/// inactive during replay; explicit final flushes are applied before snapshots
-/// are returned.
+/// inactive during replay; final flush results update snapshot metadata before
+/// the engine closes.
 pub(super) struct ReplayEngine {
     engine: Engine,
     changes: mpsc::Receiver<StoreMsg>,
@@ -89,7 +89,6 @@ impl ReplayEngine {
 
     /// Persists tail memtables, closes the engine, and returns self-contained
     /// snapshots. Replay workers must have stopped before flushing starts.
-    /// Completed flushes use each shard's current encryption state.
     pub fn flush(self, metas: Vec<ShardMeta>, timeout: Duration) -> Result<Vec<ChangeSet>> {
         let started = Instant::now();
         let mut metas = metas
@@ -99,14 +98,16 @@ impl ReplayEngine {
                 (meta.id, meta)
             })
             .collect::<HashMap<_, _>>();
-        let mut pending = HashSet::with_capacity(metas.len());
+        let mut pending = HashMap::with_capacity(metas.len());
         for meta in metas.values_mut() {
             let shard = self.engine.get_shard_with_ver(meta.id, meta.ver)?;
             meta.max_ts = meta.max_ts.max(shard.get_max_ts());
             self.engine.flush_shard_for_restore(&shard)?;
-            let stats = shard.get_stats();
-            if !stats.flushed || stats.mem_table_size != 0 || stats.mem_table_count != 1 {
-                pending.insert(meta.id);
+            // Replay can seal several memtables. Results arrive in version
+            // order, so wait for the last sealed memtable's flush.
+            let version = shard.get_mem_table_max_version();
+            if version.is_not_zero() {
+                pending.insert(meta.id, version.into_inner());
             }
         }
         while !pending.is_empty() {
@@ -121,27 +122,19 @@ impl ReplayEngine {
                         err
                     )
                 })?;
-            // Compaction is disabled and this engine has no Store, so only
-            // explicit flushes can emit metadata changes.
+            // Replay snapshots are self-contained and compaction is disabled,
+            // so only normal flushes emit metadata changes here.
             let StoreMsg::GenerateEngineChangeSet(mut cs, _) = message else {
                 unreachable!("unexpected replay engine message: {:?}", message);
             };
-            let shard = self.engine.get_shard_with_ver(cs.shard_id, cs.shard_ver)?;
-            cs.sequence = shard.get_write_sequence().max(shard.get_meta_sequence()) + 1;
-            metas.get_mut(&cs.shard_id).unwrap().apply_change_set(&cs);
+            let meta = metas.get_mut(&cs.shard_id).unwrap();
+            // Offline metadata changes use a local sequence.
+            cs.sequence = meta.seq + 1;
+            meta.apply_change_set(&cs);
+            // Acknowledgment releases the next flush result for this shard.
             self.engine.meta_committed(&cs, false);
-            let prepared = self.engine.prepare_change_set(
-                cs,
-                PrepareOpts {
-                    encryption_state: shard.get_encryption_state(),
-                    io_type: IoType::Import,
-                    ..Default::default()
-                },
-            )?;
-            self.engine.apply_change_set(&prepared)?;
-            let stats = shard.get_stats();
-            if stats.flushed && stats.mem_table_size == 0 && stats.mem_table_count == 1 {
-                pending.remove(&shard.id);
+            if cs.get_flush().version == pending[&cs.shard_id] {
+                pending.remove(&cs.shard_id);
             }
         }
         Ok(metas

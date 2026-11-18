@@ -40,10 +40,8 @@ use crate::store::{
         NATIVE_BR_RAFT_LOG_BACKUP_REGION_WRITTEN_BYTES,
         NATIVE_BR_RAFT_LOG_BACKUP_REGION_WRITTEN_KEYS,
     },
-    peer::{get_preprocess_cmd, needs_preprocess},
+    peer::needs_preprocess,
     peer_storage::encode_snap_data,
-    recovery_log::prepare_txn_file_ref,
-    rlog,
 };
 
 struct ReplayContext {
@@ -322,8 +320,7 @@ impl Replayer {
             self.region.final_term = entry.term;
         }
         self.region
-            .replay_tail(&mut self.context.apply, entries)
-            .await?;
+            .apply_entries(&mut self.context.apply, entries.into())?;
         if self.region.sequence.is_complete() {
             self.region.finalize(&mut self.context.apply).await?;
         }
@@ -648,35 +645,7 @@ impl Applier {
         Ok(())
     }
 
-    async fn replay_tail(
-        &mut self,
-        ctx: &mut ApplyContext,
-        entries: VecDeque<eraftpb::Entry>,
-    ) -> kvengine::Result<()> {
-        let mut batch = Vec::new();
-        for entry in entries {
-            let txn_file_ref = get_preprocess_cmd(&entry).and_then(|request| {
-                let custom = rlog::get_custom_log(&request)?;
-                custom
-                    .is_txn_file_ref()
-                    .then(|| custom.get_txn_file_ref().unwrap())
-            });
-            if let Some(txn_file_ref) = txn_file_ref {
-                // Apply preceding property changes before resolving this file's
-                // encryption state. Keep recovery's Result-based preparation.
-                self.apply_entries(ctx, std::mem::take(&mut batch)).await?;
-                prepare_txn_file_ref(
-                    &ctx.engine,
-                    &txn_file_ref,
-                    self.applier.as_ref().unwrap().current_encryption_state(),
-                )?;
-            }
-            batch.push(entry);
-        }
-        self.apply_entries(ctx, batch).await
-    }
-
-    async fn apply_entries(
+    fn apply_entries(
         &mut self,
         ctx: &mut ApplyContext,
         entries: Vec<eraftpb::Entry>,
@@ -833,9 +802,93 @@ impl Drop for ReplayStats {
 
 #[cfg(test)]
 mod tests {
-    use kvengine::test_engine;
+    use api_version::ApiV2;
+    use kvengine::{
+        dfs::InMemFs,
+        test_engine::{self, SnapshotTestData},
+    };
+    use tikv_util::codec::bytes::encode_bytes;
 
     use super::*;
+    use crate::store::{
+        Engines,
+        bootstrap::initial_region,
+        peer_storage::{RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, load_raft_engine_meta},
+        raft_log_backup::testing::history::History,
+        tests::new_test_engines_with_dfs,
+    };
+
+    #[test]
+    fn test_replay_loads_encrypted_txn_file_on_demand() {
+        let keyspace_id = 1;
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut region = initial_region(1, 1, 1);
+        region.set_start_key(encode_bytes(&start));
+        region.set_end_key(encode_bytes(&end));
+        let key = [start.as_slice(), b"key"].concat();
+        let value = b"encrypted value";
+        let chunk_id = 41;
+        let commit_ts = 20;
+        let dfs = Arc::new(InMemFs::new());
+        let history = History::new(
+            dfs.clone(),
+            &region,
+            RAFT_INIT_LOG_INDEX + 1,
+            RAFT_INIT_LOG_TERM,
+        )
+        .enable_cmek(9)
+        .txn_file_put(chunk_id, &key, value, 10..commit_ts);
+
+        let (engines, _dir) =
+            new_test_engines_with_dfs(&region, dfs, |opts| opts.for_restore = true);
+        tikv_util::defer!(engines.kv.close());
+        let shard_id = region.id;
+        replay_with_uncached_chunk(&engines, region, history, chunk_id);
+
+        let mut expected = SnapshotTestData::default();
+        expected.put(&key, commit_ts, value);
+        expected.verify(&engines.kv, &[shard_id]);
+    }
+
+    fn replay_with_uncached_chunk(
+        engines: &Engines,
+        region: metapb::Region,
+        history: History,
+        chunk_id: u64,
+    ) {
+        let (shard_id, entries) = history.into_entries();
+        let target = entries.last().unwrap().index;
+        let engine = engines.kv.clone();
+        let raft = engines.raft.clone();
+        let shard = engine.get_shard(shard_id).unwrap();
+        assert!(!shard.is_encrypted());
+        let peer_id = region.get_peers().first().unwrap().id;
+        let snapshot = load_raft_engine_meta(&raft, peer_id).unwrap();
+        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
+        let first_index = meta.data_sequence + 1;
+
+        // Run chunk loading on the replay pool to avoid nesting blocking executors.
+        let pool = Pool::new(1);
+        let replay = pool
+            .pool
+            .spawn_handle(async move {
+                let mut replayer =
+                    Replayer::new(&engine, raft, region, shard, meta, target).await?;
+                replayer
+                    .preprocess_block(entries, first_index, target)
+                    .await?;
+                replayer.begin_tail().await?;
+                assert!(engine.get_txn_chunk_manager().get(chunk_id).is_none());
+                replayer.finish_tail().await?;
+                Ok::<_, kvengine::Error>(replayer.consumed_index())
+            })
+            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(replay).unwrap().unwrap(),
+            target
+        );
+    }
+
     fn lock_filter_snapshot(cfs: &[usize], split: bool) -> (kvenginepb::ChangeSet, bytes::Bytes) {
         use kvengine::table::{
             ChecksumType, InnerKey, NO_COMPRESSION, Value,

@@ -786,7 +786,9 @@ Restore materializes replay output before initializing the restore cluster
   metadata and memtables; `is_online_snapshot` gates source-voter placement,
   required scheduling guards, and target epoch fences.
 - Replay owns a separate engine and flushes its tail memtables into durable
-  snapshots before creating `BackupCluster`. Closing that engine establishes
+  snapshots before creating `BackupCluster`. Final flush results update snapshot
+  metadata directly so new SSTs are first loaded by the restore engine. Per-shard
+  acknowledgments drain all sealed memtables before close. Closing it establishes
   the restore boundary: table loading, encryption, and lock-resolution metadata
   are derived from the final snapshots. Only DFS, encryption context, and
   durable snapshots cross this boundary, including lock-only transaction-file

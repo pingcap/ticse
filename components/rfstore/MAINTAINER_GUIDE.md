@@ -1266,10 +1266,11 @@ Recover handler overview.
   ordinary payloads, including encrypted writes, remain opaque.
   Block publication ranges preserve continuity checks despite sparse entry
   indexes, while sanitized preprocessing tail entries must survive into apply.
-  Its scene suppresses asynchronous prepare messages. Final persistence uses
-  the shared restore flush. Source Region identity stays in the
-  checkpoint while apply uses synthetic peers. Each Region runs as an actor; its
-  handle keeps the mailbox open, preserving entry and checkpoint order.
+  The scene suppresses asynchronous prepare messages. KVEngine loads txn chunks
+  on demand using the shard's encryption state after preceding property updates.
+  Final persistence uses the shared restore flush. Source Region identity stays
+  in the checkpoint while apply uses synthetic peers. Each Region runs as an
+  actor; its handle keeps the mailbox open, preserving entry and checkpoint order.
   Each actor advances preprocessing and tail apply from publication coverage;
   checkpoint requests only observe its current state. The session joins replay
   workers before releasing its empty scratch RfEngine;
@@ -1850,7 +1851,8 @@ in the same source file's `mod tests`; avoid separate test directories or path
 redirects.
 DSLs accept existing runtime objects and use their state; they must not depend
 on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_log_backup/testing/history.rs)
-is shared with native BR through `testexport`, following production dependencies.
+is shared with native BR through `testexport`. It stages file dependencies in
+DFS so cases can open the replay engine with a cold cache.
 Keep wire-format expectations and the MVCC oracle independent of history construction.
 Before running tests after harness changes, repeat the dependency and redundancy
 review until a complete pass finds no further extraction or reuse to perform.
