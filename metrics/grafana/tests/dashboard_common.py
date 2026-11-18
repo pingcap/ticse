@@ -16,12 +16,14 @@ class Target(OptionalTargetFields):
 
 
 class GraphPanel(TypedDict, total=False):
+    id: int
     title: str
     panels: list["GraphPanel"]
     targets: list[Target]
 
 
 class Row(TypedDict):
+    id: int
     title: str
     panels: list[GraphPanel]
 

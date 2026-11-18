@@ -54,6 +54,24 @@ def setUpModule() -> None:
 
 
 class DashboardContractsTest(unittest.TestCase):
+    def test_raft_io_fairness_preserves_existing_panel_links(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path.name):
+                dashboard = load_dashboard(path)
+                # This row immediately follows the inserted fairness row.
+                propose = find_row(dashboard, "Raft Propose")
+                self.assertEqual(propose["id"], 154)
+                self.assertEqual(
+                    find_graph_panel(propose, "Raft proposals per ready")["id"], 155
+                )
+
+                ids = [
+                    item["id"]
+                    for row in dashboard["panels"]
+                    for item in (row, *row["panels"])
+                ]
+                self.assertEqual(len(ids), len(set(ids)))
+
     def test_raft_io_fairness_keeps_store_and_tenant_populations_separate(self):
         tenant_panels = (
             "Keyspace Charged Throughput",
