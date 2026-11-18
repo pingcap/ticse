@@ -2189,6 +2189,8 @@ def RaftIO() -> RowPanel:
 
 def RaftIOKeyspaceFairness() -> RowPanel:
     layout = Layout(title="Raft IO Keyspace Fairness")
+    # Explicit IDs keep existing Grafana panel links valid in both dashboards.
+    layout.row_panel.id = 2000
     tenant_selectors = ['keyspace_id=~"$keyspace_id"']
     store_selectors = ['instance=~"${instance:regex}"']
 
@@ -2230,16 +2232,19 @@ def RaftIOKeyspaceFairness() -> RowPanel:
     def fair_only(expression):
         return expr_operator(expression, "and on(instance)", enabled)
 
-    def panel(title, description, targets, unit=UNITS.SHORT):
-        return graph_panel(
+    def panel(panel_id, title, description, targets, unit=UNITS.SHORT):
+        graph = graph_panel(
             title=title,
             description=description,
             targets=targets,
             yaxes=yaxes(left_format=unit),
             null_point_mode=NULL_AS_NULL,
         )
+        graph.id = panel_id
+        return graph
 
     def quantiles(
+        panel_id,
         title,
         metric,
         description,
@@ -2265,11 +2270,12 @@ def RaftIOKeyspaceFairness() -> RowPanel:
                     legend_format=f"P{quantile * 100:.0f} {legend}",
                 )
             )
-        return panel(title, description, targets + list(extra_targets), unit)
+        return panel(panel_id, title, description, targets + list(extra_targets), unit)
 
     layout.row(
         [
             panel(
+                2001,
                 "Fairness Mode",
                 "Actual IO worker mode: 0 = FIFO, 1 = keyspace fairness. The switch is "
                 "startup-only; this is the running mode, not a pending configuration.",
@@ -2282,6 +2288,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
                 ],
             ),
             panel(
+                2002,
                 "Queued Work",
                 snapshot_note
                 + "Channel messages include configuration/control messages "
@@ -2305,6 +2312,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
                 ],
             ),
             panel(
+                2003,
                 "Active Keyspaces",
                 fair_only_note + snapshot_note + "Counts nonempty keyspace queues, "
                 "excluding idle ledgers and Store-wide barriers. Unaffected by the keyspace filter.",
@@ -2325,6 +2333,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
     layout.row(
         [
             panel(
+                2004,
                 "Keyspace Charged Throughput",
                 fair_only_note
                 + tenant_note
@@ -2347,6 +2356,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
                 UNITS.BYTES_SEC_IEC,
             ),
             panel(
+                2005,
                 "Keyspace Pending Units",
                 fair_only_note
                 + tenant_note
@@ -2377,6 +2387,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
     layout.row(
         [
             quantiles(
+                2006,
                 "Keyspace IO Queue Wait",
                 "rfstore_io_keyspace_persist_stage_seconds",
                 sampled_note + "From producer enqueue/seal to batch merge; excludes "
@@ -2386,6 +2397,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
                 tenant_legend,
             ),
             quantiles(
+                2007,
                 "Keyspace Shared Persist Duration",
                 "rfstore_io_keyspace_persist_stage_seconds",
                 sampled_note
@@ -2411,6 +2423,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
     layout.row(
         [
             panel(
+                2008,
                 "Barrier Blocked Entry Ratio",
                 fair_only_note
                 + tenant_note
@@ -2432,6 +2445,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
                 UNITS.PERCENT_UNIT,
             ),
             quantiles(
+                2009,
                 "Barrier Wait Duration",
                 "rfstore_io_fair_keyspace_barrier_wait_seconds",
                 fair_only_note
@@ -2450,6 +2464,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
     layout.row(
         [
             panel(
+                2010,
                 "Barrier Selections by Reason",
                 fair_only_note
                 + "Store-wide selected barriers by primary reason, not counts "
@@ -2468,6 +2483,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
                 UNITS.OPS_PER_SEC,
             ),
             panel(
+                2011,
                 "MVCC Bytes Carried by Barriers",
                 fair_only_note
                 + "Retained marked MVCC payload bytes carried inside selected "
@@ -2496,6 +2512,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
     layout.row(
         [
             quantiles(
+                2012,
                 "Persistence Unit Size",
                 "rfstore_io_persist_unit_estimated_bytes",
                 size_note
@@ -2506,6 +2523,7 @@ def RaftIOKeyspaceFairness() -> RowPanel:
                 unit=UNITS.BYTES_IEC,
             ),
             quantiles(
+                2013,
                 "Persist Batch Size",
                 "rfstore_io_persist_batch_estimated_bytes",
                 size_note
