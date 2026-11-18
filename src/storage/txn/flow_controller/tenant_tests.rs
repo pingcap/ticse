@@ -206,7 +206,7 @@ fn test_burst_update_preserves_selected_receipt_and_cancel_refunds_once() {
         state.waiting.insert(
             id,
             Waiting {
-                metric_keyspace: None,
+                metrics: OTHER_METRICS.clone(),
                 notify: None,
                 grant: None,
             },
@@ -984,34 +984,78 @@ async fn test_engine_failure_keeps_managed_bytes_but_refunds_region() {
 }
 
 #[tokio::test]
+async fn test_registered_request_records_grant_and_completion_while_registry_is_locked() {
+    for (mode, keyspace, path) in [
+        ("observe", 795_001, "legacy"),
+        ("enforce", 795_002, "bypass"),
+    ] {
+        let controller = new_controller(mode, 0);
+        // Isolate the per-request path from the periodic Store gauge publisher.
+        controller.state.lock().last_metrics = Instant::now() + Duration::from_secs(60);
+        let mut request = Box::pin(controller.acquire(
+            keyspace,
+            32,
+            Instant::now() + Duration::from_millis(50),
+            deadline(),
+        ));
+        assert!(poll!(request.as_mut()).is_pending());
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let registry = controller.metrics.lock();
+            scope.spawn(move || {
+                let mut permit = futures::executor::block_on(request).unwrap();
+                permit.mark_submitted();
+                permit.finish(WriteOutcome::Succeeded);
+                let _ = done.send(());
+            });
+            let finished = result.recv_timeout(Duration::from_secs(3));
+            drop(registry);
+            finished.unwrap();
+        });
+        let label = keyspace.to_string();
+        assert_eq!(BYTES.with_label_values(&["completed", &label]).get(), 32);
+        assert_eq!(
+            WAIT.with_label_values(&[path, &label]).get_sample_count(),
+            1
+        );
+        assert_eq!(
+            ACQUIRE_DURATION
+                .with_label_values(&["granted", &label])
+                .get_sample_count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_overflow_completion_keeps_original_metric_identity_after_registration() {
     let controller = new_controller("enforce", 0);
     let now = Instant::now();
     let keyspace = 990_000;
     let label = keyspace.to_string();
-    {
+    let mut pins: Vec<_> = {
         let mut metrics = controller.metrics.lock();
-        for key in 980_000..980_128 {
-            assert!(metrics.acquire(key, now));
-        }
-    }
+        (980_000..980_128)
+            .map(|key| metrics.acquire(key, now))
+            .collect()
+    };
     let mut overflow = controller
         .acquire(keyspace, 16, now, deadline())
         .await
         .unwrap();
-    assert!(!overflow.metric_activity.as_ref().unwrap().tracked);
+    assert_eq!(overflow.metrics.as_ref().unwrap().label, "other");
 
     // A different request registers this tenant after an idle slot is reclaimed.
     {
         let mut metrics = controller.metrics.lock();
-        metrics.release(980_000, now);
+        drop(pins.swap_remove(0));
         metrics.sweep(now + METRIC_IDLE_TTL + METRIC_SWEEP_INTERVAL);
     }
     let mut tracked = controller
         .acquire(keyspace, 8, Instant::now(), deadline())
         .await
         .unwrap();
-    assert!(tracked.metric_activity.as_ref().unwrap().tracked);
+    assert_eq!(tracked.metrics.as_ref().unwrap().label, label);
     tracked.finish(WriteOutcome::Succeeded);
     let completed = BYTES.with_label_values(&["completed", &label]);
     assert_eq!(completed.get(), 8);
@@ -1027,12 +1071,12 @@ async fn test_overflow_region_wait_keeps_grants_and_waits_in_original_metric_coh
     let now = Instant::now();
     let keyspace = 990_001;
     let label = keyspace.to_string();
-    {
+    let mut pins: Vec<_> = {
         let mut metrics = controller.metrics.lock();
-        for key in 970_000..970_128 {
-            assert!(metrics.acquire(key, now));
-        }
-    }
+        (970_000..970_128)
+            .map(|key| metrics.acquire(key, now))
+            .collect()
+    };
     let acquire = controller.acquire(
         keyspace,
         16,
@@ -1045,7 +1089,7 @@ async fn test_overflow_region_wait_keeps_grants_and_waits_in_original_metric_coh
     // The first acquisition is still waiting when another request gets a slot.
     {
         let mut metrics = controller.metrics.lock();
-        metrics.release(970_000, now);
+        drop(pins.swap_remove(0));
         metrics.sweep(now + METRIC_IDLE_TTL + METRIC_SWEEP_INTERVAL);
     }
     let mut tracked = controller
@@ -1075,24 +1119,25 @@ async fn test_overflow_region_wait_keeps_grants_and_waits_in_original_metric_coh
 fn test_metric_registry_bounds_active_tenants_and_reuses_idle_slots() {
     let now = Instant::now();
     let mut metrics = MetricRegistry::new(now);
-    for keyspace in 80_000..80_128 {
-        assert!(metrics.acquire(keyspace, now));
-    }
+    let mut pins: Vec<_> = (80_000..80_128)
+        .map(|keyspace| metrics.acquire(keyspace, now))
+        .collect();
     assert_eq!(metrics.tenants.len(), MAX_METRIC_TENANTS);
     let later = now + METRIC_IDLE_TTL + METRIC_SWEEP_INTERVAL;
-    assert!(!metrics.acquire(80_128, later));
-    assert_eq!(metrics.label(80_128), "other");
-    // Age alone never evicts a tenant with an outstanding request.
-    assert_eq!(metrics.tenants.len(), MAX_METRIC_TENANTS);
-    assert!(metrics.acquire(80_000, later));
-    metrics.release(80_000, later);
+    assert_eq!(metrics.acquire(80_128, later).label, "other");
+    let second = metrics.acquire(80_000, later);
+    assert!(Arc::ptr_eq(&pins[0], &second));
+    drop(second);
     metrics.sweep(later + METRIC_IDLE_TTL);
-    assert_eq!(metrics.tenants[&80_000].active_requests, 1);
-    metrics.release(80_000, later + METRIC_IDLE_TTL);
+    assert!(metrics.tenants.contains_key(&80_000));
+    let last = pins.swap_remove(0);
+    last.released_at(later + METRIC_IDLE_TTL);
+    last.released_at(later); // An earlier completion can publish later.
+    drop(last);
     metrics.sweep(later + METRIC_IDLE_TTL * 2 - Duration::from_secs(1));
     assert!(metrics.tenants.contains_key(&80_000));
     let expired = later + METRIC_IDLE_TTL * 2 + METRIC_SWEEP_INTERVAL;
-    assert!(metrics.acquire(80_128, expired));
+    assert_eq!(metrics.acquire(80_128, expired).label, "80128");
     assert!(!metrics.tenants.contains_key(&80_000));
     assert_eq!(metrics.tenants.len(), MAX_METRIC_TENANTS);
 }
@@ -1105,27 +1150,15 @@ fn test_metric_reclamation_removes_all_series_and_restarts_returning_counters() 
     let keyspace = 81_000;
     let label = keyspace.to_string();
     let mut metrics = MetricRegistry::new(now);
-    assert!(metrics.acquire(keyspace, now));
-    for event in [
-        "offered",
-        "granted",
-        "completed",
-        "refunded",
-        "retained",
-        "legacy_reserved",
-        "legacy_refunded",
-        "undetermined",
-        "unknown",
-    ] {
-        BYTES.with_label_values(&[event, &label]).inc_by(123);
+    let handle = metrics.acquire(keyspace, now);
+    for event in ByteEvent::iter() {
+        handle.record(event, 123);
     }
-    for path in ["legacy", "limited", "bypass"] {
-        WAIT.with_label_values(&[path, &label]).observe(0.1);
+    for path in WaitPath::iter() {
+        handle.record_wait(path, Duration::from_millis(100));
     }
-    for outcome in ["granted", "deadline", "full", "cancelled"] {
-        ACQUIRE_DURATION
-            .with_label_values(&[outcome, &label])
-            .observe(0.1);
+    for outcome in AcquireOutcome::iter() {
+        handle.record_acquire(outcome, Duration::from_millis(100));
     }
     for field in [
         "limited",
@@ -1165,12 +1198,14 @@ fn test_metric_reclamation_removes_all_series_and_restarts_returning_counters() 
             .count()
     };
     assert!(families().iter().all(|f| count(f) > 0));
-    metrics.release(keyspace, now);
+    handle.released_at(now);
+    drop(handle);
     metrics.sweep(now + METRIC_IDLE_TTL);
     assert!(families().iter().all(|f| count(f) == 0));
-    assert_eq!(metrics.label(keyspace), "other");
-    assert!(metrics.acquire(keyspace, now + METRIC_IDLE_TTL));
-    assert_eq!(BYTES.with_label_values(&["offered", &label]).get(), 0);
+    assert!(!metrics.tenants.contains_key(&keyspace));
+    let fresh = metrics.acquire(keyspace, now + METRIC_IDLE_TTL);
+    fresh.record(ByteEvent::Offered, 2);
+    assert_eq!(BYTES.with_label_values(&["offered", &label]).get(), 2);
     assert_eq!(
         WAIT.with_label_values(&["limited", &label])
             .get_sample_count(),
@@ -1199,27 +1234,27 @@ async fn test_metric_activity_survives_region_wait_and_retires_on_every_exit() {
         {
             let mut metrics = controller.metrics.lock();
             metrics.sweep(Instant::now() + METRIC_IDLE_TTL * 2);
-            assert_eq!(metrics.tenants[&keyspace].active_requests, 1);
+            assert!(Arc::strong_count(&metrics.tenants[&keyspace]) > 1);
         }
         drop(request);
         assert_eq!(
-            controller.metrics.lock().tenants[&keyspace].active_requests,
-            0
+            Arc::strong_count(&controller.metrics.lock().tenants[&keyspace]),
+            1
         );
         let mut permit = controller
             .acquire(keyspace, 32, Instant::now(), deadline())
             .await
             .unwrap();
         assert_eq!(
-            controller.metrics.lock().tenants[&keyspace].active_requests,
-            1
+            Arc::strong_count(&controller.metrics.lock().tenants[&keyspace]),
+            2
         );
         permit.mark_submitted();
         permit.finish(WriteOutcome::Succeeded);
         permit.finish(WriteOutcome::Succeeded);
         assert_eq!(
-            controller.metrics.lock().tenants[&keyspace].active_requests,
-            0
+            Arc::strong_count(&controller.metrics.lock().tenants[&keyspace]),
+            1
         );
         drop(permit);
         let result = controller
@@ -1232,7 +1267,7 @@ async fn test_metric_activity_survives_region_wait_and_retires_on_every_exit() {
             .await;
         assert!(matches!(result, Err(TenantWaitError::Deadline)));
         let mut metrics = controller.metrics.lock();
-        assert_eq!(metrics.tenants[&keyspace].active_requests, 0);
+        assert_eq!(Arc::strong_count(&metrics.tenants[&keyspace]), 1);
         metrics.sweep(Instant::now() + METRIC_IDLE_TTL * 3);
         assert!(!metrics.tenants.contains_key(&keyspace));
     }
@@ -1251,7 +1286,10 @@ async fn test_metrics_overflow_keeps_admission_and_accounting_intact() {
         );
     }
     assert_eq!(controller.metrics.lock().tenants.len(), MAX_METRIC_TENANTS);
-    assert_eq!(controller.metrics.lock().label(83_128), "other");
+    assert_eq!(
+        permits.last().unwrap().metrics.as_ref().unwrap().label,
+        "other"
+    );
     assert_eq!(
         controller.state.lock().policy.snapshot().inflight_requests,
         129
@@ -1267,7 +1305,7 @@ async fn test_metrics_overflow_keeps_admission_and_accounting_intact() {
             .lock()
             .tenants
             .values()
-            .all(|t| t.active_requests == 0)
+            .all(|t| Arc::strong_count(t) == 1)
     );
     controller
         .metrics
@@ -1287,7 +1325,7 @@ async fn test_unknown_completion_keeps_metric_entry_pinned_until_restart() {
     drop(permit);
     let mut metrics = controller.metrics.lock();
     metrics.sweep(Instant::now() + METRIC_IDLE_TTL * 2);
-    assert_eq!(metrics.tenants[&84_000].active_requests, 1);
+    assert!(metrics.tenants[&84_000].unresolved.load(Ordering::Relaxed));
     drop(metrics);
     assert!(!controller.state.lock().policy.drained());
 }
@@ -1305,8 +1343,8 @@ async fn test_idle_tick_reclaims_metrics_in_all_modes() {
         );
         {
             let mut metrics = controller.metrics.lock();
-            metrics.tenants.get_mut(&keyspace).unwrap().last_activity =
-                Instant::now() - METRIC_IDLE_TTL;
+            let tenant = Arc::get_mut(metrics.tenants.get_mut(&keyspace).unwrap()).unwrap();
+            tenant.created -= METRIC_IDLE_TTL + METRIC_SWEEP_INTERVAL;
             metrics.last_sweep = Instant::now() - METRIC_SWEEP_INTERVAL;
         }
         controller.set_mode(mode).unwrap();

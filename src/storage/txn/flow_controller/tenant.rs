@@ -20,8 +20,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -31,9 +31,10 @@ use kvengine::limiter::StoreLimiter;
 use lazy_static::lazy_static;
 use parking_lot::Mutex;
 use prometheus::{
-    GaugeVec, HistogramVec, IntCounterVec, exponential_buckets, register_gauge_vec,
-    register_histogram_vec, register_int_counter_vec,
+    GaugeVec, Histogram, HistogramVec, IntCounter, IntCounterVec, exponential_buckets,
+    register_gauge_vec, register_histogram_vec, register_int_counter_vec,
 };
+use strum::{AsRefStr, EnumCount, EnumIter, IntoEnumIterator};
 use tikv_util::{
     deadline::{Deadline, timeout_at},
     time::Instant as TiInstant,
@@ -107,14 +108,100 @@ const MAX_METRIC_TENANTS: usize = 128;
 const METRIC_IDLE_TTL: Duration = Duration::from_secs(300);
 const METRIC_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-struct MetricTenant {
+#[derive(Clone, Copy, AsRefStr, EnumCount, EnumIter)]
+#[strum(serialize_all = "snake_case")]
+enum ByteEvent {
+    Offered,
+    Granted,
+    Completed,
+    Refunded,
+    Retained,
+    LegacyReserved,
+    LegacyRefunded,
+    Undetermined,
+    Unknown,
+}
+
+#[derive(Clone, Copy, AsRefStr, EnumCount, EnumIter)]
+#[strum(serialize_all = "snake_case")]
+enum WaitPath {
+    Legacy,
+    Limited,
+    Bypass,
+}
+
+impl WaitPath {
+    fn managed(limited: bool) -> Self {
+        if limited { Self::Limited } else { Self::Bypass }
+    }
+}
+
+#[derive(Clone, Copy, AsRefStr, EnumCount, EnumIter)]
+#[strum(serialize_all = "snake_case")]
+enum AcquireOutcome {
+    Granted,
+    Deadline,
+    Full,
+    Cancelled,
+}
+
+/// Each request pins its original cohort with an Arc, including while queued.
+/// Lazy children keep unused paths and outcomes out of Prometheus.
+struct TenantMetrics {
     label: String,
-    active_requests: usize,
-    last_activity: Instant,
+    bytes: [OnceLock<IntCounter>; ByteEvent::COUNT],
+    waits: [OnceLock<Histogram>; WaitPath::COUNT],
+    acquisitions: [OnceLock<Histogram>; AcquireOutcome::COUNT],
+    created: Instant,
+    last_release_ns: AtomicU64,
+    unresolved: AtomicBool,
+}
+
+impl TenantMetrics {
+    fn new(label: String, now: Instant) -> Self {
+        Self {
+            label,
+            bytes: Default::default(),
+            waits: Default::default(),
+            acquisitions: Default::default(),
+            created: now,
+            last_release_ns: AtomicU64::new(0),
+            unresolved: AtomicBool::new(false),
+        }
+    }
+
+    fn record(&self, event: ByteEvent, bytes: usize) {
+        self.bytes[event as usize]
+            .get_or_init(|| BYTES.with_label_values(&[event.as_ref(), &self.label]))
+            .inc_by(bytes as u64);
+    }
+
+    fn record_wait(&self, path: WaitPath, duration: Duration) {
+        self.waits[path as usize]
+            .get_or_init(|| WAIT.with_label_values(&[path.as_ref(), &self.label]))
+            .observe(duration.as_secs_f64());
+    }
+
+    fn record_acquire(&self, outcome: AcquireOutcome, duration: Duration) {
+        self.acquisitions[outcome as usize]
+            .get_or_init(|| ACQUIRE_DURATION.with_label_values(&[outcome.as_ref(), &self.label]))
+            .observe(duration.as_secs_f64());
+    }
+
+    fn released_at(&self, now: Instant) {
+        // Concurrent completions can sample the clock in a different order.
+        let nanos = now.saturating_duration_since(self.created).as_nanos() as u64;
+        self.last_release_ns.fetch_max(nanos, Ordering::Relaxed);
+    }
+}
+
+lazy_static! {
+    static ref OTHER_METRICS: Arc<TenantMetrics> =
+        Arc::new(TenantMetrics::new("other".to_owned(), Instant::now()));
 }
 
 struct MetricRegistry {
-    tenants: HashMap<u32, MetricTenant>,
+    tenants: HashMap<u32, Arc<TenantMetrics>>,
     last_sweep: Instant,
 }
 
@@ -126,32 +213,17 @@ impl MetricRegistry {
         }
     }
 
-    fn acquire(&mut self, keyspace: u32, now: Instant) -> bool {
+    fn acquire(&mut self, keyspace: u32, now: Instant) -> Arc<TenantMetrics> {
         self.sweep(now);
-        if self.tenants.len() >= MAX_METRIC_TENANTS && !self.tenants.contains_key(&keyspace) {
-            return false;
+        if let Some(metrics) = self.tenants.get(&keyspace) {
+            return metrics.clone();
         }
-        let tenant = self
-            .tenants
-            .entry(keyspace)
-            .or_insert_with(|| MetricTenant {
-                label: keyspace.to_string(),
-                active_requests: 0,
-                last_activity: now,
-            });
-        tenant.active_requests += 1;
-        tenant.last_activity = now;
-        true
-    }
-
-    fn release(&mut self, keyspace: u32, now: Instant) {
-        let tenant = self.tenants.get_mut(&keyspace).unwrap();
-        tenant.active_requests -= 1;
-        tenant.last_activity = now;
-    }
-
-    fn label(&self, keyspace: u32) -> &str {
-        self.tenants.get(&keyspace).map_or("other", |t| &t.label)
+        if self.tenants.len() >= MAX_METRIC_TENANTS {
+            return OTHER_METRICS.clone();
+        }
+        let metrics = Arc::new(TenantMetrics::new(keyspace.to_string(), now));
+        self.tenants.insert(keyspace, metrics.clone());
+        metrics
     }
 
     fn sweep(&mut self, now: Instant) {
@@ -160,33 +232,27 @@ impl MetricRegistry {
         }
         self.last_sweep = now;
         self.tenants.retain(|_, tenant| {
-            if tenant.active_requests != 0
-                || now.saturating_duration_since(tenant.last_activity) < METRIC_IDLE_TTL
+            // Exclusive access ensures that queued grants, receipts and cancelled
+            // acquisitions have finished updating their cached children.
+            let Some(tenant) = Arc::get_mut(tenant) else {
+                return true;
+            };
+            let last_release =
+                tenant.created + Duration::from_nanos(*tenant.last_release_ns.get_mut());
+            if *tenant.unresolved.get_mut()
+                || now.saturating_duration_since(last_release) < METRIC_IDLE_TTL
             {
                 return true;
             }
-            // Removing the map entry alone would leave all Prometheus children
-            // registered. Serialize removal with every metric update so a late
-            // completion cannot recreate an evicted keyspace's series.
             let label = tenant.label.as_str();
-            for event in [
-                "offered",
-                "granted",
-                "completed",
-                "refunded",
-                "retained",
-                "legacy_reserved",
-                "legacy_refunded",
-                "undetermined",
-                "unknown",
-            ] {
-                let _ = BYTES.remove_label_values(&[event, label]);
+            for event in ByteEvent::iter() {
+                let _ = BYTES.remove_label_values(&[event.as_ref(), label]);
             }
-            for path in ["legacy", "limited", "bypass"] {
-                let _ = WAIT.remove_label_values(&[path, label]);
+            for path in WaitPath::iter() {
+                let _ = WAIT.remove_label_values(&[path.as_ref(), label]);
             }
-            for outcome in ["granted", "deadline", "full", "cancelled"] {
-                let _ = ACQUIRE_DURATION.remove_label_values(&[outcome, label]);
+            for outcome in AcquireOutcome::iter() {
+                let _ = ACQUIRE_DURATION.remove_label_values(&[outcome.as_ref(), label]);
             }
             for field in [
                 "limited",
@@ -207,25 +273,6 @@ impl MetricRegistry {
             }
             false
         });
-    }
-}
-
-/// Pins metric identity until a request is cancelled or its receipt retires.
-/// This does not participate in admission or byte accounting.
-struct MetricActivity {
-    controller: Arc<TenantStoreLimiter>,
-    keyspace: u32,
-    tracked: bool,
-}
-
-impl Drop for MetricActivity {
-    fn drop(&mut self) {
-        if self.tracked {
-            self.controller
-                .metrics
-                .lock()
-                .release(self.keyspace, Instant::now());
-        }
     }
 }
 
@@ -255,8 +302,7 @@ impl Mode {
 }
 
 struct Waiting {
-    // Fixed at acquisition; None remains in the overflow metric cohort.
-    metric_keyspace: Option<u32>,
+    metrics: Arc<TenantMetrics>,
     notify: Option<oneshot::Sender<()>>,
     grant: Option<Grant>,
 }
@@ -379,25 +425,6 @@ impl TenantStoreLimiter {
             metrics: Mutex::new(MetricRegistry::new(now)),
             pressure_clock_origin,
         })
-    }
-
-    fn record(&self, event: &str, keyspace: Option<u32>, bytes: usize) {
-        let metrics = self.metrics.lock();
-        BYTES
-            .with_label_values(&[
-                event,
-                keyspace.map_or("other", |keyspace| metrics.label(keyspace)),
-            ])
-            .inc_by(bytes as u64);
-    }
-
-    fn record_wait(&self, path: &str, keyspace: Option<u32>, duration: Duration) {
-        let metrics = self.metrics.lock();
-        WAIT.with_label_values(&[
-            path,
-            keyspace.map_or("other", |keyspace| metrics.label(keyspace)),
-        ])
-        .observe(duration.as_secs_f64());
     }
 
     /// Publishes intent. New requests wait during ledger handoff; old receipts
@@ -558,16 +585,15 @@ impl TenantStoreLimiter {
         for grant in grants {
             // This is the service decision, before the request's next poll.
             // Completion and scheduler wake latency must not shift grant rates.
-            let waiting = state.waiting.get_mut(&grant.id);
-            let metric_keyspace = waiting.as_ref().and_then(|waiting| waiting.metric_keyspace);
-            self.record("granted", metric_keyspace, grant.bytes);
-            if let Some(waiting) = waiting {
+            if let Some(waiting) = state.waiting.get_mut(&grant.id) {
+                waiting.metrics.record(ByteEvent::Granted, grant.bytes);
                 waiting.grant = Some(grant);
                 if let Some(sender) = waiting.notify.take() {
                     let _ = sender.send(());
                 }
             } else {
-                self.record("refunded", metric_keyspace, grant.bytes);
+                OTHER_METRICS.record(ByteEvent::Granted, grant.bytes);
+                OTHER_METRICS.record(ByteEvent::Refunded, grant.bytes);
                 state.policy.refund(grant, now);
             }
         }
@@ -774,12 +800,11 @@ impl TenantStoreLimiter {
             let delay = self.store.consume(0, bytes);
             let permit = StorePermit {
                 controller: self.clone(),
-                metric_keyspace: None,
                 bytes,
                 owner: Some(Owner::FastLegacy),
                 submitted: false,
                 waited: !delay.is_zero(),
-                metric_activity: None,
+                metrics: None,
             };
             let ready = (Instant::now() + delay).max(region_ready);
             check_legacy_ready_time(ready, deadline)?;
@@ -787,15 +812,11 @@ impl TenantStoreLimiter {
             return Ok(permit);
         }
         let keyspace = keyspace();
-        let activity = MetricActivity {
-            controller: self.clone(),
-            keyspace,
-            tracked: self.metrics.lock().acquire(keyspace, Instant::now()),
-        };
+        let metrics = self.metrics.lock().acquire(keyspace, Instant::now());
         let mut observation = AcquireObservation {
-            activity: &activity,
+            metrics: &metrics,
             started: Instant::now(),
-            outcome: "cancelled",
+            outcome: AcquireOutcome::Cancelled,
         };
         let result = self
             .acquire_inner(
@@ -804,19 +825,15 @@ impl TenantStoreLimiter {
                 region_ready,
                 deadline,
                 is_cleanup,
-                activity.tracked.then_some(keyspace),
+                &metrics,
             )
             .await;
         observation.outcome = match &result {
-            Ok(_) => "granted",
-            Err(TenantWaitError::Deadline) => "deadline",
-            Err(TenantWaitError::Full) => "full",
+            Ok(_) => AcquireOutcome::Granted,
+            Err(TenantWaitError::Deadline) => AcquireOutcome::Deadline,
+            Err(TenantWaitError::Full) => AcquireOutcome::Full,
         };
-        drop(observation);
-        result.map(|mut permit| {
-            permit.metric_activity = Some(activity);
-            permit
-        })
+        result
     }
 
     async fn acquire_inner(
@@ -826,7 +843,7 @@ impl TenantStoreLimiter {
         region_ready: Instant,
         deadline: TiInstant,
         is_cleanup: bool,
-        metric_keyspace: Option<u32>,
+        metrics: &Arc<TenantMetrics>,
     ) -> Result<StorePermit, TenantWaitError> {
         let mut transition = None;
         let mut waited_transition = false;
@@ -879,15 +896,14 @@ impl TenantStoreLimiter {
                     drop(transition.take());
                     let permit = StorePermit {
                         controller: self.clone(),
-                        metric_keyspace,
                         bytes,
                         owner: Some(Owner::Legacy),
                         submitted: false,
                         waited: waited_transition || !delay.is_zero(),
-                        metric_activity: None,
+                        metrics: Some(metrics.clone()),
                     };
-                    self.record("offered", metric_keyspace, bytes);
-                    self.record("legacy_reserved", metric_keyspace, bytes);
+                    metrics.record(ByteEvent::Offered, bytes);
+                    metrics.record(ByteEvent::LegacyReserved, bytes);
                     let start = Instant::now();
                     let ready = (start + delay).max(region_ready);
                     check_legacy_ready_time(ready, deadline)?;
@@ -900,8 +916,8 @@ impl TenantStoreLimiter {
                                 .record_observed(keyspace, bytes, Instant::now());
                         }
                     }
-                    self.record("granted", metric_keyspace, bytes);
-                    self.record_wait("legacy", metric_keyspace, delay.min(start.elapsed()));
+                    metrics.record(ByteEvent::Granted, bytes);
+                    metrics.record_wait(WaitPath::Legacy, delay.min(start.elapsed()));
                     return Ok(permit);
                 }
                 Some(Ok(())) => {
@@ -915,7 +931,7 @@ impl TenantStoreLimiter {
                             continue;
                         }
                         let now = Instant::now();
-                        self.record("offered", metric_keyspace, bytes);
+                        metrics.record(ByteEvent::Offered, bytes);
                         if !pending_bytes_fit(bytes, 0, 0, self.max_pending_bytes, is_cleanup) {
                             state.policy.record_offered(keyspace, bytes, now);
                             self.drive(&mut state, now);
@@ -931,20 +947,15 @@ impl TenantStoreLimiter {
                                 .policy
                                 .try_grant_oversized(keyspace, bytes, now, is_cleanup)
                                 .map_err(|_| TenantWaitError::Full)?;
-                            self.record("granted", metric_keyspace, bytes);
-                            self.record_wait(
-                                if grant.limited { "limited" } else { "bypass" },
-                                metric_keyspace,
-                                Duration::ZERO,
-                            );
+                            metrics.record(ByteEvent::Granted, bytes);
+                            metrics.record_wait(WaitPath::managed(grant.limited), Duration::ZERO);
                             return Ok(StorePermit {
                                 controller: self.clone(),
-                                metric_keyspace,
                                 bytes,
                                 owner: Some(Owner::Managed(grant)),
                                 submitted: false,
                                 waited: waited_transition,
-                                metric_activity: None,
+                                metrics: Some(metrics.clone()),
                             });
                         }
                         // Other handoff futures can still hold capacity after
@@ -963,7 +974,7 @@ impl TenantStoreLimiter {
                         state.waiting.insert(
                             id,
                             Waiting {
-                                metric_keyspace,
+                                metrics: metrics.clone(),
                                 notify: Some(sender),
                                 grant: None,
                             },
@@ -992,19 +1003,14 @@ impl TenantStoreLimiter {
                         .and_then(|w| w.grant)
                         .expect("selected request owns its receipt");
                     drop(guard);
-                    self.record_wait(
-                        if grant.limited { "limited" } else { "bypass" },
-                        metric_keyspace,
-                        now.elapsed(),
-                    );
+                    metrics.record_wait(WaitPath::managed(grant.limited), now.elapsed());
                     return Ok(StorePermit {
                         controller: self.clone(),
-                        metric_keyspace,
                         bytes,
                         owner: Some(Owner::Managed(grant)),
                         submitted: false,
                         waited: waited_transition || queued,
-                        metric_activity: None,
+                        metrics: Some(metrics.clone()),
                     });
                 }
             }
@@ -1015,7 +1021,7 @@ impl TenantStoreLimiter {
         let mut state = self.state.lock();
         if let Some(waiting) = state.waiting.remove(&id) {
             if let Some(grant) = waiting.grant {
-                self.record("refunded", waiting.metric_keyspace, grant.bytes);
+                waiting.metrics.record(ByteEvent::Refunded, grant.bytes);
                 state.policy.refund(grant, Instant::now());
             } else {
                 state.policy.cancel_pending(id, Instant::now());
@@ -1030,22 +1036,20 @@ impl TenantStoreLimiter {
 // dropped. Observe acquisition once at every exit without changing WAIT's
 // existing successful Store-only measurement or the request's accounting owner.
 struct AcquireObservation<'a> {
-    activity: &'a MetricActivity,
+    metrics: &'a TenantMetrics,
     started: Instant,
-    outcome: &'static str,
+    outcome: AcquireOutcome,
 }
 
 impl Drop for AcquireObservation<'_> {
     fn drop(&mut self) {
-        let metrics = self.activity.controller.metrics.lock();
-        let label = if self.activity.tracked {
-            metrics.label(self.activity.keyspace)
-        } else {
-            "other"
-        };
-        ACQUIRE_DURATION
-            .with_label_values(&[self.outcome, label])
-            .observe(self.started.elapsed().as_secs_f64());
+        let now = Instant::now();
+        self.metrics
+            .record_acquire(self.outcome, now.duration_since(self.started));
+        // Successful acquisitions transfer the pin to the receipt.
+        if !matches!(self.outcome, AcquireOutcome::Granted) {
+            self.metrics.released_at(now);
+        }
     }
 }
 
@@ -1089,13 +1093,11 @@ enum Owner {
 /// submitted.
 pub struct StorePermit {
     controller: Arc<TenantStoreLimiter>,
-    // Immutable metric identity, independent of registration by later requests.
-    metric_keyspace: Option<u32>,
     bytes: usize,
     owner: Option<Owner>,
     submitted: bool,
     waited: bool,
-    metric_activity: Option<MetricActivity>,
+    metrics: Option<Arc<TenantMetrics>>,
 }
 
 impl StorePermit {
@@ -1121,7 +1123,6 @@ impl StorePermit {
             return;
         };
         let failed = outcome == WriteOutcome::Failed;
-        let fast = matches!(owner, Owner::FastLegacy);
         let legacy = !matches!(owner, Owner::Managed(_));
         let refunded = match owner {
             Owner::Legacy | Owner::FastLegacy => {
@@ -1150,20 +1151,19 @@ impl StorePermit {
             }
         };
         let event = match outcome {
-            WriteOutcome::Succeeded => "completed",
-            WriteOutcome::Failed if refunded && legacy => "legacy_refunded",
-            WriteOutcome::Failed if refunded => "refunded",
-            WriteOutcome::Failed => "retained",
+            WriteOutcome::Succeeded => ByteEvent::Completed,
+            WriteOutcome::Failed if refunded && legacy => ByteEvent::LegacyRefunded,
+            WriteOutcome::Failed if refunded => ByteEvent::Refunded,
+            WriteOutcome::Failed => ByteEvent::Retained,
             WriteOutcome::Undetermined => {
                 EVENTS.with_label_values(&["undetermined_completion"]).inc();
-                "undetermined"
+                ByteEvent::Undetermined
             }
         };
-        if !fast {
-            self.controller
-                .record(event, self.metric_keyspace, self.bytes);
+        if let Some(metrics) = self.metrics.take() {
+            metrics.record(event, self.bytes);
+            metrics.released_at(Instant::now());
         }
-        drop(self.metric_activity.take());
     }
 }
 
@@ -1178,12 +1178,9 @@ impl Drop for StorePermit {
             // Process restart is the recovery boundary for this poisoned write.
             // The receipt remains outstanding until restart. Keep its metric
             // entry pinned too, without retaining the controller Arc.
-            if let Some(activity) = &mut self.metric_activity {
-                activity.tracked = false;
-            }
-            if !matches!(self.owner, Some(Owner::FastLegacy)) {
-                self.controller
-                    .record("unknown", self.metric_keyspace, self.bytes);
+            if let Some(metrics) = &self.metrics {
+                metrics.record(ByteEvent::Unknown, self.bytes);
+                metrics.unresolved.store(true, Ordering::Relaxed);
             }
             EVENTS.with_label_values(&["unknown_completion"]).inc();
         }
