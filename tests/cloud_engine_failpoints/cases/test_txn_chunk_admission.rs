@@ -401,41 +401,49 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
 }
 
 #[test]
-fn test_txn_chunk_delayed_and_failed_dfs_retains_memory_until_drain() {
+fn test_txn_chunk_dfs_retains_admission_until_write_finishes() {
     let fixture = Fixture::with_config(2, 1, Duration::from_millis(500), |config| {
         config.dfs.conn_options.max_retry_count = 0;
+        // Leave room for the test to observe and release both gated PUTs.
+        config.dfs.conn_options.dispatch_timeout = ReadableDuration(Duration::from_secs(60));
     });
-    fixture.oss.set_put_delay("txn", Duration::from_secs(2));
-    let uploads = Arc::new(AtomicUsize::new(0));
-    let count = uploads.clone();
-    let _guard = FailpointGuard::new().cfg_callback("worker_txn_chunk_before_upload", move || {
-        count.fetch_add(1, Ordering::SeqCst);
-    });
-
-    // No HTTP waiter remains, but the DFS PUT still owns the output and charge.
+    let mut arrived = fixture.oss.gate_put_responses(".txn");
+    let mut wait_for_put = || {
+        fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), arrived.recv())
+                .await
+                .expect("DFS PUT must reach the response gate")
+                .unwrap()
+        })
+    };
+    // Admit the first upload before starting the second: the admission queue
+    // itself holds only one waiter, even when both permits are available.
     let first = fixture.post(true);
-    fixture.wait_for(|| uploads.load(Ordering::SeqCst) == 1);
+    let release_first = wait_for_put();
     let second = fixture.post(true);
-    fixture.wait_for(|| uploads.load(Ordering::SeqCst) == 2);
+    let release_second = wait_for_put();
+    drop(arrived);
+
+    // The PUTs still own their charge and permits after both clients disconnect.
     let held = reserved();
     assert!(held > 0.0);
     drop((first, second));
-    fixture
-        .runtime
-        .block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
-    assert_eq!(reserved(), held);
-    fixture.response(
+    let response = fixture.response(
         fixture.connect("GET", "keyspace_id=1"),
         StatusCode::SERVICE_UNAVAILABLE,
     );
+    assert!(response.ends_with("wait_timeout"), "{}", response);
+    assert_eq!(reserved(), held);
+    for release in [release_first, release_second] {
+        release.send(()).unwrap();
+    }
     fixture.wait_for(|| reserved() == 0.0);
 
     // An actual DFS error releases the charge, rather than leaking the budget.
-    fixture.oss.set_put_failure("txn", true);
+    fixture.oss.set_put_failure(".txn", true);
     fixture.response(fixture.post(true), StatusCode::INTERNAL_SERVER_ERROR);
     fixture.wait_for(|| reserved() == 0.0);
-    fixture.oss.set_put_failure("txn", false);
-    fixture.oss.set_put_delay("txn", Duration::ZERO);
+    fixture.oss.set_put_failure(".txn", false);
     fixture.response(fixture.post(true), StatusCode::OK);
     fixture.wait_for(|| reserved() == 0.0);
 }

@@ -528,8 +528,8 @@ mod tests {
         dfs,
         dfs::{Dfs, FileType, InMemFs},
         table::{
-            InnerKey, TxnChunk, TxnCtx, TxnFile, TxnFileId, TxnFileIterator, file::InMemFile,
-            sstable::BlockCache,
+            InnerKey, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2, TxnChunk, TxnCtx, TxnFile, TxnFileId,
+            TxnFileIterator, file::InMemFile, sstable::BlockCache,
         },
     };
     use tikv_util::memory::MemoryLimiter;
@@ -916,7 +916,10 @@ mod tests {
     fn test_create_txn_chunk() {
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         dfs.get_runtime().block_on(async {
-            for version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
+            for (version, expected_format) in [
+                (super::TXN_CHUNK_API_V1, TXN_FILE_FORMAT_V1),
+                (super::TXN_CHUNK_API_V2, TXN_FILE_FORMAT_V2),
+            ] {
                 for encrypted in [false, true] {
                     let encryption_key = encrypted.then(|| {
                         cloud_encryption::MasterKey::new(&[42; 32]).generate_encryption_key()
@@ -972,10 +975,7 @@ mod tests {
                     assert!(!chunk_data.is_empty());
                     assert!(limiter.used() >= chunk_data.len() as u64);
                     assert_quota_recovered(memory, &limiter);
-                    assert_eq!(
-                        txn_chunk_format_version(&chunk_data),
-                        super::api_version_to_txn_file_format_version(version)
-                    );
+                    assert_eq!(txn_chunk_format_version(&chunk_data), expected_format);
                     let txn_chunk = TxnChunk::new(
                         Arc::new(InMemFile::new(155, chunk_data)),
                         BlockCache::None,
