@@ -156,6 +156,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
         &switches,
         &oss,
         use_builtin_dfs,
+        enable_raft_log_export,
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
@@ -474,6 +475,7 @@ fn prepare_cluster(
     switches: &Switches,
     oss: &ObjectStorageService,
     use_builtin_dfs: bool,
+    enable_raft_log_export: bool,
 ) -> (ServerCluster, TestPdControlServer) {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
@@ -551,6 +553,7 @@ fn prepare_cluster(
         }
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
+        conf.pd.watch_keyspace_config = enable_raft_log_export;
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
         conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
         conf.security = security_conf.clone();

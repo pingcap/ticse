@@ -1165,6 +1165,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let _enter = runtime.enter();
     let nodes = alloc_node_id_vec(3);
     let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
+        conf.pd.watch_keyspace_config = true;
         conf.rfengine.lightweight_backup = true;
         conf.storage.check_backup_ts = true;
         conf.raft_store.enable_inner_key_offset = true;

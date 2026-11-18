@@ -1,16 +1,20 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Backup scheduling from the shared PD keyspace policy cache.
+//! Backup scheduling from PD keyspace config.
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use native_br::{error::Result, gc::GcService, raft_log_backup::RaftLogBackupClient};
-use pd_client::PdClient;
+use pd_client::{PdClient, keyspace_config::KeyspaceConfigProvider};
 use rfstore::store::raft_log_backup::policy::BackupPolicy;
 use tikv_util::{backoff::ExponentialBackoff, warn};
-use tokio::{runtime::Handle, sync::Semaphore, time::Instant};
+use tokio::{
+    runtime::Handle,
+    sync::{Semaphore, watch},
+    time::Instant,
+};
 use tokio_util::time::{DelayQueue, delay_queue::Key};
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
@@ -31,10 +35,21 @@ impl RaftLogBackupController {
         pd_client: Arc<dyn PdClient>,
         client: RaftLogBackupClient,
     ) -> Self {
-        let policy = BackupPolicy::new(runtime, pd_client.clone());
-        Self {
-            task: runtime.spawn(run(policy, pd_client, client)),
-        }
+        let config = Arc::new(KeyspaceConfigProvider::default());
+        let schedule = run(
+            BackupPolicy::new(config.clone()),
+            config.subscribe(),
+            pd_client.clone(),
+            client,
+        );
+        let watch = config.run(pd_client);
+        let task = runtime.spawn(async move {
+            tokio::select! {
+                _ = watch => {}
+                _ = schedule => {}
+            }
+        });
+        Self { task }
     }
 }
 
@@ -110,26 +125,30 @@ enum Action {
     Release,
 }
 
-async fn run(policy: BackupPolicy, pd_client: Arc<dyn PdClient>, client: RaftLogBackupClient) {
-    let mut desired = policy.subscribe();
-    desired.mark_changed();
+async fn run(
+    policy: BackupPolicy,
+    mut config_changes: watch::Receiver<()>,
+    pd_client: Arc<dyn PdClient>,
+    client: RaftLogBackupClient,
+) {
+    config_changes.mark_changed();
     let permits = Semaphore::new(MAX_CONCURRENT_REQUESTS);
     let mut backups = HashMap::<u32, ScheduledBackup>::new();
     let mut queue = DelayQueue::new();
     let mut requests = FuturesUnordered::new();
     loop {
         tokio::select! {
-            changed = desired.changed() => {
+            changed = config_changes.changed() => {
                 if changed.is_err() {
                     return;
                 }
-                let desired = desired.borrow_and_update();
+                let desired = policy.intervals();
                 for (&keyspace, backup) in &mut backups {
-                    if !desired.contains_key(&keyspace) {
-                        backup.interval = None;
-                        if !backup.in_flight {
-                            backup.schedule(&mut queue, keyspace, Duration::ZERO);
-                        }
+                    if desired.contains_key(&keyspace) || backup.interval.take().is_none() {
+                        continue;
+                    }
+                    if !backup.in_flight {
+                        backup.schedule(&mut queue, keyspace, Duration::ZERO);
                     }
                 }
                 for (&keyspace, &interval) in desired.iter() {

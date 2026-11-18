@@ -1060,12 +1060,12 @@ errors fail the request; missing objects and payload integrity are outside its s
 The GC thread reads its protection window at startup (default one day). See
 [schedule semantics](../../doc/features/packed-backup-schedule.md).
 
-[Raft-log backup scheduling](src/raft_log_backup/mod.rs) consumes the
-[backup config cache](../rfstore/src/store/raft_log_backup/policy.rs), which
-subscribes to PD's `WatchKeyspaces`. A positive `raft_log_backup_interval` string enables
-export and periodic backup; zero or absence disables both. The designated backup
-worker enables the startup-only `native-br.raft-log-backup-enabled` setting
-(default false) and schedules from that view without issuing Region control requests.
+[Raft-log backup scheduling](src/raft_log_backup/mod.rs) reads the shared
+[backup policy view](../rfstore/src/store/raft_log_backup/policy.rs). The
+startup-only `native-br.raft-log-backup-enabled` setting starts the designated
+worker's scheduler and keyspace config provider. Scheduling waits for the first
+PD sync and uses a positive `raft_log_backup_interval`. TiKV export requires
+`pd.watch-keyspace-config` on each store.
 Changes preserve per-keyspace request serialization and GC renewal deadlines;
 removal drains in-flight work before releasing protection. The controller calls
 `RaftLogBackupClient` directly, keeping per-keyspace scheduling, execution and GC
@@ -1306,7 +1306,7 @@ Optional features:
 - Object cache for frequently accessed restore objects.
 - Throughput limiter for rate-limiting restore IO.
 - Native BR's optional PD metadata watcher supplies backup snapshots and falls
-  back to etcd scans. Backup scheduling independently consumes `WatchKeyspaces`.
+  back to etcd scans.
 
 Object caching and throughput limiting are optional `native_br` settings.
 
