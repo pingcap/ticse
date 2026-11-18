@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use builtin_dfs::{BuiltinDfs, BuiltinDfsFileMeta};
 use bytes::Bytes;
@@ -97,6 +109,30 @@ impl BuiltinDfsTestContext {
     fn stop(mut self) {
         self.cluster.stop();
     }
+}
+
+#[test]
+fn test_builtin_dfs_single_replica_propagates_write_error() {
+    let ctx = BuiltinDfsTestContext::new();
+    let file_id = ctx.cluster.new_client().get_ts().into_inner();
+    ctx.create_file(file_id, b"original");
+
+    // Reusing an ID with a different size is rejected by the status server.
+    // Even with one replica, DFS must not acknowledge this failed upload.
+    let err = ctx
+        .runtime
+        .block_on(
+            ctx.builtin_dfs
+                .create(file_id, Bytes::from_static(b"different size"), ctx.opts),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("500"), "{}", err);
+    let data = ctx
+        .runtime
+        .block_on(ctx.builtin_dfs.read_file(file_id, ctx.opts))
+        .unwrap();
+    assert_eq!(data.as_ref(), b"original");
+    ctx.stop();
 }
 
 /// Test status_server meta API via BuiltinDfs and HTTP.

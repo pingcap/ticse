@@ -17,6 +17,7 @@ Out of scope:
 If you are new to the codebase, skim these first:
 - `components/cloud_worker/src/lib.rs`
 - `components/cloud_worker/src/server.rs`
+- `components/cloud_worker/src/remote_cop_batch.rs`
 - `components/cloud_worker/src/load_data.rs`
 - `components/cloud_worker/src/worker_scaler.rs`
 - `components/cloud_worker/src/native_br.rs`
@@ -159,7 +160,7 @@ Key categories and why they exist:
   - `data_dir` is used for local caching and task metadata.
 - **Resource control**
   - `thread_pool_size_factor` scales worker runtime threads.
-  - `memory_upper_threshold` caps memory usage for snapshots and compaction.
+  - `memory_upper_threshold` sets the shared [memory budget](#memorylimiter).
   - `memory_profile_auto_dump.usage_threshold` controls when heap profile
     auto-dump is triggered (default 80%).
   - Auto dump uploads two symbolized heap profile objects per dump:
@@ -258,10 +259,11 @@ stress different resources.
 
 ### MemoryLimiter
 
-- Constructed from `memory_upper_threshold`.
-- Used when building snapshots for remote coprocessor.
-- Used when performing remote compaction.
-- Returns `SERVICE_UNAVAILABLE` for memory exhaustion.
+- Constructed from `memory_upper_threshold`; shared by request bodies, snapshots,
+  IA, compaction and response buffers.
+- Admission is checked again after permit waiting. Completed response buffers
+  retain their charge through the last shared view; in-flight work may temporarily
+  exceed capacity, while subsequent admission must fit after cache reclamation.
 
 Design rationale:
 - Snapshot construction is expensive and must be bounded.
@@ -297,7 +299,11 @@ based on size or policy.
 ### Request Flow Summary
 
 1. Hyper receives `/coprocessor` request.
-2. Body is read into memory (bytes).
+2. Known-length bodies reserve shared memory before reading. Legacy chunked
+   bodies are bounded by total capacity and charged after reception. Both retain
+   the charge through their last slice. Memory-store admission reserves quota
+   within FIFO's bounded eviction pass; its reply owns the guard until received.
+   Reclamation and reception share a 60-second deadline.
 3. Request is decoded into three parts:
    - coprocessor request protobuf.
    - in-memory table data.
@@ -309,7 +315,83 @@ based on size or policy.
 8. Optional IA prefetch for DAG requests.
 9. The coprocessor is executed via `parse_request_and_handle_remote_cop`.
 10. Metrics and logs are emitted.
-11. Response is serialized and returned.
+11. Response is serialized and returned in bounded chunks. The final chunk is
+    copied so a small transport-held tail cannot retain the complete allocation.
+
+### Coprocessor batches
+
+`/coprocessor/batch` is a sibling of the unchanged unary route. It accepts only
+Analyze requests, because its items skip the unary route's DAG-only steps, the
+TopN paging rewrite and IA prefetch; full-sampling Analyze is its store-side
+caller. `server.rs` only routes the request;
+`remote_cop_batch.rs` owns its HTTP admission and execution. Its V2 envelope
+carries one top V1 body plus ordinal child task IDs and bodies. Like the unary
+route, it returns 503 at RSS high water before reading the body. The body's
+content length is charged to the worker memory limiter before it is read. The
+combined response is not capped: `cop_max_resp_size` only bounds DAG handlers,
+so the unary Analyze route returns responses of any size, and a cap here would
+only reject finished work for the store to redo over V1.
+Preflight rejects a top request that is not Analyze with HTTP 422, which the
+store treats like a 404 and answers through V1, so a later store can batch
+another type without breaking older workers. It also requires every child to
+match the top request's type and payload, and checks every item against the
+blacklist before any permit or snapshot is acquired.
+Each item then runs on the worker runtime with its own tracker,
+resource-metering tag, and keyspace permit, serially or concurrently as the
+envelope requests. Items do not use the optional `coprocessor-fairness` pool,
+even when it is on: the store sends batches to its `remote-worker-addr` worker,
+and that pool targets DAG requests on the `remote-coprocessor-addr` worker.
+A coordinator and its task sets enforce the deadline on the
+items, including while an item is inside a long poll. A serial batch gives its
+items the request budget minus one item's share. At that deadline it keeps the
+items that finished: the item that ran out of time is aborted, and it and the
+items that never started are answered as deadline exceeded, so the client
+retries only those. The share left over is a best-effort reserve for returning
+the response before the client's RPC timeout, which equals the request budget.
+A concurrent batch that reaches the request deadline is rejected as a whole.
+HTTP cancellation or an item infrastructure failure aborts item tasks, while
+shared tracker ownership keeps registrations alive until aborted tasks are
+actually dropped. The snapshot build runs in its own task, which keeps the
+item's permit, processing gauge, and body and snapshot memory charges until its
+DFS downloads and blocking file work drain. Only the item task, which can still
+be aborted, starts the scan. The worker is the only merge boundary: the
+finalizer merges compatible outputs into the top response and serializes
+non-mergeable outputs separately. Unary and batch execution use the same handler
+output; unary materializes it immediately, while batch keeps it until merging.
+The finalizer runs without a limiter permit and without a deadline: every item
+that produced a result already ran under a permit, and a finalizer can only
+start once its items are done or stopped, so item admission bounds finalizer
+concurrency. A wait or a timeout here would only hold or
+discard results whose scans are finished; HTTP cancellation still stops it. It
+encodes the outer response under the top request's tracker and resource tag, so
+attribution covers the batch end to end. An infrastructure failure rejects the
+whole batch without starting later serial items; ordinary per-item coprocessor
+errors remain finalizer inputs. Memory pressure is an item
+outcome, not an infrastructure failure: RSS high water after the permit wait,
+a snapshot that the memory limiter rejects, or a strict file-memory-quota wait
+timeout answers that item as
+`MemoryQuotaExceeded`, which the client retries as `server_is_busy`. The unary
+route returns HTTP 503 instead, but a batch 503 would make the store repeat
+the items that finished, so a worker short of memory might never complete a
+batch.
+Per-item metrics count logical items: each item records its range count, the
+processing gauge while it holds a permit, scan work, and the snapshot and
+process duration histograms on success. Per-request metrics count HTTP
+requests: the batch records one request duration after a successful finalizer,
+covering items, merge, and encode, one outcome, and one failure reason for each
+error response. A cancelled batch records a failed outcome and no reason, since
+no response is sent. Because items skip the DAG-only steps, the TopN rewrite
+counter, the prefetch duration histogram, and `prefetch_*` reasons count unary
+requests only.
+`batch_timeout` names no stage, because the work it covers may be in any stage:
+a serial batch counts it once for each item that its deadline stopped or kept
+from starting, and a concurrent batch counts it once when its deadline rejects
+the batch. An item that finds the deadline passed after building its snapshot
+reports `snapshot_timeout`, a handler that runs out of time reports
+`process_timeout`, and memory pressure reports `memory_limiter`; each is the
+item's own outcome and does not reject the batch.
+An item that the batch deadline stops in its last poll can count both its
+stage timeout and `batch_timeout`.
 
 ### Why this design
 
@@ -467,6 +549,11 @@ Key metrics:
   even if a disconnect races the final execution poll. OFF records directly.
 - Completed scan work is recorded before RU discounting. HTTP request and stage
   duration histograms retain their success-path semantics.
+- Derive failure rate from `tikv_worker_remote_cop_requests_total` alone, as
+  `outcome="failure"` over all outcomes. `tikv_worker_remote_cop_failed_requests_counter`
+  attributes failed units of work and is not a subset of requests: a batch
+  item error that the finalizer folds into a 200 response counts its reason
+  while the batch counts as a success.
 
 Key log context:
 - request tag (keyspace, region, epoch, start_ts)
@@ -559,13 +646,15 @@ Design rationale:
 
 Key steps in `/compact`:
 - Parse JSON `CompactionRequest`.
+- Acquire a compaction permit and hand the request to the worker runtime.
 - Validate compactor version for compatibility.
 - Special-case vector-index compaction: try to acquire a
   vector-index permit without waiting.
-- Acquire a memory guard for `input_size * 2`.
+- Reserve compaction memory and prepare inputs.
 - Decrypt exported encryption key if present.
 - Build `CompactionCtx` with DFS, checksum and compression.
-- Spawn `local_compact` on the worker runtime.
+- Run `local_compact` in the same task. Keep permits and memory guards until
+  the worker finishes, even if the HTTP waiter disconnects.
 - Serialize `CompactionResponse` or return errors.
 
 Why the memory multiplier is 2x:
@@ -774,7 +863,8 @@ and store them in DFS for later commit.
 ### Key flow
 
 1. Client sends `/txn_chunk` POST with keyspace id.
-2. Worker acquires per-keyspace permit.
+2. Worker validates the request and acquires dedicated global and per-keyspace
+   txn admission before reading the body.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
@@ -782,6 +872,10 @@ and store them in DFS for later commit.
 6. Worker builds a `TxnChunk` file with target block size.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
+
+Admission remains held through metadata lookup and upload, including after a
+client disconnect. Legacy GET follows the same admission and metadata flow
+without reading its body.
 
 ### Why per-keyspace permits
 
@@ -807,6 +901,17 @@ Reasoning:
 - The request body includes a trailing CRC32 checksum.
 - The worker verifies checksum before parsing.
 - Checksum mismatch returns `400`.
+- After CRC verification, txn fields are decoded with checked slices; truncated
+  fields, unsupported operations/actions and descending inner keys return `400`
+  without publishing a file. Sorted keys are required by block prefix encoding.
+- Txn uploads check entry lengths and u16 block/key addresses on insertion, then
+  actual encoded section lengths and u32 file offsets during finalization.
+  A format error aborts the upload without publishing a file. These limits are
+  independent of memory admission; upload payload memory is not charged to the
+  shared limiter.
+  Rejections are counted by endpoint and bounded
+  `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
+  txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 
 --------------------------------------------------------------------------
 ## Native BR (Backup and Restore)
@@ -1277,7 +1382,11 @@ Why these are local:
 ## Security and Networking
 
 The worker relies on `SecurityManager` for:
-- TLS settings.
+- TLS settings; client certificates are optional during the HTTP handshake,
+  but presented certificates must be trusted. Only `GET /healthz` and
+  `GET /metrics` allow anonymous requests. Other routes, including profiling,
+  require a trusted client certificate and, when `cert_allowed_cn` is nonempty,
+  an exact subject CN match. Authorization runs per request before dispatch.
 - Building HTTPS URIs for store status endpoints.
 - Creating HTTP clients for internal calls.
 - Binding gRPC servers with TLS settings.

@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{error::Error, sync::Arc, time::Duration};
 
@@ -8,10 +20,9 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
     sys::SysQuota,
-    warn,
 };
 
-use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WAIT_TIME};
+use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -108,45 +119,24 @@ pub struct Config {
     pub debug: bool,
     pub window_size: ReadableDuration,
     pub stats_interval: ReadableDuration,
-    pub limiter_timeout: ReadableDuration,
     pub limiter_stats_interval: ReadableDuration,
-    pub smoothing_factor: f64,
-    pub active_quota_ratio: f64,
-    pub min_quota_ratio: f64,
-    pub severity_stressed_factor: f64,
-    pub severity_critical_factor: f64,
-    pub severity_exhausted_factor: f64,
     pub severity_threshold_stressed: f64,
     pub severity_threshold_critical: f64,
     pub severity_threshold_exhausted: f64,
     pub whitelist_keyspace_ids: String,
     pub ignore_keyspace_ids: String,
-    /// Enables the legacy adaptive per-keyspace QPS/bytes scan limiter.
+    /// Startup-only maximum CPU ratio for read operations.
     ///
-    /// This switch controls a separate path from the newer CPU-token throttle
-    /// and the read-pool keyspace-fairness scheduler. Managed deployments must
-    /// enable it only for Starter and keep it disabled for RC-enabled tiers.
-    pub read_enabled: bool,
-    /// Maximum CPU ratio for read operations.
-    ///
-    /// The legacy read limiter can update this ratio online while keyspace
-    /// fairness is disabled, matching the pre-fairness behavior. With
-    /// keyspace fairness enabled, the ratio sizes the startup global token
-    /// bucket and online changes are deferred until restart. The keyspace-fair
-    /// read pool has a separate online override at
+    /// This sizes the global CPU token bucket and is therefore excluded from
+    /// online updates. Change it in the static configuration and restart the
+    /// process. The keyspace-fair read pool can override it online through
     /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
+    #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
-    pub max_read_bytes_factor: f64,
     pub max_read_bytes_per_core_per_second: ReadableSize,
-    /// Online maximum wait for the legacy scan limiter. Startup intentionally
-    /// retains the historical [`crate::limiter::MAX_WAIT_TIME`] value.
-    pub max_read_wait_time: ReadableDuration,
     // transfer leader
     pub transfer_leader_enabled: bool,
     pub max_transfer_leader_per_second: u64,
-    /// Enables adaptive QPS/bytes limit calculation after `read_enabled`
-    /// activates the legacy scan-limiter path.
-    pub enable_qps_bytes_limiter: bool,
     #[online_config(submodule)]
     pub cpu_throttle: CpuThrottleSettings,
 }
@@ -160,27 +150,16 @@ impl Default for Config {
             debug: false,
             window_size: ReadableDuration::minutes(1),
             stats_interval: ReadableDuration::secs(1),
-            limiter_timeout: ReadableDuration::secs(2),
             limiter_stats_interval: ReadableDuration::secs(1),
-            smoothing_factor: 0.9,
-            active_quota_ratio: 0.8,
-            min_quota_ratio: 0.01,
-            severity_stressed_factor: 1.0,
-            severity_critical_factor: 1.0,
-            severity_exhausted_factor: 1.0,
             severity_threshold_stressed: severity_threshold.stressed,
             severity_threshold_critical: severity_threshold.critical,
             severity_threshold_exhausted: severity_threshold.exhausted,
             whitelist_keyspace_ids: "[]".to_string(),
             ignore_keyspace_ids: "[]".to_string(),
-            read_enabled: false,
             max_read_cpu_ratio: 0.6,
-            max_read_bytes_factor: 1.0,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
-            max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
             transfer_leader_enabled: false,
             max_transfer_leader_per_second: 64,
-            enable_qps_bytes_limiter: true,
             cpu_throttle: CpuThrottleSettings::default(),
         }
     }
@@ -205,11 +184,6 @@ impl Config {
 
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.read_enabled && self.cpu_throttle.enabled {
-            warn!(
-                "legacy read limiter and CPU throttle are both enabled; requests may be throttled by both mechanisms"
-            );
-        }
         if self.window_size.0 < Duration::from_millis(1) {
             return Err("window-size cannot be less than 1 milliseconds".into());
         }
@@ -218,26 +192,6 @@ impl Config {
         }
         if self.limiter_stats_interval.0 < Duration::from_millis(1) {
             return Err("limiter-stats-interval cannot be less than 1 milliseconds".into());
-        }
-        // These fields only configure the Starter scan limiter. Keep them
-        // dormant when that path is disabled so malformed legacy values do
-        // not prevent an RC-only configuration from starting or updating.
-        if self.read_enabled {
-            if self.limiter_timeout.0 < Duration::from_millis(1) {
-                return Err("limiter-timeout cannot be less than 1 milliseconds".into());
-            }
-            if self.smoothing_factor <= 0.0 || self.smoothing_factor >= 1.0 {
-                return Err("smoothing-factor must be a float in the range (0.0, 1.0).".into());
-            }
-            if self.active_quota_ratio <= 0.0 || self.active_quota_ratio >= 1.0 {
-                return Err("active-quota-ratio must be a float in the range (0.0, 1.0).".into());
-            }
-            if self.min_quota_ratio <= 0.0 || self.min_quota_ratio >= 1.0 {
-                return Err("min-quota-ratio must be a float in the range (0.0, 1.0).".into());
-            }
-            if self.max_read_wait_time.0 < Duration::from_millis(1) {
-                return Err("max-read-wait-time cannot be less than 1 milliseconds".into());
-            }
         }
         if self.severity_threshold_stressed <= 0.0
             || self.severity_threshold_stressed >= self.severity_threshold_critical
@@ -399,10 +353,6 @@ impl Config {
         Ok(())
     }
 
-    pub fn get_read_enabled(&self) -> bool {
-        self.enabled && self.read_enabled
-    }
-
     pub fn get_transfer_leader_enabled(&self) -> bool {
         self.enabled && self.transfer_leader_enabled
     }
@@ -464,28 +414,14 @@ impl Config {
 pub struct ConfigManager {
     pub(crate) event_publisher: Arc<dyn ResourcePublisher>,
     pub(crate) current_config: Config,
-    legacy_read_limiter_allowed: bool,
 }
 
 impl ConfigManager {
     pub fn new(event_publisher: Arc<dyn ResourcePublisher>, config: Config) -> Self {
-        Self::new_with_legacy_read_limiter(event_publisher, config, true)
-    }
-
-    pub fn new_with_legacy_read_limiter(
-        event_publisher: Arc<dyn ResourcePublisher>,
-        config: Config,
-        legacy_read_limiter_allowed: bool,
-    ) -> Self {
-        info!(
-            "new config manager for resource control {:?}",
-            config;
-            "legacy_read_limiter_allowed" => legacy_read_limiter_allowed,
-        );
+        info!("new config manager for resource control {:?}", config);
         Self {
             event_publisher,
             current_config: config,
-            legacy_read_limiter_allowed,
         }
     }
 }
@@ -496,16 +432,6 @@ impl online_config::ConfigManager for ConfigManager {
         let mut new_config = self.current_config.clone();
         new_config.update(change)?;
         new_config.validate()?;
-        if new_config.max_read_cpu_ratio != self.current_config.max_read_cpu_ratio
-            && !self.legacy_read_limiter_allowed
-        {
-            warn!(
-                "resource-control.max-read-cpu-ratio is not applied online while keyspace fairness is enabled; restart is required";
-                "current" => self.current_config.max_read_cpu_ratio,
-                "requested" => new_config.max_read_cpu_ratio,
-            );
-            new_config.max_read_cpu_ratio = self.current_config.max_read_cpu_ratio;
-        }
         self.event_publisher
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
@@ -515,15 +441,9 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
-    use online_config::{ConfigManager as _, ConfigValue};
+    use online_config::ConfigValue;
 
     use super::*;
-
-    struct NoopPublisher;
-
-    impl ResourcePublisher for NoopPublisher {
-        fn publish(&self, _event: ResourceEvent) {}
-    }
 
     #[test]
     fn test_max_read_cpu_ratio_online_config_metadata() {
@@ -532,186 +452,10 @@ mod tests {
         changed.max_read_cpu_ratio = 0.9;
 
         let diff = config.diff(&changed);
-        assert_eq!(diff.get("max_read_cpu_ratio"), Some(&ConfigValue::F64(0.9)));
+        assert!(!diff.contains_key("max_read_cpu_ratio"));
         assert_eq!(
             config.typed().get("max_read_cpu_ratio"),
-            Some(&ConfigValue::F64(config.max_read_cpu_ratio))
-        );
-    }
-
-    #[test]
-    fn test_online_update_allows_max_read_cpu_ratio_without_fairness() {
-        let current = Config {
-            enabled: true,
-            read_enabled: true,
-            cpu_throttle: CpuThrottleSettings {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Config::default()
-        };
-        let mut changed = current.clone();
-        changed.max_read_cpu_ratio = 0.9;
-        let change = current.diff(&changed);
-        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
-
-        manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.9);
-    }
-
-    #[test]
-    fn test_online_update_defers_max_read_cpu_ratio_with_fairness() {
-        let current = Config {
-            enabled: true,
-            cpu_throttle: CpuThrottleSettings {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Config::default()
-        };
-        let mut changed = current.clone();
-        changed.max_read_cpu_ratio = 0.9;
-        changed.dry_run = true;
-        let change = current.diff(&changed);
-        let mut manager =
-            ConfigManager::new_with_legacy_read_limiter(Arc::new(NoopPublisher), current, false);
-
-        manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.6);
-        assert!(manager.current_config.dry_run);
-    }
-
-    #[test]
-    fn test_online_update_defers_ratio_when_enabling_cpu_throttle_with_fairness() {
-        let current = Config {
-            enabled: true,
-            ..Config::default()
-        };
-        let mut changed = current.clone();
-        changed.max_read_cpu_ratio = 0.9;
-        changed.cpu_throttle.enabled = true;
-        let change = current.diff(&changed);
-        let mut manager =
-            ConfigManager::new_with_legacy_read_limiter(Arc::new(NoopPublisher), current, false);
-
-        manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.6);
-        assert!(manager.current_config.cpu_throttle.enabled);
-    }
-
-    #[test]
-    fn test_read_limiter_config_round_trip() {
-        let config: Config = serde_json::from_value(serde_json::json!({
-            "limiter-timeout": "3s",
-            "smoothing-factor": 0.8,
-            "active-quota-ratio": 0.7,
-            "min-quota-ratio": 0.05,
-            "severity-stressed-factor": 1.1,
-            "severity-critical-factor": 0.9,
-            "severity-exhausted-factor": 0.5,
-            "read-enabled": true,
-            "max-read-bytes-factor": 2.0,
-            "max-read-wait-time": "10ms",
-            "enable-qps-bytes-limiter": true
-        }))
-        .unwrap();
-        assert!(config.read_enabled);
-        assert!(config.enable_qps_bytes_limiter);
-
-        let serialized = serde_json::to_value(config).unwrap();
-        for key in [
-            "limiter-timeout",
-            "smoothing-factor",
-            "active-quota-ratio",
-            "min-quota-ratio",
-            "severity-stressed-factor",
-            "severity-critical-factor",
-            "severity-exhausted-factor",
-            "read-enabled",
-            "max-read-bytes-factor",
-            "max-read-wait-time",
-            "enable-qps-bytes-limiter",
-        ] {
-            assert!(serialized.get(key).is_some(), "{key} should be serialized");
-        }
-    }
-
-    #[test]
-    fn test_starter_and_rc_postures_use_separate_switches() {
-        let starter = Config {
-            enabled: true,
-            read_enabled: true,
-            cpu_throttle: CpuThrottleSettings {
-                enabled: false,
-                ..CpuThrottleSettings::default()
-            },
-            ..Config::default()
-        };
-        assert!(starter.get_read_enabled());
-        assert!(!starter.get_cpu_throttle_enabled());
-
-        let rc = Config {
-            enabled: true,
-            read_enabled: false,
-            cpu_throttle: CpuThrottleSettings {
-                enabled: true,
-                ..CpuThrottleSettings::default()
-            },
-            ..Config::default()
-        };
-        assert!(!rc.get_read_enabled());
-        assert!(rc.get_cpu_throttle_enabled());
-    }
-
-    #[test]
-    fn test_validate_accepts_legacy_read_limiter_with_cpu_throttle() {
-        let config = Config {
-            enabled: true,
-            read_enabled: true,
-            cpu_throttle: CpuThrottleSettings {
-                enabled: true,
-                ..CpuThrottleSettings::default()
-            },
-            ..Config::default()
-        };
-
-        config.validate().unwrap();
-    }
-
-    #[test]
-    fn test_online_update_accepts_legacy_read_limiter_with_cpu_throttle() {
-        let current = Config {
-            enabled: true,
-            read_enabled: true,
-            ..Config::default()
-        };
-        let mut changed = current.clone();
-        changed.cpu_throttle.enabled = true;
-        let change = current.diff(&changed);
-        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
-
-        manager.dispatch(change).unwrap();
-        assert!(manager.current_config.cpu_throttle.enabled);
-    }
-
-    #[test]
-    fn test_validate_ignores_dormant_legacy_read_limiter_settings() {
-        let mut config = Config {
-            enabled: true,
-            read_enabled: false,
-            limiter_timeout: ReadableDuration::ZERO,
-            smoothing_factor: 0.0,
-            active_quota_ratio: 0.0,
-            min_quota_ratio: 0.0,
-            max_read_wait_time: ReadableDuration::ZERO,
-            ..Config::default()
-        };
-        config.validate().unwrap();
-
-        config.read_enabled = true;
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "limiter-timeout cannot be less than 1 milliseconds"
+            Some(&ConfigValue::Skip)
         );
     }
 

@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -42,24 +54,12 @@ impl InstantUsages {
         Duration::default()
     }
 
-    pub(crate) fn qps(&self) -> usize {
-        let dur = self.duration();
-        if !dur.is_zero() {
-            return (self.total() as f64 / dur.as_secs_f64()) as usize;
-        }
-        0
-    }
-
     /// Calculate CPU time by summing all per-request samples.
     ///
     /// This is appropriate for keyspace-level metrics where each sample
     /// represents a single request's CPU time.
     pub(crate) fn cpu_time(&self) -> f64 {
         self.usages.iter().map(|v| v.usage.cpu_time()).sum()
-    }
-
-    pub(crate) fn bytes(&self) -> u64 {
-        self.usages.iter().map(|v| v.usage.bytes()).sum::<u64>()
     }
 
     #[allow(dead_code)]
@@ -118,13 +118,6 @@ impl KeyspaceInstantUsages {
             .iter()
             .map(|(_, usages)| usages.total())
             .sum::<usize>()
-    }
-
-    pub(crate) fn bytes(&self) -> u64 {
-        self.usages
-            .iter()
-            .map(|(_, usages)| usages.bytes())
-            .sum::<u64>()
     }
 }
 
@@ -260,18 +253,7 @@ pub struct ResourceUsage {
     pub(crate) global_usages: GlobalUsages,
     pub(crate) keyspace_usages: KeyspaceUsages,
     pub(crate) window_size: Duration,
-    pub(crate) smoothing_factor: f64, /* The `smoothing_factor` is used to control the weight
-                                       * ratio between the
-                                       * old value and the new target value */
-    pub(crate) active_quota_ratio: f64, /* The `active_quota_ratio` represents the proportion of
-                                         * the
-                                         * active usage to the total quota. */
-    pub(crate) min_quota_ratio: f64, /* The `min_quota_ratio` represents the proportion of the
-                                      * min usage to the total quota. */
     pub(crate) severity_threshold: SeverityThreshold,
-    pub(crate) severity_stressed_factor: f64,
-    pub(crate) severity_critical_factor: f64,
-    pub(crate) severity_exhausted_factor: f64,
 }
 
 impl ResourceUsage {
@@ -289,30 +271,12 @@ impl ResourceUsage {
             global_usages: GlobalUsages::default(),
             keyspace_usages: KeyspaceUsages::default(),
             window_size: config.window_size.0,
-            smoothing_factor: config.smoothing_factor,
-            active_quota_ratio: config.active_quota_ratio,
-            min_quota_ratio: config.min_quota_ratio,
             severity_threshold,
-            severity_stressed_factor: config.severity_stressed_factor,
-            severity_critical_factor: config.severity_critical_factor,
-            severity_exhausted_factor: config.severity_exhausted_factor,
         }
     }
 
     pub(crate) fn update_window_size(&mut self, window_size: Duration) {
         self.window_size = window_size;
-    }
-
-    pub(crate) fn update_smoothing_factor(&mut self, smoothing_factor: f64) {
-        self.smoothing_factor = smoothing_factor;
-    }
-
-    pub(crate) fn update_active_quota_ratio(&mut self, active_quota_ratio: f64) {
-        self.active_quota_ratio = active_quota_ratio;
-    }
-
-    pub(crate) fn update_min_quota_ratio(&mut self, min_quota_ratio: f64) {
-        self.min_quota_ratio = min_quota_ratio;
     }
 
     pub(crate) fn get_keyspace_usage(

@@ -258,7 +258,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|rfstore_io_keyspace_persist_stage_seconds_count|rfstore_io_fair_keyspace_pending_units", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -2183,6 +2183,350 @@ def RaftIO() -> RowPanel:
             yaxis_format=UNITS.SECONDS,
             metric="tikv_raftstore_apply_log_duration_seconds",
         )
+    )
+    return layout.row_panel
+
+
+def RaftIOKeyspaceFairness() -> RowPanel:
+    layout = Layout(title="Raft IO Keyspace Fairness")
+    tenant_selectors = ['keyspace_id=~"$keyspace_id"']
+    store_selectors = ['instance=~"${instance:regex}"']
+
+    def store_gauge(metric, label_selectors=(), by_labels=("instance",)):
+        return expr_max(
+            metric,
+            label_selectors=store_selectors + list(label_selectors),
+            by_labels=list(by_labels),
+            skip_default_instance=True,
+        )
+
+    def store_rate(metric, label_selectors=(), by_labels=("instance",)):
+        return expr_sum_rate(
+            metric,
+            label_selectors=store_selectors + list(label_selectors),
+            by_labels=list(by_labels),
+            skip_default_instance=True,
+        )
+
+    tenant_labels = ["instance", "keyspace_id"]
+    tenant_legend = "{{instance}} / KS{{keyspace_id}}"
+    enabled = expr_operator(
+        store_gauge("rfstore_io_fair_enabled", by_labels=["instance"]), "==", "1"
+    )
+    fair_only_note = (
+        "Available only while Raft IO fairness is enabled. Missing data can also mean "
+        "an older TiKV version, idle workload, or expired keyspace labels. "
+    )
+    tenant_note = (
+        "Each series keeps the Store and keyspace separate. At most 64 explicit "
+        "keyspace IDs are retained per Store; excess IDs share 'other'. Idle labels "
+        "expire after 5 minutes on a subsequent observation. "
+    )
+    snapshot_note = (
+        "Snapshots at worker batch boundaries exclude the selected batch and "
+        "in-flight persist; they are not instantaneous high-water marks. "
+    )
+
+    def fair_only(expression):
+        return expr_operator(expression, "and on(instance)", enabled)
+
+    def panel(title, description, targets, unit=UNITS.SHORT):
+        return graph_panel(
+            title=title,
+            description=description,
+            targets=targets,
+            yaxes=yaxes(left_format=unit),
+            null_point_mode=NULL_AS_NULL,
+        )
+
+    def quantiles(
+        title,
+        metric,
+        description,
+        selectors,
+        labels,
+        legend,
+        fair=False,
+        unit=UNITS.SECONDS,
+        extra_targets=(),
+    ):
+        targets = []
+        for quantile in (0.95, 0.99):
+            expression = expr_histogram_quantile(
+                quantile,
+                metric,
+                label_selectors=store_selectors + selectors,
+                by_labels=labels,
+                skip_default_instance=True,
+            )
+            targets.append(
+                target(
+                    expr=fair_only(expression) if fair else expression,
+                    legend_format=f"P{quantile * 100:.0f} {legend}",
+                )
+            )
+        return panel(title, description, targets + list(extra_targets), unit)
+
+    layout.row(
+        [
+            panel(
+                "Fairness Mode",
+                "Actual IO worker mode: 0 = FIFO, 1 = keyspace fairness. The switch is "
+                "startup-only; this is the running mode, not a pending configuration.",
+                [
+                    target(
+                        expr=store_gauge(
+                            "rfstore_io_fair_enabled", by_labels=["instance"]
+                        )
+                    )
+                ],
+            ),
+            panel(
+                "Queued Work",
+                snapshot_note
+                + "Channel messages include configuration/control messages "
+                "and can expand into multiple persistence units. Fair pending units also "
+                "include barriers. These are different populations: do not add them.",
+                [
+                    target(
+                        expr=store_gauge(
+                            "rfstore_io_channel_pending_tasks", by_labels=["instance"]
+                        ),
+                        legend_format="channel tasks {{instance}}",
+                    ),
+                    target(
+                        expr=fair_only(
+                            store_gauge(
+                                "rfstore_io_fair_pending_units", by_labels=["instance"]
+                            )
+                        ),
+                        legend_format="fair units {{instance}}",
+                    ),
+                ],
+            ),
+            panel(
+                "Active Keyspaces",
+                fair_only_note + snapshot_note + "Counts nonempty keyspace queues, "
+                "excluding idle ledgers and Store-wide barriers. Unaffected by the keyspace filter.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_gauge(
+                                "rfstore_io_fair_active_keyspaces",
+                                by_labels=["instance"],
+                            )
+                        ),
+                        legend_format="{{instance}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Keyspace Charged Throughput",
+                fair_only_note
+                + tenant_note
+                + "Selected independently schedulable units "
+                "are charged their estimated bytes with a 4 KiB minimum. Excludes barriers. "
+                "This is scheduling cost, not completed throughput or physical disk bandwidth; "
+                "the sum does not equal the Store counter that also charges barriers.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_rate(
+                                "rfstore_io_fair_keyspace_charged_bytes_total",
+                                label_selectors=tenant_selectors,
+                                by_labels=tenant_labels,
+                            )
+                        ),
+                        legend_format=tenant_legend,
+                    )
+                ],
+                UNITS.BYTES_SEC_IEC,
+            ),
+            panel(
+                "Keyspace Pending Units",
+                fair_only_note
+                + tenant_note
+                + snapshot_note
+                + "Empty queues publish zero; "
+                "Store-wide barriers are not assigned to a keyspace queue.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_gauge(
+                                "rfstore_io_fair_keyspace_pending_units",
+                                label_selectors=tenant_selectors,
+                                by_labels=tenant_labels,
+                            )
+                        ),
+                        legend_format=tenant_legend,
+                    )
+                ],
+            ),
+        ]
+    )
+    sampled_note = (
+        tenant_note
+        + "Available in FIFO and fair modes. Samples one in eight IO batches, "
+        "with one observation per marked-write Ready. No marked writes or low sample "
+        "counts can produce no data. Do not add or subtract stage percentiles. "
+    )
+    layout.row(
+        [
+            quantiles(
+                "Keyspace IO Queue Wait",
+                "rfstore_io_keyspace_persist_stage_seconds",
+                sampled_note + "From producer enqueue/seal to batch merge; excludes "
+                "scheduler and Peer Worker channel time before the IO handoff.",
+                tenant_selectors + ['stage="queue"'],
+                tenant_labels,
+                tenant_legend,
+            ),
+            quantiles(
+                "Keyspace Shared Persist Duration",
+                "rfstore_io_keyspace_persist_stage_seconds",
+                sampled_note
+                + "Engine persist wall time shared by every sampled marked-write "
+                "Ready in the batch. Repeated across keyspaces; the histogram sum cannot "
+                "attribute disk utilization. See Raft IO for physical persist statistics.",
+                tenant_selectors + ['stage="persist"'],
+                tenant_labels,
+                tenant_legend,
+            ),
+        ]
+    )
+    total_entries = store_rate(
+        "rfstore_io_fair_keyspace_mvcc_entries_total",
+        label_selectors=tenant_selectors,
+        by_labels=tenant_labels,
+    )
+    blocked_entries = store_rate(
+        "rfstore_io_fair_keyspace_mvcc_entries_total",
+        label_selectors=tenant_selectors + ['blocked="true"'],
+        by_labels=tenant_labels,
+    )
+    layout.row(
+        [
+            panel(
+                "Barrier Blocked Entry Ratio",
+                fair_only_note
+                + tenant_note
+                + "Blocked / all selected independently schedulable "
+                "marked MVCC entries. Excludes ordinary writes carried inside barriers; not "
+                "a SQL request ratio. Zero denominator is no data, not zero blocking.",
+                [
+                    target(
+                        expr=fair_only(
+                            expr_operator(
+                                expr_operator(blocked_entries, "/", total_entries),
+                                "and",
+                                expr_operator(total_entries, ">", "0"),
+                            )
+                        ),
+                        legend_format=tenant_legend,
+                    )
+                ],
+                UNITS.PERCENT_UNIT,
+            ),
+            quantiles(
+                "Barrier Wait Duration",
+                "rfstore_io_fair_keyspace_barrier_wait_seconds",
+                fair_only_note
+                + tenant_note
+                + "From the first preferred selection blocked "
+                "by a preceding barrier until the last preceding barrier completes. Includes "
+                "draining older work and persisting barriers; not pure barrier CPU or persist "
+                "time. One observation per blocked MVCC unit, not per request.",
+                tenant_selectors,
+                tenant_labels,
+                tenant_legend,
+                fair=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Barrier Selections by Reason",
+                fair_only_note
+                + "Store-wide selected barriers by primary reason, not counts "
+                "of every log opcode. Unaffected by the keyspace filter.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_rate(
+                                "rfstore_io_fair_barriers_by_reason_total",
+                                by_labels=["instance", "reason"],
+                            )
+                        ),
+                        legend_format="{{instance}} / {{reason}}",
+                    )
+                ],
+                UNITS.OPS_PER_SEC,
+            ),
+            panel(
+                "MVCC Bytes Carried by Barriers",
+                fair_only_note
+                + "Retained marked MVCC payload bytes carried inside selected "
+                "Store-wide barriers, by their primary reason. Not physical WAL bytes or "
+                "fairness charges. Unaffected by the keyspace filter.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_rate(
+                                "rfstore_io_fair_barrier_mvcc_bytes_total",
+                                by_labels=["instance", "reason"],
+                            )
+                        ),
+                        legend_format="{{instance}} / {{reason}}",
+                    )
+                ],
+                UNITS.BYTES_SEC_IEC,
+            ),
+        ]
+    )
+    size_note = (
+        "Estimated write-batch bytes, not physical WAL bytes. FIFO, fair, and barrier "
+        "populations stay separate per Store. An indivisible unit or barrier can exceed "
+        "the batch target without violating ordering or the batching rule. "
+    )
+    layout.row(
+        [
+            quantiles(
+                "Persistence Unit Size",
+                "rfstore_io_persist_unit_estimated_bytes",
+                size_note
+                + "One observation per selected persistence unit, before the 4 KiB charge floor.",
+                [],
+                ["instance", "kind"],
+                "{{instance}} / {{kind}}",
+                unit=UNITS.BYTES_IEC,
+            ),
+            quantiles(
+                "Persist Batch Size",
+                "rfstore_io_persist_batch_estimated_bytes",
+                size_note
+                + "One observation per nonempty physical persist at selection "
+                "and after merging. The target is the actual running worker configuration, "
+                "applied during selection; it is not a physical write size limit.",
+                [],
+                ["instance", "kind", "stage"],
+                "{{instance}} / {{kind}} / {{stage}}",
+                unit=UNITS.BYTES_IEC,
+                extra_targets=[
+                    target(
+                        expr=store_gauge(
+                            "rfstore_io_persist_batch_target_bytes",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="target {{instance}}",
+                    )
+                ],
+            ),
+        ]
     )
     return layout.row_panel
 
@@ -5177,6 +5521,40 @@ def CoprocessorDetail() -> RowPanel:
             yaxis_format=UNITS.SECONDS,
             metric="tikv_coprocessor_mem_lock_check_duration_seconds",
         ),
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Offload Decisions",
+                description="The final load-aware routing decisions for coprocessor requests",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_decision_total",
+                            by_labels=["result", "reason"],
+                        ),
+                        legend_format="{{result}}-{{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Analyze Batches",
+                description="The remote Analyze batches that use V2, fall back to V1 by reason, or fail",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_analyze_batch_total",
+                            by_labels=["result", "reason"],
+                        ),
+                        legend_format="{{result}} {{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
     )
     return layout.row_panel
 
@@ -9101,6 +9479,19 @@ def BackupImport() -> RowPanel:
             label_selector='name=~"(b.*k.*w.*k.*|backup_io)"',
             by_labels=["instance", "name"],
         )
+        + [
+            graph_panel(
+                title="Backup Auto Throttle Limit",
+                description="Backup thread-pool soft limit (threads) selected by auto throttling",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_backup_softlimit"),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            )
+        ]
     )
     layout.row(
         [
@@ -11035,6 +11426,7 @@ dashboard = Dashboard(
         # Raftstore
         RaftWaterfall(),
         RaftIO(),
+        RaftIOKeyspaceFairness(),
         RaftPropose(),
         RaftProcess(),
         RaftMessage(),

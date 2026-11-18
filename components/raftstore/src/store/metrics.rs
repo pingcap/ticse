@@ -247,6 +247,8 @@ make_static_metric! {
         raft_engine_purge,
         peer_msg,
         store_msg,
+        update_gc_safe_point,
+        local_file_gc,
     }
 
     pub label_enum RaftLogGcSkippedReason {

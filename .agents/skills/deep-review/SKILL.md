@@ -13,6 +13,17 @@ Prefer simpler solutions and the smallest necessary production-code diff when ev
 
 If the evidence supports a clearly better alternative, stop before detailed implementation review. Report the comparison and recommendation as a finding, state that implementation details were not reviewed, and conclude `require change`. Otherwise, proceed with detailed review of the current approach; state when alternatives were investigated but no better option was found.
 
+## Subagent Context
+
+- A review does not require a subagent or fresh context by default.
+- When the user requests review by subagents or an independent review, start each reviewer as a subagent without inheriting the parent's conversation history. In Codex, set `fork_turns="none"`; use the equivalent non-inheriting mode in other harnesses.
+- Give each reviewer a self-contained task with the review scope, user requirements, repository and skill locations, and output destination. Do not copy the parent's prior review analysis or conclusions into that task.
+
+## Runtime Info
+
+- Before reading any review material, read the reviewing agent's model, reasoning effort, and context size with the `agent-runtime-info` skill, run in that agent's own shell. The starting context size shows whether the review began from a fresh context.
+- Do not substitute configuration defaults, spawn parameters, inherited parent values, or the model's self-description. If the run fails, mark its values as `unknown` and briefly state the error in the report.
+
 ## Scope and Output
 
 - Use the requested PR or diff. If none is specified, use `git diff origin/HEAD...HEAD`; clarify the scope if that baseline cannot be resolved.
@@ -22,7 +33,7 @@ If the evidence supports a clearly better alternative, stop before detailed impl
 
 ## Report Requirements
 
-- Begin with `Model: <model>` and `Reasoning effort: <effort>`, using the actual values for the current review session. Read current session metadata when available; do not substitute global defaults or guess. Mark an unavailable value as `unknown`.
+- Begin with `Model: <model>`, `Reasoning effort: <effort>`, and `Starting context tokens: <tokens>`, using the runtime info run.
 - Briefly identify the reviewed scope and the problem the change addresses.
 - Present actionable findings in severity order, with file/line references, triggering conditions, and concrete consequences. Distinguish confirmed issues from assumptions or unresolved risks; state explicitly when there are no findings.
 - Assign each finding a primary category by its main impact: `correctness` (wrong results or broken invariants), `reliability` (availability or failure recovery), `performance` (latency, throughput, or resource costs), `security` (access control or data exposure), `compatibility` (API, format, or upgrade compatibility), `maintainability` (complexity or ease of change), `observability` (detecting and diagnosing problems), or `testing` (test coverage or reliability). Add a secondary category only when useful; categories are independent of severity and confidence.

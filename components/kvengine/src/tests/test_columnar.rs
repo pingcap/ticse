@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::HashMap,
@@ -1769,9 +1781,15 @@ fn new_blob_sst_table_for_columnar(
     begin: usize,
     end: usize,
     version: u64,
-) -> (SsTable, BlobTable) {
+    remap: bool,
+) -> (SsTable, table::blobtable::BlobTables) {
     let sst_id = engine.id_allocator.alloc_id(1).unwrap()[0];
     let blob_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let physical_id = if remap {
+        engine.id_allocator.alloc_id(1).unwrap()[0]
+    } else {
+        blob_id
+    };
     let block_size = engine.opts.table_builder_options.block_size;
     let mut sst_builder = table::sstable::builder::Builder::new(
         sst_id,
@@ -1804,7 +1822,7 @@ fn new_blob_sst_table_for_columnar(
         .unwrap();
     runtime
         .block_on(fs.create(
-            blob_id,
+            physical_id,
             blob_data.clone(),
             dfs::Options::default().with_type(FileType::Blob),
         ))
@@ -1815,12 +1833,18 @@ fn new_blob_sst_table_for_columnar(
         cloud_encryption::EncryptionState::Disabled,
     )
     .unwrap();
-    let blob_table = BlobTable::new(Arc::new(InMemFile::new(blob_id, blob_data))).unwrap();
-    (sst, blob_table)
+    let blob_table = BlobTable::new(Arc::new(InMemFile::new(physical_id, blob_data))).unwrap();
+    let mut tables = table::blobtable::BlobTables::from(HashMap::from([(physical_id, blob_table)]));
+    if remap {
+        tables.id_map.insert(blob_id, physical_id);
+    }
+    (sst, tables)
 }
 
-#[test]
-fn test_columnar_major_compaction_reads_blob_values() {
+#[rstest::rstest]
+#[case::identity(false)]
+#[case::mapped(true)]
+fn test_columnar_major_compaction_reads_blob_values(#[case] remap: bool) {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
@@ -1848,12 +1872,12 @@ fn test_columnar_major_compaction_reads_blob_values() {
 
     // Install row data whose values all live in a blob table, as if an
     // earlier compaction had separated them.
-    let (sst, blob_table) = new_blob_sst_table_for_columnar(&engine, table_id, 0, 500, 100);
+    let (sst, blob_table) = new_blob_sst_table_for_columnar(&engine, table_id, 0, 500, 100, remap);
     let mut write_cf = ShardCf::new(WRITE_CF);
     write_cf.set_level(LevelHandler::new(2, vec![sst]));
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
-    builder.set_blob_tbls(HashMap::from([(blob_table.id(), blob_table)]));
+    builder.set_blob_tbls(blob_table);
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
     builder.set_persisted_version(SnapVersion::new(0, 1));
     shard.set_data(builder.build());

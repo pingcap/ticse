@@ -1,24 +1,38 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashMap, convert::TryFrom, sync::Arc};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
-use http::{Response, StatusCode, header, request::Parts};
+use http::{Request, Response, StatusCode, header, request::Parts};
 use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs},
     table::{
-        ChecksumType, InnerKey, PessimisticAction, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2,
-        txn_file::TxnChunkBuilder,
+        ChecksumType, InnerKey, OP_CHECK_NOT_EXIST, OP_DELETE, OP_INSERT, OP_LOCK, OP_PUT,
+        PessimisticAction, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2, txn_file::TxnChunkBuilder,
     },
 };
 
 use crate::{
-    common::{get_param, make_response},
+    common::{get_param, make_response, reject_upload},
     encryption,
     error::Result,
+    metrics::UPLOAD_REJECTIONS_COUNTER_VEC,
     server::Context,
+    worker_limiter::{Permit, WorkerLimiter},
 };
 pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
@@ -54,35 +68,28 @@ fn api_version_to_txn_file_format_version(v: u32) -> u16 {
 ///   Return: { "chunk_id": <chunk_id> }
 pub(crate) async fn handle_txn_chunk(
     ctx: Arc<Context>,
-    parts: Parts,
-    body: Bytes,
+    req: Request<Body>,
 ) -> hyper::Result<Response<Body>> {
-    let query = parts.uri.query().unwrap_or("");
-    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
-    let keyspace_id = match get_param::<u32>(&query_pairs, "keyspace_id") {
-        None => {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "missing keyspace id",
-            ));
-        }
-        Some(keyspace_id) => keyspace_id,
+    let (parts, body) = req.into_parts();
+    let (keyspace_id, api_version) = match parse_request(&parts) {
+        Ok(params) => params,
+        Err(response) => return Ok(response),
     };
-    let api_version = get_param::<u32>(&query_pairs, "api_version").unwrap_or(TXN_CHUNK_API_V1);
-    if !is_valid_txn_chunk_api_version(api_version) {
-        return Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            format!("invalid api_version '{}'", api_version),
-        ));
-    }
-
-    let Some(_keyspace_permit) = ctx.coprocessor_limiter.acquire_permit(keyspace_id).await else {
-        return Ok(make_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "wait permit queue full",
-        ));
+    let _permit = match acquire_permit(&ctx.txn_chunk_limiter, keyspace_id).await {
+        Ok(permit) => permit,
+        Err(response) => return Ok(response),
     };
+
+    // The spawned worker owns admission through metadata lookup and the DFS PUT,
+    // even if the HTTP waiter disconnects. Legacy GET never polls its body.
+    let body = if parts.method == http::Method::POST {
+        fail::fail_point!("worker_txn_chunk_before_body_read");
+        hyper::body::to_bytes(body).await?
+    } else {
+        drop(body);
+        Bytes::new()
+    };
+    fail::fail_point!("worker_txn_chunk_before_keyspace_info");
     let keyspace_info = match ctx
         .txn_chunk_handler
         .acquire_keyspace_info(ctx.clone(), keyspace_id)
@@ -128,6 +135,56 @@ pub(crate) async fn handle_txn_chunk(
     .await
 }
 
+/// Validate without admission, body polling, or metadata work.
+fn parse_request(parts: &Parts) -> std::result::Result<(u32, u32), Response<Body>> {
+    if parts.method != http::Method::GET && parts.method != http::Method::POST {
+        return Err(make_response(StatusCode::BAD_REQUEST, "invalid method"));
+    }
+    let query = parts.uri.query().unwrap_or("");
+    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+    let keyspace_id = match get_param::<u32>(&query_pairs, "keyspace_id") {
+        None => {
+            return Err(make_response(
+                StatusCode::BAD_REQUEST,
+                "missing keyspace id",
+            ));
+        }
+        Some(keyspace_id) => keyspace_id,
+    };
+    let api_version = if query_pairs.contains_key("api_version") {
+        get_param::<u32>(&query_pairs, "api_version").unwrap_or(0)
+    } else {
+        TXN_CHUNK_API_V1
+    };
+    if !is_valid_txn_chunk_api_version(api_version) {
+        return Err(make_response(
+            StatusCode::BAD_REQUEST,
+            format!("invalid api_version '{}'", api_version),
+        ));
+    }
+
+    Ok((keyspace_id, api_version))
+}
+
+async fn acquire_permit(
+    limiter: &WorkerLimiter,
+    keyspace_id: u32,
+) -> std::result::Result<Permit, Response<Body>> {
+    let reason =
+        match tokio::time::timeout(limiter.wait_timeout(), limiter.acquire_permit(keyspace_id))
+            .await
+        {
+            Ok(Some(permit)) => return Ok(permit),
+            Ok(None) => "queue_full",
+            Err(_) => "wait_timeout",
+        };
+    UPLOAD_REJECTIONS_COUNTER_VEC
+        .with_label_values(&["txn_chunk", reason])
+        .inc();
+    Err(make_response(StatusCode::SERVICE_UNAVAILABLE, reason))
+}
+
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct GetAvailabilityResp {
@@ -153,13 +210,21 @@ pub(crate) async fn create_txn_chunk(
         return Ok(make_response(StatusCode::BAD_REQUEST, "invalid method"));
     }
     if body.len() < 4 {
-        return Ok(make_response(StatusCode::BAD_REQUEST, "body is invalid"));
+        return Ok(reject_upload(
+            "txn_chunk",
+            "malformed_input",
+            "body is invalid",
+        ));
     }
     let data_len = body.len() - 4;
     let checksum = (&body[data_len..]).get_u32_le();
     let mut body_buf = &body[..data_len];
     if ChecksumType::Crc32.checksum(body_buf) != checksum {
-        return Ok(make_response(StatusCode::BAD_REQUEST, "checksum mismatch"));
+        return Ok(reject_upload(
+            "txn_chunk",
+            "malformed_input",
+            "checksum mismatch",
+        ));
     }
     let file_format = api_version_to_txn_file_format_version(api_version);
     let mut txn_chunk_builder = TxnChunkBuilder::new(
@@ -168,32 +233,36 @@ pub(crate) async fn create_txn_chunk(
         keyspace_info.encryption_key.clone(),
         file_format,
     );
+    let mut previous_key = None;
     while !body_buf.is_empty() {
-        let key_len = body_buf.get_u16_le() as usize;
-        let key = &body_buf[..key_len];
-        body_buf.advance(key_len);
-        let op: u8 = body_buf.get_u8();
-        let pessimistic_action = if api_version >= TXN_CHUNK_API_V2 {
-            let action = body_buf.get_u8();
-            match PessimisticAction::try_from(action) {
-                Ok(a) => a,
-                Err(e) => {
-                    return Ok(make_response(StatusCode::BAD_REQUEST, e));
-                }
-            }
-        } else {
-            // for legacy client that does not contains pessimistic action.
-            PessimisticAction::SkipCheck
+        let entry = match decode_entry(&mut body_buf, api_version) {
+            Ok(entry) => entry,
+            Err(e) => return Ok(reject_upload("txn_chunk", "malformed_input", e)),
         };
-        let val_len = body_buf.get_u32_le() as usize;
-        let val = &body_buf[..val_len];
-        body_buf.advance(val_len);
-        txn_chunk_builder.add_entry(InnerKey::from_outer_key(key), op, pessimistic_action, val);
+        let inner_key = InnerKey::from_outer_key(entry.key);
+        // Prefix encoding and block indexes require sorted inner keys. Checking
+        // before mutation also prevents a later prefix from exceeding an earlier
+        // entry's key length on malformed, unordered input.
+        if previous_key.is_some_and(|key| key > inner_key) {
+            return Ok(reject_upload(
+                "txn_chunk",
+                "malformed_input",
+                "out-of-order transaction keys",
+            ));
+        }
+        if let Err(e) = txn_chunk_builder.add_entry(inner_key, entry.op, entry.action, entry.value)
+        {
+            return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
+        }
+        previous_key = Some(inner_key);
     }
     drop(body);
     let mut txn_chunk_buf = vec![];
-    txn_chunk_builder.finish(&mut txn_chunk_buf);
+    if let Err(e) = txn_chunk_builder.finish(&mut txn_chunk_buf) {
+        return Ok(reject_upload("txn_chunk", "format_limit", e.to_string()));
+    }
     let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
+    fail::fail_point!("worker_txn_chunk_before_upload");
     if let Err(err) = dfs.create(chunk_id, txn_chunk_buf.into(), opts).await {
         return Ok(make_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -206,6 +275,49 @@ pub(crate) async fn create_txn_chunk(
         .header(header::CONTENT_TYPE, "application/json")
         .body(json.into())
         .unwrap())
+}
+
+struct Entry<'a> {
+    key: &'a [u8],
+    op: u8,
+    action: PessimisticAction,
+    value: &'a [u8],
+}
+
+fn take_field<'a>(buf: &mut &'a [u8], len: usize) -> std::result::Result<&'a [u8], String> {
+    let (field, rest) = buf
+        .split_at_checked(len)
+        .ok_or_else(|| "truncated txn entry".to_owned())?;
+    *buf = rest;
+    Ok(field)
+}
+
+fn decode_entry<'a>(
+    buf: &mut &'a [u8],
+    api_version: u32,
+) -> std::result::Result<Entry<'a>, String> {
+    let key_len = take_field(buf, 2)?.get_u16_le() as usize;
+    let key = take_field(buf, key_len)?;
+    let op = take_field(buf, 1)?[0];
+    if !matches!(
+        op,
+        OP_PUT | OP_DELETE | OP_LOCK | OP_INSERT | OP_CHECK_NOT_EXIST
+    ) {
+        return Err(format!("invalid transaction operation '{}'", op));
+    }
+    let action = if api_version >= TXN_CHUNK_API_V2 {
+        PessimisticAction::try_from(take_field(buf, 1)?[0])?
+    } else {
+        PessimisticAction::SkipCheck
+    };
+    let val_len = take_field(buf, 4)?.get_u32_le() as usize;
+    let value = take_field(buf, val_len)?;
+    Ok(Entry {
+        key,
+        op,
+        action,
+        value,
+    })
 }
 
 #[derive(Clone)]
@@ -247,7 +359,7 @@ mod tests {
 
     use bytes::{Buf, BufMut};
     use cloud_encryption::EncryptionState;
-    use futures::{StreamExt, executor::block_on};
+    use futures::{FutureExt, StreamExt, executor::block_on};
     use http::Method;
     use kvengine::{
         GLOBAL_SHARD_END_KEY, Iterator, UserMeta, dfs,
@@ -258,9 +370,78 @@ mod tests {
         },
     };
 
-    use crate::txn_chunk::{
-        CreateTxnChunkResp, KeyspaceInfo, TARGET_BLOCK_SIZE_DEF, create_txn_chunk,
+    use crate::{
+        txn_chunk::{CreateTxnChunkResp, KeyspaceInfo, TARGET_BLOCK_SIZE_DEF, create_txn_chunk},
+        worker_limiter::{WorkerLimiter, WorkerType},
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn test_txn_chunk_permit_deadline_covers_keyspace_and_global_waits() {
+        use std::{task::Poll, time::Duration};
+
+        use tikv_util::sys::SysQuota;
+
+        let quota = SysQuota::cpu_cores_quota();
+        let limiter = WorkerLimiter::new(
+            4.5 / quota,
+            2.5 / quota,
+            1.0,
+            Duration::from_secs(10),
+            8,
+            WorkerType::TxnChunk,
+        );
+        let acquire = |keyspace_id| {
+            limiter
+                .acquire_permit(keyspace_id)
+                .now_or_never()
+                .flatten()
+                .expect("configured capacity must be immediately available")
+        };
+        let first = acquire(1);
+        let second = acquire(1);
+        let third = acquire(2);
+        let fourth = acquire(2);
+
+        // Queue a global waiter first, so it takes the next released global slot.
+        let mut global_waiter = Box::pin(limiter.acquire_permit(3));
+        assert!(futures::poll!(&mut global_waiter).is_pending());
+        let start = tokio::time::Instant::now();
+        let mut waiter = Box::pin(super::acquire_permit(&limiter, 1));
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        // The txn request spends six seconds waiting for its keyspace permit.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        drop(first);
+        let global_holder = match futures::poll!(&mut global_waiter) {
+            Poll::Ready(Some(permit)) => permit,
+            _ => panic!("the earlier global waiter must receive the released slot"),
+        };
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        // Its global wait gets only the remaining four seconds, not a new timeout.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let response = match futures::poll!(&mut waiter) {
+            Poll::Ready(Err(response)) => response,
+            _ => panic!("the original deadline must cover both semaphore waits"),
+        };
+        assert_eq!(tokio::time::Instant::now() - start, Duration::from_secs(10));
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+            "wait_timeout"
+        );
+        drop((second, third, fourth, global_holder));
+
+        // Both keyspace slots and all global slots must be usable after timeout.
+        let mut recovered = Vec::new();
+        for keyspace_id in [1, 1, 3, 3] {
+            let mut acquire = Box::pin(limiter.acquire_permit(keyspace_id));
+            match futures::poll!(&mut acquire) {
+                Poll::Ready(Some(permit)) => recovered.push(permit),
+                _ => panic!("timeout must return every partially acquired permit"),
+            }
+        }
+    }
 
     fn txn_chunk_format_version(chunk_data: &[u8]) -> u16 {
         // Footer layout:
@@ -272,6 +453,170 @@ mod tests {
                 .try_into()
                 .unwrap(),
         )
+    }
+
+    fn assert_rejected_without_file(mut data: Vec<u8>, api_version: u32) {
+        data.put_u32_le(crc32fast::hash(&data));
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let (parts, _) = http::Request::builder()
+            .method(Method::POST)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let response = dfs
+            .get_runtime()
+            .block_on(create_txn_chunk(
+                155,
+                dfs.clone(),
+                parts,
+                data.into(),
+                &KeyspaceInfo {
+                    encryption_key: None,
+                },
+                TARGET_BLOCK_SIZE_DEF,
+                api_version,
+            ))
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        assert!(
+            !dfs.get_runtime()
+                .block_on(dfs.exists(155, dfs::Options::default().with_type(FileType::TxnChunk)))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_crc_valid_truncated_txn_entries_are_rejected() {
+        for version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
+            let mut entry = vec![];
+            entry.put_u16_le(3);
+            entry.extend_from_slice(b"key");
+            entry.put_u8(kvengine::table::OP_PUT);
+            if version == super::TXN_CHUNK_API_V2 {
+                entry.put_u8(0);
+            }
+            entry.put_u32_le(3);
+            entry.extend_from_slice(b"val");
+            // A valid first entry ensures rejection never publishes partial output.
+            for cut in 1..entry.len() {
+                let mut data = entry.clone();
+                data.extend_from_slice(&entry[..cut]);
+                assert_rejected_without_file(data, version);
+            }
+            for op in [3, 5, 7, 255] {
+                let mut invalid_op = entry.clone();
+                invalid_op[5] = op;
+                assert_rejected_without_file(invalid_op, version);
+            }
+            if version == super::TXN_CHUNK_API_V2 {
+                entry[6] = 3;
+                assert_rejected_without_file(entry, version);
+            }
+            let mut oversized_value = vec![0, 0, kvengine::table::OP_PUT];
+            if version == super::TXN_CHUNK_API_V2 {
+                oversized_value.push(0);
+            }
+            oversized_value.put_u32_le(u32::MAX);
+            assert_rejected_without_file(oversized_value, version);
+        }
+    }
+
+    #[test]
+    fn test_unordered_txn_keys_cannot_break_prefix_encoding() {
+        for version in [super::TXN_CHUNK_API_V1, super::TXN_CHUNK_API_V2] {
+            let mut data = vec![];
+            // Comparing only the first and last keys would produce a two-byte
+            // prefix, which cannot be sliced from the middle one-byte key.
+            for key in [b"aa".as_slice(), b"b", b"aaa"] {
+                data.put_u16_le(key.len() as u16);
+                data.extend_from_slice(key);
+                data.push(kvengine::table::OP_PUT);
+                if version == super::TXN_CHUNK_API_V2 {
+                    data.push(0);
+                }
+                data.put_u32_le(0);
+            }
+            assert_rejected_without_file(data, version);
+        }
+    }
+
+    #[test]
+    fn test_txn_address_overflow_does_not_publish() {
+        let mut data = vec![];
+        for _ in 0..=u16::MAX as usize + 1 {
+            data.put_u16_le(1);
+            data.push(b'k');
+            data.push(kvengine::table::OP_PUT);
+            data.put_u32_le(0);
+        }
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        data.put_u32_le(crc32fast::hash(&data));
+        // One entry per block exhausts block addresses; one huge block exhausts
+        // key addresses. Neither case depends on a large allocation or budget.
+        for block_size in [1, usize::MAX] {
+            let (parts, _) = http::Request::builder()
+                .method(Method::POST)
+                .body(())
+                .unwrap()
+                .into_parts();
+            let response = dfs
+                .get_runtime()
+                .block_on(create_txn_chunk(
+                    155,
+                    dfs.clone(),
+                    parts,
+                    data.clone().into(),
+                    &KeyspaceInfo {
+                        encryption_key: None,
+                    },
+                    block_size,
+                    super::TXN_CHUNK_API_V1,
+                ))
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+            assert!(
+                !dfs.get_runtime()
+                    .block_on(dfs.exists(155, dfs::Options::default()))
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_txn_chunk_request_validation() {
+        for (method, query) in [
+            (Method::PUT, "keyspace_id=42"),
+            (Method::DELETE, "keyspace_id=42"),
+            (Method::POST, ""),
+            (Method::GET, "keyspace_id=invalid"),
+            (Method::POST, "keyspace_id=4294967296"),
+            (Method::POST, "keyspace_id=42&api_version=invalid"),
+            (Method::POST, "keyspace_id=42&api_version=3"),
+        ] {
+            let (parts, _) = http::Request::builder()
+                .method(method)
+                .uri(format!("/txn_chunk?{query}"))
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert_eq!(
+                super::parse_request(&parts).unwrap_err().status(),
+                http::StatusCode::BAD_REQUEST
+            );
+        }
+        for (method, query, expected) in [
+            (Method::GET, "keyspace_id=42", (42, 1)),
+            (Method::POST, "keyspace_id=0", (0, 1)),
+            (Method::POST, "keyspace_id=42&api_version=2", (42, 2)),
+        ] {
+            let (parts, _) = http::Request::builder()
+                .method(method)
+                .uri(format!("/txn_chunk?{query}"))
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert_eq!(super::parse_request(&parts).unwrap(), expected);
+        }
     }
 
     #[test]

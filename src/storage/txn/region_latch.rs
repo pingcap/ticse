@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::sync::Arc;
 
@@ -430,15 +442,17 @@ mod tests {
         let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in start..end {
             let key = kb.i_to_key(i);
-            txn_chunk_builder.add_entry(
-                InnerKey::from_outer_key(&key),
-                OP_PUT,
-                PessimisticAction::SkipCheck,
-                &key,
-            );
+            txn_chunk_builder
+                .add_entry(
+                    InnerKey::from_outer_key(&key),
+                    OP_PUT,
+                    PessimisticAction::SkipCheck,
+                    &key,
+                )
+                .unwrap();
         }
         let mut buf = vec![];
-        txn_chunk_builder.finish(&mut buf);
+        txn_chunk_builder.finish(&mut buf).unwrap();
         let in_mem_file = Arc::new(InMemFile::new(chunk_id, buf.into()));
         TxnChunk::new(in_mem_file, BlockCache::None, EncryptionState::Disabled).unwrap()
     }

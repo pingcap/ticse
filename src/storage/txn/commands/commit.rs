@@ -145,7 +145,6 @@ impl Commit {
 #[cfg(test)]
 mod tests {
     use concurrency_manager::ConcurrencyManager;
-    use engine_traits::{CF_LOCK, CF_WRITE};
     use kvproto::kvrpcpb::{
         Context, ExtraOp, PrewriteRequestPessimisticAction::DoPessimisticCheck,
     };
@@ -154,6 +153,7 @@ mod tests {
     use crate::storage::{
         Engine, MockLockManager, Statistics, TestEngineBuilder,
         kv::Modify,
+        mvcc::tests::fixture,
         txn::{
             commands::{WriteContext, test_util as command_test_util},
             tests::{must_acquire_pessimistic_lock, must_pessimistic_prewrite_put},
@@ -242,8 +242,8 @@ mod tests {
         assert_eq!(result.to_be_write.extra.req_type, ReqType::ResolveLock);
         assert!(matches!(
             result.to_be_write.modifies.first(),
-            Some(Modify::Delete(cf, modify_key))
-                if *cf == CF_LOCK && modify_key == &Key::from_raw(key)
+            Some(Modify::DeleteLock(modify_key))
+                if modify_key == &Key::from_raw(key)
         ));
     }
 
@@ -265,18 +265,14 @@ mod tests {
         );
 
         assert_eq!(result.to_be_write.extra.req_type, ReqType::ResolveLock);
-        assert!(matches!(
-            result.to_be_write.modifies.first(),
-            Some(Modify::Put(cf, key, _))
-                if *cf == CF_WRITE && key == &Key::from_raw(k1).append_ts(20.into())
-        ));
+        fixture::assert_put_write(&result.to_be_write.modifies[0], k1, 20);
         assert!(matches!(
             result.to_be_write.modifies.get(1),
-            Some(Modify::Delete(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k1)
+            Some(Modify::DeleteLock(key)) if key == &Key::from_raw(k1)
         ));
         assert!(matches!(
             result.to_be_write.modifies.get(2),
-            Some(Modify::Delete(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k2)
+            Some(Modify::DeleteLock(key)) if key == &Key::from_raw(k2)
         ));
     }
 }

@@ -423,6 +423,7 @@ struct PdCluster {
     min_resolved_ts: u64,
     keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
     keyspace_gc_states: HashMap<u32, GcState>,
+    gc_state_watchers: Vec<mpsc::Sender<Result<Vec<txn_types::GcStateChange>>>>,
 
     replication_status: Option<ReplicationStatus>,
     region_replication_status: HashMap<u64, RegionReplicationStatus>,
@@ -468,6 +469,7 @@ impl PdCluster {
             keyspace_service_safe_points: HashMap::default(),
             keyspace_info_provider: None,
             keyspace_gc_states: HashMap::default(),
+            gc_state_watchers: Vec::new(),
             min_resolved_ts: 0,
             replication_status: None,
             region_replication_status: HashMap::default(),
@@ -993,6 +995,10 @@ impl PdCluster {
             return Err(Error::Other("decreasing txn safe point".into()));
         }
         state.txn_safe_point = new_txn_safe_point;
+        let changed = state.clone();
+        if old_txn_safe_point != new_txn_safe_point {
+            self.publish_gc_state(changed);
+        }
         Ok((old_txn_safe_point, new_txn_safe_point))
     }
 
@@ -1011,7 +1017,21 @@ impl PdCluster {
             return Err(Error::Other("gc safe point exceeds txn safe point".into()));
         }
         state.gc_safe_point = target;
+        let changed = state.clone();
+        if old_gc_safe_point != new_gc_safe_point {
+            self.publish_gc_state(changed);
+        }
         Ok((old_gc_safe_point, new_gc_safe_point))
+    }
+
+    // Match PD's current event sources: only effective safe point changes,
+    // never synthetic keyspace creation/deletion or mode-change events.
+    fn publish_gc_state(&mut self, state: GcState) {
+        self.gc_state_watchers.retain_mut(|watcher| {
+            watcher
+                .try_send(Ok(vec![txn_types::GcStateChange::Upsert(state.clone())]))
+                .is_ok()
+        });
     }
 
     fn get_all_keyspace_gc_states(&self) -> HashMap<u32, GcState> {
@@ -1225,6 +1245,8 @@ pub struct TestPdClient {
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
     keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
+    /// Subscribers of `watch_keyspaces`, notified on keyspace config patches.
+    keyspace_watchers: RwLock<Vec<UnboundedSender<Result<Vec<kvproto::keyspacepb::KeyspaceMeta>>>>>,
     scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
     keyspace_group_tso: RwLock<Option<KeyspaceGroupTso>>,
 }
@@ -1259,6 +1281,7 @@ impl TestPdClient {
             feature_gate,
             keyspace_encryption: Default::default(),
             keyspace_config: Default::default(),
+            keyspace_watchers: Default::default(),
             scheduling_deny_rules: Default::default(),
             keyspace_group_tso: Default::default(),
         }
@@ -1327,6 +1350,21 @@ impl TestPdClient {
                     && (region.get_end_key().is_empty()
                         || start_key.as_slice() < region.get_end_key())
             })
+    }
+
+    /// Send the current metadata of `keyspace_id` to `watch_keyspaces`
+    /// subscribers.
+    fn notify_keyspace_watchers(&self, keyspace_id: u32) {
+        let Some(info) = self.cluster.rl().get_keyspace_info(keyspace_id) else {
+            return;
+        };
+        let Ok(meta) = self.keyspace_meta_from_info(info) else {
+            return;
+        };
+        self.keyspace_watchers
+            .write()
+            .unwrap()
+            .retain(|watcher| watcher.unbounded_send(Ok(vec![meta.clone()])).is_ok());
     }
 
     fn keyspace_meta_from_info(
@@ -2446,6 +2484,27 @@ impl PdClient for TestPdClient {
         ))
     }
 
+    fn watch_gc_states(&self) -> PdFuture<pd_client::GcStatesStream> {
+        if let Err(error) = self.check_bootstrap() {
+            return Box::pin(err(error));
+        }
+        // Register and capture initial state under the same lock as live changes.
+        let mut cluster = self.cluster.wl();
+        let initial = cluster
+            .get_all_keyspace_gc_states()
+            .into_values()
+            .map(txn_types::GcStateChange::Upsert)
+            .collect::<Vec<_>>();
+        let (sender, receiver) = mpsc::channel(128);
+        cluster.gc_state_watchers.push(sender);
+        let initial = initial
+            .chunks(2)
+            .map(|batch| Ok(batch.to_vec()))
+            .collect::<Vec<_>>();
+        let stream = stream::iter(initial).chain(receiver);
+        Box::pin(ok(Box::pin(stream) as pd_client::GcStatesStream))
+    }
+
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
         if let Err(e) = self.check_bootstrap() {
             return Box::pin(err(e));
@@ -2820,8 +2879,21 @@ impl PdClient for TestPdClient {
                 }
             }
         }
+        self.notify_keyspace_watchers(keyspace_id);
 
         Box::pin(ok(()))
+    }
+
+    fn watch_keyspaces(&self) -> PdFuture<pd_client::KeyspacesStream> {
+        // Subscribe before listing, so a concurrent patch is not lost.
+        let (sender, receiver) = mpsc::unbounded();
+        self.keyspace_watchers.write().unwrap().push(sender);
+        let keyspaces = match self.get_all_keyspaces(None, None) {
+            Ok(keyspaces) => keyspaces,
+            Err(error) => return Box::pin(err(error)),
+        };
+        let stream = stream::iter([Ok(keyspaces)]).chain(receiver);
+        Box::pin(ok(Box::pin(stream) as pd_client::KeyspacesStream))
     }
 
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
@@ -2979,6 +3051,18 @@ pub trait KeyspaceInfoProvider: Send + Sync {
 mod tests {
     use super::*;
 
+    struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
+
+    impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
+        fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
+            self.0.clone()
+        }
+
+        fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
+            self.0.get(&keyspace_id).cloned()
+        }
+    }
+
     #[test]
     fn test_scan_regions() {
         let mut cluster = PdCluster::new(1);
@@ -3097,17 +3181,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_gc_states() {
-        struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
-        impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
-            fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
-                self.0.clone()
-            }
-
-            fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
-                self.0.get(&keyspace_id).cloned()
-            }
-        }
-
         let keyspaces = MockKeyspaceInfoProvider(
             vec![
                 KeyspaceInfo {
@@ -3311,6 +3384,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_watch_gc_states_reloads_latest_snapshot_after_disconnect() {
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_bootstrap(true);
+        pd_client.set_keyspace_info_provider(Some(Arc::new(MockKeyspaceInfoProvider(
+            HashMap::from_iter([(
+                1,
+                KeyspaceInfo {
+                    id: 1,
+                    name: "k1".to_string(),
+                    keyspace_level_gc_enabled: true,
+                    is_active: true,
+                },
+            )]),
+        ))));
+        pd_client
+            .advance_txn_safe_point(1, 40.into())
+            .await
+            .unwrap();
+
+        // Drop each subscription before the next advance, so its replacement must
+        // recover the latest state from initial loading without another live event.
+        for gc_safe_point in [20u64, 35] {
+            pd_client
+                .advance_gc_safe_point(1, gc_safe_point.into())
+                .await
+                .unwrap();
+            let mut stream = pd_client.watch_gc_states().await.unwrap();
+            let changes = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("initial GC state timed out")
+                .expect("GC state stream ended before initial loading")
+                .unwrap();
+            let [txn_types::GcStateChange::Upsert(state)] = changes.as_slice() else {
+                panic!("expected initial state for keyspace 1, got {:?}", changes);
+            };
+            assert_eq!(state.keyspace_id, 1);
+            assert!(state.is_keyspace_level_gc);
+            assert_eq!(state.txn_safe_point, 40.into());
+            assert_eq!(state.gc_safe_point, gc_safe_point.into());
+            drop(stream);
+        }
+    }
+
     #[test]
     fn test_keyspace_group_tso() {
         let pd_client = TestPdClient::new(1, false);
@@ -3373,5 +3490,25 @@ mod tests {
         // A new group's future allocations must exceed every min-ts already
         // handed out.
         pd_client.set_group_tso(1, 500);
+    }
+
+    #[test]
+    fn test_watch_keyspaces_sends_list_then_patched_keyspaces() {
+        let pd = TestPdClient::new(0, false);
+        let mut stream = futures::executor::block_on(pd.watch_keyspaces()).unwrap();
+        // The full list leaves out the null keyspace, the only one here.
+        assert!(
+            futures::executor::block_on(stream.next())
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        let config = StdHashMap::from([("ratio".to_owned(), Some("0.5".to_owned()))]);
+        futures::executor::block_on(pd.patch_keyspace_config(NULL_KEYSPACE_ID, config, None))
+            .unwrap();
+        let metas = futures::executor::block_on(stream.next()).unwrap().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].get_config()["ratio"], "0.5");
     }
 }

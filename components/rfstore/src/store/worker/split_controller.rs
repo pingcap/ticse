@@ -807,8 +807,9 @@ impl AutoSplitController {
             let qps_exceeded = self.cfg.qps_threshold > 0 && qps >= self.cfg.qps_threshold;
             let byte_exceeded = self.cfg.byte_threshold > 0 && byte >= self.cfg.byte_threshold;
             if !qps_exceeded && !byte_exceeded && (!is_unified_read_pool_busy || !is_region_busy) {
+                // Keep CPU-fallback cooldowns across transient non-busy ticks caused by
+                // unsynchronized ReadStats/RawRecords windows or brief pool-usage dips.
                 self.recorders.remove_entry(&region_id);
-                self.cpu_top_fallback_suppressions.remove(&region_id);
                 continue;
             }
 
@@ -1409,18 +1410,99 @@ mod tests {
     }
 
     #[test]
-    fn test_cpu_top_fallback_suppression_cleared_when_not_hot() {
+    fn test_cpu_top_fallback_suppression_persists_across_transient_non_busy_ticks() {
         let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut hub = cpu_fallback_controller();
+        hub.cfg.detect_times = 2;
+        let validator = SplitValidator::new();
         let range = build_key_range(b"a", b"m", false);
-        assert_eq!(
-            flush_cpu_fallback_ranges(&mut hub, &[(1, range.clone(), 100)]).len(),
-            1
+        let ranges = [(1, range.clone(), 100)];
+
+        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert_eq!(flush_cpu_fallback_ranges(&mut hub, &ranges).len(), 1);
+        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range));
+
+        // Build an active recorder, then simulate RawRecords missing a 1s tick
+        // while ReadStats arrives (cpu_usage = 0 -> is_region_busy = false).
+        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert!(hub.recorders.contains_key(&RegionId(1)));
+        let (mut ctx, read_rx, cpu_rx) =
+            new_auto_split_controller_ctx(vec![gen_read_stats(1, vec![range.clone()])], vec![]);
+        assert!(
+            hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_rx,
+                &cpu_rx,
+                &validator,
+                ThreadUsage(0.0),
+                ThreadUsage(1.0),
+            )
+            .1
+            .is_empty()
         );
-        assert!(flush_cpu_fallback_ranges(&mut hub, &[(1, range, 0)]).is_empty());
-        assert!(!hub.cpu_top_fallback_suppressions.contains_key(&RegionId(1)));
+        hub.clear();
+        assert!(!hub.recorders.contains_key(&RegionId(1)));
+        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range));
+
+        let suppressed_before = LOAD_BASE_SPLIT_EVENT
+            .cpu_top_fallback_suppressed_repeat
+            .get();
+        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT
+                .cpu_top_fallback_suppressed_repeat
+                .get(),
+            suppressed_before + 1
+        );
+
+        // Build an active recorder, then simulate unified_read_pool_thread_usage
+        // dipping below the 0.40 threshold for 1s while ReadStats and RawRecords
+        // arrive.
+        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert!(hub.recorders.contains_key(&RegionId(1)));
+        let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(
+            vec![gen_read_stats(1, vec![range.clone()])],
+            vec![gen_cpu_stats(1, vec![range.clone()], vec![100])],
+        );
+        assert!(
+            hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_rx,
+                &cpu_rx,
+                &validator,
+                ThreadUsage(0.0),
+                ThreadUsage(0.39),
+            )
+            .1
+            .is_empty()
+        );
+        hub.clear();
+        assert!(!hub.recorders.contains_key(&RegionId(1)));
+        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range));
+
+        let suppressed_before = LOAD_BASE_SPLIT_EVENT
+            .cpu_top_fallback_suppressed_repeat
+            .get();
+        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT
+                .cpu_top_fallback_suppressed_repeat
+                .get(),
+            suppressed_before + 1
+        );
+
+        // Once 2 * detect_times elapses, suppression lifts on the next hot burst.
+        let interval = hub.cpu_top_fallback_suppress_interval();
+        hub.cpu_top_fallback_suppressions
+            .get_mut(&RegionId(1))
+            .unwrap()[0]
+            .last_attempt_time = Instant::now_coarse() - interval - Duration::from_secs(1);
+        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert_eq!(flush_cpu_fallback_ranges(&mut hub, &ranges).len(), 1);
     }
 
     #[test]

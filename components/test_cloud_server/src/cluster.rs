@@ -13,7 +13,7 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use cloud_server::{RaftKv, TikvServer};
+use cloud_server::{RaftKv, TikvServer, setup::CommandLineOverrides};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
@@ -267,7 +267,14 @@ impl ServerCluster {
                 .build(),
         );
 
-        let mut server = TikvServer::setup(config, self.security_mgr.clone(), env, pd_client, dfs);
+        let mut server = TikvServer::setup(
+            config,
+            self.security_mgr.clone(),
+            env,
+            pd_client,
+            dfs,
+            CommandLineOverrides::default(),
+        );
         if let Some(ref mut hook) = self.before_run_server {
             hook(node_id, &mut server)
         }
@@ -873,8 +880,38 @@ impl ServerCluster {
     pub async fn update_gc_states_immediately(&self) -> std::result::Result<(), Error> {
         let cluster_gc_states = self.get_pd_client().get_all_keyspaces_gc_states().await?;
         for node_id in self.get_nodes() {
-            self.get_kvengine(node_id)
-                .update_cluster_gc_states_cache(cluster_gc_states.clone());
+            let engine = self.get_kvengine(node_id);
+            if self
+                .get_node_config(node_id)
+                .raft_store
+                .enable_watch_gc_states
+            {
+                // A Watch owner must stay the only writer. Await its progress
+                // instead of injecting a snapshot that races later stream batches.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                for (&id, state) in &cluster_gc_states.keyspace_gc_states {
+                    let expected = if !state.is_keyspace_level_gc {
+                        cluster_gc_states
+                            .keyspace_gc_states
+                            .get(&txn_types::NULL_KEYSPACE_ID)
+                            .unwrap_or(state)
+                            .gc_safe_point
+                    } else {
+                        state.gc_safe_point
+                    };
+                    while engine.get_gc_safe_point(id) < expected {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(box_err!(
+                                "timed out waiting for GC Watch for keyspace {}",
+                                id
+                            ));
+                        }
+                        tikv_util::retry::sleep_async(Duration::from_millis(10)).await;
+                    }
+                }
+            } else {
+                engine.update_cluster_gc_states_cache(cluster_gc_states.clone());
+            }
         }
         Ok(())
     }

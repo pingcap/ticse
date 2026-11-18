@@ -579,11 +579,11 @@ pre-test:
 	@which cargo-nextest &> /dev/null || cargo install -q cargo-nextest@0.9.85 --locked
 
 UNIT_TEST_PACKAGES := \
-	tikv tikv_util kvengine rfstore rfengine \
+	tikv tikv_util file_system kvengine rfstore rfengine \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
-	cloud_server pd_client api_version \
+	cloud_server pd_client api_version security \
 	concurrency_manager cdc \
 	trace_event txn_types \
 	merged_engine replication_worker

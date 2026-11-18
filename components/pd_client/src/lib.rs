@@ -19,6 +19,7 @@ pub use util::{check_regions_boundary, grpc_error_is_unimplemented};
 mod config;
 pub mod errors;
 pub mod keyspace;
+pub mod keyspace_config;
 pub mod pd_control;
 
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
@@ -29,6 +30,7 @@ use dashmap::DashMap;
 use futures::{compat::Future01CompatExt, future::BoxFuture};
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
+    keyspacepb::KeyspaceMeta,
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
@@ -54,6 +56,15 @@ pub use self::{
 
 pub type Key = Vec<u8>;
 pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
+
+/// Ordered GC changes. Dropping the stream cancels the subscription.
+pub type GcStatesStream =
+    futures::stream::BoxStream<'static, Result<Vec<txn_types::GcStateChange>>>;
+
+/// Keyspace metadata from `WatchKeyspaces`. The first item lists every
+/// keyspace; later items list keyspaces whose metadata changed. Dropping the
+/// stream cancels the subscription.
+pub type KeyspacesStream = futures::stream::BoxStream<'static, Result<Vec<KeyspaceMeta>>>;
 
 #[derive(Default, Clone)]
 pub struct RegionStat {
@@ -349,6 +360,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Watch keyspace metadata. See [`KeyspacesStream`].
+    fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+        Box::pin(async { Err(Error::Incompatible) })
+    }
+
     async fn watch_gc_safepoint_v2(&self) {
         unimplemented!();
     }
@@ -596,6 +612,23 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Subscribes with initial loading. Errors may arrive on the first receive;
+    /// creating a stream does not establish remote capability support.
+    ///
+    /// Initial state may span multiple responses; a received batch must not be
+    /// treated as a complete snapshot.
+    ///
+    /// Keyspace and global GC barrier details are omitted. Empty barrier lists
+    /// do not mean protection is absent. Use the effective safe points returned
+    /// by PD, which enforces barrier constraints on their advancement.
+    fn watch_gc_states(&self) -> PdFuture<GcStatesStream> {
+        Box::pin(async { Err(Error::Incompatible) })
+    }
+
+    /// Gets all keyspaces' GC states, excluding keyspace and global GC barrier
+    /// details. Empty barrier lists do not mean protection is absent. Use the
+    /// effective safe points returned by PD, which enforces barrier constraints
+    /// on their advancement.
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
         unimplemented!();
     }

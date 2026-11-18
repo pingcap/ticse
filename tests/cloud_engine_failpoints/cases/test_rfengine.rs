@@ -1,18 +1,36 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
-    fs,
+    fs, io,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
 };
 
 use api_version::ApiV2;
-use kvproto::kvrpcpb::Op;
-use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
+use kvproto::{kvrpcpb::Op, raft_serverpb::RegionLocalState};
+use protobuf::Message;
+use raft::eraftpb::Entry;
+use rfengine::{
+    RFENGINE_DFS_WORKER_HEALTHY_GAUGE, RfEngine, RfEngineConfig, WriteBatch, region_state_key,
+};
 use test_cloud_server::{
     ServerCluster, alloc_node_id_vec,
     client::{MutateOptions, PrewriteExt, TxnMutations},
@@ -20,11 +38,10 @@ use test_cloud_server::{
     oss::prepare_dfs,
     util::Mutation,
 };
-use test_pd_client::PdClientExt;
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableSize, info};
 
-use crate::cases::{i_to_key, i_to_keyspace_key, random_value_1kb};
+use crate::cases::{FailpointGuard, i_to_key, i_to_keyspace_key, random_value_1kb};
 
 fn new_lock_mutation(key: Vec<u8>) -> Mutation {
     Mutation {
@@ -110,186 +127,224 @@ fn test_rfengine_recover_from_unhealthy() {
     oss.shutdown();
 }
 
-// Background (Linux durability model):
-// - `fsync(2)` docs: https://man7.org/linux/man-pages/man2/fsync.2.html
-// - `fsync` on a regular file persists file content/metadata, but does not
-//   guarantee durability of the parent directory entry (filename -> inode).
-// - To make a newly created filename durable, the parent directory must be
-//   fsynced.
-// - In this codebase, `sync_dir` is that parent-directory fsync helper
-//   (`components/file_system/src/lib.rs::sync_dir`).
-//
-// Bug window under test:
-// - rfengine compaction does: write `.rlog` -> fsync `.rlog` data
-//   (`sync_files`) -> `sync_dir` -> write+fsync MANIFEST.
-// - If `sync_dir` fails and the error is swallowed, compaction may still
-//   write+fsync MANIFEST that references the new `.rlog`.
-// - If crash happens before any later successful directory fsync, restart can
-//   see MANIFEST durable but `.rlog` filename missing (ENOENT), which can
-//   surface as `EntriesUnavailable` and recovery panic.
-//
-// Why this is important:
-// - Probability is low but real (transient storage fault + crash timing).
-// - Impact is high (data-loss risk for that log range, recovery panic, node
-//   unavailability).
-//
-// Test steps:
-// 1) Set up two failpoint callbacks, both gated by a compact counter:
-//    - `compact_before_sync_dir`: On first compaction (count==1), inject
-//      `sync_dir_error` to simulate a transient storage fault.
-//    - `compact_after_manifest_persist`: On first compaction (count==1), delete
-//      the target peer's `.rlog` file to simulate post-crash state.
-// 2) Trigger multiple compactions by writing data. Only the first compaction
-//    has the fault injected.
-// 3) Clean up failpoints and restart the target node.
-//
-// Expected behavior:
-// - Bug case (sync_dir error ignored): First compaction continues despite
-//   sync_dir failure, MANIFEST is persisted. After rlog deletion, restart finds
-//   MANIFEST references to missing file and panics.
-// - Fixed case (sync_dir error propagated): First compaction fails early,
-//   MANIFEST is never written. The `compact_after_manifest_persist` callback
-//   never fires (count stays 0). Restart succeeds because MANIFEST is clean.
-//
-// Scope note:
-// - We cannot deterministically force OS power-loss/page-cache loss in a
-//   failpoint test, so step (2) uses state-equivalent surgery.
-// - Other rfengine `sync_dir` call sites already propagate errors (`engine.rs`,
-//   `writer.rs`, `manifest.rs`); this compact path is the one under test.
+// A failed directory fsync must leave compaction unpublished. Recover an image
+// without the new rlogs to model losing their unsynced directory entries.
 #[test]
 fn test_rlog_loss_from_ignored_sync_dir_error() {
-    const COMPACT_BEFORE_SYNC_DIR_FP: &str = "rfengine::compact_before_sync_dir";
-    const COMPACT_AFTER_MANIFEST_PERSIST_FP: &str = "rfengine::compact_after_manifest_persist";
-    const SYNC_DIR_ERROR_FP: &str = "file_system::sync_dir_error";
+    let source = tempfile::tempdir().unwrap();
+    let image = tempfile::tempdir().unwrap();
+    let mut cfg = RfEngineConfig::default();
+    cfg.target_file_size = ReadableSize::kb(16);
+    let engine = RfEngine::open(source.path(), &cfg, None, None).unwrap();
 
-    let nodes = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
-        conf.raft_store.raft_log_gc_count_limit = Some(1_000_000);
-        conf.raft_store.raft_log_gc_threshold = 100_000;
-        conf.raft_store.raft_log_reserve_max_ticks = 1_000_000;
-        // Force frequent compaction/offload with tiny rfengine file/memory limits.
-        conf.rfengine.target_file_size = ReadableSize::kb(2);
-        conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(8);
-    });
-    cluster.wait_region_replicated(&[], nodes.len());
-    cluster.get_pd_client().disable_default_operator();
+    let (writes_done_tx, writes_done_rx) = mpsc::channel();
+    let writes_done_rx = std::sync::Mutex::new(writes_done_rx);
+    let (captured_tx, captured_rx) = mpsc::channel();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = attempts.clone();
+    let source_path = source.path().to_path_buf();
+    let image_path = image.path().to_path_buf();
+    let guard =
+        FailpointGuard::new().cfg_callback("rfengine::compact_before_sync_dir", move || {
+            match attempts_clone.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    // Only this isolated engine can consume the injected failure.
+                    // Wait for foreground writes so the recovery image is stable.
+                    writes_done_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(20))
+                        .unwrap();
+                    fail::cfg("file_system::sync_dir_error", "1*return").unwrap();
+                }
+                1 => {
+                    let result = (|| -> io::Result<()> {
+                        for entry in fs::read_dir(&source_path)? {
+                            let entry = entry?;
+                            let name = entry.file_name();
+                            if name != "LOCK"
+                                && entry.path().extension().is_none_or(|ext| ext != "rlog")
+                            {
+                                fs::copy(entry.path(), image_path.join(name))?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    captured_tx.send(result).unwrap();
+                }
+                _ => {}
+            }
+        });
 
-    let node_store_ids: Vec<(u16, u64)> = nodes
-        .iter()
-        .map(|&node_id| (node_id, cluster.get_store_id(node_id)))
-        .collect();
-    let mut client = cluster.new_client();
-    client.put_kv(0..1, crate::cases::i_to_key, |_| b"v0000".to_vec());
-
-    let region = client.get_region_by_key(&[]);
-    let leader_store_id = region.get_leader().get_store_id();
-    let target_store_id = region
-        .peers
-        .iter()
-        .find_map(|peer| {
-            let store_id = peer.get_store_id();
-            (store_id != leader_store_id).then_some(store_id)
-        })
-        .unwrap();
-    let target_peer = region
-        .peers
-        .iter()
-        .find(|peer| peer.get_store_id() == target_store_id)
-        .cloned()
-        .unwrap();
-    let target_peer_id = target_peer.get_id();
-    let target_peer_prefix = format!("{:016x}_", target_peer_id);
-    cluster
-        .get_pd_client()
-        .must_transfer_leader(region.id, target_peer);
-
-    let target_node_id = node_store_ids
-        .iter()
-        .find_map(|&(node_id, store_id)| (store_id == target_store_id).then_some(node_id))
-        .unwrap();
-    let lagging_node_id = node_store_ids
-        .iter()
-        .find_map(|&(node_id, store_id)| {
-            (store_id != leader_store_id && store_id != target_store_id).then_some(node_id)
-        })
-        .unwrap();
-    let target_rfengine_dir = cluster
-        .get_rfengine(target_node_id)
-        .db_dir()
+    // The third batch rotates the WAL, scheduling compaction of the first two.
+    let start_epoch = engine.get_epoch_offset().0;
+    for index in 1..=3 {
+        let mut batch = WriteBatch::new();
+        let mut entry = Entry::new();
+        entry.set_index(index);
+        entry.set_term(1);
+        entry.set_data(vec![index as u8].into());
+        batch.append_raft_log(11, 21, 0, &entry);
+        engine.write(batch).unwrap();
+    }
+    assert_eq!(engine.get_epoch_offset().0, start_epoch + 1);
+    writes_done_tx.send(()).unwrap();
+    captured_rx
+        .recv_timeout(Duration::from_secs(20))
         .unwrap()
-        .to_path_buf();
-
-    // Compact counter: track how many times compact() has been called
-    let compact_count = Arc::new(AtomicUsize::new(0));
-
-    // Step 1: compact_before_sync_dir
-    // - Increment compact counter
-    // - Only inject sync_dir_error when count==1
-    let count_clone1 = compact_count.clone();
-    fail::cfg_callback(COMPACT_BEFORE_SYNC_DIR_FP, move || {
-        let count = count_clone1.fetch_add(1, Ordering::SeqCst) + 1;
-        if count == 1 {
-            fail::cfg(SYNC_DIR_ERROR_FP, "1*return").unwrap();
-        }
-    })
-    .unwrap();
-
-    // Step 2: compact_after_manifest_persist
-    // - Only delete rlog when count==1 (first compact that reaches here)
-    let count_clone2 = compact_count.clone();
-    let rfengine_dir_clone = target_rfengine_dir.clone();
-    let peer_prefix_clone = target_peer_prefix.clone();
-    fail::cfg_callback(COMPACT_AFTER_MANIFEST_PERSIST_FP, move || {
-        let count = count_clone2.load(Ordering::SeqCst);
-        if count != 1 {
-            return;
-        }
-
-        // Delete target peer's rlog files (simulate data loss)
-        let entries = match fs::read_dir(rfengine_dir_clone.as_path()) {
-            Ok(entries) => entries,
-            Err(_) => {
-                return;
-            }
-        };
-
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-            let file_name = entry.file_name();
-            let file_name_str = file_name.to_string_lossy();
-
-            if file_name_str.ends_with(".rlog") && file_name_str.starts_with(&peer_prefix_clone) {
-                fs::remove_file(entry.path()).unwrap();
-                return;
-            }
-        }
-    })
-    .unwrap();
-
-    // Trigger multiple compactions by writing data
-    cluster.stop_node(lagging_node_id);
-    let large_value = vec![b'x'; 1024];
-    client.put_kv(1..1000, crate::cases::i_to_key, |_| large_value.clone());
-    must_wait(
-        || compact_count.load(Ordering::SeqCst) > 0,
-        30,
-        || "wait for compact failpoint to trigger timeout".to_string(),
+        .unwrap();
+    // The retry proves the sync error was propagated, and the manifest must
+    // still be empty when the retry reaches the publication boundary.
+    assert_eq!(
+        fs::metadata(image.path().join("MANIFEST")).unwrap().len(),
+        0
     );
+    engine.stop_worker(false);
+    fail::remove("file_system::sync_dir_error");
+    drop(guard);
+    drop(engine);
 
-    // Cleanup failpoints
-    fail::remove(SYNC_DIR_ERROR_FP);
-    fail::remove(COMPACT_BEFORE_SYNC_DIR_FP);
-    fail::remove(COMPACT_AFTER_MANIFEST_PERSIST_FP);
+    cfg.disable_compaction = true;
+    let reopened = RfEngine::open(image.path(), &cfg, None, None).unwrap();
+    let mut entries = Vec::new();
+    assert_eq!(
+        reopened
+            .fetch_raft_entries_to(11, 1, 4, None, &mut entries, None)
+            .unwrap(),
+        3
+    );
+    for (entry, index) in entries.iter().zip(1..=3) {
+        assert_eq!(entry.get_index(), index);
+        assert_eq!(entry.get_data(), &[index as u8]);
+    }
+    reopened.stop_worker(false);
+}
 
-    // Restart target node. With the fix, the failed compaction should not leave
-    // a manifest that references the deleted rlog file.
-    cluster.stop_node(target_node_id);
-    cluster.start_node(target_node_id, |_, _| {});
-    client.verify_data_with_ref_store();
-    cluster.stop();
+#[test]
+fn test_cross_keyspace_reopen_across_compaction_publish() {
+    let source = tempfile::tempdir().unwrap();
+    let before = tempfile::tempdir().unwrap();
+    let after = tempfile::tempdir().unwrap();
+    let mut cfg = RfEngineConfig::default();
+    // The header, two small batches, and the EOF marker occupy four 4 KiB
+    // blocks. The third batch rotates before being written to the next epoch.
+    cfg.target_file_size = ReadableSize::kb(16);
+    cfg.compaction_batch_size = 1;
+    let engine = RfEngine::open(source.path(), &cfg, None, None).unwrap();
+
+    let (captured, images) = mpsc::channel();
+    let capture = |target: &Path| {
+        let source = source.path().to_path_buf();
+        let target = target.to_path_buf();
+        let captured = captured.clone();
+        move || {
+            // Rotate is queued after the successor is persisted. The foreground
+            // writes are finished, and the compactor itself is copying the files.
+            let result = (|| -> io::Result<()> {
+                for entry in fs::read_dir(&source)? {
+                    let entry = entry?;
+                    if entry.file_name() != "LOCK" {
+                        fs::copy(entry.path(), target.join(entry.file_name()))?;
+                    }
+                }
+                Ok(())
+            })();
+            let _ = captured.send(result);
+        }
+    };
+    let guard = FailpointGuard::new()
+        .cfg_callback("rfengine::compact_before_sync_dir", capture(before.path()))
+        .cfg_callback(
+            "rfengine::compact_after_manifest_persist",
+            capture(after.path()),
+        );
+
+    let peers = [(11, 21, 1), (12, 22, 2)];
+    let states = [
+        (1, b"predecessor".as_slice()),
+        (2, b"envelope"),
+        (3, b"successor"),
+    ];
+    let start_epoch = engine.get_epoch_offset().0;
+    for (index, state) in states {
+        let mut batch = WriteBatch::new();
+        for (peer_id, region_id, keyspace_id) in peers {
+            let mut entry = Entry::new();
+            entry.set_index(u64::from(index));
+            entry.set_term(1);
+            entry.set_data(vec![keyspace_id, index].into());
+            let keyspace_id = u32::from(keyspace_id);
+            if index == 1 {
+                // WAL replay derives the keyspace from the region state.
+                let (start_key, end_key) = ApiV2::get_txn_keyspace_range(keyspace_id);
+                let mut local_state = RegionLocalState::new();
+                let region = local_state.mut_region();
+                region.set_id(region_id);
+                region.set_start_key(start_key);
+                region.set_end_key(end_key);
+                batch.set_state(
+                    peer_id,
+                    region_id,
+                    keyspace_id,
+                    &region_state_key(1),
+                    &local_state.write_to_bytes().unwrap(),
+                );
+            }
+            batch.append_raft_log(peer_id, region_id, keyspace_id, &entry);
+            batch.set_state(peer_id, region_id, keyspace_id, state, entry.get_data());
+            batch.set_state(peer_id, region_id, keyspace_id, b"latest", entry.get_data());
+        }
+        engine.write(batch).unwrap();
+        assert_eq!(
+            engine.get_epoch_offset().0,
+            start_epoch + u32::from(index == 3)
+        );
+    }
+    for _ in 0..2 {
+        images
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .unwrap();
+    }
+    drop(guard);
+    engine.stop_worker(false);
+
+    cfg.disable_compaction = true;
+    for (image, published) in [(before, false), (after, true)] {
+        let manifest = fs::metadata(image.path().join("MANIFEST")).unwrap();
+        assert_eq!(manifest.len() > 0, published);
+        let reopened = RfEngine::open(image.path(), &cfg, None, None).unwrap();
+        for (peer_id, region_id, keyspace_id) in peers {
+            let stats = reopened.get_peer_stats(peer_id);
+            assert_eq!(stats.region_id, region_id);
+            assert_eq!(stats.keyspace_id, u32::from(keyspace_id));
+            // After publication only the successor comes from WAL. Fetching
+            // the same range must stitch the compacted .rlog and WAL entries.
+            assert_eq!(stats.first_idx, if published { 3 } else { 1 });
+            assert_eq!(reopened.get_last_index(peer_id), Some(3));
+            let mut entries = Vec::new();
+            assert_eq!(
+                reopened
+                    .fetch_raft_entries_to(peer_id, 1, 4, None, &mut entries, None)
+                    .unwrap(),
+                3
+            );
+            for (entry, (index, state)) in entries.iter().zip(states) {
+                let data = [keyspace_id, index];
+                assert_eq!(entry.get_index(), u64::from(index));
+                assert_eq!(entry.get_term(), 1);
+                assert_eq!(entry.get_data(), data);
+                assert_eq!(
+                    reopened.get_state(peer_id, state).as_deref(),
+                    Some(data.as_slice())
+                );
+            }
+            assert_eq!(
+                reopened.get_state(peer_id, b"latest").as_deref(),
+                Some([keyspace_id, 3].as_slice())
+            );
+        }
+    }
 }
 
 #[test]

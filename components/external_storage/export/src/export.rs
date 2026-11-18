@@ -61,10 +61,24 @@ pub fn create_storage_no_client(
     }
 }
 
+/// Names only the backend kind. The backend message carries credentials (such
+/// as S3 keys or `CloudDynamic.attrs`) and callers log this error.
 fn bad_storage_backend(storage_backend: &StorageBackend) -> io::Error {
+    let kind = match &storage_backend.backend {
+        None => "none".to_owned(),
+        Some(Backend::Noop(_)) => "noop".to_owned(),
+        Some(Backend::Local(_)) => "local".to_owned(),
+        Some(Backend::S3(_)) => "s3".to_owned(),
+        Some(Backend::Gcs(_)) => "gcs".to_owned(),
+        Some(Backend::CloudDynamic(dyn_backend)) => {
+            format!("cloud-dynamic({})", dyn_backend.provider_name)
+        }
+        Some(Backend::Hdfs(_)) => "hdfs".to_owned(),
+        Some(Backend::AzureBlobStorage(_)) => "azure-blob-storage".to_owned(),
+    };
     io::Error::new(
         io::ErrorKind::NotFound,
-        format!("bad storage backend {:?}", storage_backend),
+        format!("bad storage backend {}", kind),
     )
 }
 
@@ -379,5 +393,22 @@ mod tests {
 
         let backend = StorageBackend::default();
         assert!(create_storage(&backend, Default::default()).is_err());
+    }
+
+    #[test]
+    fn test_bad_storage_backend_error_omits_credentials() {
+        let mut dyn_backend = CloudDynamic::default();
+        dyn_backend.provider_name = "aws".to_owned();
+        dyn_backend
+            .attrs
+            .insert("secret_access_key".to_owned(), "secret-value".to_owned());
+        let mut backend = StorageBackend::default();
+        backend.set_cloud_dynamic(dyn_backend);
+
+        let err = create_storage(&backend, Default::default())
+            .err()
+            .expect("aws cloud dynamic backend is unsupported");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(err.to_string(), "bad storage backend cloud-dynamic(aws)");
     }
 }

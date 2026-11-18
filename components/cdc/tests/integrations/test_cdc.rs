@@ -1501,12 +1501,12 @@ fn test_region_created_replicate() {
 }
 
 #[test]
-fn test_cdc_scan_ignore_gc_fence() {
-    test_kv_format_impl!(test_cdc_scan_ignore_gc_fence_impl<ApiV2>);
+fn test_cdc_scan_preserves_versions_after_overlapping_rollback() {
+    test_kv_format_impl!(test_cdc_scan_preserves_versions_after_overlapping_rollback_impl<ApiV2>);
 }
 
-fn test_cdc_scan_ignore_gc_fence_impl<F: KvFormat>() {
-    // This case is similar to `test_cdc_scan` but constructs a case with GC Fence.
+fn test_cdc_scan_preserves_versions_after_overlapping_rollback_impl<F: KvFormat>() {
+    // A rollback at an existing commit timestamp must not hide that data version.
     let mut suite = TestSuite::new(1, F::TAG);
 
     let region = get_ready_region(&mut suite, b"xkey1");
@@ -1537,8 +1537,8 @@ fn test_cdc_scan_ignore_gc_fence_impl<F: KvFormat>() {
 
     // Assume the first version above is written by async commit and it's commit_ts
     // is not unique. Use it's commit_ts as another transaction's start_ts.
-    // Run check_txn_status on commit_ts1 so that gc_fence will be set on the first
-    // version.
+    // Run check_txn_status on commit_ts1 to create a separate rollback for the
+    // first version.
     let caller_start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let action = suite.must_check_txn_status(
         region_id,
@@ -1589,11 +1589,11 @@ fn test_cdc_scan_ignore_gc_fence_impl<F: KvFormat>() {
 }
 
 #[test]
-fn test_cdc_extract_rollback_if_gc_fence_set() {
-    test_kv_format_impl!(test_cdc_extract_rollback_if_gc_fence_set_impl<ApiV2>);
+fn test_cdc_emits_rollback_separately_from_committed_versions() {
+    test_kv_format_impl!(test_cdc_emits_rollback_separately_from_committed_versions_impl<ApiV2>);
 }
 
-fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
+fn test_cdc_emits_rollback_separately_from_committed_versions_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
     let region = get_ready_region(&mut suite, b"xkey");
@@ -1604,7 +1604,7 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
         &mut req_tx,
         receive_event.as_ref(),
         &req,
-        "test_cdc_extract_rollback_if_gc_fence_set initial subscribe",
+        "test_cdc_emits_rollback_separately_from_committed_versions initial subscribe",
     );
 
     sleep_ms(1000);
@@ -1700,9 +1700,8 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
             other => panic!("unknown event {:?}", other),
         });
 
-    // In some special cases, a newly committed record may carry an overlapped
-    // rollback initially. In this case, gc_fence shouldn't be set, and CDC
-    // ignores the rollback and handles the committing normally.
+    // A rollback at the upcoming commit timestamp must be emitted separately.
+    // Committing the original transaction must still produce its normal event.
     let start_ts3 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
@@ -1713,8 +1712,7 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
     // Again, assume the transaction is committed with async commit protocol, and
     // the commit_ts is also another transaction's start_ts.
     let commit_ts3 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
-    // Rollback another transaction before committing, then the rolling back
-    // information will be recorded in the lock.
+    // Roll back another transaction before committing the original one.
     let caller_start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     suite.must_check_txn_status(
         region_id,

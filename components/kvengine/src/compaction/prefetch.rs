@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Streamed compaction inputs. A merge reads each input byte once in key order,
 //! so [`PrefetchedFile`] serves the data region from a small prefetch window of
@@ -33,6 +45,9 @@ use crate::{
         sstable::{self, SsTable},
     },
 };
+
+#[cfg(test)]
+mod metadata_tests;
 
 enum Slot {
     Empty,
@@ -525,7 +540,7 @@ async fn open_sst_level(
 ) -> Result<bool> {
     let mut files = files.to_vec();
     files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
-    let metas = download_metas(&files, FileType::Sst, opts, fetcher.dfs.as_ref()).await?;
+    let metas = download_metas(&files, FileType::Sst, opts, fetcher.dfs.clone()).await?;
 
     let mut new_region = RegionSegments::default();
     let mut old_region = RegionSegments::default();
@@ -645,7 +660,7 @@ async fn open_blob_tables(
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
 ) -> Result<u32> {
-    let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.as_ref()).await?;
+    let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.clone()).await?;
     let mut min_input_blob_size = u32::MAX;
 
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
@@ -791,23 +806,35 @@ fn uncompressed_block_size(
     uncompressed.max(guessed)
 }
 
-/// Downloads every file's meta tail concurrently. This is the fixed cost paid
-/// before any merge work starts.
+/// Downloads every file's meta tail concurrently on the DFS runtime. Shared
+/// HTTP connection drivers must not be spawned on the CPU-heavy compaction
+/// runtime. Parsing the downloaded tails stays on the caller.
 async fn download_metas(
     files: &[(u64, FileMeta)],
     ftype: FileType,
     opts: dfs::Options,
-    dfs: &dyn Dfs,
+    dfs: Arc<dyn Dfs>,
 ) -> Result<Vec<Bytes>> {
     let start = Instant::now_coarse();
-    let reads = files.iter().map(|(file_id, file_meta)| {
-        let opts = opts
-            .with_type(ftype)
-            .with_start_off(file_meta.table_meta_off as u64);
-        dfs.read_file(*file_id, opts)
+    let files: Vec<_> = files
+        .iter()
+        .map(|(file_id, meta)| (*file_id, meta.table_meta_off as u64))
+        .collect();
+    let runtime = dfs.get_runtime().handle().clone();
+    let task = runtime.spawn(async move {
+        let reads = files.into_iter().map(|(file_id, meta_off)| {
+            let opts = opts.with_type(ftype).with_start_off(meta_off);
+            dfs.read_file(file_id, opts)
+        });
+        // One task owns the batch so an error drops sibling read futures,
+        // rather than detaching separately spawned downloads.
+        try_join_all(reads).await
     });
-    let result = try_join_all(reads).await;
+    let result = task.await;
     ENGINE_COMPACTION_STREAMING_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
+    let result = result.map_err(|err| {
+        Error::CompactionStreaming(format!("metadata download task failed: {err}"))
+    })?;
     Ok(result?)
 }
 

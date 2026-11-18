@@ -70,7 +70,7 @@ impl table::Iterator for RocksEntriesIterator {
 }
 
 impl RocksEntriesIterator {
-    fn new(importer: Arc<SstImporter>, req: &RaftCmdRequest) -> Self {
+    fn new(importer: Arc<SstImporter>, req: &RaftCmdRequest) -> crate::Result<Self> {
         let mut write_metas = vec![];
         let mut default_metas = vec![];
         for import_req in req.get_requests() {
@@ -80,15 +80,20 @@ impl RocksEntriesIterator {
                     write_metas.push(sst_meta.clone());
                 }
                 CF_DEFAULT | "" => default_metas.push(sst_meta.clone()),
-                otherwise => panic!("cf should't be {:?}", otherwise),
+                otherwise => {
+                    return Err(crate::Error::Other(box_err!(
+                        "unsupported SST column family {:?}",
+                        otherwise
+                    )));
+                }
             }
         }
-        Self {
+        Ok(Self {
             default: RocksMultiFileIterator::new(importer.clone(), default_metas),
             write: RocksMultiFileIterator::new(importer, write_metas),
             cur_entry: None,
             result: Ok(()),
-        }
+        })
     }
 
     fn handle_result(&mut self, res: crate::Result<()>) {
@@ -98,13 +103,22 @@ impl RocksEntriesIterator {
                 "RocksEntriesIterator: encountered an error, the backup data may be invalid."
             );
             self.result = Err(err);
+            self.cur_entry = None;
             self.write.make_invalid();
             self.default.make_invalid();
         }
     }
 
-    fn ingest_id(&self) -> &[u8] {
-        self.write.sst_metas.first().unwrap().get_uuid()
+    fn ingest_id(&self) -> crate::Result<&[u8]> {
+        self.write
+            .sst_metas
+            .first()
+            .map(SstMeta::get_uuid)
+            .ok_or_else(|| {
+                crate::Error::Other(box_err!(
+                    "legacy SST ingest requires at least one write SST"
+                ))
+            })
     }
 
     fn rewind_impl(&mut self) -> crate::Result<()> {
@@ -127,29 +141,29 @@ impl RocksEntriesIterator {
 
     fn fill_cur_entry(&mut self) -> crate::Result<()> {
         let wv = WriteRef::parse(self.write.value())?;
-        if wv.short_value.is_some() {
+        // Only a Put without a short value needs a default-CF entry. Reject
+        // unsupported write types before accessing a possibly absent default SST.
+        if wv.write_type != WriteType::Put || wv.short_value.is_some() {
             self.cur_entry = Some(entry(self.must_write_iter(), None)?);
             return Ok(());
         }
 
-        while self.default.key_without_ts() != self.write.key_without_ts() {
+        // A malformed ingest may omit the default value or exhaust its SSTs.
+        while self.default.valid_impl()? {
+            if self.default.key_without_ts() == self.write.key_without_ts() {
+                self.cur_entry = Some(entry(self.must_write_iter(), Some(self.default.value()))?);
+                return Ok(());
+            }
             if self.default.key_without_ts() > self.write.key_without_ts() {
-                return Err(crate::Error::Other(box_err!(
-                    "default not found for key {}",
-                    log_wrappers::hex_encode(self.write.key_without_ts())
-                )));
+                break;
             }
             self.default.next_impl()?;
-            if !self.default.valid_impl()? {
-                return Err(crate::Error::Other(box_err!(
-                    "default not found for key {}",
-                    log_wrappers::hex_encode(self.write.key_without_ts())
-                )));
-            }
         }
 
-        self.cur_entry = Some(entry(self.must_write_iter(), Some(self.default.value()))?);
-        Ok(())
+        Err(crate::Error::Other(box_err!(
+            "default not found for key {}",
+            log_wrappers::hex_encode(self.write.key_without_ts())
+        )))
     }
 
     fn must_write_iter(&self) -> &LegacySstIterator<'_> {
@@ -170,10 +184,21 @@ fn entry(write_iter: &LegacySstIterator<'_>, default_value: Option<&[u8]>) -> cr
     let val = match write_ref.write_type {
         WriteType::Put => match write_ref.short_value {
             Some(short_val) => encode_table_value(user_meta, short_val),
-            None => encode_table_value(user_meta, default_value.unwrap()),
+            None => {
+                // An uploaded Put may omit both its short and default-CF values.
+                let value = default_value.ok_or_else(|| {
+                    crate::Error::Other(box_err!("missing default value for Put record"))
+                })?;
+                encode_table_value(user_meta, value)
+            }
         },
         WriteType::Delete => encode_table_value(user_meta, &[]),
-        _ => panic!("unexpected write type"),
+        otherwise => {
+            return Err(crate::Error::Other(box_err!(
+                "unsupported SST write type {:?}",
+                otherwise
+            )));
+        }
     };
     Ok(Entry { key, val })
 }
@@ -309,8 +334,8 @@ pub(crate) fn convert_sst(
     info!("{} convert sst {:?}", shard_meta.tag(), req);
     let region_id = req.get_header().get_region_id();
     let region_ver = req.get_header().get_region_epoch().get_version();
-    let mut it = RocksEntriesIterator::new(importer, req);
-    let ingest_id = it.ingest_id().to_vec();
+    let mut it = RocksEntriesIterator::new(importer, req)?;
+    let ingest_id = it.ingest_id()?.to_vec();
     let cs = kv.build_ingest_files(region_id, region_ver, &mut it, ingest_id, shard_meta)?;
     it.result?;
     Ok(cs)
@@ -331,4 +356,199 @@ fn parse_rocksdb_key(data_key: &[u8]) -> codec::Result<(Vec<u8>, u64)> {
 
 fn encode_table_value(user_meta: UserMeta, val: &[u8]) -> Vec<u8> {
     Value::encode_buf(0, &user_meta.to_array(), user_meta.commit_ts, val)
+}
+
+#[cfg(test)]
+mod tests {
+    use engine_traits::CF_LOCK;
+    use kvengine::table::table::Iterator;
+    use kvproto::{kvrpcpb::ApiVersion, raft_cmdpb::CmdType};
+    use rstest::rstest;
+    use tempfile::{TempDir, tempdir};
+    use txn_types::Write;
+
+    use super::*;
+
+    fn new_importer() -> (TempDir, Arc<SstImporter>) {
+        let dir = tempdir().unwrap();
+        let importer = SstImporter::new(
+            &sst_importer::Config::default(),
+            dir.path(),
+            None,
+            ApiVersion::V2,
+        )
+        .unwrap();
+        (dir, Arc::new(importer))
+    }
+
+    fn new_request(metas: Vec<SstMeta>) -> RaftCmdRequest {
+        let mut req = RaftCmdRequest::default();
+        for meta in metas {
+            let mut request = kvproto::raft_cmdpb::Request::default();
+            request.set_cmd_type(CmdType::IngestSst);
+            request.mut_ingest_sst().set_sst(meta);
+            req.mut_requests().push(request);
+        }
+        req
+    }
+
+    fn new_sst(importer: &SstImporter, cf_name: &str, entries: &[(Vec<u8>, Vec<u8>)]) -> SstMeta {
+        let mut writer = legacy_sst::Writer::new(legacy_sst::Options::default()).unwrap();
+        for (key, value) in entries {
+            writer.put(key, value).unwrap();
+        }
+        let data = writer.finish().unwrap().bytes;
+        let mut meta = SstMeta::default();
+        meta.set_cf_name(cf_name.to_owned());
+        meta.set_uuid(uuid::Uuid::new_v4().as_bytes().to_vec());
+        meta.set_length(data.len() as u64);
+        meta.set_crc32(file_system::calc_crc32_bytes(&data));
+        let mut file = importer.create(&meta).unwrap();
+        file.append(&data).unwrap();
+        file.finish().unwrap();
+        meta
+    }
+
+    fn write_entry(
+        key: &[u8],
+        write_type: WriteType,
+        short_value: Option<&[u8]>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let key = Key::from_raw(key).append_ts(20.into()).into_encoded();
+        let write = Write::new(write_type, 10.into(), short_value.map(<[u8]>::to_vec));
+        (keys::data_key(&key), write.as_ref().to_bytes())
+    }
+
+    #[rstest]
+    fn test_ingest_rejects_unsupported_cf(#[values(CF_LOCK, "unknown")] cf_name: &str) {
+        let (_dir, importer) = new_importer();
+        let mut meta = SstMeta::default();
+        meta.set_cf_name(cf_name.to_owned());
+        let err = RocksEntriesIterator::new(importer, &new_request(vec![meta]))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("unsupported SST column family"));
+    }
+
+    #[rstest]
+    #[case(vec![])]
+    #[case(vec![CF_DEFAULT])]
+    #[case(vec![""])]
+    #[case(vec![CF_DEFAULT, ""])]
+    fn test_ingest_rejects_missing_write_sst(#[case] cf_names: Vec<&str>) {
+        let (_dir, importer) = new_importer();
+        let metas = cf_names
+            .into_iter()
+            .map(|cf_name| {
+                let mut meta = SstMeta::default();
+                meta.set_cf_name(cf_name.to_owned());
+                meta
+            })
+            .collect();
+        let iter = RocksEntriesIterator::new(importer, &new_request(metas)).unwrap();
+        let err = iter.ingest_id().unwrap_err();
+        assert!(err.to_string().contains("requires at least one write SST"));
+    }
+
+    #[rstest]
+    fn test_ingest_rejects_unsupported_write_type(
+        #[values(WriteType::Lock, WriteType::Rollback)] write_type: WriteType,
+        #[values(false, true)] with_short_value: bool,
+        #[values(false, true)] after_valid_entry: bool,
+    ) {
+        let (_dir, importer) = new_importer();
+        let mut entries = vec![];
+        if after_valid_entry {
+            entries.push(write_entry(b"a", WriteType::Put, Some(b"value")));
+        }
+        let short_value = with_short_value.then_some(&b"value"[..]);
+        entries.push(write_entry(b"b", write_type, short_value));
+        let meta = new_sst(&importer, CF_WRITE, &entries);
+        let mut iter = RocksEntriesIterator::new(importer, &new_request(vec![meta])).unwrap();
+        iter.rewind();
+        if after_valid_entry {
+            assert!(iter.valid());
+            iter.next();
+        }
+        assert!(!iter.valid());
+        let err = iter.result.unwrap_err();
+        assert!(err.to_string().contains("unsupported SST write type"));
+    }
+
+    #[rstest]
+    #[case::short_put(WriteType::Put, true, None)]
+    #[case::long_put(WriteType::Put, false, Some(CF_DEFAULT))]
+    #[case::long_put_empty_cf_name(WriteType::Put, false, Some(""))]
+    #[case::delete(WriteType::Delete, false, None)]
+    fn test_ingest_converts_put_and_delete(
+        #[case] write_type: WriteType,
+        #[case] with_short_value: bool,
+        #[case] default_cf: Option<&str>,
+    ) {
+        let (_dir, importer) = new_importer();
+        let short_value = with_short_value.then_some(&b"value"[..]);
+        let meta = new_sst(
+            &importer,
+            CF_WRITE,
+            &[write_entry(b"key", write_type, short_value)],
+        );
+        let uuid = meta.get_uuid().to_vec();
+        let mut metas = vec![meta];
+        if let Some(cf) = default_cf {
+            let key = Key::from_raw(b"key").append_ts(10.into()).into_encoded();
+            metas.push(new_sst(
+                &importer,
+                cf,
+                &[(keys::data_key(&key), b"value".to_vec())],
+            ));
+        }
+        let mut iter = RocksEntriesIterator::new(importer, &new_request(metas)).unwrap();
+        assert_eq!(iter.ingest_id().unwrap(), uuid);
+        iter.rewind();
+        assert!(iter.valid());
+        assert_eq!(iter.cur_entry.as_ref().unwrap().key, b"key");
+        let expected = if write_type == WriteType::Put {
+            &b"value"[..]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            iter.cur_entry.as_ref().unwrap().val,
+            encode_table_value(UserMeta::new(10, 20), expected)
+        );
+        iter.next();
+        assert!(!iter.valid());
+        iter.result.unwrap();
+    }
+
+    #[rstest]
+    #[case::absent(None)]
+    #[case::exhausted(Some(vec![(b"a".to_vec(), b"value".to_vec())]))]
+    #[case::past_key(Some(vec![(b"z".to_vec(), b"value".to_vec())]))]
+    fn test_ingest_rejects_missing_default_value(
+        #[case] defaults: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    ) {
+        let (_dir, importer) = new_importer();
+        let meta = new_sst(
+            &importer,
+            CF_WRITE,
+            &[write_entry(b"key", WriteType::Put, None)],
+        );
+        let mut metas = vec![meta];
+        if let Some(defaults) = defaults {
+            let entries: Vec<_> = defaults
+                .into_iter()
+                .map(|(key, value)| {
+                    let key = Key::from_raw(&key).append_ts(10.into()).into_encoded();
+                    (keys::data_key(&key), value)
+                })
+                .collect();
+            metas.push(new_sst(&importer, CF_DEFAULT, &entries));
+        }
+        let mut iter = RocksEntriesIterator::new(importer, &new_request(metas)).unwrap();
+        iter.rewind();
+        assert!(!iter.valid());
+        let err = iter.result.unwrap_err();
+        assert!(err.to_string().contains("default not found for key"));
+    }
 }
