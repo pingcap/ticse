@@ -541,7 +541,8 @@ reserve the entire batch before IO, skip it if admission fails, and retain its
 backing through request completion. Protection is capped at half the shared
 budget; it does not reserve that half while idle. RSS pressure skips new prefetch.
 Columnar background prefetch remains opportunistic and does not retain a request
-batch. Dropping either execution mode cancels its outstanding SST prefetch tasks.
+batch. Both fairness modes return the first observed segment read error and
+cancel outstanding reads in that batch. Dropping a request also cancels its prefetch.
 
 Cache-hit ratios are recorded. Prefetch deadline failures follow the error mapping
 below; successful prefetch reduces remote reads during execution but does not
