@@ -1254,13 +1254,12 @@ Recover handler overview.
   and a flush record can follow later writes in another batch. Replay loads the
   retained SST snapshot first, then passes entries above its data sequence to
   the normal applier after scanning metadata through the Region's target.
-  Offline snapshots eagerly load L0s containing LOCK_CF; other L0s remain
-  available for lazy reads, including duplicate-commit recovery. This preserves
-  pre-tail locks without materializing split WRITE-only flush outputs. Replay
-  owns this filter: loaded L0 metadata avoids I/O; otherwise local/remote footer
-  reads establish CF membership before preparation. Remote probes use the
-  existing per-request DFS concurrency limit. Flush timestamps exclude LOCK_CF,
-  so timestamp bounds alone cannot replace CF classification.
+  Offline snapshots eagerly load L0s containing LOCK_CF and defer other L0s.
+  This preserves pre-tail locks without materializing split WRITE-only flush
+  outputs. Replay uses loaded L0 metadata or reads local or remote footers
+  before preparation. Remote probes use the existing per-request DFS concurrency
+  limit. Flush timestamps exclude LOCK_CF, so timestamp bounds alone cannot
+  replace CF classification.
   Archive classification shares the peer request-decoding gate and includes
   ConfChanges for sanitizing. Keep these decisions coupled when adding commands;
   ordinary payloads, including encrypted writes, remain opaque.

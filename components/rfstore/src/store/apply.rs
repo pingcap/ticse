@@ -839,15 +839,9 @@ impl Applier {
             snap = self.checked_snap_for_apply(kv, log_index)?;
             self.snap = Some(snap.clone());
         }
-        // Restore can open higher-level WRITE_CF tables in IA, so this
-        // duplicate-commit check may need asynchronous I/O.
-        let item = if snap.is_sync() {
-            snap.get(mvcc::WRITE_CF, key, u64::MAX)
-        } else {
-            kv.get_dfs()
-                .get_runtime()
-                .block_on(snap.get_async(mvcc::WRITE_CF, key, u64::MAX))
-        }.expect("read while applying committed entry");
+        let item = snap
+            .get(mvcc::WRITE_CF, key, u64::MAX)
+            .expect("read while applying committed entry");
         let old_commit_ts = if item.user_meta_len() == 0 {
             0
         } else {
