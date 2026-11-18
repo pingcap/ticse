@@ -659,3 +659,153 @@ fn test_gc_watch_disabled_retains_get_all_and_legacy_fallback() {
         assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 0);
     }
 }
+
+#[test]
+fn test_pd_runner_ignores_late_stats_after_destroy_until_recreated() {
+    use kvproto::pdpb::QueryKind;
+    use pd_client::BucketMeta;
+    use raft::StateRole;
+    use raftstore::store::{FlowStatistics, ReadStats, WriteStats};
+    use resource_metering::{RawRecord, RawRecords, TagInfos};
+    use tikv_util::worker::Runnable;
+
+    let pd = Arc::new(WatchPdClient::new());
+    let rf_store_cfg = Config::default();
+    let (peer_sender, _) = crate::raft_router_peer_channel(0);
+    let (store_sender, _) = tikv_util::mpsc::unbounded();
+    let router = RaftRouter::new(peer_sender, store_sender);
+    let pd_worker = tikv_util::worker::LazyWorker::new("pd-worker-late-stats");
+    let background_worker = tikv_util::worker::Worker::new("test-bg-late-stats");
+    let yatp_pool = yatp::Builder::new("test-pool-late-stats")
+        .max_thread_count(1)
+        .build_future_pool();
+    let (engines, _temp_dir) =
+        super::new_test_engines_with_options(&super::initial_region(1, 1, 1), |_| {});
+    let cold_region_cfg_tracker =
+        Arc::new(tikv_util::config::VersionTrack::new(rf_store_cfg.clone()))
+            .tracker("test-pd-cold-region".to_owned());
+    let mut pd_runner = PdRunner::new(
+        &rf_store_cfg,
+        cold_region_cfg_tracker,
+        1,
+        pd,
+        router,
+        Arc::default(),
+        pd_worker.scheduler(),
+        AutoSplitController::new(SplitConfigManager::default(), 1, 1, None),
+        CollectorRegHandle::new_for_test(),
+        ConcurrencyManager::new(1.into()),
+        yatp_pool.remote().clone(),
+        background_worker.remote(),
+        engines.kv.clone(),
+        CpuUtilCollector::new("test-pd-".into()),
+        TransferLeaderLimiter::new(resource_control::Config::default()),
+        rf_store_cfg.skip_storage_size_metrics_threshold.0,
+        false,
+        HealthController::new(),
+    );
+
+    let make_read_stats = |region_id: u64| {
+        let mut read_stats = ReadStats::default();
+        let mut bucket = BucketMeta::default();
+        bucket.region_id = region_id;
+        bucket.version = 1;
+        bucket.keys = vec![vec![], vec![]];
+        let bucket = Arc::new(bucket);
+        let flow = FlowStatistics {
+            read_keys: 5,
+            read_bytes: 128,
+        };
+        read_stats.add_flow(
+            region_id,
+            Some(&bucket),
+            Some(b""),
+            Some(b""),
+            &flow,
+            &FlowStatistics::default(),
+        );
+        read_stats.add_query_count(region_id, QueryKind::Get, 1);
+        read_stats
+    };
+    let make_write_stats = |region_id: u64| {
+        let mut write_stats = WriteStats::default();
+        write_stats.add_query_num(region_id, QueryKind::Commit);
+        write_stats
+    };
+    let make_cpu_records = |region_id: u64| {
+        let mut raw_records = RawRecords::default();
+        raw_records.records.insert(
+            Arc::new(TagInfos::new(1, region_id, 10, vec![], Arc::default())),
+            RawRecord {
+                cpu_time: 25,
+                unified_read_cpu_time: 25,
+                ..Default::default()
+            },
+        );
+        Arc::new(raw_records)
+    };
+
+    // Stats arriving before any Heartbeat or DestroyPeer are accepted.
+    pd_runner.run(PdTask::ReadStats {
+        read_stats: make_read_stats(42),
+    });
+    pd_runner.run(PdTask::WriteStats {
+        write_stats: make_write_stats(42),
+    });
+    pd_runner.run(PdTask::RegionCpuRecords(make_cpu_records(42)));
+    assert!(pd_runner.has_region_peer_stat(42));
+    assert!(pd_runner.has_region_bucket(42));
+    assert!(pd_runner.has_region_cpu_record(42));
+
+    // Destroying region 42 clears its entries, and late stats must not resurrect
+    // them.
+    pd_runner.run(PdTask::DestroyPeer {
+        region_id: 42,
+        keyspace_id: None,
+    });
+    assert!(!pd_runner.has_region_peer_stat(42));
+    assert!(!pd_runner.has_region_bucket(42));
+    assert!(!pd_runner.has_region_cpu_record(42));
+
+    pd_runner.run(PdTask::ReadStats {
+        read_stats: make_read_stats(42),
+    });
+    pd_runner.run(PdTask::WriteStats {
+        write_stats: make_write_stats(42),
+    });
+    pd_runner.run(PdTask::RegionCpuRecords(make_cpu_records(42)));
+    assert!(!pd_runner.has_region_peer_stat(42));
+    assert!(!pd_runner.has_region_bucket(42));
+    assert!(!pd_runner.has_region_cpu_record(42));
+
+    // Legitimate peer re-creation (e.g. RoleChanged / Heartbeat) clears the
+    // tombstone.
+    pd_runner.run(PdTask::RoleChanged {
+        region_id: 42,
+        keyspace_id: None,
+        role: StateRole::Follower,
+    });
+    pd_runner.run(PdTask::ReadStats {
+        read_stats: make_read_stats(42),
+    });
+    pd_runner.run(PdTask::RegionCpuRecords(make_cpu_records(42)));
+    assert!(pd_runner.has_region_peer_stat(42));
+    assert!(pd_runner.has_region_bucket(42));
+    assert!(pd_runner.has_region_cpu_record(42));
+
+    // A Follower replica whose kvengine shard exists (region 1) also clears its
+    // tombstone on Stale/Replica Read stats before any Heartbeat arrives.
+    pd_runner.run(PdTask::DestroyPeer {
+        region_id: 1,
+        keyspace_id: None,
+    });
+    assert!(engines.kv.get_shard(1).is_some());
+    pd_runner.run(PdTask::ReadStats {
+        read_stats: make_read_stats(1),
+    });
+    assert!(pd_runner.has_region_peer_stat(1));
+    assert!(pd_runner.has_region_bucket(1));
+
+    pd_runner.shutdown();
+    background_worker.stop();
+}

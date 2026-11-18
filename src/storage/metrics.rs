@@ -2,7 +2,12 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 //! Prometheus metrics for storage functionality.
 
-use std::{cell::RefCell, mem, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    mem,
+    sync::Arc,
+    time::Duration,
+};
 
 use collections::HashMap;
 use kvproto::{kvrpcpb::KeyRange, pdpb::QueryKind};
@@ -32,6 +37,18 @@ thread_local! {
             read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
+    static TLS_HAS_READ_STATS_TICKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks whether the current thread runs a periodic ticker that calls
+/// [`tls_flush`] for storage read statistics.
+///
+/// Threads with a read-stats ticker must not flush or reset thread-local read
+/// statistics inline from [`tls_maybe_take_sync_read_stats`], because doing so
+/// would shorten the ticker's reporting window or clear accumulated bucket
+/// statistics.
+pub fn set_tls_has_read_stats_ticker(enabled: bool) {
+    TLS_HAS_READ_STATS_TICKER.with(|flag| flag.set(enabled));
 }
 
 /// Defers a query observation until its flow statistics are available.
@@ -127,6 +144,9 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
 const SYNC_READ_STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) fn tls_maybe_take_sync_read_stats() -> Option<ReadStats> {
+    if TLS_HAS_READ_STATS_TICKER.with(Cell::get) {
+        return None;
+    }
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         let now = tikv_util::time::Instant::now_coarse();
@@ -220,10 +240,35 @@ pub fn tls_collect_query_count(region_id: u64, kind: QueryKind, query_num: u64) 
 }
 
 #[cfg(test)]
+pub(crate) fn backdate_tls_read_stats_window_for_test(age: Duration) {
+    TLS_STORAGE_METRICS.with(|m| {
+        m.borrow_mut().read_stats_window_start = tikv_util::time::Instant::now_coarse() - age;
+    });
+}
+
+#[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use raftstore::store::WriteStats;
+
     use super::*;
 
+    #[derive(Clone, Default)]
+    struct ReadStatsRecorder {
+        read_stats: Arc<Mutex<Vec<ReadStats>>>,
+    }
+
+    impl FlowStatsReporter for ReadStatsRecorder {
+        fn report_read_stats(&self, read_stats: ReadStats) {
+            self.read_stats.lock().unwrap().push(read_stats);
+        }
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {}
+    }
+
     fn reset_tls_storage_metrics() {
+        set_tls_has_read_stats_ticker(false);
         TLS_STORAGE_METRICS.with(|m| {
             *m.borrow_mut() = StorageLocalMetrics {
                 local_scan_details: HashMap::default(),
@@ -236,6 +281,7 @@ mod tests {
     #[test]
     fn test_take_sync_read_stats_preserves_complete_observation() {
         reset_tls_storage_metrics();
+        let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
 
         for _ in 0..4 {
             tls_collect_query(1, b"a", b"z", false, QueryKind::Get);
@@ -245,10 +291,7 @@ mod tests {
         statistics.write.flow_stats.read_bytes = 128;
         tls_collect_read_flow(1, Some(b"a"), Some(b"z"), &statistics, None);
 
-        TLS_STORAGE_METRICS.with(|m| {
-            m.borrow_mut().read_stats_window_start =
-                tikv_util::time::Instant::now_coarse() - Duration::from_secs(2);
-        });
+        backdate_tls_read_stats_window_for_test(Duration::from_secs(2));
         let read_stats = tls_maybe_take_sync_read_stats().unwrap();
         let region_info = &read_stats.region_infos[&1];
 
@@ -264,13 +307,80 @@ mod tests {
         assert_eq!(region_info.flow.read_keys, 3);
         assert_eq!(region_info.flow.read_bytes, 128);
         assert!(tls_maybe_take_sync_read_stats().is_none());
+    }
 
+    #[test]
+    fn test_read_stats_ticker_preserves_window_when_local_stats_empty() {
         reset_tls_storage_metrics();
+        let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
+
+        set_tls_has_read_stats_ticker(true);
+        let window_start = tikv_util::time::Instant::now_coarse() - Duration::from_secs(2);
+        TLS_STORAGE_METRICS.with(|m| {
+            m.borrow_mut().read_stats_window_start = window_start;
+        });
+
+        assert!(tls_maybe_take_sync_read_stats().is_none());
+        TLS_STORAGE_METRICS.with(|m| {
+            assert_eq!(m.borrow().read_stats_window_start, window_start);
+        });
+
+        for _ in 0..4 {
+            tls_collect_query(1, b"a", b"z", false, QueryKind::Get);
+        }
+        let mut statistics = Statistics::default();
+        statistics.write.flow_stats.read_bytes = 200;
+        tls_collect_read_flow(1, Some(b"a"), Some(b"z"), &statistics, None);
+
+        let reporter = ReadStatsRecorder::default();
+        tls_flush(&reporter);
+        let reported = reporter.read_stats.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        let region_info = &reported[0].region_infos[&1];
+        assert_eq!(region_info.query_stats.get_read_query_num(), 4);
+        assert!(region_info.get_read_qps() <= 2);
+        assert!(region_info.get_read_bytes_per_sec() <= 100);
+    }
+
+    #[test]
+    fn test_read_stats_ticker_preserves_bucket_stats_for_tls_flush() {
+        reset_tls_storage_metrics();
+        let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
+
+        set_tls_has_read_stats_ticker(true);
+        let mut region = kvproto::metapb::Region::default();
+        region.set_id(1);
+        let buckets = Arc::new(BucketMeta::new(
+            &region,
+            vec![b"a".to_vec(), b"m".to_vec(), b"z".to_vec()],
+            1024,
+        ));
+        tls_collect_query(1, b"b", b"d", false, QueryKind::Scan);
+        let mut statistics = Statistics::default();
+        statistics.write.flow_stats.read_keys = 3;
+        statistics.write.flow_stats.read_bytes = 128;
+        tls_collect_read_flow(1, Some(b"b"), Some(b"d"), &statistics, Some(&buckets));
+        backdate_tls_read_stats_window_for_test(Duration::from_secs(2));
+
+        assert!(tls_maybe_take_sync_read_stats().is_none());
+
+        let reporter = ReadStatsRecorder::default();
+        tls_flush(&reporter);
+        let reported = reporter.read_stats.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        let region_info = &reported[0].region_infos[&1];
+        assert_eq!(region_info.query_stats.get_read_query_num(), 1);
+        assert_eq!(region_info.flow.read_keys, 3);
+        assert_eq!(region_info.flow.read_bytes, 128);
+        let bucket_stat = &reported[0].region_buckets[&1];
+        assert_eq!(bucket_stat.stats.read_keys, [3, 0]);
+        assert_eq!(bucket_stat.stats.read_bytes, [128, 0]);
     }
 
     #[test]
     fn test_read_query_guard_records_once_on_record_or_drop() {
         reset_tls_storage_metrics();
+        let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
 
         ReadQueryGuard::new(1, build_key_range(b"a", b"b", false), QueryKind::Get).record();
         drop(ReadQueryGuard::new(
@@ -296,8 +406,6 @@ mod tests {
             assert_eq!(region_info.query_stats.get_read_query_num(), 5);
             assert_eq!(region_info.key_ranges.len(), 5);
         });
-
-        reset_tls_storage_metrics();
     }
 }
 

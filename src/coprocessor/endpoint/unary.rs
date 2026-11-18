@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use resource_metering::ResourceMeteringTag;
-
 use super::*;
 
 impl<E: Engine> Endpoint<E> {
@@ -301,20 +299,7 @@ impl<E: Engine> Endpoint<E> {
 
         // Check if the buckets version is latest.
         if let Some(ref buckets) = latest_buckets {
-            if buckets.version > tracker.req_ctx.context.buckets_version {
-                // check if the request has large range, we don't need to return error if the
-                // range is small.
-                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
-                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
-                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
-                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
-                    bucket_not_match.set_version(buckets.version);
-                    bucket_not_match.set_keys(buckets.keys.clone().into());
-                    let mut err = errorpb::Error::default();
-                    err.set_bucket_version_not_match(bucket_not_match);
-                    return Err(Error::Region(err));
-                }
-            }
+            check_bucket_version(buckets, &tracker.req_ctx)?;
         }
         // When snapshot is retrieved, deadline may exceed.
         tracker.on_snapshot_finished();
@@ -441,18 +426,12 @@ impl ReadPoolSubmission {
         remote_dispatch_precharge_bytes: usize,
     ) -> Self {
         let req_ctx = &tracker.req_ctx;
-        let ranges = if is_user_read_req(req_tag) {
-            req_ctx
-                .ranges
-                .iter()
-                .map(|range| (range.start.clone(), range.end.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let resource_tag = endpoint
-            .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, ranges);
+        let resource_tag = new_cop_resource_tag(
+            &endpoint.resource_tag_factory,
+            req_ctx,
+            req_tag,
+            tracker.load_based_split_enabled(),
+        );
         let task_id = req_ctx.build_task_id();
         #[cfg(feature = "testexport")]
         let task_id = crate::read_pool::test_util::mock_spawn_task_id(
@@ -508,5 +487,103 @@ impl ReadPoolSubmission {
                 .map_err(|_| Error::MaxPendingTasksExceeded)?;
             rx.await.map_err(|_| Error::MaxPendingTasksExceeded)?
         })
+    }
+}
+
+fn check_bucket_version(buckets: &pd_client::BucketMeta, req_ctx: &ReqContext) -> Result<()> {
+    if buckets.version <= req_ctx.context.buckets_version {
+        return Ok(());
+    }
+    // Only return `BucketVersionNotMatch` when the request spans more than one
+    // internal bucket boundary; empty `ranges` cover no keys.
+    let Some((raw_start, raw_end)) = req_ctx.raw_key_span() else {
+        return Ok(());
+    };
+    let lower_bound_key = Key::from_raw_maybe_unbounded(raw_start);
+    let upper_bound_key = Key::from_raw_maybe_unbounded(raw_end);
+    let lower_bytes = lower_bound_key
+        .as_ref()
+        .map_or(&[][..], |k| k.as_encoded().as_slice());
+    let upper_bytes = upper_bound_key
+        .as_ref()
+        .map_or(&[][..], |k| k.as_encoded().as_slice());
+    if buckets.span_count(lower_bytes, upper_bytes) > 1 {
+        let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+        bucket_not_match.set_version(buckets.version);
+        bucket_not_match.set_keys(buckets.keys.clone().into());
+        let mut err = errorpb::Error::default();
+        err.set_bucket_version_not_match(bucket_not_match);
+        return Err(Error::Region(err));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pd_client::BucketMeta;
+
+    use super::*;
+
+    fn make_range(start: &[u8], end: &[u8]) -> coppb::KeyRange {
+        let mut range = coppb::KeyRange::default();
+        range.set_start(start.to_vec());
+        range.set_end(end.to_vec());
+        range
+    }
+
+    fn make_ctx(buckets_version: u64, ranges: Vec<coppb::KeyRange>) -> ReqContext {
+        let mut context = kvrpcpb::Context::default();
+        context.set_buckets_version(buckets_version);
+        ReqContext::new(
+            context,
+            ranges,
+            Duration::from_secs(1),
+            None,
+            None,
+            TimeStamp::max(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn test_check_bucket_version_handles_unbounded_and_empty_ranges() {
+        let mut buckets = BucketMeta::default();
+        buckets.version = 5;
+        buckets.keys = vec![
+            Key::from_raw(b"a").into_encoded(),
+            Key::from_raw(b"g").into_encoded(),
+            Key::from_raw(b"p").into_encoded(),
+            vec![],
+        ];
+
+        // Empty request ranges scan nothing and must not be treated as `["", "")`.
+        check_bucket_version(&buckets, &make_ctx(1, vec![])).unwrap();
+
+        // Matching version is always accepted.
+        check_bucket_version(&buckets, &make_ctx(5, vec![make_range(b"", b"")])).unwrap();
+
+        // Open-ended scan `["b", "")` crosses both `g` and `p` (> 1 internal boundary).
+        match check_bucket_version(&buckets, &make_ctx(1, vec![make_range(b"b", b"")])) {
+            Err(Error::Region(err)) => {
+                assert!(err.has_bucket_version_not_match());
+                assert_eq!(err.get_bucket_version_not_match().get_version(), 5);
+            }
+            other => panic!("expected BucketVersionNotMatch, got {:?}", other),
+        }
+
+        // Multi-range where an earlier segment is unbounded `["b", "")` also crosses
+        // both.
+        assert!(matches!(
+            check_bucket_version(
+                &buckets,
+                &make_ctx(1, vec![make_range(b"b", b""), make_range(b"m", b"n")]),
+            ),
+            Err(Error::Region(err)) if err.has_bucket_version_not_match()
+        ));
+
+        // Open-ended scan `["k", "")` crosses only `p` (1 internal boundary), so it is
+        // allowed.
+        check_bucket_version(&buckets, &make_ctx(1, vec![make_range(b"k", b"")])).unwrap();
     }
 }

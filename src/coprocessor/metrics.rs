@@ -9,7 +9,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, is_load_based_split_enabled, util::build_key_range};
+use raftstore::store::{ReadStats, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -252,6 +252,18 @@ impl CopLocalMetrics {
     pub fn local_read_stats(&self) -> &ReadStats {
         &self.local_read_stats
     }
+
+    #[cfg(test)]
+    pub fn local_scan_details(&self) -> &HashMap<ReqTag, Statistics> {
+        &self.local_scan_details
+    }
+
+    #[cfg(test)]
+    pub fn clear_for_test(&mut self) {
+        self.local_scan_details.clear();
+        self.local_read_stats = ReadStats::default();
+        self.read_stats_window_start = tikv_util::time::Instant::now_coarse();
+    }
 }
 
 thread_local! {
@@ -355,11 +367,20 @@ pub fn tls_collect_read_flow(
     });
 }
 
-pub fn tls_collect_query(region_id: u64, start_key: &[u8], end_key: &[u8], reverse_scan: bool) {
+/// Records a coprocessor read query. When `load_based_split_enabled` is true,
+/// `[start_key, end_key)` (in ascending encoded key order, with empty bounds
+/// meaning unbounded) is sampled for load-based split; otherwise only the
+/// per-Region query counter is incremented.
+pub fn tls_collect_query(
+    region_id: u64,
+    start_key: &[u8],
+    end_key: &[u8],
+    load_based_split_enabled: bool,
+) {
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
-        if is_load_based_split_enabled() {
-            let key_range = build_key_range(start_key, end_key, reverse_scan);
+        if load_based_split_enabled {
+            let key_range = build_key_range(start_key, end_key, false);
             m.local_read_stats
                 .add_query_num(region_id, key_range, QueryKind::Coprocessor);
         } else {

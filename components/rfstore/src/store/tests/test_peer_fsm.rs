@@ -2505,6 +2505,110 @@ fn test_only_load_split_rejects_out_of_region_keys_early() {
 }
 
 #[test]
+fn test_import_mode_suppresses_load_split_only() {
+    let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let region = fsm.peer.region().clone();
+    raft_ctx.global.importer.enter_import_mode().unwrap();
+
+    let split_failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+    let fallback_failed_before = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
+
+    // Load-based SplitRegion must be suppressed during Import mode while still
+    // invoking any attached callback with an error response.
+    let (cb_tx, cb_rx) = std::sync::mpsc::channel();
+    let load_msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+        region_epoch: region.get_region_epoch().clone(),
+        split_keys: vec![encode_bytes(b"k1")],
+        callback: Callback::read(Box::new(move |resp| {
+            cb_tx.send(resp).unwrap();
+        })),
+        source: SplitSource::Load,
+    });
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![load_msg]);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        LOAD_BASE_SPLIT_EVENT.split_failed.get(),
+        split_failed_before + 1
+    );
+    let cb_resp = cb_rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(cb_resp.response.get_header().has_error());
+
+    // CPU-range fallback HalfSplitKeyRange must also be suppressed during Import
+    // mode.
+    let half_split_msg = PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+        region_epoch: region.get_region_epoch().clone(),
+        key_range: raftstore::store::util::build_key_range(
+            &encode_bytes(b"a"),
+            &encode_bytes(b"z"),
+            false,
+        ),
+    });
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![half_split_msg]);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+        fallback_failed_before + 1
+    );
+
+    // Explicit Admin / PD / Schema splits must still proceed during Import mode.
+    for source in [
+        SplitSource::Pd("import-presplit"),
+        SplitSource::Schema,
+        SplitSource::Peer("127.0.0.1:20160".to_owned()),
+    ] {
+        let admin_msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            region_epoch: region.get_region_epoch().clone(),
+            split_keys: vec![encode_bytes(b"k1")],
+            callback: Callback::None,
+            source,
+        });
+        handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![admin_msg]);
+        wait_for_task_completion(&pd_scheduler);
+        match rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap() {
+            PdTask::AskBatchSplit { reason, .. } => {
+                assert_eq!(reason, SplitReason::Admin);
+            }
+            other => panic!("expected AskBatchSplit task, got {}", other),
+        }
+    }
+
+    // Returning to Normal mode re-enables load-based split.
+    raft_ctx.global.importer.enter_normal_mode().unwrap();
+    let normal_load_msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+        region_epoch: region.get_region_epoch().clone(),
+        split_keys: vec![encode_bytes(b"k1")],
+        callback: Callback::None,
+        source: SplitSource::Load,
+    });
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![normal_load_msg]);
+    wait_for_task_completion(&pd_scheduler);
+    match rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap() {
+        PdTask::AskBatchSplit { reason, .. } => {
+            assert_eq!(reason, SplitReason::Load);
+        }
+        other => panic!("expected AskBatchSplit task, got {}", other),
+    }
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_rotation_encryption_meta_request_checks_conf_ver() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());

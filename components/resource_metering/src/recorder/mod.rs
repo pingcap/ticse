@@ -15,7 +15,8 @@ use tikv_util::{
     worker::{Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, Scheduler},
 };
 
-use self::{collector_reg::CollectorReg, sub_recorder::SubRecorder};
+use self::collector_reg::CollectorReg;
+pub(crate) use self::sub_recorder::SubRecorder;
 use crate::{
     Config, RawRecords, ResourceTagFactory, collector::Collector, config::set_io_collection_config,
 };

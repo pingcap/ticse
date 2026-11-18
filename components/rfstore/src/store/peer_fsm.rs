@@ -2452,6 +2452,11 @@ impl<'a> PeerMsgHandler<'a> {
     ) {
         let region_id = self.region_id();
         info!("on half split key range"; "region_id" => region_id);
+        if self.ctx.global.importer.get_mode() == SwitchMode::Import {
+            debug!("skip half split key range during import mode"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
             warn!("not leader, skip half split key range"; "region_id" => region_id);
@@ -2746,6 +2751,20 @@ impl<'a> PeerMsgHandler<'a> {
         source: SplitSource,
     ) {
         let is_load_split = source == SplitSource::Load;
+        if is_load_split && self.ctx.global.importer.get_mode() == SwitchMode::Import {
+            debug!(
+                "skip load-based split during import mode";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            let import_err: Box<dyn std::error::Error + Send + Sync> = box_err!(
+                "{} skip load-based split during import mode",
+                self.peer.tag()
+            );
+            cb.invoke_with_response(message_error(import_err));
+            return;
+        }
         let mut validation_result = self.validate_split_region(&region_epoch, &split_keys);
         if validation_result.is_ok() && is_load_split {
             validation_result = split_keys.iter().try_for_each(|key| {

@@ -1323,16 +1323,7 @@ impl RequestHandler for RemoteDagDispatcher {
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
-                dest.processed_size = scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
-                // TODO: we treat arbitrary versions as write, this is not totally accurate,
-                // but it should be enough here.
-                dest.write.next = scan_detail_v2.total_versions as usize;
-                dest.total_size = scan_detail_v2.total_versions_size as usize;
-            }
-        }
+        collect_remote_scan_statistics(self.exec_details.as_ref(), dest);
     }
 
     fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
@@ -1349,6 +1340,21 @@ impl RequestHandler for RemoteDagDispatcher {
 
     fn collect_executor_iterations(&self) -> u64 {
         collect_remote_executor_iterations(self.exec_details.as_ref())
+    }
+}
+
+fn collect_remote_scan_statistics(exec_details: Option<&ExecDetailsV2>, dest: &mut Statistics) {
+    if let Some(exec_details_v2) = exec_details {
+        if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
+            dest.processed_size = scan_detail_v2.processed_versions_size as usize;
+            dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
+            // TODO: we treat arbitrary versions as write, this is not totally accurate,
+            // but it should be enough here.
+            dest.write.next = scan_detail_v2.total_versions as usize;
+            dest.total_size = scan_detail_v2.total_versions_size as usize;
+            dest.write.flow_stats.read_keys = scan_detail_v2.total_versions as usize;
+            dest.write.flow_stats.read_bytes = scan_detail_v2.total_versions_size as usize;
+        }
     }
 }
 
@@ -2835,6 +2841,26 @@ mod tests {
             inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan(),
             11
         );
+    }
+
+    #[test]
+    fn test_collect_remote_scan_statistics_populates_flow_stats() {
+        let mut exec_details = ExecDetailsV2::default();
+        let scan_detail = exec_details.mut_scan_detail_v2();
+        scan_detail.set_processed_versions(12);
+        scan_detail.set_processed_versions_size(480);
+        scan_detail.set_total_versions(25);
+        scan_detail.set_total_versions_size(1024);
+
+        let mut stats = Statistics::default();
+        collect_remote_scan_statistics(Some(&exec_details), &mut stats);
+
+        assert_eq!(stats.write.processed_keys, 12);
+        assert_eq!(stats.processed_size, 480);
+        assert_eq!(stats.write.next, 25);
+        assert_eq!(stats.total_size, 1024);
+        assert_eq!(stats.write.flow_stats.read_keys, 25);
+        assert_eq!(stats.write.flow_stats.read_bytes, 1024);
     }
 
     #[test]

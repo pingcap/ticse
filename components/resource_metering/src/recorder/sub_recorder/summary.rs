@@ -7,7 +7,7 @@ use collections::HashMap;
 use tikv_util::sys::thread::Pid;
 
 use crate::{
-    RawRecords, io_collection_config,
+    RawRecords, TagInfos, io_collection_config,
     recorder::{
         SubRecorder,
         localstorage::{LocalStorage, STORAGE},
@@ -113,18 +113,27 @@ impl SubRecorder for SummaryRecorder {
         thread_stores.iter_mut().for_each(|(_, ls)| {
             let summary = { std::mem::take(&mut *ls.summary_records.lock().unwrap()) };
             for (k, v) in summary {
-                records.records.entry(k).or_default().merge_summary(&v);
+                records
+                    .records
+                    .entry(k.into_tag_infos())
+                    .or_default()
+                    .merge_summary(&v);
             }
             // The request currently being polled has not yet been merged into the hashmap,
             // so it needs to be processed separately. (For example, a slow request that is
             // blocking needs to reflect in real time how many keys have been read
             // currently)
             if let Some(t) = ls.attached_tag.load_full() {
-                if t.extra_attachment().is_empty() {
-                    return;
+                if !t.extra_attachment().is_empty() {
+                    let s = ls.summary_cur_record.take_and_reset();
+                    if !s.is_empty() {
+                        records
+                            .records
+                            .entry(TagInfos::without_key_ranges(t))
+                            .or_default()
+                            .merge_summary(&s);
+                    }
                 }
-                let s = ls.summary_cur_record.take_and_reset();
-                records.records.entry(t).or_default().merge_summary(&s);
             }
             // Update latest switch.
             ls.summary_enable.store(self.enabled, SeqCst);

@@ -85,6 +85,7 @@ use tikv_util::{
     config::Tracker,
     debug, defer, error, info,
     logger::get_log_level,
+    lru::LruCache,
     metrics::ThreadInfoStatistics,
     store::QueryStats,
     sys::{
@@ -1198,6 +1199,9 @@ pub struct PdRunner {
     router: RaftRouter,
     cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
+    // Bounded tombstone set of recently destroyed Region IDs so late TLS read/write
+    // stats or resource-metering harvests cannot resurrect orphan per-Region state.
+    destroyed_regions: LruCache<u64, ()>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
     keyspace_storage_size_metrics: HashMap<u32, StorageSizeMetricValues>,
     region_map: RegionMap,
@@ -1258,6 +1262,7 @@ const HOTSPOT_BYTE_RATE_THRESHOLD: u64 = 8 * 1024;
 const HOTSPOT_REPORT_CAPACITY: usize = 1000;
 const HOTSPOT_REPORT_METRICS: usize = 5;
 const MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const RECENTLY_DESTROYED_REGIONS_CAPACITY: usize = 4096;
 const UNIFIED_READ_POOL_THREAD: &str = "unified-read";
 // Keep scheduler matching broad for CPU attribution. It matches both
 // `sched-worker-*` and `sched-*` thread families.
@@ -1566,6 +1571,7 @@ impl PdRunner {
             cold_store_liveness_refreshing: Arc::new(AtomicBool::new(false)),
             is_hb_receiver_scheduled: false,
             region_peers: HashMap::default(),
+            destroyed_regions: LruCache::with_capacity(RECENTLY_DESTROYED_REGIONS_CAPACITY),
             region_storage_size_metrics: HashMap::default(),
             keyspace_storage_size_metrics: HashMap::default(),
             region_map: Default::default(),
@@ -2703,22 +2709,61 @@ impl PdRunner {
         self.is_hb_receiver_scheduled = true;
     }
 
+    fn is_destroyed_region(&mut self, region_id: u64) -> bool {
+        if self.destroyed_regions.get_no_promote(&region_id).is_none() {
+            return false;
+        }
+        // A Follower replica re-added for this Region can serve Stale/Replica
+        // Reads once snapshot apply creates its kvengine shard, before any
+        // leader Heartbeat reaches PdRunner.
+        if self.kv.get_shard(region_id).is_some() {
+            self.destroyed_regions.remove(&region_id);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_region_peer_stat(&self, region_id: u64) -> bool {
+        self.region_peers.contains_key(&region_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_region_bucket(&self, region_id: u64) -> bool {
+        self.region_buckets.contains_key(&region_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_region_cpu_record(&self, region_id: u64) -> bool {
+        self.region_cpu_records_since_region_heartbeat
+            .contains_key(&region_id)
+            || self
+                .region_cpu_records_since_store_heartbeat
+                .contains_key(&region_id)
+    }
+
     fn handle_read_stats(&mut self, mut read_stats: ReadStats) {
-        for (region_id, region_info) in read_stats.region_infos.iter_mut() {
-            let peer_stat = self.region_peers.entry(*region_id).or_default();
-            peer_stat.read_bytes += region_info.flow.read_bytes as u64;
-            peer_stat.read_keys += region_info.flow.read_keys as u64;
+        read_stats.region_infos.retain(|region_id, region_info| {
             self.store_stat.engine_total_bytes_read += region_info.flow.read_bytes as u64;
             self.store_stat.engine_total_keys_read += region_info.flow.read_keys as u64;
-            peer_stat
-                .query_stats
-                .add_query_stats(&region_info.query_stats.0);
             self.store_stat
                 .engine_total_query_num
                 .add_query_stats(&region_info.query_stats.0);
-        }
-        for (_, region_buckets) in mem::take(&mut read_stats.region_buckets) {
-            self.merge_buckets(region_buckets);
+            if self.is_destroyed_region(*region_id) {
+                return false;
+            }
+            let peer_stat = self.region_peers.entry(*region_id).or_default();
+            peer_stat.read_bytes += region_info.flow.read_bytes as u64;
+            peer_stat.read_keys += region_info.flow.read_keys as u64;
+            peer_stat
+                .query_stats
+                .add_query_stats(&region_info.query_stats.0);
+            true
+        });
+        for (region_id, region_buckets) in mem::take(&mut read_stats.region_buckets) {
+            if !self.is_destroyed_region(region_id) {
+                self.merge_buckets(region_buckets);
+            }
         }
         if !read_stats.region_infos.is_empty() {
             self.stats_monitor.maybe_send_read_stats(read_stats);
@@ -2727,11 +2772,14 @@ impl PdRunner {
 
     fn handle_write_stats(&mut self, mut write_stats: WriteStats) {
         for (region_id, region_info) in write_stats.region_infos.iter_mut() {
-            let peer_stat = self.region_peers.entry(*region_id).or_default();
-            peer_stat.query_stats.add_query_stats(&region_info.0);
             self.store_stat
                 .engine_total_query_num
                 .add_query_stats(&region_info.0);
+            if self.is_destroyed_region(*region_id) {
+                continue;
+            }
+            let peer_stat = self.region_peers.entry(*region_id).or_default();
+            peer_stat.query_stats.add_query_stats(&region_info.0);
         }
     }
 
@@ -2742,18 +2790,44 @@ impl PdRunner {
     // which is the read load portion of the write path.
     // TODO: more accurate CPU consumption of a specified region.
     fn handle_region_cpu_records(&mut self, records: Arc<RawRecords>) {
-        // Send Region CPU info to AutoSplitController inside the stats_monitor.
-        self.stats_monitor.maybe_send_cpu_stats(&records);
-        calculate_region_cpu_records(
-            self.store_id,
-            records.clone(),
-            &mut self.region_cpu_records_since_region_heartbeat,
-        );
-        calculate_region_cpu_records(
-            self.store_id,
-            records,
-            &mut self.region_cpu_records_since_store_heartbeat,
-        );
+        let mut has_destroyed = false;
+        for (tag, record) in &records.records {
+            if tag.store_id() != self.store_id {
+                continue;
+            }
+            let region_id = tag.region_id();
+            if self.is_destroyed_region(region_id) {
+                has_destroyed = true;
+                continue;
+            }
+            self.region_cpu_records_since_region_heartbeat
+                .entry(region_id)
+                .or_default()
+                .merge_raw_record(record);
+            self.region_cpu_records_since_store_heartbeat
+                .entry(region_id)
+                .or_default()
+                .merge_raw_record(record);
+        }
+        if has_destroyed {
+            let mut filtered = RawRecords {
+                begin_unix_time_secs: records.begin_unix_time_secs,
+                duration: records.duration,
+                records: HashMap::default(),
+            };
+            for (tag, record) in &records.records {
+                if tag.store_id() == self.store_id && self.is_destroyed_region(tag.region_id()) {
+                    continue;
+                }
+                filtered.records.insert(tag.clone(), *record);
+            }
+            if !filtered.records.is_empty() {
+                self.stats_monitor.maybe_send_cpu_stats(&Arc::new(filtered));
+            }
+        } else {
+            // Send Region CPU info to AutoSplitController inside the stats_monitor.
+            self.stats_monitor.maybe_send_cpu_stats(&records);
+        }
     }
 
     fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
@@ -2771,6 +2845,7 @@ impl PdRunner {
 
         self.region_map.remove(region_id);
         self.region_buckets.remove(&region_id);
+        self.destroyed_regions.insert(region_id, ());
         let removed = remove_peer_stat_from_maps(
             region_id,
             &mut self.region_peers,
@@ -3082,6 +3157,7 @@ impl PdRunner {
     }
 
     fn handle_role_changed(&mut self, region_id: u64, keyspace_id: Option<u32>, role: StateRole) {
+        self.destroyed_regions.remove(&region_id);
         let peer_stat = self.region_peers.entry(region_id).or_default();
         peer_stat.role = role;
         if role != StateRole::Leader {
@@ -3522,6 +3598,7 @@ impl Runnable for PdRunner {
                     cpu_stats,
                 ) = {
                     let region_id = hb_task.region.get_id();
+                    self.destroyed_regions.remove(&region_id);
                     let peer_stat = self.region_peers.entry(region_id).or_default();
                     // Initialize written keys/bytes last report fields on first heartbeat.
                     // This avoids reporting huge deltas on the first report.
@@ -3700,6 +3777,7 @@ impl Runnable for PdRunner {
     }
 }
 
+#[cfg(test)]
 fn calculate_region_cpu_records(
     store_id: u64,
     records: Arc<RawRecords>,

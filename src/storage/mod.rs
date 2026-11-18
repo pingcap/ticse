@@ -95,8 +95,8 @@ use raftstore::{
 };
 use rand::prelude::*;
 use resource_metering::{
-    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_network_in_bytes,
-    record_network_out_bytes,
+    FutureExt, ResourceMeteringTag, ResourceTagFactory, record_logical_read_bytes,
+    record_network_in_bytes, record_network_out_bytes,
 };
 use tikv_kv::{OnAppliedCb, SnapshotExt};
 use tikv_util::{
@@ -626,11 +626,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::get;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
-        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
+        let load_based_split_enabled = is_load_based_split_enabled();
+        let resource_tag = new_get_resource_tag(
+            &self.resource_tag_factory,
             &ctx,
-            key.to_raw()
-                .map(|raw| vec![(raw.clone(), raw)])
-                .unwrap_or_default(),
+            &key,
+            load_based_split_enabled,
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
@@ -672,7 +673,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             } else {
                 Duration::ZERO
             };
-            let defer_read_query = is_load_based_split_enabled();
+            let defer_read_query = load_based_split_enabled;
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
             });
@@ -887,27 +888,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
     }
 
-    fn batch_get_command_load_split_ranges(
-        requests: &[GetRequest],
-    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-        let region_id = requests.first()?.get_context().get_region_id();
-        if requests
-            .iter()
-            .any(|req| req.get_context().get_region_id() != region_id)
-        {
-            return None;
-        }
-        Some(
-            requests
-                .iter()
-                .map(|req| {
-                    let key = req.get_key().to_vec();
-                    (key.clone(), key)
-                })
-                .collect(),
-        )
-    }
-
     /// Executes a batch of single-key Get requests from one keyspace.
     ///
     /// Each request has its own context and `start_ts`. Only writes committed
@@ -948,19 +928,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // expensive to distinguish them, so we can find random one of them as a
         // representative.
         let rand_index = rand::thread_rng().gen_range(0..requests.len());
-        let rand_ctx = requests[rand_index].get_context();
-        let raw_key_ranges = if load_based_split_enabled {
-            // ReqBatcher normally partitions by Region in this mode. A batch built
-            // immediately before an online enable may still span Regions; omit its
-            // ranges so it cannot attribute the shared future's CPU to one of them.
-            Self::batch_get_command_load_split_ranges(&requests).unwrap_or_default()
-        } else {
-            let raw_rand_key = requests[rand_index].get_key().to_vec();
-            vec![(raw_rand_key.clone(), raw_rand_key)]
-        };
-        let resource_tag = self
-            .resource_tag_factory
-            .new_tag_with_key_ranges(rand_ctx, raw_key_ranges);
+        let resource_tag = new_batch_get_command_resource_tag(
+            &self.resource_tag_factory,
+            &requests,
+            rand_index,
+            load_based_split_enabled,
+        );
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
@@ -1172,13 +1145,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority = ctx.get_priority();
         let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
-        let raw_key_ranges = keys
-            .iter()
-            .filter_map(|key| key.to_raw().ok().map(|raw| (raw.clone(), raw)))
-            .collect();
-        let resource_tag = self
-            .resource_tag_factory
-            .new_tag_with_key_ranges(&ctx, raw_key_ranges);
+        let load_based_split_enabled = is_load_based_split_enabled();
+        let resource_tag = new_batch_get_resource_tag(
+            &self.resource_tag_factory,
+            &ctx,
+            &keys,
+            load_based_split_enabled,
+        );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let task_id = thread_rng().next_u64();
@@ -1192,7 +1165,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
-                let query_guard = if is_load_based_split_enabled() {
+                let query_guard = if load_based_split_enabled {
                     Some(ReadQueryGuard::new_batch(
                         ctx.get_region_id(),
                         &keys,
@@ -1397,23 +1370,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority = ctx.get_priority();
         let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
-        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
+        let load_based_split_enabled = is_load_based_split_enabled();
+        let resource_tag = new_scan_resource_tag(
+            &self.resource_tag_factory,
             &ctx,
-            start_key
-                .to_raw()
-                .map(|start| {
-                    let end = end_key
-                        .as_ref()
-                        .and_then(|key| key.to_raw().ok())
-                        .unwrap_or_default();
-                    // Normalize to [lower, upper) regardless of scan direction.
-                    if reverse_scan {
-                        vec![(end, start)]
-                    } else {
-                        vec![(start, end)]
-                    }
-                })
-                .unwrap_or_default(),
+            &start_key,
+            end_key.as_ref(),
+            reverse_scan,
+            load_based_split_enabled,
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
@@ -1425,7 +1389,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let query_end = end_key
                     .as_ref()
                     .map_or(&[][..], |key| key.as_encoded().as_slice());
-                let query_guard = if is_load_based_split_enabled() {
+                let query_guard = if load_based_split_enabled {
                     Some(ReadQueryGuard::new(
                         ctx.get_region_id(),
                         build_key_range(start_key.as_encoded(), query_end, reverse_scan),
@@ -1648,20 +1612,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::scan_lock;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
-        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
+        let load_based_split_enabled = is_load_based_split_enabled();
+        let resource_tag = new_scan_lock_resource_tag(
+            &self.resource_tag_factory,
             &ctx,
-            start_key
-                .as_ref()
-                .map(|key| key.to_raw())
-                .transpose()
-                .and_then(|start| {
-                    end_key
-                        .as_ref()
-                        .map(|key| key.to_raw())
-                        .transpose()
-                        .map(|end| vec![(start.unwrap_or_default(), end.unwrap_or_default())])
-                })
-                .unwrap_or_default(),
+            start_key.as_ref(),
+            end_key.as_ref(),
+            load_based_split_enabled,
         );
         let concurrency_manager = self.concurrency_manager.clone();
         // Do not allow replica read for scan_lock.
@@ -1679,25 +1636,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let read_reschedule_options = self.runtime_config.read_reschedule().snapshot();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
-                let defer_read_query = is_load_based_split_enabled();
-                let query_guard = start_key.as_ref().and_then(|start_key| {
-                    let query_end = end_key
-                        .as_ref()
-                        .map_or(&[][..], |key| key.as_encoded().as_slice());
-                    with_tls_tracker(|tracker| {
-                        record_network_in_bytes(tracker.metrics.grpc_req_size);
-                    });
-                    if defer_read_query {
-                        Some(ReadQueryGuard::new(
-                            ctx.get_region_id(),
-                            build_key_range(start_key.as_encoded(), query_end, false),
-                            QueryKind::Scan,
-                        ))
-                    } else {
-                        tls_collect_query_count(ctx.get_region_id(), QueryKind::Scan, 1);
-                        None
-                    }
+                let defer_read_query = load_based_split_enabled;
+                with_tls_tracker(|tracker| {
+                    record_network_in_bytes(tracker.metrics.grpc_req_size);
                 });
+                let query_guard = build_scan_lock_query_guard(
+                    ctx.get_region_id(),
+                    start_key.as_ref(),
+                    end_key.as_ref(),
+                    defer_read_query,
+                );
 
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
@@ -2007,6 +1955,153 @@ fn get_priority_tag(priority: CommandPri) -> CommandPriority {
         CommandPri::Low => CommandPriority::low,
         CommandPri::Normal => CommandPriority::normal,
         CommandPri::High => CommandPriority::high,
+    }
+}
+
+fn batch_get_command_load_split_ranges(requests: &[GetRequest]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let region_id = requests.first()?.get_context().get_region_id();
+    if requests
+        .iter()
+        .any(|req| req.get_context().get_region_id() != region_id)
+    {
+        return None;
+    }
+    Some(
+        requests
+            .iter()
+            .map(|req| {
+                let key = req.get_key().to_vec();
+                (key.clone(), key)
+            })
+            .collect(),
+    )
+}
+
+/// Builds a read request's resource-metering tag, omitting per-request key
+/// ranges when load-based split is disabled so tags in the same Region and
+/// resource group keep equal identity and avoid per-request range allocations.
+fn new_read_resource_tag(
+    resource_tag_factory: &ResourceTagFactory,
+    ctx: &Context,
+    load_based_split_enabled: bool,
+    build_raw_key_ranges: impl FnOnce() -> Vec<(Vec<u8>, Vec<u8>)>,
+) -> ResourceMeteringTag {
+    if load_based_split_enabled {
+        resource_tag_factory.new_tag_with_key_ranges(ctx, build_raw_key_ranges())
+    } else {
+        resource_tag_factory.new_tag(ctx)
+    }
+}
+
+fn new_get_resource_tag(
+    resource_tag_factory: &ResourceTagFactory,
+    ctx: &Context,
+    key: &Key,
+    load_based_split_enabled: bool,
+) -> ResourceMeteringTag {
+    new_read_resource_tag(resource_tag_factory, ctx, load_based_split_enabled, || {
+        key.to_raw()
+            .map(|raw| vec![(raw.clone(), raw)])
+            .unwrap_or_default()
+    })
+}
+
+fn new_batch_get_command_resource_tag(
+    resource_tag_factory: &ResourceTagFactory,
+    requests: &[GetRequest],
+    rand_index: usize,
+    load_based_split_enabled: bool,
+) -> ResourceMeteringTag {
+    let rand_ctx = requests[rand_index].get_context();
+    // ReqBatcher normally partitions by Region when load-based split is
+    // enabled. A batch built immediately before an online enable may still
+    // span Regions; omit its ranges so it cannot attribute the shared future's
+    // CPU to one of them.
+    new_read_resource_tag(
+        resource_tag_factory,
+        rand_ctx,
+        load_based_split_enabled,
+        || batch_get_command_load_split_ranges(requests).unwrap_or_default(),
+    )
+}
+
+fn new_batch_get_resource_tag(
+    resource_tag_factory: &ResourceTagFactory,
+    ctx: &Context,
+    keys: &[Key],
+    load_based_split_enabled: bool,
+) -> ResourceMeteringTag {
+    new_read_resource_tag(resource_tag_factory, ctx, load_based_split_enabled, || {
+        keys.iter()
+            .filter_map(|key| key.to_raw().ok().map(|raw| (raw.clone(), raw)))
+            .collect()
+    })
+}
+
+fn new_scan_resource_tag(
+    resource_tag_factory: &ResourceTagFactory,
+    ctx: &Context,
+    start_key: &Key,
+    end_key: Option<&Key>,
+    reverse_scan: bool,
+    load_based_split_enabled: bool,
+) -> ResourceMeteringTag {
+    new_read_resource_tag(resource_tag_factory, ctx, load_based_split_enabled, || {
+        start_key
+            .to_raw()
+            .map(|start| {
+                let end = end_key
+                    .and_then(|key| key.to_raw().ok())
+                    .unwrap_or_default();
+                // Normalize to [lower, upper) regardless of scan direction.
+                if reverse_scan {
+                    vec![(end, start)]
+                } else {
+                    vec![(start, end)]
+                }
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn new_scan_lock_resource_tag(
+    resource_tag_factory: &ResourceTagFactory,
+    ctx: &Context,
+    start_key: Option<&Key>,
+    end_key: Option<&Key>,
+    load_based_split_enabled: bool,
+) -> ResourceMeteringTag {
+    new_read_resource_tag(resource_tag_factory, ctx, load_based_split_enabled, || {
+        start_key
+            .map(Key::to_raw)
+            .transpose()
+            .and_then(|start| {
+                end_key
+                    .map(Key::to_raw)
+                    .transpose()
+                    .map(|end| vec![(start.unwrap_or_default(), end.unwrap_or_default())])
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn build_scan_lock_query_guard(
+    region_id: u64,
+    start_key: Option<&Key>,
+    end_key: Option<&Key>,
+    load_based_split_enabled: bool,
+) -> Option<ReadQueryGuard<'static>> {
+    if load_based_split_enabled {
+        let query_start = start_key.map_or(&[][..], |key| key.as_encoded().as_slice());
+        let query_end = end_key.map_or(&[][..], |key| key.as_encoded().as_slice());
+        Some(ReadQueryGuard::new(
+            region_id,
+            build_key_range(query_start, query_end, false),
+            QueryKind::Scan,
+        ))
+    } else {
+        tls_collect_query_count(region_id, QueryKind::Scan, 1);
+        None
     }
 }
 
@@ -4277,10 +4372,7 @@ mod tests {
         second.mut_context().set_region_id(11);
 
         assert_eq!(
-            StorageApiV1::<BTreeEngine, MockLockManager>::batch_get_command_load_split_ranges(&[
-                first.clone(),
-                second.clone(),
-            ]),
+            batch_get_command_load_split_ranges(&[first.clone(), second.clone()]),
             Some(vec![
                 (b"first".to_vec(), b"first".to_vec()),
                 (b"second".to_vec(), b"second".to_vec()),
@@ -4288,12 +4380,309 @@ mod tests {
         );
 
         second.mut_context().set_region_id(22);
-        assert!(
-            StorageApiV1::<BTreeEngine, MockLockManager>::batch_get_command_load_split_ranges(&[
-                first, second,
-            ])
-            .is_none()
+        assert!(batch_get_command_load_split_ranges(&[first, second]).is_none());
+    }
+
+    #[test]
+    fn test_read_resource_tags_gate_key_ranges_on_load_based_split() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        fn hash_tag_infos(infos: &resource_metering::TagInfos) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            infos.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let factory = ResourceTagFactory::new_for_test();
+        let mut ctx = Context::default();
+        ctx.mut_peer().set_store_id(1);
+        ctx.mut_peer().set_id(2);
+        ctx.set_region_id(11);
+        ctx.set_resource_group_tag(b"rg-storage".to_vec());
+
+        let mut req1 = create_get_request(b"k1", 1);
+        req1.set_context(ctx.clone());
+        let mut req2 = create_get_request(b"k2", 1);
+        req2.set_context(ctx.clone());
+
+        // When load-based split is disabled, every read path omits raw key ranges
+        // and distinct keys in the same (region, resource_group_tag) share equal
+        // TagInfos and hashes so RawRecords/summary_records aggregate them.
+        let disabled_pairs = [
+            (
+                new_get_resource_tag(&factory, &ctx, &Key::from_raw(b"k1"), false),
+                new_get_resource_tag(&factory, &ctx, &Key::from_raw(b"k2"), false),
+            ),
+            (
+                new_batch_get_command_resource_tag(&factory, std::slice::from_ref(&req1), 0, false),
+                new_batch_get_command_resource_tag(&factory, std::slice::from_ref(&req2), 0, false),
+            ),
+            (
+                new_batch_get_resource_tag(
+                    &factory,
+                    &ctx,
+                    &[Key::from_raw(b"k1"), Key::from_raw(b"k2")],
+                    false,
+                ),
+                new_batch_get_resource_tag(&factory, &ctx, &[Key::from_raw(b"k3")], false),
+            ),
+            (
+                new_scan_resource_tag(
+                    &factory,
+                    &ctx,
+                    &Key::from_raw(b"a"),
+                    Some(&Key::from_raw(b"m")),
+                    false,
+                    false,
+                ),
+                new_scan_resource_tag(
+                    &factory,
+                    &ctx,
+                    &Key::from_raw(b"z"),
+                    Some(&Key::from_raw(b"n")),
+                    true,
+                    false,
+                ),
+            ),
+            (
+                new_scan_lock_resource_tag(
+                    &factory,
+                    &ctx,
+                    Some(&Key::from_raw(b"a")),
+                    Some(&Key::from_raw(b"m")),
+                    false,
+                ),
+                new_scan_lock_resource_tag(&factory, &ctx, Some(&Key::from_raw(b"n")), None, false),
+            ),
+        ];
+
+        let baseline = factory.new_tag(&ctx);
+        let mut aggregated = HashMap::default();
+        for (tag_a, tag_b) in &disabled_pairs {
+            assert!(tag_a.infos().raw_key_ranges().is_empty());
+            assert!(tag_b.infos().raw_key_ranges().is_empty());
+            assert_eq!(tag_a.infos(), tag_b.infos());
+            assert_eq!(tag_a.infos(), baseline.infos());
+            assert_eq!(hash_tag_infos(tag_a.infos()), hash_tag_infos(tag_b.infos()));
+            *aggregated.entry(tag_a.infos().clone()).or_insert(0usize) += 1;
+            *aggregated.entry(tag_b.infos().clone()).or_insert(0usize) += 1;
+        }
+        assert_eq!(aggregated.len(), 1);
+        assert_eq!(
+            aggregated.values().copied().next(),
+            Some(disabled_pairs.len() * 2)
         );
+
+        // When load-based split is enabled, every read path populates normalized
+        // forward [start, end) raw key ranges.
+        let get_tag = new_get_resource_tag(&factory, &ctx, &Key::from_raw(b"k1"), true);
+        assert_eq!(
+            get_tag.infos().raw_key_ranges(),
+            [(b"k1".to_vec(), b"k1".to_vec())].as_slice()
+        );
+
+        let batch_cmd_tag =
+            new_batch_get_command_resource_tag(&factory, &[req1.clone(), req2.clone()], 1, true);
+        assert_eq!(
+            batch_cmd_tag.infos().raw_key_ranges(),
+            [
+                (b"k1".to_vec(), b"k1".to_vec()),
+                (b"k2".to_vec(), b"k2".to_vec()),
+            ]
+            .as_slice()
+        );
+        let mut req_other_region = req2;
+        req_other_region.mut_context().set_region_id(22);
+        let cross_region_batch_cmd_tag =
+            new_batch_get_command_resource_tag(&factory, &[req1, req_other_region], 0, true);
+        assert!(
+            cross_region_batch_cmd_tag
+                .infos()
+                .raw_key_ranges()
+                .is_empty()
+        );
+
+        let batch_get_tag = new_batch_get_resource_tag(
+            &factory,
+            &ctx,
+            &[Key::from_raw(b"k1"), Key::from_raw(b"k2")],
+            true,
+        );
+        assert_eq!(
+            batch_get_tag.infos().raw_key_ranges(),
+            [
+                (b"k1".to_vec(), b"k1".to_vec()),
+                (b"k2".to_vec(), b"k2".to_vec()),
+            ]
+            .as_slice()
+        );
+
+        let forward_scan_tag = new_scan_resource_tag(
+            &factory,
+            &ctx,
+            &Key::from_raw(b"a"),
+            Some(&Key::from_raw(b"z")),
+            false,
+            true,
+        );
+        assert_eq!(
+            forward_scan_tag.infos().raw_key_ranges(),
+            [(b"a".to_vec(), b"z".to_vec())].as_slice()
+        );
+        let forward_unbounded_scan_tag =
+            new_scan_resource_tag(&factory, &ctx, &Key::from_raw(b"a"), None, false, true);
+        assert_eq!(
+            forward_unbounded_scan_tag.infos().raw_key_ranges(),
+            [(b"a".to_vec(), Vec::new())].as_slice()
+        );
+        let reverse_scan_tag = new_scan_resource_tag(
+            &factory,
+            &ctx,
+            &Key::from_raw(b"z"),
+            Some(&Key::from_raw(b"a")),
+            true,
+            true,
+        );
+        assert_eq!(
+            reverse_scan_tag.infos().raw_key_ranges(),
+            [(b"a".to_vec(), b"z".to_vec())].as_slice()
+        );
+        let reverse_unbounded_scan_tag =
+            new_scan_resource_tag(&factory, &ctx, &Key::from_raw(b"z"), None, true, true);
+        assert_eq!(
+            reverse_unbounded_scan_tag.infos().raw_key_ranges(),
+            [(Vec::new(), b"z".to_vec())].as_slice()
+        );
+
+        let bounded_scan_lock_tag = new_scan_lock_resource_tag(
+            &factory,
+            &ctx,
+            Some(&Key::from_raw(b"a")),
+            Some(&Key::from_raw(b"z")),
+            true,
+        );
+        assert_eq!(
+            bounded_scan_lock_tag.infos().raw_key_ranges(),
+            [(b"a".to_vec(), b"z".to_vec())].as_slice()
+        );
+        let open_end_scan_lock_tag =
+            new_scan_lock_resource_tag(&factory, &ctx, Some(&Key::from_raw(b"a")), None, true);
+        assert_eq!(
+            open_end_scan_lock_tag.infos().raw_key_ranges(),
+            [(b"a".to_vec(), Vec::new())].as_slice()
+        );
+        let open_start_scan_lock_tag =
+            new_scan_lock_resource_tag(&factory, &ctx, None, Some(&Key::from_raw(b"z")), true);
+        assert_eq!(
+            open_start_scan_lock_tag.infos().raw_key_ranges(),
+            [(Vec::new(), b"z".to_vec())].as_slice()
+        );
+        let full_scan_lock_tag = new_scan_lock_resource_tag(&factory, &ctx, None, None, true);
+        assert_eq!(
+            full_scan_lock_tag.infos().raw_key_ranges(),
+            [(Vec::new(), Vec::new())].as_slice()
+        );
+    }
+
+    #[test]
+    fn test_scan_lock_unbounded_start_records_query_stats() {
+        let reporter = ReadStatsRecorder::default();
+        let engine = TestKvEngine::new().unwrap();
+        let read_pool_config = crate::config::UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            ..Default::default()
+        };
+        let read_pool = crate::read_pool::build_yatp_read_pool(
+            &read_pool_config,
+            reporter.clone(),
+            engine.clone(),
+            None,
+        );
+        let read_pool_handle = read_pool.handle();
+        let storage = Storage::<_, _, ApiV1>::from_engine(
+            engine,
+            &Config::default(),
+            read_pool_handle.clone(),
+            txn::SchedulerPool::Merged(read_pool_handle.clone()),
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100_000)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::NoLimit),
+            reporter.clone(),
+            ResourceTagFactory::new_for_test(),
+            latest_feature_gate(),
+            None,
+        )
+        .unwrap();
+
+        let mut ctx = Context::default();
+        ctx.set_region_id(1);
+        let locks =
+            block_on(storage.scan_lock(ctx, 100.into(), None, Some(Key::from_raw(b"z")), 10))
+                .unwrap();
+        assert!(locks.is_empty());
+
+        let flush_reporter = reporter.clone();
+        block_on(read_pool_handle.spawn_handle(
+            async move {
+                metrics::tls_flush(&flush_reporter);
+            },
+            CommandPri::Normal,
+            0,
+            0,
+        ))
+        .unwrap();
+        let total_scan_queries: u64 = reporter
+            .read_stats
+            .lock()
+            .drain(..)
+            .filter_map(|stats| {
+                stats
+                    .region_infos
+                    .get(&1)
+                    .map(|r| r.query_stats.0.get_scan())
+            })
+            .sum();
+        assert_eq!(total_scan_queries, 1);
+
+        // Verify load-based split sampling with `start_key = None` without
+        // mutating process-global `LOAD_BASED_SPLIT_ENABLED`.
+        let local_reporter = ReadStatsRecorder::default();
+        metrics::tls_flush(&local_reporter);
+        local_reporter.read_stats.lock().clear();
+
+        let end_z = Key::from_raw(b"z");
+        build_scan_lock_query_guard(7, None, Some(&end_z), true)
+            .unwrap()
+            .record();
+        build_scan_lock_query_guard(8, None, None, true)
+            .unwrap()
+            .record();
+        metrics::tls_flush(&local_reporter);
+
+        let recorded = local_reporter.read_stats.lock();
+        assert_eq!(recorded.len(), 1);
+        let r7 = &recorded[0].region_infos[&7];
+        assert_eq!(r7.query_stats.0.get_scan(), 1);
+        assert_eq!(r7.key_ranges.len(), 1);
+        assert!(r7.key_ranges[0].get_start_key().is_empty());
+        assert_eq!(
+            r7.key_ranges[0].get_end_key(),
+            end_z.as_encoded().as_slice()
+        );
+
+        let r8 = &recorded[0].region_infos[&8];
+        assert_eq!(r8.query_stats.0.get_scan(), 1);
+        assert_eq!(r8.key_ranges.len(), 1);
+        assert!(r8.key_ranges[0].get_start_key().is_empty());
+        assert!(r8.key_ranges[0].get_end_key().is_empty());
     }
 
     #[test]

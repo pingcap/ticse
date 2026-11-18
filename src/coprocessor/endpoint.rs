@@ -55,8 +55,8 @@ use resource_control::{
     ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
-    FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
-    record_network_out_bytes,
+    FutureExt, ResourceMeteringTag, ResourceTagFactory, StreamExt, record_logical_read_bytes,
+    record_network_in_bytes, record_network_out_bytes,
 };
 use security::SecurityManager;
 use tidb_query_common::{
@@ -67,7 +67,6 @@ use tidb_query_common::{
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
-    codec::bytes::encode_bytes,
     config::VersionTrack,
     cpu_observe::CpuObserveFuture,
     deadline::{Deadline, set_deadline_exceeded_busy_error, timeout_at},
@@ -78,7 +77,7 @@ use tikv_util::{
     time::{Instant, duration_to_us},
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
-use txn_types::{Lock, TsSet};
+use txn_types::{Key, Lock, TsSet};
 
 use crate::{
     coprocessor::{
@@ -120,6 +119,27 @@ mod analyze_batch;
 mod unary;
 
 use unary::ReadPoolSubmission;
+
+/// Builds a coprocessor request's resource-metering tag. Per-request key ranges
+/// are attached only for user read requests when load-based split is enabled so
+/// disabled-mode requests keep equal tag identity and skip range cloning.
+fn new_cop_resource_tag(
+    resource_tag_factory: &ResourceTagFactory,
+    req_ctx: &ReqContext,
+    req_tag: ReqTag,
+    load_based_split_enabled: bool,
+) -> ResourceMeteringTag {
+    if load_based_split_enabled && is_user_read_req(req_tag) {
+        let raw_key_ranges = req_ctx
+            .ranges
+            .iter()
+            .map(|range| (range.get_start().to_vec(), range.get_end().to_vec()))
+            .collect();
+        resource_tag_factory.new_tag_with_key_ranges(&req_ctx.context, raw_key_ranges)
+    } else {
+        resource_tag_factory.new_tag(&req_ctx.context)
+    }
+}
 
 // Minimum interval between warning logs about additional CPU token checks.
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
@@ -1768,22 +1788,15 @@ impl<E: Engine> Endpoint<E> {
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.get_keyspace_id();
-        let raw_key_ranges = if is_user_read_req(req_tag) {
-            req_ctx
-                .ranges
-                .iter()
-                .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let resource_tag = self
-            .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, raw_key_ranges);
-        let mut allocated_bytes = resource_tag.approximate_heap_size();
         let task_id = req_ctx.build_task_id();
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
-        allocated_bytes += tracker.approximate_mem_size();
+        let resource_tag = new_cop_resource_tag(
+            &self.resource_tag_factory,
+            &tracker.req_ctx,
+            req_tag,
+            tracker.load_based_split_enabled(),
+        );
+        let allocated_bytes = resource_tag.approximate_heap_size() + tracker.approximate_mem_size();
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
 
@@ -9430,5 +9443,82 @@ mod tests {
         let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
         assert!(!response.get_other_error().is_empty());
         assert_eq!(worker.bodies("/coprocessor").len(), 1);
+    }
+
+    #[test]
+    fn test_cop_resource_tag_gates_key_ranges_on_load_based_split() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        fn hash_tag_infos(infos: &resource_metering::TagInfos) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            infos.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        fn make_key_range(start: &[u8], end: &[u8]) -> coppb::KeyRange {
+            let mut range = coppb::KeyRange::default();
+            range.set_start(start.to_vec());
+            range.set_end(end.to_vec());
+            range
+        }
+
+        let factory = ResourceTagFactory::new_for_test();
+        let mut context = kvrpcpb::Context::default();
+        context.mut_peer().set_store_id(1);
+        context.mut_peer().set_id(2);
+        context.set_region_id(11);
+        context.set_resource_group_tag(b"rg-cop".to_vec());
+
+        let mut inner_a = ReqContextInner::default_for_test();
+        inner_a.context = context.clone();
+        inner_a.ranges = vec![make_key_range(b"a", b"d"), make_key_range(b"e", b"h")];
+        let req_ctx_a: ReqContext = inner_a.into();
+
+        let mut inner_b = ReqContextInner::default_for_test();
+        inner_b.context = context.clone();
+        inner_b.ranges = vec![make_key_range(b"m", b"z")];
+        let req_ctx_b: ReqContext = inner_b.into();
+
+        let user_read_tags = [
+            ReqTag::select,
+            ReqTag::index,
+            ReqTag::db9_select,
+            ReqTag::db9_index,
+        ];
+        let non_user_read_tags = [
+            ReqTag::analyze_table,
+            ReqTag::analyze_index,
+            ReqTag::analyze_full_sampling,
+            ReqTag::checksum_table,
+            ReqTag::checksum_index,
+            ReqTag::test,
+        ];
+
+        let baseline = factory.new_tag(&context);
+        for req_tag in user_read_tags {
+            let tag_a = new_cop_resource_tag(&factory, &req_ctx_a, req_tag, false);
+            let tag_b = new_cop_resource_tag(&factory, &req_ctx_b, req_tag, false);
+            assert!(tag_a.infos().raw_key_ranges().is_empty());
+            assert!(tag_b.infos().raw_key_ranges().is_empty());
+            assert_eq!(tag_a.infos(), tag_b.infos());
+            assert_eq!(tag_a.infos(), baseline.infos());
+            assert_eq!(hash_tag_infos(tag_a.infos()), hash_tag_infos(tag_b.infos()));
+
+            let enabled_tag = new_cop_resource_tag(&factory, &req_ctx_a, req_tag, true);
+            assert_eq!(
+                enabled_tag.infos().raw_key_ranges(),
+                [
+                    (b"a".to_vec(), b"d".to_vec()),
+                    (b"e".to_vec(), b"h".to_vec()),
+                ]
+                .as_slice()
+            );
+        }
+
+        for req_tag in non_user_read_tags {
+            let enabled_tag = new_cop_resource_tag(&factory, &req_ctx_a, req_tag, true);
+            assert!(enabled_tag.infos().raw_key_ranges().is_empty());
+            assert_eq!(enabled_tag.infos(), baseline.infos());
+        }
     }
 }

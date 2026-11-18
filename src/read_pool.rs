@@ -47,7 +47,10 @@ use yatp::{
 use self::metrics::*;
 use crate::{
     config::{UNIFIED_READPOOL_MIN_CONCURRENCY, UnifiedReadPoolConfig},
-    storage::kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
+    storage::{
+        kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
+        metrics::set_tls_has_read_stats_ticker,
+    },
 };
 
 // the duration to check auto-scale unified-thread-pool's thread
@@ -1700,8 +1703,10 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
             set_io_type(IoType::ForegroundRead);
+            set_tls_has_read_stats_ticker(true);
         })
         .before_stop(|| unsafe {
+            set_tls_has_read_stats_ticker(false);
             destroy_tls_engine::<E>();
         });
 
@@ -4996,5 +5001,81 @@ mod tests {
         }
 
         assert_eq!(runner.cur_thread_count, core_thread_count);
+    }
+
+    #[test]
+    fn test_yatp_read_pool_disables_inline_sync_read_stats_take() {
+        #[derive(Clone, Default)]
+        struct ReadStatsRecorder {
+            read_stats: Arc<Mutex<Vec<ReadStats>>>,
+        }
+
+        impl FlowStatsReporter for ReadStatsRecorder {
+            fn report_read_stats(&self, read_stats: ReadStats) {
+                self.read_stats.lock().unwrap().push(read_stats);
+            }
+
+            fn report_write_stats(&self, _write_stats: WriteStats) {}
+        }
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            ..Default::default()
+        };
+        let reporter = ReadStatsRecorder::default();
+        let task_reporter = reporter.clone();
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        let handle = pool.handle();
+
+        block_on(handle.spawn_handle(
+            async move {
+                let mut region = kvproto::metapb::Region::default();
+                region.set_id(1);
+                let buckets = Arc::new(pd_client::BucketMeta::new(
+                    &region,
+                    vec![b"a".to_vec(), b"m".to_vec(), b"z".to_vec()],
+                    1024,
+                ));
+                let mut statistics = crate::storage::kv::Statistics::default();
+                statistics.write.flow_stats.read_keys = 2;
+                statistics.write.flow_stats.read_bytes = 64;
+                crate::storage::metrics::tls_collect_query(
+                    1,
+                    b"b",
+                    b"d",
+                    false,
+                    kvproto::pdpb::QueryKind::Get,
+                );
+                crate::storage::metrics::tls_collect_read_flow(
+                    1,
+                    Some(b"b"),
+                    Some(b"d"),
+                    &statistics,
+                    Some(&buckets),
+                );
+                crate::storage::metrics::backdate_tls_read_stats_window_for_test(
+                    Duration::from_secs(2),
+                );
+                assert!(crate::storage::metrics::tls_maybe_take_sync_read_stats().is_none());
+                crate::storage::metrics::tls_flush(&task_reporter);
+            },
+            CommandPri::Normal,
+            DEFAULT_KEYSPACE_ID,
+            1,
+        ))
+        .unwrap();
+
+        let reported = reporter.read_stats.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(
+            reported[0].region_infos[&1]
+                .query_stats
+                .get_read_query_num(),
+            1
+        );
+        assert_eq!(reported[0].region_buckets[&1].stats.read_keys, [2, 0]);
+        assert_eq!(reported[0].region_buckets[&1].stats.read_bytes, [64, 0]);
     }
 }

@@ -66,6 +66,12 @@ pub struct ResourceMeteringTag {
 }
 
 impl ResourceMeteringTag {
+    /// Returns the immutable tag information carried by this tag.
+    #[inline]
+    pub fn infos(&self) -> &TagInfos {
+        &self.infos
+    }
+
     /// This method is used to provide [ResourceMeteringTag] with the ability
     /// to attach to the thread local context.
     ///
@@ -204,12 +210,12 @@ impl Drop for Guard {
                 return;
             }
             let mut records = ls.summary_records.lock().unwrap();
-            if let Some(record) = records.get(&tag) {
+            if let Some(record) = records.get(tag.summary_key()) {
                 record.merge(&cur_record);
             } else {
                 // See MAX_SUMMARY_RECORDS_LEN.
                 if records.len() < MAX_SUMMARY_RECORDS_LEN {
-                    records.insert(tag, cur_record);
+                    records.insert(SummaryTagEntry::from_tag_infos(tag), cur_record);
                 }
             }
         })
@@ -338,6 +344,94 @@ impl<T: futures::Stream> futures::Stream for InTags<T> {
     }
 }
 
+/// Range-independent identity shared by all [`TagInfos`] belonging to the same
+/// `(store_id, region_id, peer_id, extra_attachment)` tuple. Used by
+/// [`SummaryRecorder`] so per-request `raw_key_ranges` never fragment
+/// thread-local `summary_records` or `RawRecords` summary entries.
+#[derive(Debug, Clone)]
+pub(crate) struct SummaryTagKey {
+    cached_hash: OnceLock<u64>,
+    store_id: u64,
+    region_id: u64,
+    peer_id: u64,
+    extra_attachment: Arc<Vec<u8>>,
+}
+
+impl SummaryTagKey {
+    #[inline]
+    fn hash_value(&self) -> u64 {
+        *self.cached_hash.get_or_init(|| {
+            let mut hasher = Xxh3::new();
+            (
+                self.store_id,
+                self.region_id,
+                self.peer_id,
+                &self.extra_attachment,
+            )
+                .hash(&mut hasher);
+            hasher.finish()
+        })
+    }
+}
+
+impl PartialEq for SummaryTagKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.store_id == other.store_id
+            && self.region_id == other.region_id
+            && self.peer_id == other.peer_id
+            && self.hash_value() == other.hash_value()
+            && self.extra_attachment == other.extra_attachment
+    }
+}
+
+impl Eq for SummaryTagKey {}
+
+impl Hash for SummaryTagKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash_value());
+    }
+}
+
+/// Stripped [`TagInfos`] key stored in thread-local `summary_records`. Borrows
+/// as [`SummaryTagKey`] so `Guard::drop` can look up and merge into an existing
+/// summary bucket with zero allocations even when the attached [`TagInfos`]
+/// carries per-request `raw_key_ranges`.
+#[derive(Debug, Clone)]
+pub struct SummaryTagEntry(Arc<TagInfos>);
+
+impl SummaryTagEntry {
+    #[inline]
+    pub(crate) fn from_tag_infos(tag: Arc<TagInfos>) -> Self {
+        Self(TagInfos::without_key_ranges(tag))
+    }
+
+    #[inline]
+    pub(crate) fn into_tag_infos(self) -> Arc<TagInfos> {
+        self.0
+    }
+}
+
+impl std::borrow::Borrow<SummaryTagKey> for SummaryTagEntry {
+    #[inline]
+    fn borrow(&self) -> &SummaryTagKey {
+        &self.0.summary_key
+    }
+}
+
+impl PartialEq for SummaryTagEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.summary_key == other.0.summary_key
+    }
+}
+
+impl Eq for SummaryTagEntry {}
+
+impl Hash for SummaryTagEntry {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.summary_key.hash(state);
+    }
+}
+
 /// This structure is the actual internal data of [ResourceMeteringTag], and all
 /// internal data comes from the request's [Context] and the request itself.
 ///
@@ -352,15 +446,12 @@ impl<T: futures::Stream> futures::Stream for InTags<T> {
 pub struct TagInfos {
     // Initializing this cache never changes the tag's identity.
     cached_hash: OnceLock<u64>,
-    store_id: u64,
-    region_id: u64,
-    peer_id: u64,
+    summary_key: SummaryTagKey,
     /// Raw outer-key spans for read requests. Non-empty `(k, k)` represents an
     /// exact point. Other pairs represent forward `[start, end)` ranges, with
     /// an empty end meaning unbounded. `(empty, empty)` retains the unbounded
     /// range meaning, so an API v1 empty-key point is indistinguishable here.
     raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
-    extra_attachment: Arc<Vec<u8>>,
 }
 
 impl TagInfos {
@@ -375,11 +466,14 @@ impl TagInfos {
     ) -> Self {
         Self {
             cached_hash: OnceLock::new(),
-            store_id,
-            region_id,
-            peer_id,
+            summary_key: SummaryTagKey {
+                cached_hash: OnceLock::new(),
+                store_id,
+                region_id,
+                peer_id,
+                extra_attachment,
+            },
             raw_key_ranges,
-            extra_attachment,
         }
     }
 
@@ -403,22 +497,43 @@ impl TagInfos {
         )
     }
 
+    /// Returns an `Arc<TagInfos>` with the same `(store_id, region_id, peer_id,
+    /// extra_attachment)` identity and empty `raw_key_ranges`, reusing `tag`
+    /// without allocation when `raw_key_ranges` is already empty.
+    #[inline]
+    pub fn without_key_ranges(tag: Arc<Self>) -> Arc<Self> {
+        if tag.raw_key_ranges.is_empty() {
+            tag
+        } else {
+            Arc::new(Self {
+                cached_hash: OnceLock::new(),
+                summary_key: tag.summary_key.clone(),
+                raw_key_ranges: Vec::new(),
+            })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn summary_key(&self) -> &SummaryTagKey {
+        &self.summary_key
+    }
+
     /// Returns the store that served the request.
     #[inline]
     pub fn store_id(&self) -> u64 {
-        self.store_id
+        self.summary_key.store_id
     }
 
     /// Returns the request's Region ID.
     #[inline]
     pub fn region_id(&self) -> u64 {
-        self.region_id
+        self.summary_key.region_id
     }
 
     /// Returns the request's peer ID.
     #[inline]
     pub fn peer_id(&self) -> u64 {
-        self.peer_id
+        self.summary_key.peer_id
     }
 
     /// Returns the raw outer-key spans retained for hot-range statistics.
@@ -430,7 +545,7 @@ impl TagInfos {
     /// Returns the shared resource group tag from the request context.
     #[inline]
     pub fn extra_attachment(&self) -> &Arc<Vec<u8>> {
-        &self.extra_attachment
+        &self.summary_key.extra_attachment
     }
 
     /// Returns the lazily cached XXH3 hash of all identity fields.
@@ -439,11 +554,11 @@ impl TagInfos {
         *self.cached_hash.get_or_init(|| {
             let mut hasher = Xxh3::new();
             (
-                self.store_id,
-                self.region_id,
-                self.peer_id,
+                self.summary_key.store_id,
+                self.summary_key.region_id,
+                self.summary_key.peer_id,
                 &self.raw_key_ranges,
-                &self.extra_attachment,
+                &self.summary_key.extra_attachment,
             )
                 .hash(&mut hasher);
             hasher.finish()
@@ -462,12 +577,12 @@ impl PartialEq for TagInfos {
         // Check the inexpensive IDs before initializing either payload hash.
         // A different hash rejects unequal tags without comparing their payloads.
         // Matching hashes still need a full comparison to handle collisions.
-        self.store_id == other.store_id
-            && self.region_id == other.region_id
-            && self.peer_id == other.peer_id
+        self.summary_key.store_id == other.summary_key.store_id
+            && self.summary_key.region_id == other.summary_key.region_id
+            && self.summary_key.peer_id == other.summary_key.peer_id
             && self.hash_value() == other.hash_value()
             && self.raw_key_ranges == other.raw_key_ranges
-            && self.extra_attachment == other.extra_attachment
+            && self.summary_key.extra_attachment == other.summary_key.extra_attachment
     }
 }
 
@@ -481,7 +596,8 @@ impl Hash for TagInfos {
 
 impl HeapSize for TagInfos {
     fn approximate_heap_size(&self) -> usize {
-        self.raw_key_ranges.approximate_heap_size() + self.extra_attachment.approximate_heap_size()
+        self.raw_key_ranges.approximate_heap_size()
+            + self.summary_key.extra_attachment.approximate_heap_size()
     }
 }
 
@@ -553,6 +669,17 @@ mod tests {
         assert_eq!(
             TagInfos::from_rpc_context(&context),
             TagInfos::new(1, 2, 3, vec![], Arc::new(b"resource-group".to_vec()))
+        );
+        let factory = ResourceTagFactory::new_for_test();
+        assert_eq!(
+            factory.new_tag(&context).infos(),
+            &TagInfos::from_rpc_context(&context)
+        );
+        assert_eq!(
+            factory
+                .new_tag_with_key_ranges(&context, ranges.clone())
+                .infos(),
+            &tag
         );
 
         let mut records = HashMap::default();
@@ -719,7 +846,7 @@ mod tests {
                         assert_eq!(records.len(), 1);
                         assert_eq!(
                             records
-                                .get(&tag.infos)
+                                .get(tag.infos.summary_key())
                                 .unwrap()
                                 .kv_engine_block_read_count
                                 .load(Relaxed),
@@ -751,6 +878,88 @@ mod tests {
             STORAGE.with(|s| {
                 assert!(s.borrow().summary_records.lock().unwrap().is_empty());
             });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_summary_recorder_aggregates_distinct_key_ranges_beyond_cap() {
+        let _test_guard = IO_COLLECTION_TEST_LOCK.lock().unwrap();
+        let _config_guard = IoCollectionConfigGuard::set(true, false);
+        std::thread::spawn(|| {
+            use crate::recorder::SubRecorder;
+
+            let factory = ResourceTagFactory::new_for_test();
+            let mut context = kvproto::kvrpcpb::Context::default();
+            context.mut_peer().set_store_id(1);
+            context.mut_peer().set_id(2);
+            context.set_region_id(10);
+            context.set_resource_group_tag(b"hot-point-get-rg".to_vec());
+
+            let local_storage = STORAGE.with(|s| {
+                let ls = s.borrow();
+                ls.summary_enable.store(true, SeqCst);
+                ls.summary_records.lock().unwrap().clear();
+                ls.summary_cur_record.reset();
+                ls.clone()
+            });
+
+            const REQUEST_COUNT: u32 = 1_505;
+            assert!(REQUEST_COUNT as usize > MAX_SUMMARY_RECORDS_LEN);
+            for i in 0..REQUEST_COUNT {
+                let key = format!("k-{i:05}").into_bytes();
+                let tag = factory.new_tag_with_key_ranges(&context, vec![(key.clone(), key)]);
+                let _guard = tag.attach();
+                record_read_keys(1);
+                record_logical_read_bytes(64);
+            }
+
+            // All >1,500 distinct-key requests share a single stripped entry in
+            // `summary_records` instead of overflowing `MAX_SUMMARY_RECORDS_LEN`.
+            assert_eq!(local_storage.summary_records.lock().unwrap().len(), 1);
+
+            // Also keep one in-flight tag with `raw_key_ranges` attached while
+            // `SummaryRecorder::collect` runs: summary metrics must be harvested
+            // under the stripped tag while `attached_tag` retains `raw_key_ranges`
+            // for `CpuRecorder`.
+            let inflight_ranges = vec![(b"inflight-a".to_vec(), b"inflight-z".to_vec())];
+            let inflight_tag = factory.new_tag_with_key_ranges(&context, inflight_ranges.clone());
+            let inflight_guard = inflight_tag.attach();
+            record_read_keys(3);
+            record_logical_read_bytes(128);
+
+            let mut summary_recorder = SummaryRecorder::default();
+            let mut thread_stores = HashMap::default();
+            let tid = thread::thread_id();
+            thread_stores.insert(tid, local_storage.clone());
+            let mut raw_records = RawRecords::default();
+            summary_recorder.resume(&mut raw_records, &mut thread_stores);
+            summary_recorder.collect(&mut raw_records, &mut thread_stores);
+
+            assert_eq!(
+                local_storage
+                    .attached_tag
+                    .load_full()
+                    .unwrap()
+                    .raw_key_ranges(),
+                inflight_ranges.as_slice()
+            );
+            drop(inflight_guard);
+
+            assert_eq!(raw_records.records.len(), 1);
+            let (harvested_tag, harvested_record) = raw_records.records.iter().next().unwrap();
+            assert!(harvested_tag.raw_key_ranges().is_empty());
+            assert_eq!(harvested_tag.region_id(), 10);
+            assert_eq!(
+                harvested_tag.extra_attachment().as_slice(),
+                b"hot-point-get-rg"
+            );
+            assert_eq!(harvested_record.read_keys, REQUEST_COUNT + 3);
+            assert_eq!(
+                harvested_record.logical_read_bytes,
+                u64::from(REQUEST_COUNT) * 64 + 128
+            );
         })
         .join()
         .unwrap();

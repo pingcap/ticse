@@ -364,14 +364,9 @@ impl ReqContextInner {
         let deadline = Deadline::from_now(max_execution_duration(&context, max_handle_duration));
         let bypass_locks = TsSet::from_u64s(context.get_resolved_locks().to_vec());
         let access_locks = TsSet::from_u64s(context.get_committed_locks().to_vec());
-        let lower_bound = match ranges.first().as_ref() {
-            Some(range) => range.start.clone(),
-            None => vec![],
-        };
-        let upper_bound = match ranges.last().as_ref() {
-            Some(range) => range.end.clone(),
-            None => vec![],
-        };
+        let (lower_bound, upper_bound) = raw_key_span(&ranges)
+            .map(|(start, end)| (start.to_vec(), end.to_vec()))
+            .unwrap_or_default();
         Self::check_ranges(&context, txn_start_ts, &ranges);
         Self {
             context,
@@ -416,6 +411,26 @@ impl ReqContextInner {
             }
         }
     }
+}
+
+/// Returns the ascending raw outer-key span `(min_start, max_end)` across
+/// `ranges`, where an empty `end` denotes an unbounded upper endpoint.
+fn raw_key_span(ranges: &[coppb::KeyRange]) -> Option<(&[u8], &[u8])> {
+    let first = ranges.first()?;
+    let mut start = first.get_start();
+    let mut end = first.get_end();
+    for range in &ranges[1..] {
+        let next_start = range.get_start();
+        let next_end = range.get_end();
+        if next_start < start {
+            start = next_start;
+        }
+        // An empty end is unbounded and therefore greater than every finite end.
+        if !end.is_empty() && (next_end.is_empty() || next_end > end) {
+            end = next_end;
+        }
+    }
+    Some((start, end))
 }
 
 /// The time a request may run: `max_execution_duration_ms` if the client set
@@ -479,6 +494,12 @@ impl ReqContext {
 
     pub fn build_task_id(&self) -> u64 {
         build_task_id(self.txn_start_ts.into_inner(), self.context.get_task_id())
+    }
+
+    /// Returns the ascending raw outer-key span `(min_start, max_end)` across
+    /// all request ranges, or `None` when `ranges` is empty.
+    pub(crate) fn raw_key_span(&self) -> Option<(&[u8], &[u8])> {
+        raw_key_span(&self.ranges)
     }
 }
 
@@ -620,5 +641,45 @@ mod tests {
         inner.deadline = ctx.deadline;
         // test ReqContextInner::new and ReqContext::new should match
         assert_eq!(ctx.0.as_ref().clone(), inner);
+    }
+
+    #[test]
+    fn test_req_ctx_raw_key_span_handles_empty_unordered_and_unbounded() {
+        let make_range = |start: &[u8], end: &[u8]| coppb::KeyRange {
+            start: start.to_vec(),
+            end: end.to_vec(),
+            ..Default::default()
+        };
+
+        let empty_ctx = ReqContext::default_for_test();
+        assert_eq!(empty_ctx.raw_key_span(), None);
+
+        let unordered_ctx = ReqContext::new(
+            kvrpcpb::Context::default(),
+            vec![make_range(b"m", b"z"), make_range(b"a", b"d")],
+            Duration::from_secs(1),
+            None,
+            None,
+            TimeStamp::max(),
+            None,
+            None,
+        );
+        assert_eq!(unordered_ctx.raw_key_span(), Some((&b"a"[..], &b"z"[..])));
+        assert_eq!(unordered_ctx.lower_bound, b"a");
+        assert_eq!(unordered_ctx.upper_bound, b"z");
+
+        let unbounded_ctx = ReqContext::new(
+            kvrpcpb::Context::default(),
+            vec![make_range(b"a", b""), make_range(b"m", b"z")],
+            Duration::from_secs(1),
+            None,
+            None,
+            TimeStamp::max(),
+            None,
+            None,
+        );
+        assert_eq!(unbounded_ctx.raw_key_span(), Some((&b"a"[..], &b""[..])));
+        assert_eq!(unbounded_ctx.lower_bound, b"a");
+        assert!(unbounded_ctx.upper_bound.is_empty());
     }
 }
