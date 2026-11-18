@@ -558,16 +558,13 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   coverage is replicated by a custom Raft command and constrains log GC;
   export reads and uploads must never block the Raft loop. Export-only Store
   messages bypass the auxiliary-worker barrier.
-- Export eligibility is derived from the complete preprocessed shard range and
-  PD's `raft_log_backup_interval` policy. Cross-keyspace regions never export.
-  [Backup policy](src/store/raft_log_backup/policy.rs) owns a metadata subscription task
-  and an immutable parsed map. Each `WatchKeyspaces` stream begins with a full
-  replacement; later batches update the changed keyspaces. There is no per-region
-  enable state or control proposal. Committed
-  progress and backup requests reconsider work without policy-driven peer wakeups.
+- The [backup policy](src/store/raft_log_backup/policy.rs) reads TiKV's shared
+  keyspace config. Export requires a complete single-keyspace shard range and
+  a positive interval from a synced provider. Committed progress and backup
+  requests reconsider eligibility without policy-driven peer wakeups.
 - Policy changes preserve published progress. A newer truncated boundary or a
-  Region version change requires a fresh initial snapshot. Startup has an empty
-  policy view; reconnects retain the last observed policy until resync succeeds.
+  Region version change requires a fresh initial snapshot. The provider
+  retains its last synced config until it receives a fresh full list from PD.
 - Export follows the committed, preprocessed prefix so version changes are
   classified before publication. It reuses the apply scheduling position, with
   no entry buffer or second cursor. Batch writes become visible before hints

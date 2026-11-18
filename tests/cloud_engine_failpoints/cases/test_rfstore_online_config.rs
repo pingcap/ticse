@@ -103,10 +103,6 @@ fn test_rfstore_online_config() {
     resource_controller
         .set_transfer_leader_limiter(TransferLeaderLimiter::new(cfg.resource_control.clone()));
 
-    let backup_policy = Arc::new(rfstore::store::raft_log_backup::policy::BackupPolicy::new(
-        dfs.get_runtime().handle(),
-        pd_client.clone(),
-    ));
     system
         .spawn(
             store,
@@ -124,7 +120,7 @@ fn test_rfstore_online_config() {
             resource_controller,
             AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
-            backup_policy,
+            Arc::default(),
         )
         .unwrap();
 

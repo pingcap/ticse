@@ -182,7 +182,7 @@ pub struct TikvServer {
     cfg_controller: Option<ConfigController>,
     security_mgr: Arc<SecurityManager>,
     pd_client: Arc<dyn PdClient>,
-    backup_policy: Arc<rfstore::store::raft_log_backup::policy::BackupPolicy>,
+    keyspace_config: Arc<KeyspaceConfigProvider>,
     system: Option<RaftBatchSystem>,
     router: RaftRouter,
     resolver: resolve::PdStoreAddrResolver,
@@ -220,10 +220,9 @@ struct Servers {
 
 #[cfg(feature = "testexport")]
 impl TikvServer {
-    /// Returns the actual per-store backup policy for asynchronous test
-    /// barriers.
-    pub fn backup_policy(&self) -> &Arc<rfstore::store::raft_log_backup::policy::BackupPolicy> {
-        &self.backup_policy
+    /// Returns the keyspace configuration shared with rfstore.
+    pub fn keyspace_config(&self) -> &Arc<KeyspaceConfigProvider> {
+        &self.keyspace_config
     }
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
@@ -336,10 +335,6 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
-        let backup_policy = Arc::new(rfstore::store::raft_log_backup::policy::BackupPolicy::new(
-            dfs.get_runtime().handle(),
-            pd_client.clone(),
-        ));
         report_advertise_addr_probe_failures(&config);
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(
@@ -412,12 +407,9 @@ impl TikvServer {
         let background_worker = WorkerBuilder::new("background")
             .thread_count(thread_count)
             .create();
-        // The one keyspace config provider of this TiKV. Components that read
-        // keyspace config take it from here instead of watching PD themselves.
+        let keyspace_config = Arc::new(KeyspaceConfigProvider::default());
         if config.pd.watch_keyspace_config {
-            background_worker.spawn_async_task(
-                Arc::new(KeyspaceConfigProvider::default()).run(pd_client.clone()),
-            );
+            background_worker.spawn_async_task(keyspace_config.clone().run(pd_client.clone()));
         }
 
         let resolver =
@@ -514,7 +506,7 @@ impl TikvServer {
 
         info!("created tikv server");
         TikvServer {
-            backup_policy,
+            keyspace_config,
             config,
             reload_context: Arc::new(reload_context),
             cfg_controller: Some(cfg_controller),
@@ -1160,7 +1152,7 @@ impl TikvServer {
             health_controller,
             auto_split_controller,
             collector_reg_handle,
-            self.backup_policy.clone(),
+            self.keyspace_config.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 

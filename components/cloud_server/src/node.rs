@@ -11,7 +11,9 @@ use api_version::KvFormat;
 use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvproto::{metapb, raft_serverpb::RegionLocalState, replication_modepb::ReplicationStatus};
-use pd_client::{Error as PdError, FeatureGate, INVALID_ID, PdClient};
+use pd_client::{
+    Error as PdError, FeatureGate, INVALID_ID, PdClient, keyspace_config::KeyspaceConfigProvider,
+};
 use protobuf::Message;
 use raftstore::{
     RegionInfoAccessor, coprocessor::dispatcher::CoprocessorHost, store::FlowStatsReporter,
@@ -176,7 +178,7 @@ impl Node {
         health_controller: HealthController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
-        backup_policy: Arc<rfstore::store::raft_log_backup::policy::BackupPolicy>,
+        keyspace_config: Arc<KeyspaceConfigProvider>,
     ) -> Result<()> {
         let store_id = self.id();
         if let Some(first_region) = self.check_or_prepare_bootstrap_cluster(&engines, store_id)? {
@@ -212,7 +214,7 @@ impl Node {
             health_controller,
             auto_split_controller,
             collector_reg_handle,
-            backup_policy,
+            keyspace_config,
         )?;
 
         Ok(())
@@ -390,7 +392,7 @@ impl Node {
         health_controller: HealthController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
-        backup_policy: Arc<rfstore::store::raft_log_backup::policy::BackupPolicy>,
+        keyspace_config: Arc<KeyspaceConfigProvider>,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
@@ -418,7 +420,7 @@ impl Node {
             resource_controller,
             auto_split_controller,
             collector_reg_handle,
-            backup_policy,
+            keyspace_config,
         )?;
         Ok(())
     }

@@ -36,6 +36,7 @@ use kvproto::{
 };
 use pd_client::{
     PdClient,
+    keyspace_config::KeyspaceConfigProvider,
     metrics::{
         STORE_ENGINE_MEM_QUOTA_GAUGE, STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC,
         store_size_gauge_vec,
@@ -83,7 +84,7 @@ use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
-        raft_log_backup::exporting,
+        raft_log_backup::{exporting, policy::BackupPolicy},
         worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
 };
@@ -165,7 +166,7 @@ impl RaftBatchSystem {
         mut resource_controller: ResourceController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
-        backup_policy: Arc<crate::store::raft_log_backup::policy::BackupPolicy>,
+        keyspace_config: Arc<KeyspaceConfigProvider>,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -319,7 +320,7 @@ impl RaftBatchSystem {
             split_check_scheduler,
             read_scheduler,
             raft_log_export_scheduler,
-            backup_policy,
+            backup_policy: BackupPolicy::new(keyspace_config),
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
@@ -1254,7 +1255,7 @@ pub(crate) struct GlobalContext {
     pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) raft_log_export_scheduler: exporting::worker::Scheduler,
-    pub(crate) backup_policy: Arc<crate::store::raft_log_backup::policy::BackupPolicy>,
+    pub(crate) backup_policy: BackupPolicy,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,

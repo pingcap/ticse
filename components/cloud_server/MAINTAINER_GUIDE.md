@@ -249,8 +249,9 @@ It does config validation and initializes resource controllers.
 
 Key steps.
 - Validate config and persist it (`init_config`).
-- Subscribe to PD's `WatchKeyspaces` for backup configuration. Startup may
-  proceed with an empty policy view; connection retries run independently.
+- Share one [keyspace config provider](../pd_client/src/keyspace_config.rs) with
+  rfstore. `pd.watch-keyspace-config` opts TiKV into the PD subscription and
+  its full-keyspace metadata cost. Startup proceeds while the provider syncs.
 - Probe the effective advertised store and status endpoints before opening
   engines. Hostname resolution waits up to the shared network-inspection
   threshold per endpoint. A timeout is advisory and does not cancel the

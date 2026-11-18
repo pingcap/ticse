@@ -215,31 +215,3 @@ impl RaftLogBackupRegionState {
         state.dependency_objects = dependencies.into_values().collect();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_export_policy_requires_a_complete_single_keyspace_range() {
-        let config = crate::store::raft_log_backup::policy::BackupPolicy::default();
-        config
-            .update([0, 1, 0x00ff_ffff].map(|id| (id, Some(std::time::Duration::from_secs(300)))));
-        for (start, end, enabled) in [
-            (b"".as_slice(), b"x\0\0\0".as_slice(), true),
-            (b"a".as_slice(), b"z".as_slice(), false),
-            (b"".as_slice(), b"x\0\0\x01".as_slice(), false),
-            (b"x\0\0\x01".as_slice(), b"x\0\0\x02".as_slice(), true),
-            (b"x\0\0\x01a".as_slice(), b"x\0\0\x01z".as_slice(), true),
-            (b"x\0\0\x01".as_slice(), b"x\0\0\x03".as_slice(), false),
-            (b"x\0\0\x01".as_slice(), b"".as_slice(), false),
-            (b"x\xff\xff\xff".as_slice(), b"y\0\0\0".as_slice(), true),
-        ] {
-            assert_eq!(
-                is_export_enabled(&kvengine::ShardRange::new(start, end), &config),
-                enabled,
-                "range {start:?}..{end:?}"
-            );
-        }
-    }
-}

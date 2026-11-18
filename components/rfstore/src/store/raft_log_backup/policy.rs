@@ -1,157 +1,74 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Copyright 2026 PingCAP, Inc.
 
-//! Backup configuration derived from PD's keyspace metadata stream.
+//! Raft-log backup eligibility and intervals derived from keyspace config.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use futures::TryStreamExt;
-use kvproto::keyspacepb::KeyspaceMeta;
-use pd_client::PdClient;
+use pd_client::keyspace_config::KeyspaceConfigProvider;
 use tikv_util::config::ReadableDuration;
-use tokio::{runtime::Handle, sync::watch};
 
 /// A positive duration enables export and schedules automatic backup.
-/// Missing or zero disables both.
+/// Missing, invalid, or zero disables both.
 pub const RAFT_LOG_BACKUP_INTERVAL: &str = "raft_log_backup_interval";
-/// Backup intervals indexed by keyspace ID.
-pub type BackupIntervals = HashMap<u32, Duration>;
 
-struct PolicyState {
-    changes: watch::Sender<Arc<BackupIntervals>>,
-}
-impl Default for PolicyState {
-    fn default() -> Self {
-        let (changes, _) = watch::channel(Arc::new(HashMap::new()));
-        Self { changes }
-    }
-}
-impl PolicyState {
-    fn replace(&self, intervals: BackupIntervals) {
-        if **self.changes.borrow() == intervals {
-            return;
-        }
-        self.changes.send_replace(Arc::new(intervals));
-    }
-
-    fn apply(&self, keyspaces: Vec<KeyspaceMeta>, initial: bool) {
-        // Each new stream starts with a complete image. Later batches are deltas.
-        let mut intervals = if initial {
-            HashMap::new()
-        } else {
-            (**self.changes.borrow()).clone()
-        };
-        for meta in keyspaces {
-            match backup_interval(&meta) {
-                Some(interval) => {
-                    intervals.insert(meta.get_id(), interval);
-                }
-                None => {
-                    intervals.remove(&meta.get_id());
-                }
-            }
-        }
-        self.replace(intervals);
-    }
-}
-
-/// Owns the PD subscription and parsed backup intervals. Region queries read
-/// only the immutable map; reconnecting replaces it with PD's full first batch.
+/// A view of Raft-log backup configuration after the provider's initial sync.
+#[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 pub struct BackupPolicy {
-    state: Arc<PolicyState>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    config: Arc<KeyspaceConfigProvider>,
 }
+
 impl BackupPolicy {
-    /// Subscribes to keyspace metadata and reconnects after stream failure.
-    pub fn new(runtime: &Handle, pd_client: Arc<dyn PdClient>) -> Self {
-        let state = Arc::new(PolicyState::default());
-        let worker_state = state.clone();
-        let task = runtime.spawn(async move {
-            loop {
-                let result = async {
-                    let mut stream = pd_client.watch_keyspaces().await?;
-                    let mut initial = true;
-                    while let Some(keyspaces) = stream.try_next().await? {
-                        worker_state.apply(keyspaces, initial);
-                        initial = false;
-                    }
-                    Ok::<(), pd_client::Error>(())
-                }.await;
-                if let Err(error) = result {
-                    tikv_util::warn!("keyspace backup configuration watch failed"; "error" => ?error);
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        });
-        Self {
-            state,
-            task: Some(task),
-        }
+    /// Reads backup settings from the shared keyspace config provider.
+    pub fn new(config: Arc<KeyspaceConfigProvider>) -> Self {
+        Self { config }
     }
 
-    /// Checks export policy with an allocation-free immutable map lookup.
+    /// Returns whether the synced config enables export for this keyspace.
     pub fn export_enabled(&self, id: u32) -> bool {
-        self.state.changes.borrow().contains_key(&id)
+        self.config.is_synced()
+            && self
+                .config
+                .get_with(id, RAFT_LOG_BACKUP_INTERVAL, backup_interval)
+                .flatten()
+                .is_some()
     }
 
-    /// Subscribes to parsed intervals and future policy changes.
-    pub fn subscribe(&self) -> watch::Receiver<Arc<BackupIntervals>> {
-        self.state.changes.subscribe()
-    }
-}
-impl Drop for BackupPolicy {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
+    /// Returns the current intervals of all enabled keyspaces.
+    pub fn intervals(&self) -> HashMap<u32, Duration> {
+        if !self.config.is_synced() {
+            return HashMap::new();
         }
+        self.config
+            .collect_values(RAFT_LOG_BACKUP_INTERVAL, backup_interval)
     }
 }
 
-fn backup_interval(meta: &KeyspaceMeta) -> Option<Duration> {
-    let value = meta.config.get(RAFT_LOG_BACKUP_INTERVAL)?;
-    match value.parse::<ReadableDuration>() {
-        Ok(interval) => (!interval.0.is_zero()).then_some(interval.0),
-        Err(error) => {
-            tikv_util::warn!("invalid keyspace backup interval";
-                "keyspace_id" => meta.get_id(), "value" => value, "error" => %error);
-            None
-        }
-    }
+fn backup_interval(value: &str) -> Option<Duration> {
+    let interval = value.parse::<ReadableDuration>().ok()?.0;
+    (!interval.is_zero()).then_some(interval)
 }
 
 #[cfg(test)]
-impl BackupPolicy {
-    pub(crate) fn update(&self, updates: impl IntoIterator<Item = (u32, Option<Duration>)>) {
-        let mut intervals = (**self.state.changes.borrow()).clone();
-        for (id, interval) in updates {
-            if let Some(interval) = interval {
-                intervals.insert(id, interval);
-            } else {
-                intervals.remove(&id);
-            }
-        }
-        self.state.replace(intervals);
-    }
-}
+pub(crate) use tests::keyspace_config_for_test;
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, sync::Mutex};
+    use std::sync::Mutex;
 
-    use futures::{StreamExt, channel::mpsc};
-    use pd_client::{KeyspacesStream, PdFuture};
+    use futures::{FutureExt, StreamExt, channel::mpsc, stream};
+    use kvproto::keyspacepb::KeyspaceMeta;
+    use pd_client::{KeyspacesStream, PdClient, PdFuture};
     use security::GetSecurityManager;
 
     use super::*;
 
-    struct Source {
-        streams: Mutex<VecDeque<KeyspacesStream>>,
-    }
+    struct Source(Mutex<Option<KeyspacesStream>>);
     impl GetSecurityManager for Source {}
     impl PdClient for Source {
         fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
-            let stream = self.streams.lock().unwrap().pop_front().unwrap();
+            let stream = self.0.lock().unwrap().take().unwrap();
             Box::pin(async move { Ok(stream) })
         }
     }
@@ -164,6 +81,18 @@ mod tests {
                 .insert(RAFT_LOG_BACKUP_INTERVAL.to_owned(), interval.to_owned());
         }
         meta
+    }
+
+    pub(crate) fn keyspace_config_for_test(
+        ids: impl IntoIterator<Item = u32>,
+    ) -> Arc<KeyspaceConfigProvider> {
+        let metas = ids.into_iter().map(|id| meta(id, Some("5m"))).collect();
+        let initial = stream::iter([Ok(metas)]).chain(stream::pending()).boxed();
+        let source = Arc::new(Source(Mutex::new(Some(initial))));
+        let config = Arc::new(KeyspaceConfigProvider::default());
+        assert!(config.clone().run(source).now_or_never().is_none());
+        assert!(config.is_synced());
+        config
     }
 
     async fn wait(policy: &BackupPolicy, keyspace: u32, enabled: bool) {
@@ -182,10 +111,13 @@ mod tests {
         changes
             .unbounded_send(Ok(vec![meta(1, Some("5m"))]))
             .unwrap();
-        let source = Arc::new(Source {
-            streams: Mutex::new(VecDeque::from([stream.boxed()])),
-        });
-        let policy = BackupPolicy::new(&Handle::current(), source);
+        let source = Arc::new(Source(Mutex::new(Some(stream.boxed()))));
+        let config = Arc::new(KeyspaceConfigProvider::default());
+        let policy = BackupPolicy::new(config.clone());
+        assert!(!policy.export_enabled(1));
+        assert!(policy.intervals().is_empty());
+        let mut watch = tokio::task::JoinSet::new();
+        watch.spawn(config.run(source));
         wait(&policy, 1, true).await;
         for (interval, enabled) in [
             (Some("0s"), false),
@@ -200,44 +132,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_reconnect_replaces_old_image() {
-        let (changes, first) = mpsc::unbounded();
-        let (new_changes, second) = mpsc::unbounded();
-        changes
-            .unbounded_send(Ok(vec![meta(1, Some("5m"))]))
-            .unwrap();
-        new_changes
-            .unbounded_send(Ok(vec![meta(2, Some("2s"))]))
-            .unwrap();
-        let source = Arc::new(Source {
-            streams: Mutex::new(VecDeque::from([first.boxed(), second.boxed()])),
-        });
-        let policy = BackupPolicy::new(&Handle::current(), source);
-        wait(&policy, 1, true).await;
-        changes
-            .unbounded_send(Err(pd_client::Error::ChannelDrop))
-            .unwrap();
-        wait(&policy, 2, true).await;
-        assert!(!policy.export_enabled(1));
-        new_changes
-            .unbounded_send(Ok(vec![meta(3, Some("3s"))]))
-            .unwrap();
-        wait(&policy, 3, true).await;
-        assert!(policy.export_enabled(2));
-    }
-
-    #[tokio::test]
     async fn test_unrelated_config_changes_preserve_scheduling_view() {
         let (changes, stream) = mpsc::unbounded();
         changes
             .unbounded_send(Ok(vec![meta(1, Some("5m"))]))
             .unwrap();
-        let source = Arc::new(Source {
-            streams: Mutex::new(VecDeque::from([stream.boxed()])),
-        });
-        let policy = BackupPolicy::new(&Handle::current(), source);
+        let source = Arc::new(Source(Mutex::new(Some(stream.boxed()))));
+        let config = Arc::new(KeyspaceConfigProvider::default());
+        let policy = BackupPolicy::new(config.clone());
+        let mut changes_applied = config.subscribe();
+        let mut watch = tokio::task::JoinSet::new();
+        watch.spawn(config.run(source));
+        changes_applied.changed().await.unwrap();
         wait(&policy, 1, true).await;
-        let receiver = policy.subscribe();
+        let intervals = policy.intervals();
         let mut unrelated = meta(1, Some("5m"));
         unrelated
             .config
@@ -245,7 +153,10 @@ mod tests {
         changes
             .unbounded_send(Ok(vec![unrelated, meta(2, None)]))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(!receiver.has_changed().unwrap());
+        tokio::time::timeout(Duration::from_secs(3), changes_applied.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(policy.intervals(), intervals);
     }
 }

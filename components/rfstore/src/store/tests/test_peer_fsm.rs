@@ -55,7 +55,14 @@ use txn_types::{Key, Lock, LockType, PessimisticLock, TimeStamp};
 use super::*;
 use crate::{
     Error, RaftRouter,
-    store::{initial_region, raft_log_backup::exporting, *},
+    store::{
+        initial_region,
+        raft_log_backup::{
+            exporting,
+            policy::{BackupPolicy, keyspace_config_for_test},
+        },
+        *,
+    },
 };
 
 #[derive(Default)]
@@ -93,9 +100,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         .readers
         .pin()
         .insert(region.id, ReadDelegate::from_peer(&fsm.peer));
-    ctx.global
-        .backup_policy
-        .update([(1, Some(Duration::from_secs(300)))]);
+    ctx.global.backup_policy = BackupPolicy::new(keyspace_config_for_test([1]));
     let state = exporting::RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
         epoch_version: region.get_region_epoch().version,
         exported_index: fsm.peer.get_store().commit_index(),

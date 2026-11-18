@@ -23,6 +23,7 @@ use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
+use pd_client::keyspace_config::KeyspaceConfigProvider;
 use raftstore::{coprocessor::CoprocessorHost, store::TxnExt};
 use resource_control::{ResourceController, TransferLeaderLimiter};
 use resource_metering::CollectorRegHandle;
@@ -189,10 +190,10 @@ impl Simulator for NodeCluster {
         let txn_file_lock_resolve_limiter =
             TxnFileLockResolveLimiter::new(rf_store_cfg.txn_file_lock_active_resolve.concurrency);
 
-        let backup_policy = Arc::new(rfstore::store::raft_log_backup::policy::BackupPolicy::new(
-            engines.kv.get_dfs().get_runtime().handle(),
-            self.pd_client.clone(),
-        ));
+        let keyspace_config = Arc::new(KeyspaceConfigProvider::default());
+        if cfg.pd.watch_keyspace_config {
+            bg_worker.spawn_async_task(keyspace_config.clone().run(self.pd_client.clone()));
+        }
         node.start(
             engines,
             Box::new(simulate_trans.clone()),
@@ -206,7 +207,7 @@ impl Simulator for NodeCluster {
             HealthController::default(),
             AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
-            backup_policy,
+            keyspace_config,
         )?;
         assert!(node_id == 0 || node_id == node.id());
 

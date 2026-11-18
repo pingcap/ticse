@@ -254,7 +254,7 @@ pub(crate) fn new_test_raft_ctx(
     let raft_log_export_worker = LazyWorker::new("test-raft-log-export-worker");
 
     let global_ctx: GlobalContext = GlobalContext {
-        backup_policy: Arc::default(),
+        backup_policy: Default::default(),
         cfg,
         engines,
         store: metapb::Store::default(),

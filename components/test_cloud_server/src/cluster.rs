@@ -46,7 +46,9 @@ use rand::prelude::*;
 use rfstore::{
     RaftStoreRouter,
     store::{
-        Callback, CustomBuilder, StoreMsg, cmd_resp::message_error, raft_log_backup::exporting,
+        Callback, CustomBuilder, StoreMsg,
+        cmd_resp::message_error,
+        raft_log_backup::{exporting, policy::BackupPolicy},
     },
 };
 use security::{SecurityConfig, SecurityManager};
@@ -100,7 +102,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
-    backup_policies: Arc<DashMap<u16, Arc<rfstore::store::raft_log_backup::policy::BackupPolicy>>>,
+    backup_policies: Arc<DashMap<u16, BackupPolicy>>,
     tmp_dir: TempDir,
     env: Arc<Environment>,
     pd_client: Arc<dyn PdClientExt>,
@@ -283,7 +285,7 @@ impl ServerCluster {
             hook(node_id, &mut server)
         }
         self.backup_policies
-            .insert(node_id, server.backup_policy().clone());
+            .insert(node_id, BackupPolicy::new(server.keyspace_config().clone()));
         server.run();
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
@@ -820,8 +822,8 @@ impl ServerCluster {
         skip_shards: Option<&HashSet<kvengine::IdVer>>,
     ) -> ClusterDataStats {
         let mut stats = ClusterDataStats::default();
-        for server in self.servers.values() {
-            let backup_policy = server.backup_policy();
+        for (&node_id, server) in &self.servers {
+            let backup_policy = self.backup_policies.get(&node_id).unwrap();
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
             let all_shard_stats = kv_engine.get_all_shard_stats_ext(skip_shards);
@@ -839,10 +841,9 @@ impl ServerCluster {
                     continue;
                 };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
-                if kv_engine
-                    .get_shard(shard_id)
-                    .is_some_and(|shard| exporting::is_export_enabled(&shard.range, backup_policy))
-                {
+                if kv_engine.get_shard(shard_id).is_some_and(|shard| {
+                    exporting::is_export_enabled(&shard.range, backup_policy.value())
+                }) {
                     let export_fence = rfstore::store::load_engine_meta(&raft, store_id, peer_id)
                         .and_then(|meta| {
                             let version = meta.ver;
