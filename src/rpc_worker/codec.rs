@@ -518,6 +518,9 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// the wait for a shared execution permit, ending before codec execution.
     /// Online limit decreases do not cancel existing work. Results use an
     /// unbounded channel and can be delivered out of input order.
+    /// If submission is rejected, the polling task waits for execution capacity
+    /// and returns the codec result directly. The pool handle is released
+    /// before this wait.
     ///
     /// At input EOF, the producer releases its keyspace context and sender.
     /// Output then drains until every worker sender is dropped. Dropping
@@ -654,13 +657,14 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// Backlog capacity is released after execution admission, before codec
     /// execution.
     ///
-    /// With a stream collector, offloads return `None` after submission;
-    /// workers send results through the collector. Rejection returns the
-    /// submission error, while accepted work dropped before execution sends
-    /// cancellation through the collector. Without a collector,
-    /// offloads await the worker result and return `Some`. Weak upgrade
-    /// failure waits for shared execution capacity on the caller, then runs
-    /// inline and returns `Some` directly.
+    /// With a stream collector, accepted offloads return `None` and workers
+    /// send results through the collector. Rejected submissions run on the
+    /// caller after acquiring shared execution capacity and return `Some`
+    /// directly. Accepted work dropped before execution sends cancellation
+    /// through the collector. Without a collector, submission failures are
+    /// returned as errors and accepted offloads await the worker result.
+    /// Weak upgrade failure runs inline after acquiring shared execution
+    /// capacity and returns `Some` directly in both modes.
     fn dispatch_codec_impl<C, I, O>(
         &self,
         keyspace_id: Option<u32>,
@@ -712,8 +716,9 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
 
     /// Acquires keyspace backlog capacity before upgrading the pool handle.
     /// Returns `None` after submitting work with a collector. Without a
-    /// collector, waits for the worker's reply. If the pool has expired,
-    /// waits for execution capacity and returns the inline result directly.
+    /// collector, waits for the worker's reply. If the pool has expired, or
+    /// rejects a stream submission, waits for execution capacity and returns
+    /// the inline result directly.
     /// The strong pool reference is held only for submission.
     fn spawn_codec<I, O, C>(
         &self,
@@ -770,28 +775,32 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
 
             let codec_type = guard.codec_type;
             if guard.is_async() {
-                let (guard_tx, guard_rx) = oneshot::channel();
-                // Transfer the guard only after the pool accepts the task.
+                let (fut_tx, fut_rx) = oneshot::channel();
+                // Transfer the codec future only after the pool accepts the task.
                 let submitted = pool.spawn(
                     keyspace_id,
                     codec_type,
                     CommandPri::Low,
                     task_id,
                     async move {
-                        if let Ok(guard) = guard_rx.await {
-                            let _ = run_codec(guard).await;
+                        if let Ok(f) = fut_rx.await {
+                            let _ = f.await;
                         }
                     },
                 );
-                if let Err(err) = submitted {
-                    // Suppress the guard's drop-time cancellation reply. The
-                    // caller receives the original submission error below.
+                drop(pool);
+                if submitted.is_err() {
+                    RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
+                        .with_label_values(&[guard.codec_type.metric_type().label(), "spawn_fail"])
+                        .inc();
+                    // Return the result directly because the caller runs the codec
+                    // after waiting for shared execution capacity.
                     guard.remove_collector();
-                    return Err(err);
+                    return run_codec(guard).await;
                 }
                 // If an accepted worker was already dropped, send returns the
-                // guard and dropping it reports cancellation to the collector.
-                let _ = guard_tx.send(guard);
+                // future. Dropping it releases the guard and reports cancellation.
+                let _ = fut_tx.send(run_codec(guard));
                 Ok(None)
             } else {
                 let fut = pool.spawn_handle(
@@ -3487,45 +3496,140 @@ mod tests {
         assert!(handle.registry.slot(42).read().is_empty());
     }
 
-    #[test]
-    fn test_stream_submission_failure_is_reported_once_and_later_inline_work_completes() {
-        let (control, rpc) = pool(1, 2);
-        let records = Arc::new(Records::default());
-        control.0.lock().reject_next = true;
-        let output = rpc.codec_handle().codec_stream(
-            Some(42),
-            RpcTaskType::ServerDecode,
-            stream::iter([
-                Work::new(0, true, 8, &records),
-                Work::new(1, false, 1, &records),
-            ]),
-            TestCodec::new(),
-        );
-        let results = drive(&control, output.collect::<Vec<_>>());
-        assert_eq!(
-            results.len(),
-            2,
-            "expected only one error and one inline result"
-        );
-        assert!(results.iter().any(|result| matches!(result, Err(RpcWorkerError::Internal(message)) if message == "mock rejected task")));
-        let outputs = results
+    // These tests share the process-wide spawn-failure counter.
+    static CODEC_SPAWN_FAIL_METRICS_LOCK: Mutex<()> = Mutex::new(());
+
+    fn codec_spawn_fail_count(kind: RpcTaskType) -> f64 {
+        prometheus::gather()
             .into_iter()
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            outputs,
-            vec![(
-                Output {
-                    id: 1,
-                    worker: false
-                },
-                1
-            )]
-        );
-        assert_eq!(records.dropped.load(Ordering::Relaxed), 2);
-        let handle = rpc.codec_handle();
-        assert_eq!(handle.registry.heavy_codec_limiter.in_use(), 0);
-        assert!(handle.registry.slot(42).read().is_empty());
+            .find(|family| family.get_name() == "tikv_rpc_worker_heavy_codec_offload_skipped_total")
+            .map_or(0.0, |family| {
+                family
+                    .get_metric()
+                    .iter()
+                    .filter(|metric| {
+                        let matches = |key: &str, value: &str| {
+                            metric
+                                .get_label()
+                                .iter()
+                                .any(|label| label.get_name() == key && label.get_value() == value)
+                        };
+                        matches("reason", "spawn_fail")
+                            && matches("type", kind.metric_type().label())
+                    })
+                    .map(|metric| metric.get_counter().get_value())
+                    .sum()
+            })
+    }
+
+    #[test]
+    fn test_rejected_stream_submission_returns_each_result_once() {
+        let _metrics_lock = CODEC_SPAWN_FAIL_METRICS_LOCK.lock();
+        for kind in [RpcTaskType::ServerDecode, RpcTaskType::ServerEncode] {
+            let failures_before = codec_spawn_fail_count(kind);
+            let (control, rpc) = pool(1, 2);
+            let records = Arc::new(Records::default());
+            control.0.lock().reject_next = true;
+            let output = rpc.codec_handle().codec_stream(
+                Some(42),
+                kind,
+                stream::iter([
+                    Work::new(0, true, 8, &records),
+                    Work::new(1, false, 1, &records),
+                    Work::new(2, true, 16, &records),
+                ]),
+                TestCodec::new(),
+            );
+            let mut outputs = drive(&control, output.collect::<Vec<_>>())
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            outputs.sort_by_key(|(output, _)| output.id);
+            assert_eq!(
+                outputs,
+                vec![
+                    (
+                        Output {
+                            id: 0,
+                            worker: false
+                        },
+                        8
+                    ),
+                    (
+                        Output {
+                            id: 1,
+                            worker: false
+                        },
+                        1
+                    ),
+                    (
+                        Output {
+                            id: 2,
+                            worker: true
+                        },
+                        16
+                    ),
+                ]
+            );
+            assert_eq!(records.dropped.load(Ordering::Relaxed), 3);
+            assert_eq!(codec_spawn_fail_count(kind), failures_before + 1.0);
+            let handle = rpc.codec_handle();
+            assert_eq!(handle.registry.heavy_codec_limiter.in_use(), 0);
+            assert!(handle.registry.slot(42).read().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_rejected_stream_submission_waits_without_retaining_pool() {
+        let _metrics_lock = CODEC_SPAWN_FAIL_METRICS_LOCK.lock();
+        for kind in [RpcTaskType::ServerDecode, RpcTaskType::ServerEncode] {
+            let failures_before = codec_spawn_fail_count(kind);
+            let (control, rpc) = pool(1, 2);
+            let handle = rpc.codec_handle();
+            let execution = &handle.registry.heavy_codec_limiter;
+            let (held, _) = execution.acquire().now_or_never().unwrap();
+            let records = Arc::new(Records::default());
+            control.0.lock().reject_next = true;
+            let mut output = Box::pin(handle.codec_stream(
+                Some(42),
+                kind,
+                stream::iter([Work::new(7, true, 8, &records)]),
+                TestCodec::new(),
+            ));
+
+            // Rejected work still waits for execution capacity with its backlog slot.
+            assert!(output.next().now_or_never().is_none());
+            assert_eq!(codec_spawn_fail_count(kind), failures_before + 1.0);
+            assert_eq!(execution.waiting(), 1);
+            assert!(records.executions.lock().is_empty());
+            let context = handle.registry.get(42);
+            assert_eq!(context.heavy_codec_backlog_limiter.in_use(), 1);
+            drop(context);
+            drop(rpc);
+            assert!(handle.inner.upgrade().is_none());
+
+            // Releasing capacity lets the same input complete on the polling task.
+            drop(held);
+            let outputs = drive(&control, output.collect::<Vec<_>>())
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                outputs,
+                vec![(
+                    Output {
+                        id: 7,
+                        worker: false
+                    },
+                    8
+                )]
+            );
+            assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
+            assert_eq!(codec_spawn_fail_count(kind), failures_before + 1.0);
+            assert_eq!(execution.waiting(), 0);
+            assert_eq!(execution.in_use(), 0);
+            assert!(handle.registry.slot(42).read().is_empty());
+        }
     }
 
     #[test]

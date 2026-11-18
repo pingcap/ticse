@@ -997,9 +997,12 @@ Key behaviors.
   monitors receive completion while sending. It drains responses on success
   and fails the RPC without waiting for pending responses on receive failure.
   Closing the result receiver lets polled workers exit their concurrency waits.
-  Synchronous codec work already started is not interrupted. A rejected task
-  reports the submission error once. An accepted task dropped before execution
-  reports cancellation. Executor shutdown may leave pending futures alive.
+  Synchronous codec work already started is not interrupted. A rejected stream
+  submission falls back to the polling task after releasing the pool handle.
+  It keeps its backlog slot until acquiring execution capacity, then returns
+  the result directly. Single-call dispatch returns submission errors.
+  Accepted work dropped before execution reports cancellation through the
+  collector. Executor shutdown may leave pending futures alive.
 
   Local batching uses a 128-response cap and a 1 MiB estimated-byte threshold;
   an individually oversized response is kept separate. Estimates count payload
