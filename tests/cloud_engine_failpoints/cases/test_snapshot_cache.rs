@@ -278,6 +278,7 @@ fn check_snapshot_cache_rejects_resolve(crossbeam: bool, race: SnapshotRace) {
         txn_chunk_manager: engine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled(engine.transition_limiter()),
         prepare_type: PrepareType::SstOnly,
+        prepare_on_caller: false,
         read_columnar: false,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
