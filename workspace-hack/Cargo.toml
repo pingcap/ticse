@@ -37,8 +37,8 @@ futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
-grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+grpcio = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
+grpcio-sys = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["openssl-vendored"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 indexmap-dff4ba8e3ae991db = { package = "indexmap", version = "1", default-features = false, features = ["std"] }
@@ -117,8 +117,8 @@ futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
-grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+grpcio = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
+grpcio-sys = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["openssl-vendored"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 heck = { version = "0.4", features = ["unicode"] }

@@ -195,6 +195,10 @@ path = "components/tikv_util/benches/yatp_fair_pool/mod.rs"
 test = true
 
 [patch.crates-io]
+# Keep grpcio 0.10.4 on C-core 1.44 with the memory reclaimer fix.
+grpcio = { git = "https://github.com/tikv/grpc-rs", branch = "cse" }
+grpcio-sys = { git = "https://github.com/tikv/grpc-rs", branch = "cse" }
+
 # TODO: remove this when new raft-rs is published.
 raft = { git = "https://github.com/tikv/raft-rs", branch = "master" }
 raft-proto = { git = "https://github.com/tikv/raft-rs", branch = "master" }
