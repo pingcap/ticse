@@ -791,24 +791,6 @@ enum FileGcCandidate {
     L0(u64),
 }
 
-fn apply_export_fence_to_pending_truncate(
-    pending_truncate: &mut Option<(u64, u64)>,
-    applied_index: u64,
-    export_fence: u64,
-    current_truncate_index: u64,
-) -> u64 {
-    let Some((_, pending_index)) = *pending_truncate else {
-        return current_truncate_index;
-    };
-    if pending_index > applied_index {
-        return current_truncate_index;
-    }
-    if pending_index <= export_fence {
-        *pending_truncate = None;
-    }
-    cmp::min(pending_index, export_fence)
-}
-
 impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn new(fsm: &'a mut PeerFsm, ctx: &'a mut RaftContext) -> PeerMsgHandler<'a> {
         PeerMsgHandler { fsm, ctx }
@@ -969,6 +951,23 @@ impl<'a> PeerMsgHandler<'a> {
                             .get_region_epoch()
                             .version
                 {
+                    let current_epoch_version = self
+                        .fsm
+                        .peer
+                        .get_preprocessed_region()
+                        .get_region_epoch()
+                        .version;
+                    warn!(
+                        "skipping raft log backup state proposal";
+                        "region_id" => self.region_id(),
+                        "peer_id" => self.fsm.peer_id(),
+                        "update_peer_id" => peer_id,
+                        "epoch_version" => current_epoch_version,
+                        "update_epoch_version" => update.epoch_version,
+                        "exported_index" => update.exported_index,
+                        "is_leader" => self.fsm.peer.is_leader(),
+                        "export_enabled" => self.fsm.peer.export_enabled(&self.ctx.global.backup_policy),
+                    );
                     return;
                 }
                 let mut builder = CustomBuilder::new();
@@ -3888,6 +3887,10 @@ impl<'a> PeerMsgHandler<'a> {
 
         let truncated_idx = self.peer.get_store().truncated_index();
         let export_fence = self.peer.export_fence(&self.ctx.global.backup_policy);
+        // TODO
+        // 当 backup 的 client 遇到 outage 的时候，阻塞 gc 可能会将问题放大。
+        //
+        // 应该想办法解决。
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
@@ -3944,14 +3947,6 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
-
-        // Check if we need to handle pending_truncate.
-        to_truncate_idx = apply_export_fence_to_pending_truncate(
-            &mut self.peer.pending_truncate,
-            applied_idx,
-            export_fence,
-            to_truncate_idx,
-        );
 
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
