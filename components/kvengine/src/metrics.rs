@@ -65,6 +65,19 @@ pub(crate) fn flush_engine_metrics(stats: &StoreUsageStats) {
     ENGINE_IA_SST_TABLES.set(stats.ia.num_tables as i64);
 }
 
+lazy_static! {
+    pub static ref RETIRED_FILE_MTIME_PENDING_RETRIES: IntGauge = register_int_gauge!(
+        "kv_engine_retired_file_mtime_pending_retries",
+        "Retired files awaiting mtime retry after the last refresh batch",
+    )
+    .unwrap();
+    pub static ref RETIRED_FILE_MTIME_ERRORS: IntCounter = register_int_counter!(
+        "kv_engine_retired_file_mtime_errors_total",
+        "Failed retired-file mtime refresh attempts",
+    )
+    .unwrap();
+}
+
 make_static_metric! {
     pub label_enum WriteFlowType {
         keys,

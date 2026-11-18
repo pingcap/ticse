@@ -35,6 +35,7 @@ mod test_trim_over_bound;
 mod test_txn_chunk_admission;
 
 mod test_local_file_gc;
+mod test_retired_file_gc;
 mod test_sst_io_error;
 
 mod test_in_memory_pessimistic_lock;

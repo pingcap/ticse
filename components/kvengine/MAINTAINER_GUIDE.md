@@ -1845,6 +1845,18 @@ Why:
 - Per-dir progress avoids letting writes on one mounted disk mask a hang on a
   different kvengine-mounted disk.
 
+Shard removal registers deduplicated file IDs/types under the same mutex as
+registry removal. An empty-to-nonempty set notifies the existing GC worker;
+draining the set rearms notifications. The worker releases the mutex before I/O
+and serializes refresh with deletion. Full GC collects live references before
+draining retirements and protects attempted files and pending retries that cycle.
+Failures remain in a worker-local set, with one timer backing off from 2 to 30
+seconds; new files refresh immediately. This keeps I/O off Raft workers without
+pinning Shards. Pending-retry and error metrics expose persistent failures.
+Readers must finish within the renewed local GC timeout; cooperative deadlines
+do not interrupt synchronous reads. Temporary writers and IA segment-cache
+ownership need separate protection. See [`refresh_retired_file_mtimes`](src/engine.rs).
+
 ### 24.3 File Caches
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST

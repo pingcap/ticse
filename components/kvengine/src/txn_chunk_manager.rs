@@ -524,7 +524,8 @@ impl TxnChunkManagerCore {
         }
     }
 
-    fn local_file_path(&self, txn_chunk_id: u64) -> Option<PathBuf> {
+    // Shared with shard retirement so local GC can refresh the file grace period.
+    pub(crate) fn local_file_path(&self, txn_chunk_id: u64) -> Option<PathBuf> {
         let local_dir = self.get_local_path(txn_chunk_id)?;
         Some(local_dir.join(format!("{:016x}.txn", txn_chunk_id)))
     }
