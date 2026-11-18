@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, convert::TryFrom, sync::Arc};
+use std::{collections::HashMap, convert::TryFrom, sync::Arc, time::Duration};
 
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
@@ -26,6 +26,7 @@ use kvengine::{
     },
 };
 use tikv_util::math::checked_sum;
+use tokio::time::{Instant, sleep};
 
 use crate::{
     common::{UploadMemoryReservation, get_param, make_response, reject_upload},
@@ -36,6 +37,7 @@ use crate::{
     worker_limiter::{Permit, WorkerLimiter},
 };
 pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
+const BODY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 // the initial API version. Use the same value as `TXN_FILE_FORMAT` value.
 const TXN_CHUNK_API_V1: u32 = 1;
@@ -411,7 +413,22 @@ where
     let expected = body.size_hint().exact();
     let mut buffer = Vec::new();
     fail::fail_point!("worker_txn_chunk_before_body_read");
-    while let Some(fragment) = body.data().await {
+    let idle = sleep(BODY_READ_IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    loop {
+        let fragment = tokio::select! {
+            biased;
+            // Empty fragments must not keep an otherwise idle upload alive.
+            _ = &mut idle => {
+                let reason = "body_read_timeout";
+                UPLOAD_REJECTIONS_COUNTER_VEC
+                    .with_label_values(&["txn_chunk", reason])
+                    .inc();
+                return Err(make_response(StatusCode::SERVICE_UNAVAILABLE, reason));
+            }
+            fragment = body.data() => fragment,
+        };
+        let Some(fragment) = fragment else { break };
         let fragment = fragment.map_err(|err| {
             reject_upload(
                 "txn_chunk",
@@ -432,6 +449,9 @@ where
         }
         reserve_receive_storage(&mut buffer, fragment.len(), memory).await?;
         buffer.extend_from_slice(&fragment);
+        if !fragment.is_empty() {
+            idle.as_mut().reset(Instant::now() + BODY_READ_IDLE_TIMEOUT);
+        }
         fail::fail_point!("worker_txn_chunk_after_body_fragment");
     }
     if expected.is_some_and(|len| buffer.len() as u64 != len) {
@@ -1066,6 +1086,60 @@ mod tests {
         assert_eq!(limiter.used(), receive_capacity as u64);
         drop(buffer);
         assert_quota_recovered(memory, &limiter);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_body_timeout_releases_quota_and_permit() {
+        use bytes::Bytes;
+        use tikv_util::sys::SysQuota;
+        use tokio::time::advance;
+
+        let timeout = super::BODY_READ_IDLE_TIMEOUT;
+        let factor = 2.5 / SysQuota::cpu_cores_quota();
+        let worker_limiter =
+            WorkerLimiter::new(factor, factor, 1.0, timeout, 8, WorkerType::TxnChunk);
+        let _other_permit = worker_limiter.acquire_permit(1).await.unwrap();
+        let limiter = MemoryLimiter::new(8, None);
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        let body = hyper::Body::wrap_stream(receiver.map(Ok::<_, std::io::Error>));
+        let receive = async {
+            let _permit = super::acquire_permit(&worker_limiter, 1).await.unwrap();
+            let mut memory = upload_memory(&limiter);
+            super::receive_body(body, &mut memory).await
+        };
+        tokio::pin!(receive);
+
+        sender.unbounded_send(Bytes::from_static(b"part")).unwrap();
+        assert!(futures::poll!(&mut receive).is_pending());
+        assert_eq!(limiter.used(), 4);
+        assert!(worker_limiter.acquire_permit(1).now_or_never().is_none());
+
+        // A non-empty fragment extends the deadline beyond the first idle window.
+        advance(timeout / 2).await;
+        sender.unbounded_send(Bytes::from_static(b"more")).unwrap();
+        assert!(futures::poll!(&mut receive).is_pending());
+        advance(timeout * 3 / 4).await;
+        sender.unbounded_send(Bytes::new()).unwrap();
+        assert!(futures::poll!(&mut receive).is_pending());
+        assert_eq!(limiter.used(), 8);
+
+        // Empty data does not count as progress, and the sender has not closed.
+        advance(timeout / 2).await;
+        let response = receive.as_mut().now_or_never().unwrap().unwrap_err();
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+            "body_read_timeout"
+        );
+        assert_eq!(limiter.used(), 0);
+        drop(limiter.acquire(limiter.capacity()).unwrap());
+        assert!(
+            worker_limiter
+                .acquire_permit(1)
+                .now_or_never()
+                .flatten()
+                .is_some()
+        );
     }
 
     #[tokio::test]

@@ -875,9 +875,11 @@ and store them in DFS for later commit.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
 
-Admission remains held through metadata lookup and upload, including after a
-client disconnect. Legacy GET follows the same admission and metadata flow
-without reading its body.
+The worker owns admission through metadata lookup and upload, even if the HTTP
+waiter disconnects. During reception, 60 seconds without non-empty body data
+ends the request with `503` (`body_read_timeout`) and releases the receive buffer,
+shared quota, and permit. The idle timeout does not apply to the DFS write.
+Legacy GET follows the same admission and metadata flow without reading its body.
 
 ### Why per-keyspace permits
 
