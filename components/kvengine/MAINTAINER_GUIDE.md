@@ -606,6 +606,10 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
+- Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
+  `value_len`; forwarding iterators must delegate all three to their child.
+  `value()` is reserved for callers that need the payload, since an encoded-row
+  implementation may reconstruct that payload on demand.
 
 Why:
 
