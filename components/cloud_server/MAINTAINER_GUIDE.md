@@ -991,12 +991,12 @@ Key behaviors.
   keyspace slot, which was released before execution. Request IDs and write flags
   stay with each body. Input EOF explicitly releases the producer's sender;
   output drains until all worker senders are dropped. The local response task
-  waits for receive completion before closing successfully; receive errors or a
-  missing completion explicitly fail the RPC with a non-OK status. Closing the
-  result receiver lets polled worker tasks exit their concurrency waits.
-  Synchronous codec work already started is not interrupted. Guard destruction
-  reports work dropped before execution as cancellation; executor shutdown alone
-  does not guarantee destruction of every pending future.
+  monitors receive completion while sending. It drains responses on success
+  and fails the RPC without waiting for pending responses on receive failure.
+  Closing the result receiver lets polled workers exit their concurrency waits.
+  Synchronous codec work already started is not interrupted. A rejected task
+  reports the submission error once. An accepted task dropped before execution
+  reports cancellation. Executor shutdown may leave pending futures alive.
 
   Local batching uses a 128-response cap and a 1 MiB estimated-byte threshold;
   an individually oversized response is kept separate. Estimates count payload

@@ -73,6 +73,7 @@ struct MockState {
     submissions: Vec<Submission>,
     stopped: bool,
     reject_next: bool,
+    drop_next_during_submit: bool,
 }
 
 // The backend intentionally is not Clone: cloning dispatch handles must only
@@ -108,6 +109,10 @@ impl RpcWorkerPool for MockPool {
         state.submissions.push(submission.clone());
         if state.stopped || std::mem::take(&mut state.reject_next) {
             return Err(RpcWorkerError::Internal("mock rejected task".into()));
+        }
+        if std::mem::take(&mut state.drop_next_during_submit) {
+            // A worker can discard accepted work before the submitter resumes.
+            return Ok(());
         }
         state.tasks.push_back(Task {
             submission,
@@ -1535,44 +1540,49 @@ fn test_dispatch_propagates_rejection_or_worker_cancellation_without_leaks() {
 
 #[test]
 fn test_stream_worker_cancellation_does_not_discard_later_results() {
-    let (control, rpc) = pool(1, 2);
-    let records = Arc::new(Records::default());
-    let mut output = Box::pin(rpc.codec_handle().codec_stream(
-        Some(42),
-        RpcTaskType::ServerDecode,
-        stream::iter([
-            Work::new(0, true, 8, &records),
-            Work::new(1, true, 8, &records),
-        ]),
-        TestCodec::new(),
-    ));
-    assert!(output.next().now_or_never().is_none());
-    let cancelled = control.0.lock().tasks.pop_front().unwrap();
-    drop(cancelled);
-    let results = drive(&control, output.collect::<Vec<_>>());
-    assert_eq!(results.len(), 2);
-    assert_eq!(
-        results
-            .iter()
-            .filter(|result| matches!(result, Err(RpcWorkerError::Cancelled(_))))
-            .count(),
-        1
-    );
-    let outputs = results
-        .into_iter()
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        outputs,
-        vec![(
-            Output {
-                id: 1,
-                worker: true
-            },
-            8
-        )]
-    );
-    assert_eq!(records.dropped.load(Ordering::Relaxed), 2);
+    for drop_during_submit in [false, true] {
+        let (control, rpc) = pool(1, 2);
+        control.0.lock().drop_next_during_submit = drop_during_submit;
+        let records = Arc::new(Records::default());
+        let mut output = Box::pin(rpc.codec_handle().codec_stream(
+            Some(42),
+            RpcTaskType::ServerDecode,
+            stream::iter([
+                Work::new(0, true, 8, &records),
+                Work::new(1, true, 8, &records),
+            ]),
+            TestCodec::new(),
+        ));
+        if !drop_during_submit {
+            assert!(output.next().now_or_never().is_none());
+            let cancelled = control.0.lock().tasks.pop_front().unwrap();
+            drop(cancelled);
+        }
+        let results = drive(&control, output.collect::<Vec<_>>());
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(RpcWorkerError::Cancelled(_))))
+                .count(),
+            1
+        );
+        let outputs = results
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outputs,
+            vec![(
+                Output {
+                    id: 1,
+                    worker: true
+                },
+                8
+            )]
+        );
+        assert_eq!(records.dropped.load(Ordering::Relaxed), 2);
+    }
 }
 
 #[test]
@@ -1858,7 +1868,7 @@ fn test_unpolled_dispatch_and_stream_release_inputs_without_submitting_work() {
 }
 
 #[test]
-fn test_stream_submission_failure_is_reported_and_later_inline_work_completes() {
+fn test_stream_submission_failure_is_reported_once_and_later_inline_work_completes() {
     let (control, rpc) = pool(1, 2);
     let records = Arc::new(Records::default());
     control.0.lock().reject_next = true;
@@ -1872,6 +1882,11 @@ fn test_stream_submission_failure_is_reported_and_later_inline_work_completes() 
         TestCodec::new(),
     );
     let results = drive(&control, output.collect::<Vec<_>>());
+    assert_eq!(
+        results.len(),
+        2,
+        "expected only one error and one inline result"
+    );
     assert!(results.iter().any(|result| matches!(result, Err(RpcWorkerError::Internal(message)) if message == "mock rejected task")));
     let outputs = results
         .into_iter()

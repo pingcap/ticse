@@ -715,8 +715,8 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
         },
     };
     let raw_client = grpcio::Client::new(channel);
-    // Both inline and offloaded decoding must fail the RPC rather than leave
-    // its response stream open after a protobuf error.
+    // Both inline and offloaded decoding must cancel the RPC after a protobuf
+    // error.
     for size in [4, 4096] {
         let before = heavy_codec_samples();
         let mut metadata = MetadataBuilder::with_capacity(1);
@@ -741,13 +741,11 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
         let error = block_on(receiver.next())
             .expect("invalid protobuf stream ended without an error")
             .expect_err("invalid protobuf must terminate the stream with an error");
-        if let grpcio::Error::RpcFailure(status) = error {
-            assert_ne!(
-                status.code(),
-                grpcio::RpcStatusCode::DEADLINE_EXCEEDED,
-                "invalid protobuf stream timed out instead of reporting the decode error"
-            );
-        }
+        assert!(
+            matches!(&error, grpcio::Error::RpcFailure(status) if status.code() == grpcio::RpcStatusCode::CANCELLED),
+            "invalid protobuf must cancel the RPC, got {:?}",
+            error
+        );
         let after = heavy_codec_samples();
         if size >= 1024 {
             assert!(

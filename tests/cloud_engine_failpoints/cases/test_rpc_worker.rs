@@ -249,15 +249,32 @@ fn test_heavy_codec_shares_execution_limit_across_directions_and_keyspaces() {
 }
 
 #[test]
-fn test_heavy_decode_failure_after_request_eof_cancels_rpc() {
+fn test_heavy_decode_failure_after_request_eof_cancels_rpc_with_pending_response() {
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
+        config.readpool.unified.min_thread_count = 4;
+        config.readpool.unified.max_thread_count = 4;
         config.readpool.unified.keyspace_fairness.enabled = true;
         // Keep receiving on CQ while the codec worker is paused.
         config.server.rpc_worker.tasks = RpcWorkerTasks::HEAVY_CODEC;
         config.server.rpc_worker.heavy_codec_threshold = ReadableSize::kb(1);
     });
-    let client = cluster.new_client();
+    let mut client = cluster.new_client();
+    let mut key = ApiV2::get_txn_keyspace_prefix(42);
+    key.extend_from_slice(b"pending-get");
+    let region = client.get_region_by_key(&key);
+    let mut context = client.new_rpc_ctx(region.id, &key).unwrap();
+    context.set_keyspace_id(42);
+    let mut command = BatchCommandsRequestRequest::default();
+    command.mut_get().set_context(context);
+    command.mut_get().set_key(key);
+    command.mut_get().set_version(client.get_ts().into_inner());
+    let mut request = BatchCommandsRequest::default();
+    request.mut_request_ids().push(1);
+    request.mut_requests().push(command);
+    let mut request_bytes = GrpcSlice::default();
+    grpcio::pb_ser(&request, &mut request_bytes).unwrap();
+
     let channel = client.get_client_channel(cluster.get_store_id(node_id));
     let method: GrpcMethod<GrpcSlice, BatchCommandsResponse> = GrpcMethod {
         ty: MethodType::Duplex,
@@ -275,12 +292,18 @@ fn test_heavy_decode_failure_after_request_eof_cancels_rpc() {
         },
     };
     let raw_client = grpcio::Client::new(channel);
+    let (get_started_tx, get_started_rx) = mpsc::channel();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (eof_tx, eof_rx) = mpsc::channel();
     let mut guard = FailpointGuard::new();
+    let get_gate = CodecGate::default();
+    let get_state = get_gate.0.clone();
     let gate = CodecGate::default();
     let state = gate.0.clone();
     guard = guard
+        .cfg_callback("before-storage-check-memory-locks", move || {
+            CodecGate::enter(&get_state, &get_started_tx, "get");
+        })
         .cfg_callback("rpc_worker_heavy_codec_before_decode", move || {
             CodecGate::enter(&state, &entered_tx, "decode");
         })
@@ -298,6 +321,12 @@ fn test_heavy_decode_failure_after_request_eof_cancels_rpc() {
         )
         .unwrap();
 
+    // The Get keeps its response sender alive until the test releases it.
+    block_on(sender.send((request_bytes, WriteFlags::default()))).unwrap();
+    get_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Get did not reach the storage failpoint");
+
     // Hold malformed-body decoding until the server observes the request EOF.
     block_on(sender.send((GrpcSlice::from(vec![0xff; 4096]), WriteFlags::default()))).unwrap();
     entered_rx
@@ -309,13 +338,17 @@ fn test_heavy_decode_failure_after_request_eof_cancels_rpc() {
         .expect("server did not observe request EOF while decoding was paused");
     gate.release_all();
 
-    // A decode failure after EOF must fail the RPC rather than close it with OK.
+    // Receive the decode error before unblocking the earlier Get.
     let error = block_on(receiver.next())
         .expect("malformed request ended with a successful EOF")
         .expect_err("malformed request unexpectedly produced a response");
     match error {
-        grpcio::Error::RpcFailure(status) => assert_eq!(status.code(), RpcStatusCode::CANCELLED),
+        grpcio::Error::RpcFailure(status) => {
+            assert_eq!(status.code(), RpcStatusCode::CANCELLED);
+            assert_eq!(status.message(), "failed to decode BatchCommands request");
+        }
         error => panic!("unexpected RPC error: {:?}", error),
     }
+    get_gate.release_all();
     drop(guard);
 }

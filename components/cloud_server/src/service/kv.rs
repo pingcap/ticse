@@ -670,21 +670,30 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         let responses =
             self.codec_batch_commands_send_stream(keyspace_id, response_retriever, sink_codec);
         let send_task = async move {
-            futures::pin_mut!(responses);
-            if let Err(e) = sink.send_all(&mut responses).await {
-                debug!("kv rpc failed";
-                    "request" => "batch_commands",
-                    "err" => ?e
-                );
-                return;
+            let recv_done = async {
+                match recv_done_rx.await {
+                    Ok(result) => result.map_err(batch_commands_recv_error_status),
+                    Err(_) => Err(RpcStatus::new(RpcStatusCode::CANCELLED)),
+                }
             }
-            // Input EOF may precede an offloaded decode error. Wait for the receive
-            // result before closing, and explicitly report receive failures.
-            if !matches!(recv_done_rx.await, Ok(Ok(()))) {
-                let _ = sink.fail(RpcStatus::new(RpcStatusCode::CANCELLED)).await;
-                return;
-            }
-            if let Err(e) = sink.close().await {
+            .map_err(future::Either::Left);
+            // An offloaded decode can fail after request EOF while earlier
+            // requests still hold response senders. Stop sending on receive
+            // failure, and drain the same response stream on normal EOF.
+            let completion = {
+                futures::pin_mut!(responses);
+                let send_all = sink.send_all(&mut responses).map_err(future::Either::Right);
+                future::try_join(recv_done, send_all).await
+            };
+            let result = match completion {
+                Ok(((), ())) => sink.close().await,
+                Err(future::Either::Left(status)) => {
+                    let _ = sink.fail(status).await;
+                    return;
+                }
+                Err(future::Either::Right(e)) => Err(e),
+            };
+            if let Err(e) = result {
                 debug!("kv rpc failed";
                     "request" => "batch_commands",
                     "err" => ?e
@@ -765,6 +774,18 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             task.await;
         });
         Ok(())
+    }
+}
+
+fn batch_commands_recv_error_status(error: GrpcError) -> RpcStatus {
+    match error {
+        GrpcError::RpcFailure(status) => status,
+        // Match grpcio's cancellation when decoding fails before request EOF.
+        GrpcError::Codec(_) => RpcStatus::with_message(
+            RpcStatusCode::CANCELLED,
+            "failed to decode BatchCommands request".to_owned(),
+        ),
+        _ => RpcStatus::new(RpcStatusCode::CANCELLED),
     }
 }
 
@@ -3385,6 +3406,17 @@ mod tests {
         MessageReader::new((&GrpcSlice::from(bytes)).into())
     }
 
+    #[test]
+    fn test_batch_commands_recv_status_preserves_worker_cancellation() {
+        let error = RpcWorkerError::Cancelled("codec task dropped".to_owned());
+        let status = batch_commands_recv_error_status(error.into());
+        assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
+        assert_eq!(
+            status.message(),
+            "RPC worker task cancelled: codec task dropped"
+        );
+    }
+
     fn codec_test_response(value_size: usize) -> BatchCommandsResponse {
         let mut response = BatchCommandsResponse::default();
         response.mut_request_ids().push(19);
@@ -3955,8 +3987,12 @@ mod tests {
             ctx.spawn(async move {
                 futures::pin_mut!(stream);
                 futures::pin_mut!(sink);
-                let _ = stream.next().await;
-                let _ = sink.close().await;
+                while let Some(request) = stream.next().await {
+                    request.expect("failed to receive forwarded BatchCommands request");
+                }
+                sink.close()
+                    .await
+                    .expect("failed to close BatchCommands response stream");
             });
         }
     }
@@ -4029,10 +4065,15 @@ mod tests {
             .add_str("tikv-forwarded-host", &target_addr)
             .unwrap();
         metadata.add_str(KEYSPACE_ID_METADATA_KEY, "42").unwrap();
-        let (mut sender, _receiver) = client
-            .batch_commands_opt(grpcio::CallOption::default().headers(metadata.build()))
+        let (mut sender, mut receiver) = client
+            .batch_commands_opt(
+                grpcio::CallOption::default()
+                    .headers(metadata.build())
+                    .timeout(Duration::from_secs(5)),
+            )
             .unwrap();
         block_on(sender.send((BatchCommandsRequest::default(), WriteFlags::default()))).unwrap();
+        block_on(sender.close()).unwrap();
 
         assert_eq!(
             keyspace_rx
@@ -4041,7 +4082,10 @@ mod tests {
             Some("42".to_owned())
         );
 
-        drop(sender);
+        assert!(
+            block_on(receiver.next()).is_none(),
+            "expected clean response EOF"
+        );
         proxy_server.shutdown();
         target_server.shutdown();
     }

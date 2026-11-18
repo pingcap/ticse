@@ -26,10 +26,11 @@ use std::{
 };
 
 use futures::{
+    channel::oneshot,
     future,
     stream::{self, Stream, StreamExt},
 };
-use futures_util::{FutureExt, future::Either};
+use futures_util::future::Either;
 use kvproto::kvrpcpb::CommandPri;
 use parking_lot::RwLock;
 use tikv_util::{
@@ -588,8 +589,9 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// execution.
     ///
     /// With a stream collector, offloads return `None` after submission;
-    /// workers send results through the collector. Guards dropped before
-    /// execution attempt a cancellation reply. Without a collector,
+    /// workers send results through the collector. Rejection returns the
+    /// submission error, while accepted work dropped before execution sends
+    /// cancellation through the collector. Without a collector,
     /// offloads await the worker result and return `Some`. Weak upgrade
     /// failure waits for shared execution capacity on the caller, then runs
     /// inline and returns `Some` directly.
@@ -689,14 +691,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             ctx.in_spawn_limiter.acquire().await
         };
         let permit = (ctx, permit);
-        let codec_type = guard.codec_type;
-        let inner = self.upgrade();
-        if inner.is_none() {
-            // Inline fallback returns its result directly to the caller.
-            guard.remove_collector();
-        }
-        let is_async = guard.is_async();
-        let f = async move {
+        let run_codec = move |guard: CodecGuard<I, O>| async move {
             guard
                 .codec(waited_permit_duration, move |input| {
                     // Shared execution capacity has been acquired. Release the
@@ -707,27 +702,46 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
                 .await
         };
 
-        let Some(inner) = inner else {
+        let Some(inner) = self.upgrade() else {
             // Wait for shared execution capacity on the caller. The callback
             // then releases backlog capacity before executing the codec.
-            return f.await;
+            guard.remove_collector();
+            return run_codec(guard).await;
         };
 
-        if is_async {
-            inner
-                .read_pool
-                .spawn(
-                    keyspace_id,
-                    codec_type,
-                    CommandPri::Low,
-                    task_id,
-                    // The guard delivers the result through the collector;
-                    // this worker future itself has no reply value.
-                    f.map(|_| ()),
-                )
-                .map(|_| None)
+        let codec_type = guard.codec_type;
+        if guard.is_async() {
+            let (guard_tx, guard_rx) = oneshot::channel();
+            // Transfer the guard only after the pool accepts the task.
+            let submitted = inner.read_pool.spawn(
+                keyspace_id,
+                codec_type,
+                CommandPri::Low,
+                task_id,
+                async move {
+                    if let Ok(guard) = guard_rx.await {
+                        let _ = run_codec(guard).await;
+                    }
+                },
+            );
+            if let Err(err) = submitted {
+                // Suppress the guard's drop-time cancellation reply. The
+                // caller receives the original submission error below.
+                guard.remove_collector();
+                return Err(err);
+            }
+            // If an accepted worker was already dropped, send returns the
+            // guard and dropping it reports cancellation to the collector.
+            let _ = guard_tx.send(guard);
+            Ok(None)
         } else {
-            let fut = inner.spawn_handle(keyspace_id, codec_type, CommandPri::Low, task_id, f);
+            let fut = inner.spawn_handle(
+                keyspace_id,
+                codec_type,
+                CommandPri::Low,
+                task_id,
+                run_codec(guard),
+            );
             // Release the strong pool reference before awaiting the worker result.
             // The caller may itself run on this pool, so retaining `inner` across
             // the wait could create a task/queue reference cycle.
