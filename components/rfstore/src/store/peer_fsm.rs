@@ -454,6 +454,7 @@ impl PeerFsm {
 
     #[inline]
     pub fn stop(&mut self) {
+        self.peer.cache_handoff = None;
         self.peer.clear_cold_state_for_removal();
         self.cold_leader_probe_task = None;
         self.stopped = true;
@@ -794,6 +795,12 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),
                 PeerMsg::ColdReadIndexTimeout => self.on_cold_read_index_timeout(),
+                PeerMsg::LeaderCacheTimeout(token) => {
+                    if let Some(msg) = self.fsm.peer.cache_timeout_reply(token) {
+                        self.on_transfer_leader_msg(&msg);
+                    }
+                }
+                PeerMsg::LeaderCachePulled(token) => self.fsm.peer.finish_cache_pull(token),
                 PeerMsg::ColdLeaderProbeTimeout => self.on_cold_leader_probe_timeout(),
                 PeerMsg::ApplyResult(res) => {
                     self.on_apply_result(res);
@@ -1384,12 +1391,16 @@ impl<'a> PeerMsgHandler<'a> {
                 Some(p) => p,
                 None => return,
             };
+            if !self.fsm.peer.accept_cache_reply(self.ctx, msg) {
+                return;
+            }
             match self
                 .fsm
                 .peer
                 .ready_to_transfer_leader(self.ctx, msg.get_index(), &from)
             {
                 Some(reason) => {
+                    self.fsm.peer.refresh_cache_ack(msg);
                     info!(
                         "reject to transfer leader";
                         "tag" => self.peer.tag(),
@@ -1401,6 +1412,9 @@ impl<'a> PeerMsgHandler<'a> {
                     );
                 }
                 None => {
+                    if self.fsm.peer.begin_cache_handoff(self.ctx, msg) {
+                        return;
+                    }
                     // Propose in-memory pessimistic locks before transferring leader.
                     // Returns true if locks were proposed and transfer should be delayed.
                     if self.propose_locks_before_transfer_leader(msg) {

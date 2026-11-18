@@ -10505,6 +10505,7 @@ dependencies = [
  "quick-xml 0.23.1",
  "raftstore",
  "rand 0.8.5",
+ "rcgen",
  "regex",
  "replication_worker",
  "reqwest",

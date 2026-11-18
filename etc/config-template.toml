@@ -528,6 +528,11 @@
 # watch-keyspace-config = false
 
 [kvengine]
+## Concurrent cache preparations per Store in each direction before a voluntary
+## leader handoff. Set to 1 through 64 on both Stores to enable. Requires a
+## restart and mutual TLS on the status port. The wait limit is 500 ms and
+## the response limit is 1 MiB. Zero disables transfer.
+# leader-transfer-cache-concurrency = 0
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true

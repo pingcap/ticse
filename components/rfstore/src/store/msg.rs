@@ -78,6 +78,8 @@ pub enum PeerMsg {
     ColdRegionTick(u64 /* sweep id */),
     ColdReadIndexTimeout,
     ColdLeaderProbeTimeout,
+    LeaderCacheTimeout(u128),
+    LeaderCachePulled(u128),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,6 +143,8 @@ impl PeerMsg {
             PeerMsg::ColdRegionTick(_) => 18,
             PeerMsg::ColdReadIndexTimeout => 19,
             PeerMsg::ColdLeaderProbeTimeout => 20,
+            PeerMsg::LeaderCacheTimeout(_) => 21,
+            PeerMsg::LeaderCachePulled(_) => 22,
         }
     }
 }

@@ -868,7 +868,11 @@ Proposal pre checks.
 
 Request policy in peer.
 - Admin requests choose propose or read behavior via `RequestInspector`.
-- Transfer leader requests are handled separately and do not apply logs.
+- A voluntary transfer can [prepare the target's cache](src/store/cache_transfer.rs)
+  between the initial pre-transfer ACK and the in-memory lock fence. The source
+  keeps serving throughout preparation. Its peer FSM checks the current target,
+  term, epoch and replication progress before handing off, including on timeout.
+  The target's applied lock-fence ACK takes the existing transfer path.
 - Conf change requests use special proposal paths.
 
 `pre_propose` flags.

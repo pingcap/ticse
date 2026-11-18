@@ -281,6 +281,11 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
+    /// Concurrent voluntary cache preparations per Store and direction.
+    /// Zero disables transfers. A response holds at most one MiB of payload.
+    #[online_config(skip)]
+    pub leader_transfer_cache_concurrency: usize,
+
     /// Support multiple disks. files will be distributed to different dirs by
     /// hash.
     #[online_config(skip)]
@@ -357,6 +362,7 @@ impl Default for Config {
             columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
+            leader_transfer_cache_concurrency: 0,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
             meta_pack: MetaPackConfig::default(),
@@ -404,6 +410,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.leader_transfer_cache_concurrency > 64 {
+            return Err("leader-transfer-cache-concurrency must be at most 64".into());
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {

@@ -79,6 +79,11 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref LEADER_CACHE_EVENTS: IntCounterVec = register_int_counter_vec!(
+        "rfstore_leader_cache_events_total",
+        "Events during voluntary leader cache preparation",
+        &["event"]
+    ).unwrap();
     pub static ref STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER: IntCounter = register_int_counter!(
         "rfstore_propose_switch_mem_table_counter",
         "Counter of rfstore propose switch mem table",

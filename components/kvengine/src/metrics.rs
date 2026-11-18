@@ -156,6 +156,22 @@ make_auto_flush_static_metric! {
 }
 
 lazy_static! {
+    pub static ref LEADER_CACHE_PUBLISHED_SIZE: HistogramVec = register_histogram_vec!(
+        "kv_engine_leader_cache_published_bytes",
+        "Size of entries published during voluntary leader preparation",
+        &["kind"],
+        exponential_buckets(128.0, 4.0, 8).unwrap()
+    )
+    .unwrap();
+    pub static ref LEADER_CACHE_BATCH_TABLES: Histogram = register_histogram!(
+        "kv_engine_leader_cache_tables_per_response",
+        "SST groups examined per leader cache response",
+        vec![1.0, 2.0, 4.0, 8.0]
+    )
+    .unwrap();
+}
+
+lazy_static! {
     pub static ref ENGINE_APPLY_CHANGE_SET_VEC: IntCounterVec = register_int_counter_vec!(
         "kvengine_apply_change_set_total",
         "Total number of kvengine apply change set.",

@@ -184,3 +184,134 @@ fn test_server_pd_transfer_leader_multi_target() {
     assert!(!resp.get_header().has_error(), "{:?}", resp);
     assert_eq!(resp.get_responses()[0].get_get().get_value(), b"v1");
 }
+
+#[test]
+fn test_leader_cache_transfer_serves_first_reads_from_received_blocks() {
+    use api_version::ApiV2;
+    use kvproto::kvrpcpb::GetRequest;
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
+    use test_cloud_server::{
+        MajorCompactionTarget, ServerClusterBuilder, alloc_node_id_vec, must_wait,
+    };
+    use test_pd_client::PdWrapper;
+    use tikv_util::config::ReadableSize;
+
+    fn key(i: usize) -> Vec<u8> {
+        let mut key = ApiV2::get_keyspace_prefix_by_id(42);
+        key.extend_from_slice(format!("cache-{i:04}").as_bytes());
+        key
+    }
+
+    // Keep the compressed fixture large enough to produce several L1+ SSTs.
+    fn value(i: usize) -> Vec<u8> {
+        let mut bytes = vec![0; 256];
+        StdRng::seed_from_u64(i as u64).fill_bytes(&mut bytes);
+        bytes
+    }
+
+    let (_certs, tls) = test_cloud_server::util::loopback_tls_config();
+    let pd = PdWrapper::new_test(0, &tls, None);
+    let cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.security.ca_path = tls.ca_path.clone();
+        cfg.security.cert_path = tls.cert_path.clone();
+        cfg.security.key_path = tls.key_path.clone();
+        cfg.kvengine.leader_transfer_cache_concurrency = 1;
+        cfg.kvengine.value_cache_capacity = 0.into();
+        cfg.rocksdb.writecf.block_size = ReadableSize(1024);
+        cfg.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
+    })
+    .pd(pd)
+    .build_ext();
+    let mut client = cluster.new_client();
+    client.split_keyspace(42);
+    client.put_kv(0..64, key, value);
+    cluster.wait_region_replicated(&key(0), 3);
+    let region = client.get_region_id(&key(0));
+    cluster.flush_memtable(region).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region, Duration::from_secs(30)));
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(region),
+        true,
+        Duration::from_secs(30),
+    );
+    let source = cluster.leader_of_region(region).unwrap();
+    let peers = cluster
+        .get_pd_client()
+        .get_region(&tikv_util::codec::bytes::encode_bytes(&key(0)))
+        .unwrap()
+        .peers;
+    let targets: Vec<_> = peers
+        .iter()
+        .filter(|p| p.id != source.id)
+        .cloned()
+        .collect();
+    let engine = |store| cluster.get_kvengine(cluster.get_server_node_id(store).unwrap());
+    for peer in &peers {
+        let kv = engine(peer.store_id);
+        assert!(kv.cache_transfer.enabled());
+        must_wait(
+            || kv.get_shard_stat(region).is_major_compacted(),
+            30,
+            || "waiting for replicated SSTs".to_owned(),
+        );
+    }
+
+    // Warm only the current leader, then measure each successor's first Get for
+    // every key.
+    let read = |store| {
+        let mut client = cluster.new_client();
+        let kv = client.get_kv_client(store);
+        let mut misses = 0;
+        for i in 0..64 {
+            let mut req = GetRequest::default();
+            let ctx = client.new_rpc_ctx(region, &key(i)).unwrap();
+            assert_eq!(ctx.get_peer().store_id, store);
+            req.set_context(ctx);
+            req.set_key(key(i));
+            req.set_version(u64::MAX);
+            let resp = kv.kv_get(&req).unwrap();
+            assert!(!resp.has_region_error(), "{:?}", resp.get_region_error());
+            assert_eq!(resp.get_value(), value(i));
+            let details = resp.get_exec_details_v2().get_ru_v2();
+            assert_eq!(details.get_storage_processed_keys_get(), 1);
+            misses += details.get_kv_engine_cache_miss();
+        }
+        misses
+    };
+    read(source.store_id);
+    let published = || {
+        ["filter", "index", "data"].map(|kind| {
+            let metric = kvengine::metrics::LEADER_CACHE_PUBLISHED_SIZE.with_label_values(&[kind]);
+            (metric.get_sample_count(), metric.get_sample_sum() as u64)
+        })
+    };
+    let batch = &*kvengine::metrics::LEADER_CACHE_BATCH_TABLES;
+    let before = published();
+    let (prior_calls, prior_groups) = (batch.get_sample_count(), batch.get_sample_sum() as u64);
+    cluster.transfer_leader(region, targets[0].clone());
+    let after = published();
+    let delta =
+        std::array::from_fn::<_, 3, _>(|i| (after[i].0 - before[i].0, after[i].1 - before[i].1));
+    assert!(delta.iter().all(|&(items, bytes)| items > 0 && bytes > 0));
+    let calls = batch.get_sample_count() - prior_calls;
+    let groups = batch.get_sample_sum() as u64 - prior_groups;
+    assert!(
+        groups > calls,
+        "expected multi-SST batches, got {} groups in {} responses",
+        groups,
+        calls
+    );
+    let warm_misses = read(targets[0].store_id);
+    assert_eq!(warm_misses, 0);
+
+    // Exhaust receiver admission on the third Store. The same handoff completes
+    // cold.
+    let cold = engine(targets[1].store_id);
+    let _busy = cold.cache_transfer.try_receive().unwrap();
+    cluster.transfer_leader(region, targets[1].clone());
+    let cold_misses = read(targets[1].store_id);
+    assert!(cold_misses > 0);
+    println!(
+        "leader cache: filter/index/data (entries, bytes)={delta:?}, {groups} SST groups in {calls} responses, warm_misses={warm_misses}, cold_misses={cold_misses}"
+    );
+}

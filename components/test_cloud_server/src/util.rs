@@ -58,6 +58,43 @@ pub(crate) fn unused_local_port() -> u16 {
         .port()
 }
 
+/// Issue a client/server identity for an isolated loopback cluster. Keep its
+/// temporary directory alive for certificate reloads throughout the test.
+pub fn loopback_tls_config() -> (tempfile::TempDir, SecurityConfig) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    };
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(DnType::CommonName, "CSE test CA");
+    let ca = ca.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    leaf.distinguished_name
+        .push(DnType::CommonName, "tikv-test");
+    leaf.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ClientAuth,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    ];
+    let cert = leaf.signed_by(&key, &ca, &ca_key).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, pem: String| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, pem).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let config = SecurityConfig {
+        ca_path: write("ca.pem", ca.pem()),
+        cert_path: write("cert.pem", cert.pem()),
+        key_path: write("key.pem", key.serialize_pem()),
+        ..Default::default()
+    };
+    (dir, config)
+}
+
 /// A cheaply cloneable version of `kvrpcpb::Mutation`.
 #[derive(Default, Clone)]
 pub struct Mutation {

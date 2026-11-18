@@ -503,6 +503,7 @@ impl DiskFullPeers {
 }
 
 pub(crate) struct Peer {
+    pub(super) cache_handoff: Option<Box<super::cache_transfer::Handoff>>,
     /// The ID of the Region which this Peer belongs to.
     pub(crate) region_id: u64,
     pub(crate) keyspace_id: u32,
@@ -792,6 +793,7 @@ impl Peer {
             last_bucket_update_meta_sequence: 0,
             buckets: None,
             bucket_version: 0,
+            cache_handoff: None,
             pending_merge_state: None,
             want_rollback_merge_peers: Default::default(),
             prepare_merge_fence: 0,
@@ -906,6 +908,7 @@ impl Peer {
             return false;
         }
         self.set_encryption_paused_index(None);
+        self.cache_handoff = None;
         self.pending_remove = true;
         true
     }
@@ -989,8 +992,11 @@ impl Peer {
         region: metapb::Region,
         reason: RegionChangeReason,
     ) {
-        if self.is_leader() && self.region().get_region_epoch() != region.get_region_epoch() {
-            self.mark_region_meta_heartbeat_pending();
+        if self.region().get_region_epoch() != region.get_region_epoch() {
+            self.cache_handoff = None;
+            if self.is_leader() {
+                self.mark_region_meta_heartbeat_pending();
+            }
         }
         if self.region().get_region_epoch().get_version() < region.get_region_epoch().get_version()
         {
@@ -1995,6 +2001,7 @@ impl Peer {
                 self.clear_in_memory_pessimistic_locks();
             }
             self.last_ready_role = ss.raft_state;
+            self.cache_handoff = None;
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
@@ -4365,7 +4372,10 @@ impl Peer {
         self.raft_group.raft.msgs.push(msg);
     }
 
-    fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
+    fn pre_transfer_leader(&mut self, ctx: &RaftContext, peer: &metapb::Peer) -> bool {
+        let Some(context) = self.cache_probe(ctx, peer.get_id()) else {
+            return true;
+        };
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             let pending_conf_index = self.raft_group.raft.pending_conf_index;
@@ -4386,6 +4396,7 @@ impl Peer {
         self.raft_group.ping();
         let mut msg = eraftpb::Message::new();
         msg.set_to(peer.get_id());
+        msg.set_context(context);
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_from(self.peer_id());
         // log term here represents the term of last log. For leader, the term of last
@@ -5021,7 +5032,7 @@ impl Peer {
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
     pub(crate) fn execute_transfer_leader(
         &mut self,
-        _ctx: &mut RaftContext,
+        ctx: &mut RaftContext,
         msg: &eraftpb::Message,
     ) {
         let pending_snapshot =
@@ -5037,7 +5048,11 @@ impl Peer {
             return;
         }
 
+        let Some(context) = self.on_cache_invitation(ctx, msg) else {
+            return;
+        };
         let mut msg = eraftpb::Message::new();
+        msg.set_context(context);
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
@@ -5073,7 +5088,7 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(peer);
+        let transferred = self.pre_transfer_leader(ctx, peer);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as

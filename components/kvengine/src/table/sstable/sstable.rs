@@ -13,7 +13,7 @@ use std::{
 
 use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, EncryptionState};
 use kvenginepb::TableCreate;
 use schema::schema::StorageClass;
@@ -333,7 +333,7 @@ pub struct SsTableCore {
     /// tables whose builder did not record it.
     pub blob_eligible_inline_size: Option<u64>,
     encryption_state: EncryptionState,
-    encryption_ver: u32,
+    encryption_ver: Option<u32>,
     pub snap_version: SnapVersion,
     // Legacy table has key with keyspace_id prefix,
     // We need to prepend it to perform bloom filter get.
@@ -392,7 +392,7 @@ impl SsTableCore {
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut blob_eligible_inline_size = None;
-        let mut encryption_ver = 0;
+        let mut encryption_ver = None;
         let mut snap_version = SnapVersion::default();
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice)?;
@@ -418,7 +418,7 @@ impl SsTableCore {
             } else if key == PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE {
                 blob_eligible_inline_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ENCRYPTION_VER {
-                encryption_ver = parse_u32_property(val)?;
+                encryption_ver = Some(parse_u32_property(val)?);
             } else if key == PROP_KEY_SNAP_VERSION {
                 snap_version = parse_u64_property(val)?.into();
             }
@@ -541,11 +541,43 @@ impl SsTableCore {
         self.footer
     }
 
-    fn index_cache_key(&self) -> BlockCacheKey {
+    pub(crate) fn index_cache_key(&self) -> BlockCacheKey {
         // Index sections do not have BlockAddress entries. Use the physical
         // file id plus the absolute index-section offset so normal SSTs, L0
         // per-CF SST segments, and current/old indexes never collide.
         BlockCacheKey::new(self.id(), self.index_offset())
+    }
+
+    /// Resolve a current block without reading storage or resolving a key.
+    pub(crate) fn transfer_block_key(&self, index: &Index, pos: usize) -> Option<BlockCacheKey> {
+        let ready = match &self.encryption_state {
+            EncryptionState::Disabled => self.encryption_ver.is_none(),
+            EncryptionState::Ready(key) => self.encryption_ver == Some(key.encryption_header()),
+            _ => false,
+        };
+        if !ready || self.start_off != 0 || pos >= index.num_blocks() {
+            return None;
+        }
+        let addr = index.get_block_addr(pos);
+        Some(BlockCacheKey::new(addr.origin_fid, addr.origin_off))
+    }
+
+    /// Validate every current block extent before publishing a received index.
+    pub(crate) fn decode_transfer_index(&self, data: Bytes) -> Result<Arc<Index>> {
+        validate_checksum(self.id(), &data, &self.footer)?;
+        let index = Index::new(data)?;
+        let mut end = self.footer.data_len() as u32;
+        if self.start_off != 0 || index.num_blocks() == 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        for pos in (0..index.num_blocks()).rev() {
+            let offset = index.get_block_addr(pos).curr_off;
+            if end.checked_sub(offset).is_none_or(|len| len < 4) {
+                return Err(table::Error::InvalidFileSize);
+            }
+            end = offset;
+        }
+        Ok(Arc::new(index))
     }
 
     fn old_index_cache_key(&self) -> BlockCacheKey {
@@ -766,7 +798,7 @@ impl SsTableCore {
             return Ok(None);
         }
         self.encryption_state
-            .switch_if_header_mismatch(self.encryption_ver)
+            .switch_if_header_mismatch(self.encryption_ver())
             .map(Some)
             .map_err(|_| {
                 table::Error::EncryptionKeyUnavailable(
@@ -814,7 +846,7 @@ impl SsTableCore {
             .expect("load filter")
     }
 
-    fn filter_cache_key(&self) -> BlockCacheKey {
+    pub(crate) fn filter_cache_key(&self) -> BlockCacheKey {
         // The filter section does not have a BlockAddress in the SST index.
         // The physical file id plus absolute filter-section offset is stable
         // for both normal SSTs and L0 files that concatenate per-CF SSTs.
@@ -922,7 +954,7 @@ impl SsTableCore {
     }
 
     pub fn encryption_ver(&self) -> u32 {
-        self.encryption_ver
+        self.encryption_ver.unwrap_or(0)
     }
 
     pub fn get_max_lock_ts(&self) -> u64 {
@@ -1048,6 +1080,29 @@ impl Index {
         Ok(())
     }
 
+    /// Reconstruct the immutable wire index only when a peer requests it.
+    pub(crate) fn append_transfer_bytes(&self, buf: &mut Vec<u8>, checksum: ChecksumType) {
+        let begin = buf.len();
+        buf.put_u32_le(0);
+        buf.put_u32_le(INDEX_FORMAT_V1);
+        buf.put_u32_le(self.num_blocks() as u32);
+        buf.extend_from_slice(&self.block_key_offs);
+        buf.extend_from_slice(&self.block_addrs);
+        buf.put_u16_le(self.common_prefix.len() as u16);
+        buf.extend_from_slice(&self.common_prefix);
+        buf.put_u32_le(self.block_keys.len() as u32);
+        buf.extend_from_slice(&self.block_keys);
+        let crc = checksum.checksum(&buf[begin + 4..]);
+        buf[begin..begin + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    pub(crate) fn matches_block_key(&self, pos: usize, prefix: &[u8], suffix: &[u8]) -> bool {
+        self.common_prefix
+            .iter()
+            .chain(self.block_diff_key(pos))
+            .eq(prefix.iter().chain(suffix))
+    }
+
     fn get_common_prefix(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(self.common_prefix.chunk())
     }
@@ -1154,8 +1209,8 @@ impl Index {
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 pub struct BlockCacheKey {
-    origin_id: u64,
-    origin_off: u32,
+    pub(crate) origin_id: u64,
+    pub(crate) origin_off: u32,
 }
 
 impl BlockCacheKey {
@@ -1189,14 +1244,14 @@ pub enum BlockCacheType {
 }
 
 #[derive(Clone)]
-enum CacheItem {
+pub(crate) enum CacheItem {
     Block(Bytes),
     Filter(Arc<BinaryFuse8>),
     Index(Arc<Index>),
 }
 
 impl CacheItem {
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         match self {
             CacheItem::Block(bytes) => bytes.len(),
             CacheItem::Filter(filter) => {
@@ -1265,6 +1320,33 @@ impl BlockCache {
                 Self::Quick(QuickBlockCache(Arc::new(cache)))
             }
             BlockCacheType::None => Self::None,
+        }
+    }
+
+    /// Peek without recording a foreground access or waiting on a busy shard.
+    pub(crate) fn peek_for_transfer(&self, key: &BlockCacheKey) -> Option<CacheItem> {
+        match self {
+            Self::Quick(cache) => cache.0.try_peek(key).ok().flatten(),
+            Self::None => None,
+        }
+    }
+
+    pub(crate) fn missing_for_transfer(&self, key: &BlockCacheKey) -> bool {
+        matches!(self, Self::Quick(cache) if matches!(cache.0.try_contains_key(key), Ok(false)))
+    }
+
+    /// A concurrent foreground initializer or a resident entry takes priority.
+    pub(crate) fn publish_transfer(&self, key: BlockCacheKey, item: CacheItem) -> bool {
+        let Self::Quick(cache) = self else {
+            return false;
+        };
+        match cache
+            .0
+            .entry(&key, Some(std::time::Duration::ZERO), |_, _| {
+                quick_cache::sync::EntryAction::Retain(())
+            }) {
+            quick_cache::sync::EntryResult::Vacant(entry) => entry.insert(item).is_ok(),
+            _ => false,
         }
     }
 

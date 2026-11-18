@@ -45,7 +45,7 @@ use pd_client::{
     Result,
 };
 use raft::eraftpb::ConfChangeType;
-use security::GetSecurityManager;
+use security::{GetSecurityManager, SecurityManager};
 use tikv_util::{
     Either, HandyRwLock,
     config::ReadableDuration,
@@ -1235,6 +1235,7 @@ struct KeyspaceGroupTso {
 }
 
 pub struct TestPdClient {
+    pub(crate) security_mgr: Arc<SecurityManager>,
     cluster_id: u64,
     cluster: Arc<RwLock<PdCluster>>,
     timer: Handle,
@@ -1271,6 +1272,7 @@ impl TestPdClient {
         // For easy testing, most cases don't test upgrading.
         feature_gate.set_version("999.0.0").unwrap();
         TestPdClient {
+            security_mgr: Default::default(),
             cluster_id,
             cluster: Arc::new(RwLock::new(PdCluster::new(cluster_id))),
             timer: GLOBAL_TIMER_HANDLE.clone(),
@@ -1983,7 +1985,11 @@ impl TestPdClient {
     }
 }
 
-impl GetSecurityManager for TestPdClient {}
+impl GetSecurityManager for TestPdClient {
+    fn get_security_mgr(&self) -> Arc<SecurityManager> {
+        self.security_mgr.clone()
+    }
+}
 
 impl PdClient for TestPdClient {
     fn load_global_config_by_path(
