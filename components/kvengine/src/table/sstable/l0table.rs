@@ -323,11 +323,6 @@ impl L0TableCore {
         self.file.id()
     }
 
-    /// Whether this L0 can be read without asynchronous IO.
-    pub fn is_sync(&self) -> bool {
-        self.file.is_sync()
-    }
-
     pub fn get_cf(&self, cf: usize) -> &Option<sstable::SsTable> {
         &self.cfs[cf]
     }

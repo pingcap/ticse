@@ -803,10 +803,7 @@ impl Drop for ReplayStats {
 #[cfg(test)]
 mod tests {
     use api_version::ApiV2;
-    use kvengine::{
-        dfs::InMemFs,
-        test_engine::{self, SnapshotTestData},
-    };
+    use kvengine::{dfs::InMemFs, test_engine};
     use tikv_util::codec::bytes::encode_bytes;
 
     use super::*;
@@ -845,9 +842,34 @@ mod tests {
         let shard_id = region.id;
         replay_with_uncached_chunk(&engines, region, history, chunk_id);
 
-        let mut expected = SnapshotTestData::default();
-        expected.put(&key, commit_ts, value);
-        expected.verify(&engines.kv, &[shard_id]);
+        let snap = engines
+            .kv
+            .get_shard(shard_id)
+            .unwrap()
+            .try_new_snap_access()
+            .unwrap();
+        engines.kv.get_dfs().get_runtime().block_on(async {
+            for ts in [commit_ts - 1, commit_ts, u64::MAX] {
+                let mut iter = snap
+                    .new_iterator_async(kvengine::WRITE_CF, false, false, Some(ts), false)
+                    .await;
+                iter.rewind_async().await.unwrap();
+                if ts >= commit_ts {
+                    assert!(iter.valid());
+                    assert_eq!(iter.key(), key.as_slice());
+                    assert_eq!(iter.val().unwrap(), value);
+                    assert_eq!(iter.version(), commit_ts);
+                    iter.next_async().await.unwrap();
+                }
+                assert!(!iter.valid(), "unexpected committed row at timestamp {ts}");
+            }
+
+            let mut locks = snap
+                .new_iterator_async(kvengine::LOCK_CF, false, false, Some(u64::MAX), false)
+                .await;
+            locks.rewind_async().await.unwrap();
+            assert!(!locks.valid());
+        });
     }
 
     fn replay_with_uncached_chunk(

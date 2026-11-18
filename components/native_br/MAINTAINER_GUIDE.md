@@ -1426,8 +1426,7 @@ keep unit cases and their fixtures in the same source file, inside `mod tests`.
 The [restore cases](src/raft_log_backup/restore.rs) supply scenario values and
 resources. The DSL accepts topology and the existing `RestoreContext`; its
 dependencies follow production layering. Replay uses rfstore's [history DSL](../rfstore/src/store/raft_log_backup/testing/history.rs)
-through `testexport`. Verify durable output with the independent
-[`SnapshotTestData::verify_snapshots`](../kvengine/src/test_engine.rs) oracle.
+through `testexport`.
 Use complete archive objects and observed reads to test selection; missing or
 corrupt payloads need a concrete producer/consumer failure scenario.
 

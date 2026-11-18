@@ -197,22 +197,20 @@ impl Engine {
             }
             flush.set_properties(filtered_props);
         }
-        let opts = &self.opts.table_builder_options;
-        let tables = self.build_l0_tables(m, &task, opts).await?;
-        if tables.is_empty() {
+        let results = self.build_l0_tables(m, &task).await?;
+        if results.is_empty() {
             return Ok(cs);
         }
-        let num_l0s = tables.len();
+        let num_l0s = results.len();
         let (tx, mut rx) = unbounded_channel();
-        for (l0_create, data) in tables {
+        for (l0_create, data) in results {
             self.persist_table(l0_create, data, tx.clone(), task.id_ver);
         }
         let mut errs = vec![];
-        // Drain every upload even on failure so retries cannot race pending writes.
         for _ in 0..num_l0s {
             match rx.recv().await.unwrap() {
                 Ok(l0_create) => {
-                    if opts.flush_split_l0 {
+                    if self.opts.table_builder_options.flush_split_l0 {
                         flush.mut_l0_creates().push(l0_create);
                     } else {
                         flush.set_l0_create(l0_create);
@@ -428,9 +426,7 @@ impl Engine {
         let (tx, mut rx) = unbounded_channel();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
-            let results = self
-                .build_l0_tables(m, &task, &self.opts.table_builder_options)
-                .await?;
+            let results = self.build_l0_tables(m, &task).await?;
             for (l0_create, data) in results {
                 self.persist_table(l0_create, data, tx.clone(), task.id_ver);
                 send_cnt += 1;
@@ -463,11 +459,11 @@ impl Engine {
         &self,
         m: &CfTable,
         task: &FlushTask,
-        opts: &sstable::TableBuilderOptions,
     ) -> Result<Vec<(L0Create, Bytes)>> {
         let encryption_key = task.encryption_key_for_builder()?;
         let start = task.inner_start();
         let end = task.inner_end();
+        let opts = &self.opts.table_builder_options;
         let split_l0_size = opts.max_table_size as u64 * 3 / 2; // use fixed ratio for split l0 size.
         let write_cf_size = m.get_cf(WRITE_CF).size() as u64;
         let (fid_count, l0_builder_start_cf) =
@@ -526,7 +522,7 @@ impl Engine {
         }
         let mut l0_builder = sstable::L0Builder::new(
             l0_fid,
-            opts.block_size,
+            self.opts.table_builder_options.block_size,
             m.get_snap_version(),
             checksum_type,
             encryption_key,
