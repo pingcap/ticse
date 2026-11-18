@@ -72,6 +72,31 @@ class DashboardContractsTest(unittest.TestCase):
                 ]
                 self.assertEqual(len(ids), len(set(ids)))
 
+    def test_raft_io_fairness_panel_ids_resolve_to_expected_titles(self):
+        expected_titles = {
+            2000: "Raft IO Keyspace Fairness",
+            2001: "Fairness Mode",
+            2002: "Queued Work",
+            2003: "Active Keyspaces",
+            2004: "Keyspace Charged Throughput",
+            2005: "Keyspace Pending Units",
+            2006: "Keyspace IO Queue Wait",
+            2007: "Keyspace Shared Persist Duration",
+            2008: "Barrier Blocked Entry Ratio",
+            2009: "Barrier Wait Duration",
+            2010: "Barrier Selections by Reason",
+            2011: "MVCC Bytes Carried by Barriers",
+            2012: "Persistence Unit Size",
+            2013: "Persist Batch Size",
+        }
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path.name):
+                row = find_row(load_dashboard(path), expected_titles[2000])
+                self.assertCountEqual(
+                    [(item["id"], item["title"]) for item in (row, *row["panels"])],
+                    expected_titles.items(),
+                )
+
     def test_raft_io_fairness_keeps_store_and_tenant_populations_separate(self):
         tenant_panels = (
             "Keyspace Charged Throughput",
