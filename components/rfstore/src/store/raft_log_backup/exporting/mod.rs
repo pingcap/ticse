@@ -12,3 +12,5 @@ pub use requests::{
 };
 pub(crate) use state::RegenerateSnapshotGauge;
 pub use state::{RaftLogBackupRegionState, is_export_enabled, new_initial_snapshot};
+
+type FileDependencyKey = (u32, u64);

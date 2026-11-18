@@ -14,6 +14,7 @@ use kvengine::{
 };
 use kvproto::metapb::Region;
 use pd_client::PdClient;
+use protobuf::RepeatedField;
 use raft_proto::eraftpb::Entry;
 use rfenginepb::{
     FileDependency, InitialSnapshot, RaftLogSegmentMeta, RaftLogSegmentRef, SnapshotPosition,
@@ -23,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     super::format::{SegmentMeta, SegmentWriter},
-    FlushResults, RaftLogBackupRegionState, new_initial_snapshot,
+    FileDependencyKey, FlushResults, RaftLogBackupRegionState, new_initial_snapshot,
 };
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
@@ -66,89 +67,92 @@ struct EncodedSegment {
     metadata: RaftLogSegmentRef,
 }
 
-fn dependency(file_type: FileType, file_id: u64) -> (u32, u64) {
-    (file_type as u32, file_id)
+/// Tracks the highest Raft index referencing each file in a Region's export.
+struct FileDependencies {
+    last_use_indexes: BTreeMap<FileDependencyKey, u64>,
 }
 
-fn dependencies_from_ingest_files(
-    ingest_files: &kvenginepb::IngestFiles,
-) -> impl Iterator<Item = (u32, u64)> + '_ {
-    ingest_files
-        .get_l0_creates()
-        .iter()
-        .map(|file| dependency(FileType::Sst, file.id))
-        .chain(
-            ingest_files
-                .get_table_creates()
-                .iter()
-                .map(|file| dependency(FileType::Sst, file.id)),
-        )
-        .chain(
-            ingest_files
-                .get_blob_creates()
-                .iter()
-                .map(|file| dependency(FileType::Blob, file.id)),
-        )
-}
-
-fn to_dependencies(
-    dependencies: impl IntoIterator<Item = ((u32, u64), u64)>,
-) -> Vec<FileDependency> {
-    dependencies
-        .into_iter()
-        .map(|((file_type, file_id), index)| {
-            let mut dependency = FileDependency::new();
-            dependency.file_type = file_type;
-            dependency.file_id = file_id;
-            dependency.index = index;
-            dependency
-        })
-        .collect()
-}
-
-// Replay opens the original flush SSTs, ingest SST/blob objects, and txn
-// chunks. Compaction outputs are omitted because replay keeps the uncompacted
-// inputs.
-// Corrupt custom payloads can fail Protobuf decoding even when the enclosing
-// Raft command decodes successfully.
-fn record_dependencies(entry: &Entry, dependencies: &mut BTreeMap<(u32, u64), u64>) -> Result<()> {
-    // File references are PRE_PROCESS commands, which rfstore proposes and
-    // preprocesses as plaintext. Ordinary encrypted entries need no parsing.
-    let Some(command) = get_preprocess_cmd(entry) else {
-        return Ok(());
-    };
-    let Some(custom) = rlog::get_custom_log(&command) else {
-        return Ok(());
-    };
-    let mut record = |file| {
-        let index = dependencies.entry(file).or_default();
-        *index = (*index).max(entry.index);
-    };
-    if custom.is_txn_file_ref() {
-        for id in custom.get_txn_file_ref()?.take_chunk_ids() {
-            record(dependency(FileType::TxnChunk, id));
+impl FileDependencies {
+    fn from_entries(entries: &[Entry]) -> Result<Self> {
+        let mut dependencies = Self {
+            last_use_indexes: BTreeMap::new(),
+        };
+        for entry in entries {
+            dependencies.record_entry(entry)?;
         }
-    } else if rlog::is_engine_meta_log(custom.get_raw()) {
+        Ok(dependencies)
+    }
+
+    // Replay opens the original flush SSTs, ingest SST/blob objects, and txn
+    // chunks. Compaction outputs are omitted because replay keeps the uncompacted
+    // inputs.
+    // Corrupt custom payloads can fail Protobuf decoding even when the enclosing
+    // Raft command decodes successfully.
+    fn record_entry(&mut self, entry: &Entry) -> Result<()> {
+        // File references are PRE_PROCESS commands, which rfstore proposes and
+        // preprocesses as plaintext. Ordinary encrypted entries need no parsing.
+        let Some(command) = get_preprocess_cmd(entry) else {
+            return Ok(());
+        };
+        let Some(custom) = rlog::get_custom_log(&command) else {
+            return Ok(());
+        };
+        let index = entry.index;
+        if custom.is_txn_file_ref() {
+            for id in custom.get_txn_file_ref()?.take_chunk_ids() {
+                self.record(FileType::TxnChunk, id, index);
+            }
+            return Ok(());
+        }
+        if !rlog::is_engine_meta_log(custom.get_raw()) {
+            return Ok(());
+        }
         let change_set = custom.get_change_set()?;
-        for file in dependencies_from_ingest_files(change_set.get_ingest_files()) {
-            record(file);
+        let ingest = change_set.get_ingest_files();
+        for file in ingest.get_l0_creates() {
+            self.record(FileType::Sst, file.id, index);
+        }
+        for file in ingest.get_table_creates() {
+            self.record(FileType::Sst, file.id, index);
+        }
+        for file in ingest.get_blob_creates() {
+            self.record(FileType::Blob, file.id, index);
         }
         let flush = change_set.get_flush();
         if let Some(file) = flush.l0_create.as_ref() {
-            record(dependency(FileType::Sst, file.id));
+            self.record(FileType::Sst, file.id, index);
         }
         for file in flush.get_l0_creates() {
-            record(dependency(FileType::Sst, file.id));
+            self.record(FileType::Sst, file.id, index);
         }
         let initial_flush = change_set.get_initial_flush();
         for file in initial_flush.get_l0_creates() {
-            record(dependency(FileType::Sst, file.id));
+            self.record(FileType::Sst, file.id, index);
         }
         for file in initial_flush.get_table_creates() {
-            record(dependency(FileType::Sst, file.id));
+            self.record(FileType::Sst, file.id, index);
         }
+        Ok(())
     }
-    Ok(())
+
+    fn record(&mut self, file_type: FileType, file_id: u64, index: u64) {
+        self.last_use_indexes
+            .entry((file_type as u32, file_id))
+            .and_modify(|last_use| *last_use = (*last_use).max(index))
+            .or_insert(index);
+    }
+
+    fn into_proto(self) -> RepeatedField<FileDependency> {
+        self.last_use_indexes
+            .into_iter()
+            .map(|((file_type, file_id), index)| FileDependency {
+                file_type,
+                file_id,
+                index,
+                ..Default::default()
+            })
+            .collect()
+    }
 }
 
 pub(crate) type Scheduler = tikv_util::worker::Scheduler<Task>;
@@ -433,16 +437,13 @@ impl PublishContext {
             return Ok(update);
         }
         let entries = self.fetch_region_entries(target, &mut update)?;
-        let mut dependencies = BTreeMap::new();
-        for entry in &entries {
-            record_dependencies(entry, &mut dependencies)?;
-        }
+        let dependencies = FileDependencies::from_entries(&entries)?;
         writer.append(target.region.id, entries)?;
         update.state.join(
             rfenginepb::RaftLogBackupRegionState {
                 epoch_version: target.region.get_region_epoch().version,
                 exported_index: target.target_index,
-                dependency_objects: to_dependencies(dependencies).into(),
+                dependency_objects: dependencies.into_proto(),
                 ..Default::default()
             }
             .into(),

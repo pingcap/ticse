@@ -3,7 +3,7 @@
 //! Peer export policy and post-write batch delivery belong to rfstore.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ops::{Deref, DerefMut},
     sync::Arc,
 };
@@ -13,6 +13,7 @@ use kvengine::ShardMeta;
 use kvproto::metapb::Region;
 use rfenginepb::{FileDependency, InitialSnapshot};
 
+use super::FileDependencyKey;
 use crate::store::{
     Peer, RaftContext,
     peer::{PreprocessContext, PreprocessRef},
@@ -197,7 +198,7 @@ impl RaftLogBackupRegionState {
         }
         state.exported_index = state.exported_index.max(other.exported_index);
         let snapshot_index = state.get_initial_snapshot().index;
-        let mut dependencies = std::collections::BTreeMap::<_, FileDependency>::new();
+        let mut dependencies = BTreeMap::<FileDependencyKey, FileDependency>::new();
         for dep in state
             .take_dependency_objects()
             .into_iter()
