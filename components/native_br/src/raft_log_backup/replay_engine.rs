@@ -87,8 +87,8 @@ impl ReplayEngine {
         self.engine.clone()
     }
 
-    /// Persists tail memtables, closes the engine, and returns self-contained
-    /// snapshots. Replay workers must have stopped before flushing starts.
+    /// Persists tail memtables and returns self-contained snapshots for the
+    /// supplied replayed shards. Call after replay workers have stopped.
     pub fn flush(self, metas: Vec<ShardMeta>, timeout: Duration) -> Result<Vec<ChangeSet>> {
         let started = Instant::now();
         let mut metas = metas

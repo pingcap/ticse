@@ -3,7 +3,7 @@
 
 //! Initializes raft-log backup replay and joins the shared restore pipeline.
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
 
 use api_version::ApiV2;
 use cloud_encryption::MasterKey;
@@ -19,7 +19,7 @@ use super::{
     manifest::load_backup_meta,
     replay::{ReplaySession, validate_export},
     replay_engine::ReplayEngine,
-    source::{BlockRead, SegmentDownloader},
+    source::{BlockRead, SegmentDownloader, replay_interval},
 };
 use crate::{
     error::{Error, Result},
@@ -101,6 +101,12 @@ pub fn restore_keyspace(
         backup_meta.mut_regions(),
         context.config.raft_log_backup_prefetch,
     ))?;
+    let regions_to_replay: HashSet<_> = backup_meta
+        .get_regions()
+        .iter()
+        .filter_map(replay_interval)
+        .map(|(region_id, _)| region_id)
+        .collect();
     reporter.report_step(RestoreStep::ReplayRaftLogBackup);
     // Replay and restore open this store directory sequentially to reuse the
     // local SST and IA caches.
@@ -112,13 +118,18 @@ pub fn restore_keyspace(
             context.config.security.clone(),
             master_key.clone(),
         )?;
-        let metas = context.dfs.get_runtime().block_on(replay_backup(
+        let metas = replay_backup(
             backup_meta,
             engine.engine(),
             context.config.raft_log_backup_prefetch,
             blocks,
-        ))?;
-        engine.flush(metas, context.config.timeout_wait_flush.0)?
+        )?;
+        let (replayed, snapshot_only): (Vec<_>, Vec<_>) = metas
+            .into_iter()
+            .partition(|meta| regions_to_replay.contains(&meta.id));
+        let mut snapshots = engine.flush(replayed, context.config.timeout_wait_flush.0)?;
+        snapshots.extend(snapshot_only.into_iter().map(|meta| meta.to_change_set()));
+        snapshots
     };
     reporter.report_step(RestoreStep::ExtractBackupShards);
     let mut cluster = BackupCluster::of_snapshots(
@@ -148,9 +159,9 @@ pub fn restore_keyspace(
 }
 
 /// Replays selected Regions and returns their current metadata. The caller
-/// must flush the engine's tail memtables before using the snapshots to create
-/// a restore cluster. Coverage is checked against consumed indexes.
-pub(super) async fn replay_backup(
+/// must flush Regions with a replay interval before using their snapshots.
+/// Coverage is checked against consumed indexes.
+pub(super) fn replay_backup(
     mut backup_meta: RaftLogBackupMeta,
     engine: Engine,
     file_concurrency: usize,
@@ -162,10 +173,8 @@ pub(super) async fn replay_backup(
         backup_meta.take_regions().into_vec(),
         worker_threads,
         file_concurrency,
-    )
-    .await?
-    .replay(blocks)
-    .await?
+    )?
+    .replay(blocks)?
     .into_iter()
     .map(|progress| validate_export(&progress.region_meta).map(|(_, meta)| meta))
     .collect()

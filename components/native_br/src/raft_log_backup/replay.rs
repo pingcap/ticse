@@ -13,8 +13,12 @@ use futures::{
 use kvengine::{ShardMeta, dfs::Dfs};
 use kvproto::metapb;
 use rfenginepb::{RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta};
-use rfstore::store::{Pool, Replayer, peer_storage::decode_snap_data};
-use tokio::sync::Semaphore;
+use rfstore::store::{Replayer, peer_storage::decode_snap_data};
+use tikv_util::sys::thread::ThreadBuildWrapper;
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::Semaphore,
+};
 
 use super::{
     SHARD_META_ENGINE_ID, decode_error_source, manifest::region_meta_matches_region,
@@ -74,35 +78,20 @@ struct ReplayRegion {
 }
 
 impl ReplayRegion {
-    async fn new(
+    fn new(
         engine: kvengine::Engine,
         raft: rfengine::RfEngine,
         region_meta: RegionMeta,
         permits: Arc<Semaphore>,
     ) -> Result<Self> {
-        let (region, mut meta) = validate_export(&region_meta)?;
-        meta.engine_id = engine.get_engine_id();
-        if engine.get_shard(meta.id).is_none() {
-            let snapshot = engine.prepare_change_set(
-                meta.to_change_set(),
-                kvengine::PrepareOpts {
-                    prepare_type: kvengine::FilePrepareType::from_shard_meta(&meta),
-                    table_filter: Some(Arc::new(|_, _, table| table.has_locks())),
-                    ..Default::default()
-                },
-            )?;
-            engine.ingest(snapshot, false)?;
-        }
-        let shard = engine.get_shard_with_ver(meta.id, meta.ver)?;
+        let (region, meta) = validate_export(&region_meta)?;
         let replayer = Replayer::new(
             &engine,
             raft,
             region,
-            shard,
             meta,
             region_meta.get_state().exported_index,
-        )
-        .await?;
+        )?;
         let phase = if replayer.consumed_index() >= region_meta.get_state().exported_index {
             ReplayPhase::Complete
         } else {
@@ -193,22 +182,7 @@ impl ReplayRegion {
         // Hold admission through decoding and apply, so downloaded bytes share
         // the same bound as in-flight I/O across all Region actors.
         let _permit = self.permits.acquire().await.unwrap();
-        let dfs = self.dfs.clone();
-        let runtime = dfs.get_runtime().handle().clone();
-        let mut download = tokio::task::JoinSet::new();
-        download.spawn_on(
-            tikv_util::init_task_local(async move {
-                tikv_util::set_current_region(read.block.region_id);
-                let data = read.download(dfs.as_ref()).await?;
-                Ok::<_, Error>((read, data))
-            }),
-            &runtime,
-        );
-        let (read, data) = download
-            .join_next()
-            .await
-            .unwrap()
-            .map_err(|err| Error::Other(Box::new(err)))??;
+        let data = read.download(self.dfs.as_ref()).await?;
         let entries = read.decode(&data)?;
         drop(data);
         match read.block.entry_type {
@@ -243,18 +217,18 @@ impl ReplayRegion {
 /// Routes descriptors to Region actors and collects their final states. Actors
 /// own loading, download admission, replay phases and coverage validation.
 pub struct ReplaySession {
-    // Close mailboxes and join workers before releasing scratch files.
+    // Drop mailboxes and join the runtime before releasing the scratch engine.
     regions: HashMap<u64, ReplayHandle>,
-    pool: Pool,
+    runtime: Runtime,
     raft: rfengine::RfEngine,
     errors: mpsc::UnboundedReceiver<Error>,
     _raft_dir: tempfile::TempDir,
 }
 
 impl ReplaySession {
-    /// Starts all Regions on the replay runtime. `file_concurrency` bounds
-    /// downloads through apply; queued descriptors contain no downloaded bytes.
-    pub async fn new(
+    /// Starts the replay runtime from the synchronous restore path.
+    /// `file_concurrency` bounds downloads through apply.
+    pub fn new(
         engine: kvengine::Engine,
         region_metas: Vec<RegionMeta>,
         worker_threads: usize,
@@ -278,12 +252,19 @@ impl ReplaySession {
         raft_config.disable_compaction = true;
         let raft = rfengine::RfEngine::open(raft_dir.path(), &raft_config, None, None)
             .map_err(|err| Error::Other(Box::new(err)))?;
-        let pool = Pool::new(worker_threads);
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(worker_threads.max(1))
+            .thread_name("raft-log-backup-replay")
+            .thread_stack_size(10 << 20)
+            .enable_all()
+            .with_sys_hooks()
+            .build()
+            .map_err(|err| Error::Other(Box::new(err)))?;
         let permits = Arc::new(Semaphore::new(file_concurrency.max(1)));
         let (errors, receiver) = mpsc::unbounded();
         let mut session = Self {
             regions: HashMap::new(),
-            pool,
+            runtime,
             raft,
             errors: receiver,
             _raft_dir: raft_dir,
@@ -295,56 +276,67 @@ impl ReplaySession {
             let raft = session.raft.clone();
             let permits = permits.clone();
             let errors = errors.clone();
-            session.pool.spawn(async move {
-                tikv_util::set_current_region(region_id);
-                let mut region = match ReplayRegion::new(engine, raft, region_meta, permits).await {
-                    Ok(region) => region,
-                    Err(err) => {
-                        let _ = errors.unbounded_send(err);
-                        return;
-                    }
-                };
-                while let Some(message) = messages.next().await {
-                    match message {
-                        ReplayMessage::Block(read) => {
-                            if let Err(err) = region.block(read).await {
-                                let _ = errors.unbounded_send(err);
-                                return;
+            session
+                .runtime
+                .spawn(tikv_util::init_task_local(async move {
+                    tikv_util::set_current_region(region_id);
+                    let mut region = match ReplayRegion::new(engine, raft, region_meta, permits) {
+                        Ok(region) => region,
+                        Err(err) => {
+                            let _ = errors.unbounded_send(err);
+                            return;
+                        }
+                    };
+                    while let Some(message) = messages.next().await {
+                        match message {
+                            ReplayMessage::Block(read) => {
+                                if let Err(err) = region.block(read).await {
+                                    let _ = errors.unbounded_send(err);
+                                    return;
+                                }
+                            }
+                            ReplayMessage::Current(sender) => {
+                                let _ = sender.send(region.current());
                             }
                         }
-                        ReplayMessage::Current(sender) => {
-                            let _ = sender.send(region.current());
-                        }
                     }
-                }
-                if let Err(err) = region.check_complete() {
-                    let _ = errors.unbounded_send(err);
-                }
-            })?;
+                    if let Err(err) = region.check_complete() {
+                        let _ = errors.unbounded_send(err);
+                    }
+                }));
             session.regions.insert(region_id, ReplayHandle { sender });
         }
         Ok(session)
     }
 
-    /// Routes the complete descriptor stream, then asks each actor for its
-    /// current state. Closing the input mailboxes lets actors check final
-    /// coverage. Errors are observed during discovery and replay; dropping this
-    /// future drops the session and its actors.
-    pub async fn replay(
+    /// Drives the descriptor stream and joins the Region actors before
+    /// returning. Call from the synchronous restore path.
+    pub fn replay(
         mut self,
+        blocks: impl Stream<Item = Result<BlockRead>>,
+    ) -> Result<Vec<RegionProgress>> {
+        self.runtime.block_on(Self::route_blocks(
+            &mut self.regions,
+            &mut self.errors,
+            blocks,
+        ))
+    }
+
+    async fn route_blocks(
+        regions: &mut HashMap<u64, ReplayHandle>,
+        errors: &mut mpsc::UnboundedReceiver<Error>,
         blocks: impl Stream<Item = Result<BlockRead>>,
     ) -> Result<Vec<RegionProgress>> {
         let replay = async {
             futures::pin_mut!(blocks);
             while let Some(read) = blocks.try_next().await? {
                 let id = read.block.region_id;
-                let region = self.regions.get(&id).ok_or_else(|| {
+                let region = regions.get(&id).ok_or_else(|| {
                     RaftLogBackupError::InvalidReplayState(format!("input for unknown region {id}"))
                 })?;
                 region.send(ReplayMessage::Block(read))?;
             }
-            let receivers = self
-                .regions
+            let receivers = regions
                 .drain()
                 .map(|(_, region)| region.current())
                 .collect::<Result<Vec<_>>>()?;
@@ -354,15 +346,15 @@ impl ReplaySession {
         };
         let result = tokio::select! {
             biased;
-            Some(err) = self.errors.next() => return Err(err),
+            Some(err) = errors.next() => return Err(err),
             result = replay => result,
         };
         // An actor reports its failure before closing its mailbox or reply.
         // If that closure wins the select race, preserve the original error.
-        let progress = result.map_err(|err| self.errors.try_recv().unwrap_or(err))?;
+        let progress = result.map_err(|err| errors.try_recv().unwrap_or(err))?;
         // A Current reply only describes state. Wait for all actors to check
         // input EOF before reporting a successful complete restore.
-        if let Some(err) = self.errors.next().await {
+        if let Some(err) = errors.next().await {
             return Err(err);
         }
         Ok(progress)

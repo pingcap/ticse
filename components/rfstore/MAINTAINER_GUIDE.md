@@ -1245,15 +1245,16 @@ Recover handler overview.
   Retained inputs can hide a source-accepted ingest. Replay rewrites conflicting
   SSTs as WRITE-only L0s under new IDs, preserving data/index bytes. Their
   synthetic version follows the ingest index; ordering against delayed source
-  flushes remains unresolved, as documented at the rewrite call site. Only
-  conflicting SSTs undergo rewrite on the DFS runtime. The Region awaits each
-  result before advancing its target layout. Region-owned preprocess and apply
-  contexts remain valid across yields and worker migration. The Region future
-  owns cancellation of DFS tasks; they retain only the engine and I/O inputs.
+  flushes remains unresolved, as documented at the rewrite call site. The
+  Region awaits each conflicting SST rewrite before advancing its target layout.
+  Region-owned preprocess and apply contexts remain valid across yields and
+  worker migration. Blocking sections let snapshot preparation and apply
+  fetch uncached transaction chunks through the synchronous engine APIs.
   This boundary requires careful review: hard-limit switches happen during writes,
-  and a flush record can follow later writes in another batch. Replay loads the
-  retained SST snapshot first, then passes entries above its data sequence to
-  the normal applier after scanning metadata through the Region's target.
+  and a flush record can follow later writes in another batch. Replay starts
+  from `ShardMeta`, preprocesses through the Region's target, then loads the
+  retained SST snapshot and passes entries above its data sequence to the
+  normal applier.
   Offline snapshots eagerly load L0s containing LOCK_CF and defer other L0s.
   This preserves pre-tail locks without materializing split WRITE-only flush
   outputs. Replay uses loaded L0 metadata or reads local or remote footers

@@ -747,8 +747,9 @@ Restore materializes replay output before initializing the restore cluster
   input EOF; each Region actor checks final coverage.
 - `SegmentDownloader` selects Regions independently of Session execution. DFS
   owns file addressing; range requests read only selected compressed blocks.
-  Replay workers verify the compressed-byte checksum before decompression so
-  checksum work stays off the DFS runtime and requires no additional I/O.
+  Region actors await downloads on the session's Tokio runtime, so dropping an
+  actor drops its pending download. Replay verifies compressed-byte checksums
+  before decompression without extra I/O.
   Region actors own ordering and both replay phases. A shared semaphore bounds
   concurrent block downloads through apply; queued descriptors contain no payload
   bytes. This count limit does not bound metadata or total process memory. Each
@@ -769,8 +770,9 @@ Restore materializes replay output before initializing the restore cluster
   This boundary requires careful review: source hard-limit switches can precede
   their flush records across batches, with intervening tail writes. Compaction
   outputs are unavailable; backup retention keeps their inputs. Unexpected
-  topology or encryption state fails closed. Workers finish before the session
-  releases its empty preprocess RfEngine and temporary directory.
+  topology or encryption state fails closed. The synchronous restore path
+  starts and joins the replay runtime before releasing the scratch RfEngine
+  and temporary directory.
 - [`RaftLogBackupError`](src/error.rs) variants must describe reusable failure
   classes or a specific condition that a caller explicitly needs to identify.
   Preserve diagnostic context and decode causes within those classes. Validation
@@ -785,14 +787,17 @@ Restore materializes replay output before initializing the restore cluster
   stays in the replay adapter. Online snapshots retain their captured Region
   metadata and memtables; `is_online_snapshot` gates source-voter placement,
   required scheduling guards, and target epoch fences.
-- Replay owns a separate engine and flushes its tail memtables into durable
-  snapshots before creating `BackupCluster`. Final flush results update snapshot
-  metadata directly so new SSTs are first loaded by the restore engine. Per-shard
-  acknowledgments drain all sealed memtables before close. Closing it establishes
-  the restore boundary: table loading, encryption, and lock-resolution metadata
-  are derived from the final snapshots. Only DFS, encryption context, and
-  durable snapshots cross this boundary, including lock-only transaction-file
-  references; lock resolution may require another flush in the restore engine.
+- Replay loads a Region into its separate engine after preprocessing. Regions
+  already covered by their initial snapshot go straight to `BackupCluster`.
+  Before creating `BackupCluster`, restore passes only Regions with a replay
+  interval to the replay engine's final flush. Flush results update snapshot
+  metadata directly so new SSTs are first loaded by the restore engine.
+  Per-shard acknowledgments drain all sealed memtables before close.
+  Closing replay establishes the restore boundary: table loading, encryption,
+  and lock-resolution metadata are derived from the final snapshots. Only DFS,
+  encryption context, and durable snapshots cross this boundary. The snapshots
+  include lock-only transaction-file references, and lock resolution may
+  require another flush in the restore engine.
   Both engines open the same store directory sequentially to reuse local file
   caches; cache residency is separate from the durable snapshot boundary.
 - The Raft-log backup timestamp is the MVCC cutoff; each region's exported

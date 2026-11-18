@@ -3,14 +3,13 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::TryFrom,
-    future::Future,
     sync::Arc,
 };
 
 use bytes::Buf;
 use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::{
-    Engine, FilePrepareType, LoadTableFilterFn, PrepareOpts, Shard, ShardMeta,
+    Engine, FilePrepareType, LoadTableFilterFn, PrepareOpts, ShardMeta,
     dfs::{FileType, Options as DfsOptions},
     table::{
         BoundedDataSet, ChecksumType, SnapVersion, add_property,
@@ -26,10 +25,8 @@ use protobuf::Message;
 use raft_proto::eraftpb;
 use rfenginepb::InitialSnapshot;
 use slog_global::info;
-use tikv_util::{
-    time::Instant,
-    yatp_pool::{DefaultTicker, FuturePool, YatpPoolBuilder},
-};
+use tikv_util::time::Instant;
+use tokio::task::block_in_place;
 
 use crate::store::{
     Applier as RfApplier, ApplyContext, ApplyMsg, ApplyMsgs, Config, MsgApply, PreprocessContext,
@@ -80,7 +77,7 @@ impl RaftLogBuffer {
     }
 }
 
-/// Applies finite batches of committed Raft entries to an initialized KVEngine.
+/// Replays finite batches of committed Raft entries from snapshot metadata.
 ///
 /// Duplicate indexes are skipped, while an index greater than the next
 /// expected index fails as a hole. Every selected index is consumed even when
@@ -93,30 +90,26 @@ pub struct Replayer {
 }
 
 impl Replayer {
-    /// Creates a direct replayer for a shard that has already loaded its
-    /// raft-log backup initial_snapshot.
-    pub async fn new(
+    /// Starts replay from the initial snapshot metadata. The target layout is
+    /// loaded into the engine when tail replay begins.
+    pub fn new(
         engine: &Engine,
         raft: rfengine::RfEngine,
         mut region: metapb::Region,
-        shard: Arc<Shard>,
-        meta: ShardMeta,
+        mut meta: ShardMeta,
         exported_index: u64,
     ) -> kvengine::Result<Self> {
         let store_id = engine.get_engine_id();
-        let region_id = shard.id;
-        if region.get_id() != region_id
-            || region.get_region_epoch().get_version() != shard.ver
-            || meta.id != region_id
-            || meta.ver != shard.ver
-        {
+        let region_id = meta.id;
+        if region.get_id() != region_id || region.get_region_epoch().get_version() != meta.ver {
             return Err(kvengine::Error::ErrOpen(format!(
                 "raft-log backup replay target does not match shard {}:{}",
-                region_id, shard.ver
+                region_id, meta.ver
             )));
         }
-        let initial_snapshot_index = shard.get_write_sequence();
-        let initial_snapshot_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
+        meta.engine_id = store_id;
+        let initial_snapshot_index = meta.data_sequence;
+        let initial_snapshot_term = meta.get_property(TERM_KEY).unwrap().get_u64_le();
         let sequence = Progress::new(initial_snapshot_index, exported_index);
         let mut stats = ReplayStats::new(
             &region,
@@ -140,7 +133,6 @@ impl Replayer {
                 cfg: Config::default(),
             },
             region: Applier {
-                shard,
                 // ShardMeta::clone shares mutable properties. Source cleanup
                 // must not clear delete prefixes for the retained target SSTs.
                 logical_meta: (!sequence.is_complete())
@@ -160,13 +152,12 @@ impl Replayer {
     }
 
     fn region_id(&self) -> u64 {
-        self.region.shard.id
+        self.region.meta.id
     }
 
     /// Preprocesses a classified block. Its directory certifies the complete
     /// publication range, while only metadata-bearing entries are materialized.
-    /// Ingest rewrites run on the DFS runtime; awaiting them releases the
-    /// replay worker while preserving this Region's entry order.
+    /// Await each required ingest rewrite to preserve the Region's entry order.
     pub async fn preprocess_block(
         &mut self,
         entries: Vec<eraftpb::Entry>,
@@ -238,12 +229,6 @@ impl Replayer {
         self.region.sequence.consumed_index = self.region.meta.data_sequence;
         self.region.load_snapshot(&mut self.context.apply).await?;
         if self.region.sequence.is_complete() {
-            self.region.final_term = self
-                .region
-                .shard
-                .get_property(TERM_KEY)
-                .unwrap()
-                .get_u64_le();
             self.region.finalize(&mut self.context.apply).await?;
         }
         Ok(())
@@ -366,166 +351,99 @@ async fn lock_table_filter(
         })
         .collect::<Vec<_>>();
     let (region_id, region_ver) = (meta.id, meta.ver);
-    let runtime = engine.fs.get_runtime().handle().clone();
-    let engine = engine.clone();
-    let mut probes = tokio::task::JoinSet::new();
-    probes.spawn_on(
-        tikv_util::init_task_local(async move {
-            tikv_util::set_current_region(region_id);
-            let lock_files: HashSet<_> = stream::iter(files)
-                .map(|(id, size)| {
-                    let known = &known;
-                    let engine = &engine;
-                    async move {
-                        if let Some(&has_locks) = known.get(&id) {
-                            return Ok::<_, kvengine::Error>(has_locks.then_some(id));
-                        }
-                        // A malformed archive size must fail before subtracting the footer.
-                        let start = size
-                            .checked_sub(L0Table::cf_footer_size() as u64)
-                            .ok_or(kvengine::table::Error::InvalidFileSize)?;
-                        let suffix =
-                            match engine.read_local_file(id, FileType::Sst, start, Some(size), false) {
-                                Ok(suffix) => suffix,
-                                Err(_) => {
-                                    engine
-                                        .fs
-                                        .read_file(
-                                            id,
-                                            DfsOptions::default()
-                                                .with_type(FileType::Sst)
-                                                .with_shard(region_id, region_ver)
-                                                .with_start_off(start)
-                                                .with_end_off(size),
-                                        )
-                                        .await?
-                                }
-                            };
-                        Ok(L0Table::has_lock_cf_from_footer(size, &suffix)?.then_some(id))
-                    }
-                })
-                // Bound concurrent footer reads within each Region.
-                .buffer_unordered(engine.opts.dfs_load_concurrency_per_request.max(1))
-                .try_filter_map(|id| futures::future::ready(Ok(id)))
-                .try_collect().await?;
-            let filter: LoadTableFilterFn = Arc::new(move |_, file_id, table| {
-                if table.file_type == FileType::Sst && table.level == 0 {
-                    lock_files.contains(&file_id)
-                } else {
-                    table.has_locks()
+    let lock_files: HashSet<_> = stream::iter(files)
+        .map(|(id, size)| {
+            let known = &known;
+            async move {
+                if let Some(&has_locks) = known.get(&id) {
+                    return Ok::<_, kvengine::Error>(has_locks.then_some(id));
                 }
-            });
-            Ok(filter)
-        }),
-        &runtime,
-    );
-    probes
-        .join_next()
-        .await
-        .unwrap()
-        .map_err(|err| kvengine::Error::Other(Box::new(err)))?
-}
-
-/// Runs Region actors on dedicated replay workers. Dropping the pool cancels
-/// pending tasks and joins workers before replay resources are released.
-pub struct Pool {
-    pool: FuturePool,
-}
-
-impl Pool {
-    /// Creates the runtime used by Region actors for loading and replay.
-    pub fn new(concurrency: usize) -> Self {
-        let concurrency = concurrency.max(1);
-        Self {
-            pool: YatpPoolBuilder::new(DefaultTicker)
-                .name_prefix("raft-log-backup-replay")
-                .stack_size(10 << 20)
-                .thread_count(1, concurrency, concurrency)
-                .build_future_pool(),
+                // A malformed archive size must fail before subtracting the footer.
+                let start = size
+                    .checked_sub(L0Table::cf_footer_size() as u64)
+                    .ok_or(kvengine::table::Error::InvalidFileSize)?;
+                let suffix =
+                    match engine.read_local_file(id, FileType::Sst, start, Some(size), false) {
+                        Ok(suffix) => suffix,
+                        Err(_) => {
+                            engine
+                                .fs
+                                .read_file(
+                                    id,
+                                    DfsOptions::default()
+                                        .with_type(FileType::Sst)
+                                        .with_shard(region_id, region_ver)
+                                        .with_start_off(start)
+                                        .with_end_off(size),
+                                )
+                                .await?
+                        }
+                    };
+                Ok(L0Table::has_lock_cf_from_footer(size, &suffix)?.then_some(id))
+            }
+        })
+        // Bound concurrent footer reads within each Region.
+        .buffer_unordered(engine.opts.dfs_load_concurrency_per_request.max(1))
+        .try_filter_map(|id| futures::future::ready(Ok(id)))
+        .try_collect().await?;
+    let filter: LoadTableFilterFn = Arc::new(move |_, file_id, table| {
+        if table.file_type == FileType::Sst && table.level == 0 {
+            lock_files.contains(&file_id)
+        } else {
+            table.has_locks()
         }
-    }
-
-    /// Starts an actor immediately; its mailbox determines when it exits.
-    pub fn spawn<F>(&self, work: F) -> kvengine::Result<()>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.pool
-            .spawn(work)
-            .map_err(|err| kvengine::Error::Other(Box::new(err)))
-    }
-}
-
-impl Drop for Pool {
-    fn drop(&mut self) {
-        self.pool.shutdown();
-    }
+    });
+    Ok(filter)
 }
 
 // Rewrite only the metadata tail. Keeping every data/index byte and its offset
 // also preserves encrypted blocks' origin_fid and IV inputs under the new ID.
 async fn rewrite_ingest_as_l0(
-    engine: Engine,
+    engine: &Engine,
     table: kvenginepb::TableCreate,
     snap_version: SnapVersion,
     opts: DfsOptions,
 ) -> kvengine::Result<kvenginepb::L0Create> {
-    let runtime = engine.fs.get_runtime().handle().clone();
-    // Own the rewrite task so cancellation aborts it instead of detaching I/O.
-    let mut rewrite = tokio::task::JoinSet::new();
-    rewrite.spawn_on(
-        tikv_util::init_task_local(async move {
-            tikv_util::set_current_region(opts.shard_id);
-            let original = engine.fs.read_file(table.id, opts).await?;
-            let version = snap_version.into_inner().to_le_bytes();
-            let mut data = Vec::with_capacity(
-                original.len() + 2 + PROP_KEY_SNAP_VERSION.len() + 4 + version.len(),
-            );
-            data.extend_from_slice(&original);
-            drop(original);
-            let footer_start = data.len() - FOOTER_SIZE;
-            let mut footer = Footer::default();
-            footer.unmarshal(&data[footer_start..]);
-            let properties_start = footer.properties_offset as usize;
-            let mut properties = &data[properties_start + 4..footer_start];
-            let mut version_offset = None;
-            while !properties.is_empty() {
-                let (key, value, remaining) = parse_prop_data(properties)?;
-                if key == PROP_KEY_SNAP_VERSION {
-                    version_offset = Some(footer_start - remaining.len() - value.len());
-                    break;
-                }
-                properties = remaining;
-            }
-            data.truncate(footer_start);
-            if let Some(offset) = version_offset {
-                data[offset..offset + version.len()].copy_from_slice(&version);
-            } else {
-                add_property(&mut data, PROP_KEY_SNAP_VERSION, &version);
-            }
-            let checksum = ChecksumType::try_from(footer.checksum_type)?
-                .checksum(&data[properties_start + 4..]);
-            data[properties_start..properties_start + 4].copy_from_slice(&checksum.to_le_bytes());
-            footer.magic = MAGIC_NUMBER_SPLIT_L0;
-            footer.marshal(&mut data);
+    let original = engine.fs.read_file(table.id, opts).await?;
+    let version = snap_version.into_inner().to_le_bytes();
+    let mut data =
+        Vec::with_capacity(original.len() + 2 + PROP_KEY_SNAP_VERSION.len() + 4 + version.len());
+    data.extend_from_slice(&original);
+    drop(original);
+    let footer_start = data.len() - FOOTER_SIZE;
+    let mut footer = Footer::default();
+    footer.unmarshal(&data[footer_start..]);
+    let properties_start = footer.properties_offset as usize;
+    let mut properties = &data[properties_start + 4..footer_start];
+    let mut version_offset = None;
+    while !properties.is_empty() {
+        let (key, value, remaining) = parse_prop_data(properties)?;
+        if key == PROP_KEY_SNAP_VERSION {
+            version_offset = Some(footer_start - remaining.len() - value.len());
+            break;
+        }
+        properties = remaining;
+    }
+    data.truncate(footer_start);
+    if let Some(offset) = version_offset {
+        data[offset..offset + version.len()].copy_from_slice(&version);
+    } else {
+        add_property(&mut data, PROP_KEY_SNAP_VERSION, &version);
+    }
+    let checksum =
+        ChecksumType::try_from(footer.checksum_type)?.checksum(&data[properties_start + 4..]);
+    data[properties_start..properties_start + 4].copy_from_slice(&checksum.to_le_bytes());
+    footer.magic = MAGIC_NUMBER_SPLIT_L0;
+    footer.marshal(&mut data);
 
-            let id = engine.alloc_file_id().await?;
-            let l0 = new_l0_create_pb(id, table.smallest, table.biggest, data.len() as u32);
-            engine.fs.create(id, data.into(), opts).await?;
-            Ok::<_, kvengine::Error>(l0)
-        }),
-        &runtime,
-    );
-    rewrite
-        .join_next()
-        .await
-        .unwrap()
-        .map_err(|err| kvengine::Error::Other(Box::new(err)))?
+    let id = engine.alloc_file_id().await?;
+    let l0 = new_l0_create_pb(id, table.smallest, table.biggest, data.len() as u32);
+    engine.fs.create(id, data.into(), opts).await?;
+    Ok(l0)
 }
 
 /// Owns one Region's metadata while applying source entries in order.
 struct Applier {
-    shard: Arc<Shard>,
     logical_meta: Option<ShardMeta>,
     meta: ShardMeta,
     region: Option<metapb::Region>,
@@ -607,9 +525,9 @@ impl Applier {
             }
             files
                 .mut_l0_creates()
-                .push(rewrite_ingest_as_l0(engine.clone(), table, snap_version, opts).await?);
+                .push(rewrite_ingest_as_l0(engine, table, snap_version, opts).await?);
         }
-        tikv_util::set_current_region(self.shard.id);
+        tikv_util::set_current_region(self.meta.id);
         self.meta.apply_change_set(&cs);
         Ok(())
     }
@@ -621,25 +539,26 @@ impl Applier {
         } else {
             Arc::new(|_, _, table| table.has_locks())
         };
-        let snapshot = ctx.engine.prepare_change_set(
-            change_set,
-            PrepareOpts {
-                prepare_type: FilePrepareType::from_shard_meta(&self.meta),
-                table_filter: Some(table_filter),
-                ..Default::default()
-            },
-        )?;
-        ctx.engine.ingest(snapshot, false)?;
+        // Snapshot preparation can synchronously fetch uncached txn chunks.
+        block_in_place(|| {
+            let snapshot = ctx.engine.prepare_change_set(
+                change_set,
+                PrepareOpts {
+                    prepare_type: FilePrepareType::from_shard_meta(&self.meta),
+                    table_filter: Some(table_filter),
+                    ..Default::default()
+                },
+            )?;
+            ctx.engine.ingest(snapshot, false)
+        })?;
         self.logical_meta = None;
-        self.shard = ctx.engine.get_shard_with_ver(self.meta.id, self.meta.ver)?;
-        let apply_state = RaftApplyState::new(
-            self.meta.data_sequence,
-            self.shard.get_property(TERM_KEY).unwrap().get_u64_le(),
-        );
+        let shard = ctx.engine.get_shard_with_ver(self.meta.id, self.meta.ver)?;
+        self.final_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
+        let apply_state = RaftApplyState::new(self.meta.data_sequence, self.final_term);
         self.applier = Some(RfApplier::new_for_recover(
             self.store_id,
             self.region.take().unwrap(),
-            self.shard.try_new_snap_access()?,
+            shard.try_new_snap_access()?,
             apply_state,
         ));
         Ok(())
@@ -656,13 +575,16 @@ impl Applier {
         let applier = self.applier.as_mut().unwrap();
         let written_bytes = applier.metrics.written_bytes;
         let written_keys = applier.metrics.written_keys;
-        applier.handle_msg(
-            ctx,
-            ApplyMsg::Apply {
-                start: std::time::Instant::now(),
-                apply: MsgApply::new_for_replication(entries),
-            },
-        );
+        // Applying a TxnFileRef can synchronously fetch a chunk from DFS.
+        block_in_place(|| {
+            applier.handle_msg(
+                ctx,
+                ApplyMsg::Apply {
+                    start: std::time::Instant::now(),
+                    apply: MsgApply::new_for_replication(entries),
+                },
+            );
+        });
         applier.metrics.written_bytes += written_bytes;
         applier.metrics.written_keys += written_keys;
         // Offline replay has no Peer or maintenance loop to retry an
@@ -677,17 +599,18 @@ impl Applier {
 
     async fn finalize(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
         let index = self.sequence.consumed_index;
-        let mut write_batch = ctx.get_engine_wb(self.shard.id);
+        let shard = ctx.engine.get_shard_with_ver(self.meta.id, self.meta.ver)?;
+        let mut write_batch = ctx.get_engine_wb(shard.id);
         write_batch.set_sequence(index);
         write_batch.set_property(TERM_KEY, &self.final_term.to_le_bytes());
         ctx.engine.write_checked(&mut write_batch, &[])?;
         drop(write_batch);
-        self.shard.update_write_sequence_on_recover(index);
+        shard.update_write_sequence_on_recover(index);
 
         self.meta
             .set_property(TERM_KEY, &self.final_term.to_le_bytes());
         // Lock-only TxnFileRef commands update properties without writing an SST.
-        if let Some(txn_file_ref) = self.shard.get_property(kvengine::TXN_FILE_REF) {
+        if let Some(txn_file_ref) = shard.get_property(kvengine::TXN_FILE_REF) {
             self.meta
                 .set_property_bytes(kvengine::TXN_FILE_REF, txn_file_ref);
         }
@@ -893,22 +816,22 @@ mod tests {
         let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
         let first_index = meta.data_sequence + 1;
 
-        // Run chunk loading on the replay pool to avoid nesting blocking executors.
-        let pool = Pool::new(1);
-        let replay = pool
-            .pool
-            .spawn_handle(async move {
-                let mut replayer =
-                    Replayer::new(&engine, raft, region, shard, meta, target).await?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(tikv_util::init_task_local(async move {
+                let mut replayer = Replayer::new(&engine, raft, region, meta, target)?;
                 replayer
                     .preprocess_block(entries, first_index, target)
                     .await?;
                 replayer.begin_tail().await?;
                 assert!(engine.get_txn_chunk_manager().get(chunk_id).is_none());
                 replayer.finish_tail().await
-            })
+            }))
             .unwrap();
-        futures::executor::block_on(replay).unwrap().unwrap();
     }
 
     fn lock_filter_snapshot(cfs: &[usize], split: bool) -> (kvenginepb::ChangeSet, bytes::Bytes) {
@@ -963,7 +886,11 @@ mod tests {
             .get_runtime()
             .block_on(engine.fs.create(41, bytes, DfsOptions::default()))
             .unwrap();
-        let filter = futures::executor::block_on(lock_table_filter(&engine, &meta)).unwrap();
+        let filter = engine
+            .fs
+            .get_runtime()
+            .block_on(lock_table_filter(&engine, &meta))
+            .unwrap();
         assert_eq!(
             filter(meta.id, 41, &meta.all_files()[&41]),
             cfs.contains(&kvengine::LOCK_CF)
@@ -1000,7 +927,11 @@ mod tests {
             .unwrap();
         std::fs::remove_file(engine.opts.local_dirs[0].join(kvengine::new_sst_filename(41)))
             .unwrap();
-        let filter = futures::executor::block_on(lock_table_filter(&engine, &meta)).unwrap();
+        let filter = engine
+            .fs
+            .get_runtime()
+            .block_on(lock_table_filter(&engine, &meta))
+            .unwrap();
         assert_eq!(
             filter(meta.id, 41, &meta.all_files()[&41]),
             cfs.contains(&kvengine::LOCK_CF)
@@ -1018,7 +949,11 @@ mod tests {
             bytes,
         )
         .unwrap();
-        let filter = futures::executor::block_on(lock_table_filter(&engine, &meta)).unwrap();
+        let filter = engine
+            .fs
+            .get_runtime()
+            .block_on(lock_table_filter(&engine, &meta))
+            .unwrap();
         assert!(filter(meta.id, 41, &meta.all_files()[&41]));
     }
 
@@ -1035,7 +970,10 @@ mod tests {
             .get_runtime()
             .block_on(engine.fs.create(41, corrupt.into(), DfsOptions::default()))
             .unwrap();
-        futures::executor::block_on(lock_table_filter(&engine, &meta))
+        engine
+            .fs
+            .get_runtime()
+            .block_on(lock_table_filter(&engine, &meta))
             .err()
             .expect("corrupt footer must fail");
     }
