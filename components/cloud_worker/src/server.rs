@@ -96,7 +96,7 @@ use crate::{
     remote_cop_batch::handle_remote_coprocessor_batch,
     txn_chunk,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::{Permit, PermitError, WorkerLifecycle, WorkerLimiter},
+    worker_limiter::{AcceptedWork, Permit, PermitError, WorkerLifecycle, WorkerLimiter},
     write_sst,
     write_sst::WriteSstManager,
 };
@@ -352,25 +352,35 @@ where
     let Some(work) = ctx.lifecycle.try_admit() else {
         return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
     };
-    spawn_admitted_and_await(&ctx.thread_pool, async move {
-        let _work = work;
-        f.await
-    })
+    spawn_admitted_and_await(
+        &ctx.thread_pool,
+        SpawnAdmission::AcceptedWork { _work: work },
+        f,
+    )
     .await
 }
 
-/// Runs an already-admitted handler on the worker runtime. The future owns
-/// admission so dropping the HTTP waiter detaches the task without releasing
-/// its resources. A join failure returns HTTP 500.
+enum SpawnAdmission {
+    AcceptedWork { _work: AcceptedWork },
+    Permit { _permit: Permit },
+}
+
+/// Runs an already-admitted handler on the worker runtime. The spawned task
+/// owns admission so dropping the HTTP waiter detaches the task without
+/// releasing its resources. A join failure returns HTTP 500.
 async fn spawn_admitted_and_await<F>(
     thread_pool: &tokio::runtime::Handle,
+    admission: SpawnAdmission,
     f: F,
 ) -> hyper::Result<hyper::Response<Body>>
 where
     F: Future<Output = hyper::Result<hyper::Response<Body>>> + Send + 'static,
 {
     thread_pool
-        .spawn(tikv_util::init_task_local(f))
+        .spawn(tikv_util::init_task_local(async move {
+            let _admission = admission;
+            f.await
+        }))
         .await
         .unwrap_or_else(|err| {
             error!("worker task failed"; "err" => %err);
@@ -403,13 +413,12 @@ async fn handle_compaction(
     match res {
         Ok(Ok(permit)) => {
             fail::fail_point!("worker_compaction_after_admission");
-            // The permit already owns lifecycle admission. Move it into the task
-            // so closure cannot reject the handoff and disconnect cannot end it.
-            let execute = handle_compaction_internal(ctx.clone(), comp_req);
-            spawn_admitted_and_await(&ctx.thread_pool, async move {
-                let _permit = permit;
-                execute.await
-            })
+            // Reuse the permit's lifecycle admission even if admission has closed.
+            spawn_admitted_and_await(
+                &ctx.thread_pool,
+                SpawnAdmission::Permit { _permit: permit },
+                handle_compaction_internal(ctx.clone(), comp_req),
+            )
             .await
         }
         Ok(Err(PermitError::Closed)) => {
@@ -931,11 +940,11 @@ async fn handle_coprocessor(
     let Some(work) = ctx.lifecycle.try_admit() else {
         return Ok(coprocessor_draining_response());
     };
-    let handler = handle_remote_coprocessor(ctx.clone(), parts, body, cancellation);
-    spawn_admitted_and_await(&ctx.thread_pool, async move {
-        let _work = work;
-        handler.await
-    })
+    spawn_admitted_and_await(
+        &ctx.thread_pool,
+        SpawnAdmission::AcceptedWork { _work: work },
+        handle_remote_coprocessor(ctx.clone(), parts, body, cancellation),
+    )
     .await
 }
 
