@@ -108,6 +108,24 @@ pub struct ReadIndexQueue {
 }
 
 impl ReadIndexQueue {
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn capacities(&self) -> [(&'static str, usize); 2] {
+        [
+            ("read_queue", self.reads.capacity()),
+            ("read_contexts", self.contexts.capacity()),
+        ]
+    }
+
+    /// Releases empty queue capacity without changing pending reads or retries.
+    pub fn trim_for_cold(&mut self) {
+        if self.reads.is_empty() {
+            self.reads.shrink_to_fit();
+        }
+        if self.contexts.is_empty() {
+            self.contexts.shrink_to_fit();
+        }
+    }
+
     /// Check it's necessary to retry pending read requests or not.
     /// Return true if all such conditions are satisfied:
     /// 1. more than an election timeout elapsed from the last request push;
@@ -459,6 +477,31 @@ mod memtrace {
 #[cfg(test)]
 mod read_index_ctx_tests {
     use super::*;
+
+    #[test]
+    fn test_cold_trim_preserves_pending_read_and_retry() {
+        let mut queue = ReadIndexQueue::default();
+        let id = Uuid::new_v4();
+        queue.push_back(
+            ReadIndexRequest::with_command(
+                id,
+                RaftCmdRequest::default(),
+                Callback::None,
+                monotonic_raw_now(),
+            ),
+            false,
+        );
+        queue.retry_countdown = 7;
+        let contexts = queue.contexts.clone();
+        queue.trim_for_cold();
+        assert_eq!(queue.reads.front().unwrap().id, id);
+        assert_eq!(queue.contexts, contexts);
+        assert_eq!(queue.retry_countdown, 7);
+        queue.clear_all(None);
+        queue.trim_for_cold();
+        assert_eq!(queue.reads.capacity(), 0);
+        assert_eq!(queue.contexts.capacity(), 0);
+    }
 
     #[test]
     fn test_next_unresolved_timeout_after_uses_oldest_pending_read() {

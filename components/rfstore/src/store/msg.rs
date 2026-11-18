@@ -187,6 +187,8 @@ pub(crate) enum ApplyMsg {
     Maintenance {
         region_id: u64,
     },
+    /// Release idle apply capacity in order with writes when entering Cold.
+    TrimForCold,
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
         commit_index: u64,
@@ -292,6 +294,11 @@ pub enum StoreMsg {
         callback: Box<dyn FnOnce(ColdPeerStateSnapshot) + Send>,
     },
     #[cfg(any(test, feature = "testexport"))]
+    QueryPeerMemory {
+        region_id: u64,
+        callback: Box<dyn FnOnce(PeerMemorySnapshot) + Send>,
+    },
+    #[cfg(any(test, feature = "testexport"))]
     PdStoreHeartbeatTick,
 }
 
@@ -329,6 +336,21 @@ pub struct ColdPeerStateSnapshot {
     pub temp_regular_count: usize,
     /// Details for Regular and TempRegular peers.
     pub non_cold_peers: Vec<NonColdPeerState>,
+}
+
+/// Retained buffer capacities of one peer, sampled without waking it.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Debug, Default)]
+pub struct PeerMemorySnapshot {
+    /// Local replica identity.
+    pub peer_id: u64,
+    /// Whether this peer currently skips regular ticks.
+    pub cold: bool,
+    /// Whether every scheduled apply task has finished, including Cold
+    /// trimming.
+    pub apply_idle: bool,
+    /// Named capacities in elements, except inflight buffers measured in bytes.
+    pub capacities: Vec<(&'static str, usize)>,
 }
 
 impl fmt::Debug for StoreMsg {

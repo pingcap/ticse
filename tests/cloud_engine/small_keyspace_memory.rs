@@ -42,12 +42,20 @@
 //! `SMALL_KS_MEM_PROFILE_DIR` set and `MALLOC_CONF=prof:true`, a heap profile
 //! is dumped at every checkpoint, so two checkpoints can be diffed with
 //! `jeprof --base`.
+//!
+//! `test_cold_region_releases_buffers_and_wakes` explicitly enables Cold and
+//! asserts retained capacities on every replica before and after encrypted
+//! bursts, flushes, and wakeups. To also measure actual jemalloc allocations,
+//! run `test_cold_region_memory_footprint` alone with the same features and
+//! `--ignored --nocapture`. Its bytes per target peer are measured above the
+//! boot baseline and include shared engine/cache costs, not just rfstore
+//! buffers.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     env,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -56,9 +64,19 @@ use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use pd_client::PdClient;
-use test_cloud_server::{ServerCluster, alloc_node_id_vec, client::ClusterClient};
+use rfstore::{
+    RaftRouter, RaftStoreRouter,
+    store::{ColdRegionPolicy, PeerMemorySnapshot, StoreMsg},
+};
+use test_cloud_server::{
+    ServerCluster, ServerClusterBuilder, alloc_node_id_vec, client::ClusterClient,
+};
 use test_pd_client::{PdClientExt, TestPdClient};
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize, info};
+use tikv_util::{
+    codec::bytes::encode_bytes,
+    config::{ReadableDuration, ReadableSize},
+    info,
+};
 
 use crate::i_to_key_with_keyspace;
 
@@ -334,4 +352,182 @@ fn test_small_keyspace_memory_footprint() {
     println!("{}", recorder.report());
     info!("small keyspace memory report"; "report" => recorder.report());
     cluster.stop();
+}
+
+fn query_peer_memory(router: &RaftRouter, region_id: u64) -> PeerMemorySnapshot {
+    let (tx, rx) = mpsc::channel();
+    router.send_store_msg(StoreMsg::QueryPeerMemory {
+        region_id,
+        callback: Box::new(move |snapshot| tx.send(snapshot).unwrap()),
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap()
+}
+
+/// Checks each replica directly: a process-wide Cold gauge can include
+/// unrelated regions, and entering Cold does not imply the asynchronous trim
+/// has finished.
+fn wait_cold_buffers_released(routers: &[RaftRouter], region_ids: &[u64]) {
+    for router in routers {
+        for &region_id in region_ids {
+            let start = Instant::now();
+            loop {
+                let snapshot = query_peer_memory(router, region_id);
+                if snapshot.cold && snapshot.apply_idle {
+                    assert!(snapshot.peer_id != 0);
+                    assert!(
+                        snapshot
+                            .capacities
+                            .iter()
+                            .all(|(_, capacity)| *capacity == 0),
+                        "region {}: {:?}",
+                        region_id,
+                        snapshot
+                    );
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "region {}: {:?}",
+                    region_id,
+                    snapshot
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn run_cold_region_memory_test(keyspace_count: u32, mut recorder: Option<MemoryRecorder>) {
+    test_util::init_log_for_test();
+    let routers = Arc::new(Mutex::new(HashMap::new()));
+    let hook_routers = routers.clone();
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(NODE_COUNT), |_, conf| {
+        conf.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
+        conf.raft_store.cold_region.max_ts_threshold = ReadableDuration::millis(100);
+        conf.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
+        // Reclamation must come from entering Cold, not periodic maintenance.
+        conf.raft_store.maintenance_tick_interval = ReadableDuration::hours(1);
+    })
+    .memory_capacity_ratio(1.0 / NODE_COUNT as f64)
+    .before_run_server(move |node_id, server| {
+        hook_routers
+            .lock()
+            .unwrap()
+            .insert(node_id, server.get_raft_router());
+    })
+    .build();
+    cluster.wait_region_replicated(&[], NODE_COUNT);
+    let routers: Vec<_> = routers.lock().unwrap().values().cloned().collect();
+    let pd = cluster.get_pd_client();
+    if let Some(recorder) = recorder.as_mut() {
+        recorder.checkpoint("cold_boot");
+    }
+
+    // Create encrypted whole-keyspace regions so both crypt scratch buffers run.
+    let keyspace_ids: Vec<_> = (1..=keyspace_count).collect();
+    for &id in &keyspace_ids {
+        pd.set_keyspace_encryption(
+            id,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    split_keyspaces(&pd, &keyspace_ids);
+    for &id in &keyspace_ids {
+        cluster.wait_region_replicated(&keyspace_region_key(id), NODE_COUNT);
+    }
+    let region_ids: Vec<_> = keyspace_ids
+        .iter()
+        .map(|&id| region_id_of(&pd, id))
+        .collect();
+    wait_cold_buffers_released(&routers, &region_ids);
+    if let Some(recorder) = recorder.as_mut() {
+        recorder.peer_count = routers.len() * region_ids.len();
+        recorder.checkpoint("cold_empty");
+    }
+
+    let mut client = cluster.new_client();
+    for round in 0..2 {
+        // Burst from Cold, then flush every region. Keep the encrypted entry below
+        // the oversized-buffer threshold so the Cold trim itself must release it.
+        let put_time = tikv_util::time::Instant::now();
+        for (&id, &region_id) in keyspace_ids.iter().zip(&region_ids) {
+            client.put_kv(0..BURST_KEYS, i_to_key_with_keyspace(id), |_| {
+                vec![b'a' + round; 512]
+            });
+            let mut encryption_capacity = 0;
+            for router in &routers {
+                let start = Instant::now();
+                loop {
+                    let snapshot = query_peer_memory(router, region_id);
+                    if snapshot.apply_idle
+                        && snapshot
+                            .capacities
+                            .iter()
+                            .any(|(name, capacity)| *name == "decryption" && *capacity > 0)
+                    {
+                        assert!(!snapshot.cold, "{:?}", snapshot);
+                        encryption_capacity += snapshot
+                            .capacities
+                            .iter()
+                            .find(|(name, _)| *name == "encryption")
+                            .unwrap()
+                            .1;
+                        break;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "burst never populated scratch: {:?}",
+                        snapshot
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            assert!(encryption_capacity > 0);
+        }
+        for &region_id in &region_ids {
+            cluster.flush_memtable(region_id).unwrap();
+        }
+        wait_cold_buffers_released(&routers, &region_ids);
+        if let Some(recorder) = recorder.as_mut() {
+            recorder.checkpoint(&format!("cold_after_burst_{round}"));
+        }
+
+        // Read while Cold, then the next round wakes the replicas with writes.
+        for &id in &keyspace_ids {
+            for i in 0..BURST_KEYS {
+                let key = i_to_key_with_keyspace(id)(i);
+                assert_eq!(
+                    client.must_get_key(&key, put_time).0,
+                    vec![b'a' + round; 512]
+                );
+            }
+        }
+    }
+    if let Some(recorder) = recorder.as_ref() {
+        println!("{}", recorder.report());
+        let boot = recorder.checkpoints[0].1;
+        for (name, allocated) in &recorder.checkpoints[1..] {
+            println!(
+                "{name}: {} allocated bytes per target peer above boot (includes shared engine/cache costs)",
+                recorder.per_peer(*allocated as i64 - boot as i64)
+            );
+        }
+    }
+    cluster.stop();
+}
+
+#[test]
+fn test_cold_region_releases_buffers_and_wakes() {
+    run_cold_region_memory_test(2, None);
+}
+
+#[test]
+#[ignore = "memory measurement harness, run alone with the jemalloc feature"]
+fn test_cold_region_memory_footprint() {
+    let recorder = MemoryRecorder::new(env::var("SMALL_KS_MEM_PROFILE_DIR").ok());
+    run_cold_region_memory_test(env_or("SMALL_KS_MEM_KEYSPACES", 32), Some(recorder));
 }

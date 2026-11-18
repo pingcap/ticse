@@ -1923,6 +1923,25 @@ impl<'a> StoreMsgHandler<'a> {
                 callback(snapshot);
             }
             #[cfg(any(test, feature = "testexport"))]
+            StoreMsg::QueryPeerMemory {
+                region_id,
+                callback,
+            } => {
+                let states = self.ctx.get_peer(region_id);
+                let fsm = states.peer_fsm.lock().unwrap();
+                let applier = states.applier.lock().unwrap();
+                let tasks = states.apply_task_state.lock().unwrap();
+                let mut capacities = fsm.peer.retained_capacities();
+                capacities.extend(applier.retained_capacities());
+                capacities.push(("apply_tasks", tasks.pending_msgs.capacity()));
+                callback(PeerMemorySnapshot {
+                    peer_id: fsm.peer_id(),
+                    cold: fsm.peer.is_cold(),
+                    apply_idle: !tasks.is_running && tasks.pending_msgs.is_empty(),
+                    capacities,
+                });
+            }
+            #[cfg(any(test, feature = "testexport"))]
             StoreMsg::PdStoreHeartbeatTick => {
                 self.on_pd_heartbeat_tick();
             }

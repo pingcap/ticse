@@ -479,12 +479,12 @@ impl PeerFsm {
             .send_store(StoreMsg::PeerStartupConnected(self.region_id()));
     }
 
-    pub(crate) fn refresh_cold_state(&mut self, ctx: &RaftContext) {
+    pub(crate) fn refresh_cold_state(&mut self, ctx: &mut RaftContext) {
         let state = self.evaluate_cold_state(ctx);
         self.set_cold_state(ctx, state, cold_state_reason(state));
     }
 
-    fn initialize_cold_state(&mut self, ctx: &RaftContext) {
+    fn initialize_cold_state(&mut self, ctx: &mut RaftContext) {
         let state = if ctx.cfg.cold_region.policy == ColdRegionPolicy::Disabled {
             ColdPeerState::Regular
         } else if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id()) {
@@ -506,7 +506,7 @@ impl PeerFsm {
 
     fn update_cold_state_with_shard(
         &mut self,
-        ctx: &RaftContext,
+        ctx: &mut RaftContext,
         shard: &Shard,
         estimated_size: u64,
     ) -> bool {
@@ -517,18 +517,19 @@ impl PeerFsm {
 
     fn set_cold_state(
         &mut self,
-        ctx: &RaftContext,
+        ctx: &mut RaftContext,
         state: ColdPeerState,
         reason: &'static str,
     ) -> bool {
         let previous_state = self.peer.cold_state();
         self.peer.set_cold_state(state, reason);
-        if previous_state != ColdPeerState::Cold
-            && state == ColdPeerState::Cold
-            && self.peer.take_region_meta_heartbeat_pending()
-            && self.peer.is_leader()
-        {
-            self.peer.heartbeat_pd(ctx, true);
+        if previous_state != ColdPeerState::Cold && state == ColdPeerState::Cold {
+            // Serialize reclamation with apply; the applier may still be finishing
+            // the batch whose result allowed this peer to become Cold.
+            ctx.apply_msgs.msgs.push(ApplyMsg::TrimForCold);
+            if self.peer.take_region_meta_heartbeat_pending() && self.peer.is_leader() {
+                self.peer.heartbeat_pd(ctx, true);
+            }
         }
         if previous_state != state {
             ctx.global.coprocessor_host.on_region_changed(

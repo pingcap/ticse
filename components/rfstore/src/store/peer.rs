@@ -1118,6 +1118,7 @@ impl Peer {
                 COLD_REGION_STATE_TRANSITION_COUNTER_VEC.temp_regular.inc();
             }
             ColdPeerState::Cold => {
+                self.trim_for_cold();
                 COLD_REGION_COUNT.inc();
                 COLD_REGION_STATE_TRANSITION_COUNTER_VEC.cold.inc();
             }
@@ -1129,6 +1130,55 @@ impl Peer {
             "state" => ?state,
             "reason" => reason,
         );
+    }
+
+    /// Releases idle capacity before regular maintenance stops in Cold.
+    /// Pending reads, replication progress, and transaction locks remain
+    /// intact.
+    fn trim_for_cold(&mut self) {
+        self.raft_group.raft.maybe_free_inflight_buffers();
+        self.encryption_buf = Vec::new();
+        if self.proposals.queue.is_empty() {
+            self.proposals.queue.shrink_to_fit();
+        }
+        self.pending_reads.trim_for_cold();
+        if self.pending_apply_results.is_empty() {
+            self.pending_apply_results.shrink_to_fit();
+        }
+        if self.cmd_epoch_checker.proposed_admin_cmd.is_empty() {
+            self.cmd_epoch_checker.proposed_admin_cmd.shrink_to_fit();
+        }
+        if self.peers_start_pending_time.is_empty() {
+            self.peers_start_pending_time.shrink_to_fit();
+        }
+        if self.down_peer_ids.is_empty() {
+            self.down_peer_ids.shrink_to_fit();
+        }
+        if self.check_stale_peers.is_empty() {
+            self.check_stale_peers.shrink_to_fit();
+        }
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn retained_capacities(&self) -> Vec<(&'static str, usize)> {
+        let mut capacities = vec![
+            (
+                "inflight_bytes",
+                self.raft_group.raft.inflight_buffers_size(),
+            ),
+            ("encryption", self.encryption_buf.capacity()),
+            ("proposals", self.proposals.queue.capacity()),
+            ("apply_results", self.pending_apply_results.capacity()),
+            (
+                "admin_commands",
+                self.cmd_epoch_checker.proposed_admin_cmd.capacity(),
+            ),
+            ("pending_peers", self.peers_start_pending_time.capacity()),
+            ("down_peers", self.down_peer_ids.capacity()),
+            ("stale_peers", self.check_stale_peers.capacity()),
+        ];
+        capacities.extend(self.pending_reads.capacities());
+        capacities
     }
 
     /// Stops tracking this peer as cold without recording a runtime state

@@ -484,8 +484,11 @@ Per-peer memory.
   per-peer fixed cost and retained capacity dominate process memory.
 - Per-peer buffers and queues must not keep their high-water capacity: reused
   encryption/decryption buffers are dropped after large entries, rarely used
-  change-set maps are freed once empty, and raft-rs inflight buffers are freed
-  on the maintenance tick.
+  change-set maps are freed once empty, and idle raft-rs inflight buffers are
+  freed on maintenance ticks and every transition into `Cold`. Cold entry also
+  drops crypt scratch and empty queue/cache capacity, with apply-side trimming
+  serialized through `ApplyMsg::TrimForCold`; live reads, replication progress,
+  callbacks, and transaction locks are preserved when regular ticks stop.
 - Rarely set large fields are boxed to keep `PeerFsm` within its allocation
   size class.
 - `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and
