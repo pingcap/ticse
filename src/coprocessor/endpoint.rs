@@ -334,7 +334,7 @@ pub(crate) fn prepare_cpu_token_runtime_check(
 
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
-const SIZE_DISCOUNT_PERCENT: usize = 50;
+pub(super) const SIZE_DISCOUNT_PERCENT: usize = 50;
 
 fn is_db9_index_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) -> bool {
     matches!(
@@ -9469,15 +9469,26 @@ mod tests {
         context.set_region_id(11);
         context.set_resource_group_tag(b"rg-cop".to_vec());
 
-        let mut inner_a = ReqContextInner::default_for_test();
-        inner_a.context = context.clone();
-        inner_a.ranges = vec![make_key_range(b"a", b"d"), make_key_range(b"e", b"h")];
-        let req_ctx_a: ReqContext = inner_a.into();
-
-        let mut inner_b = ReqContextInner::default_for_test();
-        inner_b.context = context.clone();
-        inner_b.ranges = vec![make_key_range(b"m", b"z")];
-        let req_ctx_b: ReqContext = inner_b.into();
+        let req_ctx_a = ReqContext::new(
+            context.clone(),
+            vec![make_key_range(b"a", b"d"), make_key_range(b"e", b"h")],
+            Duration::from_secs(100),
+            None,
+            None,
+            TimeStamp::max(),
+            None,
+            None,
+        );
+        let req_ctx_b = ReqContext::new(
+            context.clone(),
+            vec![make_key_range(b"m", b"z")],
+            Duration::from_secs(100),
+            None,
+            None,
+            TimeStamp::max(),
+            None,
+            None,
+        );
 
         let user_read_tags = [
             ReqTag::select,

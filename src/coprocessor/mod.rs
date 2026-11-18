@@ -498,8 +498,10 @@ impl ReqContext {
 
     /// Returns the ascending raw outer-key span `(min_start, max_end)` across
     /// all request ranges, or `None` when `ranges` is empty.
+    #[inline]
     pub(crate) fn raw_key_span(&self) -> Option<(&[u8], &[u8])> {
-        raw_key_span(&self.ranges)
+        (!self.ranges.is_empty())
+            .then_some((self.lower_bound.as_slice(), self.upper_bound.as_slice()))
     }
 }
 
