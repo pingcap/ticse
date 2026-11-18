@@ -1298,9 +1298,16 @@ impl<T> ThroughputFairQueue<T> {
         self.barriers.front().map_or(u64::MAX, |task| task.sequence)
     }
 
-    // An empty batch has no remaining-byte limit, so even an oversized unit
-    // can make progress. Otherwise leave a non-fitting winner in the queue.
+    #[cfg(test)]
     fn pop(&mut self, remaining_bytes: Option<u64>) -> Option<(T, bool, u64, Option<Duration>)> {
+        self.pop_if(|size| remaining_bytes.is_none_or(|remaining| size <= remaining))
+    }
+
+    // Check the winner before charging or dequeuing it.
+    fn pop_if(
+        &mut self,
+        accept: impl FnOnce(u64) -> bool,
+    ) -> Option<(T, bool, u64, Option<Duration>)> {
         let barrier_sequence = self.barrier_sequence();
         let mut best_blocked = None;
         let selected_keyspace = self
@@ -1322,7 +1329,7 @@ impl<T> ThroughputFairQueue<T> {
         let selected_size = selected_keyspace
             .map(|(_, cost)| cost)
             .or_else(|| self.barriers.front().map(|task| task.cost))?;
-        if remaining_bytes.is_some_and(|remaining| selected_size > remaining) {
+        if !accept(selected_size) {
             return None;
         }
 
@@ -1420,13 +1427,13 @@ impl PersistQueue {
         }
     }
 
-    fn pop(
+    fn pop_if(
         &mut self,
-        remaining_bytes: Option<u64>,
+        accept: impl FnOnce(u64) -> bool,
     ) -> Option<(PersistUnit, bool, u64, Option<Duration>)> {
         match self {
             Self::Fifo(queue) => queue.pop_front().map(|unit| (unit, false, 0, None)),
-            Self::Fair(queue) => queue.pop(remaining_bytes),
+            Self::Fair(queue) => queue.pop_if(accept),
         }
     }
 
@@ -1551,7 +1558,7 @@ impl IoWorker {
         IO_FAIR_ENABLED.set(i64::from(self.pending.is_fair()));
         IO_PERSIST_BATCH_TARGET_BYTES.set(self.max_batch_size as i64);
         if self.pending.is_fair() {
-            self.run_fair();
+            self.run_fair(&fair_metrics::NONFITTING_BATCH_BYTES.with_label_values(&["flush"]));
         } else {
             self.run_fifo();
         }
@@ -1620,7 +1627,7 @@ impl IoWorker {
         }
     }
 
-    fn run_fair(&mut self) {
+    fn run_fair(&mut self, nonfitting_batches: &prometheus::Histogram) {
         let mut stopping = false;
         loop {
             if self.pending.len() == 0 && !stopping {
@@ -1666,9 +1673,14 @@ impl IoWorker {
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
                 let remaining_bytes = (!tasks.is_empty())
                     .then(|| (self.max_batch_size - total_estimated_size) as u64);
-                let Some((unit, barrier, charged_cost, barrier_wait)) =
-                    self.pending.pop(remaining_bytes)
-                else {
+                let selected = self.pending.pop_if(|size| {
+                    if remaining_bytes.is_some_and(|remaining| size > remaining) {
+                        nonfitting_batches.observe(total_estimated_size as f64);
+                        return false;
+                    }
+                    true
+                });
+                let Some((unit, barrier, charged_cost, barrier_wait)) = selected else {
                     break;
                 };
                 IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
@@ -2845,8 +2857,8 @@ mod tests {
             engines.raft.apply(&batch);
             build_persist_units(batch, true)
         });
-        let combined_size =
-            units[0].0[0].raft_wb.estimated_size() + units[1].0[0].raft_wb.estimated_size();
+        let prefix_size = units[0].0[0].raft_wb.estimated_size();
+        let combined_size = prefix_size + units[1].0[0].raft_wb.estimated_size();
         let max_batch_size = if barrier_fits {
             combined_size
         } else {
@@ -2871,7 +2883,21 @@ mod tests {
                 .unwrap();
         }
         sender.send(None).unwrap();
-        worker.run();
+        let misses = prometheus::Histogram::with_opts(prometheus::HistogramOpts::new(
+            "test_nonfitting_batch_bytes",
+            "Selected bytes before a non-fitting winner",
+        ))
+        .unwrap();
+        worker.run_fair(&misses);
+        assert_eq!(misses.get_sample_count(), u64::from(!barrier_fits));
+        assert_eq!(
+            misses.get_sample_sum(),
+            if barrier_fits {
+                0.0
+            } else {
+                prefix_size as f64
+            }
+        );
         let raft_dir = engines.raft.dir.clone();
         let mut cfg = rfengine::RfEngineConfig::default();
         cfg.wal_sync_dir = engines
