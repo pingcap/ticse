@@ -365,7 +365,11 @@ fn input_stream(
 fn test_pool_handle_forwards_submission_and_results() {
     let (control, rpc) = pool(1, 1);
     let cloned = rpc.clone();
-    assert!(Arc::ptr_eq(&rpc.0, &cloned.0));
+    assert!(
+        rpc.codec_handle()
+            .inner
+            .ptr_eq(&cloned.codec_handle().inner)
+    );
     drop(rpc);
     let rpc = cloned;
     for task_id in [None, Some(99)] {
@@ -455,7 +459,7 @@ fn test_pool_handle_cancellation_and_result_future_do_not_retain_backend() {
         future::pending::<()>(),
     );
     assert!(!control.poll_one(RpcTaskType::StreamRecv));
-    let inner = Arc::downgrade(&rpc.0);
+    let inner = rpc.codec_handle().inner;
     drop(rpc);
     assert!(inner.upgrade().is_none());
     control.shutdown();
@@ -472,19 +476,14 @@ fn test_dispatch_rejects_transport_types_without_estimation_or_execution() {
         let records = Arc::new(Records::default());
         let mut codec = TestCodec::new();
         codec.forbid_estimation = true;
-        let result = rpc.codec_handle().dispatch_codec(
-            42,
-            kind,
-            None,
-            Work::new(0, true, 8, &records),
-            codec,
-        );
+        let handle = rpc.codec_handle();
+        let result = handle.dispatch_codec(42, kind, None, Work::new(0, true, 8, &records), codec);
         assert!(matches!(
             result.now_or_never().unwrap(),
             Err(RpcWorkerError::Internal(_))
         ));
         assert!(control.0.lock().submissions.is_empty());
-        assert!(rpc.0.keyspace_context_registry.slot(42).read().is_empty());
+        assert!(handle.registry.slot_for_test(42).read().is_empty());
         assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
     }
 }
@@ -547,7 +546,7 @@ fn test_dispatch_stream_context_is_lazy_reused_and_does_not_borrow_the_producer(
         Work::new(0, false, 1, &records),
         &codec,
     );
-    assert!(context.keyspace_ctx.is_none());
+    assert!(context.keyspace_ctx().is_none());
     assert!(inline.now_or_never().unwrap().unwrap().is_some());
     assert!(matches!(
         rx.try_recv(),
@@ -562,7 +561,7 @@ fn test_dispatch_stream_context_is_lazy_reused_and_does_not_borrow_the_producer(
         Work::new(1, true, 8, &records),
         &codec,
     );
-    let ctx = Arc::downgrade(context.keyspace_ctx.as_ref().unwrap());
+    let ctx = Arc::downgrade(context.keyspace_ctx().unwrap());
     assert!(
         first.now_or_never().unwrap().unwrap().is_none(),
         "stream submission must not wait for execution"
@@ -581,7 +580,7 @@ fn test_dispatch_stream_context_is_lazy_reused_and_does_not_borrow_the_producer(
     );
     assert!(Arc::ptr_eq(
         &ctx.upgrade().unwrap(),
-        context.keyspace_ctx.as_ref().unwrap()
+        context.keyspace_ctx().unwrap()
     ));
     assert!(second.now_or_never().unwrap().unwrap().is_none());
     let other_handle = rpc.codec_handle();
@@ -596,7 +595,7 @@ fn test_dispatch_stream_context_is_lazy_reused_and_does_not_borrow_the_producer(
     );
     assert!(Arc::ptr_eq(
         &ctx.upgrade().unwrap(),
-        other_context.keyspace_ctx.as_ref().unwrap(),
+        other_context.keyspace_ctx().unwrap(),
     ));
     drop(unpolled);
     drop(other_context);
@@ -655,7 +654,7 @@ fn test_expired_submission_waits_for_execution_capacity_before_inline_fallback()
             collector.then_some(&mut context),
             FallbackInput {
                 work: Work::new(1, true, 8, &records),
-                backlog: ctx.in_spawn_limiter.clone(),
+                backlog: ctx.in_spawn_limiter().clone(),
                 execution: handle.heavy_codec_limiter.clone(),
             },
             &codec,
@@ -666,7 +665,7 @@ fn test_expired_submission_waits_for_execution_capacity_before_inline_fallback()
         // capacity, without submitting a worker or delivering a channel reply.
         assert!(result.as_mut().now_or_never().is_none());
         assert!(result.as_mut().now_or_never().is_none());
-        assert_eq!(ctx.in_spawn_limiter.in_use(), 1);
+        assert_eq!(ctx.in_spawn_limiter().in_use(), 1);
         assert_eq!(handle.heavy_codec_limiter.waiting(), 1);
         assert!(records.executions.lock().is_empty());
         assert!(control.0.lock().submissions.is_empty());
@@ -688,7 +687,7 @@ fn test_expired_submission_waits_for_execution_capacity_before_inline_fallback()
         assert_eq!(records.executions.lock().len(), 1);
         assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
         assert!(control.0.lock().submissions.is_empty());
-        assert_eq!(ctx.in_spawn_limiter.in_use(), 0);
+        assert_eq!(ctx.in_spawn_limiter().in_use(), 0);
         assert_eq!(handle.heavy_codec_limiter.in_use(), 0);
         assert_eq!(handle.heavy_codec_limiter.waiting(), 0);
         drop(context);
@@ -725,6 +724,7 @@ fn test_stream_validates_before_polling_and_skips_estimation_without_keyspace() 
     }
     for keyspace in [None, Some(0), Some(42)] {
         let (control, rpc) = pool(1, 1);
+        let handle = rpc.codec_handle();
         let records = Arc::new(Records::default());
         let consumed = Arc::new(AtomicUsize::new(0));
         let mut codec = TestCodec::new();
@@ -740,9 +740,7 @@ fn test_stream_validates_before_polling_and_skips_estimation_without_keyspace() 
             consumed.clone(),
             Arc::default(),
         );
-        let output =
-            rpc.codec_handle()
-                .codec_stream(keyspace, RpcTaskType::ServerDecode, source, codec);
+        let output = handle.codec_stream(keyspace, RpcTaskType::ServerDecode, source, codec);
         assert_eq!(consumed.load(Ordering::Relaxed), 0);
         assert_eq!(estimates.load(Ordering::Relaxed), 0);
         let result = drive(&control, output.collect::<Vec<_>>());
@@ -773,14 +771,8 @@ fn test_stream_validates_before_polling_and_skips_estimation_without_keyspace() 
             if keyspace.is_some() { 2 } else { 0 }
         );
         assert!(control.0.lock().submissions.is_empty());
-        assert!(
-            rpc.0
-                .keyspace_context_registry
-                .registry
-                .iter()
-                .all(|slot| slot.read().is_empty())
-        );
-        let empty = rpc.codec_handle().codec_stream(
+        assert!(handle.registry.is_empty());
+        let empty = handle.codec_stream(
             keyspace,
             RpcTaskType::ServerEncode,
             stream::empty::<Work>(),
@@ -863,7 +855,7 @@ fn test_global_codec_concurrency_is_shared_across_streams_and_keyspaces() {
                 input.gate = Some(gate.clone());
                 input.started = Some(started_tx.clone());
                 input.admission = Some((
-                    ctx.in_spawn_limiter.clone(),
+                    ctx.in_spawn_limiter().clone(),
                     handle.heavy_codec_limiter.clone(),
                     1,
                 ));
@@ -929,7 +921,7 @@ fn test_global_codec_concurrency_is_shared_across_streams_and_keyspaces() {
     assert!(
         contexts
             .iter()
-            .all(|ctx| ctx.in_spawn_limiter.in_use() == 0)
+            .all(|ctx| ctx.in_spawn_limiter().in_use() == 0)
     );
 }
 
@@ -1126,8 +1118,14 @@ fn test_pending_codec_operations_do_not_form_pool_cycles_or_leak_on_shutdown() {
                 case,
                 PendingCase::DispatchExecution | PendingCase::StreamExecution
             );
-            let backlog_held =
-                backlog_wait.then(|| context.in_spawn_limiter.acquire().now_or_never().unwrap().0);
+            let backlog_held = backlog_wait.then(|| {
+                context
+                    .in_spawn_limiter()
+                    .acquire()
+                    .now_or_never()
+                    .unwrap()
+                    .0
+            });
             let execution_held = execution_wait.then(|| {
                 handle
                     .heavy_codec_limiter
@@ -1187,12 +1185,12 @@ fn test_pending_codec_operations_do_not_form_pool_cycles_or_leak_on_shutdown() {
                 assert_eq!(handle.heavy_codec_limiter.waiting(), 1);
             }
             if backlog_wait {
-                assert_eq!(context.in_spawn_limiter.waiting(), 1);
+                assert_eq!(context.in_spawn_limiter().waiting(), 1);
             }
             assert!(records.executions.lock().is_empty());
             assert_eq!(records.dropped.load(Ordering::Relaxed), 0);
 
-            let inner = Arc::downgrade(&rpc.0);
+            let inner = handle.inner.clone();
             let queue = Arc::downgrade(&control.0);
             if shutdown {
                 // Shutdown must clean pending work even while strong dispatch
@@ -1232,9 +1230,12 @@ fn test_pending_codec_operations_do_not_form_pool_cycles_or_leak_on_shutdown() {
                 "{:?}",
                 case
             );
-            assert_eq!(context.in_spawn_limiter.waiting(), 0);
+            assert_eq!(context.in_spawn_limiter().waiting(), 0);
             assert_eq!(handle.heavy_codec_limiter.waiting(), 0);
-            assert_eq!(context.in_spawn_limiter.in_use(), usize::from(backlog_wait));
+            assert_eq!(
+                context.in_spawn_limiter().in_use(),
+                usize::from(backlog_wait)
+            );
             assert_eq!(
                 handle.heavy_codec_limiter.in_use(),
                 usize::from(execution_wait)
@@ -1244,7 +1245,7 @@ fn test_pending_codec_operations_do_not_form_pool_cycles_or_leak_on_shutdown() {
             drop(execution_held);
             drop(context);
             assert!(weak_context.upgrade().is_none(), "{:?}", case);
-            assert!(handle.registry.slot(42).read().is_empty());
+            assert!(handle.registry.slot_for_test(42).read().is_empty());
         }
     }
 }
@@ -1289,7 +1290,7 @@ fn test_codec_permit_wait_combines_contended_acquisitions_and_excludes_worker_qu
         let handle = rpc.codec_handle();
         let ctx = handle.registry.get(42);
         let backlog =
-            backlog_wait.then(|| ctx.in_spawn_limiter.acquire().now_or_never().unwrap().0);
+            backlog_wait.then(|| ctx.in_spawn_limiter().acquire().now_or_never().unwrap().0);
         let execution = execution_wait.then(|| {
             handle
                 .heavy_codec_limiter
@@ -1311,7 +1312,7 @@ fn test_codec_permit_wait_combines_contended_acquisitions_and_excludes_worker_qu
         let mut minimum_wait = Duration::ZERO;
         let backlog_start = Instant::now();
         assert!(result.as_mut().now_or_never().is_none());
-        assert_eq!(ctx.in_spawn_limiter.waiting(), usize::from(backlog_wait));
+        assert_eq!(ctx.in_spawn_limiter().waiting(), usize::from(backlog_wait));
         if backlog_wait {
             let start = Instant::now();
             std::thread::sleep(Duration::from_millis(5));
@@ -1394,8 +1395,8 @@ fn test_backlog_backpressure_drains_results_and_records_admission_metrics() {
             2,
             "full backlog must stop polling more input"
         );
-        assert_eq!(ctx.in_spawn_limiter.in_use(), 1);
-        assert_eq!(ctx.in_spawn_limiter.waiting(), 1);
+        assert_eq!(ctx.in_spawn_limiter().in_use(), 1);
+        assert_eq!(ctx.in_spawn_limiter().waiting(), 1);
         assert_eq!(control.0.lock().submissions.len(), 1);
         assert_eq!(
             metric("tikv_rpc_worker_heavy_codec_total", &name, &label, None)
@@ -1461,8 +1462,8 @@ fn test_backlog_backpressure_drains_results_and_records_admission_metrics() {
         control.tick();
         assert_eq!(handle.heavy_codec_limiter.waiting(), 1);
         assert_eq!(consumed.load(Ordering::Relaxed), 3);
-        assert_eq!(ctx.in_spawn_limiter.in_use(), 1);
-        assert_eq!(ctx.in_spawn_limiter.waiting(), 0);
+        assert_eq!(ctx.in_spawn_limiter().in_use(), 1);
+        assert_eq!(ctx.in_spawn_limiter().waiting(), 0);
         drop(held);
         let last = drive(&control, output.by_ref().collect::<Vec<_>>());
         assert_eq!(
@@ -1475,7 +1476,7 @@ fn test_backlog_backpressure_drains_results_and_records_admission_metrics() {
                 16
             )]
         );
-        assert_eq!(ctx.in_spawn_limiter.in_use(), 0);
+        assert_eq!(ctx.in_spawn_limiter().in_use(), 0);
         assert_eq!(handle.heavy_codec_limiter.in_use(), 0);
         assert_eq!(records.dropped.load(Ordering::Relaxed), 3);
         let execution_wait = metric(
@@ -1534,7 +1535,7 @@ fn test_dispatch_propagates_rejection_or_worker_cancellation_without_leaks() {
         assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
         assert!(records.executions.lock().is_empty());
         assert_eq!(handle.heavy_codec_limiter.in_use(), 0);
-        assert!(handle.registry.slot(42).read().is_empty());
+        assert!(handle.registry.slot_for_test(42).read().is_empty());
     }
 }
 
@@ -1594,16 +1595,16 @@ fn test_codec_metadata_and_resolver_do_not_retain_the_backend() {
     let rpc = RpcWorkerPoolHandle::new(backend, &config(1, 1));
     let handle = rpc.codec_handle();
     let cloned = handle.clone();
-    assert!(Arc::ptr_eq(
-        &handle.heavy_codec_limiter.in_use,
-        &cloned.heavy_codec_limiter.in_use
-    ));
+    let (permit, _) = handle.heavy_codec_limiter.acquire().now_or_never().unwrap();
+    assert_eq!(cloned.heavy_codec_limiter.in_use(), 1);
+    drop(permit);
+    assert_eq!(cloned.heavy_codec_limiter.in_use(), 0);
     drop(handle);
     let handle = cloned;
     assert!(Arc::ptr_eq(handle.metrics.as_ref().unwrap(), &metrics));
     let resolver = handle.metrics_key_resolver.clone();
     assert_eq!(resolver(42), KeyspaceMetricsKey::Tail);
-    let inner = Arc::downgrade(&rpc.0);
+    let inner = handle.inner.clone();
     let queue = Arc::downgrade(&control.0);
     drop(rpc);
     drop(control);
@@ -1624,7 +1625,7 @@ fn test_shutdown_does_not_release_a_running_codecs_input_or_execution_permit_ear
     work.gate = Some(gate.clone());
     work.started = Some(started_tx);
     work.admission = Some((
-        ctx.in_spawn_limiter.clone(),
+        ctx.in_spawn_limiter().clone(),
         handle.heavy_codec_limiter.clone(),
         0,
     ));
@@ -1645,7 +1646,7 @@ fn test_shutdown_does_not_release_a_running_codecs_input_or_execution_permit_ear
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         control.shutdown();
         assert_eq!(records.dropped.load(Ordering::Relaxed), 0);
-        assert_eq!(ctx.in_spawn_limiter.in_use(), 0);
+        assert_eq!(ctx.in_spawn_limiter().in_use(), 0);
         assert_eq!(handle.heavy_codec_limiter.in_use(), 1);
         gate.release();
         assert!(thread.join().unwrap());
@@ -1748,7 +1749,7 @@ fn test_stream_observes_offload_changes_and_keeps_its_context_until_eof() {
             worker: false
         }
     );
-    assert!(handle.registry.slot(42).read().is_empty());
+    assert!(handle.registry.slot_for_test(42).read().is_empty());
     enabled.store(true, Ordering::Relaxed);
     tx.unbounded_send(Work::new(1, true, 8, &records)).unwrap();
     assert!(output.next().now_or_never().is_none());
@@ -1760,7 +1761,7 @@ fn test_stream_observes_offload_changes_and_keeps_its_context_until_eof() {
             worker: true
         }
     );
-    assert_eq!(context.upgrade().unwrap().in_spawn_limiter.in_use(), 0);
+    assert_eq!(context.upgrade().unwrap().in_spawn_limiter().in_use(), 0);
     enabled.store(false, Ordering::Relaxed);
     tx.unbounded_send(Work::new(2, true, 8, &records)).unwrap();
     assert_eq!(
@@ -1782,7 +1783,7 @@ fn test_stream_observes_offload_changes_and_keeps_its_context_until_eof() {
 fn test_stream_falls_back_after_submission_state_expires_without_duplicate_results() {
     let (control, rpc) = pool(1, 2);
     let handle = rpc.codec_handle();
-    let inner = Arc::downgrade(&rpc.0);
+    let inner = handle.inner.clone();
     let records = Arc::new(Records::default());
     let (tx, rx) = futures::channel::mpsc::unbounded();
     let mut output =
@@ -1803,7 +1804,7 @@ fn test_stream_falls_back_after_submission_state_expires_without_duplicate_resul
     // The expired pool falls back locally while retaining backlog capacity
     // through the shared execution-permit wait.
     assert!(output.next().now_or_never().is_none());
-    assert_eq!(handle.registry.get(42).in_spawn_limiter.in_use(), 1);
+    assert_eq!(handle.registry.get(42).in_spawn_limiter().in_use(), 1);
     assert_eq!(handle.heavy_codec_limiter.waiting(), 1);
     assert_eq!(records.executions.lock().len(), 1);
     assert_eq!(control.0.lock().submissions.len(), 1);
@@ -1815,7 +1816,7 @@ fn test_stream_falls_back_after_submission_state_expires_without_duplicate_resul
             worker: false
         }
     );
-    assert_eq!(handle.registry.get(42).in_spawn_limiter.in_use(), 0);
+    assert_eq!(handle.registry.get(42).in_spawn_limiter().in_use(), 0);
     assert_eq!(handle.heavy_codec_limiter.in_use(), 0);
     assert_eq!(handle.heavy_codec_limiter.waiting(), 0);
     assert_eq!(records.executions.lock().len(), 2);
@@ -1840,7 +1841,7 @@ fn test_unpolled_dispatch_and_stream_release_inputs_without_submitting_work() {
     assert_eq!(records.dropped.load(Ordering::Relaxed), 0);
     drop(future);
     assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
-    assert!(handle.registry.slot(42).read().is_empty());
+    assert!(handle.registry.slot_for_test(42).read().is_empty());
     let consumed = Arc::new(AtomicUsize::new(0));
     let source_drops = Arc::new(AtomicUsize::new(0));
     let source = input_stream(
@@ -1864,7 +1865,7 @@ fn test_unpolled_dispatch_and_stream_release_inputs_without_submitting_work() {
     assert_eq!(records.dropped.load(Ordering::Relaxed), 3);
     assert!(records.executions.lock().is_empty());
     assert!(control.0.lock().submissions.is_empty());
-    assert!(handle.registry.slot(42).read().is_empty());
+    assert!(handle.registry.slot_for_test(42).read().is_empty());
 }
 
 #[test]
@@ -1903,8 +1904,9 @@ fn test_stream_submission_failure_is_reported_once_and_later_inline_work_complet
         )]
     );
     assert_eq!(records.dropped.load(Ordering::Relaxed), 2);
-    assert_eq!(rpc.0.heavy_codec_limiter.in_use(), 0);
-    assert!(rpc.0.keyspace_context_registry.slot(42).read().is_empty());
+    let handle = rpc.codec_handle();
+    assert_eq!(handle.heavy_codec_limiter.in_use(), 0);
+    assert!(handle.registry.slot_for_test(42).read().is_empty());
 }
 
 #[test]
@@ -1920,7 +1922,7 @@ fn test_stopped_pool_releases_stream_workers_before_the_producer_reaches_eof() {
     assert!(output.next().now_or_never().is_none());
     let context = Arc::downgrade(&handle.registry.get(42));
     control.tick();
-    assert_eq!(context.upgrade().unwrap().in_spawn_limiter.in_use(), 1);
+    assert_eq!(context.upgrade().unwrap().in_spawn_limiter().in_use(), 1);
     assert_eq!(handle.heavy_codec_limiter.waiting(), 1);
     assert_eq!(records.dropped.load(Ordering::Relaxed), 0);
 
@@ -1932,7 +1934,7 @@ fn test_stopped_pool_releases_stream_workers_before_the_producer_reaches_eof() {
         1,
         "test blocker must remain held"
     );
-    assert_eq!(context.upgrade().unwrap().in_spawn_limiter.in_use(), 0);
+    assert_eq!(context.upgrade().unwrap().in_spawn_limiter().in_use(), 0);
     assert!(matches!(
         output.next().now_or_never().unwrap().unwrap(),
         Err(RpcWorkerError::Cancelled(_))

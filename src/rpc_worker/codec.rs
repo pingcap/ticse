@@ -58,11 +58,11 @@ pub(super) struct CodecSemaphore {
     // Desired capacity from the online configuration.
     limit: Arc<AtomicUsize>,
     // Live permits, including holders retired by a limit decrease.
-    pub(super) in_use: Arc<AtomicUsize>,
+    in_use: Arc<AtomicUsize>,
     // Acquisition attempts in the async wait path, excluding permit holders.
     waiting: Arc<AtomicUsize>,
     // Capacity most recently applied by an acquisition attempt.
-    pub(super) semaphore: ResizableSemaphore,
+    semaphore: ResizableSemaphore,
 }
 
 impl CodecSemaphore {
@@ -125,6 +125,11 @@ impl CodecSemaphore {
         self.in_use.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(super) fn semaphore(&self) -> &ResizableSemaphore {
+        &self.semaphore
+    }
+
     #[inline]
     fn ensure_limit(&self) {
         let limit = self.limit.load(Ordering::Relaxed);
@@ -138,7 +143,7 @@ impl CodecSemaphore {
 /// Counts all live holders even when resizing retires their permit IDs.
 pub(super) struct CodecSemaphorePermit {
     _permit: SemaphorePermit,
-    pub(super) in_use: Arc<AtomicUsize>,
+    in_use: Arc<AtomicUsize>,
 }
 
 static_assertions::assert_not_impl_any!(CodecSemaphorePermit: Clone);
@@ -156,11 +161,22 @@ pub(super) const KEYSPACE_SLOT_COUNT: usize = 4096;
 /// The last strong reference unregisters this generation from the registry.
 pub(super) struct KeyspaceContext {
     registry: KeyspaceContextRegistry,
-    pub id: u32,
-    pub in_spawn_limiter: CodecSemaphore,
+    id: u32,
+    in_spawn_limiter: CodecSemaphore,
 }
 // Context clones must share the same allocation for Weak lookup and cleanup.
 static_assertions::assert_not_impl_any!(KeyspaceContext: Clone);
+
+#[cfg(test)]
+impl KeyspaceContext {
+    pub(super) fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub(super) fn in_spawn_limiter(&self) -> &CodecSemaphore {
+        &self.in_spawn_limiter
+    }
+}
 
 impl Drop for KeyspaceContext {
     fn drop(&mut self) {
@@ -179,8 +195,8 @@ impl Drop for KeyspaceContext {
 /// edge.
 #[derive(Clone)]
 pub(super) struct KeyspaceContextRegistry {
-    pub(super) cfg: RpcWorkerRuntimeConfig,
-    pub(super) registry: Arc<[RwLock<HashMap<u32, Weak<KeyspaceContext>>>; KEYSPACE_SLOT_COUNT]>,
+    cfg: RpcWorkerRuntimeConfig,
+    registry: Arc<[RwLock<HashMap<u32, Weak<KeyspaceContext>>>; KEYSPACE_SLOT_COUNT]>,
 }
 
 impl KeyspaceContextRegistry {
@@ -221,9 +237,23 @@ impl KeyspaceContextRegistry {
         ctx
     }
 
-    pub(super) fn slot(&self, keyspace_id: u32) -> &RwLock<HashMap<u32, Weak<KeyspaceContext>>> {
+    fn slot(&self, keyspace_id: u32) -> &RwLock<HashMap<u32, Weak<KeyspaceContext>>> {
         let slot_index = (keyspace_id % KEYSPACE_SLOT_COUNT as u32) as usize;
         &self.registry[slot_index]
+    }
+}
+
+#[cfg(test)]
+impl KeyspaceContextRegistry {
+    pub(super) fn slot_for_test(
+        &self,
+        keyspace_id: u32,
+    ) -> &RwLock<HashMap<u32, Weak<KeyspaceContext>>> {
+        self.slot(keyspace_id)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.registry.iter().all(|slot| slot.read().is_empty())
     }
 }
 
@@ -243,12 +273,12 @@ pub trait CodecMethod<I, O> {
 /// Owns an offload's input, execution admission, and optional stream reply.
 /// Dropping unconsumed work reports cancellation through the stream sender.
 pub(super) struct CodecGuard<I, O> {
-    pub(super) codec_type: RpcTaskType,
+    codec_type: RpcTaskType,
     // Remains Some through all async waits; taken only for synchronous execution.
     input: Option<I>,
     limiter: CodecSemaphore,
     tx: Option<mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>>>,
-    pub(super) metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
+    metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
 }
 
 impl<I, O> CodecGuard<I, O> {
@@ -370,9 +400,9 @@ pub(super) struct StreamCodecContext<O> {
     // Initialized on the first offload. Keeps the shared per-keyspace limiter
     // alive between messages, even when the backlog drains. The registry holds
     // only Weak references, so otherwise each offload could rebuild its semaphore.
-    pub keyspace_ctx: Option<Arc<KeyspaceContext>>,
+    keyspace_ctx: Option<Arc<KeyspaceContext>>,
     // The producer takes its sender at EOF; admitted workers retain their clones.
-    pub collector: mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>>,
+    collector: mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>>,
 }
 
 impl<O> StreamCodecContext<O> {
@@ -389,6 +419,11 @@ impl<O> StreamCodecContext<O> {
             },
             rx,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn keyspace_ctx(&self) -> Option<&Arc<KeyspaceContext>> {
+        self.keyspace_ctx.as_ref()
     }
 }
 
@@ -713,7 +748,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
         if guard.is_async() {
             let (guard_tx, guard_rx) = oneshot::channel();
             // Transfer the guard only after the pool accepts the task.
-            let submitted = inner.read_pool.spawn(
+            let submitted = inner.spawn(
                 keyspace_id,
                 codec_type,
                 CommandPri::Low,

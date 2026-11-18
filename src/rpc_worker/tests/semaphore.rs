@@ -86,17 +86,17 @@ fn test_codec_semaphore_applies_online_limits_across_clones() {
     let (first, _) = semaphore.acquire().now_or_never().unwrap();
 
     limit.store(2, Ordering::Relaxed);
-    assert_eq!(shared.semaphore.limit(), 1);
+    assert_eq!(shared.semaphore().limit(), 1);
     let (second, wait) = shared.acquire().now_or_never().unwrap();
     assert!(wait.is_none());
-    assert_eq!(semaphore.semaphore.limit(), 2);
+    assert_eq!(semaphore.semaphore().limit(), 2);
     assert_eq!(semaphore.in_use(), 2);
 
     // Shrinking retires capacity but keeps both existing holders alive.
     limit.store(1, Ordering::Relaxed);
     let mut acquire = Box::pin(shared.acquire());
     assert!(acquire.as_mut().now_or_never().is_none());
-    assert_eq!(semaphore.semaphore.limit(), 1);
+    assert_eq!(semaphore.semaphore().limit(), 1);
     assert_eq!(semaphore.in_use(), 2);
     assert_eq!(semaphore.waiting(), 1);
     drop(first);

@@ -103,9 +103,7 @@ impl YatpPollEventTracker for RpcWorkerPollCpuObserver {
 ///
 /// Clone shares one inner allocation. Tasks needing codec dispatch should keep
 /// a [`CodecHandle`] instead of this handle to avoid retaining their own queue.
-pub struct RpcWorkerPoolHandle<P: RpcWorkerPool = ReadPoolHandle>(
-    pub(super) Arc<RpcWorkerPoolInner<P>>,
-);
+pub struct RpcWorkerPoolHandle<P: RpcWorkerPool = ReadPoolHandle>(Arc<RpcWorkerPoolInner<P>>);
 
 impl<P: RpcWorkerPool> Clone for RpcWorkerPoolHandle<P> {
     fn clone(&self) -> Self {
@@ -142,7 +140,6 @@ impl<P: RpcWorkerPool> RpcWorkerPoolHandle<P> {
         F: Future<Output = ()> + Send + 'static,
     {
         self.0
-            .read_pool
             .spawn(keyspace_id, task_type, priority, task_id, future)
     }
 
@@ -258,10 +255,10 @@ impl RpcWorkerPool for ReadPoolHandle {
 /// Submission state shared by strong handles and upgraded codec handles.
 /// Never retain this state across codec admission or worker-result waits.
 pub(super) struct RpcWorkerPoolInner<P: RpcWorkerPool = ReadPoolHandle> {
-    pub(super) read_pool: P,
-    pub(super) keyspace_context_registry: KeyspaceContextRegistry,
-    pub(super) heavy_codec_limiter: CodecSemaphore,
-    pub(super) close_detected: Arc<AtomicBool>,
+    read_pool: P,
+    keyspace_context_registry: KeyspaceContextRegistry,
+    heavy_codec_limiter: CodecSemaphore,
+    close_detected: Arc<AtomicBool>,
 }
 
 // Clone Arc<RpcWorkerPoolInner> instead of the inner value so strong and weak
@@ -271,6 +268,23 @@ pub(super) struct RpcWorkerPoolInner<P: RpcWorkerPool = ReadPoolHandle> {
 static_assertions::assert_not_impl_any!(RpcWorkerPoolInner: Clone);
 
 impl<P: RpcWorkerPool> RpcWorkerPoolInner<P> {
+    /// Submits an RPC task and returns the submission result synchronously.
+    #[inline]
+    pub(super) fn spawn<F>(
+        &self,
+        keyspace_id: u32,
+        task_type: RpcTaskType,
+        priority: CommandPri,
+        task_id: Option<u64>,
+        future: F,
+    ) -> Result<(), RpcWorkerError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.read_pool
+            .spawn(keyspace_id, task_type, priority, task_id, future)
+    }
+
     /// Submits immediately and returns a future for the oneshot reply. That
     /// future owns no pool reference, so callers can release inner before
     /// await.
@@ -287,13 +301,11 @@ impl<P: RpcWorkerPool> RpcWorkerPoolInner<P> {
         T: Send + 'static,
     {
         let (tx, rx) = futures::channel::oneshot::channel();
-        let submitted =
-            self.read_pool
-                .spawn(keyspace_id, task_type, priority, task_id, async move {
-                    if !tx.is_canceled() {
-                        let _ = tx.send(future.await);
-                    }
-                });
+        let submitted = self.spawn(keyspace_id, task_type, priority, task_id, async move {
+            if !tx.is_canceled() {
+                let _ = tx.send(future.await);
+            }
+        });
         async move {
             submitted?;
             rx.await
