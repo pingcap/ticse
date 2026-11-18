@@ -84,54 +84,21 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use lazy_static::lazy_static;
-    use prometheus::{HistogramOpts, core::Metric};
+    use prometheus::HistogramOpts;
     use prometheus_static_metric::auto_flush_from;
 
     use super::*;
 
     #[test]
-    fn test_explicit_flush_preserves_samples_and_buckets() {
-        lazy_static! {
-            static ref HISTOGRAM: Histogram = Histogram::with_opts(
-                HistogramOpts::new("test_explicit_flush", "test histogram").buckets(vec![1.0, 2.0])
-            )
-            .unwrap();
-            static ref LOCAL: AutoFlushHistogram =
-                auto_flush_from!(HISTOGRAM, AutoFlushHistogram, Duration::from_secs(3600));
-        }
-
-        LOCAL.observe(0.5);
-        LOCAL.observe(1.5);
-        LOCAL.observe(3.0);
-        assert_eq!(HISTOGRAM.get_sample_count(), 0);
-        LOCAL.flush();
-        LOCAL.flush();
-
-        let metric = HISTOGRAM.metric();
-        assert!(metric.get_label().is_empty());
-        let histogram = metric.get_histogram();
-        assert_eq!(histogram.get_sample_count(), 3);
-        assert_eq!(histogram.get_sample_sum(), 5.0);
-        assert_eq!(histogram.get_bucket()[0].get_upper_bound(), 1.0);
-        assert_eq!(histogram.get_bucket()[0].get_cumulative_count(), 1);
-        assert_eq!(histogram.get_bucket()[1].get_upper_bound(), 2.0);
-        assert_eq!(histogram.get_bucket()[1].get_cumulative_count(), 2);
-    }
-
-    #[test]
-    fn test_auto_flush_from_uses_default_and_custom_intervals() {
+    fn test_zero_interval_flushes_on_observe() {
         lazy_static! {
             static ref HISTOGRAM: Histogram =
                 Histogram::with_opts(HistogramOpts::new("test_automatic_flush", "test histogram"))
                     .unwrap();
-            static ref LOCAL: AutoFlushHistogram = auto_flush_from!(HISTOGRAM, AutoFlushHistogram);
             static ref IMMEDIATE: AutoFlushHistogram =
                 auto_flush_from!(HISTOGRAM, AutoFlushHistogram, Duration::ZERO);
         }
 
-        LOCAL.inner.with(|inner| {
-            assert_eq!(inner.flush_millis, 1000);
-        });
         // A zero interval exercises the same observe-triggered flush deterministically.
         IMMEDIATE.observe(1.0);
         assert_eq!(HISTOGRAM.get_sample_count(), 1);

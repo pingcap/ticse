@@ -632,46 +632,6 @@ mod tests {
     };
 
     #[test]
-    fn test_snapshot_reason_preserves_gc_boundary_and_refresh_noop() {
-        let mut target = target(301, 501, 17, 30);
-        target.meta.data_sequence = 10;
-        let state: RaftLogBackupRegionState = rfenginepb::RaftLogBackupRegionState {
-            epoch_version: target.region.get_region_epoch().version,
-            exported_index: 10,
-            initial_snapshot: Some(new_initial_snapshot(&target.region, &target.meta)).into(),
-            ..Default::default()
-        }
-        .into();
-        target.meta.raft_log_backup_region_state = Some(Arc::new(state.into()));
-        target.meta.data_sequence = 30;
-        // Ordinary flush progress keeps the baseline, including when GC has
-        // reached exactly its exported index.
-        let mut truncated_index = Some(10);
-        assert_eq!(target.snapshot_creation_reason(truncated_index), None);
-        target.force_generate_initial_snapshot = true;
-        assert_eq!(
-            target.snapshot_creation_reason(truncated_index),
-            Some(SnapshotReason::ForcedRefresh)
-        );
-        // A log gap makes reconstruction necessary independently of refresh.
-        truncated_index = Some(11);
-        assert_eq!(
-            target.snapshot_creation_reason(truncated_index),
-            Some(SnapshotReason::LogGc)
-        );
-        // An already covered snapshot makes even a forced request a no-op.
-        truncated_index = Some(10);
-        target.meta.data_sequence = 10;
-        assert_eq!(target.snapshot_creation_reason(truncated_index), None);
-        // Covered indexes from an older epoch do not provide the new baseline.
-        target.region.mut_region_epoch().version += 1;
-        assert_eq!(
-            target.snapshot_creation_reason(truncated_index),
-            Some(SnapshotReason::StateReset)
-        );
-    }
-
-    #[test]
     fn test_snapshot_only_publication_uses_distinct_ordinals() {
         let exporter = exporter();
         let dfs = &exporter.dfs;

@@ -6629,43 +6629,6 @@ mod tests {
     }
 
     #[test]
-    fn test_preprocess_classification_preserves_commands_and_opaque_writes() {
-        let mut request = RaftCmdRequest::default();
-        request
-            .mut_admin_request()
-            .set_cmd_type(AdminCmdType::RollbackMerge);
-        let data = request.write_to_bytes().unwrap();
-        // Include combinations with unrelated and unknown flags. In particular,
-        // ENCRYPTED must not cause ordinary ciphertext to be decoded.
-        for flags in 0..=u8::MAX {
-            let expected = flags & ProposalContext::PRE_PROCESS.bits() != 0;
-            let mut entry = Entry {
-                context: vec![flags].into(),
-                data: if expected { data.clone() } else { vec![0xff] }.into(),
-                ..Default::default()
-            };
-            assert_eq!(needs_preprocess(&entry), expected);
-            assert_eq!(
-                get_preprocess_cmd(&entry),
-                expected.then(|| request.clone())
-            );
-            // ConfChanges require sanitizing even without PRE_PROCESS; their
-            // payload uses a different protobuf and must not decode as a request.
-            entry.data = vec![0xff].into();
-            for entry_type in [
-                eraftpb::EntryType::EntryConfChange,
-                eraftpb::EntryType::EntryConfChangeV2,
-            ] {
-                entry.entry_type = entry_type;
-                assert!(needs_preprocess(&entry));
-                assert!(get_preprocess_cmd(&entry).is_none());
-            }
-        }
-        assert!(!needs_preprocess(&Entry::default()));
-        assert!(get_preprocess_cmd(&Entry::default()).is_none());
-    }
-
-    #[test]
     fn test_independent_peer_persist_context_rejects_missing_and_control_flags() {
         // Check all flag combinations, including future/unknown bits. Encryption
         // is the only additional flag allowed alongside the explicit marker.

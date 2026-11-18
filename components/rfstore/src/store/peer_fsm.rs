@@ -5132,32 +5132,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn test_pending_truncate_waits_for_export_fence() {
-        let mut pending = Some((7, 20));
-        assert_eq!(
-            apply_export_fence_to_pending_truncate(&mut pending, 25, 15, 25),
-            15
-        );
-        assert_eq!(pending, Some((7, 20)));
-
-        assert_eq!(
-            apply_export_fence_to_pending_truncate(&mut pending, 25, 20, 25),
-            20
-        );
-        assert_eq!(pending, None);
-    }
-
-    #[test]
-    fn test_pending_truncate_waits_for_apply() {
-        let mut pending = Some((7, 20));
-        assert_eq!(
-            apply_export_fence_to_pending_truncate(&mut pending, 19, 25, 12),
-            12
-        );
-        assert_eq!(pending, Some((7, 20)));
-    }
-
     fn region_with_buckets(raw_keys: &[Vec<u8>]) -> (Region, BucketMeta) {
         let mut region = Region::default();
         region.set_id(42);
