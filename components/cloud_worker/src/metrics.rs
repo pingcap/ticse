@@ -94,7 +94,7 @@ make_static_metric! {
 lazy_static! {
     pub static ref UPLOAD_RESERVED_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "tikv_worker_upload_reserved_bytes",
-        "High-water upload memory reservations held through DFS completion",
+        "Bytes currently reserved by in-flight uploads.",
         &["endpoint"]
     )
     .unwrap();

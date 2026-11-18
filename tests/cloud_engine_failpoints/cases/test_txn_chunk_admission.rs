@@ -244,6 +244,18 @@ fn test_txn_chunk_buffered_http_uploads_and_declared_length_admission() {
         FailpointGuard::new().cfg_callback("worker_txn_chunk_before_body_read", move || {
             count.fetch_add(1, Ordering::SeqCst);
         });
+    // Hold the spare slot so the GET can succeed only after the POST releases
+    // its permit.
+    let spare_permit = fixture
+        .runtime
+        .block_on(
+            fixture
+                .worker
+                .as_ref()
+                .unwrap()
+                .acquire_worker_permit(WorkerType::TxnChunk, 1),
+        )
+        .unwrap();
     // A huge declared length consumes admission but no payload memory until
     // bytes arrive. Disconnecting the incomplete HTTP body recovers its permit.
     let absent = fixture.connect_with_length("POST", "keyspace_id=1", 1_000_000_000);
@@ -251,6 +263,7 @@ fn test_txn_chunk_buffered_http_uploads_and_declared_length_admission() {
     assert_eq!(reserved(), 0.0);
     drop(absent);
     fixture.response(fixture.connect("GET", "keyspace_id=1"), StatusCode::OK);
+    drop(spare_permit);
 
     for version in [1, 2] {
         let mut data = Vec::new();
