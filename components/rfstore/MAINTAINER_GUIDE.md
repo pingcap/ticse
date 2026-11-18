@@ -1850,8 +1850,8 @@ in the same source file's `mod tests`; avoid separate test directories or path
 redirects.
 DSLs accept existing runtime objects and use their state; they must not depend
 on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_log_backup/testing/history.rs)
-is shared with native BR through `testexport`. It stages file dependencies in
-DFS so cases can open the replay engine with a cold cache.
+stages file dependencies in DFS so cases can open the replay engine with a
+cold cache.
 Keep wire-format expectations and the MVCC oracle independent of history construction.
 Before running tests after harness changes, repeat the dependency and redundancy
 review until a complete pass finds no further extraction or reuse to perform.

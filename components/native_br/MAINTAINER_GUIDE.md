@@ -1416,19 +1416,11 @@ The repository-level tip applies here too:
 
 ## Testing and validation
 
-Replay and snapshot-loading tests share an independent MVCC data oracle.
-Assess them by the data-loss, visibility, or resource-retention failures they
-detect; repeating internal rules and counters does not establish restore
-correctness. Exercise the durable producer/consumer boundary directly, keep
-case bodies focused on data history, and remove narrower cases subsumed by
-those paths. Keep stateful DSLs directly under `raft_log_backup::testing`;
-keep unit cases and their fixtures in the same source file, inside `mod tests`.
-The [restore cases](src/raft_log_backup/restore.rs) supply scenario values and
-resources. The DSL accepts topology and the existing `RestoreContext`; its
-dependencies follow production layering. Replay uses rfstore's [history DSL](../rfstore/src/store/raft_log_backup/testing/history.rs)
-through `testexport`.
-Use complete archive objects and observed reads to test selection; missing or
-corrupt payloads need a concrete producer/consumer failure scenario.
+Exercise the durable producer/consumer boundary and assert the data visibility
+or resource retention it guarantees. Derive expected data independently of the
+history builder. Test archive selection with complete objects and observed DFS
+reads. Keep shared archive fixtures under `raft_log_backup::testing` and scenario
+values beside their unit tests.
 
 Suggested workflows:
 - `cargo test -p native_br` for unit tests.

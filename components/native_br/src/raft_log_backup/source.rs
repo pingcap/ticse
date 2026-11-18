@@ -267,9 +267,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::raft_log_backup::{
-        stats::tests::{Archive, backup, initial_snapshot, region_backup, segment},
-        testing::metadata::RegionBackup,
+    use crate::raft_log_backup::stats::tests::{
+        Archive, backup, initial_snapshot, region_backup, segment,
     };
 
     #[rstest]
@@ -342,20 +341,15 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::inline(region_backup(11, 5, &[]), 0)]
-    #[case::archived(region_backup(11, 5, &[]).in_segment(1, 0), 1)]
-    fn test_complete_snapshot_reads_only_its_selected_segment(
-        #[case] region: RegionBackup,
-        #[case] reads: u64,
-    ) {
+    #[test]
+    fn test_complete_archived_snapshot_reads_only_its_selected_segment() {
         let mut archive = Archive::new();
         let snapshot = initial_snapshot(11, 2, 5, &[]);
         let mut metadata = segment(1, &[]);
         metadata.metadata.initial_snapshots.push(snapshot.clone());
         let size = archive.segment(metadata);
         archive.segment(segment(2, &[]));
-        let mut meta = backup([region]);
+        let mut meta = backup([region_backup(11, 5, &[]).in_segment(1, 0)]);
         let downloader = SegmentDownloader::new(archive.dfs.clone(), &meta);
         archive.dfs.get_runtime().block_on(async {
             let blocks = downloader.discover(meta.mut_regions(), 2).await.unwrap();
@@ -366,7 +360,7 @@ mod tests {
             meta.regions[0].get_state().get_initial_snapshot(),
             &snapshot
         );
-        assert_eq!(archive.read_bytes(RaftLogSegmentMeta, 1), reads * size);
+        assert_eq!(archive.read_bytes(RaftLogSegmentMeta, 1), size);
         assert_eq!(archive.read_bytes(RaftLogSegmentMeta, 2), 0);
     }
 

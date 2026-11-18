@@ -6421,7 +6421,6 @@ dependencies = [
  "cloud_server",
  "collections",
  "concurrency_manager",
- "crc32c",
  "dashmap 5.5.3",
  "encryption",
  "engine_traits",
