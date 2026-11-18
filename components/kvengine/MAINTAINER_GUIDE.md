@@ -1892,7 +1892,9 @@ Temporary writers and independent IA eviction need separate protection. See
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
-- Meta file cache reduces repeated reads of table metadata.
+- Remote snapshot metadata caches share immutable `IaFileInner` by file ID.
+  Each snapshot binds its remote-read policy when constructing the `IaFile`
+  handle from the cached metadata.
 
 Why:
 

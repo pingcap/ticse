@@ -2178,19 +2178,21 @@ pub mod tests {
                         mgr.fifo.get_item(hot).await.unwrap().unwrap().pos,
                         QueueItemPos::Main
                     );
-                    let file = crate::ia::ia_file::IaFile {
-                        id: 1,
-                        size: 1,
-                        ftype: FileType::Sst,
-                        table_meta_off: 1,
-                        segment_offsets: vec![0, 1],
-                        table_meta_file: Arc::new(crate::table::file::InMemFile::new(
-                            1,
-                            Bytes::new(),
-                        )),
-                        mgr: mgr.clone(),
-                        from_ia_region: true,
-                    };
+                    let file = crate::ia::ia_file::IaFile::from_inner(
+                        Arc::new(crate::ia::ia_file::IaFileInner {
+                            id: 1,
+                            size: 1,
+                            ftype: FileType::Sst,
+                            table_meta_off: 1,
+                            segment_offsets: vec![0, 1],
+                            table_meta_file: Arc::new(crate::table::file::InMemFile::new(
+                                1,
+                                Bytes::new(),
+                            )),
+                            mgr: mgr.clone(),
+                        }),
+                        true,
+                    );
                     let (data, guard) = file.mmap_range(0, 1).await.unwrap();
                     assert_eq!(&data[..], b"x");
                     assert!(guard.is_valid());
