@@ -356,6 +356,6 @@ mod tests {
             .collect::<Vec<_>>();
         failure_types.sort();
 
-        assert_eq!(failure_types, ["queue_full", "wait_timeout"]);
+        assert_eq!(failure_types, ["draining", "queue_full", "wait_timeout"]);
     }
 }
