@@ -106,13 +106,6 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref UPLOAD_MEMORY_RECLAIM_ERRORS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_worker_upload_memory_reclaim_errors_total",
-        "Upload IA memory reclamation errors, independent of final admission outcome",
-        &["endpoint"]
-    )
-    .unwrap();
-
     pub static ref NATIVE_BR_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_worker_native_br_duration_seconds",
         "Bucketed histogram of native br duration",

@@ -285,9 +285,8 @@ impl MemoryLimiterGuard {
         if total <= self.request {
             return Ok(());
         }
-        let mut additional = self.limiter.acquire(total - self.request)?;
-        self.request = total;
-        additional.request = 0;
+        let additional = self.limiter.acquire(total - self.request)?;
+        self.merge(additional);
         Ok(())
     }
 
@@ -303,6 +302,19 @@ impl MemoryLimiterGuard {
             self.request = total;
         }
         Ok(())
+    }
+
+    /// Take ownership of another guard's charge without releasing or
+    /// reacquiring quota. Both guards must share the same usage counter.
+    pub fn merge(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.limiter.used, &other.limiter.used));
+        self.request += other.request;
+        other.request = 0;
+    }
+
+    /// Get the limiter backing this reservation.
+    pub fn limiter(&self) -> &MemoryLimiter {
+        &self.limiter
     }
 
     /// Transfer part of this reservation without releasing or reacquiring
@@ -538,6 +550,19 @@ mod tests {
         drop((forced, other));
         guard.try_grow_to(100).unwrap();
         assert_eq!(limiter.used(), 100);
+        drop(guard);
+        assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_merge_transfers_the_existing_charge() {
+        let limiter = MemoryLimiter::new(100, None);
+        let mut guard = limiter.acquire(20).unwrap();
+        let growth = limiter.clone().acquire(80).unwrap();
+        guard.merge(growth);
+        assert_eq!(limiter.used(), 100);
+        guard.try_resize_to(40).unwrap();
+        assert_eq!(limiter.used(), 40);
         drop(guard);
         assert_eq!(limiter.used(), 0);
     }

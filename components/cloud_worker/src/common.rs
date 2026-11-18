@@ -24,8 +24,11 @@ use std::{
 
 use http::{Response, StatusCode, header};
 use hyper::Body;
-use kvengine::context::IaCtx;
-use tikv_util::memory::{MemoryLimiter, MemoryLimiterGuard};
+use kvengine::{context::IaCtx, table::Error as TableError};
+use tikv_util::{
+    memory::{MemoryLimiter, MemoryLimiterGuard},
+    warn,
+};
 
 /// One upload charge, including endpoint attribution. Payload owners must drop
 /// before releasing their charge; never wait for quota with a partial build.
@@ -35,7 +38,6 @@ pub(crate) struct UploadMemoryReservation {
     guard: MemoryLimiterGuard,
     metric: UploadReservedBytes,
     endpoint: &'static str,
-    capacity: u64,
     ia_ctx: IaCtx,
 }
 
@@ -60,7 +62,6 @@ impl UploadMemoryReservation {
                 gauge: crate::metrics::UPLOAD_RESERVED_BYTES.with_label_values(&[endpoint]),
             },
             endpoint,
-            capacity: limiter.capacity(),
             ia_ctx: ia_ctx.clone(),
         })
     }
@@ -84,8 +85,8 @@ impl UploadMemoryReservation {
     }
 
     /// Resize the charge to exactly `total`, preserving it if growth fails.
-    /// Failed growth reclaims idle IA memory once before retrying, without
-    /// waiting for pinned readers or other requests to release quota.
+    /// On failed growth, IA can reclaim idle cache and reserve the delta in
+    /// one pass, without waiting for pinned readers or other requests.
     /// Payload owners must drop before reducing their charge.
     pub(crate) async fn try_resize_to(
         &mut self,
@@ -95,22 +96,28 @@ impl UploadMemoryReservation {
         if total > i64::MAX as usize {
             return Err(Self::reject(self.endpoint, reason));
         }
-        if let Err(exceeded) = self.guard.try_resize_to(total as u64) {
+        if self.guard.try_resize_to(total as u64).is_err() {
             // An impossible target must not evict useful cache entries.
-            if total as u64 > self.capacity {
+            let limiter = self.guard.limiter();
+            if total as u64 > limiter.capacity() {
                 return Err(Self::reject(self.endpoint, reason));
             }
             let IaCtx::Enabled(manager, _) = &self.ia_ctx else {
                 return Err(Self::reject(self.endpoint, reason));
             };
-            if manager.reclaim_memory(exceeded).await.is_err() {
-                crate::metrics::UPLOAD_MEMORY_RECLAIM_ERRORS_COUNTER_VEC
-                    .with_label_values(&[self.endpoint])
-                    .inc();
+            let delta = (total - self.metric.bytes) as u64;
+            match manager.acquire_memory(delta, limiter).await {
+                Ok(growth) => self.guard.merge(growth),
+                Err(err) => {
+                    if !matches!(err, TableError::MemoryLimitExceeded(_)) {
+                        warn!("reclaim IA memory for shared admission failed";
+                            "endpoint" => self.endpoint,
+                            "reason" => reason,
+                            "err" => ?err);
+                    }
+                    return Err(Self::reject(self.endpoint, reason));
+                }
             }
-            self.guard
-                .try_resize_to(total as u64)
-                .map_err(|_| Self::reject(self.endpoint, reason))?;
         }
         self.metric
             .gauge
@@ -326,6 +333,47 @@ mod tests {
                 drop(fixture.limiter.acquire(32).unwrap());
             });
         }
+    }
+
+    #[test]
+    fn test_concurrent_upload_growth_reserves_distinct_quota_before_fifo_replies() {
+        let fixture = MemoryStoreFixture::new();
+        let IaCtx::Enabled(manager, _) = &fixture.ia_ctx else {
+            panic!("expected memory store");
+        };
+        fixture.runtime.block_on(async {
+            drop(fixture.warm_cache().await);
+            let mut first = fixture.reservation();
+            let mut second = fixture.reservation();
+            first.try_grow_to(8, "memory_receive").await.unwrap();
+            second.try_grow_to(8, "memory_receive").await.unwrap();
+            assert_eq!(fixture.limiter.used(), 64);
+
+            {
+                // Queue both growth requests before the FIFO can evict anything.
+                let paused = manager.pause_fifo().unwrap();
+                let mut first_growth = std::pin::pin!(first.try_grow_to(24, "memory_build"));
+                let mut second_growth = std::pin::pin!(second.try_grow_to(24, "memory_build"));
+                assert!(futures::poll!(&mut first_growth).is_pending());
+                assert!(futures::poll!(&mut second_growth).is_pending());
+                drop(paused);
+
+                // Both FIFO replies must already own their quota before either
+                // growth future is polled again.
+                manager.flush_tasks(Duration::from_secs(5)).await.unwrap();
+                assert_eq!(fixture.limiter.used(), 64);
+                first_growth.await.unwrap();
+                second_growth.await.unwrap();
+            }
+
+            assert_eq!(first.metric.gauge.get(), 24);
+            assert_eq!(second.metric.gauge.get(), 24);
+            drop(first);
+            assert_eq!(fixture.limiter.used(), 40);
+            drop(second);
+            assert_eq!(fixture.limiter.used(), 16);
+            drop(fixture.limiter.acquire(48).unwrap());
+        });
     }
 
     #[test]
