@@ -164,6 +164,7 @@ impl Tikv for CopService {
         REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(req.get_ranges().len() as f64);
         let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
         let Some(work) = self.ctx.lifecycle.try_admit() else {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.draining.inc();
             record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
             ctx.spawn(
                 sink.fail(RpcStatus::with_message(

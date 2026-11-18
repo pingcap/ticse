@@ -1406,6 +1406,7 @@ fn test_worker_close_rejects_existing_grpc_channel_and_drains_execution() {
         5,
         || "worker did not close admission".to_owned(),
     );
+    let draining_before = remote_cop_failures("draining");
     for _ in 0..2 {
         let error = client
             .coprocessor(&kvproto::coprocessor::Request::default())
@@ -1418,6 +1419,7 @@ fn test_worker_close_rejects_existing_grpc_channel_and_drains_execution() {
             error => panic!("unexpected gRPC error: {:?}", error),
         }
     }
+    assert_eq!(remote_cop_failures("draining"), draining_before + 2.0);
     assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     // Releasing snapshot IO lets accepted execution finish before shutdown.
     gate.release();
