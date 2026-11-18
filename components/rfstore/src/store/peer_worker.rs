@@ -1558,7 +1558,7 @@ impl IoWorker {
         IO_FAIR_ENABLED.set(i64::from(self.pending.is_fair()));
         IO_PERSIST_BATCH_TARGET_BYTES.set(self.max_batch_size as i64);
         if self.pending.is_fair() {
-            self.run_fair(&fair_metrics::NONFITTING_BATCH_BYTES.with_label_values(&["flush"]));
+            self.run_fair(&fair_metrics::NONFITTING_BATCH_BYTES.with_label_values(&["append"]));
         } else {
             self.run_fifo();
         }
@@ -1676,8 +1676,8 @@ impl IoWorker {
                 let selected = self.pending.pop_if(|size| {
                     if remaining_bytes.is_some_and(|remaining| size > remaining) {
                         nonfitting_batches.observe(total_estimated_size as f64);
-                        return false;
                     }
+                    // The last selected unit may cross the target in the soft-batch control.
                     true
                 });
                 let Some((unit, barrier, charged_cost, barrier_wait)) = selected else {
@@ -2676,7 +2676,7 @@ mod tests {
     }
 
     #[test]
-    fn test_io_worker_persists_nonfitting_barrier_in_separate_wal_batch() {
+    fn test_io_worker_appends_nonfitting_barrier_and_records_prefix_size() {
         assert_io_worker_metadata_barrier_batch_boundary(false);
     }
 
@@ -2813,14 +2813,14 @@ mod tests {
                         return;
                     }
                     if batch.estimated_size() > LIMIT {
-                        assert!(peers == [50] || peers == [70, 80]);
+                        assert!(peers == [10, 20, 30] || peers == [50] || peers == [70, 80]);
                     }
                     batches.push(peers);
                 })
                 .unwrap();
             assert_eq!(
                 batches,
-                [vec![10, 20], vec![30], vec![50], vec![70, 80], vec![60]]
+                [vec![10, 20, 30], vec![50], vec![70, 80], vec![60]]
             );
             let reopened =
                 rfengine::RfEngine::open(&raft_dir, &cfg, Some(dir.path()), None).unwrap();
@@ -2933,23 +2933,11 @@ mod tests {
                 }
             })
             .unwrap();
-        // The predecessor shares the barrier's persist only when both fit.
-        // Both metadata participants stay together, before the successor.
-        if barrier_fits {
-            assert_eq!(
-                batches,
-                [(true, true, true, false), (false, false, false, true)]
-            );
-        } else {
-            assert_eq!(
-                batches,
-                [
-                    (true, false, false, false),
-                    (false, true, true, false),
-                    (false, false, false, true)
-                ]
-            );
-        }
+        // The last unit can cross the target. The barrier still precedes its successor.
+        assert_eq!(
+            batches,
+            [(true, true, true, false), (false, false, false, true)]
+        );
         let reopened = rfengine::RfEngine::open(&raft_dir, &cfg, Some(dir.path()), None).unwrap();
         assert_eq!(
             reopened.get_raft_entry(10, 1),
