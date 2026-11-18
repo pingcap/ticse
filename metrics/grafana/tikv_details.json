@@ -92116,7 +92116,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Policy gauges can retain their last values in Legacy mode. Observed live memtable bytes and Store soft/hard limits.",
+          "description": "Policy gauges can retain their last values in Legacy mode. Live memtable bytes across all local peers, including follower applies, and Store soft/hard limits. Tenant ranking sees only local foreground writes.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -92781,7 +92781,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Up to 128 active keyspaces are tracked automatically; excess keyspaces share 'other'. Store wait for granted writes. Legacy is the original StoreLimiter used in Observe. Limited and bypass are managed admission paths in Enforce. Stable Legacy emits no samples. Region eligibility and ledger handoff are excluded.",
+          "description": "Up to 128 active keyspaces are tracked automatically; excess keyspaces share 'other'. Store wait for granted writes. Legacy is the original StoreLimiter used in Observe. Limited and bypass are managed admission paths in Enforce. Stable Legacy emits no samples. Region eligibility and ledger handoff are excluded. A wait identifies a locally delayed writer. Replication from a tenant led on another Store can contribute to this Store's memory pressure.",
           "editable": true,
           "error": false,
           "fieldConfig": {
