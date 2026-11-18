@@ -63,6 +63,17 @@ set's aggregate one-second and five-second grant rates. Limited tenants share
 `L = max(0, B - U)`. Each keyspace preserves FIFO; virtual granted bytes choose
 between eligible keyspaces. All grants remain accounted, including bypass.
 
+Store pressure includes live memtables on every local peer, including follower
+applies. Tenant selection ranks only local foreground prepared writes by offered
+and granted bytes over one and five seconds and by queued bytes. For example,
+if tenant A writes through a leader on S1 and a follower on S2, A can push S2
+above its soft limit. S2 can then queue tenant B, whose leader runs on S2.
+That wait does not identify B as the source of the memory, and S2's admission
+budget cannot directly throttle A's leader on S1. When both leaders run on S2,
+A's foreground grants participate in S2's ranking as well. Compare Store
+Memtable Pressure on S2 with Keyspace Store Wait P99 on B's leader and
+Keyspace Write Byte Rates (granted) on A's leader.
+
 Positive credit is bounded by `L × burst-window`. A legal write larger than token
 capacity can consume its full charge as debt when the normal eligibility rules
 allow it. No second limited write borrows before debt is repaid. Token service

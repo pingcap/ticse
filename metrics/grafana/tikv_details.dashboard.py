@@ -4241,7 +4241,8 @@ def TenantStoreLimiter() -> RowPanel:
             panel(
                 "Store Memtable Pressure",
                 policy_note
-                + "Observed live memtable bytes and Store soft/hard limits.",
+                + "Live memtable bytes across all local peers, including follower applies, "
+                "and Store soft/hard limits. Tenant ranking sees only local foreground writes.",
                 UNITS.BYTES_IEC,
                 [target(state("memtable_bytes|soft_bytes|hard_bytes"))],
             ),
@@ -4307,7 +4308,8 @@ def TenantStoreLimiter() -> RowPanel:
                 + "Store wait for granted writes. Legacy is the original StoreLimiter "
                 "used in Observe. Limited and bypass are managed admission paths in Enforce. "
                 "Stable Legacy emits no samples. Region eligibility and ledger handoff "
-                "are excluded.",
+                "are excluded. A wait identifies a locally delayed writer. Replication from "
+                "a tenant led on another Store can contribute to this Store's memory pressure.",
                 UNITS.SECONDS,
                 [
                     target(
