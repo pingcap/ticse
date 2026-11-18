@@ -281,7 +281,7 @@ impl MemoryLimiterGuard {
     /// Grow to a high-water byte charge without releasing existing admission.
     /// Failure preserves the original charge. Already-covered operations do not
     /// touch the shared counter, even if other work has charged above capacity.
-    pub fn try_grow_to(&mut self, total: u64) -> Result<(), u64> {
+    fn try_grow_to(&mut self, total: u64) -> Result<(), u64> {
         if total <= self.request {
             return Ok(());
         }
@@ -306,7 +306,7 @@ impl MemoryLimiterGuard {
 
     /// Take ownership of another guard's charge without releasing or
     /// reacquiring quota. Both guards must share the same usage counter.
-    pub fn merge(&mut self, mut other: Self) {
+    fn merge(&mut self, mut other: Self) {
         assert!(Arc::ptr_eq(&self.limiter.used, &other.limiter.used));
         self.request += other.request;
         other.request = 0;
