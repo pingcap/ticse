@@ -296,9 +296,17 @@ impl WriteData {
     }
 
     pub fn size(&self) -> usize {
+        self.size_with(|_| {})
+    }
+
+    /// Counts the full flow-control charge while visiting each point
+    /// modification. File-backed bytes retain the same discount as in
+    /// `size`.
+    pub fn size_with(&self, mut visit: impl FnMut(&Modify)) -> usize {
         let mut total = 0;
         for m in &self.modifies {
             total += m.size();
+            visit(m);
         }
         if let Some(txn_file) = &self.txn_file {
             // The size is used by flow controller. Writing txn file costs less than normal

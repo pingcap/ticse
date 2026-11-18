@@ -109,9 +109,21 @@ impl FlowControlHelper {
         flow_controller: Arc<FlowController>,
         region_limiter: Option<RegionLimiter>,
     ) -> Self {
+        let mut helper = Self::for_region(region_id, flow_controller, region_limiter);
+        helper.write_size = write_size;
+        helper
+    }
+
+    /// Creates the request ledger before measuring its prepared write at
+    /// admission.
+    pub(super) fn for_region(
+        region_id: u64,
+        flow_controller: Arc<FlowController>,
+        region_limiter: Option<RegionLimiter>,
+    ) -> Self {
         Self {
             region_id,
-            write_size,
+            write_size: 0,
             flow_controller,
             region_limiter,
             tenant_limiter: None,
@@ -143,19 +155,18 @@ impl FlowControlHelper {
     /// The legacy delays overlap; tenant-aware requests acquire Store tokens
     /// only after their Region delay, so they cannot reserve future Store work.
     pub async fn acquire(&mut self, deadline: TiInstant) -> Result<Duration, TenantWaitError> {
-        self.acquire_for_keyspace(deadline, |fallback| fallback)
-            .await
+        let charge = (self.write_size, self.keyspace_id);
+        self.acquire_measured(deadline, |_| charge).await
     }
 
-    /// Resolve prepared-write attribution only when admission uses tenant
-    /// state.
-    pub(super) async fn acquire_for_keyspace(
+    /// Measures bytes once. Only an admission that needs tenant state asks the
+    /// caller to determine a keyspace during that pass.
+    pub(super) async fn acquire_measured(
         &mut self,
         deadline: TiInstant,
-        keyspace: impl FnOnce(u32) -> u32,
+        measure: impl FnOnce(bool) -> (usize, u32),
     ) -> Result<Duration, TenantWaitError> {
-        let fallback = self.keyspace_id;
-        let result = self.acquire_permit(deadline, || keyspace(fallback)).await;
+        let result = self.acquire_permit(deadline, measure).await;
         if matches!(result, Err(TenantWaitError::Deadline)) {
             // The tenant controller has already dropped its Store permit.
             // Refund the remaining charges before pacing the timeout response.
@@ -174,8 +185,15 @@ impl FlowControlHelper {
     async fn acquire_permit(
         &mut self,
         deadline: TiInstant,
-        keyspace: impl FnOnce() -> u32,
+        measure: impl FnOnce(bool) -> (usize, u32),
     ) -> Result<Duration, TenantWaitError> {
+        let store_enabled = self.flow_controller.enabled();
+        let controller = self.tenant_limiter.as_ref().filter(|_| store_enabled);
+        // Pin the legacy owner before choosing a size-only pass. A concurrent
+        // mode change then drains this receipt rather than needing a second scan.
+        let legacy = controller.and_then(TenantStoreLimiter::try_register_fast_legacy);
+        let (bytes, keyspace) = measure(controller.is_some() && legacy.is_none());
+        self.write_size = bytes;
         let started = std::time::Instant::now();
         let store_waited;
         let region_delay = match &self.region_limiter {
@@ -185,10 +203,10 @@ impl FlowControlHelper {
             }
             _ => Duration::ZERO,
         };
-        let store_enabled = self.flow_controller.enabled();
-        if let Some(controller) = self.tenant_limiter.as_ref().filter(|_| store_enabled) {
+        if let Some(controller) = controller {
             let permit = controller
-                .acquire_with_cleanup(
+                .acquire_registered(
+                    legacy,
                     keyspace,
                     self.write_size,
                     started + region_delay,
