@@ -1664,10 +1664,8 @@ impl IoWorker {
             let mut total_estimated_size = 0;
             let mut ends_at_barrier = false;
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
-                let remaining_bytes = (!tasks.is_empty())
-                    .then(|| (self.max_batch_size - total_estimated_size) as u64);
-                let Some((unit, barrier, charged_cost, barrier_wait)) =
-                    self.pending.pop(remaining_bytes)
+                // Match #6297: the last selected unit may take this batch over the target.
+                let Some((unit, barrier, charged_cost, barrier_wait)) = self.pending.pop(None)
                 else {
                     break;
                 };
