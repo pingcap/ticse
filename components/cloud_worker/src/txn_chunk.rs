@@ -90,7 +90,7 @@ pub(crate) async fn handle_txn_chunk(
         return handle_availability(ctx, keyspace_id).await;
     }
     let mut memory =
-        match UploadMemoryReservation::new(&ctx.memory_limiter, "txn_chunk", &ctx.ia_ctx) {
+        match UploadMemoryReservation::new(&ctx.memory_limiter, "txn_chunk", &ctx.ia_ctx).await {
             Ok(memory) => memory,
             Err(response) => return Ok(response),
         };
@@ -540,8 +540,9 @@ mod tests {
         worker_limiter::{WorkerLimiter, WorkerType},
     };
 
-    fn upload_memory(limiter: &MemoryLimiter) -> UploadMemoryReservation {
+    async fn upload_memory(limiter: &MemoryLimiter) -> UploadMemoryReservation {
         UploadMemoryReservation::new(limiter, "txn_chunk", &IaCtx::disabled(&Default::default()))
+            .await
             .unwrap()
     }
 
@@ -557,7 +558,7 @@ mod tests {
         api_version: u32,
     ) -> hyper::Result<http::Response<hyper::Body>> {
         let limiter = MemoryLimiter::new(u64::MAX, None);
-        let mut memory = upload_memory(&limiter);
+        let mut memory = upload_memory(&limiter).await;
         let response = super::create_txn_chunk(
             chunk_id,
             dfs,
@@ -951,7 +952,7 @@ mod tests {
                     };
                     let (parts, body) = req.into_parts();
                     let limiter = MemoryLimiter::new(65536, None);
-                    let mut memory = upload_memory(&limiter);
+                    let mut memory = upload_memory(&limiter).await;
                     let body = super::receive_body(body, &mut memory).await.unwrap();
                     let res = super::create_txn_chunk(
                         chunk_id,
@@ -1020,7 +1021,7 @@ mod tests {
                     Ok::<_, std::io::Error>(data.clone())
                 }));
                 let limiter = MemoryLimiter::new(budget, None);
-                let mut memory = upload_memory(&limiter);
+                let mut memory = upload_memory(&limiter).await;
                 let response = upload_txn_chunk(dfs.clone(), body, 1, 4.0, &mut memory).await;
                 assert_error(
                     dfs.as_ref(),
@@ -1047,7 +1048,7 @@ mod tests {
                 )),
             ]));
             let limiter = MemoryLimiter::new(1024, None);
-            let mut memory = upload_memory(&limiter);
+            let mut memory = upload_memory(&limiter).await;
             let response = upload_txn_chunk(dfs.clone(), body, 1, 4.0, &mut memory).await;
             assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
             assert!(
@@ -1065,7 +1066,7 @@ mod tests {
         let data = request_data(1);
         let receive_capacity = data.len().next_power_of_two();
         let limiter = MemoryLimiter::new(receive_capacity as u64, None);
-        let mut memory = upload_memory(&limiter);
+        let mut memory = upload_memory(&limiter).await;
         let body = hyper::Body::wrap_stream(
             futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(data.clone()))])
                 .chain(futures::stream::pending()),
@@ -1104,7 +1105,7 @@ mod tests {
         let body = hyper::Body::wrap_stream(receiver.map(Ok::<_, std::io::Error>));
         let receive = async {
             let _permit = super::acquire_permit(&worker_limiter, 1).await.unwrap();
-            let mut memory = upload_memory(&limiter);
+            let mut memory = upload_memory(&limiter).await;
             super::receive_body(body, &mut memory).await
         };
         tokio::pin!(receive);
@@ -1147,7 +1148,7 @@ mod tests {
         let fragment = [42; 4096];
         let body_len = 8 * 1024 * 1024;
         let limiter = MemoryLimiter::new(body_len as u64, None);
-        let mut memory = upload_memory(&limiter);
+        let mut memory = upload_memory(&limiter).await;
         let mut buffer = Vec::new();
         let mut capacity_changes = 0;
         for _ in 0..body_len / fragment.len() {
@@ -1178,7 +1179,7 @@ mod tests {
                 let mut buffer = vec![0; 32];
                 buffer.truncate(31);
                 let limiter = MemoryLimiter::new((charge - usize::from(!admitted)) as u64, None);
-                let mut memory = upload_memory(&limiter);
+                let mut memory = upload_memory(&limiter).await;
                 let result = reserve_receive_storage(&mut buffer, fragment_len, &mut memory).await;
                 if admitted {
                     result.unwrap();
@@ -1208,7 +1209,7 @@ mod tests {
     #[tokio::test]
     async fn test_rejected_geometric_growth_preserves_buffer_and_charge() {
         let limiter = MemoryLimiter::new(63, None);
-        let mut memory = upload_memory(&limiter);
+        let mut memory = upload_memory(&limiter).await;
         let mut buffer = vec![42; 32];
         reserve_receive_storage(&mut buffer, 0, &mut memory)
             .await
@@ -1234,7 +1235,7 @@ mod tests {
         for fragment_len in [usize::MAX, usize::MAX - 8, usize::MAX / 2] {
             let mut buffer = vec![0; 8];
             let capacity = buffer.capacity();
-            let mut memory = upload_memory(&limiter);
+            let mut memory = upload_memory(&limiter).await;
             let response = reserve_receive_storage(&mut buffer, fragment_len, &mut memory)
                 .await
                 .unwrap_err();
@@ -1252,7 +1253,7 @@ mod tests {
             (1, 8, usize::MAX as f64),
             (1, usize::MAX, 1.0),
         ] {
-            let mut memory = upload_memory(&limiter);
+            let mut memory = upload_memory(&limiter).await;
             let response = reserve_build_memory(body_len, capacity, factor, &mut memory)
                 .await
                 .unwrap_err();
@@ -1270,7 +1271,7 @@ mod tests {
         for (factor, charge) in [(1.0, 13), (2.5, 21), (4.0, 28)] {
             for budget in [charge - 1, charge] {
                 let limiter = MemoryLimiter::new(budget, None);
-                let mut memory = upload_memory(&limiter);
+                let mut memory = upload_memory(&limiter).await;
                 // ceil(5 body bytes * factor), plus 8 bytes of capacity.
                 let result = reserve_build_memory(5, 8, factor, &mut memory).await;
                 if budget < charge {
@@ -1296,7 +1297,7 @@ mod tests {
                 dfs.get_runtime().block_on(async {
                     let data = request_data(version);
                     let limiter = MemoryLimiter::new((data.len() * 4) as u64, None);
-                    let mut memory = upload_memory(&limiter);
+                    let mut memory = upload_memory(&limiter).await;
                     let counter = crate::metrics::UPLOAD_REJECTIONS_COUNTER_VEC
                         .with_label_values(&["txn_chunk", "memory_build"]);
                     let before = counter.get();
@@ -1332,7 +1333,7 @@ mod tests {
         dfs.get_runtime().block_on(async {
             for empty in [false, true] {
                 let limiter = MemoryLimiter::new(65536, None);
-                let mut memory = upload_memory(&limiter);
+                let mut memory = upload_memory(&limiter).await;
                 let data = if empty { vec![0; 4] } else { request_data(2) };
                 let body = super::receive_body(hyper::Body::from(data), &mut memory)
                     .await
@@ -1367,7 +1368,7 @@ mod tests {
                 let data = vec![0; 4];
                 let budget = (data.capacity() + data.len() * 4) as u64;
                 let limiter = MemoryLimiter::new(budget, None);
-                let mut memory = upload_memory(&limiter);
+                let mut memory = upload_memory(&limiter).await;
                 memory
                     .try_grow_to(data.capacity(), "memory_receive")
                     .await
@@ -1407,7 +1408,7 @@ mod tests {
                     (duplicate, "out-of-order transaction keys", 1024),
                 ] {
                     let limiter = MemoryLimiter::new(budget, None);
-                    let mut memory = upload_memory(&limiter);
+                    let mut memory = upload_memory(&limiter).await;
                     let response =
                         upload_txn_chunk(dfs.clone(), data.into(), version, 4.0, &mut memory).await;
                     assert_error(
@@ -1423,7 +1424,7 @@ mod tests {
                 encode_entry(&mut empty_key, b"", b"", version);
                 empty_key.put_u32_le(crc32fast::hash(&empty_key));
                 let limiter = MemoryLimiter::new(1024, None);
-                let mut memory = upload_memory(&limiter);
+                let mut memory = upload_memory(&limiter).await;
                 // Empty keys are valid; only repeated empty keys violate ordering.
                 let response =
                     upload_txn_chunk(dfs.clone(), empty_key.into(), version, 4.0, &mut memory)
@@ -1472,7 +1473,7 @@ mod tests {
         let data = bytes::Bytes::from(request_data(1));
         for len in [data.len() as u64 - 1, data.len() as u64 + 1, u64::MAX] {
             let limiter = MemoryLimiter::new(1024, None);
-            let mut memory = upload_memory(&limiter);
+            let mut memory = upload_memory(&limiter).await;
             let response = super::receive_body(
                 DeclaredBody {
                     data: Some(data.clone()),

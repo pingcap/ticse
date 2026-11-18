@@ -47,14 +47,17 @@ struct UploadReservedBytes {
 }
 
 impl UploadMemoryReservation {
-    pub(crate) fn new(
+    /// Check shared usage before receiving the body, even though no bytes are
+    /// reserved yet. Completed responses can push usage above capacity.
+    pub(crate) async fn new(
         limiter: &MemoryLimiter,
         endpoint: &'static str,
         ia_ctx: &IaCtx,
     ) -> Result<Self, Response<Body>> {
-        let guard = limiter
-            .acquire(0)
-            .map_err(|_| Self::reject(endpoint, "memory_receive"))?;
+        let guard = match limiter.acquire(0) {
+            Ok(guard) => guard,
+            Err(_) => Self::acquire_from_ia(ia_ctx, limiter, 0, endpoint, "memory_receive").await?,
+        };
         Ok(Self {
             guard,
             metric: UploadReservedBytes {
@@ -105,28 +108,37 @@ impl UploadMemoryReservation {
             if total as u64 > limiter.capacity() {
                 return Err(Self::reject(self.endpoint, reason));
             }
-            let IaCtx::Enabled(manager, _) = &self.ia_ctx else {
-                return Err(Self::reject(self.endpoint, reason));
-            };
             let delta = (total - self.metric.bytes) as u64;
-            match manager.acquire_memory(delta, limiter).await {
-                Ok(growth) => self.guard.merge(growth),
-                Err(err) => {
-                    if !matches!(err, TableError::MemoryLimitExceeded(_)) {
-                        warn!("reclaim IA memory for shared admission failed";
-                            "endpoint" => self.endpoint,
-                            "reason" => reason,
-                            "err" => ?err);
-                    }
-                    return Err(Self::reject(self.endpoint, reason));
-                }
-            }
+            let growth =
+                Self::acquire_from_ia(&self.ia_ctx, limiter, delta, self.endpoint, reason).await?;
+            self.guard.merge(growth);
         }
         self.metric
             .gauge
             .add(total as i64 - self.metric.bytes as i64);
         self.metric.bytes = total;
         Ok(())
+    }
+
+    async fn acquire_from_ia(
+        ia_ctx: &IaCtx,
+        limiter: &MemoryLimiter,
+        bytes: u64,
+        endpoint: &'static str,
+        reason: &'static str,
+    ) -> Result<MemoryLimiterGuard, Response<Body>> {
+        let IaCtx::Enabled(manager, _) = ia_ctx else {
+            return Err(Self::reject(endpoint, reason));
+        };
+        manager.acquire_memory(bytes, limiter).await.map_err(|err| {
+            if !matches!(err, TableError::MemoryLimitExceeded(_)) {
+                warn!("reclaim IA memory for shared admission failed";
+                    "endpoint" => endpoint,
+                    "reason" => reason,
+                    "err" => ?err);
+            }
+            Self::reject(endpoint, reason)
+        })
     }
 
     pub(crate) fn reject(endpoint: &'static str, reason: &'static str) -> Response<Body> {
@@ -300,9 +312,10 @@ mod tests {
             handles
         }
 
-        fn reservation(&self) -> UploadMemoryReservation {
-            let mut memory =
-                UploadMemoryReservation::new(&self.limiter, "txn_chunk", &self.ia_ctx).unwrap();
+        async fn reservation(&self) -> UploadMemoryReservation {
+            let mut memory = UploadMemoryReservation::new(&self.limiter, "txn_chunk", &self.ia_ctx)
+                .await
+                .unwrap();
             memory.metric.gauge =
                 prometheus::IntGauge::new("test_upload_reserved_bytes", "test").unwrap();
             memory
@@ -329,12 +342,62 @@ mod tests {
     }
 
     #[test]
+    fn test_initial_upload_admission_reclaims_idle_cache_above_capacity() {
+        let fixture = MemoryStoreFixture::new();
+        fixture.runtime.block_on(async {
+            drop(fixture.warm_cache().await);
+            // Completed coprocessor responses charge their backing unconditionally.
+            let response_charge = fixture.limiter.charge(24);
+            assert_eq!(fixture.limiter.used(), 72);
+
+            let mut memory = fixture.reservation().await;
+            assert_eq!(fixture.limiter.used(), 64);
+            assert_eq!(memory.metric.gauge.get(), 0);
+            memory.try_grow_to(8, "memory_receive").await.unwrap();
+            assert_eq!(fixture.limiter.used(), 64);
+            assert_eq!(memory.metric.gauge.get(), 8);
+            drop(memory);
+            assert_eq!(fixture.limiter.used(), 56);
+            drop(response_charge);
+            assert_eq!(fixture.limiter.used(), 32);
+        });
+    }
+
+    #[test]
+    fn test_initial_upload_admission_rejects_pinned_cache_above_capacity() {
+        let fixture = MemoryStoreFixture::new();
+        fixture.runtime.block_on(async {
+            let pinned = fixture.warm_cache().await;
+            let response_charge = fixture.limiter.charge(24);
+
+            let admission = tokio::time::timeout(
+                Duration::from_secs(5),
+                UploadMemoryReservation::new(&fixture.limiter, "txn_chunk", &fixture.ia_ctx),
+            )
+            .await
+            .expect("admission must not wait for pinned readers");
+            let Err(response) = admission else {
+                panic!("pinned cache cannot free quota");
+            };
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                "memory_receive"
+            );
+            assert_eq!(fixture.limiter.used(), 72);
+            drop(response_charge);
+            assert_eq!(fixture.limiter.used(), 48);
+            drop(pinned);
+        });
+    }
+
+    #[test]
     fn test_upload_reservation_reclaims_idle_cache_for_each_growth_phase() {
         for reason in ["memory_receive", "memory_build", "memory_finish"] {
             let fixture = MemoryStoreFixture::new();
             fixture.runtime.block_on(async {
                 drop(fixture.warm_cache().await);
-                let mut memory = fixture.reservation();
+                let mut memory = fixture.reservation().await;
                 memory.try_grow_to(8, "memory_receive").await.unwrap();
                 assert_eq!(fixture.limiter.used(), 56);
 
@@ -365,8 +428,8 @@ mod tests {
         };
         fixture.runtime.block_on(async {
             drop(fixture.warm_cache().await);
-            let mut first = fixture.reservation();
-            let mut second = fixture.reservation();
+            let mut first = fixture.reservation().await;
+            let mut second = fixture.reservation().await;
             first.try_grow_to(8, "memory_receive").await.unwrap();
             second.try_grow_to(8, "memory_receive").await.unwrap();
             assert_eq!(fixture.limiter.used(), 64);
@@ -403,7 +466,7 @@ mod tests {
         let fixture = MemoryStoreFixture::new();
         fixture.runtime.block_on(async {
             let pinned = fixture.warm_cache().await;
-            let mut memory = fixture.reservation();
+            let mut memory = fixture.reservation().await;
             memory.try_grow_to(8, "memory_receive").await.unwrap();
 
             // A bounded reclaim must finish even while all backing remains pinned.
@@ -443,6 +506,7 @@ mod tests {
             "txn_chunk",
             &IaCtx::disabled(&Default::default()),
         )
+        .await
         .unwrap();
         // Isolate attribution assertions from concurrently running upload tests.
         memory.metric.gauge =
@@ -476,6 +540,7 @@ mod tests {
             "txn_chunk",
             &IaCtx::disabled(&Default::default()),
         )
+        .await
         .unwrap();
         // Isolate attribution assertions from concurrently running upload tests.
         memory.metric.gauge =
