@@ -64,7 +64,7 @@ lazy_static! {
     static ref WAIT: HistogramVec = register_histogram_vec!(
         "tikv_tenant_store_limiter_wait_seconds",
         "Store flow-control wait, excluding Region limiter wait",
-        &["path"],
+        &["path", "keyspace"],
         exponential_buckets(0.000_001, 2.0, 25).unwrap()
     )
     .unwrap();
@@ -181,6 +181,9 @@ impl MetricRegistry {
                 "unknown",
             ] {
                 let _ = BYTES.remove_label_values(&[event, label]);
+            }
+            for path in ["legacy", "limited", "bypass"] {
+                let _ = WAIT.remove_label_values(&[path, label]);
             }
             for outcome in ["granted", "deadline", "full", "cancelled"] {
                 let _ = ACQUIRE_DURATION.remove_label_values(&[outcome, label]);
@@ -388,9 +391,13 @@ impl TenantStoreLimiter {
             .inc_by(bytes as u64);
     }
 
-    fn record_wait(&self, path: &str, duration: Duration) {
-        WAIT.with_label_values(&[path])
-            .observe(duration.as_secs_f64());
+    fn record_wait(&self, path: &str, keyspace: Option<u32>, duration: Duration) {
+        let metrics = self.metrics.lock();
+        WAIT.with_label_values(&[
+            path,
+            keyspace.map_or("other", |keyspace| metrics.label(keyspace)),
+        ])
+        .observe(duration.as_secs_f64());
     }
 
     /// Publishes intent. New requests wait during ledger handoff; old receipts
@@ -894,7 +901,7 @@ impl TenantStoreLimiter {
                         }
                     }
                     self.record("granted", metric_keyspace, bytes);
-                    self.record_wait("legacy", delay.min(start.elapsed()));
+                    self.record_wait("legacy", metric_keyspace, delay.min(start.elapsed()));
                     return Ok(permit);
                 }
                 Some(Ok(())) => {
@@ -927,6 +934,7 @@ impl TenantStoreLimiter {
                             self.record("granted", metric_keyspace, bytes);
                             self.record_wait(
                                 if grant.limited { "limited" } else { "bypass" },
+                                metric_keyspace,
                                 Duration::ZERO,
                             );
                             return Ok(StorePermit {
@@ -986,6 +994,7 @@ impl TenantStoreLimiter {
                     drop(guard);
                     self.record_wait(
                         if grant.limited { "limited" } else { "bypass" },
+                        metric_keyspace,
                         now.elapsed(),
                     );
                     return Ok(StorePermit {

@@ -54,6 +54,28 @@ def setUpModule() -> None:
 
 
 class DashboardContractsTest(unittest.TestCase):
+    def test_tenant_store_wait_and_granted_acquisition_p99_are_side_by_side(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path):
+                row = find_row(load_dashboard(path), "Tenant-aware Store Limiter")
+                wait = find_graph_panel(row, "Keyspace Store Wait P99")
+                acquire = find_graph_panel(row, "Keyspace Granted Acquisition P99")
+                left, right = wait["gridPos"], acquire["gridPos"]
+                self.assertEqual(left["y"], right["y"])
+                self.assertEqual(left["x"] + left["w"], right["x"])
+                for panel, family, grouping in (
+                    (wait, "wait_seconds", "instance, keyspace, path, le"),
+                    (acquire, "acquire_seconds", "instance, keyspace, le"),
+                ):
+                    (expr,) = target_expressions(panel)
+                    self.assertIn("histogram_quantile(0.99,", expr)
+                    self.assertIn(f"tikv_tenant_store_limiter_{family}_bucket", expr)
+                    self.assertIn(f"by ({grouping})", expr)
+                    self.assertIn('keyspace=~"${tenant_store_keyspace:regex}"', expr)
+                    self.assertIn('instance=~"${instance:regex}"', expr)
+                self.assertIn('outcome="granted"', target_expressions(acquire)[0])
+                self.assertIn("{{path}}", wait["targets"][0]["legendFormat"])
+
     def test_raft_io_fairness_keeps_store_and_tenant_populations_separate(self):
         tenant_panels = (
             "Keyspace Charged Throughput",

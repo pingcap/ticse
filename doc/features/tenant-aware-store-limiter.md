@@ -155,7 +155,11 @@ policy attribution or admission.
 Byte events distinguish offered, granted, completed, refunded, retained,
 legacy-reserved, legacy-refunded, undetermined and unknown outcomes. Grants are
 recorded at selection, before the future resumes; they are not completion
-throughput. Successful Store-only waits are aggregated by path on each Store and exclude Region waits. Acquisition
+throughput. The Store wait histogram groups granted writes by keyspace and admission
+path on each Store. Observe reports the original StoreLimiter delay under
+`legacy`; Enforce reports `limited` or `bypass`. This measurement excludes
+Region eligibility and ledger handoff. The adjacent granted acquisition P99
+panel includes both. Acquisition
 histograms include Region eligibility and handoff, with granted/deadline/full/
 cancelled outcomes. Stable Legacy emits no per-keyspace series; existing series age out normally. Legacy may retain stale policy gauges; budget and membership
 gauges are meaningful while observing or managed.

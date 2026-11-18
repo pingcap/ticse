@@ -41,6 +41,35 @@ fn deadline() -> TiInstant {
 }
 
 #[tokio::test]
+async fn test_store_wait_is_attributed_to_the_granted_path_and_keyspace() {
+    for (mode, usage, keyspace, path) in [
+        ("legacy", 0, 791_020, "legacy"),
+        ("observe", 0, 791_021, "legacy"),
+        ("enforce", 0, 791_022, "bypass"),
+        ("enforce", 200, 791_023, "limited"),
+    ] {
+        let controller = new_controller(mode, usage);
+        let label = keyspace.to_string();
+        let wait = WAIT.with_label_values(&[path, &label]);
+        let acquisition = ACQUIRE_DURATION.with_label_values(&["granted", &label]);
+        let region_ready = Instant::now() + Duration::from_millis(20);
+        let mut permit = controller
+            .acquire(keyspace, 8, region_ready, deadline())
+            .await
+            .unwrap();
+        permit.finish(WriteOutcome::Succeeded);
+        let expected = u64::from(mode != "legacy");
+        assert_eq!(wait.get_sample_count(), expected, "{mode} {path}");
+        assert_eq!(acquisition.get_sample_count(), expected, "{mode} {path}");
+        if mode == "observe" {
+            // The healthy Store grants immediately even though Region eligibility waits.
+            assert_eq!(wait.get_sample_sum(), 0.0);
+            assert!(acquisition.get_sample_sum() > 0.0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_acquisition_metrics_include_deadline_full_and_cancelled_requests() {
     let keyspace = 91_019;
     let label = keyspace.to_string();
@@ -1025,6 +1054,7 @@ async fn test_overflow_region_wait_keeps_grants_and_waits_in_original_metric_coh
         .unwrap();
     tracked.finish(WriteOutcome::Succeeded);
     let granted = BYTES.with_label_values(&["granted", &label]);
+    let wait = WAIT.with_label_values(&["bypass", &label]);
     let acquisitions = || {
         ACQUIRE_DURATION
             .with_label_values(&["granted", &label])
@@ -1032,9 +1062,11 @@ async fn test_overflow_region_wait_keeps_grants_and_waits_in_original_metric_coh
     };
     assert_eq!(granted.get(), 8);
     assert_eq!(acquisitions(), 1);
+    assert_eq!(wait.get_sample_count(), 1);
     let mut overflow = acquire.await.unwrap();
     assert_eq!(granted.get(), 8);
     assert_eq!(acquisitions(), 1);
+    assert_eq!(wait.get_sample_count(), 1);
     overflow.finish(WriteOutcome::Failed);
     assert_eq!(BYTES.with_label_values(&["refunded", &label]).get(), 0);
 }
@@ -1087,6 +1119,9 @@ fn test_metric_reclamation_removes_all_series_and_restarts_returning_counters() 
     ] {
         BYTES.with_label_values(&[event, &label]).inc_by(123);
     }
+    for path in ["legacy", "limited", "bypass"] {
+        WAIT.with_label_values(&[path, &label]).observe(0.1);
+    }
     for outcome in ["granted", "deadline", "full", "cancelled"] {
         ACQUIRE_DURATION
             .with_label_values(&[outcome, &label])
@@ -1112,6 +1147,7 @@ fn test_metric_reclamation_removes_all_series_and_restarts_returning_counters() 
     let families = || {
         [
             BYTES.collect(),
+            WAIT.collect(),
             ACQUIRE_DURATION.collect(),
             TENANTS.collect(),
             EXIT_STATE.collect(),
@@ -1135,6 +1171,11 @@ fn test_metric_reclamation_removes_all_series_and_restarts_returning_counters() 
     assert_eq!(metrics.label(keyspace), "other");
     assert!(metrics.acquire(keyspace, now + METRIC_IDLE_TTL));
     assert_eq!(BYTES.with_label_values(&["offered", &label]).get(), 0);
+    assert_eq!(
+        WAIT.with_label_values(&["limited", &label])
+            .get_sample_count(),
+        0
+    );
     assert_eq!(
         ACQUIRE_DURATION
             .with_label_values(&["granted", &label])
