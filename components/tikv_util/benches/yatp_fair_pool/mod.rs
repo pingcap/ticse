@@ -494,7 +494,6 @@ struct MetricCounters {
     task_active_wall_duration: HistogramVec,
     rpc_worker_poll_cpu_duration: HistogramVec,
     heavy_codec_permit_wait_duration: HistogramVec,
-    heavy_codec_spawn_wait_duration: HistogramVec,
     heavy_codec_backlog_at_entry: IntCounterVec,
     heavy_codec: IntCounterVec,
     heavy_codec_bytes: HistogramVec,
@@ -572,15 +571,7 @@ impl MetricCounters {
             heavy_codec_permit_wait_duration: HistogramVec::new(
                 prometheus::HistogramOpts::new(
                     "bench_rpc_worker_heavy_codec_permit_wait_duration_seconds",
-                    "bench heavy codec execution permit wait",
-                ),
-                &["name", "keyspace_id"],
-            )
-            .unwrap(),
-            heavy_codec_spawn_wait_duration: HistogramVec::new(
-                prometheus::HistogramOpts::new(
-                    "bench_rpc_worker_heavy_codec_spawn_wait_duration_seconds",
-                    "bench codec spawn backlog permit wait",
+                    "bench combined heavy codec async permit wait",
                 ),
                 &["name", "keyspace_id"],
             )
@@ -628,7 +619,6 @@ impl MetricCounters {
         let task_active_wall_duration = self.task_active_wall_duration.clone();
         let rpc_worker_poll_cpu_duration = self.rpc_worker_poll_cpu_duration.clone();
         let heavy_codec_permit_wait_duration = self.heavy_codec_permit_wait_duration.clone();
-        let heavy_codec_spawn_wait_duration = self.heavy_codec_spawn_wait_duration.clone();
         let heavy_codec_backlog_at_entry = self.heavy_codec_backlog_at_entry.clone();
         let heavy_codec = self.heavy_codec.clone();
         let heavy_codec_bytes = self.heavy_codec_bytes.clone();
@@ -655,7 +645,6 @@ impl MetricCounters {
                         pool_name: "bench-yatp-fair-pool".to_owned(),
                         keyspace_label: keyspace_id.to_owned(),
                         heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
-                        heavy_codec_spawn_wait_duration: heavy_codec_spawn_wait_duration.clone(),
                         heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
                         heavy_codec: heavy_codec.clone(),
                         heavy_codec_bytes: heavy_codec_bytes.clone(),

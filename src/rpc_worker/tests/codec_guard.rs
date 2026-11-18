@@ -123,7 +123,7 @@ fn test_codec_guard_returns_result_without_a_collector() {
             );
             assert!(!guard.is_async());
             let result = guard
-                .codec(|input| {
+                .codec(None, |input| {
                     assert_eq!(semaphore.in_use(), 1);
                     metrics.assert_untouched();
                     (input * 2, bytes)
@@ -158,7 +158,7 @@ fn test_codec_guard_sends_one_result_to_its_collector() {
             );
             assert!(guard.is_async());
             let result = guard
-                .codec(|input| {
+                .codec(None, |input| {
                     assert_eq!(semaphore.in_use(), 1);
                     metrics.assert_untouched();
                     (input * 2, bytes)
@@ -190,7 +190,7 @@ fn test_codec_guard_waits_for_capacity_then_delivers_result() {
             with_collector.then_some(tx),
             Some(metrics.handle.clone()),
         );
-        let mut codec = Box::pin(guard.codec(|input| {
+        let mut codec = Box::pin(guard.codec(None, |input| {
             calls.fetch_add(1, Ordering::Relaxed);
             assert_eq!(semaphore.in_use(), 1);
             metrics.assert_waits(1);
@@ -259,7 +259,7 @@ fn test_codec_guard_dropped_during_admission_releases_its_waiter() {
             with_collector.then_some(tx),
             Some(metrics.handle.clone()),
         );
-        let mut codec = Box::pin(guard.codec(|_| panic!("cancelled codec must not execute")));
+        let mut codec = Box::pin(guard.codec(None, |_| panic!("cancelled codec must not execute")));
         assert!(codec.as_mut().now_or_never().is_none());
         assert_eq!(semaphore.waiting(), 1);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
@@ -297,7 +297,7 @@ fn test_codec_guard_skips_execution_when_its_collector_closes() {
             Some(tx),
             Some(metrics.handle.clone()),
         );
-        let mut codec = Box::pin(guard.codec(|_| panic!("closed collector must skip codec")));
+        let mut codec = Box::pin(guard.codec(None, |_| panic!("closed collector must skip codec")));
         if occupied {
             assert!(codec.as_mut().now_or_never().is_none());
             assert_eq!(semaphore.waiting(), 1);
@@ -320,26 +320,26 @@ fn test_codec_guard_skips_execution_when_its_collector_closes() {
 }
 
 #[test]
-fn test_codec_guard_take_input_disarms_cancellation() {
+fn test_codec_guard_remove_collector_disarms_cancellation_and_retains_input() {
     let semaphore = CodecSemaphore::new(Arc::new(AtomicUsize::new(1)));
     let metrics = CodecGuardMetrics::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let (tx, mut rx) = unbounded_channel();
-    let guard = CodecGuard::<_, usize>::new(
+    let mut guard = CodecGuard::<_, usize>::new(
         RpcTaskType::ServerDecode,
         DropSpy(drops.clone()),
         semaphore.clone(),
         Some(tx),
         Some(metrics.handle.clone()),
     );
-    let input = guard.take_input().unwrap();
-    assert!(Arc::ptr_eq(&input.0, &drops));
+    guard.remove_collector();
+    assert!(!guard.is_async());
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     assert_eq!(semaphore.in_use(), 0);
     assert_eq!(semaphore.waiting(), 0);
     metrics.assert_untouched();
-    drop(input);
+    drop(guard);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
@@ -357,7 +357,7 @@ fn test_codec_guard_prefers_closure_when_a_waiting_permit_becomes_ready() {
         Some(tx),
         Some(metrics.handle.clone()),
     );
-    let mut codec = Box::pin(guard.codec(|_| panic!("closed collector must skip codec")));
+    let mut codec = Box::pin(guard.codec(None, |_| panic!("closed collector must skip codec")));
     assert!(codec.as_mut().now_or_never().is_none());
     assert_eq!(semaphore.waiting(), 1);
 
@@ -392,7 +392,7 @@ fn test_codec_guard_dropped_before_poll_reports_cancellation() {
         Some(tx),
         Some(metrics.handle.clone()),
     );
-    let codec = guard.codec(|_| panic!("unpolled codec must not execute"));
+    let codec = guard.codec(None, |_| panic!("unpolled codec must not execute"));
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     drop(codec);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -433,7 +433,7 @@ fn test_codec_guard_records_processed_bytes_when_delivery_fails() {
         Some(metrics.handle.clone()),
     );
     let result = guard
-        .codec(|input| {
+        .codec(None, |input| {
             assert_eq!(semaphore.in_use(), 1);
             drop(input);
             rx.close();
@@ -472,7 +472,7 @@ fn test_codec_guard_transfers_output_ownership_to_its_collector() {
         );
         assert!(
             guard
-                .codec(|input| {
+                .codec(None, |input| {
                     drop(input);
                     (DropSpy(output_drops.clone()), 8)
                 })
@@ -513,7 +513,7 @@ fn test_codec_guard_unwinding_releases_capacity_without_recording_bytes() {
             Some(metrics.handle.clone()),
         );
         let mut codec = Box::pin(
-            AssertUnwindSafe(guard.codec(|_input| {
+            AssertUnwindSafe(guard.codec(None, |_input| {
                 assert_eq!(semaphore.in_use(), 1);
                 panic!("test codec panic");
             }))

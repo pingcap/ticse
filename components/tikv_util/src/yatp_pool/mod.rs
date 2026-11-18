@@ -1202,10 +1202,9 @@ pub struct RpcWorkerCodecMetrics {
     pub pool_name: String,
     /// Cached keyspace label used by all codec metric labels.
     pub keyspace_label: String,
-    /// Time spent acquiring the shared codec execution permit, in seconds.
+    /// Combined async wait for keyspace backlog and global execution permits,
+    /// in seconds. Excludes uncontended acquisitions and worker queueing.
     pub heavy_codec_permit_wait_duration: HistogramVec,
-    /// Time spent acquiring the keyspace spawn backlog permit, in seconds.
-    pub heavy_codec_spawn_wait_duration: HistogramVec,
     /// Sum of keyspace codec backlogs observed at heavy-codec offload entry.
     /// Each snapshot includes waiting acquisitions and live permits.
     pub heavy_codec_backlog_at_entry: IntCounterVec,
@@ -1330,24 +1329,14 @@ impl KeyspaceInnerMetricsHandle {
             .observe(cpu_duration.as_secs_f64());
     }
 
-    /// Records time spent acquiring the shared heavy-codec execution permit.
+    /// Records the combined async permit wait once before codec execution.
+    /// Uncontended acquisitions and worker queueing are excluded.
     #[inline]
     pub fn observe_rpc_worker_heavy_codec_permit_wait_duration(&self, wait: Duration) {
         self.renew_active();
         let codec = &self.metrics.rpc_worker_codec;
         codec
             .heavy_codec_permit_wait_duration
-            .with_label_values(&[&codec.pool_name, &codec.keyspace_label])
-            .observe(wait.as_secs_f64());
-    }
-
-    /// Records time spent acquiring a keyspace backlog slot before spawning.
-    #[inline]
-    pub fn observe_rpc_worker_heavy_codec_spawn_wait_duration(&self, wait: Duration) {
-        self.renew_active();
-        let codec = &self.metrics.rpc_worker_codec;
-        codec
-            .heavy_codec_spawn_wait_duration
             .with_label_values(&[&codec.pool_name, &codec.keyspace_label])
             .observe(wait.as_secs_f64());
     }
@@ -2063,15 +2052,7 @@ mod tests {
         let heavy_codec_permit_wait_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "test_rpc_worker_heavy_codec_permit_wait_duration_seconds",
-                "Heavy codec execution permit wait",
-            ),
-            &["name", "keyspace_id"],
-        )
-        .unwrap();
-        let heavy_codec_spawn_wait_duration = HistogramVec::new(
-            prometheus::HistogramOpts::new(
-                "test_rpc_worker_heavy_codec_spawn_wait_duration_seconds",
-                "Codec spawn backlog permit wait",
+                "Combined heavy codec async permit wait",
             ),
             &["name", "keyspace_id"],
         )
@@ -2085,7 +2066,6 @@ mod tests {
         )
         .unwrap();
         let remove_heavy_codec_permit_wait_duration = heavy_codec_permit_wait_duration.clone();
-        let remove_heavy_codec_spawn_wait_duration = heavy_codec_spawn_wait_duration.clone();
         let heavy_codec_backlog_at_entry = IntCounterVec::new(
             prometheus::Opts::new(
                 "test_rpc_worker_heavy_codec_backlog_at_entry_total",
@@ -2138,7 +2118,6 @@ mod tests {
                         pool_name: pool_name.to_owned(),
                         keyspace_label: keyspace_id.to_owned(),
                         heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
-                        heavy_codec_spawn_wait_duration: heavy_codec_spawn_wait_duration.clone(),
                         heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
                         heavy_codec: heavy_codec.clone(),
                         heavy_codec_bytes: heavy_codec_bytes.clone(),
@@ -2158,7 +2137,6 @@ mod tests {
                 let _ = remove_task_wall_time.remove_label_values(&labels);
                 let _ = remove_task_active_wall_duration.remove_label_values(&labels);
                 let _ = remove_heavy_codec_permit_wait_duration.remove_label_values(&labels);
-                let _ = remove_heavy_codec_spawn_wait_duration.remove_label_values(&labels);
                 let _ = remove_heavy_codec_backlog_at_entry.remove_label_values(&labels);
                 let _ = remove_heavy_codec.remove_label_values(&labels);
                 for task_type in [

@@ -133,15 +133,13 @@ impl KeyspaceMetricStore {
         // installed on the simulated pool. They are not report data sources.
         let codec_wait_histogram = |name| {
             HistogramVec::new(
-                HistogramOpts::new(name, "Time spent acquiring RPC codec permits")
+                HistogramOpts::new(name, "Combined async wait for RPC codec permits")
                     .buckets(exponential_buckets(5e-4, 2.0, 16)?),
                 &["name", "keyspace_id"],
             )
         };
         let heavy_codec_permit_wait_duration =
             codec_wait_histogram("yatp_sim_heavy_codec_permit_wait_duration_seconds")?;
-        let heavy_codec_spawn_wait_duration =
-            codec_wait_histogram("yatp_sim_heavy_codec_spawn_wait_duration_seconds")?;
         let codec_counter =
             |name, help| IntCounterVec::new(Opts::new(name, help), &["name", "keyspace_id"]);
         let heavy_codec_backlog_at_entry = codec_counter(
@@ -180,7 +178,6 @@ impl KeyspaceMetricStore {
                         pool_name: "yatp_sim".to_owned(),
                         keyspace_label: keyspace_id.to_owned(),
                         heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
-                        heavy_codec_spawn_wait_duration: heavy_codec_spawn_wait_duration.clone(),
                         heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
                         heavy_codec: heavy_codec.clone(),
                         heavy_codec_bytes: heavy_codec_bytes.clone(),

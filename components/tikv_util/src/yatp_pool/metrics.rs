@@ -146,15 +146,7 @@ lazy_static! {
     pub static ref RPC_WORKER_HEAVY_CODEC_PERMIT_WAIT_DURATION_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_rpc_worker_heavy_codec_permit_wait_duration_seconds",
-            "Time spent acquiring global execution permits for offloaded RPC codecs.",
-            &["name", "keyspace_id"],
-            exponential_buckets(5e-4, 2.0, 16).unwrap() // 500us ~ 16.384s
-        )
-        .unwrap();
-    pub static ref RPC_WORKER_HEAVY_CODEC_SPAWN_WAIT_DURATION_HISTOGRAM_VEC: HistogramVec =
-        register_histogram_vec!(
-            "tikv_rpc_worker_heavy_codec_spawn_wait_duration_seconds",
-            "Time spent acquiring keyspace backlog permits before spawning RPC codec tasks.",
+            "Combined async wait for keyspace backlog and global execution permits before RPC codec execution; excludes uncontended acquisitions and worker queueing.",
             &["name", "keyspace_id"],
             exponential_buckets(5e-4, 2.0, 16).unwrap() // 500us ~ 16.384s
         )
@@ -249,8 +241,6 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
                     keyspace_label: keyspace_label.to_owned(),
                     heavy_codec_permit_wait_duration:
                         RPC_WORKER_HEAVY_CODEC_PERMIT_WAIT_DURATION_HISTOGRAM_VEC.clone(),
-                    heavy_codec_spawn_wait_duration:
-                        RPC_WORKER_HEAVY_CODEC_SPAWN_WAIT_DURATION_HISTOGRAM_VEC.clone(),
                     heavy_codec_backlog_at_entry:
                         RPC_WORKER_HEAVY_CODEC_BACKLOG_AT_ENTRY_COUNTER_VEC.clone(),
                     heavy_codec: RPC_WORKER_HEAVY_CODEC_COUNTER_VEC.clone(),
@@ -273,8 +263,6 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
                 .remove_label_values(&labels);
             let _ = YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.remove_label_values(&labels);
             let _ = RPC_WORKER_HEAVY_CODEC_PERMIT_WAIT_DURATION_HISTOGRAM_VEC
-                .remove_label_values(&labels);
-            let _ = RPC_WORKER_HEAVY_CODEC_SPAWN_WAIT_DURATION_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ =
                 RPC_WORKER_HEAVY_CODEC_BACKLOG_AT_ENTRY_COUNTER_VEC.remove_label_values(&labels);

@@ -613,25 +613,65 @@ fn test_dispatch_stream_context_is_lazy_reused_and_does_not_borrow_the_producer(
 }
 
 #[test]
-fn test_expired_submission_falls_back_inline_without_a_second_reply() {
+fn test_expired_submission_waits_for_execution_capacity_before_inline_fallback() {
+    struct FallbackInput {
+        work: Work,
+        backlog: CodecSemaphore,
+        execution: CodecSemaphore,
+    }
+
+    struct FallbackCodec;
+
+    impl CodecMethod<FallbackInput, Output> for FallbackCodec {
+        fn estimate_offload(&self, input: &FallbackInput) -> bool {
+            input.work.heavy
+        }
+
+        fn codec(input: FallbackInput) -> (Output, usize) {
+            // Backlog capacity ends only after execution admission succeeds.
+            assert_eq!(input.backlog.in_use(), 0);
+            assert_eq!(input.execution.in_use(), 1);
+            TestCodec::codec(input.work)
+        }
+    }
+
     for collector in [false, true] {
         let (control, rpc) = pool(1, 1);
         let handle = rpc.codec_handle();
         let records = Arc::new(Records::default());
-        let codec = TestCodec::new();
+        let codec = FallbackCodec;
+        let ctx = handle.registry.get(42);
         let (mut context, mut rx) = StreamCodecContext::new();
         let (held, _) = handle.heavy_codec_limiter.acquire().now_or_never().unwrap();
-        let result = handle.dispatch_codec_impl(
+        let mut result = Box::pin(handle.dispatch_codec_impl(
             42,
             RpcTaskType::ServerDecode,
             None,
             collector.then_some(&mut context),
-            Work::new(1, true, 8, &records),
+            FallbackInput {
+                work: Work::new(1, true, 8, &records),
+                backlog: ctx.in_spawn_limiter.clone(),
+                execution: handle.heavy_codec_limiter.clone(),
+            },
             &codec,
-        );
+        ));
         drop(rpc);
-        drop(codec);
-        let (output, _) = result.now_or_never().unwrap().unwrap().unwrap();
+
+        // Fallback keeps its backlog slot while waiting locally for execution
+        // capacity, without submitting a worker or delivering a channel reply.
+        assert!(result.as_mut().now_or_never().is_none());
+        assert!(result.as_mut().now_or_never().is_none());
+        assert_eq!(ctx.in_spawn_limiter.in_use(), 1);
+        assert_eq!(handle.heavy_codec_limiter.waiting(), 1);
+        assert!(records.executions.lock().is_empty());
+        assert!(control.0.lock().submissions.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        drop(held);
+        let (output, bytes) = result.as_mut().now_or_never().unwrap().unwrap().unwrap();
         assert_eq!(
             output,
             Output {
@@ -639,14 +679,18 @@ fn test_expired_submission_falls_back_inline_without_a_second_reply() {
                 worker: false
             }
         );
+        assert_eq!(bytes, 8);
+        assert_eq!(records.executions.lock().len(), 1);
+        assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
         assert!(control.0.lock().submissions.is_empty());
-        assert_eq!(handle.heavy_codec_limiter.in_use(), 1);
+        assert_eq!(ctx.in_spawn_limiter.in_use(), 0);
+        assert_eq!(handle.heavy_codec_limiter.in_use(), 0);
+        assert_eq!(handle.heavy_codec_limiter.waiting(), 0);
         drop(context);
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
         ));
-        drop(held);
     }
 }
 
@@ -1229,6 +1273,91 @@ fn metric(
 }
 
 #[test]
+fn test_codec_permit_wait_combines_contended_acquisitions_and_excludes_worker_queueing() {
+    for (backlog_wait, execution_wait) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let name = format!("test-codec-permit-wait-{backlog_wait}-{execution_wait}");
+        let (mut backend, control) = backend();
+        backend.metrics = Some(create_keyspace_metrics(&name));
+        let rpc = RpcWorkerPoolHandle::new(backend, &config(1, 1));
+        let handle = rpc.codec_handle();
+        let ctx = handle.registry.get(42);
+        let backlog =
+            backlog_wait.then(|| ctx.in_spawn_limiter.acquire().now_or_never().unwrap().0);
+        let execution = execution_wait.then(|| {
+            handle
+                .heavy_codec_limiter
+                .acquire()
+                .now_or_never()
+                .unwrap()
+                .0
+        });
+        let records = Arc::new(Records::default());
+        let mut result = Box::pin(handle.dispatch_codec(
+            42,
+            RpcTaskType::ServerDecode,
+            None,
+            Work::new(0, true, 8, &records),
+            TestCodec::new(),
+        ));
+
+        // Bound each async permit wait from outside its acquisition future.
+        let mut minimum_wait = Duration::ZERO;
+        let backlog_start = Instant::now();
+        assert!(result.as_mut().now_or_never().is_none());
+        assert_eq!(ctx.in_spawn_limiter.waiting(), usize::from(backlog_wait));
+        if backlog_wait {
+            let start = Instant::now();
+            std::thread::sleep(Duration::from_millis(5));
+            minimum_wait += start.elapsed();
+        }
+        drop(backlog);
+        assert!(result.as_mut().now_or_never().is_none());
+        assert_eq!(control.0.lock().submissions.len(), 1);
+        let backlog_upper_bound = backlog_start.elapsed();
+
+        // Queueing is deliberately outside both permit-acquisition bounds.
+        std::thread::sleep(Duration::from_millis(10));
+        let execution_start = Instant::now();
+        control.tick();
+        assert_eq!(
+            handle.heavy_codec_limiter.waiting(),
+            usize::from(execution_wait)
+        );
+        if execution_wait {
+            let start = Instant::now();
+            std::thread::sleep(Duration::from_millis(5));
+            minimum_wait += start.elapsed();
+        }
+        drop(execution);
+        let (output, bytes) = drive(&control, result).unwrap();
+        let maximum_wait = backlog_upper_bound + execution_start.elapsed();
+        assert!(output.worker);
+        assert_eq!(bytes, 8);
+
+        let wait = metric(
+            "tikv_rpc_worker_heavy_codec_permit_wait_duration_seconds",
+            &name,
+            "42",
+            None,
+        );
+        if !backlog_wait && !execution_wait {
+            assert!(
+                wait.is_none(),
+                "uncontended acquisitions must not record a sample"
+            );
+            continue;
+        }
+        let wait = wait.unwrap();
+        let histogram = wait.get_histogram();
+        assert_eq!(histogram.get_sample_count(), 1);
+        assert!(histogram.get_sample_sum() >= minimum_wait.as_secs_f64());
+        assert!(histogram.get_sample_sum() <= maximum_wait.as_secs_f64());
+    }
+}
+
+#[test]
 fn test_backlog_backpressure_drains_results_and_records_admission_metrics() {
     for key in [KeyspaceMetricsKey::Keyspace(42), KeyspaceMetricsKey::Tail] {
         let label = key.label();
@@ -1284,7 +1413,7 @@ fn test_backlog_backpressure_drains_results_and_records_admission_metrics() {
         );
         assert!(
             metric(
-                "tikv_rpc_worker_heavy_codec_spawn_wait_duration_seconds",
+                "tikv_rpc_worker_heavy_codec_permit_wait_duration_seconds",
                 &name,
                 &label,
                 None
@@ -1344,14 +1473,6 @@ fn test_backlog_backpressure_drains_results_and_records_admission_metrics() {
         assert_eq!(ctx.in_spawn_limiter.in_use(), 0);
         assert_eq!(handle.heavy_codec_limiter.in_use(), 0);
         assert_eq!(records.dropped.load(Ordering::Relaxed), 3);
-        let spawn_wait = metric(
-            "tikv_rpc_worker_heavy_codec_spawn_wait_duration_seconds",
-            &name,
-            &label,
-            None,
-        )
-        .unwrap();
-        assert_eq!(spawn_wait.get_histogram().get_sample_count(), 1);
         let execution_wait = metric(
             "tikv_rpc_worker_heavy_codec_permit_wait_duration_seconds",
             &name,
@@ -1668,6 +1789,15 @@ fn test_stream_falls_back_after_submission_state_expires_without_duplicate_resul
     assert!(inner.upgrade().is_none());
     let (held, _) = handle.heavy_codec_limiter.acquire().now_or_never().unwrap();
     tx.unbounded_send(Work::new(1, true, 8, &records)).unwrap();
+
+    // The expired pool falls back locally while retaining backlog capacity
+    // through the shared execution-permit wait.
+    assert!(output.next().now_or_never().is_none());
+    assert_eq!(handle.registry.get(42).in_spawn_limiter.in_use(), 1);
+    assert_eq!(handle.heavy_codec_limiter.waiting(), 1);
+    assert_eq!(records.executions.lock().len(), 1);
+    assert_eq!(control.0.lock().submissions.len(), 1);
+    drop(held);
     assert_eq!(
         output.next().now_or_never().unwrap().unwrap().unwrap().0,
         Output {
@@ -1675,11 +1805,14 @@ fn test_stream_falls_back_after_submission_state_expires_without_duplicate_resul
             worker: false
         }
     );
+    assert_eq!(handle.registry.get(42).in_spawn_limiter.in_use(), 0);
+    assert_eq!(handle.heavy_codec_limiter.in_use(), 0);
+    assert_eq!(handle.heavy_codec_limiter.waiting(), 0);
+    assert_eq!(records.executions.lock().len(), 2);
     assert_eq!(control.0.lock().submissions.len(), 1);
     drop(tx);
     assert!(output.next().now_or_never().unwrap().is_none());
     assert_eq!(records.dropped.load(Ordering::Relaxed), 2);
-    drop(held);
 }
 
 #[test]

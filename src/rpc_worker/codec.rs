@@ -274,24 +274,26 @@ impl<I, O> CodecGuard<I, O> {
         self.tx.is_some()
     }
 
-    /// Transfers the input to inline fallback. Consuming it disarms the queued
-    /// cancellation reply; the caller returns the fallback result directly.
+    /// Disables channel delivery and drop-time cancellation replies so `codec`
+    /// returns its result directly. The input remains owned by this guard.
     #[inline]
-    pub fn take_input(mut self) -> Result<I, RpcWorkerError> {
-        self.input
-            .take()
-            .ok_or_else(|| RpcWorkerError::Internal("codec has already been performed".to_string()))
+    pub fn remove_collector(&mut self) {
+        self.tx.take();
     }
 
     /// Acquires shared execution capacity, then runs the synchronous codec.
     /// Returns `Some(result)` without a sender; otherwise sends the result and
     /// returns `None`. The execution permit is held through result delivery.
     ///
-    /// Receiver closure is checked before admission when both branches are
-    /// ready. A polled wait exits on closure and releases the keyspace slot; a
-    /// synchronous codec that has already started runs to completion.
+    /// `waited_permit_duration` carries any completed async permit wait from
+    /// earlier admission. `None` means no earlier acquisition had to wait.
+    ///
+    /// With a collector, receiver closure is checked before admission when both
+    /// branches are ready. A polled wait exits on closure and releases the
+    /// keyspace slot; a synchronous codec already started runs to completion.
     pub async fn codec(
         mut self,
+        waited_permit_duration: Option<Duration>,
         f: impl FnOnce(I) -> (O, usize),
     ) -> Result<Option<(O, usize)>, RpcWorkerError> {
         if self.input.is_none() {
@@ -311,7 +313,12 @@ impl<I, O> CodecGuard<I, O> {
             None => self.limiter.acquire().await,
         };
 
-        // Duration samples cover only completed waits.
+        // Record one sample for both completed permit waits. Successful
+        // try_acquire calls and time queued on the worker pool are excluded.
+        let wait = match (waited_permit_duration, wait) {
+            (Some(waited), Some(execution_wait)) => Some(waited + execution_wait),
+            (waited, execution_wait) => waited.or(execution_wait),
+        };
         if let (Some(d), Some(metrics)) = (wait, self.metrics.as_ref()) {
             metrics.observe_rpc_worker_heavy_codec_permit_wait_duration(d);
         }
@@ -541,10 +548,10 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// Validates `codec_type` and estimates offload before returning. Polling
     /// the future performs inline work or acquires per-keyspace backlog
     /// capacity before submitting and awaiting a worker. Backlog capacity
-    /// is shared with stream offloads and released after the worker
-    /// acquires global execution capacity, before running the codec. If the
-    /// strong pool state has been released, a selected offload runs inline
-    /// instead, without execution admission.
+    /// is shared with stream offloads and released after global execution
+    /// capacity is acquired, before running the codec. If the strong pool state
+    /// has been released, the caller waits for the same execution capacity and
+    /// runs the selected offload inline.
     ///
     /// Only `ServerDecode` and `ServerEncode` are accepted. The future owns its
     /// input and weak dispatch state, borrowing neither this handle nor
@@ -576,14 +583,16 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     ///
     /// Inline execution returns `Some((output, bytes))` when polled. Both
     /// offload modes acquire per-keyspace backlog capacity before
-    /// submission and shared execution capacity inside the worker. Backlog
-    /// capacity is released before codec execution.
+    /// submission and shared execution capacity before running the codec.
+    /// Backlog capacity is released after execution admission, before codec
+    /// execution.
     ///
     /// With a stream collector, offloads return `None` after submission;
     /// workers send results through the collector. Guards dropped before
     /// execution attempt a cancellation reply. Without a collector,
     /// offloads await the worker result and return `Some`. Weak upgrade
-    /// failure takes the inline path and returns `Some` instead.
+    /// failure waits for shared execution capacity on the caller, then runs
+    /// inline and returns `Some` directly.
     pub(super) fn dispatch_codec_impl<C, I, O>(
         &self,
         keyspace_id: u32,
@@ -650,11 +659,13 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// within the keyspace before upgrading and submitting to the pool.
     /// Stream submissions return `None`; single calls await their worker reply.
     /// The strong pool reference is held only for synchronous submission.
+    /// If submission state has expired, the caller waits for shared execution
+    /// capacity and receives the inline result directly.
     async fn spawn_codec<I, O, C>(
         &self,
         ctx: Arc<KeyspaceContext>,
         task_id: Option<u64>,
-        guard: CodecGuard<I, O>,
+        mut guard: CodecGuard<I, O>,
     ) -> Result<Option<(O, usize)>, RpcWorkerError>
     where
         I: Send + 'static,
@@ -664,7 +675,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
         let keyspace_id = ctx.id;
         // A permit owns only the semaphore. Keep the context alive too, so work
         // pending after stream EOF still shares the same registry entry.
-        let permit = {
+        let (permit, waited_permit_duration) = {
             // Record offload entry before waiting; later cancellation or submission
             // failure leaves the entry and backlog sample recorded.
             if let Some(metrics) = guard.metrics.as_ref() {
@@ -675,30 +686,31 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
                 let backlog = limiter.waiting() + limiter.in_use();
                 metrics.observe_rpc_worker_heavy_codec_entry(backlog);
             }
-            let (permit, wait) = ctx.in_spawn_limiter.acquire().await;
-            if let (Some(d), Some(metrics)) = (wait, guard.metrics.as_ref()) {
-                metrics.observe_rpc_worker_heavy_codec_spawn_wait_duration(d);
-            }
-            (ctx, permit)
+            ctx.in_spawn_limiter.acquire().await
         };
-
-        let is_async = guard.is_async();
+        let permit = (ctx, permit);
         let codec_type = guard.codec_type;
-        let Some(inner) = self.upgrade() else {
-            // An expired submission handle is not a codec failure. Transfer
-            // the input out of the guard and return the inline result directly.
-            return Ok(Some(C::codec(guard.take_input()?)));
-        };
-
+        let inner = self.upgrade();
+        if inner.is_none() {
+            // Inline fallback returns its result directly to the caller.
+            guard.remove_collector();
+        }
+        let is_async = guard.is_async();
         let f = async move {
             guard
-                .codec(move |input| {
+                .codec(waited_permit_duration, move |input| {
                     // Shared execution capacity has been acquired. Release the
                     // keyspace backlog permit and context before running the codec.
                     drop(permit);
                     C::codec(input)
                 })
                 .await
+        };
+
+        let Some(inner) = inner else {
+            // Wait for shared execution capacity on the caller. The callback
+            // then releases backlog capacity before executing the codec.
+            return f.await;
         };
 
         if is_async {
