@@ -130,6 +130,46 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub trait ConfigManager: Send + Sync {
     fn dispatch(&mut self, _: ConfigChange) -> Result<()>;
+
+    /// Dry run of `dispatch`: returns the part of `change` that this manager
+    /// would apply at runtime if `change` were dispatched now, without side
+    /// effects.
+    ///
+    /// A field may be returned only when, once dispatched, the server behaves
+    /// like a cold start with the new value: the change takes effect before
+    /// `dispatch` returns, or `dispatch` hands it to a worker that applies it
+    /// shortly after and cannot drop it. Defaults to nothing, so any change to
+    /// a module whose manager does not override this requires a restart.
+    fn dry_run(&self, _change: &ConfigChange) -> ConfigChange {
+        ConfigChange::new()
+    }
+}
+
+/// Returns the part of `change` whose field paths satisfy `accept`.
+///
+/// Paths are relative to `change` and join nested field names with `.`, for
+/// example `block_cache.capacity`.
+pub fn filter_change(change: &ConfigChange, accept: impl Fn(&str) -> bool) -> ConfigChange {
+    fn filter(change: &ConfigChange, prefix: &str, accept: &dyn Fn(&str) -> bool) -> ConfigChange {
+        let mut accepted = ConfigChange::new();
+        for (name, value) in change {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{}.{}", prefix, name)
+            };
+            if let ConfigValue::Module(module) = value {
+                let module = filter(module, &path, accept);
+                if !module.is_empty() {
+                    accepted.insert(name.clone(), ConfigValue::Module(module));
+                }
+            } else if accept(&path) {
+                accepted.insert(name.clone(), value.clone());
+            }
+        }
+        accepted
+    }
+    filter(change, "", &accept)
 }
 
 #[cfg(test)]
@@ -159,6 +199,47 @@ mod tests {
         field2: bool,
         #[online_config(skip)]
         skip_field: String,
+    }
+
+    #[test]
+    fn test_filter_change_keeps_accepted_nested_fields() {
+        let mut inner = ConfigChange::new();
+        inner.insert("capacity".to_owned(), ConfigValue::Size(1));
+        inner.insert("shard_bits".to_owned(), ConfigValue::U64(2));
+        let mut rejected_module = ConfigChange::new();
+        rejected_module.insert("priority".to_owned(), ConfigValue::U64(3));
+        let mut change = ConfigChange::new();
+        change.insert("block_cache".to_owned(), ConfigValue::Module(inner));
+        change.insert("io".to_owned(), ConfigValue::Module(rejected_module));
+        change.insert("pool_size".to_owned(), ConfigValue::Usize(4));
+
+        let accepted = filter_change(&change, |path| {
+            matches!(path, "block_cache.capacity" | "pool_size")
+        });
+
+        let mut expected_inner = ConfigChange::new();
+        expected_inner.insert("capacity".to_owned(), ConfigValue::Size(1));
+        let mut expected = ConfigChange::new();
+        expected.insert(
+            "block_cache".to_owned(),
+            ConfigValue::Module(expected_inner),
+        );
+        expected.insert("pool_size".to_owned(), ConfigValue::Usize(4));
+        assert_eq!(accepted, expected);
+    }
+
+    #[test]
+    fn test_dry_run_accepts_nothing_by_default() {
+        struct DispatchOnly;
+        impl ConfigManager for DispatchOnly {
+            fn dispatch(&mut self, _: ConfigChange) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut change = ConfigChange::new();
+        change.insert("pool_size".to_owned(), ConfigValue::Usize(4));
+        assert!(DispatchOnly.dry_run(&change).is_empty());
     }
 
     #[test]

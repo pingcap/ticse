@@ -24,26 +24,36 @@ use tikv_util::{
 
 use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
 
+/// CPU throttle settings. Fields marked `#[online_config(skip)]` are read only
+/// when the CPU throttle manager or the PD service-limit fetcher is created at
+/// startup, so changing them requires a restart.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CpuThrottleSettings {
+    /// Whether the CPU throttle manager is created at startup.
+    #[online_config(skip)]
     pub enabled: bool,
     pub keyspace_cpu_quotas: String,
     pub tenant_max_cpu_ratio: f64,
     pub tenant_cap_idle_ttl: ReadableDuration,
+    #[online_config(skip)]
     pub estimated_cpu_per_request_us: u64,
     pub low_priority_dag_global_enabled: bool,
     pub low_priority_dag_global_ratio: f64,
+    #[online_config(skip)]
     pub keyspace_estimated_cpu_per_request_us: String,
+    #[online_config(skip)]
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
     /// Token refill cadence. This controls how frequently new CPU budget
     /// becomes available, independently of bucket capacity.
+    #[online_config(skip)]
     pub refill_interval: ReadableDuration,
     /// Maximum duration of CPU tokens retained by a bucket. The 100ms default
     /// preserves the effective bucket capacity from before refill cadence and
     /// capacity were decoupled; increasing it permits proportionally larger
     /// bursts.
+    #[online_config(skip)]
     pub burst_window: ReadableDuration,
     /// Enable dynamic refill-rate adjustment for the legacy admission path.
     /// The keyspace-fair global CPU gate disables this to avoid applying a
@@ -58,16 +68,23 @@ pub struct CpuThrottleSettings {
     pub enable_burst: bool,
     pub burst_threshold: f64,
     pub keyspace_burst_enabled: String,
+    #[online_config(skip)]
     pub enable_runtime_token_management: bool,
+    #[online_config(skip)]
     pub runtime_check_interval_us: u64,
+    #[online_config(skip)]
     pub additional_allocation_threshold: f64,
+    #[online_config(skip)]
     pub per_allocation_us: u64,
     pub enforce_global_limit: bool,
     pub enable_pd_service_limit: bool,
     pub pd_service_limit_fetch_interval: ReadableDuration,
     pub pd_service_limit_request_timeout: ReadableDuration,
+    #[online_config(skip)]
     pub pd_service_limit_ttl: ReadableDuration,
+    #[online_config(skip)]
     pub pd_service_limit_consecutive_404: u64,
+    #[online_config(skip)]
     pub pd_service_limit_update_threshold: f64,
     pub pd_override_config: bool,
 }

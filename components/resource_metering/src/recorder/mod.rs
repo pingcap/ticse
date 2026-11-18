@@ -11,8 +11,9 @@ use collections::{HashMap, HashSet};
 use tikv_util::{
     sys::thread::{self, Pid},
     time::Instant,
-    warn,
-    worker::{Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, Scheduler},
+    worker::{
+        Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, ScheduleError, Scheduler,
+    },
 };
 
 use self::{collector_reg::CollectorReg, sub_recorder::SubRecorder};
@@ -290,10 +291,10 @@ impl ConfigChangeNotifier {
         Self { scheduler }
     }
 
-    pub fn notify(&self, config: Config) {
-        if let Err(err) = self.scheduler.schedule(Task::ConfigChange(config)) {
-            warn!("failed to schedule recorder::Task::ConfigChange"; "err" => ?err);
-        }
+    /// Fails if the recorder cannot accept the change, so callers never assume
+    /// that a dropped change was applied.
+    pub fn notify(&self, config: Config) -> Result<(), ScheduleError<Task>> {
+        self.scheduler.schedule(Task::ConfigChange(config))
     }
 }
 

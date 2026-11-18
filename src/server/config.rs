@@ -688,6 +688,12 @@ impl ConfigManager for ServerConfigManager {
         info!("server configuration changed"; "change" => ?c);
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Changes are published to the shared config or to atomics, which
+        // consumers read on use. `snap_max_*` have no readers either way.
+        change.clone()
+    }
 }
 
 lazy_static! {

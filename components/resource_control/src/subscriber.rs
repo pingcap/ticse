@@ -194,21 +194,6 @@ impl ReadSubscriberData {
                 );
                 manager.update_config_keyspace_quotas(quotas);
             }
-
-            if old_cpu.refill_interval != new_cpu.refill_interval {
-                warn!(
-                    "[CPU throttle] refill-interval change requires restart to take effect";
-                    "old" => ?old_cpu.refill_interval,
-                    "new" => ?new_cpu.refill_interval,
-                );
-            }
-            if old_cpu.burst_window != new_cpu.burst_window {
-                warn!(
-                    "[CPU throttle] burst-window change requires restart to take effect";
-                    "old" => ?old_cpu.burst_window,
-                    "new" => ?new_cpu.burst_window,
-                );
-            }
         }
         let ratio = self
             .cpu_throttle_manager

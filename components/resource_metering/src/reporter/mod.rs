@@ -17,7 +17,9 @@ use kvproto::resource_usage_agent::ResourceUsageRecord;
 use tikv_util::{
     time::Duration,
     warn,
-    worker::{Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, Scheduler},
+    worker::{
+        Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, ScheduleError, Scheduler,
+    },
 };
 
 use crate::{
@@ -235,10 +237,10 @@ impl ConfigChangeNotifier {
         Self { scheduler }
     }
 
-    pub fn notify(&self, config: Config) {
-        if let Err(err) = self.scheduler.schedule(Task::ConfigChange(config)) {
-            warn!("failed to schedule reporter::Task::ConfigChange"; "err" => ?err);
-        }
+    /// Fails if the reporter cannot accept the change, so callers never assume
+    /// that a dropped change was applied.
+    pub fn notify(&self, config: Config) -> Result<(), ScheduleError<Task>> {
+        self.scheduler.schedule(Task::ConfigChange(config))
     }
 }
 

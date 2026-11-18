@@ -197,15 +197,27 @@ impl online_config::ConfigManager for ConfigManager {
         let mut new_config = self.current_config.clone();
         new_config.update(change)?;
         new_config.validate()?;
+        // A change that a worker cannot accept fails the dispatch instead of
+        // being dropped silently.
         if self.current_config.receiver_address != new_config.receiver_address {
             self.address_notifier
-                .notify(new_config.receiver_address.clone());
+                .notify(new_config.receiver_address.clone())?;
         }
         // Notify reporter that the configuration has changed.
-        self.recorder_notifier.notify(new_config.clone());
-        self.reporter_notifier.notify(new_config.clone());
+        self.recorder_notifier.notify(new_config.clone())?;
+        self.reporter_notifier.notify(new_config.clone())?;
         self.current_config = new_config;
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Run the checks of `dispatch`. Its workers apply every change they
+        // accept, and a change they cannot queue fails `dispatch`.
+        let mut new_config = self.current_config.clone();
+        if new_config.update(change.clone()).is_err() || new_config.validate().is_err() {
+            return ConfigChange::new();
+        }
+        change.clone()
     }
 }
 

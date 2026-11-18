@@ -14,7 +14,7 @@
 
 use std::{convert::TryFrom, sync::Arc};
 
-use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, filter_change};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack},
     mpsc::Sender,
@@ -60,10 +60,10 @@ impl RfstoreConfigManager {
     pub fn apply_pool(&self) -> FuturePool {
         self.apply_pool.clone()
     }
-}
 
-impl ConfigManager for RfstoreConfigManager {
-    fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+    /// Checks `change` against the rules that `dispatch` enforces before it
+    /// applies anything.
+    fn check_change(&self, change: &ConfigChange) -> online_config::Result<()> {
         let cold_region_policy = match change.get("cold_region") {
             Some(ConfigValue::Module(cold_region_change)) => cold_region_change.get("policy"),
             _ => None,
@@ -104,16 +104,10 @@ impl ConfigManager for RfstoreConfigManager {
             Some(v) => Some(Some(ReadableDuration::from(v.clone()))),
             None => None,
         };
-        let new_concurrency = match change.get("txn_file_lock_active_resolve") {
-            Some(ConfigValue::Module(active_resolve_change)) => {
-                active_resolve_change.get("concurrency").map(usize::from)
-            }
-            _ => None,
-        };
         if let Some(new_timeout) = new_disk_hang_timeout {
             Config::validate_disk_hang_timeout(new_timeout)?;
         }
-        if new_concurrency == Some(0) {
+        if txn_file_lock_concurrency(change) == Some(0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1",
@@ -180,6 +174,24 @@ impl ConfigManager for RfstoreConfigManager {
                 .into());
             }
         }
+        Ok(())
+    }
+}
+
+/// Returns the new `txn_file_lock_active_resolve.concurrency` in `change`, if
+/// any.
+fn txn_file_lock_concurrency(change: &ConfigChange) -> Option<usize> {
+    match change.get("txn_file_lock_active_resolve") {
+        Some(ConfigValue::Module(active_resolve_change)) => {
+            active_resolve_change.get("concurrency").map(usize::from)
+        }
+        _ => None,
+    }
+}
+
+impl ConfigManager for RfstoreConfigManager {
+    fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+        self.check_change(&change)?;
 
         if change.contains_key("raft_worker_max_batch_size")
             || change.contains_key("io_worker_min_write_duration")
@@ -207,10 +219,30 @@ impl ConfigManager for RfstoreConfigManager {
         }
 
         self.config.update(|c| c.update(change.clone()))?;
-        if let Some(new_concurrency) = new_concurrency {
+        if let Some(new_concurrency) = txn_file_lock_concurrency(&change) {
             self.txn_file_limiter.update_concurrency(new_concurrency);
         }
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        if self.check_change(change).is_err() {
+            return ConfigChange::new();
+        }
+        // Raft workers and tickers track the shared config, and the IO worker
+        // and apply pool apply their updates shortly after `dispatch`. The
+        // fields below are also read once at startup elsewhere.
+        filter_change(change, |path| {
+            !matches!(
+                path,
+                // Flow control and the PD stats monitor.
+                "pd_store_heartbeat_tick_interval"
+                    // The import SST service.
+                    | "raft_entry_max_size"
+                    // CDC.
+                    | "local_file_gc_timeout"
+            )
+        })
     }
 }
 
@@ -598,6 +630,45 @@ mod tests {
             manager.get_config().disk_hang_timeout,
             old_cfg.disk_hang_timeout
         );
+        assert_eq!(limiter.configured_concurrency(), 1);
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dry_run_accepts_only_runtime_applicable_changes() {
+        let (manager, limiter, apply_pool) = build_manager(1);
+        let gc_tick = ConfigValue::Duration(20_000);
+
+        // A change that `dispatch` would reject is not accepted at all.
+        let mut cold_region_change = ConfigChange::new();
+        cold_region_change.insert("policy".to_owned(), ColdRegionPolicy::Enabled.into());
+        let mut change = ConfigChange::new();
+        change.insert(
+            "cold_region".to_owned(),
+            ConfigValue::Module(cold_region_change),
+        );
+        change.insert("raft_log_gc_tick_interval".to_owned(), gc_tick.clone());
+        assert!(manager.dry_run(&change).is_empty());
+
+        // Fields that are also read once at startup are left out.
+        let mut change = ConfigChange::new();
+        change.insert("raft_log_gc_tick_interval".to_owned(), gc_tick.clone());
+        change.insert(
+            "pd_store_heartbeat_tick_interval".to_owned(),
+            ConfigValue::Duration(20_000),
+        );
+        let mut expected = ConfigChange::new();
+        expected.insert("raft_log_gc_tick_interval".to_owned(), gc_tick);
+        assert_eq!(manager.dry_run(&change), expected);
+
+        // A dry run applies nothing.
+        let config = manager.get_config();
+        assert_eq!(
+            config.raft_log_gc_tick_interval,
+            Config::default().raft_log_gc_tick_interval
+        );
+        assert_eq!(config.cold_region.policy, ColdRegionPolicy::Disabled);
         assert_eq!(limiter.configured_concurrency(), 1);
 
         apply_pool.shutdown();

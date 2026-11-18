@@ -15,7 +15,7 @@ use grpcio::{CallOption, ChannelBuilder, Environment, WriteFlags};
 use kvproto::resource_usage_agent::{ResourceUsageAgentClient, ResourceUsageRecord};
 use tikv_util::{
     warn,
-    worker::{Builder as WorkerBuilder, LazyWorker, Runnable, Scheduler},
+    worker::{Builder as WorkerBuilder, LazyWorker, Runnable, ScheduleError, Scheduler},
 };
 
 use crate::{
@@ -217,10 +217,10 @@ impl AddressChangeNotifier {
         Self { scheduler }
     }
 
-    pub fn notify(&self, address: String) {
-        if let Err(err) = self.scheduler.schedule(Task::ChangeAddress(address)) {
-            warn!("failed to schedule Task::ChangeAddress"; "err" => ?err);
-        }
+    /// Fails if the data sink cannot accept the change, so callers never assume
+    /// that a dropped change was applied.
+    pub fn notify(&self, address: String) -> std::result::Result<(), ScheduleError<Task>> {
+        self.scheduler.schedule(Task::ChangeAddress(address))
     }
 }
 

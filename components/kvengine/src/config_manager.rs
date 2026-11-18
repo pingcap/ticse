@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
+use online_config::{
+    ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult, filter_change,
+};
 use slog_global::warn;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize, VersionTrack},
@@ -257,6 +259,28 @@ impl ConfigManager for KvEngineConfigManager {
                 .set_file_gc_compaction_config_changed_at(timespec_to_ns(monotonic_raw_now()));
         }
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Run the checks of `dispatch` that come before any side effect.
+        let mut new_config = self.config.value().clone();
+        if new_config.update(change.clone()).is_err()
+            || new_config.validate().is_err()
+            || Self::collect_ia_side_effects(change, &new_config).is_err()
+        {
+            return ConfigChange::new();
+        }
+        // The IA manager can still reject a cache capacity change, and applies
+        // it only at its next reconcile.
+        filter_change(change, |path| {
+            !matches!(
+                path,
+                "ia.mem_cap"
+                    | "ia.disk_cap"
+                    | "ia.cache_cap_to_total_data_size_ratio"
+                    | "ia.cache_capacity_shrink_step"
+            )
+        })
     }
 }
 
@@ -952,5 +976,40 @@ mod tests {
         assert!(err.contains("file-gc-compaction-ratio"));
         assert_eq!(*track.value(), snapshot_before);
         assert_eq!(opts.file_gc_compaction_ratio(), ratio_before);
+    }
+
+    #[test]
+    fn test_dry_run_accepts_only_runtime_applicable_changes() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, manager) = new_manager(cfg.clone());
+        let snapshot_before = track.value().clone();
+        let ratio_before = opts.compaction_old_data_ratio();
+        let mut new_cfg = cfg.clone();
+        new_cfg.compaction_old_data_ratio = 0.5;
+        let compaction_change = cfg.diff(&new_cfg);
+
+        // A change that `dispatch` would reject is not accepted at all.
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "ia_to_standard_transition_max_regions".to_owned(),
+            ConfigValue::Usize(0),
+        );
+        let mut change = change_ia(ia_change);
+        change.extend(compaction_change.clone());
+        assert!(manager.dry_run(&change).is_empty());
+
+        // IA cache capacity changes are left out.
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "mem_cap".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(64).0),
+        );
+        let mut change = change_ia(ia_change);
+        change.extend(compaction_change.clone());
+        assert_eq!(manager.dry_run(&change), compaction_change);
+
+        // A dry run applies nothing.
+        assert_eq!(*track.value(), snapshot_before);
+        assert_eq!(opts.compaction_old_data_ratio(), ratio_before);
     }
 }
