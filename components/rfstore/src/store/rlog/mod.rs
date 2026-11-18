@@ -1076,6 +1076,7 @@ mod tests {
             (14, CustomRaftLogType::SharedLockLockPut),
             (15, CustomRaftLogType::SharedLockLockDelete),
             (16, CustomRaftLogType::SharedLockModifies),
+            (17, CustomRaftLogType::UpdateRaftLogBackupRegionState),
         ];
         for (i, expected) in valid_types {
             let tp: CustomRaftLogType = i.into();
@@ -1084,7 +1085,7 @@ mod tests {
         }
 
         // Test invalid and reserved types will panic.
-        for i in [0, 11, 17, 18, 19, 20] {
+        for i in [0, 11, 18, 19, 20] {
             let result = std::panic::catch_unwind(|| {
                 let _: CustomRaftLogType = i.into();
             });
