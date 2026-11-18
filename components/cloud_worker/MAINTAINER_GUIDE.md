@@ -564,7 +564,8 @@ Key metrics:
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
 - Request and failure metrics use bounded top-level request types and
-  stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+  stage-oriented reasons. Whole HTTP coprocessor requests rejected by drain
+  before decoding count once as `unknown`/`failure` with reason `draining`.
 - Fair-execution cancellation uses failure reason `cancelled`, separate from
   `process_error`. Execution and HTTP cancellation share one atomic decision
   for the terminal outcome and failure reason. The first recorded result wins,

@@ -32,9 +32,9 @@ use crate::{
     metrics::*,
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     server::{
-        Context, DEFAULT_COP_TIMEOUT, get_cop_req_tag, get_dfs_remote_cache_addr,
-        is_strict_file_memory_quota_err, make_coprocessor_response, memory_pressure_response,
-        receive_body_while_accepting,
+        Context, DEFAULT_COP_TIMEOUT, coprocessor_draining_response, get_cop_req_tag,
+        get_dfs_remote_cache_addr, is_strict_file_memory_quota_err, make_coprocessor_response,
+        memory_pressure_response, receive_body_while_accepting,
     },
     worker_limiter::{AcceptedWork, Permit, PermitError},
 };
@@ -153,14 +153,15 @@ pub(crate) async fn handle_remote_coprocessor_batch(
     let Some(bytes) =
         receive_body_while_accepting(&ctx.lifecycle, hyper::body::to_bytes(body)).await
     else {
-        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+        return Ok(coprocessor_draining_response());
     };
     let body = BoundedCoprocessorBatchBody {
         bytes: bytes?,
         _guard: guard,
     };
+    fail::fail_point!("worker_cop_before_http_admission");
     let Some(work) = ctx.lifecycle.try_admit() else {
-        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+        return Ok(coprocessor_draining_response());
     };
 
     // A plain JoinHandle detaches when this HTTP future is dropped. JoinSet

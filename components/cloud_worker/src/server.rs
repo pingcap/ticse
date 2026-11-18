@@ -238,6 +238,9 @@ where
                         return http_response!(StatusCode::FORBIDDEN, "certificate role error");
                     }
                     if should_reject_while_draining(&ctx.lifecycle, &path) {
+                        if matches!(path.as_str(), "/coprocessor" | "/coprocessor/batch") {
+                            return Ok(coprocessor_draining_response());
+                        }
                         return http_response!(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "worker is draining"
@@ -315,6 +318,16 @@ fn should_reject_while_draining(lifecycle: &WorkerLifecycle, path: &str) -> bool
     !matches!(path, "/healthz" | "/metrics" | "/debug")
         && !path.starts_with("/debug/")
         && !lifecycle.is_accepting()
+}
+
+/// Rejects a whole coprocessor HTTP request before decoding its type.
+pub(crate) fn coprocessor_draining_response() -> Response<Body> {
+    record_remote_cop_outcome(
+        RemoteCopRequestType::Unknown,
+        RemoteCopRequestOutcome::failure,
+    );
+    REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.draining.inc();
+    crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
 }
 
 /// Returns `None` on closure, dropping the pending upload. Callers must still
@@ -890,7 +903,7 @@ async fn handle_coprocessor(
     )
     .await
     else {
-        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+        return Ok(coprocessor_draining_response());
     };
     let body = match body {
         Ok(body) => body,
@@ -913,10 +926,15 @@ async fn handle_coprocessor(
     // Snapshot construction can own non-abortable blocking file operations.
     // The fair pool retains their owners until preparation drains. Queued
     // requests and the subsequent prefetch/scan stages can be cancelled.
-    spawn_and_await(
-        ctx.clone(),
-        handle_remote_coprocessor(ctx, parts, body, cancellation),
-    )
+    fail::fail_point!("worker_cop_before_http_admission");
+    let Some(work) = ctx.lifecycle.try_admit() else {
+        return Ok(coprocessor_draining_response());
+    };
+    let handler = handle_remote_coprocessor(ctx.clone(), parts, body, cancellation);
+    spawn_admitted_and_await(&ctx.thread_pool, async move {
+        let _work = work;
+        handler.await
+    })
     .await
 }
 

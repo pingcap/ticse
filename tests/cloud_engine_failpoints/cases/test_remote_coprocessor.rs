@@ -877,6 +877,8 @@ fn test_worker_close_rejects_reused_http_connection_and_drains_unary() {
             });
         let request = fixture.send(1);
         entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let unknown_before = remote_cop_outcomes("unknown", "failure");
+        let draining_before = remote_cop_failures("draining");
 
         // Ordinary shutdown closes admission but must not drop the HTTP waiter
         // or the fair executor owner while the accepted request is encoding.
@@ -898,7 +900,11 @@ fn test_worker_close_rejects_reused_http_connection_and_drains_unary() {
             http::StatusCode::OK,
             "draining must not fail liveness"
         );
-        for path in ["/compact", "/coprocessor", "/coprocessor/batch"] {
+        for (path, expected) in [
+            ("/compact", 0.0),
+            ("/coprocessor", 1.0),
+            ("/coprocessor/batch", 2.0),
+        ] {
             fixture.runtime.block_on(async {
                 let response = sender
                     .send_request(
@@ -911,6 +917,11 @@ fn test_worker_close_rejects_reused_http_connection_and_drains_unary() {
                 assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
                 hyper::body::to_bytes(response.into_body()).await.unwrap();
             });
+            assert_eq!(
+                remote_cop_outcomes("unknown", "failure"),
+                unknown_before + expected
+            );
+            assert_eq!(remote_cop_failures("draining"), draining_before + expected);
         }
         assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         gate.release();
@@ -952,6 +963,8 @@ fn test_worker_shutdown_rejects_incomplete_uploads() {
         uploads
     });
 
+    let unknown_before = remote_cop_outcomes("unknown", "failure");
+    let draining_before = remote_cop_failures("draining");
     let (stopped, stopped_rx) = mpsc::channel();
     let shutdown = std::thread::spawn(move || {
         worker.shutdown();
@@ -976,6 +989,49 @@ fn test_worker_shutdown_rejects_incomplete_uploads() {
     stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     shutdown.join().unwrap();
     assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    assert_eq!(
+        remote_cop_outcomes("unknown", "failure"),
+        unknown_before + 2.0
+    );
+    assert_eq!(remote_cop_failures("draining"), draining_before + 2.0);
+}
+
+#[test]
+fn test_worker_close_counts_coprocessor_rejections_after_upload() {
+    use std::sync::mpsc;
+
+    for batch in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+        let worker = fixture.restart_with_memory_limit(1 << 30);
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let _guard =
+            FailpointGuard::new().cfg_callback("worker_cop_before_http_admission", move || {
+                entered.send(()).unwrap();
+                OperationGate::wait(&paused);
+            });
+        let unknown_before = remote_cop_outcomes("unknown", "failure");
+        let draining_before = remote_cop_failures("draining");
+        let request = if batch {
+            worker_analyze_batch(&fixture, false, 1)
+        } else {
+            fixture.send(1)
+        };
+        // Close after the complete body has been read, but before worker handoff.
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.close_admission();
+        gate.release();
+        let (status, body) = fixture.runtime.block_on(request).unwrap();
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.as_ref(), b"worker is draining");
+        assert_eq!(
+            remote_cop_outcomes("unknown", "failure"),
+            unknown_before + 1.0
+        );
+        assert_eq!(remote_cop_failures("draining"), draining_before + 1.0);
+        worker.shutdown();
+    }
 }
 
 #[test]
@@ -1274,6 +1330,8 @@ fn test_worker_close_rejects_batch_waiter_without_aborting_accepted_items() {
     );
     let queue_full_before = remote_cop_failures("queue_full");
     let draining_before = remote_cop_failures("draining");
+    let unknown_before = remote_cop_outcomes("unknown", "failure");
+    let analyze_success_before = remote_cop_outcomes("analyze", "success");
     worker.close_admission();
     gate.release();
     let (status, body) = fixture.runtime.block_on(request).unwrap();
@@ -1297,6 +1355,11 @@ fn test_worker_close_rejects_batch_waiter_without_aborting_accepted_items() {
     assert_eq!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     assert_eq!(remote_cop_failures("queue_full"), queue_full_before);
     assert_eq!(remote_cop_failures("draining"), draining_before + 1.0);
+    assert_eq!(remote_cop_outcomes("unknown", "failure"), unknown_before);
+    assert_eq!(
+        remote_cop_outcomes("analyze", "success"),
+        analyze_success_before + 1.0
+    );
     worker.shutdown();
 }
 
