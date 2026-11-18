@@ -861,7 +861,11 @@ mod tests {
                     assert_eq!(iter.version(), commit_ts);
                     iter.next_async().await.unwrap();
                 }
-                assert!(!iter.valid(), "unexpected committed row at timestamp {ts}");
+                assert!(
+                    !iter.valid(),
+                    "unexpected committed row at timestamp {}",
+                    ts
+                );
             }
 
             let mut locks = snap
