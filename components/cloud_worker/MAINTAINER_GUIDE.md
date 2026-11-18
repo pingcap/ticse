@@ -446,7 +446,8 @@ Behavior:
 
 DAG prefetch is skipped when memory quota is insufficient. In memory mode,
 prefetched segments stay accessible until execution finishes, so FIFO eviction
-cannot force the same request to download them again.
+cannot force the same request to download them again. Both fairness modes return
+the first observed segment read error and cancel outstanding reads in that batch.
 
 ### Error handling
 
