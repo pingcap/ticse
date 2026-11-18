@@ -802,24 +802,36 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .map_or(0, |v| v.len());
                 record_network_out_bytes(result_len as u64);
                 let stage_finished_ts = Instant::now();
-                let snapshot_wait_time =
-                    stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
-                let wait_wall_time = stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
-                let process_wall_time = stage_finished_ts.saturating_duration_since(begin_instant);
-                let latency_stats = StageLatencyStats {
-                    schedule_wait_time_ns: 0,
-                    snapshot_wait_time_ns: snapshot_wait_time.as_nanos() as u64,
-                    wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
-                    process_wall_time_ns: process_wall_time.as_nanos() as u64,
-                };
                 let read_pool_schedule_wait_time = nested_stage_scheduled_ts
                     .map_or(schedule_wait_time, |scheduled_ts| {
                         begin_instant.saturating_duration_since(scheduled_ts)
                     });
+                let (snapshot_wait_time, wait_wall_time) = if run_in_read_pool {
+                    (
+                        stage_snap_recv_ts.saturating_duration_since(stage_scheduled_ts),
+                        stage_snap_recv_ts.saturating_duration_since(stage_begin_ts),
+                    )
+                } else {
+                    let snapshot_wait_time =
+                        stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
+                    let wait_wall_time = if nested_stage_scheduled_ts.is_some() {
+                        snapshot_wait_time.saturating_add(read_pool_schedule_wait_time)
+                    } else {
+                        snapshot_wait_time
+                    };
+                    (snapshot_wait_time, wait_wall_time)
+                };
+                let process_wall_time = stage_finished_ts.saturating_duration_since(begin_instant);
+                let schedule_wait_time_ns = read_pool_schedule_wait_time.as_nanos() as u64;
+                let latency_stats = StageLatencyStats {
+                    schedule_wait_time_ns,
+                    snapshot_wait_time_ns: snapshot_wait_time.as_nanos() as u64,
+                    wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
+                    process_wall_time_ns: process_wall_time.as_nanos() as u64,
+                };
                 if run_in_read_pool || nested_stage_scheduled_ts.is_some() {
                     with_tls_tracker(|tracker| {
-                        tracker.metrics.read_pool_schedule_wait_nanos =
-                            read_pool_schedule_wait_time.as_nanos() as u64;
+                        tracker.metrics.read_pool_schedule_wait_nanos = schedule_wait_time_ns;
                     });
                 }
                 record_logical_read_bytes(statistics.processed_size as u64);
@@ -2979,10 +2991,23 @@ mod tests {
                 error_code::storage::TIMEOUT
             );
         } else {
-            assert_eq!(result.unwrap().0.unwrap(), b"value");
-            tracker::GLOBAL_TRACKERS.with_tracker(token, |tracker| {
-                assert!(tracker.metrics.read_pool_schedule_wait_nanos > 0);
-            });
+            let (value, stats) = result.unwrap();
+            assert_eq!(value.unwrap(), b"value");
+            let tracker_schedule_wait_nanos = tracker::GLOBAL_TRACKERS
+                .with_tracker(token, |tracker| {
+                    tracker.metrics.read_pool_schedule_wait_nanos
+                })
+                .unwrap();
+            assert!(tracker_schedule_wait_nanos > 0);
+            assert_eq!(
+                stats.latency_stats.schedule_wait_time_ns,
+                tracker_schedule_wait_nanos
+            );
+            assert_eq!(
+                stats.latency_stats.wait_wall_time_ns,
+                stats.latency_stats.snapshot_wait_time_ns
+                    + stats.latency_stats.schedule_wait_time_ns
+            );
         }
         assert_eq!(*engine.snapshot_tracker.lock(), Some(token));
         assert_eq!(*engine.snapshot_trace.lock(), trace.trace_id);
@@ -3239,13 +3264,23 @@ mod tests {
             snapshot_threads.lock().clear();
             value_threads.lock().clear();
 
-            let result = block_on(storage.get(
+            let (value, stats) = block_on(storage.get(
                 Context::default(),
                 Key::from_raw(b"missing-key"),
                 100.into(),
             ))
             .unwrap();
-            assert!(result.0.is_none());
+            assert!(value.is_none());
+            if expected_on_read_pool {
+                assert!(stats.latency_stats.schedule_wait_time_ns > 0);
+            } else {
+                assert_eq!(stats.latency_stats.schedule_wait_time_ns, 0);
+            }
+            assert_eq!(
+                stats.latency_stats.wait_wall_time_ns,
+                stats.latency_stats.snapshot_wait_time_ns
+                    + stats.latency_stats.schedule_wait_time_ns
+            );
 
             for (stage, observed_threads) in [
                 ("snapshot", snapshot_threads.lock()),
