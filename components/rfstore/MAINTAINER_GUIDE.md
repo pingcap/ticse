@@ -870,8 +870,9 @@ Request policy in peer.
 - Admin requests choose propose or read behavior via `RequestInspector`.
 - A voluntary transfer can [prepare the target's cache](src/store/cache_transfer.rs)
   between the initial pre-transfer ACK and the in-memory lock fence. The source
-  keeps serving throughout preparation. Its peer FSM checks the current target,
-  term, epoch and replication progress before handing off, including on timeout.
+  keeps serving throughout preparation. At timeout it releases the cache lease
+  and probes again. Handoff requires a reply from the current target that
+  passes the term, epoch and replication-progress checks.
   The target's applied lock-fence ACK takes the existing transfer path.
 - Conf change requests use special proposal paths.
 

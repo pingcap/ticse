@@ -73,7 +73,7 @@ impl Ticket {
 
 enum Phase {
     Probe,
-    Serving { _lease: SourceLease, applied: u64 },
+    Serving { _lease: SourceLease },
     Pulling,
     Recheck,
 }
@@ -125,7 +125,7 @@ impl Peer {
         Some(ticket.encode(PROBE, ""))
     }
 
-    pub(super) fn accept_cache_reply(&mut self, ctx: &RaftContext, msg: &Message) -> bool {
+    pub(super) fn accept_cache_reply(&self, ctx: &RaftContext, msg: &Message) -> bool {
         let context = msg.get_context();
         if context == TRANSFER_LEADER_COMMAND_REPLY_CTX {
             return true;
@@ -139,9 +139,9 @@ impl Peer {
         {
             return false;
         }
-        // Older followers return an empty initial ACK.
+        // Legacy and disabled followers return an empty ACK to either probe.
         if context.is_empty() {
-            return matches!(h.phase, Phase::Probe);
+            return matches!(h.phase, Phase::Probe | Phase::Recheck);
         }
         let Some((ticket, phase, "")) = Ticket::parse(context) else {
             return false;
@@ -149,18 +149,10 @@ impl Peer {
         if ticket != h.ticket {
             return false;
         }
-        match (&h.phase, phase) {
-            (Phase::Probe | Phase::Recheck, PROBE) => true,
-            (Phase::Serving { .. }, DONE) => {
-                let h = self.cache_handoff.as_mut().unwrap();
-                h.phase = Phase::Recheck;
-                if let Some(timer) = h.task.take() {
-                    timer.abort();
-                }
-                true
-            }
-            _ => false,
-        }
+        matches!(
+            (&h.phase, phase),
+            (Phase::Probe | Phase::Recheck, PROBE) | (Phase::Serving { .. }, DONE)
+        )
     }
 
     /// Called only after leader readiness checks and before the lock fence.
@@ -173,7 +165,7 @@ impl Peer {
             return false;
         };
         if msg.get_context().is_empty()
-            || matches!(h.phase, Phase::Recheck)
+            || !matches!(h.phase, Phase::Probe)
             || !self.txn_ext.pessimistic_locks.read().is_writable()
         {
             self.cache_handoff = None;
@@ -193,10 +185,7 @@ impl Peer {
         };
         let router = ctx.global.router.clone();
         let region = self.region_id;
-        h.phase = Phase::Serving {
-            _lease: lease,
-            applied: msg.index,
-        };
+        h.phase = Phase::Serving { _lease: lease };
         LEADER_CACHE_EVENTS.with_label_values(&["started"]).inc();
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         h.task = Some(engine.fs.get_runtime().spawn(async move {
@@ -210,40 +199,45 @@ impl Peer {
         true
     }
 
-    /// The original applied index can age out while the target is pulling.
-    /// Refresh it once through the existing handshake without starting another
-    /// pull.
+    /// A DONE reply can already be too far behind. Ask for current progress
+    /// without starting another pull.
     pub(super) fn refresh_cache_ack(&mut self, msg: &Message) {
-        if let Some(h) = &self.cache_handoff {
-            if matches!(h.phase, Phase::Recheck)
-                && Ticket::parse(msg.get_context()).is_some_and(|(_, phase, _)| phase == DONE)
-            {
-                self.send_cache_control(h.peer, h.ticket.encode(PROBE, ""));
-            }
+        if let Some((ticket, DONE, "")) = Ticket::parse(msg.get_context()) {
+            self.recheck_cache_target(ticket.token);
         }
     }
 
-    /// A timeout follows the same target, epoch, term and lag checks as
-    /// completion.
-    pub(super) fn cache_timeout_reply(&self, token: u128) -> Option<Message> {
-        let h = self.cache_handoff.as_ref()?;
-        let Phase::Serving { applied, .. } = h.phase else {
-            return None;
+    /// Only the target can acknowledge readiness after the cache deadline.
+    pub(super) fn on_cache_timeout(&mut self, token: u128) {
+        if self.recheck_cache_target(token) {
+            LEADER_CACHE_EVENTS.with_label_values(&["timeout"]).inc();
+        }
+    }
+
+    fn recheck_cache_target(&mut self, token: u128) -> bool {
+        let Some(h) = &self.cache_handoff else {
+            return false;
         };
         if !self.is_leader()
             || self.pending_remove
             || self.is_applying_snapshot()
+            || h.term != self.term()
+            || !h.ticket.matches(self.region().get_region_epoch())
             || h.ticket.token != token
+            || !matches!(h.phase, Phase::Serving { .. })
         {
-            return None;
+            return false;
         }
-        LEADER_CACHE_EVENTS.with_label_values(&["timeout"]).inc();
-        let mut msg = Message::default();
-        msg.set_from(h.peer);
-        msg.set_log_term(h.term);
-        msg.set_index(applied);
-        msg.set_context(h.ticket.encode(DONE, ""));
-        Some(msg)
+        let h = self.cache_handoff.as_mut().unwrap();
+        h.phase = Phase::Recheck; // Drops the source lease.
+        if let Some(timer) = h.task.take() {
+            timer.abort();
+        }
+        // Delayed replies to the initial probe or pull carry the old token.
+        h.ticket.token = rand::random();
+        let (peer, probe) = (h.peer, h.ticket.encode(PROBE, ""));
+        self.send_cache_control(peer, probe);
+        true
     }
 
     /// The follower has already checked the sender, term and snapshots.

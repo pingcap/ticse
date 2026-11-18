@@ -1857,8 +1857,8 @@ Why:
 - [Voluntary leader cache transfer](src/cache_transfer.rs) probes live WRITE_CF
   L1+ tables on demand. Peers share whole-SST filters and current indexes.
   Each data block must overlap the Region on both replicas and match its
-  immutable origin address. Probes skip contended cache shards, and foreground
-  initializers keep their entries.
+  immutable origin address. A missing source index ends that SST's block scan.
+  Probes skip contended cache shards, and foreground initializers keep their entries.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

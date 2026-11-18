@@ -53,6 +53,9 @@ const MAX_POSITIONS: usize = 64;
 const TABLES_PER_BATCH: usize = 8;
 const FILTER: u32 = u32::MAX;
 const INDEX: u32 = u32::MAX - 1;
+// Opted-in v1 clients accept this flag in the group's examined-position count.
+const ACCEPT_END_BLOCK_SCAN: &str = "x-tikv-cache-end-block-scan";
+const END_BLOCK_SCAN: u32 = 1 << 31;
 
 type Sessions = Arc<Mutex<HashMap<u128, (IdVer, Instant)>>>;
 
@@ -250,14 +253,40 @@ impl TransferTable {
         true
     }
 
-    fn import(&self, cache: &BlockCache, requested: &[u32], frame: &[u8]) -> Result<usize> {
+    // A source without a resident index cannot resolve any data position in
+    // this SST. An ordinary block miss still counts as progress on this page.
+    fn export_positions(
+        &self,
+        cache: &BlockCache,
+        positions: impl ExactSizeIterator<Item = u32> + Clone,
+        frame: &mut Vec<u8>,
+        expires: Instant,
+    ) -> Option<u32> {
+        if self.index.is_none() && positions.clone().all(|pos| pos < INDEX) {
+            return Some(END_BLOCK_SCAN | positions.len() as u32);
+        }
+        let mut examined = 0;
+        for pos in positions {
+            if Instant::now() >= expires {
+                return None;
+            }
+            if !self.export(cache, pos, frame) {
+                break;
+            }
+            examined += 1;
+        }
+        Some(examined)
+    }
+
+    fn import(&self, cache: &BlockCache, requested: &[u32], frame: &[u8]) -> Result<(usize, bool)> {
         ensure!(frame.len() >= 16, "short cache frame");
         let (mut body, mut crc) = frame.split_at(frame.len() - 4);
         ensure!(
             crc32fast::hash(body) == crc.get_u32_le() && body.get_u64_le() == self.sst.id(),
             "cache frame checksum or SST mismatch"
         );
-        let count = body.get_u32_le() as usize;
+        let progress = body.get_u32_le();
+        let count = (progress & !END_BLOCK_SCAN) as usize;
         ensure!(
             count > 0 && count <= requested.len(),
             "invalid cache batch progress"
@@ -325,7 +354,7 @@ impl TransferTable {
                     .observe(size as f64);
             }
         }
-        Ok(count)
+        Ok((count, progress & END_BLOCK_SCAN != 0))
     }
 }
 
@@ -358,7 +387,11 @@ impl Engine {
     // A request starts with its lease token. Each length-delimited group contains
     // a file ID, its smallest key and up to 64 positions. Responses preserve
     // group order. A short response acknowledges just the examined positions.
-    fn export_cache_frame(&self, mut request: &[u8]) -> Option<Vec<u8>> {
+    fn export_cache_frame(
+        &self,
+        mut request: &[u8],
+        accept_end_block_scan: bool,
+    ) -> Option<Vec<u8>> {
         if request.len() < 16 {
             return None;
         }
@@ -392,37 +425,35 @@ impl Engine {
             frame.put_u32_le(0); // group length
             frame.put_u64_le(file);
             frame.put_u32_le(0); // positions examined, including source misses
-            let mut count = positions.len() / 4;
-            if let Some((sst, range)) = self.find_transfer_table(region, file, smallest) {
-                let need_blocks = positions
-                    .chunks_exact(4)
-                    .any(|p| u32::from_le_bytes(p.try_into().unwrap()) < INDEX);
-                let table = TransferTable::new(sst, &range, &self.cache, need_blocks);
-                for (i, bytes) in positions.chunks_exact(4).enumerate() {
-                    if Instant::now() >= expires {
-                        return None;
-                    }
-                    if !table.export(
-                        &self.cache,
-                        u32::from_le_bytes(bytes.try_into().unwrap()),
-                        &mut frame,
-                    ) {
-                        count = i;
-                        break;
-                    }
-                }
-            }
+            let positions = positions
+                .chunks_exact(4)
+                .map(|p| u32::from_le_bytes(p.try_into().unwrap()));
+            let requested = positions.len() as u32;
+            let progress =
+                if let Some((sst, range)) = self.find_transfer_table(region, file, smallest) {
+                    let need_blocks = positions.clone().any(|pos| pos < INDEX);
+                    let table = TransferTable::new(sst, &range, &self.cache, need_blocks);
+                    table.export_positions(&self.cache, positions, &mut frame, expires)?
+                } else {
+                    END_BLOCK_SCAN | requested
+                };
+            let count = progress & !END_BLOCK_SCAN;
             if count == 0 {
                 frame.truncate(begin);
                 break;
             }
-            frame[begin + 12..begin + 16].copy_from_slice(&(count as u32).to_le_bytes());
+            let progress = if accept_end_block_scan {
+                progress
+            } else {
+                count
+            };
+            frame[begin + 12..begin + 16].copy_from_slice(&progress.to_le_bytes());
             let crc = crc32fast::hash(&frame[begin + 4..]);
             frame.put_u32_le(crc);
             let size = frame.len() - begin - 4;
             frame[begin..begin + 4].copy_from_slice(&(size as u32).to_le_bytes());
             groups += 1;
-            if count * 4 != positions.len() {
+            if count != requested {
                 break;
             }
         }
@@ -443,8 +474,9 @@ impl Engine {
                 .clone()
                 .try_acquire_owned()
                 .ok()?;
+            let accept_end_block_scan = req.headers().contains_key(ACCEPT_END_BLOCK_SCAN);
             let buf = bounded_body(req.into_body(), MAX_REQUEST).await.ok()?;
-            let bytes = self.export_cache_frame(&buf)?;
+            let bytes = self.export_cache_frame(&buf, accept_end_block_scan)?;
             Some(Body::from(Bytes::from_owner(ResponseFrame {
                 bytes,
                 _permit: permit,
@@ -623,7 +655,11 @@ impl Pull<'_> {
             }
             let response = self
                 .client
-                .request(Request::post(self.uri.clone()).body(Body::from(buf))?)
+                .request(
+                    Request::post(self.uri.clone())
+                        .header(ACCEPT_END_BLOCK_SCAN, "1")
+                        .body(Body::from(buf))?,
+                )
                 .await?;
             ensure!(response.status().is_success(), "cache transfer declined");
             let response = bounded_body(response.into_body(), MAX_FRAME).await?;
@@ -643,8 +679,12 @@ impl Pull<'_> {
                 let need_blocks = request.positions[0] < INDEX;
                 let live = self.resolve(request, need_blocks);
                 if let Some(table) = live.filter(|t| !need_blocks || t.index.is_some()) {
-                    let count = table.import(&self.engine.cache, &request.positions, frame)?;
+                    let (count, end_block_scan) =
+                        table.import(&self.engine.cache, &request.positions, frame)?;
                     request.positions.drain(..count);
+                    if end_block_scan {
+                        request.next_block = None;
+                    }
                 } else {
                     request.positions.clear();
                     request.next_block = None;
@@ -773,11 +813,6 @@ mod tests {
             encoded,
             bytes[offset..offset + sst.current_index_size() as usize]
         );
-        for pos in 0..index.num_blocks() {
-            sst.load_block(&index, pos, &mut Vec::new(), &mut Vec::new(), true)
-                .unwrap();
-        }
-
         // Split inside a block, keeping the physical SST shared across both children.
         let start = [index.clone_block_key(3).to_vec(), vec![0]].concat();
         let end = index.clone_block_key(7).to_vec();
@@ -786,21 +821,35 @@ mod tests {
         assert_eq!(source.blocks, 3..7);
         let target = TransferTable::new(open(dst.clone()), &range, &dst, false);
 
-        let frame = |positions: &[u32]| {
+        let frame = |table: &TransferTable, cache: &BlockCache, positions: &[u32]| {
             let mut frame = Vec::new();
             frame.put_u64_le(41);
-            frame.put_u32_le(positions.len() as u32);
-            for &pos in positions {
-                assert!(source.export(&src, pos, &mut frame));
-            }
+            frame.put_u32_le(0);
+            let expires = Instant::now() + TIMEOUT;
+            let progress = table
+                .export_positions(cache, positions.iter().copied(), &mut frame, expires)
+                .unwrap();
+            frame[8..12].copy_from_slice(&progress.to_le_bytes());
             frame.put_u32_le(crc32fast::hash(&frame));
             frame
         };
-        let metadata = frame(&[INDEX]);
+        // Both requests yield no records. Only a missing source index ends the scan.
+        let cold = TransferTable::new(open(dst.clone()), &range, &dst, true);
+        for (table, cache, end) in [(&cold, &dst, true), (&source, &src, false)] {
+            let bytes = frame(table, cache, &[3]);
+            assert_eq!(target.import(&dst, &[3], &bytes).unwrap(), (1, end));
+        }
+        for pos in 0..index.num_blocks() {
+            source
+                .sst
+                .load_block(&index, pos, &mut Vec::new(), &mut Vec::new(), true)
+                .unwrap();
+        }
+        let metadata = frame(&source, &src, &[INDEX]);
         target.import(&dst, &[INDEX], &metadata).unwrap();
         let target = TransferTable::new(open(dst.clone()), &range, &dst, true);
         let positions = [2, 3, 4, 5, 6, 7];
-        let data = frame(&positions);
+        let data = frame(&source, &src, &positions);
 
         // A wrong origin address is rejected even with a valid frame checksum.
         let mut wrong_origin = data.clone();

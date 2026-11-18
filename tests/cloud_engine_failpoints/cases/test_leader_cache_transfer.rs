@@ -27,7 +27,7 @@ fn key(i: usize) -> Vec<u8> {
 fn test_leader_cache_transfer_retarget_and_timeout_during_burst() {
     use kvproto::metapb::{Peer, Region};
     use pd_client::PdClient;
-    use test_cloud_server::ServerClusterBuilder;
+    use test_cloud_server::{ServerCluster, ServerClusterBuilder};
     use test_pd_client::PdWrapper;
     use test_raftstore::{new_admin_request, new_transfer_leader_cmd};
     use tikv_util::codec::bytes::encode_bytes;
@@ -62,7 +62,7 @@ fn test_leader_cache_transfer_retarget_and_timeout_during_burst() {
         .filter(|p| p.id != source.id)
         .cloned()
         .collect();
-    let move_once = |region: &Region, from: &Peer, to: &Peer| {
+    fn move_once(cluster: &ServerCluster, region: &Region, from: &Peer, to: &Peer) {
         let mut cmd = new_admin_request(
             region.id,
             region.get_region_epoch(),
@@ -71,7 +71,7 @@ fn test_leader_cache_transfer_retarget_and_timeout_during_burst() {
         cmd.mut_header().set_peer(from.clone());
         let resp = cluster.send_raft_command(cmd).unwrap();
         assert!(!resp.get_header().has_error(), "{:?}", resp.get_header());
-    };
+    }
     let peer_on = |r: &Region, store| {
         r.peers
             .iter()
@@ -94,7 +94,7 @@ fn test_leader_cache_transfer_retarget_and_timeout_during_burst() {
     let lock_key = key(1);
     let lock_region = client.get_region_by_key(&lock_key);
     let (entered, guard) = super::cfg_notify_once("leader_cache_before_pull");
-    move_once(r, &source, &targets[0]);
+    move_once(&cluster, r, &source, &targets[0]);
     let rt = cluster.get_dfs().unwrap();
     let wait_for_pull = |entered: tokio::sync::oneshot::Receiver<_>| {
         rt.get_runtime().block_on(async {
@@ -105,7 +105,7 @@ fn test_leader_cache_transfer_retarget_and_timeout_during_burst() {
         })
     };
     let resume = wait_for_pull(entered);
-    move_once(r, &source, &targets[0]);
+    move_once(&cluster, r, &source, &targets[0]);
     client.put_kv(0..1, key, |_| vec![42]);
     let ts = client.get_ts();
     let (_, errors) = client
@@ -123,7 +123,7 @@ fn test_leader_cache_transfer_retarget_and_timeout_during_burst() {
         test_cloud_server::util::scan_locks_from_storage(&cluster, &lock_region, None, None, 1);
     assert!(persisted.is_empty());
     assert_eq!(cluster.leader_of_region(r.id).unwrap(), source);
-    move_once(r, &source, &targets[1]);
+    move_once(&cluster, r, &source, &targets[1]);
     assert!(cluster.wait_leader(r.id, targets[1].clone(), Duration::from_secs(3)));
     let _ = resume.send(());
     drop(guard);
@@ -144,10 +144,11 @@ fn test_leader_cache_transfer_retarget_and_timeout_during_burst() {
     let busy_before = events("source_busy");
     let timeouts_before = events("timeout");
     let started = Instant::now();
-    move_once(r, &source, &targets[0]);
+    move_once(&cluster, r, &source, &targets[0]);
     let resume = wait_for_pull(entered);
     for region in &regions[1..] {
         move_once(
+            &cluster,
             region,
             &peer_on(region, source.store_id),
             &peer_on(region, targets[0].store_id),
@@ -173,11 +174,45 @@ fn test_leader_cache_transfer_retarget_and_timeout_during_burst() {
     );
     drop(burst_guard);
 
+    // Lose the target during its pull. The quorum must accept a single prewrite
+    // after timeout, and a restart with warming disabled must allow the same move.
+    let target = &targets[1];
+    let node = cluster.get_server_node_id(target.store_id).unwrap();
+    let mut writer = cluster.new_client();
+    let ctx = writer.new_rpc_ctx(r.id, &key(2)).unwrap();
+    assert_eq!(ctx.get_peer(), &targets[0]);
+    let timeouts = events("timeout");
+    let (entered, guard) = super::cfg_notify_once("leader_cache_before_pull");
+    move_once(&cluster, r, &targets[0], target);
+    let resume = wait_for_pull(entered);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            assert!(test_cloud_server::try_wait(
+                || events("timeout") > timeouts,
+                3
+            ));
+            let resp = super::prewrite_once(&mut writer, key(2));
+            assert!(
+                !resp.has_region_error() && resp.errors.is_empty(),
+                "{:?}",
+                resp
+            );
+            drop(resume);
+        });
+        cluster.stop_node_force(node, true);
+    });
+    drop(guard);
+    cluster.start_node(node, |_, cfg| {
+        cfg.kvengine.leader_transfer_cache_concurrency = 0
+    });
+    cluster.transfer_leader(r.id, target.clone());
+    cluster.transfer_leader(r.id, targets[0].clone());
+
     // Lose the source while its successor is preparing. The two surviving
     // voters must elect a leader and serve a committed value with the pull paused.
     let (entered, _guard) = super::cfg_notify_once("leader_cache_before_pull");
     let failed = &targets[0];
-    move_once(r, failed, &source);
+    move_once(&cluster, r, failed, &source);
     let resume = wait_for_pull(entered);
     let node = cluster.get_server_node_id(failed.store_id).unwrap();
     cluster.stop_node_force(node, true);

@@ -795,11 +795,7 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),
                 PeerMsg::ColdReadIndexTimeout => self.on_cold_read_index_timeout(),
-                PeerMsg::LeaderCacheTimeout(token) => {
-                    if let Some(msg) = self.fsm.peer.cache_timeout_reply(token) {
-                        self.on_transfer_leader_msg(&msg);
-                    }
-                }
+                PeerMsg::LeaderCacheTimeout(token) => self.fsm.peer.on_cache_timeout(token),
                 PeerMsg::LeaderCachePulled(token) => self.fsm.peer.finish_cache_pull(token),
                 PeerMsg::ColdLeaderProbeTimeout => self.on_cold_leader_probe_timeout(),
                 PeerMsg::ApplyResult(res) => {

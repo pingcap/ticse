@@ -2,8 +2,13 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use api_version::ApiV2;
+use kvproto::kvrpcpb;
 use rand::Rng;
 use security::SecurityConfig;
+use test_cloud_server::{
+    client::{ClusterClient, TxnMutations},
+    util::Mutation,
+};
 use tikv_util::info;
 use tokio::sync::oneshot::{Receiver, Sender};
 
@@ -42,6 +47,22 @@ mod test_in_memory_pessimistic_lock;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use tidb_query_datatype::codec::table;
+
+fn prewrite_once(client: &mut ClusterClient, key: Vec<u8>) -> kvrpcpb::PrewriteResponse {
+    let mut mutation = Mutation::default();
+    mutation.set_op(kvrpcpb::Op::Put);
+    mutation.set_key(key.clone());
+    mutation.set_value(b"value".to_vec());
+    let start_ts = client.get_ts();
+    client
+        .kv_prewrite_single_region_without_retry(
+            key.into(),
+            None,
+            TxnMutations::from_normal(vec![mutation]),
+            start_ts,
+        )
+        .unwrap()
+}
 
 fn i_to_key(i: usize) -> Vec<u8> {
     format!("xkey{:08}", i).into_bytes()

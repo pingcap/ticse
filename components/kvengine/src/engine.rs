@@ -198,6 +198,10 @@ impl Engine {
             flush_tx,
             compact_tx,
             fs: fs.clone(),
+            cache_transfer: crate::cache_transfer::CacheTransfer::new(match &cache {
+                BlockCache::None => 0,
+                BlockCache::Quick(_) => config.leader_transfer_cache_concurrency,
+            }),
             cache,
             fd_cache,
             value_cache,
@@ -225,9 +229,6 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
-            cache_transfer: crate::cache_transfer::CacheTransfer::new(
-                config.leader_transfer_cache_concurrency,
-            ),
             ks_safepoint_v2: ks_gc_sp_map,
             cluster_gc_states: GcStatesCache::new(opts.enable_watch_gc_states),
             master_key,
