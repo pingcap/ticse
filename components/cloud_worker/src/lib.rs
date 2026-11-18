@@ -939,7 +939,7 @@ impl CloudWorker {
             WorkerType::WriteSst => &ctx.write_sst_manager.limiter,
             WorkerType::TxnChunk => &ctx.txn_chunk_limiter,
         };
-        limiter.acquire_permit(keyspace_id).await
+        limiter.acquire_permit(keyspace_id).await.ok()
     }
 
     #[cfg(feature = "testexport")]

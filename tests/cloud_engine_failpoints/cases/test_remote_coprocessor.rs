@@ -1272,6 +1272,8 @@ fn test_worker_close_rejects_batch_waiter_without_aborting_accepted_items() {
         5,
         || "batch item did not queue".to_owned(),
     );
+    let queue_full_before = remote_cop_failures("queue_full");
+    let draining_before = remote_cop_failures("draining");
     worker.close_admission();
     gate.release();
     let (status, body) = fixture.runtime.block_on(request).unwrap();
@@ -1293,6 +1295,8 @@ fn test_worker_close_rejects_batch_waiter_without_aborting_accepted_items() {
     }
     assert_eq!(response.get_batch_responses().len(), 2);
     assert_eq!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(remote_cop_failures("queue_full"), queue_full_before);
+    assert_eq!(remote_cop_failures("draining"), draining_before + 1.0);
     worker.shutdown();
 }
 

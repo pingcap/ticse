@@ -750,7 +750,7 @@ mod tests {
                     tokio::time::timeout(Duration::from_secs(1), permits.acquire_permit(1)).await
                 })
                 .unwrap()
-                .is_some()
+                .is_ok()
         );
         drop(pool);
     }

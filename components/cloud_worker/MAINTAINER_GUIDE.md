@@ -296,7 +296,8 @@ Design rationale:
 Design rationale:
 - Keyspace fairness is required for multi-tenant environments.
 - Vector-index compaction is CPU heavy and must not queue long.
-- Use semaphores instead of queues to keep timeouts simple.
+- Use semaphores instead of queues to keep timeouts simple. Permit waits rejected
+  by drain report `draining`, not `queue_full`.
 
 ### Thread pools and runtime separation
 

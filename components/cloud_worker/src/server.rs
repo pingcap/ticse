@@ -96,7 +96,7 @@ use crate::{
     remote_cop_batch::handle_remote_coprocessor_batch,
     txn_chunk,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::{Permit, WorkerLifecycle, WorkerLimiter},
+    worker_limiter::{Permit, PermitError, WorkerLifecycle, WorkerLimiter},
     write_sst,
     write_sst::WriteSstManager,
 };
@@ -387,7 +387,7 @@ async fn handle_compaction(
         tokio::time::timeout(timeout, ctx.compaction_limiter.acquire_permit(keyspace_id)).await;
 
     match res {
-        Ok(Some(permit)) => {
+        Ok(Ok(permit)) => {
             fail::fail_point!("worker_compaction_after_admission");
             // The permit already owns lifecycle admission. Move it into the task
             // so closure cannot reject the handoff and disconnect cannot end it.
@@ -398,8 +398,11 @@ async fn handle_compaction(
             })
             .await
         }
-        Ok(None) => {
-            // Queue is full
+        Ok(Err(PermitError::Closed)) => {
+            REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.draining.inc();
+            http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
+        }
+        Ok(Err(PermitError::QueueFull)) => {
             REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
             http_response!(
                 http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1143,7 +1146,7 @@ async fn handle_remote_coprocessor(
         ) => res,
     };
     match res {
-        Ok(Some(permit)) => {
+        Ok(Ok(permit)) => {
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             let pool = ctx.coprocessor_pool.clone();
             let task_id = tikv::coprocessor::build_task_id(
@@ -1215,8 +1218,11 @@ async fn handle_remote_coprocessor(
                 }
             }
         }
-        Ok(None) => {
-            // Queue is full
+        Ok(Err(PermitError::Closed)) => {
+            outcome.record_failure(RemoteCopFailureType::draining);
+            http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
+        }
+        Ok(Err(PermitError::QueueFull)) => {
             outcome.record_failure(RemoteCopFailureType::queue_full);
             http_response!(
                 http::StatusCode::SERVICE_UNAVAILABLE,

@@ -36,7 +36,7 @@ use crate::{
         is_strict_file_memory_quota_err, make_coprocessor_response, memory_pressure_response,
         receive_body_while_accepting,
     },
-    worker_limiter::{AcceptedWork, Permit},
+    worker_limiter::{AcceptedWork, Permit, PermitError},
 };
 
 /// One batch request body and the worker memory-limiter charge that covers
@@ -477,14 +477,14 @@ async fn execute_remote_coprocessor_batch_item(
     // The batch executor aborts this item at the batch deadline, so the
     // permit wait needs no timer of its own.
     let permit = match ctx.coprocessor_limiter.acquire_permit(keyspace_id).await {
-        Some(permit) => permit,
-        None if !ctx.lifecycle.is_accepting() => {
+        Ok(permit) => permit,
+        Err(PermitError::Closed) => {
             // Closing one item's wait must not turn normal termination into an
             // infrastructure failure that aborts the batch's accepted items.
-            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.draining.inc();
             return Ok(Err(tikv::coprocessor::Error::MaxPendingTasksExceeded));
         }
-        None => {
+        Err(PermitError::QueueFull) => {
             return Err(BatchHttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "coprocessor request wait queue is full",

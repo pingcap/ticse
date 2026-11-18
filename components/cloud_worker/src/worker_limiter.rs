@@ -388,6 +388,13 @@ pub struct Permit {
     _work: AcceptedWork,
 }
 
+/// Why a request could not acquire a worker permit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermitError {
+    Closed,
+    QueueFull,
+}
+
 #[derive(Clone)]
 pub(crate) struct WorkerLimiter {
     keyspace_concurrency_factor: f64,
@@ -444,8 +451,8 @@ impl WorkerLimiter {
     }
 
     /// Acquire a permit for the given keyspace id.
-    /// Returns None when closed or the waiting requests exceed the queue limit.
-    pub(crate) async fn acquire_permit(&self, keyspace_id: u32) -> Option<Permit> {
+    /// Distinguish closure from exhaustion of the bounded wait queue.
+    pub(crate) async fn acquire_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
         let wait_start = Instant::now_coarse();
 
         // Overflow check.
@@ -462,7 +469,13 @@ impl WorkerLimiter {
             })
             .is_err()
         {
-            return None;
+            // A full queue can still contain waiters that have not woken up
+            // since closure. Do not classify new requests as saturated then.
+            return Err(if self.lifecycle.is_accepting() {
+                PermitError::QueueFull
+            } else {
+                PermitError::Closed
+            });
         }
 
         defer!({
@@ -491,22 +504,22 @@ impl WorkerLimiter {
             })
             .clone();
         let permits = async {
-            let keyspace = semaphore.acquire_owned().await.ok()?;
-            let global = self.global_semaphore.clone().acquire_owned().await.ok()?;
-            Some((keyspace, global))
+            let keyspace = semaphore.acquire_owned().await?;
+            let global = self.global_semaphore.clone().acquire_owned().await?;
+            Ok::<_, tokio::sync::AcquireError>((keyspace, global))
         };
         let (_keyspace_permit, _global_permit) = tokio::select! {
             biased;
-            _ = self.lifecycle.closed() => return None,
-            permits = permits => permits?,
+            _ = self.lifecycle.closed() => return Err(PermitError::Closed),
+            permits = permits => permits.map_err(|_| PermitError::Closed)?,
         };
         // Closure can race the final semaphore acquisition. The lifecycle lock
         // either rejects this request or makes shutdown responsible for it.
-        let _work = self.lifecycle.try_admit()?;
+        let _work = self.lifecycle.try_admit().ok_or(PermitError::Closed)?;
         WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM
             .with_label_values(&[self.worker_type.as_str()])
             .observe(wait_start.saturating_elapsed().as_secs_f64());
-        Some(Permit {
+        Ok(Permit {
             _global_permit,
             _keyspace_permit,
             _work,
@@ -537,8 +550,8 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use crate::worker_limiter::{
-        CompactionLimiterConfig, CoprocessorLimiterConfig, TxnChunkLimiterConfig, WorkerLimiter,
-        WorkerType, WriteSstLimiterConfig,
+        CompactionLimiterConfig, CoprocessorLimiterConfig, PermitError, TxnChunkLimiterConfig,
+        WorkerLimiter, WorkerType, WriteSstLimiterConfig,
     };
 
     #[tokio::test]
@@ -550,18 +563,25 @@ mod tests {
             WorkerType::TxnChunk,
         ] {
             // Zero factors select the fixed minimum of two permits on any host.
-            let limiter =
-                WorkerLimiter::new(0.0, 0.0, 0.0, Duration::from_secs(5), 32, worker_type);
+            let limiter = WorkerLimiter::new(0.0, 0.0, 0.0, Duration::from_secs(5), 2, worker_type);
             let first = limiter.acquire_permit(1).await.unwrap();
             let second = limiter.acquire_permit(1).await.unwrap();
             let mut keyspace_waiter = Box::pin(limiter.acquire_permit(1));
             let mut global_waiter = Box::pin(limiter.acquire_permit(2));
             assert!(futures::poll!(&mut keyspace_waiter).is_pending());
             assert!(futures::poll!(&mut global_waiter).is_pending());
+            assert_eq!(
+                limiter.acquire_permit(3).await.err(),
+                Some(PermitError::QueueFull)
+            );
             limiter.lifecycle.close();
-            assert!(keyspace_waiter.await.is_none());
-            assert!(global_waiter.await.is_none());
-            assert!(limiter.acquire_permit(3).await.is_none());
+            // The queue is still full until the existing waiters run again.
+            assert_eq!(
+                limiter.acquire_permit(3).await.err(),
+                Some(PermitError::Closed)
+            );
+            assert_eq!(keyspace_waiter.await.err(), Some(PermitError::Closed));
+            assert_eq!(global_waiter.await.err(), Some(PermitError::Closed));
             assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
             assert_eq!(limiter.lifecycle.0.state.lock().unwrap().outstanding, 2);
 
@@ -569,7 +589,10 @@ mod tests {
             drop((first, second));
             limiter.lifecycle.wait_drained();
             limiter.lifecycle.close();
-            assert!(limiter.acquire_permit(4).await.is_none());
+            assert_eq!(
+                limiter.acquire_permit(4).await.err(),
+                Some(PermitError::Closed)
+            );
         }
     }
 
@@ -587,11 +610,17 @@ mod tests {
         };
         let global_closed = limiter();
         global_closed.global_semaphore.close();
-        assert!(global_closed.acquire_permit(1).await.is_none());
+        assert_eq!(
+            global_closed.acquire_permit(1).await.err(),
+            Some(PermitError::Closed)
+        );
         let keyspace_closed = limiter();
         drop(keyspace_closed.acquire_permit(1).await.unwrap());
         keyspace_closed.keyspace_semaphores.get(&1).unwrap().close();
-        assert!(keyspace_closed.acquire_permit(1).await.is_none());
+        assert_eq!(
+            keyspace_closed.acquire_permit(1).await.err(),
+            Some(PermitError::Closed)
+        );
     }
 
     #[test]
@@ -814,8 +843,8 @@ mod tests {
                     limiter
                         .acquire_permit(keyspace_id)
                         .now_or_never()
-                        .flatten()
-                        .expect("configured capacity must be immediately available"),
+                        .expect("configured capacity must be immediately available")
+                        .unwrap(),
                 );
             }
 
@@ -853,7 +882,7 @@ mod tests {
             for keyspace_id in [waiting_keyspace, waiting_keyspace, 2, 2] {
                 let mut acquire = Box::pin(limiter.acquire_permit(keyspace_id));
                 match futures::poll!(&mut acquire) {
-                    std::task::Poll::Ready(Some(permit)) => holders.push(permit),
+                    std::task::Poll::Ready(Ok(permit)) => holders.push(permit),
                     _ => panic!("cancelled acquisition must leave full capacity available"),
                 }
             }
@@ -1000,8 +1029,7 @@ mod tests {
             let worker_limiter = worker_limiter.clone();
             let handle = runtime.spawn(async move {
                 let keyspace_id = i % 4;
-                let _permit = if let Some(permit) = worker_limiter.acquire_permit(keyspace_id).await
-                {
+                let _permit = if let Ok(permit) = worker_limiter.acquire_permit(keyspace_id).await {
                     permit
                 } else {
                     // Record waiting count when permit acquisition fails

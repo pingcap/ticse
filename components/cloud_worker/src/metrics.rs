@@ -19,11 +19,13 @@ use prometheus_static_metric::*;
 make_static_metric! {
     pub label_enum RemoteCompactFailureType {
         queue_full,
+        draining,
         wait_timeout,
     }
 
     pub label_enum RemoteCopFailureType {
         queue_full,
+        draining,
         wait_timeout,
         black_list,
         memory_limiter,
