@@ -935,8 +935,10 @@ Reasoning:
   builder/output allowance stays held through finalization.
   After the builder drops, the charge is reconciled to actual output capacity
   and retained through DFS retries, even after a disconnect.
-   Txn uploads use the shared memory limiter directly, without IA cache
-   reclamation. Admission failure returns `503` without waiting for quota.
+  The dedicated microservice serving `/txn_chunk` runs with IA disabled.
+  To keep admission simple, uploads use the shared memory limiter directly
+  rather than asking the IA manager to reclaim cache. If quota is unavailable,
+  the request returns `503` without waiting.
   `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
   `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
   This accounts application payloads, not connection buffers or an RSS ceiling.
