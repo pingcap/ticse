@@ -979,6 +979,51 @@ fn test_worker_shutdown_rejects_incomplete_uploads() {
 }
 
 #[test]
+fn test_worker_close_dispatches_admitted_compaction() {
+    use std::sync::mpsc;
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let worker = fixture.restart_with_memory_limit(1 << 30);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (admitted, admitted_rx) = mpsc::channel();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_compaction_after_admission", move || {
+            admitted.send(()).unwrap();
+            OperationGate::wait(&paused);
+        });
+
+    // Version validation runs on the worker runtime without needing input files.
+    let body = serde_json::to_vec(&kvengine::CompactionRequest {
+        compactor_version: kvengine::CURRENT_COMPACTOR_VERSION + 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let request = http::Request::post(format!("http://{}/compact", worker.addr()))
+        .body(hyper::Body::from(body))
+        .unwrap();
+    let response = fixture.runtime.spawn(async move {
+        let response = hyper::Client::new().request(request).await.unwrap();
+        let status = response.status();
+        hyper::body::to_bytes(response.into_body()).await.unwrap();
+        status
+    });
+
+    // Close in the handoff window, not after the worker task starts running.
+    admitted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    worker.close_admission();
+    gate.release();
+    let status = fixture.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), response)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(status, kvengine::INCOMPATIBLE_COMPACTOR_ERROR_CODE);
+    worker.shutdown();
+}
+
+#[test]
 fn test_worker_shutdown_drains_detached_compaction() {
     use std::sync::mpsc;
 

@@ -330,9 +330,7 @@ pub(crate) async fn receive_body_while_accepting<T>(
     }
 }
 
-/// Runs an HTTP handler on the worker runtime, preserving handler results and
-/// returning HTTP 500 on join failure. Dropping this waiter detaches the task
-/// without aborting it or releasing its owned resources.
+/// Acquires lifecycle admission for an HTTP handler that does not yet own it.
 async fn spawn_and_await<F>(ctx: Arc<Context>, f: F) -> hyper::Result<hyper::Response<Body>>
 where
     F: Future<Output = hyper::Result<hyper::Response<Body>>> + Send + 'static,
@@ -340,11 +338,25 @@ where
     let Some(work) = ctx.lifecycle.try_admit() else {
         return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
     };
-    ctx.thread_pool
-        .spawn(tikv_util::init_task_local(async move {
-            let _work = work;
-            f.await
-        }))
+    spawn_admitted_and_await(&ctx.thread_pool, async move {
+        let _work = work;
+        f.await
+    })
+    .await
+}
+
+/// Runs an already-admitted handler on the worker runtime. The future owns
+/// admission so dropping the HTTP waiter detaches the task without releasing
+/// its resources. A join failure returns HTTP 500.
+async fn spawn_admitted_and_await<F>(
+    thread_pool: &tokio::runtime::Handle,
+    f: F,
+) -> hyper::Result<hyper::Response<Body>>
+where
+    F: Future<Output = hyper::Result<hyper::Response<Body>>> + Send + 'static,
+{
+    thread_pool
+        .spawn(tikv_util::init_task_local(f))
         .await
         .unwrap_or_else(|err| {
             error!("worker task failed"; "err" => %err);
@@ -376,11 +388,13 @@ async fn handle_compaction(
 
     match res {
         Ok(Some(permit)) => {
-            // Detaching the HTTP waiter must not release admission while preparation
-            // or execution (including DFS retries) is still running.
-            spawn_and_await(ctx.clone(), async move {
+            fail::fail_point!("worker_compaction_after_admission");
+            // The permit already owns lifecycle admission. Move it into the task
+            // so closure cannot reject the handoff and disconnect cannot end it.
+            let execute = handle_compaction_internal(ctx.clone(), comp_req);
+            spawn_admitted_and_await(&ctx.thread_pool, async move {
                 let _permit = permit;
-                handle_compaction_internal(ctx, comp_req).await
+                execute.await
             })
             .await
         }
