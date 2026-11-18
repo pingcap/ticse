@@ -26,7 +26,7 @@ use tikv_util::yatp_pool::{
     KeyspaceMetrics, KeyspaceMetricsKeyResolver, RpcTaskMetricType, WeakKeyspaceMetricsHandle,
 };
 
-use super::codec::{CodecHandle, CodecSemaphore, KeyspaceContextRegistry};
+use super::codec::{CodecHandle, KeyspaceContextRegistry};
 use crate::{
     read_pool::{
         FairCpuTaskType, ReadPoolError, ReadPoolHandle, ReadPoolTaskOptions, TaskDispatchProfile,
@@ -64,7 +64,7 @@ impl RpcTaskType {
     }
 
     #[inline]
-    pub(super) fn fair_cpu_task_type(self) -> FairCpuTaskType {
+    fn fair_cpu_task_type(self) -> FairCpuTaskType {
         match self {
             Self::StreamRecv | Self::StreamSend => FairCpuTaskType::RpcBatchCommandsStream,
             Self::ServerDecode | Self::ServerEncode => FairCpuTaskType::Codec,
@@ -118,7 +118,6 @@ impl<P: RpcWorkerPool> RpcWorkerPoolHandle<P> {
         Self(Arc::new(RpcWorkerPoolInner {
             read_pool,
             keyspace_context_registry: KeyspaceContextRegistry::new(config.clone()),
-            heavy_codec_limiter: CodecSemaphore::new(config.heavy_codec_max_concurrency.clone()),
             close_detected: Arc::new(AtomicBool::new(false)),
         }))
     }
@@ -170,14 +169,13 @@ impl<P: RpcWorkerPool> RpcWorkerPoolHandle<P> {
     /// Creates weak dispatch access while sharing admission and metric state.
     /// The metrics resolver retains only routing state, not the task queue.
     pub fn codec_handle(&self) -> CodecHandle<P> {
-        CodecHandle {
-            inner: Arc::downgrade(&self.0),
-            registry: self.0.keyspace_context_registry.clone(),
-            heavy_codec_limiter: self.0.heavy_codec_limiter.clone(),
-            metrics: self.0.read_pool.keyspace_metrics().cloned(),
-            metrics_key_resolver: self.0.read_pool.get_metrics_key_resolver(),
-            closed: self.0.close_detected.clone(),
-        }
+        CodecHandle::new(
+            Arc::downgrade(&self.0),
+            self.0.keyspace_context_registry.clone(),
+            self.0.read_pool.keyspace_metrics().cloned(),
+            self.0.read_pool.get_metrics_key_resolver(),
+            self.0.close_detected.clone(),
+        )
     }
 }
 
@@ -257,7 +255,6 @@ impl RpcWorkerPool for ReadPoolHandle {
 pub(super) struct RpcWorkerPoolInner<P: RpcWorkerPool = ReadPoolHandle> {
     read_pool: P,
     keyspace_context_registry: KeyspaceContextRegistry,
-    heavy_codec_limiter: CodecSemaphore,
     close_detected: Arc<AtomicBool>,
 }
 
@@ -364,7 +361,7 @@ pub(super) fn get_keyspace_metrics(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use std::{
         sync::{Arc, mpsc},
         time::{Duration, Instant},
@@ -381,7 +378,7 @@ pub(super) mod tests {
         get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
     };
 
-    use super::{RpcTaskType, RpcWorkerPoolHandle};
+    use super::{RpcTaskType, RpcWorkerPool, RpcWorkerPoolHandle};
     use crate::{
         config::{FairnessConfig, UnifiedReadPoolConfig},
         read_pool::{FairCpuTaskType, build_keyspace_fair_read_pool, build_yatp_read_pool},
@@ -418,7 +415,7 @@ pub(super) mod tests {
         (read_limiter, manager)
     }
 
-    pub fn test_read_pool_config(max_tasks_per_keyspace: usize) -> UnifiedReadPoolConfig {
+    fn test_read_pool_config(max_tasks_per_keyspace: usize) -> UnifiedReadPoolConfig {
         UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: 1,
@@ -434,6 +431,44 @@ pub(super) mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_read_pool_backend_executes_codec_tasks_with_rpc_poll_context() {
+        let owner = build_keyspace_fair_read_pool(
+            "test-rpc-worker-backend-codec",
+            &test_read_pool_config(1),
+            KeyspaceQueuePolicy::Multilevel,
+        );
+        let backend = owner.handle();
+        assert!(Arc::ptr_eq(
+            RpcWorkerPool::keyspace_metrics(&backend).unwrap(),
+            backend.keyspace_metrics().unwrap()
+        ));
+        assert_eq!(
+            RpcWorkerPool::get_metrics_key_resolver(&backend)(42),
+            backend.get_metrics_key_resolver()(42)
+        );
+        let caller = std::thread::current().id();
+        for (kind, priority, id) in [
+            (RpcTaskType::ServerDecode, CommandPri::Low, Some(99)),
+            (RpcTaskType::ServerEncode, CommandPri::High, None),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            RpcWorkerPool::spawn(&backend, 42, kind, priority, id, async move {
+                tx.send((
+                    std::thread::current().id(),
+                    tikv_util::task_reschedule::is_reschedule_context_active(),
+                    tracker::get_tls_tracker_token(),
+                ))
+                .unwrap();
+            })
+            .unwrap();
+            let (worker, context, token) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_ne!(worker, caller);
+            assert!(context);
+            assert_eq!(token, tracker::INVALID_TRACKER_TOKEN);
         }
     }
 

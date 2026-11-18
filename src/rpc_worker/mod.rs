@@ -39,7 +39,3 @@ mod pool;
 
 pub use codec::{CodecHandle, CodecMethod};
 pub use pool::{RpcTaskType, RpcWorkerError, RpcWorkerPool, RpcWorkerPoolHandle};
-pub use tikv_util::yatp_pool::RpcTaskMetricType;
-
-#[cfg(test)]
-mod tests;
