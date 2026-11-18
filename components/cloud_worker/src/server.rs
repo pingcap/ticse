@@ -719,11 +719,12 @@ async fn read_coprocessor_body(
                 (Some(data), length)
             }
         };
-        let admission = match ia_ctx {
-            IaCtx::Enabled(manager, _) => manager.acquire_memory(length, limiter).await,
-            _ => limiter
-                .acquire(length)
-                .map_err(TableError::MemoryLimitExceeded),
+        let admission = match limiter.acquire(length) {
+            Ok(guard) => Ok(guard),
+            Err(exceeded) => match ia_ctx {
+                IaCtx::Enabled(manager, _) => manager.acquire_memory(length, limiter).await,
+                _ => Err(TableError::MemoryLimitExceeded(exceeded)),
+            },
         };
         let memory_guard = admission.map_err(|err| {
             if !matches!(err, TableError::MemoryLimitExceeded(_)) {

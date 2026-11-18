@@ -814,23 +814,20 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Acquire shared request memory, reclaiming idle memory-store cache once
-    /// if needed. `limiter` must be the manager's shared limiter for a memory
-    /// store; disk stores acquire directly without cache reclamation.
+    /// Retry shared memory admission in the FIFO after a direct
+    /// `limiter.acquire` fails. For memory stores, `limiter` must be the
+    /// manager's shared limiter. Disk stores and requests above capacity
+    /// return `Error::MemoryLimitExceeded(bytes)` without reclamation.
     ///
-    /// The FIFO reserves quota before replying. Quota exhaustion returns
-    /// `Error::MemoryLimitExceeded`; FIFO failures are returned separately.
+    /// The FIFO reserves quota before replying. If quota is still exhausted,
+    /// its `Error::MemoryLimitExceeded` reports the remaining shortfall.
     pub async fn acquire_memory(
         &self,
         bytes: u64,
         limiter: &MemoryLimiter,
     ) -> Result<MemoryLimiterGuard> {
-        match limiter.acquire(bytes) {
-            Ok(memory) => return Ok(memory),
-            Err(exceeded) if self.memory_budget.is_none() || bytes > limiter.capacity() => {
-                return Err(Error::MemoryLimitExceeded(exceeded));
-            }
-            Err(_) => {}
+        if self.memory_budget.is_none() || bytes > limiter.capacity() {
+            return Err(Error::MemoryLimitExceeded(bytes));
         }
         self.fifo.acquire_memory(limiter.clone(), bytes).await
     }

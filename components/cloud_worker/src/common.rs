@@ -310,6 +310,25 @@ mod tests {
     }
 
     #[test]
+    fn test_ia_acquire_memory_preserves_fifo_shortfall() {
+        let fixture = MemoryStoreFixture::new();
+        let IaCtx::Enabled(manager, _) = &fixture.ia_ctx else {
+            panic!("expected memory store");
+        };
+        let _occupied = fixture.limiter.acquire(60).unwrap();
+        fixture.runtime.block_on(async {
+            // Early rejection reports the request size; FIFO reports the shortfall.
+            for (bytes, expected) in [(65, 65), (8, 4)] {
+                assert!(fixture.limiter.acquire(bytes).is_err());
+                assert!(matches!(
+                    manager.acquire_memory(bytes, &fixture.limiter).await,
+                    Err(TableError::MemoryLimitExceeded(reported)) if reported == expected
+                ));
+            }
+        });
+    }
+
+    #[test]
     fn test_upload_reservation_reclaims_idle_cache_for_each_growth_phase() {
         for reason in ["memory_receive", "memory_build", "memory_finish"] {
             let fixture = MemoryStoreFixture::new();
