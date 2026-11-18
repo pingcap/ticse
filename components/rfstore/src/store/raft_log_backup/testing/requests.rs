@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use futures::{FutureExt, channel::oneshot, future::LocalBoxFuture};
 use kvproto::{
@@ -13,7 +13,9 @@ use crate::{
     RaftRouter, RaftRouterReceiver, Result,
     store::{
         Callback, PeerMsg, StoreMsg, cmd_resp,
-        raft_log_backup::exporting::{BackupResults, collect_raft_log_backup_region_states},
+        raft_log_backup::exporting::{
+            BackupResults, FlushResults, collect_raft_log_backup_region_states,
+        },
     },
 };
 
@@ -93,13 +95,13 @@ impl SnapshotRead {
 pub struct Flush {
     pub regions: Vec<u64>,
     pub force: bool,
-    completion: oneshot::Sender<Arc<crate::store::raft_log_backup::exporting::FlushResults>>,
+    completion: oneshot::Sender<FlushResults>,
 }
 
 impl Flush {
     /// Delivers uploaded states and releases the waiting coordinator.
-    pub fn complete(self, results: crate::store::raft_log_backup::exporting::FlushResults) {
-        self.completion.send(Arc::new(results)).unwrap();
+    pub fn complete(self, results: FlushResults) {
+        self.completion.send(results).unwrap();
     }
 }
 

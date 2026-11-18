@@ -555,29 +555,20 @@ Why persistence is split.
 
 Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mod.rs)).
 - Export publication stays asynchronous to normal Raft processing. Published
-  coverage is replicated by a custom Raft command and constrains log GC;
-  export reads and uploads must never block the Raft loop. Export-only Store
-  messages bypass the auxiliary-worker barrier.
+  coverage is replicated by a custom Raft command and constrains log GC.
 - The [backup policy](src/store/raft_log_backup/policy.rs) reads TiKV's shared
   keyspace config. Export requires a complete single-keyspace shard range and
-  a positive interval from a synced provider. Committed progress and backup
-  requests reconsider eligibility without policy-driven peer wakeups.
+  a positive interval from a synced provider. Backup requests reconsider
+  eligibility without policy-driven peer wakeups.
 - Policy changes preserve published progress. Publication builds a fresh
   initial snapshot before reading logs when the truncated index has advanced
   past published coverage or the Region version has changed. The provider
   retains its last synced config until it receives a fresh full list from PD.
 - Export follows the committed, preprocessed prefix so version changes are
-  classified before publication. It reuses the apply scheduling position, with
-  no entry buffer or second cursor. Batch writes become visible before hints
-  cross the existing main/aux result boundary to StoreFsm.
-- Store-wide batching amortizes publication across Regions. A backup flush waits
-  for all local snapshot reads so per-Peer scheduling cannot fragment its
-  publication. Store captures publication only after source batches become
-  visible at the main/aux boundary. Successful reads share one flush, whose
-  uploaded archive states supply the response. The traffic budget measures
-  new preprocessed commits except export-state commands, avoiding publication
-  feedback from its own metadata; historical tails exposed by enable, restart,
-  or leader change join the next publication.
+  classified before publication. A flush captures each target under its Peer
+  lock and hands it to the exporter immediately. If rfengine still lacks the
+  staged entries when the exporter reads them, that Region can be retried by
+  the caller.
 - Checksum zero-allocation permits allocations whose total size is fixed at
   compile time. If checksum processing requires input-dependent allocations
   before production, replace application checksums with objstorage file-level
@@ -609,12 +600,10 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
 - Data files precede segment metadata, including snapshot-only publications.
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
-  the snapshot's Raft index. Publication completion releases the Store slot
-  independently of Peer installation, including when preparation or upload fails.
-  Requests complete from the uploaded archive states independently of background
-  Peer installation. Store cancellation and worker shutdown end preparation and
-  uploads. Each publication makes one upload attempt; failed flushes return to
-  the caller.
+  the snapshot's Raft index. Requests complete from uploaded archive states
+  independently of background Peer installation. The exporter serializes
+  publications and bounds the number of waiting flushes to limit retained frozen
+  metadata. Callers receive a retryable error when the queue fills.
 - Every proposed export state is complete and independently recoverable from
   already published objects. Only leaders start publication or propose its
   result; a result received after leadership loss is abandoned. A committed
@@ -629,11 +618,11 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata
   changes; advancing it beyond persisted data must not skip ordinary replay writes.
-- The request coordinator uses ordinary leader snapshot reads after the caller's
-  timestamp barrier. Snapshot callbacks gate one Store flush; they do not pin KV
-  data through upload or introduce a second wait for preprocessing. Publication
-  freezes the current preprocessed Region and metadata, owns force-refresh
-  decisions, and the caller rejects another range version's publication.
+- The periodic backup caller owns the backup read boundary. The backup request
+  coordinator completes ordinary leader snapshot reads after timestamp
+  preparation and submits the successful Regions in one Store flush to avoid
+  fragmenting the request across Peers. `FlushRaftLogBackup` publishes archive
+  coverage for the committed, preprocessed Region targets it captures.
 - Archive states become usable after their data and segment metadata objects
   have been uploaded. Replicating that progress continues in the background to
   support future exports and the log GC fence. Offline replay treats
@@ -1570,8 +1559,6 @@ Worker pools and batching.
   configuration range. The bound also leaves framing headroom below rfengine's
   `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
-- `raft_log_export_segment_size` controls the Store publication traffic budget.
-  Backup requests bypass it; joined snapshots can reduce physical object size.
 - `raft_log_export_compression_type` controls entries-only data-file
   compression, defaults to `lz4`, and also accepts `none` for compatibility.
 

@@ -49,7 +49,7 @@ mod persistence_wal_recovery;
 pub(crate) use persist::{BarrierReason, PersistBatch};
 
 use self::fair_metrics::PersistKind;
-use super::{raft_log_backup::exporting, recovery_dependency::DependencyRelease, *};
+use super::{recovery_dependency::DependencyRelease, *};
 use crate::{
     RaftRouter, RaftRouterReceiver,
     store::metrics::{
@@ -384,8 +384,6 @@ impl RaftWorker {
             }
             // If store msg is empty, we can sync aux_worker after receive latest messages.
             self.sync_aux_worker();
-            // All PeerFsms are available at this existing batch boundary.
-            self.store_fsm.publish_export(&self.ctx);
 
             let send_start = Instant::now_coarse();
             let mut inboxes_vec: Vec<PeerInbox> =
@@ -413,12 +411,6 @@ impl RaftWorker {
                 self.ctx.global.trans.flush();
             }
             persist_states(&mut self.ctx, &self.io_sender);
-            self.store_fsm
-                .export_requests
-                .extend(mem::take(&mut self.ctx.export_batch));
-            if !self.sent_aux_task.iter().any(|sent| *sent) {
-                self.store_fsm.publish_export(&self.ctx);
-            }
             batch_end(&mut self.ctx, loop_start.saturating_elapsed());
             self.update_active_aux_count();
         }
@@ -546,9 +538,6 @@ impl RaftWorker {
                 self.ctx
                     .peer_tick_schedule_updates
                     .extend(result.peer_tick_schedule_updates);
-                self.store_fsm
-                    .export_requests
-                    .extend(result.export_requests);
                 self.sent_aux_task[i] = false;
             }
         }
@@ -575,11 +564,9 @@ impl RaftWorker {
 
     fn handle_store_msg(&mut self) {
         while let Ok(msg) = self.store_fsm.receiver.try_recv() {
-            // Export scheduling messages do not inspect Peer state.
-            if !matches!(
-                msg,
-                StoreMsg::RaftLogExportPublished | StoreMsg::FlushRaftLogBackup { .. }
-            ) {
+            // A flush captures each requested Peer under its lock. Its exporter
+            // can report unavailable entries if the aux batch is still staged.
+            if !matches!(msg, StoreMsg::FlushRaftLogBackup { .. }) {
                 self.sync_aux_worker();
             }
             let mut store_handler = StoreMsgHandler::new(&mut self.store_fsm, &mut self.ctx);
@@ -907,7 +894,6 @@ fn maybe_send_apply(
 
 struct RaftAuxResult {
     peer_tick_schedule_updates: Vec<PeerTickScheduleUpdate>,
-    export_requests: exporting::RegenerateSnapshotGauge,
 }
 
 pub(crate) struct RaftAuxWorker {
@@ -969,7 +955,6 @@ impl RaftAuxWorker {
             self.result_tx
                 .send(RaftAuxResult {
                     peer_tick_schedule_updates: mem::take(&mut self.ctx.peer_tick_schedule_updates),
-                    export_requests: mem::take(&mut self.ctx.export_batch),
                 })
                 .unwrap();
             batch_end(&mut self.ctx, process_start.saturating_elapsed());

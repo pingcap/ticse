@@ -1,9 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Peer export policy and post-write batch delivery belong to rfstore.
+//! Peer export eligibility and replicated publication progress.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ops::{Deref, DerefMut},
     sync::Arc,
 };
@@ -15,7 +15,7 @@ use rfenginepb::{FileDependency, InitialSnapshot};
 
 use super::FileDependencyKey;
 use crate::store::{
-    Peer, RaftContext,
+    Peer,
     peer::{PreprocessContext, PreprocessRef},
     peer_storage::{encode_snap_data, write_engine_meta, write_engine_meta_diff},
     raft_log_backup,
@@ -49,17 +49,8 @@ pub fn is_export_enabled(
 }
 
 impl Peer {
-    /// Queues background publication after Raft progress. The worker delivers
-    /// these hints only after the batch becomes visible in rfengine.
-    pub(crate) fn schedule_export(&self, ctx: &mut RaftContext) {
-        if self.is_leader() && self.export_enabled(&ctx.global.backup_policy) {
-            ctx.export_batch.regions.entry(self.region_id).or_default();
-        }
-    }
-
     /// Committed prefix whose metadata and range-version changes are
-    /// preprocessed. Publication reads it only after this Raft batch
-    /// becomes visible in rfengine.
+    /// preprocessed. The newest entries may still be staged for rfengine.
     pub(crate) fn backupable_index(&self) -> u64 {
         self.last_applying_idx
     }
@@ -120,24 +111,6 @@ impl PreprocessRef<'_> {
         } else {
             write_engine_meta(&mut ctx.writes, self.peer.id, meta);
         }
-    }
-}
-
-/// Store publication hints, carrying no entry data or exported progress.
-#[derive(Default)]
-pub(crate) struct RegenerateSnapshotGauge {
-    /// Region ID to its force-generate option, combined with OR across
-    /// requests.
-    pub regions: HashMap<u64, bool>,
-    pub bytes: usize,
-}
-
-impl RegenerateSnapshotGauge {
-    pub fn extend(&mut self, other: Self) {
-        for (region, force) in other.regions {
-            *self.regions.entry(region).or_default() |= force;
-        }
-        self.bytes = self.bytes.saturating_add(other.bytes);
     }
 }
 

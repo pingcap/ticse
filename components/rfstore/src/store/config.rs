@@ -776,13 +776,6 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
-    /// Store-wide durable committed traffic budget for automatic publication.
-    /// Snapshot and committed export progress can make the resulting segment
-    /// smaller. Backup requests bypass the budget to publish a partial
-    /// segment.
-    #[online_config(skip)]
-    pub raft_log_export_segment_size: ReadableSize,
-
     /// Compression algorithm for committed Raft log data files.
     #[online_config(skip)]
     pub raft_log_export_compression_type: rfengine::CompressionType,
@@ -968,7 +961,6 @@ impl Default for Config {
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
-            raft_log_export_segment_size: ReadableSize::mb(200),
             raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
@@ -1715,7 +1707,6 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
-        raft-log-export-segment-size = "512MiB"
         raft-log-export-compression-type = "none"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
@@ -1751,7 +1742,6 @@ mod tests {
             ReadableDuration::secs(7)
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
-        assert_eq!(cfg.raft_log_export_segment_size, ReadableSize::mb(512));
         assert_eq!(
             cfg.raft_log_export_compression_type,
             rfengine::CompressionType::NoCompression

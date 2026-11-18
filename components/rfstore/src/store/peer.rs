@@ -2101,7 +2101,6 @@ impl Peer {
                 }
                 _ => {}
             }
-            self.schedule_export(ctx);
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
@@ -2455,27 +2454,8 @@ impl Peer {
         let was_merge_ready = self.ready_to_check_merge();
         let new_role = ready.ss().map(|ss| ss.raft_state);
         let committed_entries = ready.take_committed_entries();
-        let export_bytes = if !committed_entries.is_empty()
-            && self.is_leader()
-            && self.export_enabled(&ctx.global.backup_policy)
-        {
-            let region_id_size =
-                protobuf::rt::value_size(1, self.region_id, protobuf::wire_format::WireTypeVarint)
-                    as usize;
-            committed_entries.iter().fold(0usize, |size, entry| {
-                // Coverage commands must not feed the publication traffic budget.
-                if is_raft_log_backup_region_state_entry(entry) {
-                    return size;
-                }
-                size.saturating_add(region_id_size)
-                    .saturating_add(entry.compute_size() as usize)
-            })
-        } else {
-            0
-        };
         self.handle_raft_committed_entries(ctx, committed_entries, new_role);
         let check_merge_after_persist = !was_merge_ready && self.ready_to_check_merge();
-        ctx.export_batch.bytes = ctx.export_batch.bytes.saturating_add(export_bytes);
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2524,7 +2504,6 @@ impl Peer {
             if !self.update_store_meta_for_snap(snap_res, store_meta.unwrap()) {
                 return;
             }
-            self.schedule_export(ctx);
         }
 
         if let Some(ss) = ready.ss() {
@@ -2676,7 +2655,6 @@ impl Peer {
             }
         }
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
-        self.schedule_export(ctx);
         let duration = start.saturating_elapsed();
         if duration > SLOW_LOG_DURATION {
             warn!(
@@ -5906,15 +5884,6 @@ fn make_transfer_leader_response() -> RaftCmdResponse {
 pub fn needs_preprocess(entry: &Entry) -> bool {
     entry.entry_type != eraftpb::EntryType::EntryNormal
         || ProposalContext::from_bytes(&entry.context).contains(ProposalContext::PRE_PROCESS)
-}
-
-/// Recognizes backup coverage commands without decoding ordinary write
-/// payloads.
-pub(crate) fn is_raft_log_backup_region_state_entry(entry: &Entry) -> bool {
-    get_preprocess_cmd(entry).is_some_and(|cmd| {
-        cmd.has_custom_request()
-            && rlog::is_raft_log_backup_region_state(cmd.get_custom_request().get_data())
-    })
 }
 
 pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {

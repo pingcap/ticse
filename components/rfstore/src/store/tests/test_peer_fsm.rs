@@ -166,10 +166,10 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     };
     assert_eq!(regions, vec![region.id]);
     completion
-        .send(Arc::new(std::collections::HashMap::from([(
+        .send(std::collections::HashMap::from([(
             region.id,
             Ok(state.clone().into_region_meta(region.clone())),
-        )])))
+        )]))
         .unwrap();
     capture.now_or_never().unwrap()[0].1.as_ref().unwrap();
 

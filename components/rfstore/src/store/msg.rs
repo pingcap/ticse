@@ -240,10 +240,8 @@ pub enum StoreMsg {
     FlushRaftLogBackup {
         regions: Vec<u64>,
         force_generate_initial_snapshot: bool,
-        completion: oneshot::Sender<Arc<exporting::FlushResults>>,
+        completion: oneshot::Sender<exporting::FlushResults>,
     },
-    /// Release the Store's publication slot after all objects are durable.
-    RaftLogExportPublished,
     Start {
         store: metapb::Store,
     },

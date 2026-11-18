@@ -12,17 +12,15 @@ use engine_traits::GetObjectOptions;
 use futures::channel::oneshot;
 use kvengine::dfs::{Dfs, FileType};
 use raft_proto::eraftpb::Entry;
-use tikv_util::{mpsc::Receiver, worker::Runnable};
-use tokio_util::sync::CancellationToken;
 
 use crate::{
     RaftRouterReceiver,
     store::{
-        CasualMessage, PeerMsg, StoreMsg,
+        CasualMessage, PeerMsg,
         raft_log_backup::{
             exporting::{
                 RaftLogBackupRegionState,
-                worker::{Runner, Target, Task},
+                worker::{Scheduler, Target, Task, Worker},
             },
             format::{SegmentMeta, decode_region_block},
         },
@@ -37,28 +35,39 @@ pub type Updates = BTreeSet<(u64, u64, u64, References)>;
 pub struct Exporter {
     pub raft: rfengine::RfEngine,
     pub dfs: Arc<dyn Dfs>,
-    pub runner: Runner,
+    pub scheduler: Scheduler,
+    pub _worker: Worker,
     pub peers: RaftRouterReceiver,
-    pub store: Receiver<StoreMsg>,
     pub _dir: tempfile::TempDir,
-    pub timeout: Duration,
 }
 
 impl Exporter {
-    /// Collects background proposals after publication releases the Store slot.
-    pub fn publish(&mut self, regions: Vec<Target>) -> Updates {
-        let cancellation = CancellationToken::new();
-        let _publication_guard = cancellation.clone().drop_guard();
+    /// Submits one flush to the exporter and waits for its reply.
+    pub fn flush(&self, regions: Vec<Target>) {
         let (completion, completed) = oneshot::channel();
-        self.runner.run(Task {
+        self.scheduler.submit(Task {
             regions,
-            cancellation,
-            flushes: vec![completion],
+            completion,
         });
-        let StoreMsg::RaftLogExportPublished = self.store.recv_timeout(self.timeout).unwrap()
-        else {
-            panic!("expected publication completion")
-        };
+        let results = self.dfs.get_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), completed)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        for (region, result) in results {
+            assert!(
+                result.is_ok(),
+                "publication for Region {}: {:?}",
+                region,
+                result
+            );
+        }
+    }
+
+    /// Collects progress proposals after the export worker replies to a flush.
+    pub fn publish(&self, regions: Vec<Target>) -> Updates {
+        self.flush(regions);
         let mut updates = BTreeSet::new();
         while let Ok((region_id, message)) = self.peers.try_recv() {
             let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupRegionState {
@@ -74,15 +83,6 @@ impl Exporter {
                 .map(|dep| (dep.file_type, dep.file_id, dep.index))
                 .collect();
             updates.insert((region_id, peer_id, update.exported_index, refs));
-        }
-        let results = futures::executor::block_on(completed).unwrap();
-        for (region, result) in results.iter() {
-            assert!(
-                result.is_ok(),
-                "publication for Region {}: {:?}",
-                region,
-                result
-            );
         }
         updates
     }
