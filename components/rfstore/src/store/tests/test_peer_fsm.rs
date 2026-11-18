@@ -2651,6 +2651,120 @@ fn test_half_split_region_scan_memtable(
     assert!(pd_receiver.recv_timeout(Duration::from_millis(10)).is_err());
 }
 
+#[rstest::rstest]
+#[case::two_rows(0, b"l", b"z", b"n")]
+#[case::outside_scan_budget(1025, b"l", b"r", b"n")]
+#[case::unbounded_start(0, b"", b"z", b"e")]
+#[case::unbounded_end(0, b"l", b"", b"n")]
+fn test_half_split_region_scan_live_region_memtable(
+    #[case] outside_keys: usize,
+    #[case] start: &[u8],
+    #[case] end: &[u8],
+    #[case] expected: &[u8],
+    #[values(false, true)] with_keyspace: bool,
+) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!(mark_shutdown());
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let mut region = if with_keyspace {
+        cold_test_region()
+    } else {
+        initial_region(1, 1, 1)
+    };
+    let prefix = raw_start_key(&region);
+    let outer_key = |key: &[u8]| [prefix.as_slice(), key].concat();
+    region.set_start_key(encode_bytes(&outer_key(b"a")));
+    region.set_end_key(encode_bytes(&outer_key(b"z")));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_region(
+        TestConfig {
+            pd_scheduler: Some(pd_scheduler),
+        },
+        region.clone(),
+    );
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut wb = kvengine::WriteBatch::default();
+    wb.reset(region.get_id());
+    for key in [b"b", b"c", b"d", b"e", b"f", b"m", b"n"] {
+        wb.put(kvengine::WRITE_CF, &outer_key(key), b"v", 0, &[], 1);
+    }
+    // Neither side of the live range may consume the physical-key budget.
+    for i in 0..outside_keys {
+        for key in [format!("b_{i:04}"), format!("s_{i:04}")] {
+            wb.put(
+                kvengine::WRITE_CF,
+                &outer_key(key.as_bytes()),
+                b"v",
+                0,
+                &[],
+                1,
+            );
+        }
+    }
+    raft_ctx.global.engines.kv.write(&mut wb, &[]);
+
+    // Keep the shard at [a, z) while the peer's live bounds change.
+    region.set_start_key(if start.is_empty() {
+        vec![]
+    } else {
+        encode_bytes(&outer_key(start))
+    });
+    region.set_end_key(if end.is_empty() {
+        vec![]
+    } else {
+        encode_bytes(&outer_key(end))
+    });
+    fsm.peer.mut_store().set_region(region.clone());
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        "pd",
+    );
+    assert_eq!(
+        receive_half_split_key(&mut pd_receiver, &region),
+        encode_bytes(&outer_key(expected))
+    );
+}
+
+#[rstest::rstest]
+fn test_half_split_region_scan_live_region_ssts(#[values(false, true)] third_sst: bool) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!(mark_shutdown());
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let mut region = cold_test_region();
+    let prefix = raw_start_key(&region);
+    let outer_key = |key: &[u8]| [prefix.as_slice(), key].concat();
+    region.set_start_key(encode_bytes(&outer_key(b"a")));
+    region.set_end_key(encode_bytes(&outer_key(b"z")));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_region(
+        TestConfig {
+            pd_scheduler: Some(pd_scheduler),
+        },
+        region.clone(),
+    );
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut tables: Vec<[&[u8]; 2]> = vec![[b"b", b"c"], [b"m", b"n"]];
+    if third_sst {
+        tables.push([b"p", b"q"]);
+    }
+    install_half_split_test_ssts(&raft_ctx, &region, &tables);
+
+    region.set_start_key(encode_bytes(&outer_key(b"l")));
+    fsm.peer.mut_store().set_region(region.clone());
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        "pd",
+    );
+    // m is the child's first row. Use the later SST start, or scan to n.
+    let expected: &[u8] = if third_sst { b"p" } else { b"n" };
+    assert_eq!(
+        receive_half_split_key(&mut pd_receiver, &region),
+        encode_bytes(&outer_key(expected))
+    );
+}
+
 // L1 boundaries can provide a split candidate even when they cannot form
 // buckets.
 fn install_half_split_test_ssts(
@@ -2759,7 +2873,15 @@ fn test_half_split_region_sst_boundary(
         policy,
         "pd",
     );
-    if expect_split {
+    let scan_fallback_key: Option<&[u8]> = match (policy, start, end) {
+        (CheckPolicy::Scan, b"m", b"z") => Some(b"n"),
+        (CheckPolicy::Scan, b"a", b"m") => Some(b"c"),
+        _ => None,
+    };
+    if expect_split || scan_fallback_key.is_some() {
+        let expected_key = scan_fallback_key
+            .map(|key| [prefix.as_slice(), key].concat())
+            .unwrap_or(expected_key);
         match pd_receiver
             .recv_timeout(TASK_RECV_TIMEOUT)
             .unwrap()
@@ -2894,7 +3016,7 @@ fn test_half_split_region_scan_l0_below_bucket_size(
             .is_none()
     );
     assert!(shard.get_suggest_split_key(0).is_some());
-    let scan_keys = shard.get_scan_split_keys();
+    let scan_keys = shard.get_scan_split_keys(&shard);
     let expected_key = &scan_keys[scan_keys.len() / 2];
 
     PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(

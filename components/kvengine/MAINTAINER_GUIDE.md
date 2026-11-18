@@ -1449,14 +1449,20 @@ Half-split candidates:
   every WRITE_CF/LOCK_CF SST, including L1+ and L0 files below 16 MiB, using
   bounded per-table steps. Index metadata is locally available even for IA;
   this path never reads data blocks or blob values.
-- Exclude block zero and the earliest distinct SST start to avoid a split
-  before the first physical key. Later distinct SST starts are also candidates.
-  Sort, deduplicate, and filter against the shard's open interval; rfstore must
-  filter the encoded outer keys against the live region before taking a midpoint.
+- Intersect the shard range with the live region's raw outer `ShardRange`.
+  Block-index keys are actual first keys of blocks, not separators or block
+  maxima. Include each table's first block key at or after the effective start,
+  even when sampling would miss it. Keep keys in the effective half-open range,
+  sort and deduplicate, then exclude the earliest distinct key. Every remaining
+  candidate is strictly interior and has a proven physical key before it in
+  the live range. An SST or block starting before that range is not evidence
+  of left-side data. rfstore also validates the encoded candidate before scheduling.
 - With no index candidate, rfstore may scan synchronous WRITE_CF tables only
   when that CF's memtable plus SST bytes are at most 4 MiB, with a hard limit
   of 1024 physical keys including tombstones. Blob bytes and other CFs do not
-  consume this budget because their data is not scanned.
+  consume this budget because their data is not scanned. Seek and stop at the
+  intersection of snapshot and live region bounds so parent keys outside the
+  region neither affect the midpoint nor consume the physical-key limit.
 
 ### 22.2 Merge Preconditions
 

@@ -1027,13 +1027,18 @@ impl Shard {
         Some(self.to_outer_key(candidate_keys[split_idx].as_ref()))
     }
 
-    /// Returns sorted, distinct outer keys for a Scan half split. Only SST
-    /// index metadata is read, including for IA tables; data blocks and blob
-    /// values are never read. The caller must filter against its live region
-    /// before choosing the midpoint, since the shard range may be wider.
-    pub fn get_scan_split_keys(&self) -> Vec<Bytes> {
+    /// Returns sorted, distinct outer keys for a Scan half split within the
+    /// intersection of the shard and the live region's raw outer range. Each
+    /// candidate has an earlier physical key proven by SST index metadata in
+    /// that range. Data blocks and blob values are never read, including for
+    /// IA.
+    pub fn get_scan_split_keys(&self, region_range: &ShardRange) -> Vec<Bytes> {
         let data = self.get_data();
-        let mut boundaries = Vec::new();
+        let start = cmp::max(data.inner_start(), region_range.inner_start());
+        let end = cmp::min(data.inner_end(), region_range.inner_end());
+        if start >= end {
+            return Vec::new();
+        }
         let mut candidates = Vec::new();
         for cf in WRITE_CF..=LOCK_CF {
             let tables = data
@@ -1043,30 +1048,33 @@ impl Shard {
                 .flat_map(|level| level.tables.iter())
                 .chain(data.l0_tbls.iter().filter_map(|l0| l0.get_cf(cf).as_ref()));
             for tbl in tables {
-                if tbl.biggest() < data.inner_start() || tbl.smallest() >= data.inner_end() {
+                if tbl.biggest() < start || tbl.smallest() >= end {
                     continue;
                 }
-                boundaries.push(OwnedInnerKey::new(tbl.clone_smallest()));
                 let idx = tbl.load_index(true);
+                // Index keys are actual first keys of blocks, not separators.
+                // Include the first block key >= start even if sampling would
+                // miss it. A block starting before start proves no data inside
+                // the live range, including when its SST straddles start.
+                let first = idx.seek_block_bigger_or_equal(start);
+                if first < idx.num_blocks() {
+                    candidates.push(idx.clone_block_key(first));
+                }
                 let step = (idx.num_blocks() / 64).max(1);
-                // Block zero can be the first data key of the entire region.
-                // Interior blocks also work for a single SST or a small L0.
                 for i in (1..idx.num_blocks()).step_by(step) {
                     candidates.push(idx.clone_block_key(i));
                 }
             }
         }
-        boundaries.sort_by(|a, b| a.as_ref().cmp(&b.as_ref()));
-        boundaries.dedup();
-        // With multiple distinct SST starts, all but the earliest have data
-        // before them. Never offer the lone SST's first key as a split point.
-        candidates.extend(boundaries.into_iter().skip(1));
-        candidates
-            .retain(|key| key.as_ref() > data.inner_start() && key.as_ref() < data.inner_end());
+        // Keep a key equal to start as evidence of left-side data. Skipping
+        // the earliest distinct key *inside* the range makes every returned
+        // key strictly interior with a proven key on each side of the split.
+        candidates.retain(|key| key.as_ref() >= start && key.as_ref() < end);
         candidates.sort_by(|a, b| a.as_ref().cmp(&b.as_ref()));
         candidates.dedup();
         candidates
             .into_iter()
+            .skip(1)
             .map(|key| self.to_outer_key(key.as_ref()))
             .collect()
     }
@@ -5235,7 +5243,7 @@ mod tests {
                 ShardRange::new(&outer_key(start), &outer_key(b"z")),
                 &[(cf, level, table.clone())],
             );
-            let candidates = shard.get_scan_split_keys();
+            let candidates = shard.get_scan_split_keys(&shard);
             assert!(!candidates.is_empty());
             assert_eq!(
                 candidates[candidates.len() / 2].as_ref(),
@@ -5259,7 +5267,7 @@ mod tests {
         let range = ShardRange::new(b"a", b"z");
         let shard = scan_split_test_shard(range.clone(), &[(WRITE_CF, 1, first.clone())]);
         assert_eq!(shard.get_suggest_split_key(0).unwrap().as_ref(), b"b");
-        assert!(shard.get_scan_split_keys().is_empty());
+        assert!(shard.get_scan_split_keys(&shard).is_empty());
 
         let shard = scan_split_test_shard(
             range,
@@ -5278,7 +5286,10 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(shard.get_scan_split_keys(), vec![Bytes::from_static(b"m")]);
+        assert_eq!(
+            shard.get_scan_split_keys(&shard),
+            vec![Bytes::from_static(b"m")]
+        );
     }
 
     #[test]
@@ -5321,10 +5332,106 @@ mod tests {
         builder.set_l0_tbls(l0s);
         shard.set_data(builder.build());
         assert!(shard.get_suggest_split_key(0).is_none());
-        let candidates = shard.get_scan_split_keys();
+        let candidates = shard.get_scan_split_keys(&shard);
         assert_eq!(candidates.len(), 59);
         assert_eq!(candidates[candidates.len() / 2].as_ref(), b"b_050");
         assert!(candidates.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[rstest::rstest]
+    fn test_scan_split_keys_live_region_sst_starts(
+        #[values(false, true)] is_async: bool,
+        #[values(false, true)] with_keyspace: bool,
+    ) {
+        let prefix: &[u8] = if with_keyspace { &[b'x', 0, 0, 1] } else { &[] };
+        let outer_key = |key: &[u8]| [prefix, key].concat();
+        let shard_range = ShardRange::new(&outer_key(b"a"), &outer_key(b"z"));
+        let region_range = ShardRange::new(&outer_key(b"l"), &outer_key(b"z"));
+        let mut tables = vec![
+            (
+                WRITE_CF,
+                1,
+                scan_split_test_table(100, &[b"b".to_vec(), b"c".to_vec()], 4096, is_async),
+            ),
+            (
+                WRITE_CF,
+                1,
+                scan_split_test_table(101, &[b"m".to_vec(), b"n".to_vec()], 4096, is_async),
+            ),
+        ];
+        let shard = scan_split_test_shard(shard_range.clone(), &tables);
+        // The SST at b proves no key in the live region before m.
+        assert!(shard.get_scan_split_keys(&region_range).is_empty());
+
+        tables.push((
+            WRITE_CF,
+            1,
+            scan_split_test_table(102, &[b"p".to_vec(), b"q".to_vec()], 4096, is_async),
+        ));
+        let shard = scan_split_test_shard(shard_range, &tables);
+        assert_eq!(
+            shard.get_scan_split_keys(&region_range),
+            vec![Bytes::from(outer_key(b"p"))]
+        );
+        let left_child = ShardRange::new(&outer_key(b"l"), &outer_key(b"p"));
+        assert!(shard.get_scan_split_keys(&left_child).is_empty());
+
+        // The shard can also be narrower than the live region. Its bounds
+        // still apply even though the shared SSTs contain keys outside them.
+        let shard =
+            scan_split_test_shard(ShardRange::new(&outer_key(b"n"), &outer_key(b"q")), &tables);
+        assert!(shard.get_scan_split_keys(&region_range).is_empty());
+    }
+
+    #[rstest::rstest]
+    fn test_scan_split_keys_live_region_straddling_sst(
+        #[values(2, 3)] blocks: usize,
+        #[values(false, true)] is_async: bool,
+        #[values(false, true)] with_keyspace: bool,
+    ) {
+        let keys: Vec<_> = [b"b", b"c", b"m", b"n", b"p", b"q"]
+            .iter()
+            .take(blocks * 2)
+            .map(|key| key.to_vec())
+            .collect();
+        let table = scan_split_test_table(100, &keys, 256, is_async);
+        let idx = table.load_index(true);
+        assert_eq!(idx.num_blocks(), blocks);
+        for i in 0..blocks {
+            // Each index key is the first physical key of its two-row block.
+            assert_eq!(idx.clone_block_key(i).as_ref().deref(), keys[i * 2]);
+        }
+        let prefix: &[u8] = if with_keyspace { &[b'x', 0, 0, 1] } else { &[] };
+        let outer_key = |key: &[u8]| [prefix, key].concat();
+        let shard = scan_split_test_shard(
+            ShardRange::new(&outer_key(b"a"), &outer_key(b"z")),
+            &[(WRITE_CF, 1, table)],
+        );
+        let expected = if blocks == 3 {
+            vec![Bytes::from(outer_key(b"p"))]
+        } else {
+            vec![]
+        };
+        for start in [b"l", b"m"] {
+            let range = ShardRange::new(&outer_key(start), &outer_key(b"z"));
+            // Block zero contains only b,c. Block one proves m exists, but
+            // cannot itself split [l,z). Block two can split at p after m.
+            assert_eq!(shard.get_scan_split_keys(&range), expected);
+        }
+        let range = ShardRange::new(&outer_key(b"l"), &outer_key(b"p"));
+        assert!(shard.get_scan_split_keys(&range).is_empty());
+        let range = ShardRange::new(&outer_key(b"z"), &outer_key(b"zz"));
+        assert!(shard.get_scan_split_keys(&range).is_empty());
+
+        // Empty end and exact keyspace-end bounds both mean an unbounded
+        // inner end, which is then clipped to the shard end.
+        let end: &[u8] = if with_keyspace { &[b'x', 0, 0, 2] } else { &[] };
+        let range = ShardRange::new(&outer_key(b"l"), end);
+        assert_eq!(shard.get_scan_split_keys(&range), expected);
+        assert_eq!(
+            shard.get_scan_split_keys(&ShardRange::new(&[], &[])),
+            shard.get_scan_split_keys(&shard)
+        );
     }
 
     #[test]

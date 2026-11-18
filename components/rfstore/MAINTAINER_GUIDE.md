@@ -841,14 +841,19 @@ Split flow (high level).
   interval, then choose the valid midpoint. Stale parent buckets must not
   suppress the shard fallback on split children.
   Scan requests use sorted, distinct interior block-index keys from all
-  WRITE_CF/LOCK_CF L1+ and L0 SSTs, without a minimum file size, plus later
-  distinct SST starts. The first block and earliest SST start are excluded
-  to avoid empty-left splits. Filter encoded candidates against the live region
-  before selecting the midpoint. Non-Scan requests retain the existing
+  WRITE_CF/LOCK_CF L1+ and L0 SSTs, without a minimum file size. Pass the live
+  region's decoded raw bounds as a `ShardRange` so kvengine intersects them
+  with its shard bounds before choosing candidates. Index keys are actual block
+  starts; excluding the earliest distinct key proven inside that intersection
+  ensures left-side data even when an SST straddles the region start. Filter
+  encoded candidates against the live region before selecting the midpoint.
+  Non-Scan requests retain the existing
   `get_suggest_split_key` behavior.
   With no candidate, Scan can scan synchronous WRITE_CF tables when that CF's
   memtable plus SST size is at most 4 MiB, aborting after 1024 physical keys,
-  including tombstones. Blob values, remote IA data blocks, and other CFs are
+  including tombstones. Seek and stop at the intersection of snapshot and live
+  region bounds; parent keys outside it must not affect the midpoint or consume
+  the physical-key limit. Blob values, remote IA data blocks, and other CFs are
   never scanned; blob bytes do not suppress a small WRITE_CF fallback.
   Half splits use the Admin reason and require an encoded key strictly inside
   the region. Automatic split checks share the PD worker's SplitValidator and

@@ -2263,7 +2263,10 @@ impl<'a> PeerMsgHandler<'a> {
             if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
                 if policy == CheckPolicy::Scan {
                     let candidates: Vec<_> = shard
-                        .get_scan_split_keys()
+                        .get_scan_split_keys(&ShardRange::new(
+                            &_util::raw_start_key(self.region()),
+                            &_util::raw_end_key(self.region()),
+                        ))
                         .into_iter()
                         .map(|key| Key::from_raw(&key).into_encoded())
                         .filter(|key| {
@@ -2308,6 +2311,15 @@ impl<'a> PeerMsgHandler<'a> {
     fn scan_half_split_key(&self, shard: &Shard) -> Option<Vec<u8>> {
         const MAX_SCAN_KEYS: usize = 1024;
         let snap = shard.try_new_snap_access().ok()?;
+        let region_range = ShardRange::new(
+            &_util::raw_start_key(self.region()),
+            &_util::raw_end_key(self.region()),
+        );
+        let start = cmp::max(snap.get_inner_start(), region_range.inner_start());
+        let end = cmp::min(snap.get_inner_end(), region_range.inner_end());
+        if start >= end {
+            return None;
+        }
         if !snap.is_cf_sync(kvengine::WRITE_CF) {
             return None;
         }
@@ -2337,9 +2349,9 @@ impl<'a> PeerMsgHandler<'a> {
             });
         });
         let mut iter = kvengine::table::new_merge_iterator(iters, false);
-        iter.seek(snap.get_inner_start());
+        iter.seek(start);
         let mut keys = Vec::new();
-        while iter.valid() && iter.key() < snap.get_inner_end() {
+        while iter.valid() && iter.key() < end {
             if keys.len() == MAX_SCAN_KEYS {
                 return None;
             }
