@@ -3520,6 +3520,37 @@ mod tests {
     }
 
     #[test]
+    fn test_prewrite_and_batch_get_lock_errors_trigger_encoder_offload() {
+        let encoder = BatchCommandsEncoder(RpcWorkerRuntimeConfig::new(
+            &RpcWorkerConfig {
+                tasks: RpcWorkerTasks::HEAVY_CODEC,
+                heavy_codec_threshold: tikv_util::config::ReadableSize::kb(1),
+                ..Default::default()
+            },
+            2,
+        ));
+        let mut prewrite = BatchCommandsResponseResponse::default();
+        let mut batch_get = BatchCommandsResponseResponse::default();
+        for _ in 0..2 {
+            let mut error = KeyError::default();
+            error.mut_locked().set_primary_lock(vec![0; 512]);
+            prewrite.mut_prewrite().mut_errors().push(error.clone());
+            batch_get
+                .mut_batch_get()
+                .mut_pairs()
+                .push_default()
+                .set_error(error);
+        }
+        for response in [prewrite, batch_get] {
+            let mut batch = BatchCommandsResponse::default();
+            batch.mut_request_ids().push(19);
+            batch.mut_responses().push(response);
+            let input = Ok((MeasuredBatchResponse::from(batch), WriteFlags::default()));
+            assert!(encoder.estimate_offload(&input));
+        }
+    }
+
+    #[test]
     fn test_batch_commands_codec_estimators_follow_shared_online_config() {
         let threshold = 1024;
         let config = RpcWorkerRuntimeConfig::new(

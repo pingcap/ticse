@@ -120,6 +120,15 @@ impl MeasuredSingleResponse {
             Some(batch_commands_response::response::Cmd::Scan(resp)) => {
                 Self::estimate_pairs_bytes(&resp.pairs)
             }
+            Some(batch_commands_response::response::Cmd::Prewrite(resp)) => {
+                let mut size = 0usize;
+                for error in &resp.errors {
+                    if let Some(lock) = error.locked.as_ref() {
+                        size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
+                    }
+                }
+                size
+            }
             Some(batch_commands_response::response::Cmd::ScanLock(resp)) => {
                 let mut size = 0usize;
                 for lock in &resp.locks {
@@ -153,13 +162,16 @@ impl MeasuredSingleResponse {
         .saturating_add(Self::RESPONSE_STRUCT_SIZE)
     }
 
-    /// Counts key and value lengths without inspecting their contents or
-    /// capacity.
+    /// Counts key and value bytes, including lock keys carried by per-key
+    /// errors.
     #[inline]
     fn estimate_pairs_bytes(pairs: &RepeatedField<kvrpcpb::KvPair>) -> usize {
         let mut size = 0usize;
         for pair in pairs {
             size = size.saturating_add(pair.key.len() + pair.value.len());
+            if let Some(lock) = pair.error.as_ref().and_then(|error| error.locked.as_ref()) {
+                size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
+            }
         }
         size
     }
@@ -530,6 +542,49 @@ mod tests {
         assert_eq!(batch.measures.len(), 2);
         assert_eq!(batch.measures[0].source, "request-7");
         assert_eq!(batch.measures[1].source, "request-8");
+    }
+
+    #[test]
+    fn test_prewrite_lock_errors_split_batches_at_byte_limit() {
+        let mut prewrite = kvrpcpb::PrewriteResponse::default();
+        for _ in 0..2 {
+            prewrite
+                .mut_errors()
+                .push_default()
+                .set_locked(nested_lock());
+        }
+        let make_response = |id| response(id, Some(Cmd::Prewrite(prewrite.clone())));
+        // Each nested lock carries 158 bytes of keys across three levels.
+        let single_bytes = RESPONSE_BASELINE + 2 * 158;
+        let limit = 2 * single_bytes;
+        let mut first = MeasuredBatchResponse::new(make_response(7), limit);
+        let rejected = first
+            .collect(make_response(8))
+            .expect("batch at byte limit");
+        let second = MeasuredBatchResponse::new(rejected, limit);
+        assert_eq!(first.batch_resp.request_ids, [7]);
+        assert_eq!(second.batch_resp.request_ids, [8]);
+        assert_eq!(first.estimated_bytes, single_bytes);
+        assert_eq!(second.estimated_bytes, single_bytes);
+    }
+
+    #[test]
+    fn test_batch_get_lock_errors_split_batches_at_byte_limit() {
+        let mut batch_get = kvrpcpb::BatchGetResponse::default();
+        let pairs = batch_get.mut_pairs();
+        pairs.push_default().set_value(vec![0; 11]);
+        pairs.push_default().mut_error().set_locked(nested_lock());
+
+        // The successful value and the nested lock's keys both count.
+        let single_bytes = RESPONSE_BASELINE + 11 + 158;
+        let limit = 2 * single_bytes;
+        let mut first =
+            MeasuredBatchResponse::new(response(7, Some(Cmd::BatchGet(batch_get.clone()))), limit);
+        let rejected = first
+            .collect(response(8, Some(Cmd::BatchGet(batch_get))))
+            .expect("two BatchGet responses reach the byte limit");
+        assert_eq!(first.estimated_bytes, single_bytes);
+        assert_eq!(rejected.estimated_bytes, single_bytes);
     }
 
     #[test]
