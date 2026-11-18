@@ -779,6 +779,7 @@ impl TenantStoreLimiter {
             .await
     }
 
+    #[cfg(test)]
     /// Acquires one Store charge. Cleanup can use reserved queue capacity.
     /// Legacy waits overlap, while managed requests wait for Region eligibility
     /// before acquiring Store tokens.
@@ -790,28 +791,48 @@ impl TenantStoreLimiter {
         deadline: TiInstant,
         is_cleanup: bool,
     ) -> Result<StorePermit, TenantWaitError> {
-        if self
-            .legacy_gate
+        let legacy = self.try_register_fast_legacy();
+        let keyspace = if legacy.is_some() { 0 } else { keyspace() };
+        self.acquire_registered(legacy, keyspace, bytes, region_ready, deadline, is_cleanup)
+            .await
+    }
+
+    /// Pins stable Legacy across sizing and Region charging. Dropping the
+    /// uncharged receipt also releases the registration.
+    pub(super) fn try_register_fast_legacy(self: &Arc<Self>) -> Option<StorePermit> {
+        self.legacy_gate
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |gate| {
                 (gate < LEGACY_COUNT_MASK).then(|| gate + 1)
             })
-            .is_ok()
-        {
+            .ok()?;
+        Some(StorePermit {
+            controller: self.clone(),
+            bytes: 0,
+            owner: Some(Owner::FastLegacy),
+            submitted: false,
+            waited: false,
+            metrics: None,
+        })
+    }
+
+    pub(super) async fn acquire_registered(
+        self: &Arc<Self>,
+        legacy: Option<StorePermit>,
+        keyspace: u32,
+        bytes: usize,
+        region_ready: Instant,
+        deadline: TiInstant,
+        is_cleanup: bool,
+    ) -> Result<StorePermit, TenantWaitError> {
+        if let Some(mut permit) = legacy {
             let delay = self.store.consume(0, bytes);
-            let permit = StorePermit {
-                controller: self.clone(),
-                bytes,
-                owner: Some(Owner::FastLegacy),
-                submitted: false,
-                waited: !delay.is_zero(),
-                metrics: None,
-            };
+            permit.bytes = bytes;
+            permit.waited = !delay.is_zero();
             let ready = (Instant::now() + delay).max(region_ready);
             check_legacy_ready_time(ready, deadline)?;
             wait_until(ready, deadline).await?;
             return Ok(permit);
         }
-        let keyspace = keyspace();
         let metrics = self.metrics.lock().acquire(keyspace, Instant::now());
         let mut observation = AcquireObservation {
             metrics: &metrics,

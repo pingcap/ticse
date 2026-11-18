@@ -868,16 +868,14 @@ fn test_stable_legacy_finishes_while_both_controller_mutexes_are_held() {
         let metrics = controller.metrics.lock();
         let worker = &controller;
         scope.spawn(move || {
-            let mut permit = futures::executor::block_on(worker.acquire_with_cleanup(
-                || panic!("stable Legacy requested keyspace attribution"),
-                32,
-                Instant::now(),
-                deadline(),
-                false,
-            ))
+            let mut flow = helper(worker, 0, None);
+            futures::executor::block_on(flow.acquire_measured(deadline(), |attribute| {
+                assert!(!attribute);
+                (32, 23)
+            }))
             .unwrap();
-            permit.mark_submitted();
-            permit.finish(WriteOutcome::Succeeded);
+            flow.mark_submitted();
+            flow.finish(WriteOutcome::Succeeded);
             let _ = done.send(());
         });
         let finished = result.recv_timeout(Duration::from_secs(3));
@@ -886,6 +884,38 @@ fn test_stable_legacy_finishes_while_both_controller_mutexes_are_held() {
     });
     assert!(controller.metrics.lock().tenants.is_empty());
     assert_eq!(controller.legacy_active(), 0);
+}
+
+#[tokio::test]
+async fn test_online_enforcement_during_size_only_pass_drains_the_legacy_charge() {
+    let controller = new_controller("legacy", 0);
+    let mut flow = helper(&controller, 0, None);
+    flow.acquire_measured(deadline(), |attribute| {
+        assert!(!attribute);
+        controller.set_mode("enforce").unwrap();
+        controller.tick();
+        assert!(!controller.state.lock().managed);
+        (64, 0)
+    })
+    .await
+    .unwrap();
+    assert_eq!(controller.store.total_bytes_consumed(0), 64);
+    assert!(controller.metrics.lock().tenants.is_empty());
+    flow.finish(WriteOutcome::Failed);
+    controller.tick();
+    assert!(controller.state.lock().managed);
+    assert_eq!(controller.store.total_bytes_consumed(0), 0);
+
+    let mut managed = helper(&controller, 0, None);
+    managed
+        .acquire_measured(deadline(), |attribute| {
+            assert!(attribute);
+            (64, 791_101)
+        })
+        .await
+        .unwrap();
+    assert!(controller.metrics.lock().tenants.contains_key(&791_101));
+    managed.finish(WriteOutcome::Succeeded);
 }
 
 #[test]

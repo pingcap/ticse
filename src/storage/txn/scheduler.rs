@@ -137,19 +137,35 @@ fn per_keyspace_pending_write_threshold(global_threshold: usize) -> usize {
     std::cmp::max(1, threshold)
 }
 
-fn prepared_write_keyspace(write: &WriteData) -> Option<u32> {
+/// Attribute a spanning Region's point writes during the byte-counting pass.
+/// The Region remains the fallback for files, mixed keys and non-V2 keys.
+fn prepared_write_charge(
+    write: &WriteData,
+    snapshot_keyspace: Option<(u32, Option<u32>)>,
+    context_keyspace: u32,
+) -> (usize, u32) {
+    let region = match snapshot_keyspace {
+        None => return (write.size(), context_keyspace),
+        Some((_, Some(single))) => return (write.size(), single),
+        Some((region, None)) => region,
+    };
     if write.txn_file.is_some() {
-        return None;
+        return (write.size(), region);
     }
-    // The memcomparable encoding preserves the four-byte API V2 prefix.
-    let mut keyspaces = write
-        .modifies
-        .iter()
-        .map(|modify| ApiV2::get_u32_keyspace_id_by_key(modify.key().as_encoded()));
-    let keyspace = keyspaces.next().flatten()?;
-    keyspaces
-        .all(|candidate| candidate == Some(keyspace))
-        .then_some(keyspace)
+    let Some(first) = write.modifies.first() else {
+        return (0, region);
+    };
+    // Memcomparable encoding preserves the four-byte transaction prefix.
+    let key = first.key().as_encoded();
+    let Some(keyspace) = ApiV2::get_u32_keyspace_id_by_key(key) else {
+        return (write.size(), region);
+    };
+    let prefix = &key[..api_version::api_v2::KEYSPACE_PREFIX_LEN];
+    let mut common = true;
+    let bytes = write.size_with(|modify| {
+        common = common && modify.key().as_encoded().starts_with(prefix);
+    });
+    (bytes, if common { keyspace } else { region })
 }
 
 const IN_MEMORY_PESSIMISTIC_LOCK: Feature = Feature::require(6, 0, 0);
@@ -2150,7 +2166,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let mut is_async_apply_prewrite = false;
-        let write_size = to_be_write.size();
         if ctx.get_disk_full_opt() == DiskFullOpt::AllowedOnAlmostFull {
             to_be_write.disk_full_opt = DiskFullOpt::AllowedOnAlmostFull
         }
@@ -2168,15 +2183,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             _ => (),
         }
 
-        let keyspace_id = |fallback| match snap_keyspace {
-            Some((region_keyspace, single_keyspace)) => single_keyspace
-                .or_else(|| prepared_write_keyspace(&to_be_write))
-                .unwrap_or(region_keyspace),
-            None => fallback,
-        };
-        let mut flow_control = FlowControlHelper::new(
+        let mut flow_control = FlowControlHelper::for_region(
             region_id,
-            write_size,
             self.inner.flow_controller.clone(),
             region_limiter,
         )
@@ -2187,7 +2195,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
         let throttle_started = Instant::now();
         let acquired = flow_control
-            .acquire_for_keyspace(deadline.inner(), keyspace_id)
+            .acquire_measured(deadline.inner(), |attribute| {
+                if attribute {
+                    prepared_write_charge(&to_be_write, snap_keyspace, ctx.get_keyspace_id())
+                } else {
+                    (to_be_write.size(), ctx.get_keyspace_id())
+                }
+            })
             .await;
         let waited = match &acquired {
             Ok(waited) => *waited,
@@ -3263,14 +3277,55 @@ mod tests {
     }
 
     #[test]
-    fn test_prepared_write_keyspace_requires_a_common_key_prefix() {
-        let modify = |keyspace| Modify::DeleteLock(keyspace_key(keyspace, 8, b'a'));
-        let mut write = WriteData::from_modifies(vec![modify(23), modify(23)]);
-        assert_eq!(prepared_write_keyspace(&write), Some(23));
-        write.modifies.push(modify(24));
-        assert_eq!(prepared_write_keyspace(&write), None);
-        let legacy = WriteData::from_modifies(vec![Modify::DeleteLock(Key::from_raw(b"t1"))]);
-        assert_eq!(prepared_write_keyspace(&legacy), None);
+    fn test_prepared_write_charge_uses_common_txn_prefix_and_counts_the_entire_batch() {
+        let spanning = Some((7, None));
+        let point = |id| Modify::DeleteLock(keyspace_key(id, 8, b'a'));
+        let legacy = || Modify::DeleteLock(Key::from_raw(b"legacy"));
+        for (modifies, expected_keyspace) in [
+            (vec![point(23), point(23)], 23),
+            (vec![point(0), point(0)], 0),
+            (vec![point(23), point(24), point(23)], 7),
+            (vec![point(23), legacy(), point(23)], 7),
+            (vec![legacy(), point(23)], 7),
+            (vec![], 7),
+        ] {
+            let bytes = modifies.iter().map(Modify::size).sum();
+            let write = WriteData::from_modifies(modifies);
+            assert_eq!(
+                prepared_write_charge(&write, spanning, 99),
+                (bytes, expected_keyspace)
+            );
+            assert_eq!(
+                prepared_write_charge(&write, Some((7, Some(11))), 99),
+                (bytes, 11)
+            );
+            assert_eq!(prepared_write_charge(&write, None, 99), (bytes, 99));
+        }
+    }
+
+    #[test]
+    fn test_prepared_write_charge_preserves_file_discount_and_region_fallback() {
+        for modifies in [
+            vec![],
+            vec![Modify::PutLock(keyspace_key(23, 8, b'a'), vec![1; 32])],
+        ] {
+            let bytes = modifies.iter().map(Modify::size).sum::<usize>() + 50;
+            let mut write = WriteData::from_modifies(modifies);
+            write.txn_file = Some(tikv_kv::TxnFileWriteData {
+                txn_file_ref: Default::default(),
+                write_bytes: 101,
+            });
+            assert_eq!(write.size(), bytes);
+            assert_eq!(
+                prepared_write_charge(&write, Some((7, None)), 99),
+                (bytes, 7)
+            );
+            assert_eq!(
+                prepared_write_charge(&write, Some((7, Some(11))), 99),
+                (bytes, 11)
+            );
+            assert_eq!(prepared_write_charge(&write, None, 99), (bytes, 99));
+        }
     }
 
     #[test]
