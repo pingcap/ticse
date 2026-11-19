@@ -23,7 +23,7 @@ use kvenginepb::ChangeSet;
 use kvproto::{coprocessor::DelegateResponse, errorpb, kvrpcpb::Op};
 use protobuf::Message;
 use test_cloud_server::{
-    ServerCluster, alloc_node_id, client::TxnMutations, must_wait, put_mut, util::Mutation,
+    ServerCluster, alloc_node_id, client::TxnMutations, must_wait, util::Mutation,
 };
 use tikv_util::{
     config::ReadableDuration,
@@ -116,9 +116,16 @@ fn test_snapshot_read_index_error_uses_http_error() {
     });
     // A committed write ensures the leader has applied its current term.
     let mut client = cluster.new_client();
-    let key = "xkey00000001";
-    client.kv_mutate(vec![put_mut(key, "value")]).unwrap();
-    let shard_id = client.get_region_id(key.as_bytes());
+    let key = b"xkey00000001";
+    client
+        .kv_mutate(vec![Mutation {
+            op: Op::Put,
+            key: key.as_slice().into(),
+            value: b"value".as_slice().into(),
+            ..Default::default()
+        }])
+        .unwrap();
+    let shard_id = client.get_region_id(key);
     let shard = cluster.get_kvengine(node_id).get_shard(shard_id).unwrap();
     let addr = cluster.status_addr(node_id);
     let query = format!("shard_ver={}", shard.ver);
@@ -144,7 +151,8 @@ fn test_snapshot_read_index_error_uses_http_error() {
                 CONTENT_TYPE_PROTOBUF
             );
             let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-            let error = errorpb::Error::parse_from_bytes(&body).unwrap();
+            let mut error = errorpb::Error::default();
+            error.merge_from_bytes(&body).unwrap();
             assert!(
                 error
                     .get_message()
