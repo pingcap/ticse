@@ -22,8 +22,9 @@ use raftstore::store::local_metrics::TimeTracker;
 use rfengine::{WriteBatch, raft_state_key};
 
 use crate::store::{
-    PersistReady, ProposalContext, RaftState, recovery_dependency::DependencyRelease,
-    rlog::CustomRaftLogType,
+    PersistReady, ProposalContext, RaftState,
+    recovery_dependency::DependencyRelease,
+    rlog::{CustomRaftLog, CustomRaftLogType},
 };
 
 /// One primary diagnostic reason per ordering barrier. Specific operations
@@ -110,17 +111,17 @@ fn unpermitted_operation(entry: &Entry) -> &'static str {
     if !req.has_custom_request() {
         return "ordinary_request";
     }
-    match req.get_custom_request().get_data().first().copied() {
+    let data = req.get_custom_request().get_data();
+    match data.first().copied() {
         Some(ty) if ty == CustomRaftLogType::SwitchMemTable as u8 => {
             // Match the same wire envelope as the separately tested switch control.
-            let data = req.get_custom_request().get_data();
             if matches!(data, [_, 0, _, _, _, _, _, _, _, _]) && is_plain_switch_request(&req) {
                 "plain_memtable_switch"
             } else {
                 "other_memtable_switch"
             }
         }
-        Some(ty) if ty == CustomRaftLogType::EngineMeta as u8 => "engine_meta",
+        Some(ty) if ty == CustomRaftLogType::EngineMeta as u8 => engine_meta_operation(data),
         Some(ty) if ty == CustomRaftLogType::TxnFileRef as u8 => "txn_file",
         Some(ty) if ty == CustomRaftLogType::TriggerTrimOverBound as u8 => "trim_over_bound",
         Some(ty) if ty == CustomRaftLogType::Prewrite as u8 => "prewrite",
@@ -131,6 +132,37 @@ fn unpermitted_operation(entry: &Entry) -> &'static str {
         Some(ty) if ty == CustomRaftLogType::PessimisticLock as u8 => "pessimistic_lock",
         Some(ty) if ty == CustomRaftLogType::PessimisticRollback as u8 => "pessimistic_rollback",
         _ => "other_custom",
+    }
+}
+
+fn engine_meta_operation(data: &[u8]) -> &'static str {
+    let [_, 0, ..] = data else {
+        return "engine_meta_unknown";
+    };
+    let Ok(change) = CustomRaftLog::new_from_data(data).get_change_set() else {
+        return "engine_meta_unknown";
+    };
+    // Keep recovery-affecting changes identifiable even when they also carry
+    // ordinary file changes.
+    if change.has_initial_flush() || change.has_snapshot() || change.has_restore_shard() {
+        "engine_meta_recovery"
+    } else if change.has_split() || change.has_ingest_files() || change.get_shard_delete() {
+        "engine_meta_lifecycle"
+    } else if !change.get_property_key().is_empty() {
+        "engine_meta_property"
+    } else if change.has_compaction()
+        || change.has_major_compaction()
+        || change.has_columnar_compaction()
+    {
+        if change.has_flush() {
+            "engine_meta_mixed"
+        } else {
+            "engine_meta_compaction"
+        }
+    } else if change.has_flush() {
+        "engine_meta_flush"
+    } else {
+        "engine_meta_other"
     }
 }
 
@@ -366,6 +398,28 @@ mod tests {
         assert_eq!(batch.barrier.unwrap().operation(), "mixed");
         batch.require_barrier(BarrierReason::Snapshot);
         assert_eq!(batch.barrier, Some(BarrierReason::Snapshot));
+    }
+
+    #[test]
+    fn test_unpermitted_engine_meta_distinguishes_flush_and_compaction() {
+        let mut change = kvenginepb::ChangeSet::new();
+        let classify = |change: &kvenginepb::ChangeSet| {
+            let mut data = vec![CustomRaftLogType::EngineMeta as u8, 0];
+            data.extend(change.write_to_bytes().unwrap());
+            engine_meta_operation(&data)
+        };
+        change.mut_flush();
+        assert_eq!(classify(&change), "engine_meta_flush");
+        change.mut_compaction();
+        assert_eq!(classify(&change), "engine_meta_mixed");
+        change.clear_flush();
+        assert_eq!(classify(&change), "engine_meta_compaction");
+        change.mut_initial_flush();
+        assert_eq!(classify(&change), "engine_meta_recovery");
+        assert_eq!(
+            engine_meta_operation(&[CustomRaftLogType::EngineMeta as u8]),
+            "engine_meta_unknown"
+        );
     }
 
     #[test]
