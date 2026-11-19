@@ -32,7 +32,7 @@ use tikv::{
             set_pool_task_metrics_sync_observer, set_spawn_task_id_mock,
         },
     },
-    rpc_worker_pool::{RpcTaskType, RpcWorkerPoolHandle},
+    rpc_worker::{RpcTaskType, RpcWorkerPoolHandle},
     storage::{TestEngineBuilder, kv::FlowStatsReporter},
 };
 use tikv_util::yatp_pool::RpcTaskMetricType;
@@ -774,7 +774,7 @@ fn test_read_pool_task_details_match_their_requests() {
     );
 }
 
-const RPC_POLL_CPU_METRIC: &str = "tikv_yatp_pool_keyspace_rpc_poll_cpu_duration_seconds";
+const RPC_WORKER_POLL_CPU_METRIC: &str = "tikv_rpc_worker_poll_cpu_duration_seconds";
 const SECONDS_PER_HOUR: u64 = 60 * 60;
 
 #[derive(Clone)]
@@ -788,7 +788,7 @@ impl FlowStatsReporter for RpcMetricReporter {
 fn rpc_poll_sample_count(keyspace_label: &str, task_type: RpcTaskMetricType) -> u64 {
     prometheus::gather()
         .into_iter()
-        .find(|family| family.get_name() == RPC_POLL_CPU_METRIC)
+        .find(|family| family.get_name() == RPC_WORKER_POLL_CPU_METRIC)
         .and_then(|family| {
             family.get_metric().iter().find_map(|metric| {
                 let labels = metric.get_label();
@@ -832,7 +832,7 @@ fn test_inactive_rpc_stream_metrics_are_removed_from_prometheus() {
     let engine = TestEngineBuilder::new().build().unwrap();
     let pool = build_yatp_read_pool(&config, RpcMetricReporter, engine, None);
     let read_pool = pool.handle();
-    let rpc_pool = RpcWorkerPoolHandle::new(read_pool.clone());
+    let rpc_pool = RpcWorkerPoolHandle::new(read_pool.clone(), &Default::default());
 
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = oneshot::channel();
@@ -843,6 +843,7 @@ fn test_inactive_rpc_stream_metrics_are_removed_from_prometheus() {
             RPC_KEYSPACE_ID,
             RpcTaskType::StreamRecv,
             CommandPri::Normal,
+            None,
             async move {
                 started_tx.send(()).unwrap();
                 release_rx.await.unwrap();
