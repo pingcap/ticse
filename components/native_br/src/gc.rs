@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Immutable backup references used by the standalone DFS garbage collector.
+//! Immutable backup references used by DFS GC.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -66,9 +66,12 @@ pub struct RetainedRootCollector {
 
 impl RetainedRootCollector {
     /// Returns a complete set of retained SST object locations, or an error
-    /// that must prevent deletion for this namespace. Legacy lightweight
-    /// manifests currently prevent collection because their roots require
-    /// WAL replay.
+    /// that must prevent deletion for this namespace.
+    ///
+    /// Lightweight backups (`backup/*.meta`) are not roots: their SST
+    /// references require WAL replay, which this collector does not perform.
+    /// DFS GC runs alongside them and may move an SST that only an old
+    /// restore point still needs.
     pub async fn collect(
         &mut self,
         dfs: &dyn Dfs,
@@ -80,11 +83,6 @@ impl RetainedRootCollector {
             return Err(invalid(
                 "backup root collection needs a bucket and cluster ID",
             ));
-        }
-        if let Some(key) = find_lightweight_backup(dfs).await? {
-            return Err(invalid(format!(
-                "retained lightweight backup {key} requires WAL-based root collection"
-            )));
         }
         // TODO: After raft-group backup lands, also retain every
         // `raft_group_backup/*.meta` manifest through
@@ -158,26 +156,6 @@ fn check_page_progress(previous: &str, has_more: bool, next: Option<&str>) -> Re
         return Err(invalid("incomplete or non-advancing backup listing"));
     }
     Ok(())
-}
-
-/// Returns the key of a retained lightweight backup manifest, if any. Such a
-/// manifest blocks DFS GC: its SST roots require WAL replay.
-pub async fn find_lightweight_backup(dfs: &dyn Dfs) -> Result<Option<String>> {
-    let mut start_after = String::new();
-    loop {
-        let (objects, has_more, next) = dfs
-            .list(&start_after, Some("backup/"), Some(LIST_PAGE_SIZE))
-            .await?;
-        if let Some(object) = objects
-            .into_iter()
-            .find(|object| object.key.ends_with(".meta"))
-        {
-            return Ok(Some(object.key));
-        }
-        check_page_progress(&start_after, has_more, next.as_deref())?;
-        let Some(next) = next else { return Ok(None) };
-        start_after = next;
-    }
 }
 
 fn known_fields(message: &impl Message) -> Result<()> {
