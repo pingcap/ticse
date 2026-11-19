@@ -139,15 +139,16 @@ fn per_keyspace_pending_write_threshold(global_threshold: usize) -> usize {
     std::cmp::max(1, threshold)
 }
 
-/// Attribute a spanning Region's point writes during the byte-counting pass.
-/// The Region remains the fallback for files, mixed keys and non-V2 keys.
+/// Charges request-scoped V2 writes to their context. In a spanning Region,
+/// other point writes use the common prepared prefix when one exists.
 fn prepared_write_charge(
     write: &WriteData,
     snapshot_keyspace: Option<(u32, Option<u32>)>,
-    context_keyspace: u32,
+    ctx: &Context,
+    tag: CommandKind,
 ) -> (usize, u32) {
     let region = match snapshot_keyspace {
-        None => return (write.size(), context_keyspace),
+        None => return (write.size(), ctx.get_keyspace_id()),
         Some((_, Some(single))) => return (write.size(), single),
         Some((region, None)) => region,
     };
@@ -157,6 +158,25 @@ fn prepared_write_charge(
     let Some(first) = write.modifies.first() else {
         return (0, region);
     };
+    // These commands write the keys supplied by one client request. A
+    // PessimisticRollback may also be built from a Region scan (including its
+    // final batch), and a resumed lock command can combine multiple waiters.
+    if ctx.get_api_version() == kvrpcpb::ApiVersion::V2
+        && matches!(
+            tag,
+            CommandKind::prewrite
+                | CommandKind::acquire_pessimistic_lock
+                | CommandKind::commit
+                | CommandKind::cleanup
+                | CommandKind::rollback
+                | CommandKind::txn_heart_beat
+                | CommandKind::check_txn_status
+                | CommandKind::check_secondary_locks
+                | CommandKind::resolve_lock_lite
+        )
+    {
+        return (write.size(), ctx.get_keyspace_id());
+    }
     // Memcomparable encoding preserves the four-byte transaction prefix.
     let key = first.key().as_encoded();
     let Some(keyspace) = ApiV2::get_u32_keyspace_id_by_key(key) else {
@@ -2226,7 +2246,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let acquired = flow_control
             .acquire_measured(deadline.inner(), |attribute| {
                 if attribute {
-                    prepared_write_charge(&to_be_write, snap_keyspace, ctx.get_keyspace_id())
+                    prepared_write_charge(&to_be_write, snap_keyspace, &ctx, tag)
                 } else {
                     (to_be_write.size(), ctx.get_keyspace_id())
                 }
@@ -3306,6 +3326,8 @@ mod tests {
 
     #[test]
     fn test_prepared_write_charge_uses_common_txn_prefix_and_counts_the_entire_batch() {
+        let mut ctx = context_with_keyspace_id(99);
+        ctx.set_api_version(kvrpcpb::ApiVersion::V2);
         let spanning = Some((7, None));
         let point = |id| Modify::DeleteLock(keyspace_key(id, 8, b'a'));
         let legacy = || Modify::DeleteLock(Key::from_raw(b"legacy"));
@@ -3320,19 +3342,24 @@ mod tests {
             let bytes = modifies.iter().map(Modify::size).sum();
             let write = WriteData::from_modifies(modifies);
             assert_eq!(
-                prepared_write_charge(&write, spanning, 99),
+                prepared_write_charge(&write, spanning, &ctx, CommandKind::resolve_lock),
                 (bytes, expected_keyspace)
             );
             assert_eq!(
-                prepared_write_charge(&write, Some((7, Some(11))), 99),
+                prepared_write_charge(&write, Some((7, Some(11))), &ctx, CommandKind::resolve_lock),
                 (bytes, 11)
             );
-            assert_eq!(prepared_write_charge(&write, None, 99), (bytes, 99));
+            assert_eq!(
+                prepared_write_charge(&write, None, &ctx, CommandKind::resolve_lock),
+                (bytes, 99)
+            );
         }
     }
 
     #[test]
     fn test_prepared_write_charge_preserves_file_discount_and_region_fallback() {
+        let mut ctx = context_with_keyspace_id(99);
+        ctx.set_api_version(kvrpcpb::ApiVersion::V2);
         for modifies in [
             vec![],
             vec![Modify::PutLock(keyspace_key(23, 8, b'a'), vec![1; 32])],
@@ -3345,14 +3372,70 @@ mod tests {
             });
             assert_eq!(write.size(), bytes);
             assert_eq!(
-                prepared_write_charge(&write, Some((7, None)), 99),
+                prepared_write_charge(&write, Some((7, None)), &ctx, CommandKind::prewrite),
                 (bytes, 7)
             );
             assert_eq!(
-                prepared_write_charge(&write, Some((7, Some(11))), 99),
+                prepared_write_charge(&write, Some((7, Some(11))), &ctx, CommandKind::prewrite),
                 (bytes, 11)
             );
-            assert_eq!(prepared_write_charge(&write, None, 99), (bytes, 99));
+            assert_eq!(
+                prepared_write_charge(&write, None, &ctx, CommandKind::prewrite),
+                (bytes, 99)
+            );
+        }
+    }
+
+    #[test]
+    fn test_prepared_write_charge_uses_context_only_for_request_scoped_v2_writes() {
+        // Distinct context, prefix, and Region IDs make the attribution source
+        // observable.
+        let write = WriteData::from_modifies(vec![
+            Modify::PutLock(keyspace_key(23, 8, b'a'), vec![0; 64]),
+            Modify::DeleteLock(keyspace_key(23, 8, b'b')),
+        ]);
+        let bytes = write.size();
+        for id in [0, 99] {
+            let mut ctx = context_with_keyspace_id(id);
+            ctx.set_api_version(kvrpcpb::ApiVersion::V2);
+            let spanning = Some((7, None));
+            for tag in [
+                CommandKind::prewrite,
+                CommandKind::acquire_pessimistic_lock,
+                CommandKind::commit,
+                CommandKind::cleanup,
+                CommandKind::rollback,
+                CommandKind::txn_heart_beat,
+                CommandKind::check_txn_status,
+                CommandKind::check_secondary_locks,
+                CommandKind::resolve_lock_lite,
+            ] {
+                assert_eq!(
+                    prepared_write_charge(&write, spanning, &ctx, tag),
+                    (bytes, id)
+                );
+            }
+            for tag in [
+                CommandKind::resolve_lock,
+                CommandKind::resolve_lock_background,
+                CommandKind::pessimistic_rollback,
+                CommandKind::acquire_pessimistic_lock_resumed,
+                CommandKind::txn_file,
+            ] {
+                assert_eq!(
+                    prepared_write_charge(&write, spanning, &ctx, tag),
+                    (bytes, 23)
+                );
+            }
+            assert_eq!(
+                prepared_write_charge(&write, Some((7, Some(11))), &ctx, CommandKind::prewrite),
+                (bytes, 11)
+            );
+            ctx.set_api_version(kvrpcpb::ApiVersion::V1);
+            assert_eq!(
+                prepared_write_charge(&write, spanning, &ctx, CommandKind::prewrite),
+                (bytes, 23)
+            );
         }
     }
 
