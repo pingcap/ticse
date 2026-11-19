@@ -13,9 +13,12 @@ The path is latch acquisition → snapshot/MVCC preparation → Region eligibili
 → tenant Store admission → Raft submission. Waits suspend the future and retain
 its latch and prepared data. The byte charge is the existing prepared-write size,
 including the existing transaction-file charge. A snapshot contained within one
-API V2 keyspace supplies its keyspace. In a spanning Region, a prepared key-based
-write with one consistent API V2 prefix uses that keyspace. Ambiguous/file-backed
-writes retain Region attribution.
+API V2 keyspace supplies its keyspace. In a spanning Region, ordinary API V2 point
+writes such as Prewrite and Commit use the request context's keyspace. For
+Region-level lock resolution, pessimistic rollbacks, and resumed lock batches,
+the common prepared-key prefix determines attribution. These commands fall back
+to the Region keyspace if the prefix is mixed or unrecognized. File-backed
+writes also use the Region keyspace.
 
 Legacy Store and Region delays overlap. In Enforce, the Region wait finishes
 before requesting Store credit. Region-blocked requests cannot reserve the
