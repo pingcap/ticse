@@ -885,7 +885,10 @@ that can make a TiKV instance temporarily unavailable.""",
             ),
             graph_panel(
                 title="Log Replication Rejected",
-                description="The count of Log Replication Reject caused by follower memory insufficient",
+                description=(
+                    "Rate of received Raft append responses rejecting log replication. "
+                    "Includes log index/term conflicts; does not identify the rejection cause."
+                ),
                 targets=[
                     target(
                         expr=expr_sum_rate(
@@ -7007,28 +7010,36 @@ def RaftEngine() -> RowPanel:
                 hide_count=True,
             ),
             graph_panel(
-                title="Duration of WAL Operation - " + OPTIONAL_QUANTILE_INPUT,
-                description=OPTIONAL_QUANTILE_INPUT
-                + " duration breakdown of WAL write operation",
+                title="Raft Engine Maintenance Duration - " + OPTIONAL_QUANTILE_INPUT,
+                description=(
+                    "Duration of in-memory Raft log truncation during apply and WAL "
+                    "rotation/compaction. In-memory truncation excludes WAL persistence."
+                ),
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_histogram_quantile(
-                            0.999, "raft_engine_truncate_duration_seconds"
+                            0.999,
+                            "raft_engine_truncate_duration_seconds",
+                            is_optional_quantile=True,
                         ),
-                        legend_format="truncate - " + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="in-memory truncate - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_quantile(
-                            0.999, "raft_engine_rotate_duration_seconds"
+                            0.999,
+                            "raft_engine_rotate_duration_seconds",
+                            is_optional_quantile=True,
                         ),
                         legend_format="rotate - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_quantile(
-                            0.999, "raft_engine_compact_wal_duration_seconds"
+                            0.999,
+                            "raft_engine_compact_wal_duration_seconds",
+                            is_optional_quantile=True,
                         ),
                         legend_format="compact_wal - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
