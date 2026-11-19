@@ -1679,16 +1679,17 @@ Why:
   target: a shrink is at most `cache-capacity-shrink-step` per keyspace per
   round, and growth only uses room under `max(target total, current total)`,
   so no keyspace grows past its target while another is still shrinking. The
-  live main cap is the sum of the keyspace caps. New queues start at the floor.
+  live main cap is the sum of the keyspace caps. New queues start at the lesser
+  of the floor, their last target, and room under the node target; after
+  reconciliation, a keyspace without a target admits no disk-cache segments.
   Each queue evicts only its own segments and never borrows idle capacity. A segment belongs to
   the keyspace whose `IaFile` first admits it; later hits from other keyspaces
   do not move it. Local filenames carry no keyspace, so startup only indexes
   restored segments, and `Engine::open` attributes them from shard file lists
   after `load_shards` (orphans are removed) before restore finishes.
-  Reconciliation waits for that restore and, when the watch is on, for the
-  first full keyspace list.
-- The ratio-derived main queue target is rounded down to a `1 GiB` boundary
-  before the existing segment-count floor and disk-cap ceiling are applied.
+  Reconciliation waits for that restore and the first full keyspace list.
+- With isolation off, the ratio-derived main queue target is rounded down to a
+  `1 GiB` boundary before the segment-count floor and disk-cap ceiling apply.
   Startup and online updates both reject non-finite or negative ratios. Online
   ratio updates are retained but remain inert while `dynamic-capacity` is
   disabled.

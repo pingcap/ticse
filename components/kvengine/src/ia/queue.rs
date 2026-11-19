@@ -710,6 +710,7 @@ impl S3Fifo {
                 .cap
                 .store(cap, Ordering::Relaxed);
         }
+        self.queue_state.keyspace_targets = Some(targets.clone());
         self.trim_main_queue();
         self.queue_state.main_queues.retain(|&keyspace_id, queue| {
             let keep =
@@ -966,6 +967,11 @@ pub struct QueueItem {
 
 #[cfg(any(test, feature = "testexport"))]
 impl QueueItem {
+    /// Keyspace whose queue tracks this segment.
+    pub fn keyspace_id(&self) -> u32 {
+        self.meta.keyspace_id
+    }
+
     pub(crate) fn from_small(meta: QueueItemMeta) -> Self {
         Self {
             meta,
@@ -1085,6 +1091,9 @@ struct QueueState {
     /// Capacity of a new keyspace queue. Later reconciliations grow it toward
     /// its target as room frees up.
     keyspace_queue_initial_cap: i64,
+    /// Last reconciled targets; missing keyspaces have no disk budget.
+    /// Before the first reconciliation, new queues use the startup floor.
+    keyspace_targets: Option<HashMap<u32, i64>>,
     /// Keyspace of each item in a keyspace main queue, so a lookup does not
     /// scan every queue. Items of `SHARED_MAIN_QUEUE` are not indexed.
     item_keyspace_ids: HashMap<FileSegmentIdent, u32>,
@@ -1126,6 +1135,7 @@ impl QueueState {
             main_queues: HashMap::from([(SHARED_MAIN_QUEUE, shared_main_queue)]),
             main_queue_size,
             keyspace_queue_initial_cap: avg_item_size * MAIN_QUEUE_MIN_SEGMENT_COUNT,
+            keyspace_targets: None,
             item_keyspace_ids: HashMap::new(),
             keyspaces_restored: false,
             ghost_queue: vec![None; ghost_entries],
@@ -1161,16 +1171,33 @@ impl QueueState {
     fn main_queue_usage(&self, keyspace_id: u32) -> (i64, i64) {
         match self.main_queues.get(&keyspace_id) {
             Some(queue) => (queue.total_size.load(Ordering::Relaxed), queue.capacity()),
-            None => (0, self.new_keyspace_queue_cap()),
+            None => (0, self.new_keyspace_queue_cap(keyspace_id)),
         }
     }
 
-    fn new_keyspace_queue_cap(&self) -> i64 {
-        if self.keyspaces_restored {
-            self.keyspace_queue_initial_cap
-        } else {
-            i64::MAX
+    fn new_keyspace_queue_cap(&self, keyspace_id: u32) -> i64 {
+        if !self.keyspaces_restored {
+            return i64::MAX;
         }
+        let Some(targets) = &self.keyspace_targets else {
+            return self.keyspace_queue_initial_cap;
+        };
+        let target = targets.get(&keyspace_id).copied().unwrap_or(0);
+        if target == 0 {
+            return 0;
+        }
+        let target_total = targets
+            .values()
+            .fold(0_i64, |sum, &cap| sum.saturating_add(cap));
+        let current_total = self
+            .main_queues
+            .iter()
+            .filter(|&(&id, _)| id != SHARED_MAIN_QUEUE)
+            .fold(0_i64, |sum, (_, queue)| {
+                sum.saturating_add(queue.capacity())
+            });
+        let room = target_total.saturating_sub(current_total).max(0);
+        self.keyspace_queue_initial_cap.min(target).min(room)
     }
 
     fn read(
@@ -1251,7 +1278,7 @@ impl QueueState {
 
     fn insert_main(&mut self, ident: FileSegmentIdent, keyspace_id: u32) {
         if !self.main_queues.contains_key(&keyspace_id) {
-            let cap = Arc::new(AtomicI64::new(self.new_keyspace_queue_cap()));
+            let cap = Arc::new(AtomicI64::new(self.new_keyspace_queue_cap(keyspace_id)));
             let queue = Queue::new(cap, 0, Some(self.main_queue_size.clone()));
             self.main_queues.insert(keyspace_id, queue);
         }
@@ -1889,6 +1916,43 @@ mod tests {
         assert!(ctx.get_segment_data(keyspace_ident(1, 0)).is_none());
         assert_eq!(fifo.queue_state.main_queue_total_size(), 0);
         assert_eq!(shared_cap(&fifo), 0);
+    }
+
+    #[test]
+    fn test_keyspace_zero_target_blocks_readmission() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 0));
+        fifo.set_keyspace_targets(&HashMap::from([(1, 0), (2, 2)]), i64::MAX);
+        assert!(!fifo.queue_state.main_queues.contains_key(&1));
+
+        for keyspace_id in [1, 2, 3] {
+            let ident = keyspace_ident(keyspace_id, 1);
+            admit_keyspace_segment(&mut fifo, &ctx, keyspace_id, ident);
+            assert_eq!(fifo.get_item(ident).is_some(), keyspace_id == 2);
+            assert_eq!(ctx.get_segment_data(ident).is_some(), keyspace_id == 2);
+        }
+        assert_eq!(fifo.queue_state.main_queue_usage(1), (0, 0));
+        assert_eq!(fifo.queue_state.main_queue_usage(2), (1, 2));
+        assert_eq!(fifo.queue_state.main_queue_usage(3), (0, 0));
+    }
+
+    #[test]
+    fn test_keyspace_new_queue_stays_within_node_target() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 0));
+        fifo.set_keyspace_targets(&HashMap::from([(1, 4)]), i64::MAX);
+        fifo.set_keyspace_targets(&HashMap::from([(1, 0), (2, 4)]), 1);
+        for start_off in 0..4 {
+            admit_keyspace_segment(&mut fifo, &ctx, 2, keyspace_ident(2, start_off));
+        }
+        assert!(fifo.queue_state.main_queue_total_size() <= 4);
+        assert_eq!(fifo.queue_state.main_queue_usage(2), (1, 1));
     }
 
     #[test]

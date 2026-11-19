@@ -1498,7 +1498,7 @@ impl IaManagerCore {
             .iter()
             .map(|(&keyspace_id, &size)| {
                 let ratio = ratio_of(keyspace_id).unwrap_or(global_ratio);
-                let cap = Self::desired_main_queue_cap(size, ratio).max(floor);
+                let cap = Self::desired_cache_bytes(size, ratio).max(floor);
                 (keyspace_id, cap)
             })
             .collect()
@@ -1594,11 +1594,15 @@ impl IaManagerCore {
 
     #[inline]
     fn desired_main_queue_cap(total_data_size: u64, ratio: f64) -> i64 {
+        Self::desired_cache_bytes(total_data_size, ratio) / CACHE_CAPACITY_GRANULARITY
+            * CACHE_CAPACITY_GRANULARITY
+    }
+
+    fn desired_cache_bytes(total_data_size: u64, ratio: f64) -> i64 {
         let ratio_units = (ratio * CACHE_CAPACITY_RATIO_SCALE as f64).floor() as u128;
-        let desired_gib = u128::from(total_data_size).saturating_mul(ratio_units)
-            / (GIB as u128 * CACHE_CAPACITY_RATIO_SCALE);
-        let desired_gib = desired_gib.min(i64::MAX as u128 / CACHE_CAPACITY_GRANULARITY as u128);
-        (desired_gib * CACHE_CAPACITY_GRANULARITY as u128) as i64
+        let bytes =
+            u128::from(total_data_size).saturating_mul(ratio_units) / CACHE_CAPACITY_RATIO_SCALE;
+        bytes.min(i64::MAX as u128) as i64
     }
 
     fn cache_cap_to_i64(name: &str, cap: u64) -> Result<i64> {
@@ -5343,9 +5347,18 @@ pub mod tests {
     }
 
     #[test]
+    fn test_keyspace_caps_preserve_sub_gib_ratio() {
+        let sizes = HashMap::from([(1, 4 * GIB), (2, GIB / 2), (3, 1)]);
+        let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, |_| Some(0.2), 0.1, 256);
+        assert_eq!(wanted[&1], (4 * GIB / 5) as i64);
+        assert_eq!(wanted[&2], (GIB / 10) as i64);
+        assert_eq!(wanted[&3], 256);
+    }
+
+    #[test]
     fn test_keyspace_caps_split_node_total_by_wanted_capacity() {
         let gib = GIB as i64;
-        let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB), (4, GIB / 2)]);
+        let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB), (4, 1)]);
         let ratios = HashMap::from([(1, 0.5), (2, 0.2)]);
         // Keyspace 3 uses the global ratio; keyspace 4 wants less than the
         // floor and gets the floor.
