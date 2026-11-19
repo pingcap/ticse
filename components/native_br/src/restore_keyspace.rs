@@ -160,13 +160,13 @@ impl kvengine::RecoverHandler for SnapshotNoopRecovery {
 }
 
 fn build_packed_restore_table_filter(shards_need_truncate: HashSet<u64>) -> LoadTableFilterFn {
-    Arc::new(move |shard_id, _, _: &_| shards_need_truncate.contains(&shard_id))
+    Arc::new(move |shard_id, _: &_| shards_need_truncate.contains(&shard_id))
 }
 
 fn build_lock_resolving_restore_table_filter(
     shards_need_truncate: HashSet<u64>,
 ) -> LoadTableFilterFn {
-    Arc::new(move |shard_id, _, table: &kvengine::FileMeta| {
+    Arc::new(move |shard_id, table: &kvengine::FileMeta| {
         shards_need_truncate.contains(&shard_id) || table.has_locks()
     })
 }
@@ -7585,14 +7585,14 @@ mod tests {
         lock_table.set_level(1);
         let lock_cf_file = kvengine::FileMeta::from_table(&lock_table);
 
-        assert!(packed_filter(1, 42, &regular_file));
-        assert!(online_filter(1, 42, &regular_file));
-        assert!(!packed_filter(2, 42, &lock_file));
-        assert!(online_filter(2, 42, &lock_file));
-        assert!(!packed_filter(2, 42, &lock_cf_file));
-        assert!(online_filter(2, 42, &lock_cf_file));
-        assert!(!packed_filter(2, 42, &regular_file));
-        assert!(!online_filter(2, 42, &regular_file));
+        assert!(packed_filter(1, &regular_file));
+        assert!(online_filter(1, &regular_file));
+        assert!(!packed_filter(2, &lock_file));
+        assert!(online_filter(2, &lock_file));
+        assert!(!packed_filter(2, &lock_cf_file));
+        assert!(online_filter(2, &lock_cf_file));
+        assert!(!packed_filter(2, &regular_file));
+        assert!(!online_filter(2, &regular_file));
     }
 
     #[test]

@@ -1255,12 +1255,8 @@ Recover handler overview.
   from `ShardMeta`, preprocesses through the Region's target, then loads the
   retained SST snapshot and passes entries above its data sequence to the
   normal applier.
-  Offline snapshots eagerly load L0s containing LOCK_CF and defer other L0s.
-  This preserves pre-tail locks without materializing split WRITE-only flush
-  outputs. Replay uses loaded L0 metadata or reads local or remote footers
-  before preparation. Remote probes use the existing per-request DFS concurrency
-  limit. Flush timestamps exclude LOCK_CF, so timestamp bounds alone cannot
-  replace CF classification.
+  Replay uses the restore table filter to load all L0s and LOCK_CF tables so
+  the tail can consume pre-existing locks and their tombstones.
   Archive classification shares the peer request-decoding gate and includes
   ConfChanges for sanitizing. Keep these decisions coupled when adding commands;
   ordinary payloads, including encrypted writes, remain opaque.

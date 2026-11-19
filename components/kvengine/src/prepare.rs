@@ -381,7 +381,7 @@ impl EngineCore {
                 "ids" => ?ids.keys(),
             );
             cs.unloaded_tables = ids
-                .extract_if(|id, tb| !table_filter(cs.shard_id, *id, tb)) // !table_filter: table will not load
+                .extract_if(|_, tb| !table_filter(cs.shard_id, tb)) // !table_filter: table will not load
                 .collect();
         }
 
@@ -1697,62 +1697,6 @@ mod tests {
     };
 
     #[test]
-    fn test_prepare_filter_selects_file_id_and_preserves_lazy_loading() {
-        use crate::table::{ChecksumType, InnerKey, Value, sstable::L0Builder};
-
-        let mut builder = L0Builder::new(41, 64, 7.into(), ChecksumType::Crc32c, None);
-        builder
-            .add(
-                WRITE_CF,
-                InnerKey::from_inner_buf(b"key"),
-                &Value::new_with_version(b"value", 1),
-                None,
-            )
-            .unwrap();
-        let (first, bytes) = builder.finish().unwrap();
-        let mut second = first.clone();
-        second.id = 42;
-        let mut snapshot = crate::test_engine::new_initial_cs(false);
-        snapshot.mut_snapshot().l0_creates = vec![first, second].into();
-        let shard_id = snapshot.shard_id;
-        let fs = Arc::new(MockDfs::with_data(bytes.to_vec()));
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = KvEngineConfig::default();
-        let mut opts = Options::default();
-        opts.for_restore = true;
-        opts.local_dirs = vec![dir.path().to_path_buf()];
-        let opts = Arc::new(opts);
-        let core = EngineCore::new_for_test(fs.clone(), DfsLoadLimiter::new(&cfg, &opts), opts);
-        let prepared = core
-            .prepare_change_set(
-                snapshot,
-                PrepareOpts {
-                    table_filter: Some(Arc::new(move |actual_shard, file_id, _| {
-                        assert_eq!(actual_shard, shard_id);
-                        file_id == 42
-                    })),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(prepared.l0_tables.len(), 1);
-        assert!(prepared.l0_tables.contains_key(&42));
-        assert_eq!(prepared.unloaded_tables.len(), 1);
-        assert!(prepared.unloaded_tables.contains_key(&41));
-        assert_eq!(*fs.read_ranges.lock().unwrap(), [(0, None)]);
-
-        // The generic filter retains descriptors for later materialization.
-        let ver = prepared.shard_ver;
-        core.ingest(prepared, false).unwrap();
-        core.load_unloaded_tables(shard_id, ver, false, IoType::Other)
-            .unwrap();
-        let data = core.get_shard(shard_id).unwrap().get_data();
-        assert!(data.unloaded_tbls.is_empty());
-        assert_eq!(data.l0_tbls.len(), 2);
-        assert_eq!(*fs.read_ranges.lock().unwrap(), [(0, None), (0, None)]);
-    }
-
-    #[test]
     fn test_prepare_opts_default_to_other_io() {
         assert_eq!(PrepareOpts::default().io_type, IoType::Other);
     }
@@ -2056,7 +2000,6 @@ mod tests {
     struct MockDfs {
         file_data: Bytes,
         fail_read: bool,
-        read_ranges: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
     }
 
     impl MockDfs {
@@ -2065,7 +2008,6 @@ mod tests {
             Self {
                 file_data: Bytes::from(vec![0u8; file_size]),
                 fail_read: false,
-                read_ranges: Default::default(),
             }
         }
 
@@ -2073,7 +2015,6 @@ mod tests {
             Self {
                 file_data: file_data.into(),
                 fail_read: false,
-                read_ranges: Default::default(),
             }
         }
 
@@ -2081,7 +2022,6 @@ mod tests {
             Self {
                 file_data: Bytes::new(),
                 fail_read: true,
-                read_ranges: Default::default(),
             }
         }
     }
@@ -2096,11 +2036,7 @@ mod tests {
             Ok(self.file_data.len() as u64)
         }
 
-        async fn read_file(&self, _file_id: u64, opts: dfs::Options) -> dfs::Result<Bytes> {
-            self.read_ranges
-                .lock()
-                .unwrap()
-                .push((opts.start_off, opts.end_off));
+        async fn read_file(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<Bytes> {
             if self.fail_read {
                 return Err(dfs::Error::Other("injected read error".to_owned()));
             }

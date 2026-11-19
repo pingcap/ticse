@@ -3188,12 +3188,6 @@ impl Shard {
         priority.is_some()
     }
 
-    /// Returns handles to the loaded L0 tables from one coherent shard state.
-    /// Cloning the handles performs no I/O.
-    pub fn loaded_l0_tables(&self) -> Vec<L0Table> {
-        self.get_data().l0_tbls.clone()
-    }
-
     pub(crate) fn get_data(&self) -> ShardData {
         self.data.read().unwrap().clone()
     }

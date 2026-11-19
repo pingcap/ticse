@@ -1,21 +1,15 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    convert::TryFrom,
-    sync::Arc,
-};
+use std::{collections::VecDeque, convert::TryFrom, sync::Arc};
 
 use bytes::Buf;
-use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::{
-    Engine, FilePrepareType, LoadTableFilterFn, PrepareOpts, ShardMeta,
+    Engine, FilePrepareType, PrepareOpts, ShardMeta,
     dfs::{FileType, Options as DfsOptions},
     table::{
         BoundedDataSet, ChecksumType, SnapVersion, add_property,
         sstable::{
-            FOOTER_SIZE, Footer, L0Table, MAGIC_NUMBER_SPLIT_L0, PROP_KEY_SNAP_VERSION,
-            parse_prop_data,
+            FOOTER_SIZE, Footer, MAGIC_NUMBER_SPLIT_L0, PROP_KEY_SNAP_VERSION, parse_prop_data,
         },
     },
     util::new_l0_create_pb,
@@ -227,7 +221,7 @@ impl Replayer {
         // Flush records can follow a source memtable switch and later writes.
         // Replay starts above the final persisted layout, not at the flush record.
         self.region.sequence.consumed_index = self.region.meta.data_sequence;
-        self.region.load_snapshot(&mut self.context.apply).await?;
+        self.region.load_snapshot(&mut self.context.apply)?;
         if self.region.sequence.is_complete() {
             self.region.finalize(&mut self.context.apply).await?;
         }
@@ -328,72 +322,6 @@ impl Replayer {
         ));
         snapshot
     }
-}
-
-// Replay owns the CF selection policy. The engine only receives the resulting
-// synchronous predicate, after every required footer read has succeeded.
-async fn lock_table_filter(
-    engine: &Engine,
-    meta: &ShardMeta,
-) -> kvengine::Result<LoadTableFilterFn> {
-    let known: HashMap<_, _> = engine
-        .get_shard(meta.id)
-        .into_iter()
-        .flat_map(|shard| shard.loaded_l0_tables())
-        .map(|table| (table.id(), table.get_cf(kvengine::LOCK_CF).is_some()))
-        .collect();
-    let files = meta
-        .all_files()
-        .iter()
-        .filter_map(|(&id, file)| {
-            (file.file_type == FileType::Sst && file.level == 0)
-                .then_some((id, file.l0_size as u64))
-        })
-        .collect::<Vec<_>>();
-    let (region_id, region_ver) = (meta.id, meta.ver);
-    let lock_files: HashSet<_> = stream::iter(files)
-        .map(|(id, size)| {
-            let known = &known;
-            async move {
-                if let Some(&has_locks) = known.get(&id) {
-                    return Ok::<_, kvengine::Error>(has_locks.then_some(id));
-                }
-                // A malformed archive size must fail before subtracting the footer.
-                let start = size
-                    .checked_sub(L0Table::cf_footer_size() as u64)
-                    .ok_or(kvengine::table::Error::InvalidFileSize)?;
-                let suffix =
-                    match engine.read_local_file(id, FileType::Sst, start, Some(size), false) {
-                        Ok(suffix) => suffix,
-                        Err(_) => {
-                            engine
-                                .fs
-                                .read_file(
-                                    id,
-                                    DfsOptions::default()
-                                        .with_type(FileType::Sst)
-                                        .with_shard(region_id, region_ver)
-                                        .with_start_off(start)
-                                        .with_end_off(size),
-                                )
-                                .await?
-                        }
-                    };
-                Ok(L0Table::has_lock_cf_from_footer(size, &suffix)?.then_some(id))
-            }
-        })
-        // Bound concurrent footer reads within each Region.
-        .buffer_unordered(engine.opts.dfs_load_concurrency_per_request.max(1))
-        .try_filter_map(|id| futures::future::ready(Ok(id)))
-        .try_collect().await?;
-    let filter: LoadTableFilterFn = Arc::new(move |_, file_id, table| {
-        if table.file_type == FileType::Sst && table.level == 0 {
-            lock_files.contains(&file_id)
-        } else {
-            table.has_locks()
-        }
-    });
-    Ok(filter)
 }
 
 // Rewrite only the metadata tail. Keeping every data/index byte and its offset
@@ -532,20 +460,15 @@ impl Applier {
         Ok(())
     }
 
-    async fn load_snapshot(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
+    fn load_snapshot(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
         let change_set = self.meta.to_change_set();
-        let table_filter: LoadTableFilterFn = if ctx.engine.opts.for_restore {
-            lock_table_filter(&ctx.engine, &self.meta).await?
-        } else {
-            Arc::new(|_, _, table| table.has_locks())
-        };
         // Snapshot preparation can synchronously fetch uncached txn chunks.
         block_in_place(|| {
             let snapshot = ctx.engine.prepare_change_set(
                 change_set,
                 PrepareOpts {
                     prepare_type: FilePrepareType::from_shard_meta(&self.meta),
-                    table_filter: Some(table_filter),
+                    table_filter: Some(Arc::new(|_, table| table.has_locks())),
                     ..Default::default()
                 },
             )?;
@@ -726,7 +649,7 @@ impl Drop for ReplayStats {
 #[cfg(test)]
 mod tests {
     use api_version::ApiV2;
-    use kvengine::{dfs::InMemFs, test_engine};
+    use kvengine::dfs::InMemFs;
     use tikv_util::codec::bytes::encode_bytes;
 
     use super::*;
@@ -832,149 +755,5 @@ mod tests {
                 replayer.finish_tail().await
             }))
             .unwrap();
-    }
-
-    fn lock_filter_snapshot(cfs: &[usize], split: bool) -> (kvenginepb::ChangeSet, bytes::Bytes) {
-        use kvengine::table::{
-            ChecksumType, InnerKey, NO_COMPRESSION, Value,
-            sstable::{Builder, L0Builder},
-        };
-        let key = InnerKey::from_inner_buf(b"key");
-        let encoded_value = Value::encode_buf(0, &[], 1, b"value");
-        let value = Value::decode(&encoded_value);
-        let (file, bytes) = if split {
-            let mut builder = Builder::new(41, 64, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
-            builder.set_snap_version(7.into());
-            builder.add(key, &value, None).unwrap();
-            let mut bytes = Vec::new();
-            let table = builder.finish(0, &mut bytes).unwrap();
-            (
-                kvengine::util::new_l0_create_pb(
-                    table.id,
-                    table.smallest,
-                    table.biggest,
-                    bytes.len() as u32,
-                ),
-                bytes.into(),
-            )
-        } else {
-            let mut builder = L0Builder::new(41, 64, 7.into(), ChecksumType::Crc32c, None);
-            for &cf in cfs {
-                builder.add(cf, key, &value, None).unwrap();
-            }
-            builder.finish().unwrap()
-        };
-        let mut snapshot = test_engine::new_initial_cs(false);
-        snapshot.mut_snapshot().data_sequence = 7;
-        snapshot.mut_snapshot().l0_creates.push(file);
-        (snapshot, bytes)
-    }
-
-    #[rstest::rstest]
-    #[case::mixed(&[kvengine::WRITE_CF, kvengine::LOCK_CF], false)]
-    #[case::extra(&[kvengine::EXTRA_CF], false)]
-    #[case::split_write(&[kvengine::WRITE_CF], true)]
-    fn test_lock_filter_reads_remote_footer_without_materializing(
-        #[case] cfs: &[usize],
-        #[case] split: bool,
-    ) {
-        let (engine, _) = test_engine::new_test_engine();
-        let (snapshot, bytes) = lock_filter_snapshot(cfs, split);
-        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
-        engine
-            .fs
-            .get_runtime()
-            .block_on(engine.fs.create(41, bytes, DfsOptions::default()))
-            .unwrap();
-        let filter = engine
-            .fs
-            .get_runtime()
-            .block_on(lock_table_filter(&engine, &meta))
-            .unwrap();
-        assert_eq!(
-            filter(meta.id, 41, &meta.all_files()[&41]),
-            cfs.contains(&kvengine::LOCK_CF)
-        );
-        assert!(
-            !engine.opts.local_dirs[0]
-                .join(kvengine::new_sst_filename(41))
-                .exists()
-        );
-    }
-
-    #[rstest::rstest]
-    #[case::write(&[kvengine::WRITE_CF])]
-    #[case::lock(&[kvengine::LOCK_CF])]
-    fn test_lock_filter_uses_loaded_metadata_without_io(#[case] cfs: &[usize]) {
-        let (engine, _) = test_engine::new_test_engine();
-        let (snapshot, bytes) = lock_filter_snapshot(cfs, false);
-        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
-        engine
-            .fs
-            .get_runtime()
-            .block_on(engine.fs.create(41, bytes, DfsOptions::default()))
-            .unwrap();
-        let prepared = engine
-            .prepare_change_set(snapshot, PrepareOpts::default())
-            .unwrap();
-        engine.ingest(prepared, false).unwrap();
-
-        // Both backing copies are absent; only the loaded table handles remain.
-        engine
-            .fs
-            .get_runtime()
-            .block_on(engine.fs.permanently_remove(41, DfsOptions::default()))
-            .unwrap();
-        std::fs::remove_file(engine.opts.local_dirs[0].join(kvengine::new_sst_filename(41)))
-            .unwrap();
-        let filter = engine
-            .fs
-            .get_runtime()
-            .block_on(lock_table_filter(&engine, &meta))
-            .unwrap();
-        assert_eq!(
-            filter(meta.id, 41, &meta.all_files()[&41]),
-            cfs.contains(&kvengine::LOCK_CF)
-        );
-    }
-
-    #[test]
-    fn test_lock_filter_reads_local_footer_before_remote() {
-        let (engine, _) = test_engine::new_test_engine();
-        let (snapshot, bytes) = lock_filter_snapshot(&[kvengine::LOCK_CF], false);
-        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
-        // No remote object exists for this file.
-        std::fs::write(
-            engine.opts.local_dirs[0].join(kvengine::new_sst_filename(41)),
-            bytes,
-        )
-        .unwrap();
-        let filter = engine
-            .fs
-            .get_runtime()
-            .block_on(lock_table_filter(&engine, &meta))
-            .unwrap();
-        assert!(filter(meta.id, 41, &meta.all_files()[&41]));
-    }
-
-    #[test]
-    fn test_lock_filter_rejects_corrupt_footer() {
-        let (engine, _) = test_engine::new_test_engine();
-        let (snapshot, bytes) = lock_filter_snapshot(&[kvengine::LOCK_CF], false);
-        let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
-        let mut corrupt = bytes.to_vec();
-        let len = corrupt.len();
-        corrupt[len - 4..].fill(0);
-        engine
-            .fs
-            .get_runtime()
-            .block_on(engine.fs.create(41, corrupt.into(), DfsOptions::default()))
-            .unwrap();
-        engine
-            .fs
-            .get_runtime()
-            .block_on(lock_table_filter(&engine, &meta))
-            .err()
-            .expect("corrupt footer must fail");
     }
 }

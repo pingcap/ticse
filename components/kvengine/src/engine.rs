@@ -119,10 +119,9 @@ impl Engine {
 const FILE_LOCK_SLOTS: usize = 1024;
 
 /// LoadTableFilterFn is used to filter tables which are not necessary to load
-/// from DFS to local disks during restoration. The predicate receives the shard
-/// ID, file ID, and file metadata.
+/// from DFS to local disks during restoration.
 pub type LoadTableFilterFn =
-    Arc<dyn Fn(u64 /* shard_id */, u64 /* file_id */, &FileMeta) -> bool + Send + Sync + 'static>;
+    Arc<dyn Fn(u64 /* shard_id */, &FileMeta) -> bool + Send + Sync + 'static>;
 
 impl Engine {
     #[allow(deprecated)]

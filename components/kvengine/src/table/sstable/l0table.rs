@@ -109,46 +109,6 @@ impl L0Table {
         }))
     }
 
-    /// Bytes needed to classify the CFs of either a legacy or split L0.
-    pub const fn cf_footer_size() -> usize {
-        L0_FOOTER_SIZE + L0_CF_OFFSETS_SIZE
-    }
-
-    /// Tests for a LOCK_CF segment without reading data blocks. `suffix` is
-    /// exactly the final `cf_footer_size()` bytes of an L0 of `file_size`
-    /// bytes.
-    pub fn has_lock_cf_from_footer(file_size: u64, suffix: &[u8]) -> Result<bool> {
-        // A truncated or corrupt footer must fail rather than hide lock data.
-        if suffix.len() != Self::cf_footer_size() || file_size < suffix.len() as u64 {
-            return Err(Error::InvalidFileSize);
-        }
-        let mut footer = L0Footer::default();
-        footer.unmarshal(&suffix[L0_CF_OFFSETS_SIZE..]);
-        if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
-            let mut split_footer = Footer::default();
-            split_footer.unmarshal(suffix);
-            split_footer.validate_offsets(file_size as usize)?;
-            return Ok(false);
-        }
-        if footer.magic != MAGIC_NUMBER {
-            return Err(Error::InvalidMagicNumber);
-        }
-        if footer.num_cfs != NUM_CFS as u32 {
-            return Err(Error::InvalidFileSize);
-        }
-        let data_end = file_size - suffix.len() as u64;
-        let mut offsets = [0u32; NUM_CFS];
-        LittleEndian::read_u32_into(&suffix[..L0_CF_OFFSETS_SIZE], &mut offsets);
-        if data_end == 0
-            || offsets[0] != 0
-            || offsets.windows(2).any(|pair| pair[0] > pair[1])
-            || offsets[NUM_CFS - 1] as u64 > data_end
-        {
-            return Err(Error::InvalidFileSize);
-        }
-        Ok(offsets[crate::LOCK_CF] < offsets[crate::EXTRA_CF])
-    }
-
     pub const fn footer_size() -> usize {
         L0_FOOTER_SIZE
     }
@@ -565,42 +525,6 @@ mod tests {
             L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled),
             Err(Error::InvalidFileSize)
         ));
-    }
-
-    #[test]
-    fn test_l0_lock_cf_footer_classifies_lock_tombstone_before_extra_cf() {
-        // A tombstone-only LOCK_CF segment must still mask older locks.
-        let mut builder = L0Builder::new(3, 64, 8.into(), ChecksumType::Crc32c, None);
-        builder
-            .add(
-                crate::LOCK_CF,
-                InnerKey::from_inner_buf(b"key"),
-                &Value::new_tombstone(8),
-                None,
-            )
-            .unwrap();
-        builder
-            .add(
-                crate::EXTRA_CF,
-                InnerKey::from_inner_buf(b"key"),
-                &Value::new_with_version(b"value", 1),
-                None,
-            )
-            .unwrap();
-        let (_, bytes) = builder.finish().unwrap();
-        let suffix = &bytes[bytes.len() - L0Table::cf_footer_size()..];
-        assert!(L0Table::has_lock_cf_from_footer(bytes.len() as u64, suffix).unwrap());
-    }
-
-    #[test]
-    fn test_l0_lock_cf_footer_rejects_legacy_offsets_with_split_magic() {
-        let bytes = build_multi_cf_l0();
-        let mut suffix = bytes[bytes.len() - L0Table::cf_footer_size()..].to_vec();
-        let magic = suffix.len() - std::mem::size_of::<u32>();
-        LittleEndian::write_u32(&mut suffix[magic..], MAGIC_NUMBER_SPLIT_L0);
-        // A legacy table with lock data must fail classification if only its
-        // magic is changed to the WRITE-only split format.
-        L0Table::has_lock_cf_from_footer(bytes.len() as u64, &suffix).unwrap_err();
     }
 
     #[test]
