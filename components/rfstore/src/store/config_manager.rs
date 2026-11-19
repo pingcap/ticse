@@ -171,6 +171,7 @@ impl ConfigManager for RfstoreConfigManager {
 
         if change.contains_key("raft_worker_max_batch_size")
             || change.contains_key("io_worker_min_write_duration")
+            || change.contains_key("io_worker_soft_batch_target")
         {
             let max_batch_size = change
                 .get("raft_worker_max_batch_size")
@@ -178,10 +179,12 @@ impl ConfigManager for RfstoreConfigManager {
             let min_write_duration = change
                 .get("io_worker_min_write_duration")
                 .map(|v| ReadableDuration::from(v.clone()).0);
+            let soft_batch_target = change.get("io_worker_soft_batch_target").map(bool::from);
             self.io_worker_sender
                 .send(Some(IoWorkerTask::UpdateConfig {
                     max_batch_size,
                     min_write_duration,
+                    soft_batch_target,
                 }))
                 .unwrap();
         }

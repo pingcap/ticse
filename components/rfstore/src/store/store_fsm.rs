@@ -473,6 +473,7 @@ impl RaftBatchSystem {
             ctx.last_raft_append_success_at_millis.clone(),
             ctx.cfg.value().io_worker_keyspace_fairness,
         );
+        io_worker.set_soft_batch_target(ctx.cfg.value().io_worker_soft_batch_target);
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()

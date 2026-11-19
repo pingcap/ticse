@@ -353,6 +353,7 @@ pub(crate) enum IoWorkerTask {
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
+        soft_batch_target: Option<bool>,
     },
 }
 

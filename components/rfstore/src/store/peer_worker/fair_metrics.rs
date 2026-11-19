@@ -104,6 +104,13 @@ lazy_static! {
         exponential_buckets(256.0, 2.0, 21).unwrap()
     )
     .unwrap();
+    pub(super) static ref NONFITTING_BATCH_BYTES: HistogramVec = register_histogram_vec!(
+        "rfstore_io_fair_nonfitting_batch_bytes",
+        "Selected prefix bytes when the winning fair unit exceeds the remaining batch capacity.",
+        &["action"],
+        exponential_buckets(256.0, 2.0, 21).unwrap()
+    )
+    .unwrap();
     static ref KEYSPACE_IO_STAGE: HistogramVec = register_histogram_vec!(
         "rfstore_io_keyspace_persist_stage_seconds",
         "Queue-to-merge and engine persist duration for marked-write Readies in sampled batches.",

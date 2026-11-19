@@ -57,10 +57,11 @@ use crate::{
     store::metrics::{
         COLD_LEADER_PROBE_PENDING_COUNT, IO_CHANNEL_PENDING_TASKS, IO_FAIR_ACTIVE_KEYSPACES,
         IO_FAIR_BARRIERS, IO_FAIR_CHARGED_BYTES, IO_FAIR_ENABLED, IO_FAIR_PENDING_UNITS,
-        IO_PERSIST_BATCH_TARGET_BYTES, STORE_PROC_MSGS_DURATION_HISTOGRAM,
-        STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
-        STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
-        STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
+        IO_FAIR_SOFT_BATCH_ENABLED, IO_PERSIST_BATCH_TARGET_BYTES,
+        STORE_PROC_MSGS_DURATION_HISTOGRAM, STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM,
+        STORE_RECV_MSGS_COUNT_HISTOGRAM, STORE_RECV_MSGS_DURATION_HISTOGRAM,
+        STORE_RECV_MSGS_SIZE_HISTOGRAM, STORE_SEND_AUX_TASK_DURATION_HISTOGRAM,
+        STORE_STORE_MSG_DURATION_HISTOGRAM,
     },
 };
 
@@ -1300,9 +1301,16 @@ impl<T> ThroughputFairQueue<T> {
         self.barriers.front().map_or(u64::MAX, |task| task.sequence)
     }
 
-    // An empty batch has no remaining-byte limit, so even an oversized unit
-    // can make progress. Otherwise leave a non-fitting winner in the queue.
+    #[cfg(test)]
     fn pop(&mut self, remaining_bytes: Option<u64>) -> Option<(T, bool, u64, Option<Duration>)> {
+        self.pop_if(|size| remaining_bytes.is_none_or(|remaining| size <= remaining))
+    }
+
+    // Check the winner before mutating the pending queues or byte ledger.
+    fn pop_if(
+        &mut self,
+        accept: impl FnOnce(u64) -> bool,
+    ) -> Option<(T, bool, u64, Option<Duration>)> {
         let barrier_sequence = self.barrier_sequence();
         let mut best_blocked = None;
         let selected_keyspace = self
@@ -1324,7 +1332,7 @@ impl<T> ThroughputFairQueue<T> {
         let selected_size = selected_keyspace
             .map(|(_, cost)| cost)
             .or_else(|| self.barriers.front().map(|task| task.cost))?;
-        if remaining_bytes.is_some_and(|remaining| selected_size > remaining) {
+        if !accept(selected_size) {
             return None;
         }
 
@@ -1435,13 +1443,13 @@ impl PersistQueue {
         }
     }
 
-    fn pop(
+    fn pop_if(
         &mut self,
-        remaining_bytes: Option<u64>,
+        accept: impl FnOnce(u64) -> bool,
     ) -> Option<(PersistUnit, bool, u64, Option<Duration>)> {
         match self {
             Self::Fifo(queue) => queue.pop_front().map(|unit| (unit, false, 0, None)),
-            Self::Fair(queue) => queue.pop(remaining_bytes),
+            Self::Fair(queue) => queue.pop_if(accept),
         }
     }
 
@@ -1491,6 +1499,7 @@ pub(crate) struct IoWorker {
     trans: Box<dyn Transport>,
     wb: WriteBatch,
     max_batch_size: usize,
+    soft_batch_target: bool,
     // min write duration is used to avoid too frequent write to raft db to avoid write
     // amplification.
     min_write_duration: Duration,
@@ -1533,6 +1542,7 @@ impl IoWorker {
                 trans,
                 wb: Default::default(),
                 max_batch_size,
+                soft_batch_target: false,
                 min_write_duration,
                 pending: if keyspace_fairness {
                     PersistQueue::Fair(ThroughputFairQueue::new(
@@ -1578,6 +1588,7 @@ impl IoWorker {
 
     pub(crate) fn run(&mut self) {
         IO_FAIR_ENABLED.set(i64::from(self.pending.is_fair()));
+        self.set_soft_batch_target(self.soft_batch_target);
         IO_PERSIST_BATCH_TARGET_BYTES.set(self.max_batch_size as i64);
         if self.pending.is_fair() {
             self.run_fair();
@@ -1585,6 +1596,7 @@ impl IoWorker {
             self.run_fifo();
         }
         IO_FAIR_PENDING_UNITS.set(0);
+        IO_FAIR_SOFT_BATCH_ENABLED.set(0);
         IO_FAIR_ACTIVE_KEYSPACES.set(0);
         IO_CHANNEL_PENDING_TASKS.set(0);
         self.keyspace_write_metrics
@@ -1597,9 +1609,10 @@ impl IoWorker {
                 if let IoWorkerTask::UpdateConfig {
                     max_batch_size,
                     min_write_duration,
+                    soft_batch_target,
                 } = task
                 {
-                    self.update_config(max_batch_size, min_write_duration);
+                    self.update_config(max_batch_size, min_write_duration, soft_batch_target);
                 }
                 continue;
             };
@@ -1619,7 +1632,10 @@ impl IoWorker {
                     Ok(Some(IoWorkerTask::UpdateConfig {
                         max_batch_size,
                         min_write_duration,
-                    })) => self.update_config(max_batch_size, min_write_duration),
+                        soft_batch_target,
+                    })) => {
+                        self.update_config(max_batch_size, min_write_duration, soft_batch_target)
+                    }
                     Ok(None) | Err(_) => {
                         if !tasks.is_empty() {
                             self.handle_tasks(tasks, total_estimated_size, PersistKind::Fifo);
@@ -1650,6 +1666,8 @@ impl IoWorker {
     }
 
     fn run_fair(&mut self) {
+        let nonfitting_flush = fair_metrics::NONFITTING_BATCH_BYTES.with_label_values(&["flush"]);
+        let nonfitting_append = fair_metrics::NONFITTING_BATCH_BYTES.with_label_values(&["append"]);
         let mut previous_barrier_end = None;
         let mut stopping = false;
         loop {
@@ -1696,9 +1714,22 @@ impl IoWorker {
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
                 let remaining_bytes = (!tasks.is_empty())
                     .then(|| (self.max_batch_size - total_estimated_size) as u64);
-                let Some((unit, barrier, charged_cost, barrier_wait)) =
-                    self.pending.pop(remaining_bytes)
-                else {
+                let soft_batch_target = self.soft_batch_target;
+                let selected = self.pending.pop_if(|size| {
+                    if remaining_bytes.is_some_and(|remaining| size > remaining) {
+                        let metric = if soft_batch_target {
+                            &nonfitting_append
+                        } else {
+                            &nonfitting_flush
+                        };
+                        metric.observe(total_estimated_size as f64);
+                        // The size check at the top of the loop ends a batch
+                        // after a soft-target append crosses the target.
+                        return soft_batch_target;
+                    }
+                    true
+                });
+                let Some((unit, barrier, charged_cost, barrier_wait)) = selected else {
                     break;
                 };
                 IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
@@ -1751,7 +1782,8 @@ impl IoWorker {
             IoWorkerTask::UpdateConfig {
                 max_batch_size,
                 min_write_duration,
-            } => self.update_config(max_batch_size, min_write_duration),
+                soft_batch_target,
+            } => self.update_config(max_batch_size, min_write_duration, soft_batch_target),
         }
     }
 
@@ -1771,10 +1803,18 @@ impl IoWorker {
         }
     }
 
+    /// Sets the active batch target behavior, including for a newly created IO
+    /// worker.
+    pub(crate) fn set_soft_batch_target(&mut self, enabled: bool) {
+        self.soft_batch_target = enabled;
+        IO_FAIR_SOFT_BATCH_ENABLED.set(i64::from(enabled && self.pending.is_fair()));
+    }
+
     fn update_config(
         &mut self,
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
+        soft_batch_target: Option<bool>,
     ) {
         fail::fail_point!("rfstore_io_worker_update_cfg");
         if let Some(batch_size) = max_batch_size {
@@ -1783,6 +1823,9 @@ impl IoWorker {
         }
         if let Some(dur) = min_write_duration {
             self.min_write_duration = dur;
+        }
+        if let Some(enabled) = soft_batch_target {
+            self.set_soft_batch_target(enabled);
         }
         IO_CHANNEL_PENDING_TASKS.set(self.receiver.len() as i64);
     }
@@ -2717,12 +2760,17 @@ mod tests {
 
     #[test]
     fn test_io_worker_unclassified_metadata_barrier_delimits_wal_batches() {
-        assert_io_worker_metadata_barrier_batch_boundary(true);
+        assert_io_worker_metadata_barrier_batch_boundary(true, false);
     }
 
     #[test]
     fn test_io_worker_persists_nonfitting_barrier_in_separate_wal_batch() {
-        assert_io_worker_metadata_barrier_batch_boundary(false);
+        assert_io_worker_metadata_barrier_batch_boundary(false, false);
+    }
+
+    #[test]
+    fn test_io_worker_soft_target_keeps_the_nonfitting_barrier_before_its_successor() {
+        assert_io_worker_metadata_barrier_batch_boundary(false, true);
     }
 
     #[test]
@@ -2882,7 +2930,10 @@ mod tests {
         }
     }
 
-    fn assert_io_worker_metadata_barrier_batch_boundary(barrier_fits: bool) {
+    fn assert_io_worker_metadata_barrier_batch_boundary(
+        barrier_fits: bool,
+        soft_batch_target: bool,
+    ) {
         use crate::store::tests::{MockTransport, new_test_engines};
 
         let (engines, dir) = new_test_engines();
@@ -2922,6 +2973,15 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             true,
         );
+        if soft_batch_target {
+            sender
+                .send(Some(IoWorkerTask::UpdateConfig {
+                    max_batch_size: None,
+                    min_write_duration: None,
+                    soft_batch_target: Some(true),
+                }))
+                .unwrap();
+        }
         for units in units {
             sender
                 .send(Some(IoWorkerTask::PersistUnits(units)))
@@ -2964,9 +3024,8 @@ mod tests {
                 }
             })
             .unwrap();
-        // The predecessor shares the barrier's persist only when both fit.
-        // Both metadata participants stay together, before the successor.
-        if barrier_fits {
+        // Both metadata participants stay together and persist before the successor.
+        if barrier_fits || soft_batch_target {
             assert_eq!(
                 batches,
                 [(true, true, true, false), (false, false, false, true)]

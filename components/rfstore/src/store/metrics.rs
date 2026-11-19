@@ -117,6 +117,11 @@ lazy_static! {
         "The running Raft IO worker's batch size target; indivisible units may exceed it."
     )
     .unwrap();
+    pub static ref IO_FAIR_SOFT_BATCH_ENABLED: IntGauge = register_int_gauge!(
+        "rfstore_io_fair_soft_batch_enabled",
+        "Whether the active fairness worker can append one unit across the batch size target."
+    )
+    .unwrap();
     pub static ref IO_FAIR_PENDING_UNITS: IntGauge = register_int_gauge!(
         "rfstore_io_fair_pending_units",
         "The number of Raft persistence units pending in the keyspace-fair IO queue."
