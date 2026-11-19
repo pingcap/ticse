@@ -1392,6 +1392,12 @@ Stale message handling.
 - `StoreMsgHandler::check_msg` validates tombstone state.
 - `PeerMsgHandler::check_msg` drops messages to stale peer ids.
 - Stale messages may trigger GC messages to peers.
+- After the abnormal leader-missing duration, followers, learners, and
+  uninitialized peers probe the peers in their last known configuration with
+  `MsgCheckStalePeer`. A reachable peer with fresher membership can return a GC
+  message before the longer PD-validation timeout. Learners use a distinct
+  maybe-missing state so this probe does not report them as confirmed
+  leader-missing peers.
 
 Stale merge handling.
 - If merge targets are stale, peers may destroy themselves.
