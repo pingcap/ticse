@@ -1490,6 +1490,11 @@ Invariants:
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
+- Memory admission belongs to the upload caller, not the encoder, and is
+  independent of format limits. See the cloud worker's
+  [Transaction Chunk Builder](../cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder)
+  section for the authoritative upload memory-accounting lifecycle and its
+  heuristic limits.
 
 ### 21.3 TxnChunkManager
 
