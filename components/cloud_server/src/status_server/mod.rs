@@ -1127,19 +1127,12 @@ impl StatusServer {
                 err
             )
         })?;
-        let mut region_error = res.response.take_header().take_error();
-        let mut response = DelegateResponse::default();
-        if region_error.has_not_leader() {
-            response
-                .mut_region_error()
-                .set_not_leader(region_error.take_not_leader());
-        } else if region_error.has_epoch_not_match() {
-            response
-                .mut_region_error()
-                .set_epoch_not_match(region_error.take_epoch_not_match());
-        } else {
+        let mut header = res.response.take_header();
+        if !header.has_error() {
             return Ok(ShardLeaderCheck::Leader);
         }
+        let mut response = DelegateResponse::default();
+        response.set_region_error(header.take_error());
         Ok(ShardLeaderCheck::RegionError(
             response.write_to_bytes().unwrap(),
         ))
@@ -1542,17 +1535,9 @@ impl StatusServer {
             make_snapshot_response(Response::builder(), Body::from(body))
         };
         let mut delegate_resp = DelegateResponse::default();
-        let mut err = res.response.take_header().take_error();
-        if err.has_not_leader() {
-            delegate_resp
-                .mut_region_error()
-                .set_not_leader(err.take_not_leader());
-            let body = delegate_resp.write_to_bytes().unwrap();
-            return Ok(make_ok_response(body));
-        } else if err.has_epoch_not_match() {
-            delegate_resp
-                .mut_region_error()
-                .set_epoch_not_match(err.take_epoch_not_match());
+        let mut header = res.response.take_header();
+        if header.has_error() {
+            delegate_resp.set_region_error(header.take_error());
             let body = delegate_resp.write_to_bytes().unwrap();
             return Ok(make_ok_response(body));
         }
