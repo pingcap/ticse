@@ -1037,13 +1037,7 @@ impl File for PrefetchedFile {
         }
         let buffer = self.buffer_for_offset(off);
         let mut buffer = buffer.lock().await;
-        let result = buffer.read(self.file_id, off, length).await;
-        // Fail fast like IA block loads: scan iterators have no path to surface
-        // a mid-scan read error to the coprocessor request.
-        if let (Err(err), StreamingMetrics::Coprocessor(_)) = (&result, buffer.metrics) {
-            panic!("coprocessor segment read failed: {}", err);
-        }
-        result
+        buffer.read(self.file_id, off, length).await
     }
 
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
@@ -1231,39 +1225,6 @@ mod tests {
                 err
             );
         });
-    }
-
-    #[test]
-    fn test_coprocessor_backward_read_panics_and_is_counted() {
-        let _serial = metrics_test_lock();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fetcher = fetcher_over(&runtime, test_data());
-        let (segments, ranges) = four_segments();
-        let file = PrefetchedFile {
-            buffers: vec![Arc::new(Mutex::new(PrefetchBuffer::new(
-                segments,
-                ranges,
-                1,
-                FileType::Blob,
-                fetcher,
-                StreamingMetrics::Coprocessor("analyze"),
-            )))],
-            new_region_end: u64::MAX,
-            file_id: FILE_ID,
-            size: 84,
-            meta: Bytes::from(vec![0u8; 20]),
-            meta_off: 64,
-        };
-        let backward_reads =
-            ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL.with_label_values(&["analyze"]);
-        let before = backward_reads.get();
-        runtime.block_on(file.read_async(16, 4)).unwrap();
-        // A compaction buffer would return `Err` here; a coprocessor one panics.
-        let backward_read = runtime.block_on(futures::FutureExt::catch_unwind(
-            std::panic::AssertUnwindSafe(file.read_async(0, 4)),
-        ));
-        backward_read.unwrap_err();
-        assert_eq!(backward_reads.get(), before + 1);
     }
 
     #[test]
