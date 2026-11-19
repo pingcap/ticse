@@ -103,6 +103,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack, ensure_dir_exist},
     get_panic_region_count,
     memory::MemoryQuota,
+    metrics::worker_cpu::{WorkerPool, register_worker, sample_worker_cpu, unregister_worker},
     mpsc,
     sys::{
         SysQuota, register_memory_usage_high_water,
@@ -280,6 +281,7 @@ impl TikvServer {
                 .cq_count(config.server.grpc_concurrency)
                 .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .after_start(move || {
+                    register_worker(WorkerPool::Grpc);
                     tikv_util::thread_group::set_properties(props.clone());
                     // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
                     unsafe {
@@ -288,6 +290,7 @@ impl TikvServer {
                     tikv_alloc::thread_allocate_exclusive_arena().unwrap();
                 })
                 .before_stop(|| {
+                    unregister_worker();
                     tikv_alloc::remove_thread_memory_accessor();
                 })
                 .build(),
@@ -555,6 +558,12 @@ impl TikvServer {
         self.register_services();
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
+        let period = self.config.metric.worker_cpu_sample_interval.0;
+        if cfg!(target_os = "linux") && !period.is_zero() {
+            let cpu_quota = SysQuota::cpu_cores_quota();
+            self.background_worker
+                .spawn_interval_task(period, move || sample_worker_cpu(period, cpu_quota));
+        }
         self.init_cgroup_monitor();
         self.run_server(server_config.clone());
         self.run_status_server(server_config);

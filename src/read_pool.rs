@@ -27,6 +27,7 @@ use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
 use tikv_util::{
+    metrics::worker_cpu::{WorkerPool, register_worker, unregister_worker},
     sys::{SysQuota, cpu_time::ProcessStat},
     task_reschedule::PollRescheduleContextGuard,
     time::Instant,
@@ -1695,11 +1696,13 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
             ),
         )
         .after_start(move || {
+            register_worker(WorkerPool::Read);
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
             set_io_type(IoType::ForegroundRead);
         })
         .before_stop(|| unsafe {
+            unregister_worker();
             destroy_tls_engine::<E>();
         });
 

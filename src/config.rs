@@ -15,6 +15,7 @@ use std::{
     path::Path,
     str,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
@@ -1146,6 +1147,9 @@ fn config_value_to_string(config_change: Vec<(String, ConfigValue)>) -> Vec<(Str
 pub struct MetricConfig {
     pub job: String,
 
+    /// Background CPU sampling period on Linux. Zero disables sampling.
+    pub worker_cpu_sample_interval: ReadableDuration,
+
     // Push is deprecated.
     #[doc(hidden)]
     #[serde(skip_serializing)]
@@ -1162,6 +1166,7 @@ impl Default for MetricConfig {
             interval: ReadableDuration::secs(15),
             address: "".to_owned(),
             job: "tikv".to_owned(),
+            worker_cpu_sample_interval: ReadableDuration::secs(1),
         }
     }
 }
@@ -2798,6 +2803,13 @@ impl TikvConfig {
     /// candidates.
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.log.validate()?;
+        let period = self.metric.worker_cpu_sample_interval.0;
+        if !period.is_zero()
+            && period != Duration::from_millis(250)
+            && period != Duration::from_secs(1)
+        {
+            return Err("metric.worker-cpu-sample-interval must be 0s, 250ms, or 1s".into());
+        }
         self.readpool.validate()?;
         self.storage.validate()?;
         if self.readpool.unified.keyspace_fairness.enabled

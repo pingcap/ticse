@@ -199,6 +199,11 @@
 # max-tasks-per-worker-normal = 2000
 # max-tasks-per-worker-low = 2000
 
+[metric]
+## Linux worker CPU sampling interval. Use "250ms" for finer burst timing or
+## "0s" to disable sampling. Worker CPU histograms use one-second observations.
+# worker-cpu-sample-interval = "1s"
+
 [server]
 ## Listening address.
 # addr = "127.0.0.1:20160"

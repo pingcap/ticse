@@ -41,6 +41,7 @@ pub use self::psi_dummy::monitor_system_psi;
 pub const PSI_PATH: &str = "";
 
 pub mod allocator_metrics;
+pub mod worker_cpu;
 
 pub use self::metrics_reader::HistogramReader;
 
