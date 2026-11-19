@@ -65,6 +65,7 @@ pub mod metrics;
 pub mod mpsc;
 pub mod retry;
 pub mod rolling_retriever;
+pub mod semaphore;
 pub mod store;
 pub mod stream;
 pub mod sys;
