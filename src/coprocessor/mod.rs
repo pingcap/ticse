@@ -51,7 +51,8 @@ pub use endpoint::{
     RemoteCopBatchOutput, RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult,
     RemoteCopScanStats, finalize_remote_cop_batch, make_error_response,
     parse_request_and_handle_remote_cop, parse_request_and_handle_remote_cop_for_batch,
-    prefetch_ia_remote_segments, remote_cop_request_type,
+    parse_request_and_handle_remote_cop_with_paging_pressure, prefetch_ia_remote_segments,
+    remote_cop_request_type,
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
@@ -229,6 +230,9 @@ pub trait RequestHandler: Send {
     fn set_copr_runtime_budget(&mut self, _budget: Option<CoprRuntimeBudgetRef>) -> bool {
         false
     }
+
+    /// Installs the serving worker's memory pressure check for unary DAGs.
+    fn set_paging_pressure_check(&mut self, _check: Box<dyn Fn() -> bool + Send>) {}
 
     /// Installs a one-shot hook for the CPU token allocated when a remote DAG
     /// request falls back to local execution.

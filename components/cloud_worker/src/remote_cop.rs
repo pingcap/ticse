@@ -30,8 +30,8 @@ use kvproto::{
 use resource_metering::FutureExt as _;
 use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, RemoteCopRequestKind,
-    RemoteCopRequestType, RemoteCopScanStats, parse_request_and_handle_remote_cop,
-    remote_cop_request_type,
+    RemoteCopRequestType, RemoteCopScanStats,
+    parse_request_and_handle_remote_cop_with_paging_pressure, remote_cop_request_type,
 };
 use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
 use tracker::{
@@ -206,6 +206,7 @@ impl Tikv for CopService {
         let mem_limiter = self.ctx.memory_limiter.clone();
         let peer = Some(ctx.peer());
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
+        let paging_ctx = self.ctx.clone();
         let future = async move {
             let delegate_start = Instant::now_coarse();
             let delegate_receiver =
@@ -258,12 +259,13 @@ impl Tikv for CopService {
             }};
             let process_start = Instant::now_coarse();
             let result = TrackedFuture::new(async move {
-                parse_request_and_handle_remote_cop(
+                parse_request_and_handle_remote_cop_with_paging_pressure(
                     req,
                     peer,
                     max_handle_duration,
                     max_resp_size,
                     snapshot,
+                    move || paging_ctx.memory_pressure(),
                 )
                 .await
             })

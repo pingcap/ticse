@@ -1,7 +1,14 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{convert::TryFrom, iter, sync::Arc};
+use std::{
+    convert::TryFrom,
+    iter,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use api_version::KvFormat;
 use fail::fail_point;
@@ -21,8 +28,8 @@ use tidb_query_datatype::{
 };
 use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
-    self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
-    SelectResponse, StreamResponse,
+    self, AggFunctionMode, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary,
+    FieldType, SelectResponse, StreamResponse,
 };
 
 use super::{
@@ -175,10 +182,12 @@ pub struct BatchExecutorsRunner<SS> {
     /// scanned bytes reach the threshold.
     paging_size_bytes: Option<u64>,
 
-    /// The maximum size of the response. If the response size exceeds this
-    /// value, the response will be returned early and the the client will
-    /// send a new request with the unprocessed range.
+    /// The response-size threshold for requesting a page break from a
+    /// resumable executor tree.
     max_resp_size: u64,
+
+    paging_drain: Option<Arc<AtomicBool>>,
+    paging_pressure_check: Option<Box<dyn Fn() -> bool + Send>>,
 
     /// Optional runtime CPU budget enforced at DAG batch boundaries.
     copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
@@ -370,6 +379,40 @@ fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool
     })
 }
 
+/// A server-initiated page can end at a row scan or at a partial aggregation
+/// whose results TiDB will merge across pages. TopN may also pass source rows
+/// through when the existing row budget bypasses its heap.
+fn supports_server_paging(executors: &[tipb::Executor], paging_size: Option<u64>) -> bool {
+    if executors.iter().enumerate().any(|(idx, executor)| {
+        executor.get_parent_idx() != 0 && executor.get_parent_idx() as usize != idx + 1
+    }) {
+        return false;
+    }
+    let Some((root, input)) = executors.split_last() else {
+        return false;
+    };
+    if root.get_tp() == ExecType::TypeTopN {
+        let topn = root.get_top_n();
+        return topn.get_partition_by().is_empty()
+            && paging_size.is_some_and(|size| size < topn.get_limit())
+            && can_resume_by_scanned_range_only(input);
+    }
+    if matches!(
+        root.get_tp(),
+        ExecType::TypeAggregation | ExecType::TypeStreamAgg
+    ) {
+        // The legacy wire format omits the mode for partial aggregation.
+        return root.get_aggregation().get_agg_func().iter().all(|agg| {
+            !agg.has_agg_func_mode()
+                || matches!(
+                    agg.get_agg_func_mode(),
+                    AggFunctionMode::Partial1Mode | AggFunctionMode::Partial2Mode
+                )
+        }) && can_resume_by_scanned_range_only(input);
+    }
+    can_resume_by_scanned_range_only(executors)
+}
+
 #[allow(clippy::explicit_counter_loop)]
 pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     executor_descriptors: Vec<tipb::Executor>,
@@ -381,6 +424,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     snap: Option<kvengine::SnapAccess>,
     allow_columnar_scanner: bool,
     reschedule: ScanRescheduleOptions,
+    paging_drain: &mut Option<Arc<AtomicBool>>,
 ) -> Result<(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
@@ -415,6 +459,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     allow_columnar_scanner,
                     reschedule,
                 )?
+                .with_paging_drain(paging_drain)
                 .collect_summary(summary_slot_index),
             )
         }
@@ -449,6 +494,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     fill_extra_common_handles,
                     reschedule,
                 )?
+                .with_paging_drain(paging_drain)
                 .collect_summary(summary_slot_index),
             )
         }
@@ -775,6 +821,9 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         config.paging_size = paging_size;
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
+        let mut paging_drain = (intermediate_output_descriptors.is_empty()
+            && supports_server_paging(req.get_executors(), paging_size))
+        .then(|| Arc::new(AtomicBool::new(false)));
         let (out_most_executor, executor_types) = build_executors::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
@@ -785,6 +834,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             snap,
             paging_size_bytes.is_none(),
             reschedule,
+            &mut paging_drain,
         )?;
 
         let req_encode_type = req.get_encode_type();
@@ -856,6 +906,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             paging_size,
             paging_size_bytes,
             max_resp_size,
+            paging_drain,
+            paging_pressure_check: None,
             copr_runtime_budget: None,
             intermediate_channels,
             reserved_intermediate_results: None,
@@ -865,6 +917,12 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
     pub fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) {
         self.copr_runtime_budget = budget;
+    }
+
+    /// Supplies the serving process's memory pressure signal when it has its
+    /// own watermark, such as an offload worker.
+    pub fn set_paging_pressure_check(&mut self, check: Box<dyn Fn() -> bool + Send>) {
+        self.paging_pressure_check = Some(check);
     }
 
     fn copr_runtime_batch(
@@ -952,13 +1010,27 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 scanned_bytes_all = self.out_most_executor.peek_scanned_bytes_sum();
             }
 
-            if record_len > 0 {
+            record_all += record_len;
+            if chunk.has_rows_data() {
                 chunks_size += chunk.compute_size() as u64;
                 chunks.push(chunk);
-                record_all += record_len;
-                if chunks_size > self.max_resp_size {
-                    tikv_util::info!("reach max response size, row count {}", record_all);
-                    self.paging_size = Some(record_all as u64);
+            }
+
+            if let Some(paging_drain) = self.paging_drain.as_ref().filter(|_| drained.is_remain()) {
+                let over_response_size = chunks_size > self.max_resp_size;
+                if over_response_size
+                    || self.paging_pressure_check.as_ref().map_or_else(
+                        || tikv_util::sys::memory_usage_would_reach_throttling_level(0),
+                        |check| check(),
+                    )
+                {
+                    if over_response_size {
+                        tikv_util::info!("reach max response size, row count {}", record_all);
+                    }
+                    paging_drain.store(true, Ordering::Relaxed);
+                    // Pull the drain batch, which flushes the page without reading
+                    // more keys. This includes any buffered partial aggregate.
+                    continue;
                 }
             }
 
@@ -972,7 +1044,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     .collect_exec_stats(&mut self.exec_stats);
                 let range = if drained == BatchExecIsDrain::Drain {
                     None
-                } else if self.paging_size.is_some() || self.paging_size_bytes.is_some() {
+                } else if drained == BatchExecIsDrain::PagingDrain
+                    || self.paging_size.is_some()
+                    || self.paging_size_bytes.is_some()
+                {
                     // Return scanned range whenever this response is cut short
                     // by a paging budget so the caller can resume.
                     Some(self.out_most_executor.take_scanned_range())
@@ -1089,7 +1164,13 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     }
 
     pub fn can_be_cached(&self) -> bool {
-        self.out_most_executor.can_be_cached()
+        // A TiDB cache hit for a request with paging disabled cannot recover
+        // a continuation range from the cached response.
+        !self
+            .paging_drain
+            .as_ref()
+            .is_some_and(|drain| drain.load(Ordering::Relaxed))
+            && self.out_most_executor.can_be_cached()
     }
 
     pub fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
@@ -1593,6 +1674,140 @@ mod tests {
     }
 
     #[test]
+    fn test_server_paging_flushes_partial_aggregation_and_resumes_without_read_ahead() {
+        use std::collections::BTreeMap;
+
+        use tidb_query_common::storage::{StubAccessor, test_fixture::FixtureStorage};
+        use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+        let mut ctx = EvalContext::default();
+        let mut key = |group, row| {
+            encode_index_seek_key(
+                1,
+                2,
+                &datum::encode_key(&mut ctx, &[Datum::I64(group), Datum::I64(row)]).unwrap(),
+            )
+        };
+        let group_for = |i: usize| i.div_ceil(2) as i64;
+        let row_count = BATCH_MAX_SIZE + 2;
+        let rows: Vec<_> = (0..row_count)
+            .map(|i| (key(group_for(i), i as i64), vec![]))
+            .collect();
+        let end = key(group_for(row_count), row_count as i64);
+        let mut expected_counts = BTreeMap::new();
+        for i in 0..row_count {
+            *expected_counts.entry(group_for(i)).or_insert(0) += 1;
+        }
+
+        for (tp, cap, memory_pressure) in [
+            (ExecType::TypeStreamAgg, 1, false),
+            (ExecType::TypeAggregation, u64::MAX, true),
+        ] {
+            let scan = index_scan_descriptor(
+                1,
+                2,
+                vec![
+                    column_with_type(1, FieldTypeTp::LongLong),
+                    column_with_type(2, FieldTypeTp::LongLong),
+                ],
+            );
+            let projection = projection_descriptor(vec![
+                ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build(),
+            ]);
+            let mut agg = aggregation_descriptor();
+            agg.set_tp(tp);
+            let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
+                .push_child(ExprDefBuilder::constant_int(1))
+                .build();
+            count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
+            agg.mut_aggregation().mut_agg_func().push(count);
+            agg.mut_aggregation()
+                .mut_group_by()
+                .push(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build());
+            let mut dag = DagRequest::default();
+            dag.set_executors(vec![scan, projection, agg].into());
+            dag.set_output_offsets(vec![1, 0]);
+            dag.set_encode_type(EncodeType::TypeDefault);
+
+            let mut start = rows[0].0.clone();
+            let mut counts = BTreeMap::new();
+            for scanned in [BATCH_MAX_SIZE, 2] {
+                let mut range = super::KeyRange::default();
+                range.set_start(start.clone());
+                range.set_end(end.clone());
+                let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+                    dag.clone(),
+                    vec![range],
+                    FixtureStorage::from(rows.clone()).with_cacheable_data(),
+                    StubAccessor::none(),
+                    Deadline::from_now(Duration::from_secs(10)),
+                    1024,
+                    None,
+                    None,
+                    cap,
+                    None,
+                    ScanRescheduleOptions::default(),
+                )
+                .unwrap();
+                assert!(runner.can_be_cached());
+                runner.set_paging_pressure_check(Box::new(move || memory_pressure));
+                let (response, continuation) = block_on(runner.handle_request()).unwrap();
+                assert_eq!(response.get_output_counts(), &[scanned as i64]);
+                if scanned == BATCH_MAX_SIZE {
+                    let range = continuation.expect("server-initiated page");
+                    assert_eq!(range.lower_inclusive, start);
+                    assert!(range.upper_exclusive > start);
+                    assert!(range.upper_exclusive < end);
+                    start = range.upper_exclusive;
+                    assert!(!runner.can_be_cached());
+                } else {
+                    assert!(continuation.is_none());
+                }
+                let mut page_count = 0;
+                for chunk in response.get_chunks() {
+                    let mut data = chunk.get_rows_data();
+                    let decoded = datum::decode(&mut data).unwrap();
+                    for row in decoded.chunks_exact(2) {
+                        let [Datum::I64(group), Datum::U64(count)] = row else {
+                            panic!("expected a numeric group and count, got {:?}", row);
+                        };
+                        *counts.entry(*group).or_insert(0) += count;
+                        page_count += count;
+                    }
+                }
+                assert_eq!(page_count, scanned as u64);
+            }
+            assert_eq!(counts, expected_counts);
+        }
+    }
+
+    #[test]
+    fn test_server_paging_requires_resumable_plan() {
+        let scan = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        assert!(supports_server_paging(std::slice::from_ref(&scan), None));
+        assert!(!supports_server_paging(
+            &[scan.clone(), limit_descriptor(1)],
+            None
+        ));
+        assert!(!supports_server_paging(
+            &[table_scan_with_pushed_down_filter_descriptor()],
+            None,
+        ));
+        let mut agg = aggregation_descriptor();
+        let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong).build();
+        count.set_agg_func_mode(AggFunctionMode::FinalMode);
+        agg.mut_aggregation().mut_agg_func().push(count);
+        assert!(!supports_server_paging(&[scan.clone(), agg], None));
+
+        let mut topn = top_n_descriptor();
+        topn.mut_top_n().set_limit(100);
+        let topn = [scan, topn];
+        assert!(supports_server_paging(&topn, Some(50)));
+        assert!(!supports_server_paging(&topn, Some(100)));
+        assert!(!supports_server_paging(&topn, None));
+    }
+
+    #[test]
     fn test_paging_size_bytes_range_only_resume_capability() {
         let table_scan = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
         let selection = selection_descriptor(vec![
@@ -1825,6 +2040,7 @@ mod tests {
                 None,
                 true,
                 ScanRescheduleOptions::default(),
+                &mut None,
             )?;
             Ok(executor)
         }

@@ -1403,12 +1403,14 @@ async fn handle_remote_coprocessor_internal(
             }
         };
         fail::fail_point!("worker_cop_before_execute");
-        let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
+        let paging_ctx = ctx.clone();
+        let result = tikv::coprocessor::parse_request_and_handle_remote_cop_with_paging_pressure(
             cop_req,
             None,
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
             snap,
+            move || paging_ctx.memory_pressure(),
         )
         .await;
         drop(prefetched_segments);
