@@ -500,12 +500,17 @@ fn test_txn_file_basic_impl(
 
     {
         // Verify rollback & resolve locks.
+        // TTL starts at the transaction timestamp, so prewrite and file upload
+        // time can consume it before verification starts. Check lock state
+        // directly instead of imposing a minimum scan duration.
+        let start_ts = client.get_ts();
         client
             .try_put_kv(
                 2 * size_factor..12 * size_factor,
                 &gen_key,
                 i_to_val_opt("value2_", 3),
                 MutateOptions {
+                    start_ts: Some(start_ts),
                     commit_action: CommitAction::NoCommit,
                     write_method,
                     lock_ttl: Duration::from_millis(300),
@@ -513,21 +518,49 @@ fn test_txn_file_basic_impl(
                 },
             )
             .unwrap();
-        let start = Instant::now_coarse();
+        let primary = gen_key(2 * size_factor);
+        let status = client
+            .kv_check_txn_status(
+                &primary,
+                start_ts,
+                0.into(),
+                0.into(),
+                false,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(!status.has_error(), "{:?}", status);
+        assert!(status.get_lock_ttl() > 0, "{:?}", status);
         // Verify on non-primary txn file when there are more than one.
         verify_data(
             Some((&gen_key(7 * size_factor), &gen_key(12 * size_factor))),
             4 * size_factor,
         )
         .unwrap();
-        // Wait until locks expired.
-        // Note that txn client will not wait lock timeout during scan because of min
-        // commit ts pushed.
-        let elapsed = start.saturating_elapsed();
-        assert!(
-            elapsed > Duration::from_millis(200),
-            "elapsed {:?}",
-            elapsed
+        // The read must have rolled back the primary, not just bypassed its lock.
+        // A zero current_ts makes this status probe incapable of expiring a lock.
+        let status = client
+            .kv_check_txn_status(
+                &primary,
+                start_ts,
+                0.into(),
+                0.into(),
+                false,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(!status.has_error(), "{:?}", status);
+        assert_eq!(status.get_lock_ttl(), 0, "{:?}", status);
+        assert_eq!(status.get_commit_version(), 0, "{:?}", status);
+        assert_eq!(
+            status.get_action(),
+            kvrpcpb::Action::NoAction,
+            "{:?}",
+            status
         );
     }
 
@@ -3087,10 +3120,12 @@ where
     for i in start..end {
         let key = key_fn(i);
         let val = i_to_val(i);
-        txn_chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, &val);
+        txn_chunk_builder
+            .add_entry(InnerKey::from_outer_key(&key), OP_PUT, &val)
+            .unwrap();
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
-            txn_chunk_builder.finish(&mut data_buf);
+            txn_chunk_builder.finish(&mut data_buf).unwrap();
             txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
             let opts = dfs::Options::default().with_type(FileType::TxnChunk);
             dfs.get_runtime()

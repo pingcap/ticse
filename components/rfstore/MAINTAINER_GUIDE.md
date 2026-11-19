@@ -223,6 +223,9 @@ Peer ownership and cold criteria.
   workers process inboxes for every state; auxiliary work is synchronized
   before Store messages. State transitions change tick scheduling without
   transferring inbox ownership to another long-lived worker.
+- Store handlers that wake peers outside `PeerInbox` must also update regular
+  tick registration. Cold sweeps reconcile stale registrations when a peer is
+  already `Regular` or `TempRegular`, so progress obligations retain ticks.
 - `cold_region.policy` controls role eligibility only: `disabled` permits no
   peer, `enable-follower` permits followers, and `enabled` permits both leaders
   and followers.
@@ -854,7 +857,11 @@ Split flow (high level).
 - A split proposal carries a change set to update shard metadata.
 - Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
-- Store FSM updates `RegionMap` and registers new peers.
+- Store FSM updates `RegionMap` and registers new peers. Split children on the
+  parent leader's Store inherit its in-memory pessimistic locks before their
+  first election. [Ready role handling](src/store/peer.rs) must preserve these
+  locks through initial candidacy and leadership, while clearing them on a
+  transition to Follower or loss of previously initialized leadership.
 
 Why split checks are strict.
 - Split changes region ranges and must be serialized with metadata updates.
