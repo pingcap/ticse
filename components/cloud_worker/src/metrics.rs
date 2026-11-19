@@ -7,11 +7,13 @@ use prometheus_static_metric::*;
 make_static_metric! {
     pub label_enum RemoteCompactFailureType {
         queue_full,
+        draining,
         wait_timeout,
     }
 
     pub label_enum RemoteCopFailureType {
         queue_full,
+        draining,
         wait_timeout,
         black_list,
         memory_limiter,
@@ -341,6 +343,6 @@ mod tests {
             .collect::<Vec<_>>();
         failure_types.sort();
 
-        assert_eq!(failure_types, ["queue_full", "wait_timeout"]);
+        assert_eq!(failure_types, ["draining", "queue_full", "wait_timeout"]);
     }
 }
