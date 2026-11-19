@@ -5,7 +5,7 @@ use std::{collections::VecDeque, convert::TryFrom, sync::Arc};
 use bytes::Buf;
 use kvengine::{
     Engine, FilePrepareType, PrepareOpts, ShardMeta,
-    dfs::{FileType, Options as DfsOptions},
+    dfs::Options as DfsOptions,
     table::{
         BoundedDataSet, ChecksumType, SnapVersion, add_property,
         sstable::{
