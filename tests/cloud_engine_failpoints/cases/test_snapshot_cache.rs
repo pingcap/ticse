@@ -23,7 +23,7 @@ use kvenginepb::ChangeSet;
 use kvproto::{coprocessor::DelegateResponse, errorpb, kvrpcpb::Op};
 use protobuf::Message;
 use test_cloud_server::{
-    ServerCluster, alloc_node_id, client::TxnMutations, must_wait, util::Mutation,
+    ServerCluster, alloc_node_id, client::TxnMutations, must_wait, put_mut, util::Mutation,
 };
 use tikv_util::{
     config::ReadableDuration,
@@ -114,8 +114,11 @@ fn test_snapshot_read_index_error_uses_http_error() {
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
         config.raft_store.raft_store_max_leader_lease = ReadableDuration::secs(0);
     });
-    cluster.wait_region_replicated(&[], 1);
-    let shard_id = cluster.new_client().get_region_id(&[]);
+    // A committed write ensures the leader has applied its current term.
+    let mut client = cluster.new_client();
+    let key = "xkey00000001";
+    client.kv_mutate(vec![put_mut(key, "value")]).unwrap();
+    let shard_id = client.get_region_id(key.as_bytes());
     let shard = cluster.get_kvengine(node_id).get_shard(shard_id).unwrap();
     let addr = cluster.status_addr(node_id);
     let query = format!("shard_ver={}", shard.ver);
