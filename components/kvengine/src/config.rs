@@ -105,6 +105,26 @@ impl Default for PerKeyspaceConfig {
     }
 }
 
+/// Shadow policy configuration for the live store, not embedded engines.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct LocalCompactionAdmissionConfig {
+    pub mode: LocalCompactionAdmissionMode,
+    /// P999 budget calibrated against warm foreground reads.
+    pub read_p999_budget: ReadableDuration,
+    /// Maximum sustained eligible backlog without a successful compaction.
+    pub stall_timeout: ReadableDuration,
+}
+
+/// Observation never changes compaction dispatch or fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalCompactionAdmissionMode {
+    #[default]
+    Off,
+    Observe,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -289,6 +309,10 @@ pub struct Config {
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
+    /// Local compaction observation is opt-in and restart-only.
+    #[online_config(skip)]
+    pub local_compaction_admission: LocalCompactionAdmissionConfig,
+
     /// Local SST metadata cache for TiKV startup. Changes require a restart.
     #[online_config(skip)]
     pub meta_pack: MetaPackConfig,
@@ -317,6 +341,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            local_compaction_admission: LocalCompactionAdmissionConfig::default(),
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
@@ -404,6 +429,16 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        let admission = &self.local_compaction_admission;
+        if admission.mode == LocalCompactionAdmissionMode::Observe
+            && (admission.read_p999_budget.is_zero() || admission.stall_timeout.is_zero())
+        {
+            return Err(
+                "kvengine.local-compaction-admission observe mode requires positive \
+                        read-p999-budget and stall-timeout from a warm baseline"
+                    .into(),
+            );
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {
@@ -512,6 +547,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_local_compaction_admission_requires_calibrated_veto_thresholds() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.local_compaction_admission.mode,
+            LocalCompactionAdmissionMode::Off
+        );
+        config.validate().unwrap();
+        config.local_compaction_admission.mode = LocalCompactionAdmissionMode::Observe;
+        assert!(config.validate().is_err());
+        config.local_compaction_admission.read_p999_budget = ReadableDuration::millis(25);
+        assert!(config.validate().is_err());
+        config.local_compaction_admission.stall_timeout = ReadableDuration::secs(300);
+        config.validate().unwrap();
+    }
 
     #[test]
     fn test_remote_coprocessor_topn_max_pushdown_rows_default() {

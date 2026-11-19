@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io;
+use std::{io, time::Duration};
 
 use bytes::Bytes;
 use http::StatusCode;
 use hyper::{Body, Client, Request};
+use kvengine::config::LocalCompactionAdmissionMode;
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
-use test_cloud_server::ServerCluster;
+use test_cloud_server::{MajorCompactionTarget, ServerCluster, must_wait};
+use tikv_util::config::ReadableDuration;
 
 use crate::{alloc_node_id, i_to_key, i_to_val};
 
@@ -100,5 +102,93 @@ fn test_status_server_rejects_malformed_protobuf_without_stopping_node() {
 
     // Rejected recovery requests must leave the existing data usable.
     assert_eq!(client.verify_data_with_ref_store(), (1, 0));
+    cluster.stop();
+}
+
+#[test]
+fn test_local_compaction_admission_observes_live_store_without_enforcing() {
+    test_util::init_log_for_test();
+    let node = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node], |_, cfg| {
+        cfg.resource_control.enabled = false;
+        cfg.rocksdb.max_background_jobs = 4;
+        cfg.dfs.remote_compactor_addr.clear();
+        let admission = &mut cfg.kvengine.local_compaction_admission;
+        admission.mode = LocalCompactionAdmissionMode::Observe;
+        admission.read_p999_budget = ReadableDuration::millis(100);
+        admission.stall_timeout = ReadableDuration::secs(300);
+    });
+    let mut client = cluster.new_client();
+    client.put_kv(0..10, i_to_key, i_to_val);
+    let region = client.get_region_id(&i_to_key(0));
+    let engine = cluster.get_kvengine(node);
+    let store = engine.get_engine_id();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let addr = cluster.status_addr(node);
+    let uri = format!("http://{addr}/metrics")
+        .parse::<http::Uri>()
+        .unwrap();
+    let http = Client::new();
+    let scrape = || {
+        rt.block_on(async {
+            let response = http.get(uri.clone()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        })
+    };
+    let limit = format!("tikv_server_local_compaction_proposed_limit{{store_id=\"{store}\"}} 0");
+    let pressure = format!(
+        "tikv_server_local_compaction_cpu_pressure_ratio{{store_id=\"{store}\",window=\"5s\"}} "
+    );
+    let read_p999 = format!(
+        "tikv_server_local_compaction_foreground_read_p999_seconds{{store_id=\"{store}\"}} "
+    );
+
+    // With resource control disabled, the live store still publishes CPU and
+    // observes foreground RPCs in a recent histogram window.
+    must_wait(
+        || {
+            assert_eq!(
+                client.get_key_version(&i_to_key(0), u64::MAX).unwrap(),
+                Some(i_to_val(0))
+            );
+            let metrics = scrape();
+            let sample = |prefix: &str| {
+                metrics
+                    .lines()
+                    .find_map(|line| line.strip_prefix(prefix)?.parse::<f64>().ok())
+            };
+            metrics.lines().any(|line| line == limit)
+                && sample(&pressure).is_some_and(|v| v.is_finite())
+                && sample(&read_p999).is_some_and(|v| v.is_finite() && v > 0.0)
+        },
+        30,
+        || {
+            "shadow limit, fresh CPU and foreground P999 were not all visible in /metrics"
+                .to_owned()
+        },
+    );
+
+    // The same store must still run a real local major compaction with K=0.
+    cluster.flush_memtable(region).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region, Duration::from_secs(30)));
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(region),
+        false,
+        Duration::from_secs(30),
+    );
+    must_wait(
+        || engine.get_shard_stat(region).is_major_compacted(),
+        30,
+        || "local major compaction did not complete in observation mode".to_owned(),
+    );
+    assert!(
+        rt.block_on(engine.observe_compaction())
+            .unwrap()
+            .last_success_at
+            .is_some()
+    );
+    assert!(scrape().lines().any(|line| line == limit));
     cluster.stop();
 }

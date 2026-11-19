@@ -61,7 +61,17 @@ impl SysQuota {
     #[cfg(target_os = "linux")]
     pub fn cpu_cores_quota_current() -> f64 {
         let cgroup = cgroup::CGroupSys::new().unwrap_or_default();
-        let mut cpu_num = num_cpus::get() as f64;
+        // num_cpus can cache the initial cgroup quota. Query the current
+        // affinity so a live quota or cpuset increase can raise this value.
+        let mut cpuset = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
+        let mut cpu_num = if unsafe {
+            libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), cpuset.as_mut_ptr())
+        } == 0
+        {
+            unsafe { libc::CPU_COUNT(&cpuset.assume_init()) as f64 }
+        } else {
+            num_cpus::get() as f64
+        };
         let cpuset_cores = cgroup.cpuset_cores().len() as f64;
         let cpu_quota = cgroup.cpu_quota().unwrap_or(0.);
 
@@ -150,9 +160,13 @@ pub fn get_global_memory_usage() -> u64 {
 /// Record the current global memory usage of the process.
 #[cfg(target_os = "linux")]
 pub fn record_global_memory_usage() {
-    let s = procinfo::pid::statm_self().unwrap();
-    let usage = s.resident * page_size::get();
-    GLOBAL_MEMORY_USAGE.store(usage as u64, Ordering::Release);
+    GLOBAL_MEMORY_USAGE.store(sample_process_rss().unwrap(), Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+fn sample_process_rss() -> Option<u64> {
+    let s = procinfo::pid::statm_self().ok()?;
+    Some((s.resident * page_size::get()) as u64)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -169,7 +183,25 @@ pub fn register_memory_usage_high_water(mark: u64) {
 pub fn memory_usage_reaches_high_water(usage: &mut u64) -> bool {
     fail_point!("memory_usage_reaches_high_water", |_| true);
     *usage = get_global_memory_usage();
-    *usage >= MEMORY_USAGE_HIGH_WATER.load(Ordering::Acquire)
+    reaches_high_water(*usage)
+}
+
+fn reaches_high_water(usage: u64) -> bool {
+    usage >= MEMORY_USAGE_HIGH_WATER.load(Ordering::Acquire)
+}
+
+/// Check the configured high-water mark against freshly sampled RSS. An
+/// unavailable RSS sample is not evidence of safe headroom.
+pub fn sample_memory_high_water() -> Option<bool> {
+    fail_point!("memory_usage_reaches_high_water", |_| Some(true));
+    #[cfg(target_os = "linux")]
+    {
+        sample_process_rss().map(reaches_high_water)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Register the throttling level so that

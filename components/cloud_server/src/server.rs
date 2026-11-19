@@ -185,6 +185,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
         scheduler_runtime: Option<ScalableTokioRuntime>,
         health_controller: HealthController,
+        foreground_read_latency: Option<prometheus::Histogram>,
     ) -> Result<Self> {
         // A helper thread (or pool) for transport layer.
         let stats_pool = if cfg.value().stats_concurrency > 0 {
@@ -231,6 +232,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             txn_protocol_admission.clone(),
             rpc_worker_pool,
             rpc_worker_runtime_config.clone(),
+            foreground_read_latency,
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;

@@ -109,6 +109,9 @@ use crate::{
     *,
 };
 
+mod observation;
+pub use observation::CompactionObservation;
+use observation::{CompactionObserver, OBSERVED_COMPACTION, ObservedCompaction};
 pub mod prefetch;
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
@@ -365,6 +368,7 @@ pub struct CompactionClient {
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
     columnar_meta_cache: ColumnarMetaCache,
+    observer: Option<Arc<CompactionObserver>>,
 }
 
 impl CompactionClient {
@@ -399,7 +403,15 @@ impl CompactionClient {
             local_dirs,
             for_restore,
             columnar_meta_cache,
+            observer: None,
         }
+    }
+
+    pub(crate) fn with_observation(mut self, enabled: bool) -> Self {
+        if enabled && !self.for_restore {
+            self.observer = Some(Arc::new(CompactionObserver::default()));
+        }
+        self
     }
 
     pub fn add_remote_compactor(&self, remote_url: String) {
@@ -474,6 +486,9 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+        if self.observer.is_some() {
+            let _ = OBSERVED_COMPACTION.try_with(ObservedCompaction::enter_client);
+        }
         #[cfg(debug_assertions)]
         req.debug_assert_input_files_match_inputs();
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
@@ -514,7 +529,7 @@ impl CompactionClient {
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
-            local_compact(&ctx).await
+            self.execute_local(&ctx).await
         } else {
             let tag = ShardTag::from_comp_req(req.as_ref());
             let mut bo =
@@ -525,7 +540,7 @@ impl CompactionClient {
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
                             warn!("{} fall back to local compact: {:?}", tag, e);
-                            break local_compact(&ctx).await;
+                            break self.execute_local(&ctx).await;
                         } else {
                             warn!("{} remote compactor is incompatible: {:?}", tag, e);
                             break Err(FallbackLocalCompactorDisabled);
@@ -571,7 +586,7 @@ impl CompactionClient {
 
                         if delay.is_err() || remote_compactor.remote_url.is_empty() {
                             if self.allow_fallback_local {
-                                break local_compact(&ctx).await;
+                                break self.execute_local(&ctx).await;
                             } else {
                                 warn!("{} no remote compactor available", tag);
                                 break Err(FallbackLocalCompactorDisabled);
@@ -582,6 +597,13 @@ impl CompactionClient {
                 }
             }
         }
+    }
+
+    async fn execute_local(&self, ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
+        if self.observer.is_some() {
+            let _ = OBSERVED_COMPACTION.try_with(ObservedCompaction::start_local);
+        }
+        local_compact(ctx).await
     }
 
     async fn remote_compact(
@@ -2727,19 +2749,12 @@ impl Engine {
         // file-GC trigger whose candidate is in the moved set. Rewriting a
         // movable file is wasted: l0_compact keeps every tombstone either
         // way, and a deeper L1Plus compaction drops them, so take the move.
-        if let Some(res) = self.try_move_down_l0(shard, &data) {
-            let candidate_moved =
-                candidate.is_none_or(|id| res.get_compaction().get_top_deletes().contains(&id));
-            if candidate_moved {
-                info!("{} move down l0", tag);
-                return Some(Ok(res));
-            }
-            // Candidate not movable (multi-CF, older overlap below, or L1
-            // overlap): discard the move-down and rewrite it instead.
+        if let Some(res) = self.select_l0_move_down(shard, &data, candidate) {
+            info!("{} move down l0", tag);
+            return Some(Ok(res));
         }
-        let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
-        let l0_input_indices =
-            Self::select_l0_input_indices(&data, candidate, &unconverted_l0s, tag)?;
+        // If a file-GC candidate is not movable, rewrite it instead.
+        let l0_input_indices = Self::select_l0_rewrite_inputs(shard, &data, candidate)?;
 
         let mut req = self.new_compact_request_with_shard(shard);
         let mut l0_tbls: Vec<u64> = Vec::with_capacity(l0_input_indices.len());
@@ -2830,6 +2845,26 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
+    fn select_l0_move_down(
+        &self,
+        shard: &Shard,
+        data: &ShardData,
+        candidate: Option<u64>,
+    ) -> Option<pb::ChangeSet> {
+        self.try_move_down_l0(shard, data).filter(|cs| {
+            candidate.is_none_or(|id| cs.get_compaction().get_top_deletes().contains(&id))
+        })
+    }
+
+    fn select_l0_rewrite_inputs(
+        shard: &Shard,
+        data: &ShardData,
+        candidate: Option<u64>,
+    ) -> Option<Vec<usize>> {
+        let unconverted = data.get_unconverted_l0s().iter().copied().collect();
+        Self::select_l0_input_indices(data, candidate, &unconverted, shard.tag())
+    }
+
     fn try_move_down_l0(&self, shard: &Shard, shard_data: &ShardData) -> Option<pb::ChangeSet> {
         if !shard_data.l0_tbls.iter().any(|l0| l0.is_write_cf_only()) {
             return None;
@@ -2894,15 +2929,15 @@ impl Engine {
         Some(cs)
     }
 
-    async fn trigger_l1_plus_compaction(
+    fn select_l1_plus_inputs<'a>(
         &self,
         shard: &Shard,
+        data: &'a ShardData,
         cf: isize,
         level: usize,
         file_gc: bool,
-    ) -> Option<Result<pb::ChangeSet>> {
+    ) -> Option<L1PlusSelection<'a>> {
         let tag = shard.tag();
-        let data = shard.get_data();
         let scf = data.get_cf(cf as usize);
         let bottommost_level = scf.levels.last().unwrap().level;
         // A bottommost-level pick rewrites in place: there is no lower level, so
@@ -2923,9 +2958,8 @@ impl Engine {
             info!("{} no upper level {} table", tag, level - 1);
             return None;
         }
-        let no_lower_tables: [sstable::SsTable; 0] = [];
         let lower_tables: &[sstable::SsTable] = if is_bottommost_level {
-            &no_lower_tables
+            &[]
         } else {
             &scf.levels[level].tables
         };
@@ -2962,7 +2996,6 @@ impl Engine {
         } else {
             Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
         };
-        let trigger_kind = if file_gc { "file_gc" } else { "size" };
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
         // reclaimable candidate per trigger is enough — the tick re-triggers.
@@ -2975,6 +3008,39 @@ impl Engine {
                 MAX_COMPACTION_EXPAND_SIZE,
             );
         }
+        // File GC below this point must rewrite to reclaim data rather than
+        // deferring the drop to a later bottommost-level in-place rewrite.
+        let move_down = pick.lower_left_idx == pick.lower_right_idx
+            && cf as usize == WRITE_CF
+            && (!file_gc || level + 1 < bottommost_level);
+        Some(L1PlusSelection {
+            upper_level_candidates,
+            lower_tables,
+            pick,
+            move_down,
+            bottommost_level,
+        })
+    }
+
+    async fn trigger_l1_plus_compaction(
+        &self,
+        shard: &Shard,
+        cf: isize,
+        level: usize,
+        file_gc: bool,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+        let L1PlusSelection {
+            upper_level_candidates,
+            lower_tables,
+            pick,
+            move_down,
+            bottommost_level,
+        } = self.select_l1_plus_inputs(shard, &data, cf, level, file_gc)?;
+        let scf = data.get_cf(cf as usize);
+        let is_bottommost_level = level == bottommost_level;
+        let trigger_kind = if file_gc { "file_gc" } else { "size" };
         let L1PlusInputPick {
             upper_left_idx,
             upper_right_idx,
@@ -2992,17 +3058,7 @@ impl Engine {
             .iter()
             .map(|t| t.id())
             .collect();
-        // A file-level GC pick above `bottommost_level - 1` takes the
-        // metadata-only move-down: the moved file stays inside the tick's
-        // scan range and is re-picked one level lower on the next trigger.
-        // From `bottommost_level - 1` down, move-down would only defer the drop
-        // to a later bottommost-level in-place rewrite, so rewrite right away to
-        // drop the reclaimable data in one pass.
-        let move_down_allowed = level + 1 < bottommost_level;
-        if lower_level_table_ids.is_empty()
-            && cf as usize == WRITE_CF
-            && (!file_gc || move_down_allowed)
-        {
+        if move_down {
             info!("move down L{} CF{} for {}", level, cf, tag);
             // Move down. only write CF benefits from this optimization.
             let mut comp = pb::Compaction::new();
@@ -4620,6 +4676,14 @@ impl Engine {
         self.get_shard(region_id)
             .map_or(0.into(), |shard| *shard.max_used_gc_safe_point.rl())
     }
+}
+
+struct L1PlusSelection<'a> {
+    upper_level_candidates: Arc<Vec<sstable::SsTable>>,
+    lower_tables: &'a [sstable::SsTable],
+    pick: L1PlusInputPick,
+    move_down: bool,
+    bottommost_level: usize,
 }
 
 /// L1Plus input window: upper-level candidate range + lower-level overlap
@@ -9366,6 +9430,7 @@ pub(crate) enum CompactMsg {
     Finish {
         task_id: u64,
         id_ver: IdVer,
+        reached_client: bool,
         // This variant is too large(256 bytes). Box it to reduce size.
         result: Box<Option<Result<pb::ChangeSet>>>,
     },
@@ -9387,10 +9452,15 @@ pub(crate) enum CompactMsg {
     /// compactions.
     ///
     /// `seq` is the maximum log index sequence of scheduled compactions.
-    Pause { id_ver: IdVer, seq: u64 },
+    Pause {
+        id_ver: IdVer,
+        seq: u64,
+    },
 
     /// Resume compaction for previously blocked keyspace shards.
     UnblockKeyspace,
+
+    Observe(tokio::sync::oneshot::Sender<Option<CompactionObservation>>),
 
     /// Stop background compact thread.
     Stop,
@@ -9464,8 +9534,9 @@ impl CompactRunner {
                 CompactMsg::Finish {
                     task_id,
                     id_ver,
+                    reached_client,
                     result,
-                } => self.compaction_finished(id_ver, task_id, *result),
+                } => self.compaction_finished(id_ver, task_id, *result, reached_client),
 
                 CompactMsg::Applied(id_ver) => self.compaction_applied(id_ver),
 
@@ -9486,6 +9557,12 @@ impl CompactRunner {
                 }
 
                 CompactMsg::UnblockKeyspace => self.schedule_unblocked_compaction(),
+
+                CompactMsg::Observe(reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.observe());
+                    }
+                }
 
                 CompactMsg::Stop => {
                     info!(
@@ -9543,11 +9620,25 @@ impl CompactRunner {
         self.thread_pool
             .spawn(tikv_util::init_task_local(async move {
                 tikv_util::set_current_region(id_ver.id);
-                let result = Box::new(engine.compact(shard).await);
+                let (result, reached_client) = if let Some(observer) = &engine.comp_client.observer
+                {
+                    OBSERVED_COMPACTION
+                        .scope(ObservedCompaction::new(observer.clone()), async {
+                            let result = engine.compact(shard).await;
+                            (
+                                result,
+                                OBSERVED_COMPACTION.with(ObservedCompaction::reached_client),
+                            )
+                        })
+                        .await
+                } else {
+                    (engine.compact(shard).await, false)
+                };
                 engine.send_compact_msg(CompactMsg::Finish {
                     task_id,
                     id_ver,
-                    result,
+                    reached_client,
+                    result: Box::new(result),
                 });
             }));
     }
@@ -9557,6 +9648,7 @@ impl CompactRunner {
         id_ver: IdVer,
         task_id: u64,
         result: Option<Result<pb::ChangeSet>>,
+        reached_client: bool,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
         let obsolete = match self.running.get(&id_ver) {
@@ -9581,6 +9673,9 @@ impl CompactRunner {
 
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
+                if reached_client {
+                    self.observe_success();
+                }
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["success"])
                     .inc();
@@ -10010,7 +10105,7 @@ mod tests {
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
 
-        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
+        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())), false);
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));

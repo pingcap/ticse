@@ -38,6 +38,7 @@ use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
     KvEngineConfig,
+    config::LocalCompactionAdmissionMode,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
@@ -202,6 +203,7 @@ pub struct TikvServer {
     io_rate_limiter: Arc<IoRateLimiter>,
     flow_controller: Arc<FlowController>,
     resource_controller: ResourceController,
+    foreground_read_latency: Option<prometheus::Histogram>,
     dfs: Arc<dyn Dfs>,
     #[cfg(feature = "testexport")]
     pub test_export: TestExport,
@@ -528,6 +530,7 @@ impl TikvServer {
             io_rate_limiter,
             flow_controller: Arc::new(flow_controller),
             resource_controller,
+            foreground_read_latency: None,
             dfs,
 
             #[cfg(feature = "testexport")]
@@ -543,6 +546,12 @@ impl TikvServer {
         self.check_conflict_addr();
         self.init_fs();
         self.init_yatp();
+        if self.config.kvengine.local_compaction_admission.mode
+            == LocalCompactionAdmissionMode::Observe
+        {
+            self.foreground_read_latency =
+                Some(crate::local_compaction_admission::read_histogram());
+        }
         let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
         self.init_raftkv(&store_meta);
 
@@ -569,6 +578,15 @@ impl TikvServer {
             self.run_prometheus_push();
         }
         self.resource_controller.run();
+        if let Some(read_latency) = self.foreground_read_latency.take() {
+            crate::local_compaction_admission::spawn(
+                &self.background_worker,
+                self.raw_engines.kv.clone(),
+                self.resource_controller.total_cpu_monitor(),
+                read_latency,
+                &self.config.kvengine.local_compaction_admission,
+            );
+        }
     }
 
     fn run_prometheus_push(&mut self) {
@@ -1080,6 +1098,7 @@ impl TikvServer {
             check_leader_scheduler,
             scheduler_runtime,
             health_controller.clone(),
+            self.foreground_read_latency.clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
         cfg_controller.register(
@@ -1532,6 +1551,8 @@ impl TikvServer {
             }
         }
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
+        kv_opts.observe_local_compaction =
+            conf.kvengine.local_compaction_admission.mode == LocalCompactionAdmissionMode::Observe;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
         kv_opts.enable_crossbeam_memtable = conf.kvengine.enable_crossbeam_memtable;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
@@ -1943,10 +1964,13 @@ impl TikvServer {
             Box::new(read_subscriber.clone()),
         );
         // Total CPU subscriber
-        let total_cpu_subscriber = TotalCpuSubscriber::new(
-            resource_controller.total_cpu_monitor(),
-            config.resource_control.clone(),
-        );
+        let total_cpu_monitor = resource_controller.total_cpu_monitor();
+        if config.kvengine.local_compaction_admission.mode == LocalCompactionAdmissionMode::Observe
+        {
+            total_cpu_monitor.enable_pressure_history();
+        }
+        let total_cpu_subscriber =
+            TotalCpuSubscriber::new(total_cpu_monitor, config.resource_control.clone());
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::Total,

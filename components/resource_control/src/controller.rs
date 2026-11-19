@@ -108,6 +108,9 @@ impl ResourceController {
         let controller = self.clone();
         let mut collector = ResourceCollector::new(self.dir.clone());
         collector.for_test(self.for_test);
+        collector.collect_cpu_pressure(self.total_cpu_monitor.pressure_history_enabled());
+        self.total_cpu_monitor
+            .set_pressure_interval(self.event_hub.get_stats_interval());
         std::thread::spawn(move || {
             loop {
                 thread::sleep(controller.event_hub.get_stats_interval());

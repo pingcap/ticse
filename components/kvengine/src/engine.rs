@@ -215,7 +215,8 @@ impl Engine {
                 opts.local_dirs.clone(),
                 opts.for_restore,
                 columnar_meta_cache,
-            ),
+            )
+            .with_observation(opts.observe_local_compaction),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
             rate_limiter,
@@ -1586,6 +1587,16 @@ impl EngineCore {
         fail::fail_point!("engine_is_critical_low_space", |_| true);
 
         is_critical_low_space(disk::get_disk_capacity(), self.available_space())
+    }
+
+    /// Sample local disks for shadow admission. The existing engine guard
+    /// additionally covers the store's configured capacity and reserved space.
+    pub fn sample_critical_low_space(&self) -> Option<bool> {
+        if self.is_critical_low_space() {
+            return Some(true);
+        }
+        let (capacity, available) = disk::get_disks_stats(&self.opts.local_dirs).ok()?;
+        (capacity != 0).then(|| is_critical_low_space(capacity, available))
     }
 
     pub fn set_available_space(&self, bytes: u64) {

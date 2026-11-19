@@ -564,6 +564,13 @@
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
 
+## Restart-only, observation only: does not change compaction placement.
+## See doc/features/local-compaction-admission.md before enabling.
+# [kvengine.local-compaction-admission]
+# mode = "off"
+# read-p999-budget = "0s" # Required in observe mode; use a warm foreground baseline.
+# stall-timeout = "0s" # Required in observe mode; use a warm compaction baseline.
+
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
 ## Requires restart and a PD version supporting WatchGCStates. When enabled,

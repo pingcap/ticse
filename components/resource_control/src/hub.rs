@@ -26,7 +26,7 @@ use tikv_util::info;
 
 use crate::{
     AtomicDuration, Config, CpuType, GlobalInstantUsages, Metric, Resource, ResourceEvent,
-    ResourceSubscriber, ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
+    ResourceSubscriber, ResourceType, ResourceUsage, Scope, Severity, TimeUnit, Usages,
     metrics::RESOURCE_CONTROL_TICKS_TOTAL,
 };
 
@@ -297,6 +297,26 @@ impl EventHub {
                     return false;
                 }
                 metrics.push(*metric);
+            }
+            ResourceEvent::CollectProcessCpu(sample) => {
+                // Pass collection-time evidence straight to total CPU
+                // subscribers, and keep the legacy aggregate/ratio intact.
+                let total = ResourceType::Cpu {
+                    cpu_type: CpuType::Total,
+                };
+                if let Some(subscribers) = data.subscribers.get_mut(&total) {
+                    for sub in subscribers {
+                        sub.on_event(event);
+                    }
+                }
+                metrics.push(Metric {
+                    resource: Resource::Cpu {
+                        cpu_type: CpuType::Total,
+                        cpu_time: sample.cpu_seconds,
+                    },
+                    scope: Scope::Global,
+                    severity: Severity::Normal,
+                });
             }
             ResourceEvent::DispatchUsages(_usages) => {
                 if !self.enabled.load(Relaxed) {
