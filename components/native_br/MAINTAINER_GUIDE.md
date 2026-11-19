@@ -139,8 +139,82 @@ This is the only "map" section; details are elsewhere.
   Lock resolution and transaction status reconstruction for correctness.
 - `limiter.rs` and `tikv.rs`:
   Throughput limiter and store file existence cache.
+- `packed_reader/` (`mod.rs`, `http.rs`, `observability.rs`):
+  Read-only raw KV range access to one packed backup through kvengine
+  snapshots and its HTTP Unix-socket transport.
+
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
+
+## Packed backup range reader
+
+`PackedBackupReader` is the narrow storage boundary used by offline tools.
+It accepts one half-open TiDB inner-key range, adds the API V2 keyspace prefix
+recorded in the packed manifest, and streams visible raw key-value pairs at
+`backup_ts` by default. Callers may select a timestamp in the inclusive
+`[safe_ts, backup_ts]` range. Emitted keys have the prefix removed again. The
+reader does not parse TiDB schema, table IDs, or row values.
+
+The caller supplies the process-wide legacy master key when constructing the
+reader. Shards carrying the legacy exported-key property use that key, while
+CMEK shards continue to resolve their KMS and data-key metadata through
+`EncryptionKeyManager`. The reader owns the shared snapshot resources, including
+the transaction chunk manager required by `SnapCtx`. `PackedContentDfs` only
+maps and reads content objects; it must not own the manager, which holds a DFS
+reference and would create a strong reference cycle.
+
+The scan must preserve three invariants. Packed shards must cover the entire
+requested range without a gap. Reads use `WRITE_CF` and the manifest timestamp
+through `SnapAccess`, so file lookup, decompression, checksums, and MVCC
+visibility stay in kvengine. Snapshot construction receives the current
+shard-local scan range as a hint and prepares only overlapping SSTs; SSTs with
+missing bounds are retained conservatively. Finally, each shard snapshot stays
+inside one lazy shard stream. Polling creates the current snapshot and yields
+batches on demand; the next shard starts only after the current stream finishes.
+Dropping the stream releases its snapshot directly, with no coordinator or
+background shard task. HTTP scan consumers run on a dedicated Tokio runtime.
+Its worker-thread count limits parallel execution across requests, not the
+number of snapshots retained by tasks waiting on I/O or HTTP backpressure.
+
+`cse-ctl packed-backup-dumper` loads one fixed metadata path, manifest, legacy master key, and
+reader before starting native_br's `PackedReaderHttpServer`. Its optional
+`--snapshot` argument selects a timestamp in the manifest's inclusive
+`[safe_ts, backup_ts]` range. `--strict-file-memory-quota` and
+`--strict-file-memory-quota-wait-timeout` set the reader's shared snapshot
+memory bound, defaulting to 80% of total memory and 2 s. The metadata path
+uses the same `<bucket-or-container>/<meta-object-key>` format as cloud_worker's
+copy-packed and restore-packed APIs. Its storage name must match the DFS
+environment configuration; the object key includes any DFS prefix. The DFS
+backend, bucket or container, endpoint, credentials, region, and prefix come
+from `DFS_*` environment variables. The same read-only DFS instance loads the
+manifest and its content objects. This keeps the reader's
+`EncryptionKeyManager` and its CMEK data-key cache alive across range requests.
+
+`PackedReaderHttpServer` owns the Unix-socket and HTTP protocol so non-CLI
+callers and integration tests do not depend on cse-ctl. An existing socket path
+is a bind error, regardless of whether its listener is live. An inode-checked
+guard makes a best-effort attempt to remove the socket created by this process
+when serving stops, including graceful SIGINT and SIGTERM shutdown. The server
+accepts HTTP/2 connections only: scan completion and failures travel in
+HTTP/2 trailing HEADERS frames, and hyper 0.14 emits response trailers only on
+HTTP/2. Its HTTP/1.1
+codec drops trailers silently, which would let a client treat a truncated scan
+as complete.
+`GET /shards?start_key_hex=<hex>&end_key_hex=<hex>` returns the ordered
+intersections of the requested inner range with packed shard ranges without
+loading snapshots or content objects. `GET /data?start_key_hex=<hex>&end_key_hex=<hex>`
+returns the repeated `(u32_le key_len, u32_le value_len, key, value)` frames as
+the former stdout interface. A response is complete only when its HTTP/2
+trailing HEADERS frame contains `x-dumper-scan-status: complete`. Known scan failures use `failed` plus
+a percent-encoded UTF-8 message in `x-dumper-scan-error`; a missing trailer is
+also incomplete. `GET /metrics` exposes the process-wide Prometheus registry on
+the same HTTP connection.
+
+Packed-reader Prometheus counters report scanned shards, emitted KV, SST
+selection and object reads. Histograms report snapshot, object-read and
+iteration latency per operation. These observations stay inside the packed
+reader and dumper command; generic kvengine metadata and writer paths have no
+packed-export hooks.
 
 ### Backup request ownership invariant
 
@@ -958,6 +1032,14 @@ Restore:
 
 WAL:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.
+
+Packed reader:
+- `native_br_packed_reader_scanned_shards_total` and
+  `native_br_packed_reader_emitted_kv_total` report completed scan work.
+- `native_br_packed_reader_ssts_total{state=...}` reports candidate, retained,
+  and missing-bound SST observations.
+- `native_br_packed_reader_phase_duration_seconds{phase=...}` reports
+  per-operation snapshot, object-read, and iteration latency.
 
 Interpretation hints:
 - A rising WAL epoch overwritten count usually means DFS is lagging.

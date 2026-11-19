@@ -81,7 +81,7 @@ make_static_metric! {
 lazy_static! {
     pub static ref UPLOAD_REJECTIONS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_upload_rejections_total",
-        "Upload requests rejected by resource admission",
+        "Rejected uploads by endpoint and bounded reason (no keyspace labels)",
         &["endpoint", "reason"]
     )
     .unwrap();

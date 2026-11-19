@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod active_keyspace;
 mod context;
 mod future_pool;
 mod metrics;
@@ -10,9 +11,11 @@ mod tokio_pool;
 
 use std::{
     array,
+    borrow::Cow,
     cell::RefCell,
     collections::HashMap,
     mem::size_of,
+    ops::RangeInclusive,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -20,6 +23,8 @@ use std::{
     time::Instant as StdInstant,
 };
 
+pub use active_keyspace::KeyspaceGroupKey;
+use active_keyspace::{ActiveKeyspaceClassifier, ActiveKeyspaceMetrics};
 use cpu_time::ThreadTime;
 use crossbeam::queue::SegQueue;
 use fail::fail_point;
@@ -27,7 +32,7 @@ pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
 pub use metrics::{YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics};
 use parking_lot::{Mutex, RwLock};
-pub use poll_fairness::KeyspaceFairnessRecorder;
+pub use poll_fairness::{KeyspaceFairnessLedger, KeyspaceFairnessRecorder, PollCharge};
 use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
 use rand::prelude::*;
 pub use task_metrics::KeyspaceTaskObserver;
@@ -51,6 +56,11 @@ use crate::{
 };
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// Valid nonzero values of a keyspace fair queue's `max_active_keyspaces`.
+/// The lower bound leaves at least one shared lane. The upper bound keeps the
+/// promotion threshold of `1 / K` usage share high enough that active-set
+/// replacement stays rare, which keeps groups left by replaced members few.
+pub const MAX_ACTIVE_KEYSPACES_RANGE: RangeInclusive<usize> = 2..=32;
 const FAIR_CPU_CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_millis(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
 const TASK_METADATA_FLAG_FAIR_CPU_GATED: u8 = 0b0000_0001;
@@ -525,6 +535,17 @@ impl<T: PoolTicker> YatpPoolRunner<T> {
     }
 }
 
+/// Task ordering within a keyspace selected by the outer fair queue.
+#[derive(Clone, Copy, Default)]
+pub enum KeyspaceQueuePolicy {
+    /// Prefer tasks with less accumulated query execution time.
+    #[default]
+    Multilevel,
+    /// Run ready task slices in enqueue order, ignoring priority and query
+    /// history.
+    Fifo,
+}
+
 pub struct YatpPoolBuilder<T: PoolTicker> {
     name_prefix: Option<String>,
     ticker: TickerWrapper<T>,
@@ -532,6 +553,8 @@ pub struct YatpPoolBuilder<T: PoolTicker> {
     before_stop: Option<Arc<dyn Fn() + Send + Sync>>,
     before_pause: Option<Arc<dyn Fn() + Send + Sync>>,
     keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+    keyspace_queue_policy: KeyspaceQueuePolicy,
+    max_active_keyspaces: usize,
     min_thread_count: usize,
     core_thread_count: usize,
     max_thread_count: usize,
@@ -548,6 +571,8 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
             before_stop: None,
             before_pause: None,
             keyspace_metrics: None,
+            keyspace_queue_policy: KeyspaceQueuePolicy::default(),
+            max_active_keyspaces: 0,
             min_thread_count: 1,
             core_thread_count: 1,
             max_thread_count: 1,
@@ -594,6 +619,22 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
     /// Sets metrics used by the keyspace-fair pool.
     pub fn keyspace_metrics(&mut self, metrics: Option<Arc<KeyspaceMetrics>>) -> &mut Self {
         self.keyspace_metrics = metrics;
+        self
+    }
+
+    /// Selects task ordering inside each keyspace. Defaults to multilevel.
+    /// This does not affect keyspace fairness, admission or poll accounting.
+    pub fn keyspace_queue_policy(&mut self, policy: KeyspaceQueuePolicy) -> &mut Self {
+        self.keyspace_queue_policy = policy;
+        self
+    }
+
+    /// Bounds the keyspace-fair pool's groups to at most `max_active_keyspaces`
+    /// dedicated keyspace groups plus `max_active_keyspaces / 2` shared lanes
+    /// for all other keyspaces. Zero, the default, gives every keyspace its
+    /// own group. A nonzero value must be at least 2.
+    pub fn max_active_keyspaces(&mut self, max_active_keyspaces: usize) -> &mut Self {
+        self.max_active_keyspaces = max_active_keyspaces;
         self
     }
 
@@ -653,8 +694,11 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
         let (builder, read_pool_runner) = self.create_builder();
         let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
         let queue = Arc::new(YatpKeyspaceFairQueue::new(
+            name,
             self.keyspace_metrics.clone(),
             admission_controller,
+            self.keyspace_queue_policy,
+            self.max_active_keyspaces,
         ));
         let keyspace_fair_queue = queue.clone();
         let custom_builder = CustomBuilder::new(CustomConfig::default().name(Some(name)), queue);
@@ -697,15 +741,22 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
 /// original YATP future [`TaskCell`] for execution.
 struct KeyspaceFairTaskCell {
     task_cell: TaskCell,
+    /// Group the task slice was pushed into.
+    group: KeyspaceGroupKey,
     fair_queue_popped_task_count_at_push: u64,
     // current_pop_waits only presents when task cell is pop
     current_pop_waits: Option<u64>,
 }
 
 impl KeyspaceFairTaskCell {
-    fn new(task_cell: TaskCell, fair_queue_popped_task_count_at_push: u64) -> Self {
+    fn new(
+        task_cell: TaskCell,
+        group: KeyspaceGroupKey,
+        fair_queue_popped_task_count_at_push: u64,
+    ) -> Self {
         Self {
             task_cell,
+            group,
             fair_queue_popped_task_count_at_push,
             current_pop_waits: None,
         }
@@ -731,15 +782,18 @@ impl YatpTaskCell for KeyspaceFairTaskCell {
 ///
 /// The outer [`MultiGroupFairQueue`] decides which keyspace should run next by
 /// virtual time. Once a keyspace is selected, this inner queue chooses a task
-/// inside that keyspace with YATP-style multilevel feedback scheduling.
+/// inside that keyspace using the configured policy. FIFO uses one queue and
+/// does not track query execution history. Yielded or woken tasks join its
+/// tail.
 ///
-/// Tasks are assigned to levels by [`multilevel::TaskLevelManager`], using the
-/// same default thresholds as YATP's built-in multilevel queue: level 1 after
-/// 5ms accumulated running time, level 2 after 100ms, and a 10s elapsed-map
-/// cleanup interval. Pop selection follows the built-in queue's initial level
-/// preference: level 0 is selected with 80% probability, while the remaining
-/// levels are selected with a 4:1 chance ratio. If the selected level is empty,
-/// pop scans the following levels and returns the first available task.
+/// With multilevel scheduling, tasks are assigned to levels by
+/// [`multilevel::TaskLevelManager`], using the same default thresholds as
+/// YATP's built-in multilevel queue: level 1 after 5ms accumulated running
+/// time, level 2 after 100ms, and a 10s elapsed-map cleanup interval. Pop
+/// selection follows the built-in queue's initial level preference: level 0 is
+/// selected with 80% probability, while the remaining levels are selected with
+/// a 4:1 chance ratio. If the selected level is empty, pop scans the following
+/// levels and returns the first available task.
 ///
 /// This is intentionally a lightweight group-local queue, not a full copy of
 /// YATP's built-in multilevel queue. It has no worker-local queues, and it does
@@ -752,7 +806,7 @@ impl YatpTaskCell for KeyspaceFairTaskCell {
 /// the task is counted by `len` until it is popped. The count is used by the
 /// outer fair queue as a readiness hint for this keyspace, so queue operations
 /// should stay short and non-blocking.
-struct MultiLevelInnerQueue {
+struct KeyspaceInnerQueue {
     /// Metric handles for the keyspace represented by this inner queue.
     metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
     /// Number of task slices popped from the keyspace fair queue for
@@ -764,19 +818,25 @@ struct MultiLevelInnerQueue {
     /// Latest task-slice pop time as nanoseconds after the origin, plus one.
     /// Zero means this keyspace has not popped a slice yet.
     last_task_slice_pop_time_nanos: AtomicU64,
-    /// Tracks cumulative task running time and updates each task's level.
-    level_manager: multilevel::TaskLevelManager,
-    /// One concurrent FIFO queue per YATP multilevel priority level.
-    levels: [SegQueue<KeyspaceFairTaskCell>; multilevel::LEVEL_NUM],
+    queues: KeyspaceTaskQueues,
     /// Count of tasks covered by this queue; it may include an in-progress push
-    /// before the task is visible in levels.
+    /// before the task is visible in its queue.
     len: AtomicUsize,
 }
 
-impl MultiLevelInnerQueue {
+enum KeyspaceTaskQueues {
+    Fifo(SegQueue<KeyspaceFairTaskCell>),
+    Multilevel {
+        level_manager: multilevel::TaskLevelManager,
+        levels: [SegQueue<KeyspaceFairTaskCell>; multilevel::LEVEL_NUM],
+    },
+}
+
+impl KeyspaceInnerQueue {
     fn new_with_config(
         metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
         fair_queue_popped_task_count: Arc<AtomicU64>,
+        policy: KeyspaceQueuePolicy,
         level_time_threshold: [Duration; multilevel::LEVEL_NUM - 1],
         cleanup_interval: Option<Duration>,
     ) -> Self {
@@ -785,57 +845,54 @@ impl MultiLevelInnerQueue {
             fair_queue_popped_task_count,
             task_slice_time_origin: StdInstant::now(),
             last_task_slice_pop_time_nanos: AtomicU64::new(0),
-            level_manager: multilevel::TaskLevelManager::new(
-                level_time_threshold,
-                cleanup_interval,
-            ),
-            levels: array::from_fn(|_| SegQueue::new()),
+            queues: match policy {
+                KeyspaceQueuePolicy::Fifo => KeyspaceTaskQueues::Fifo(SegQueue::new()),
+                KeyspaceQueuePolicy::Multilevel => KeyspaceTaskQueues::Multilevel {
+                    level_manager: multilevel::TaskLevelManager::new(
+                        level_time_threshold,
+                        cleanup_interval,
+                    ),
+                    levels: array::from_fn(|_| SegQueue::new()),
+                },
+            },
             len: AtomicUsize::new(0),
         }
     }
 }
 
-impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
+impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
     fn push(&self, mut task_cell: KeyspaceFairTaskCell) {
-        self.level_manager.adjust_task_level(&mut task_cell);
-        let level = task_cell.mut_extras().current_level() as usize;
-        // Count before publishing into the level queue. If the task were
+        let queue = match &self.queues {
+            KeyspaceTaskQueues::Fifo(queue) => queue,
+            KeyspaceTaskQueues::Multilevel {
+                level_manager,
+                levels,
+            } => {
+                level_manager.adjust_task_level(&mut task_cell);
+                &levels[task_cell.mut_extras().current_level() as usize]
+            }
+        };
+        // Count before publishing into the queue. If the task were
         // published first, a racing pop could take it and decrement len before
         // this push increments it.
         let queue_len = self.len.fetch_add(1, Ordering::AcqRel);
         if let Some(metrics) = self.metrics.as_ref() {
             metrics.observe_fair_queue_length(queue_len);
         }
-        self.levels[level].push(task_cell);
+        queue.push(task_cell);
     }
 
     fn pop(&self) -> Option<KeyspaceFairTaskCell> {
-        let expected_level = self.next_level();
-        for level in expected_level..expected_level + multilevel::LEVEL_NUM {
-            if let Some(task_cell) = self.levels[level % multilevel::LEVEL_NUM].pop() {
-                self.len.fetch_sub(1, Ordering::AcqRel);
-                let mut task_cell = task_cell;
-                let popped_before_current = self
-                    .fair_queue_popped_task_count
-                    .fetch_add(1, Ordering::Relaxed);
-                task_cell.set_current_pop_waits(
-                    popped_before_current
-                        .saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
-                );
-                if let Some(metrics) = self.metrics.as_ref() {
-                    let enqueue_time = task_cell.mut_extras().schedule_time();
-                    let schedule_interval =
-                        self.task_slice_schedule_interval(enqueue_time, StdInstant::now());
-
-                    metrics.observe_fair_queue_popped_task_slice(&mut task_cell);
-                    if let Some(schedule_interval) = schedule_interval {
-                        metrics.observe_fair_queue_task_slice_schedule_interval(schedule_interval);
-                    }
-                }
-                return Some(task_cell);
+        let task_cell = match &self.queues {
+            KeyspaceTaskQueues::Fifo(queue) => queue.pop(),
+            KeyspaceTaskQueues::Multilevel { levels, .. } => {
+                let expected_level = Self::next_level();
+                (expected_level..expected_level + multilevel::LEVEL_NUM)
+                    .find_map(|level| levels[level % multilevel::LEVEL_NUM].pop())
             }
-        }
-        None
+        }?;
+        self.len.fetch_sub(1, Ordering::AcqRel);
+        Some(task_cell)
     }
 
     fn len(&self) -> usize {
@@ -843,11 +900,36 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
     }
 }
 
-impl MultiLevelInnerQueue {
+impl KeyspaceInnerQueue {
     const CHANCE_RATIO: u32 = 4;
     const LEVEL0_CHANCE: f64 = 0.8;
 
-    fn next_level(&self) -> usize {
+    /// Records that `task_cell`, popped from this queue, is dispatched to a
+    /// worker.
+    ///
+    /// A slice moved to another group is not a dispatch and must not be
+    /// recorded; it is recorded once by the queue that finally dispatches it.
+    /// Its schedule interval still starts from its original enqueue time.
+    fn record_dispatch(&self, task_cell: &mut KeyspaceFairTaskCell) {
+        let popped_before_current = self
+            .fair_queue_popped_task_count
+            .fetch_add(1, Ordering::Relaxed);
+        task_cell.set_current_pop_waits(
+            popped_before_current.saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
+        );
+        if let Some(metrics) = self.metrics.as_ref() {
+            let enqueue_time = task_cell.mut_extras().schedule_time();
+            let schedule_interval =
+                self.task_slice_schedule_interval(enqueue_time, StdInstant::now());
+
+            metrics.observe_fair_queue_popped_task_slice(task_cell);
+            if let Some(schedule_interval) = schedule_interval {
+                metrics.observe_fair_queue_task_slice_schedule_interval(schedule_interval);
+            }
+        }
+    }
+
+    fn next_level() -> usize {
         let mut rng = thread_rng();
         if rng.gen::<f64>() < Self::LEVEL0_CHANCE {
             0
@@ -886,17 +968,53 @@ impl MultiLevelInnerQueue {
     }
 }
 
+/// Label target of per-keyspace pool metrics.
+///
+/// In active-set mode, all long-tail keyspaces scheduled through shared lanes
+/// report to one [`KeyspaceMetricsKey::Tail`] target, so metric cardinality is
+/// bounded by the active set. Pools without an active set always use
+/// [`KeyspaceMetricsKey::Keyspace`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyspaceMetricsKey {
+    /// Metrics of one keyspace, labeled by its keyspace id.
+    Keyspace(u32),
+    /// Aggregated metrics of all long-tail keyspaces in shared lanes, labeled
+    /// `tail`.
+    Tail,
+}
+
+impl KeyspaceMetricsKey {
+    const TAIL_LABEL: &'static str = "tail";
+
+    /// Returns the `keyspace_id` label value of this target.
+    pub fn label(&self) -> Cow<'static, str> {
+        match self {
+            KeyspaceMetricsKey::Keyspace(keyspace_id) => Cow::Owned(keyspace_id.to_string()),
+            KeyspaceMetricsKey::Tail => Cow::Borrowed(Self::TAIL_LABEL),
+        }
+    }
+}
+
+impl From<KeyspaceGroupKey> for KeyspaceMetricsKey {
+    fn from(group: KeyspaceGroupKey) -> Self {
+        match group {
+            KeyspaceGroupKey::Keyspace(keyspace_id) => KeyspaceMetricsKey::Keyspace(keyspace_id),
+            KeyspaceGroupKey::Lane(_) => KeyspaceMetricsKey::Tail,
+        }
+    }
+}
+
 pub struct KeyspaceMetrics {
     /// Gauge tracking the current number of keyspace groups in the pool.
     fair_queue_keyspace_count_gauge: IntGauge,
     // keyspace metrics handles
-    handles: RwLock<HashMap<u32, Arc<KeyspaceInnerMetricsHandle>>>,
+    handles: RwLock<HashMap<KeyspaceMetricsKey, Arc<KeyspaceInnerMetricsHandle>>>,
     // per-slot locks serialize metric create/unregister for mapped keyspaces.
     slots: [Mutex<()>; KeyspaceMetrics::KEYSPACE_METRICS_SLOT_COUNT],
-    // create KeyspaceInnerMetrics function
-    create_keyspace_metrics: Box<dyn Fn(u32) -> KeyspaceInnerMetrics + Send + Sync>,
-    // unregister KeyspaceInnerMetrics function
-    unregister_keyspace_metrics: Box<dyn Fn(u32) + Send + Sync>,
+    // creates KeyspaceInnerMetrics for a `keyspace_id` label value
+    create_keyspace_metrics: Box<dyn Fn(&str) -> KeyspaceInnerMetrics + Send + Sync>,
+    // unregisters KeyspaceInnerMetrics of a `keyspace_id` label value
+    unregister_keyspace_metrics: Box<dyn Fn(&str) + Send + Sync>,
     /// Last second when inactive inner metrics cleanup was attempted.
     last_inactive_metrics_cleanup_secs: AtomicU64,
 }
@@ -908,8 +1026,8 @@ impl KeyspaceMetrics {
 
     pub fn new(
         fair_queue_keyspace_count_gauge: IntGauge,
-        create_keyspace_metrics: impl Fn(u32) -> KeyspaceInnerMetrics + Send + Sync + 'static,
-        unregister_keyspace_metrics: impl Fn(u32) + Send + Sync + 'static,
+        create_keyspace_metrics: impl Fn(&str) -> KeyspaceInnerMetrics + Send + Sync + 'static,
+        unregister_keyspace_metrics: impl Fn(&str) + Send + Sync + 'static,
     ) -> Arc<Self> {
         fair_queue_keyspace_count_gauge.set(0);
         Arc::new(Self {
@@ -930,23 +1048,23 @@ impl KeyspaceMetrics {
     #[inline]
     pub fn get_keyspace_metrics(
         self: &Arc<Self>,
-        keyspace_id: u32,
+        key: KeyspaceMetricsKey,
     ) -> Arc<KeyspaceInnerMetricsHandle> {
-        if let Some(metrics) = self.handles.read().get(&keyspace_id) {
+        if let Some(metrics) = self.handles.read().get(&key) {
             metrics.renew_active();
             return metrics.clone();
         }
 
-        let _slot_guard = self.lock_metrics_slot(keyspace_id);
-        if let Some(metrics) = self.handles.read().get(&keyspace_id) {
+        let _slot_guard = self.lock_metrics_slot(key);
+        if let Some(metrics) = self.handles.read().get(&key) {
             metrics.renew_active();
             return metrics.clone();
         }
 
-        let metrics = Arc::new(KeyspaceInnerMetricsHandle::new(self.clone(), keyspace_id));
+        let metrics = Arc::new(KeyspaceInnerMetricsHandle::new(self.clone(), key));
         metrics.renew_active();
         let mut guard = self.handles.write();
-        guard.insert(keyspace_id, metrics.clone());
+        guard.insert(key, metrics.clone());
         metrics
     }
 
@@ -976,27 +1094,27 @@ impl KeyspaceMetrics {
     }
 
     fn clear_inactive_keyspace_metrics(&self, now_secs: u64, inactive_secs: u64) -> usize {
-        let inactive_keyspaces = {
+        let inactive_keys = {
             let metrics = self.handles.read();
             metrics
                 .iter()
-                .filter_map(|(keyspace_id, metrics)| {
+                .filter_map(|(key, metrics)| {
                     (Arc::strong_count(metrics) == 1
                         && metrics.secs_since_last_active(now_secs) > inactive_secs)
-                        .then_some(*keyspace_id)
+                        .then_some(*key)
                 })
                 .collect::<Vec<_>>()
         };
-        if inactive_keyspaces.is_empty() {
+        if inactive_keys.is_empty() {
             return 0;
         }
 
         let mut removed_keyspace_count = 0;
-        for keyspace_id in inactive_keyspaces {
-            let _slot_guard = self.lock_metrics_slot(keyspace_id);
+        for key in inactive_keys {
+            let _slot_guard = self.lock_metrics_slot(key);
             let removed = {
                 let mut metrics = self.handles.write();
-                let should_remove = match metrics.get(&keyspace_id) {
+                let should_remove = match metrics.get(&key) {
                     Some(metrics) => {
                         Arc::strong_count(metrics) == 1
                             && metrics.secs_since_last_active(now_secs) > inactive_secs
@@ -1004,7 +1122,7 @@ impl KeyspaceMetrics {
                     None => false,
                 };
                 if should_remove {
-                    metrics.remove(&keyspace_id);
+                    metrics.remove(&key);
                     true
                 } else {
                     false
@@ -1012,7 +1130,7 @@ impl KeyspaceMetrics {
             };
 
             if removed {
-                (self.unregister_keyspace_metrics)(keyspace_id);
+                (self.unregister_keyspace_metrics)(&key.label());
                 removed_keyspace_count += 1;
             }
         }
@@ -1020,13 +1138,18 @@ impl KeyspaceMetrics {
     }
 
     #[inline]
-    fn lock_metrics_slot(&self, keyspace_id: u32) -> parking_lot::MutexGuard<'_, ()> {
-        self.slots[Self::keyspace_metrics_slot(keyspace_id)].lock()
+    fn lock_metrics_slot(&self, key: KeyspaceMetricsKey) -> parking_lot::MutexGuard<'_, ()> {
+        self.slots[Self::keyspace_metrics_slot(key)].lock()
     }
 
     #[inline]
-    fn keyspace_metrics_slot(keyspace_id: u32) -> usize {
-        keyspace_id as usize % Self::KEYSPACE_METRICS_SLOT_COUNT
+    fn keyspace_metrics_slot(key: KeyspaceMetricsKey) -> usize {
+        match key {
+            KeyspaceMetricsKey::Keyspace(keyspace_id) => {
+                keyspace_id as usize % Self::KEYSPACE_METRICS_SLOT_COUNT
+            }
+            KeyspaceMetricsKey::Tail => 0,
+        }
     }
 }
 
@@ -1078,8 +1201,8 @@ pub struct KeyspaceInnerMetricsHandle {
 }
 
 impl KeyspaceInnerMetricsHandle {
-    fn new(parent: Arc<KeyspaceMetrics>, keyspace_id: u32) -> Self {
-        let metrics = (parent.create_keyspace_metrics)(keyspace_id);
+    fn new(parent: Arc<KeyspaceMetrics>, key: KeyspaceMetricsKey) -> Self {
+        let metrics = (parent.create_keyspace_metrics)(&key.label());
         Self {
             last_active_seconds: AtomicU64::new(now_coarse_secs()),
             metrics,
@@ -1160,6 +1283,10 @@ impl KeyspaceInnerMetricsHandle {
 }
 
 fn now_coarse_secs() -> u64 {
+    fail_point!("yatp_keyspace_now_secs", |now| now
+        .unwrap()
+        .parse()
+        .unwrap());
     #[cfg(test)]
     if let Some(now_secs) = MOCK_NOW_COARSE_SECS.get() {
         return now_secs;
@@ -1167,35 +1294,104 @@ fn now_coarse_secs() -> u64 {
     Instant::now_coarse().second().max(0) as u64
 }
 
+/// Fair queue of keyspace groups, with virtual time measured in microseconds.
+type KeyspaceGroupQueue =
+    MultiGroupFairQueue<KeyspaceGroupKey, KeyspaceFairTaskCell, KeyspaceInnerQueue>;
+
+/// Returns the group that schedules `keyspace_id`: its own group unless an
+/// active set routes it into a shared lane.
+#[inline]
+fn route_keyspace(
+    classifier: Option<&ActiveKeyspaceClassifier>,
+    keyspace_id: u32,
+) -> KeyspaceGroupKey {
+    match classifier {
+        Some(classifier) => classifier.route(keyspace_id),
+        None => KeyspaceGroupKey::Keyspace(keyspace_id),
+    }
+}
+
+/// Keyspace fair queue's ledger for task polls: charges virtual time to
+/// groups and reports measured usage to the active-set classifier.
+struct KeyspaceGroupLedger {
+    groups: Arc<KeyspaceGroupQueue>,
+    classifier: Option<Arc<ActiveKeyspaceClassifier>>,
+}
+
+impl FairnessRecorder<KeyspaceGroupKey> for KeyspaceGroupLedger {
+    #[inline]
+    fn increase_vt(&self, group: KeyspaceGroupKey, vt: u64) {
+        self.groups.increase_vt(group, vt);
+    }
+
+    #[inline]
+    fn decrease_vt(&self, group: KeyspaceGroupKey, vt: u64) {
+        self.groups.decrease_vt(group, vt);
+    }
+}
+
+impl KeyspaceFairnessLedger for KeyspaceGroupLedger {
+    #[inline]
+    fn route(&self, keyspace_id: u32) -> KeyspaceGroupKey {
+        route_keyspace(self.classifier.as_deref(), keyspace_id)
+    }
+
+    #[inline]
+    fn record_usage(&self, keyspace_id: u32, used_us: u64) {
+        if let Some(classifier) = self.classifier.as_ref() {
+            classifier.record_usage(keyspace_id, used_us);
+        }
+    }
+}
+
+/// A task slice popped by [`YatpKeyspaceFairQueue`].
+enum PoppedTask {
+    /// The slice is dispatched to a worker.
+    Dispatch(KeyspaceFairTaskCell),
+    /// The slice waited in a lane before its keyspace was promoted and moves
+    /// to the keyspace's dedicated group instead of running.
+    Move(KeyspaceGroupKey, KeyspaceFairTaskCell),
+}
+
 /// YATP custom queue used by the unified read pool when keyspace fairness is
 /// enabled.
 ///
 /// The read-pool submit path stores a `u32` keyspace id in each task's YATP
 /// metadata with [`set_task_meta`]. `push` decodes that id and routes
-/// the task into a per-keyspace [`MultiLevelInnerQueue`]. Tasks without valid
+/// the task into a group's [`KeyspaceInnerQueue`]. Tasks without valid
 /// keyspace metadata are assigned to keyspace `0`.
 ///
-/// `pop` delegates fair keyspace selection to the wrapped
-/// [`MultiGroupFairQueue`] and then pops one task from the selected keyspace's
-/// inner multilevel queue. This type is only the YATP [`YatpTaskQueue`]
+/// Without an active set, every keyspace has its own group. With an active
+/// set (`max_active_keyspaces > 0`), at most that many heavy keyspaces have
+/// their own group and all other keyspaces share `max_active_keyspaces / 2`
+/// lanes; see [`ActiveKeyspaceClassifier`]. Only active-set mode bounds the
+/// number of groups that `pop` scans.
+///
+/// `pop` delegates fair group selection to the wrapped
+/// [`MultiGroupFairQueue`] and then pops one task from the selected group's
+/// inner queue. This type is only the YATP [`YatpTaskQueue`]
 /// adapter; the generic fairness and bounded consistency rules are documented
 /// on [`MultiGroupFairQueue`].
 ///
 /// Virtual time is accounted in microseconds. This queue does not charge
 /// virtual time by itself. Instead,
-/// [`YatpKeyspaceFairQueue::get_fairness_recorder`] returns a
-/// [`FairnessRecorder`] to the read pool, and `ObserveReadPoolTaskFuture`
-/// charges configured precharge plus measured CPU time or wall time in
-/// microseconds.
+/// [`YatpKeyspaceFairQueue::get_fairness_ledger`] returns a
+/// [`KeyspaceFairnessLedger`] to the pool, and each task's
+/// [`KeyspaceFairnessRecorder`] charges configured precharge plus measured CPU
+/// time or wall time in microseconds to the group its dispatch popped it from.
 /// `KEYSPACE_FAIR_MAX_VT_LAG` is therefore a microsecond lag window.
 ///
-/// The queue owns the lifecycle of per-keyspace queues. Periodic maintenance
-/// refreshes group-count metrics and removes empty keyspaces that have been
+/// The queue owns the lifecycle of group queues. Periodic maintenance
+/// refreshes group-count metrics and removes empty groups that have been
 /// inactive for `MAX_KEYSPACE_INACTIVE_SECS`, with inactive cleanup
 /// additionally throttled by `KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL`.
 pub struct YatpKeyspaceFairQueue {
-    /// Per-keyspace fair queue. Virtual time is measured in microseconds.
-    inner: Arc<MultiGroupFairQueue<u32, KeyspaceFairTaskCell, MultiLevelInnerQueue>>,
+    /// Fair queue of keyspace groups.
+    inner: Arc<KeyspaceGroupQueue>,
+    /// Active-set classifier, present only when the group count is bounded.
+    classifier: Option<Arc<ActiveKeyspaceClassifier>>,
+    /// Ledger handed to task futures; shares `inner` and `classifier`.
+    ledger: Arc<KeyspaceGroupLedger>,
     /// Metrics used by keyspace-level read-pool observability.
     keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
     /// Number of task slices popped from the keyspace fair queue for
@@ -1214,31 +1410,51 @@ impl YatpKeyspaceFairQueue {
     const KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
     const KEYSPACE_FAIR_MAX_VT_LAG: u64 = 1_000_000;
     const KEYSPACE_GROUP_COUNT_WARN_THRESHOLD: usize = 1000;
+    /// Maximum task slices one `pop` moves out of a lane after their keyspace
+    /// was promoted, which bounds the latency of that `pop`.
+    const MAX_LANE_MIGRATIONS_PER_POP: usize = 32;
 
     fn new(
+        pool_name: &str,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
         admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+        policy: KeyspaceQueuePolicy,
+        max_active_keyspaces: usize,
     ) -> Self {
         let inner_keyspace_metrics = keyspace_metrics.clone();
         let fair_queue_popped_task_count = Arc::new(AtomicU64::new(0));
         let inner_fair_queue_popped_task_count = fair_queue_popped_task_count.clone();
         let now_secs = now_coarse_secs();
+        let inner = Arc::new(MultiGroupFairQueue::new(
+            Self::KEYSPACE_FAIR_MAX_VT_LAG,
+            move |group: KeyspaceGroupKey| {
+                let cfg = multilevel::Config::default();
+                let metrics = inner_keyspace_metrics
+                    .as_ref()
+                    .map(|metrics| metrics.get_keyspace_metrics(KeyspaceMetricsKey::from(group)));
+                KeyspaceInnerQueue::new_with_config(
+                    metrics,
+                    inner_fair_queue_popped_task_count.clone(),
+                    policy,
+                    cfg.get_level_time_threshold(),
+                    cfg.get_cleanup_interval(),
+                )
+            },
+        ));
+        let classifier = (max_active_keyspaces > 0).then(|| {
+            Arc::new(ActiveKeyspaceClassifier::new(
+                max_active_keyspaces,
+                ActiveKeyspaceMetrics::new(pool_name),
+            ))
+        });
+        let ledger = Arc::new(KeyspaceGroupLedger {
+            groups: inner.clone(),
+            classifier: classifier.clone(),
+        });
         Self {
-            inner: Arc::new(MultiGroupFairQueue::new(
-                Self::KEYSPACE_FAIR_MAX_VT_LAG,
-                move |keyspace_id| {
-                    let cfg = multilevel::Config::default();
-                    let metrics = inner_keyspace_metrics
-                        .as_ref()
-                        .map(|metrics| metrics.get_keyspace_metrics(keyspace_id));
-                    MultiLevelInnerQueue::new_with_config(
-                        metrics,
-                        inner_fair_queue_popped_task_count.clone(),
-                        cfg.get_level_time_threshold(),
-                        cfg.get_cleanup_interval(),
-                    )
-                },
-            )),
+            inner,
+            classifier,
+            ledger,
             keyspace_metrics,
             fair_queue_popped_task_count,
             last_maintenance_secs: AtomicU64::new(now_secs),
@@ -1247,8 +1463,105 @@ impl YatpKeyspaceFairQueue {
         }
     }
 
-    pub fn get_fairness_recorder(&self) -> Arc<dyn FairnessRecorder<u32>> {
-        self.inner.clone()
+    pub fn get_fairness_ledger(&self) -> Arc<dyn KeyspaceFairnessLedger> {
+        self.ledger.clone()
+    }
+
+    /// Returns a snapshot of the number of scheduling groups, including idle
+    /// groups that inactive cleanup has not removed yet.
+    pub fn group_count(&self) -> usize {
+        self.inner.group_count()
+    }
+
+    /// Returns whether an active set bounds the groups, so keyspaces outside
+    /// it share lanes and their membership changes over time.
+    pub fn has_active_set(&self) -> bool {
+        self.classifier.is_some()
+    }
+
+    /// Returns the metrics target of `keyspace_id`: the keyspace itself unless
+    /// the active set routes it into a shared lane, in which case it reports
+    /// to [`KeyspaceMetricsKey::Tail`].
+    pub fn metrics_key(&self, keyspace_id: u32) -> KeyspaceMetricsKey {
+        KeyspaceMetricsKey::from(self.route(keyspace_id))
+    }
+
+    #[inline]
+    fn route(&self, keyspace_id: u32) -> KeyspaceGroupKey {
+        route_keyspace(self.classifier.as_deref(), keyspace_id)
+    }
+
+    /// Prepares the dedicated group of a keyspace promoted out of `lane`.
+    ///
+    /// The lane's high virtual time mostly comes from the promoted keyspace's
+    /// past usage. The new group therefore starts at the maximum virtual time
+    /// without the catch-up credit of a new group, and the lane drops back to
+    /// the lag lower bound so its remaining keyspaces are not penalized for
+    /// that usage.
+    fn prepare_promoted_keyspace(&self, keyspace_id: u32, lane: u16) {
+        self.inner
+            .ensure_group_at_max_vt(KeyspaceGroupKey::Keyspace(keyspace_id));
+        // The decrease is clamped at the lag lower bound.
+        self.inner
+            .decrease_vt(KeyspaceGroupKey::Lane(lane), u64::MAX);
+    }
+
+    /// Pops the next task slice after moving slices that still wait in a
+    /// shared lane although their keyspace has been promoted.
+    ///
+    /// Such slices were queued before the promotion. Running them from the
+    /// lane would keep the lane's other keyspaces waiting behind the promoted
+    /// keyspace's backlog and spend the lane's share on it. At most
+    /// `MAX_LANE_MIGRATIONS_PER_POP` slices move per call; a slice beyond that
+    /// runs from the lane and is charged to the lane. A moved slice stays
+    /// counted by the queue, so a concurrent `pop` can only miss it if it
+    /// is the last queued slice, which the moving worker then pops itself.
+    ///
+    /// Moving a slice is not a dispatch: dispatch accounting is recorded only
+    /// for the slice returned to the worker, by the queue it is popped from.
+    fn pop_task(&self) -> Option<KeyspaceFairTaskCell> {
+        let mut migrated = 0;
+        let popped = loop {
+            let popped = self.inner.pop_with(|_, queue, mut task| {
+                if migrated < Self::MAX_LANE_MIGRATIONS_PER_POP {
+                    if let Some(group) = self.promoted_group(&mut task) {
+                        return PoppedTask::Move(group, task);
+                    }
+                }
+                queue.record_dispatch(&mut task);
+                PoppedTask::Dispatch(task)
+            });
+            match popped {
+                None => break None,
+                Some(PoppedTask::Dispatch(task)) => break Some(task),
+                Some(PoppedTask::Move(group, mut task)) => {
+                    // Push outside the registry read lock, because creating a
+                    // missing group takes the write lock.
+                    task.group = group;
+                    self.inner.push(group, task);
+                    migrated += 1;
+                }
+            }
+        };
+        if migrated > 0 {
+            if let Some(classifier) = self.classifier.as_ref() {
+                classifier.on_lane_tasks_migrated(migrated);
+            }
+        }
+        popped
+    }
+
+    /// Returns the dedicated group of a slice that waited in a lane before its
+    /// keyspace was promoted, or `None` if the slice should run where it is.
+    fn promoted_group(&self, task: &mut KeyspaceFairTaskCell) -> Option<KeyspaceGroupKey> {
+        let classifier = self.classifier.as_ref()?;
+        if !matches!(task.group, KeyspaceGroupKey::Lane(_)) {
+            return None;
+        }
+        match classifier.route(task_keyspace_id(&mut task.task_cell)) {
+            group @ KeyspaceGroupKey::Keyspace(_) => Some(group),
+            KeyspaceGroupKey::Lane(_) => None,
+        }
     }
 
     /// Runs periodic queue maintenance when the maintenance interval has
@@ -1334,12 +1647,18 @@ impl YatpKeyspaceFairQueue {
 
 impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
     fn push(&self, mut task_cell: TaskCell) {
+        if let Some(classifier) = self.classifier.as_ref() {
+            classifier
+                .tick_if_due(|keyspace_id, lane| self.prepare_promoted_keyspace(keyspace_id, lane));
+        }
         let keyspace_id = task_keyspace_id(&mut task_cell);
+        let group = self.route(keyspace_id);
         let task_cell = KeyspaceFairTaskCell::new(
             task_cell,
+            group,
             self.fair_queue_popped_task_count.load(Ordering::Relaxed),
         );
-        self.inner.push(keyspace_id, task_cell);
+        self.inner.push(group, task_cell);
     }
 
     fn pop(&self) -> PopResult<TaskCell> {
@@ -1351,10 +1670,11 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
                 return PopResult::Pending { retry_at };
             }
         }
-        match self.inner.pop() {
+        match self.pop_task() {
             Some(task) => {
                 YatpDispatchContext::prepare(YatpDispatchPrepareContext {
                     fair_queue_waited_task_slices: task.current_pop_waits,
+                    fair_queue_group: Some(task.group),
                 });
                 let mut task_cell = task.into_task_cell();
                 self.admit_popped_task(&mut task_cell);
@@ -1443,7 +1763,11 @@ mod tests {
     }
 
     fn new_test_keyspace_fair_task(task_id: u64, keyspace_id: Option<u32>) -> KeyspaceFairTaskCell {
-        KeyspaceFairTaskCell::new(new_test_task(task_id, keyspace_id), 0)
+        KeyspaceFairTaskCell::new(
+            new_test_task(task_id, keyspace_id),
+            KeyspaceGroupKey::Keyspace(keyspace_id.unwrap_or(DEFAULT_TASK_KEYSPACE_ID)),
+            0,
+        )
     }
 
     fn new_test_keyspace_fair_task_with_fixed_level(
@@ -1453,6 +1777,7 @@ mod tests {
     ) -> KeyspaceFairTaskCell {
         KeyspaceFairTaskCell::new(
             new_test_task_with_fixed_level(task_id, keyspace_id, fixed_level),
+            KeyspaceGroupKey::Keyspace(keyspace_id.unwrap_or(DEFAULT_TASK_KEYSPACE_ID)),
             0,
         )
     }
@@ -1507,7 +1832,7 @@ mod tests {
         }
     }
 
-    fn pop_inner_queue_task_id(queue: &MultiLevelInnerQueue) -> u64 {
+    fn pop_inner_queue_task_id(queue: &KeyspaceInnerQueue) -> u64 {
         queue.pop().unwrap().task_cell.mut_extras().task_id()
     }
 
@@ -1519,11 +1844,12 @@ mod tests {
         Arc::new(AtomicU64::new(0))
     }
 
-    fn new_test_inner_queue() -> MultiLevelInnerQueue {
+    fn new_test_inner_queue() -> KeyspaceInnerQueue {
         let cfg = multilevel::Config::default();
-        MultiLevelInnerQueue::new_with_config(
+        KeyspaceInnerQueue::new_with_config(
             no_keyspace_inner_metrics(),
             new_test_fair_queue_popped_task_count(),
+            KeyspaceQueuePolicy::default(),
             cfg.get_level_time_threshold(),
             cfg.get_cleanup_interval(),
         )
@@ -1587,27 +1913,25 @@ mod tests {
         let remove_task_wall_time = task_wall_time.clone();
         KeyspaceMetrics::new(
             group_count,
-            move |keyspace_id| {
+            move |keyspace_id: &str| {
                 if let Some(count) = &queue_length_resolve_count {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
-                let keyspace_id = keyspace_id.to_string();
                 KeyspaceInnerMetrics::new(
-                    queue_length.with_label_values(&[pool_name, &keyspace_id]),
-                    queue_task_slice_waits.with_label_values(&[pool_name, &keyspace_id]),
-                    task_dispatch_wait_duration.with_label_values(&[pool_name, &keyspace_id]),
-                    task_slice_schedule_interval.with_label_values(&[pool_name, &keyspace_id]),
-                    task_slice_cpu_duration.with_label_values(&[pool_name, &keyspace_id]),
-                    task_wall_time.with_label_values(&[pool_name, &keyspace_id]),
-                    task_active_wall_duration.with_label_values(&[pool_name, &keyspace_id]),
+                    queue_length.with_label_values(&[pool_name, keyspace_id]),
+                    queue_task_slice_waits.with_label_values(&[pool_name, keyspace_id]),
+                    task_dispatch_wait_duration.with_label_values(&[pool_name, keyspace_id]),
+                    task_slice_schedule_interval.with_label_values(&[pool_name, keyspace_id]),
+                    task_slice_cpu_duration.with_label_values(&[pool_name, keyspace_id]),
+                    task_wall_time.with_label_values(&[pool_name, keyspace_id]),
+                    task_active_wall_duration.with_label_values(&[pool_name, keyspace_id]),
                 )
             },
-            move |keyspace_id| {
+            move |keyspace_id: &str| {
                 if let Some(count) = &metrics_remove_count {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
-                let keyspace_id = keyspace_id.to_string();
-                let labels = [pool_name, keyspace_id.as_str()];
+                let labels = [pool_name, keyspace_id];
                 let _ = remove_queue_length.remove_label_values(&labels);
                 let _ = remove_queue_task_slice_waits.remove_label_values(&labels);
                 let _ = remove_task_dispatch_wait_duration.remove_label_values(&labels);
@@ -1619,10 +1943,13 @@ mod tests {
         )
     }
 
-    fn assert_inner_queue_task_level(queue: &MultiLevelInnerQueue, expected_level: usize) {
+    fn assert_inner_queue_task_level(queue: &KeyspaceInnerQueue, expected_level: usize) {
+        let KeyspaceTaskQueues::Multilevel { levels, .. } = &queue.queues else {
+            panic!("expected multilevel queue");
+        };
         for level in 0..multilevel::LEVEL_NUM {
             assert_eq!(
-                queue.levels[level].is_empty(),
+                levels[level].is_empty(),
                 level != expected_level,
                 "level {} emptiness mismatch, expected task in level {}",
                 level,
@@ -1632,7 +1959,7 @@ mod tests {
     }
 
     struct TestMultiLevelTaskQueue {
-        inner: Arc<MultiLevelInnerQueue>,
+        inner: Arc<KeyspaceInnerQueue>,
     }
 
     #[derive(Default)]
@@ -1898,7 +2225,11 @@ mod tests {
 
     impl YatpTaskQueue<TaskCell> for TestMultiLevelTaskQueue {
         fn push(&self, task_cell: TaskCell) {
-            self.inner.push(KeyspaceFairTaskCell::new(task_cell, 0));
+            self.inner.push(KeyspaceFairTaskCell::new(
+                task_cell,
+                KeyspaceGroupKey::Keyspace(DEFAULT_TASK_KEYSPACE_ID),
+                0,
+            ));
         }
 
         fn pop(&self) -> PopResult<TaskCell> {
@@ -1922,7 +2253,7 @@ mod tests {
     }
 
     fn record_running_time_with_yatp_runner(
-        inner: Arc<MultiLevelInnerQueue>,
+        inner: Arc<KeyspaceInnerQueue>,
         name: &str,
         task_id: u64,
         sleep_duration: Duration,
@@ -1970,9 +2301,10 @@ mod tests {
             "test_multi_level_inner_queue_adjusts_level_to_{}",
             expected_level
         );
-        let inner = Arc::new(MultiLevelInnerQueue::new_with_config(
+        let inner = Arc::new(KeyspaceInnerQueue::new_with_config(
             no_keyspace_inner_metrics(),
             new_test_fair_queue_popped_task_count(),
+            KeyspaceQueuePolicy::default(),
             level_time_threshold,
             None,
         ));
@@ -2066,12 +2398,18 @@ mod tests {
 
     #[test]
     fn test_keyspace_fair_queue_routes_missing_metadata_to_default_keyspace() {
-        let queue = YatpKeyspaceFairQueue::new(None, None);
-        let recorder = queue.get_fairness_recorder();
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            None,
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
+        let recorder = queue.get_fairness_ledger();
 
         queue.push(new_test_task(1, None));
         queue.push(new_test_task(2, Some(2)));
-        recorder.increase_vt(DEFAULT_TASK_KEYSPACE_ID, 10);
+        recorder.increase_vt(KeyspaceGroupKey::Keyspace(DEFAULT_TASK_KEYSPACE_ID), 10);
 
         assert_eq!(pop_task_id(&queue), 2);
         assert_eq!(pop_task_id(&queue), 1);
@@ -2080,22 +2418,31 @@ mod tests {
 
     #[test]
     fn test_keyspace_fair_queue_recorder_changes_next_popped_keyspace() {
-        let queue = YatpKeyspaceFairQueue::new(None, None);
-        let recorder = queue.get_fairness_recorder();
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            let queue =
+                YatpKeyspaceFairQueue::new("test-keyspace-fair-queue", None, None, policy, 0);
+            let recorder = queue.get_fairness_ledger();
 
-        queue.push(new_test_task(1, Some(1)));
-        queue.push(new_test_task(2, Some(2)));
-        recorder.increase_vt(1, 10);
+            queue.push(new_test_task(1, Some(1)));
+            queue.push(new_test_task(2, Some(2)));
+            recorder.increase_vt(KeyspaceGroupKey::Keyspace(1), 10);
 
-        assert_eq!(pop_task_id(&queue), 2);
-        assert_eq!(pop_task_id(&queue), 1);
-        assert!(queue.pop().is_empty());
+            assert_eq!(pop_task_id(&queue), 2);
+            assert_eq!(pop_task_id(&queue), 1);
+            assert!(queue.pop().is_empty());
+        }
     }
 
     #[test]
     fn test_keyspace_fair_queue_propagates_waited_slices_without_metrics() {
         const KEYSPACE_ID: u32 = 1;
-        let queue = YatpKeyspaceFairQueue::new(None, None);
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            None,
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
 
         queue.push(new_test_task(1, Some(KEYSPACE_ID)));
         queue.push(new_test_task(2, Some(KEYSPACE_ID)));
@@ -2114,14 +2461,20 @@ mod tests {
         const WORKER_COUNT: u64 = 8;
         const NOISY_TASK_CHARGE_US: u64 = 10;
 
-        let queue = YatpKeyspaceFairQueue::new(None, None);
-        let recorder = queue.get_fairness_recorder();
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            None,
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
+        let recorder = queue.get_fairness_ledger();
 
         for task_id in 0..=WORKER_COUNT {
             queue.push(new_test_task(task_id, Some(NOISY_KEYSPACE_ID)));
         }
         queue.push(new_test_task(100, Some(VICTIM_KEYSPACE_ID)));
-        recorder.increase_vt(VICTIM_KEYSPACE_ID, 1);
+        recorder.increase_vt(KeyspaceGroupKey::Keyspace(VICTIM_KEYSPACE_ID), 1);
 
         // Simulate workers popping before any popped noisy task reports its CPU
         // charge. The noisy keyspace can overshoot within this worker window.
@@ -2135,7 +2488,10 @@ mod tests {
         assert_eq!(popped_noisy_tasks, WORKER_COUNT);
 
         for _ in 0..popped_noisy_tasks {
-            recorder.increase_vt(NOISY_KEYSPACE_ID, NOISY_TASK_CHARGE_US);
+            recorder.increase_vt(
+                KeyspaceGroupKey::Keyspace(NOISY_KEYSPACE_ID),
+                NOISY_TASK_CHARGE_US,
+            );
         }
 
         // Once the popped noisy tasks are charged, the remaining queued noisy
@@ -2145,6 +2501,12 @@ mod tests {
 
     #[test]
     fn test_keyspace_fair_queue_records_keyspace_metrics() {
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            assert_keyspace_fair_queue_records_keyspace_metrics(policy);
+        }
+    }
+
+    fn assert_keyspace_fair_queue_records_keyspace_metrics(policy: KeyspaceQueuePolicy) {
         const POOL_NAME: &str = "test_keyspace_fair_queue_records_keyspace_metrics";
         const KEYSPACE_1: u32 = 11;
         const KEYSPACE_2: u32 = 22;
@@ -2205,6 +2567,7 @@ mod tests {
         .unwrap();
         let histogram_resolve_count = Arc::new(AtomicUsize::new(0));
         let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
             Some(new_test_keyspace_metrics(
                 POOL_NAME,
                 group_count.clone(),
@@ -2218,6 +2581,8 @@ mod tests {
                 None,
             )),
             None,
+            policy,
+            0,
         );
         let keyspace_1 = KEYSPACE_1.to_string();
         let keyspace_2 = KEYSPACE_2.to_string();
@@ -2365,7 +2730,8 @@ mod tests {
             Some(metrics_remove_count.clone()),
         );
 
-        let metrics = keyspace_metrics.get_keyspace_metrics(KEYSPACE_ID);
+        let metrics =
+            keyspace_metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID));
         assert_eq!(metrics_resolve_count.load(Ordering::Relaxed), 1);
         assert_eq!(
             keyspace_metrics.clear_inactive_keyspace_metrics_if_needed(),
@@ -2400,7 +2766,8 @@ mod tests {
         );
         assert_eq!(metrics_remove_count.load(Ordering::Relaxed), 1);
 
-        let _metrics = keyspace_metrics.get_keyspace_metrics(KEYSPACE_ID);
+        let _metrics =
+            keyspace_metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID));
         assert_eq!(metrics_resolve_count.load(Ordering::Relaxed), 2);
     }
 
@@ -2492,8 +2859,9 @@ mod tests {
                     fair_cpu_admission: None,
                 },
             );
-            let mut observer =
-                KeyspaceTaskObserver::new(keyspace_metrics.get_keyspace_metrics(KEYSPACE_ID));
+            let mut observer = KeyspaceTaskObserver::new(
+                keyspace_metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
+            );
             pool.spawn(TaskCell::new(
                 futures::future::poll_fn(move |_| {
                     observer.on_poll_start();
@@ -2529,7 +2897,13 @@ mod tests {
     fn test_keyspace_fair_queue_admission_pending_does_not_pop() {
         let controller = Arc::new(TestAdmissionController::new());
         controller.set_pending(true);
-        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            Some(controller.clone()),
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
 
         queue.push(new_test_task(1, Some(42)));
 
@@ -2550,7 +2924,13 @@ mod tests {
     fn test_keyspace_fair_queue_empty_does_not_precheck_admission() {
         let controller = Arc::new(TestAdmissionController::new());
         controller.set_pending(true);
-        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            Some(controller.clone()),
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
 
         match queue.pop() {
             PopResult::Empty => {}
@@ -2571,7 +2951,13 @@ mod tests {
     #[test]
     fn test_keyspace_fair_queue_admits_fair_cpu_marked_task() {
         let controller = Arc::new(TestAdmissionController::new());
-        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            Some(controller.clone()),
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
 
         queue.push(new_test_task_with_fair_cpu_admission(1, 42, 7));
 
@@ -2583,13 +2969,69 @@ mod tests {
     #[test]
     fn test_keyspace_fair_queue_does_not_admit_unmarked_task() {
         let controller = Arc::new(TestAdmissionController::new());
-        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            Some(controller.clone()),
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
 
         queue.push(new_test_task(1, Some(42)));
 
         assert_eq!(pop_task_id(&queue), 1);
         assert_eq!(controller.precheck_count(), 1);
         assert!(controller.admits().is_empty());
+    }
+
+    #[test]
+    fn test_fifo_inner_queue_preserves_enqueue_order_on_requeue() {
+        let queue = KeyspaceInnerQueue::new_with_config(
+            None,
+            new_test_fair_queue_popped_task_count(),
+            KeyspaceQueuePolicy::Fifo,
+            [Duration::ZERO; 2],
+            None,
+        );
+        // Mixed priorities and repeated query IDs must not reorder FIFO slices.
+        for (task_id, level) in [(1, Some(2)), (2, Some(0)), (1, Some(1)), (3, None)] {
+            queue.push(new_test_keyspace_fair_task_with_fixed_level(
+                task_id, None, level,
+            ));
+        }
+        assert_eq!(queue.len(), 4);
+        let mut task = queue.pop().unwrap();
+        assert_eq!(task.mut_extras().task_id(), 1);
+        assert_eq!(queue.len(), 3);
+        queue.push(task);
+        assert_eq!(queue.len(), 4);
+        for (index, expected_id) in [2, 1, 3, 1].iter().copied().enumerate() {
+            assert_eq!(pop_inner_queue_task_id(&queue), expected_id);
+            assert_eq!(queue.len(), 3 - index);
+        }
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn test_fifo_inner_queue_does_not_demote_queries_after_execution() {
+        let queue = Arc::new(KeyspaceInnerQueue::new_with_config(
+            None,
+            new_test_fair_queue_popped_task_count(),
+            KeyspaceQueuePolicy::Fifo,
+            [Duration::ZERO; 2],
+            None,
+        ));
+        record_running_time_with_yatp_runner(
+            queue.clone(),
+            "test_fifo_query_history",
+            1,
+            Duration::ZERO,
+        );
+        queue.push(new_test_keyspace_fair_task(1, None));
+        let mut task = queue.pop().unwrap();
+        assert_eq!(task.mut_extras().current_level(), 0);
+        // FIFO never attaches the shared query elapsed-time record.
+        assert_eq!(task.mut_extras().running_time(), None);
     }
 
     #[test]
@@ -2638,10 +3080,287 @@ mod tests {
         );
     }
 
+    // Use a distinct pool name per test to isolate global Prometheus counters.
+    fn new_test_active_set_queue(
+        pool_name: &str,
+        max_active_keyspaces: usize,
+        policy: KeyspaceQueuePolicy,
+    ) -> YatpKeyspaceFairQueue {
+        YatpKeyspaceFairQueue::new(pool_name, None, None, policy, max_active_keyspaces)
+    }
+
+    /// Promotes every keyspace whose usage in a one-second window reaches the
+    /// promotion threshold, as the periodic tick would.
+    fn tick_active_set(queue: &YatpKeyspaceFairQueue) {
+        queue
+            .classifier
+            .as_ref()
+            .unwrap()
+            .tick_with_window(Duration::from_secs(1), |keyspace_id, lane| {
+                queue.prepare_promoted_keyspace(keyspace_id, lane)
+            });
+    }
+
+    /// Returns a keyspace other than `keyspace_id` that shares its lane.
+    fn lane_neighbor(queue: &YatpKeyspaceFairQueue, keyspace_id: u32) -> u32 {
+        let group = queue.route(keyspace_id);
+        (keyspace_id + 1..)
+            .find(|candidate| queue.route(*candidate) == group)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_active_set_routes_long_tail_keyspaces_into_bounded_lanes() {
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            let queue = new_test_active_set_queue("test-active-set-routes-long-tail", 4, policy);
+
+            // Many distinct keyspaces share the two lanes of a K=4 active set and
+            // report to the aggregated tail metrics target.
+            for keyspace_id in 0..1_000 {
+                queue.push(new_test_task(u64::from(keyspace_id), Some(keyspace_id)));
+                assert_eq!(queue.metrics_key(keyspace_id), KeyspaceMetricsKey::Tail);
+            }
+            assert_eq!(queue.inner.group_count(), 2);
+            for _ in 0..1_000 {
+                pop_task_id(&queue);
+            }
+            assert!(queue.pop().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_active_set_promotion_starts_group_without_credit_and_resets_lane() {
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            const HEAVY_KEYSPACE_ID: u32 = 1;
+            let queue = new_test_active_set_queue("test-active-set-promotion", 4, policy);
+            let recorder = queue.get_fairness_ledger();
+            let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
+
+            // The heavy keyspace's usage is charged to its lane before promotion.
+            queue.push(new_test_task(1, Some(HEAVY_KEYSPACE_ID)));
+            assert_eq!(pop_task_id(&queue), 1);
+            recorder.increase_vt(queue.route(HEAVY_KEYSPACE_ID), 500_000);
+            recorder.record_usage(HEAVY_KEYSPACE_ID, 500_000);
+            tick_active_set(&queue);
+            assert_eq!(
+                queue.route(HEAVY_KEYSPACE_ID),
+                KeyspaceGroupKey::Keyspace(HEAVY_KEYSPACE_ID)
+            );
+            assert_eq!(
+                queue.metrics_key(HEAVY_KEYSPACE_ID),
+                KeyspaceMetricsKey::Keyspace(HEAVY_KEYSPACE_ID)
+            );
+
+            // The promoted keyspace starts at the maximum virtual time, while its
+            // former lane returns to the lower bound, so the lane neighbor runs
+            // first even though it was pushed later.
+            queue.push(new_test_task(2, Some(HEAVY_KEYSPACE_ID)));
+            queue.push(new_test_task(3, Some(neighbor)));
+            assert_eq!(pop_task_id(&queue), 3);
+            assert_eq!(pop_task_id(&queue), 2);
+        }
+    }
+
+    #[test]
+    fn test_active_set_pop_moves_promoted_backlog_out_of_lane() {
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            const HEAVY_KEYSPACE_ID: u32 = 1;
+            let queue = new_test_active_set_queue("test-active-set-backlog-migration", 4, policy);
+            let recorder = queue.get_fairness_ledger();
+            let neighbor = lane_neighbor(&queue, HEAVY_KEYSPACE_ID);
+            let migrations = &queue
+                .classifier
+                .as_ref()
+                .unwrap()
+                .metrics_for_test()
+                .lane_task_migrations;
+            let migrations_before = migrations.get();
+
+            // A burst from the heavy keyspace queues in its lane ahead of a
+            // neighbor's task before the heavy keyspace is promoted.
+            for task_id in 1..=3 {
+                queue.push(new_test_task(task_id, Some(HEAVY_KEYSPACE_ID)));
+            }
+            queue.push(new_test_task(10, Some(neighbor)));
+            recorder.increase_vt(queue.route(HEAVY_KEYSPACE_ID), 500_000);
+            recorder.record_usage(HEAVY_KEYSPACE_ID, 500_000);
+            tick_active_set(&queue);
+
+            // The first pop moves the queued burst to the heavy keyspace's own
+            // group and returns the neighbor's task instead. Moves are not
+            // dispatches, so the neighbor waited behind no dispatched slice.
+            match queue.pop() {
+                PopResult::Ready(mut task) => {
+                    assert_eq!(task.task_cell.mut_extras().task_id(), 10);
+                    let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
+                    let waited = YatpDispatchContext::with_tls(|ctx| {
+                        ctx.unwrap().fair_queue_waited_task_slices()
+                    });
+                    assert_eq!(waited, Some(0));
+                }
+                _ => panic!("the neighbor's task should be ready"),
+            }
+            assert_eq!(
+                queue.fair_queue_popped_task_count.load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(migrations.get() - migrations_before, 3);
+            assert_eq!(queue.inner.len(), 3);
+            for task_id in 1..=3 {
+                assert_eq!(
+                    pop_task_id_and_keyspace(&queue),
+                    (task_id, HEAVY_KEYSPACE_ID)
+                );
+            }
+            assert!(queue.pop().is_empty());
+        }
+    }
+
+    /// Pops one slice and charges `used` wall time for it the way a pool
+    /// worker does: within the slice's dispatch context, through its task's
+    /// keyspace recorder. Returns the slice's keyspace.
+    fn dispatch_and_charge(queue: &YatpKeyspaceFairQueue, used: Duration) -> u32 {
+        match queue.pop() {
+            PopResult::Ready(mut task) => {
+                let keyspace_id = task_keyspace_id(&mut task.task_cell);
+                let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
+                let recorder = KeyspaceFairnessRecorder::new(
+                    keyspace_id,
+                    queue.get_fairness_ledger(),
+                    true,
+                    0,
+                    Duration::from_millis(1),
+                );
+                recorder.precharge().complete(Duration::ZERO, used);
+                keyspace_id
+            }
+            _ => panic!("the queue should have a ready task"),
+        }
+    }
+
+    #[test]
+    fn test_active_set_evicted_backlog_is_charged_to_its_dispatch_group() {
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            const EVICTED_KEYSPACE_ID: u32 = 1;
+            const PROMOTED_KEYSPACE_ID: u32 = 2;
+            const BUSY_KEYSPACE_ID: u32 = 3;
+            const TAIL_KEYSPACE_ID: u32 = 5;
+            let queue = new_test_active_set_queue("test-active-set-evicted-backlog", 2, policy);
+            let ledger = queue.get_fairness_ledger();
+
+            // Fill both active slots.
+            ledger.record_usage(EVICTED_KEYSPACE_ID, 1_000_000);
+            ledger.record_usage(BUSY_KEYSPACE_ID, 1_000_000);
+            tick_active_set(&queue);
+
+            // A backlog queues in a member's dedicated group, and the member is
+            // replaced because it was idle in the window.
+            for task_id in 0..50 {
+                queue.push(new_test_task(task_id, Some(EVICTED_KEYSPACE_ID)));
+            }
+            ledger.record_usage(BUSY_KEYSPACE_ID, 1_000_000);
+            ledger.record_usage(PROMOTED_KEYSPACE_ID, 1_000_000);
+            tick_active_set(&queue);
+            assert!(matches!(
+                queue.route(EVICTED_KEYSPACE_ID),
+                KeyspaceGroupKey::Lane(_)
+            ));
+
+            // The backlog competes with an active keyspace and a lane keyspace.
+            // Each slice is charged to the group it was dispatched from, so the old
+            // group's virtual time advances and its backlog does not run ahead.
+            for task_id in 100..120 {
+                queue.push(new_test_task(task_id, Some(BUSY_KEYSPACE_ID)));
+                queue.push(new_test_task(task_id + 100, Some(TAIL_KEYSPACE_ID)));
+            }
+            let dispatched: Vec<u32> = (0..30)
+                .map(|_| dispatch_and_charge(&queue, Duration::from_millis(1)))
+                .collect();
+            let count =
+                |keyspace_id: u32| dispatched.iter().filter(|id| **id == keyspace_id).count();
+            assert!(count(EVICTED_KEYSPACE_ID) <= 15, "{:?}", dispatched);
+            assert!(count(BUSY_KEYSPACE_ID) >= 5, "{:?}", dispatched);
+            assert!(count(TAIL_KEYSPACE_ID) >= 5, "{:?}", dispatched);
+        }
+    }
+
+    #[test]
+    fn test_active_set_membership_changes_do_not_lose_concurrent_tasks() {
+        for policy in [KeyspaceQueuePolicy::Multilevel, KeyspaceQueuePolicy::Fifo] {
+            const PRODUCER_COUNT: u64 = 4;
+            const TASKS_PER_PRODUCER: u64 = 2_000;
+            const KEYSPACE_COUNT: u64 = 64;
+            let total_tasks = PRODUCER_COUNT * TASKS_PER_PRODUCER;
+            let queue = Arc::new(new_test_active_set_queue(
+                "test-active-set-concurrent-membership",
+                4,
+                policy,
+            ));
+            let done = Arc::new(AtomicBool::new(false));
+
+            // Keep promoting a different heavy keyspace, so that groups are
+            // created, replaced and drained while tasks are pushed, moved out of
+            // lanes and popped.
+            let classifier_handle = {
+                let queue = queue.clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let recorder = queue.get_fairness_ledger();
+                    let mut keyspace_id = 0;
+                    while !done.load(Ordering::Acquire) {
+                        recorder.record_usage(keyspace_id, 1_000_000);
+                        tick_active_set(&queue);
+                        keyspace_id = (keyspace_id + 1) % KEYSPACE_COUNT as u32;
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            let (tx, rx) = mpsc::channel();
+            let producer_handles: Vec<_> = (0..PRODUCER_COUNT)
+                .map(|producer| {
+                    let queue = queue.clone();
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        for index in 0..TASKS_PER_PRODUCER {
+                            let task_id = producer * TASKS_PER_PRODUCER + index;
+                            let keyspace_id = (task_id % KEYSPACE_COUNT) as u32;
+                            queue.push(new_test_task(task_id, Some(keyspace_id)));
+                            tx.send(()).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            drop(tx);
+
+            // Pop only after push-return notifications, matching the queue's
+            // bounded consistency contract.
+            let mut popped = Vec::with_capacity(total_tasks as usize);
+            for _ in 0..total_tasks {
+                rx.recv().unwrap();
+                popped.push(pop_task_id(&queue));
+            }
+            for handle in producer_handles {
+                handle.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            classifier_handle.join().unwrap();
+
+            popped.sort_unstable();
+            assert_eq!(popped, (0..total_tasks).collect::<Vec<_>>());
+            assert!(queue.pop().is_empty());
+        }
+    }
+
     #[test]
     fn test_keyspace_fair_queue_removes_inactive_keyspaces_by_cleanup_interval() {
         let _mock_now = mock_now_coarse_secs(0);
-        let queue = YatpKeyspaceFairQueue::new(None, None);
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            None,
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
 
         queue.push(new_test_task(1, Some(1)));
         assert_eq!(pop_task_id(&queue), 1);
@@ -2666,7 +3385,13 @@ mod tests {
     #[test]
     fn test_keyspace_fair_queue_removes_only_after_idle_timeout_exceeded() {
         let _mock_now = mock_now_coarse_secs(0);
-        let queue = YatpKeyspaceFairQueue::new(None, None);
+        let queue = YatpKeyspaceFairQueue::new(
+            "test-keyspace-fair-queue",
+            None,
+            None,
+            KeyspaceQueuePolicy::Multilevel,
+            0,
+        );
 
         queue.push(new_test_task(1, Some(1)));
         assert_eq!(pop_task_id(&queue), 1);

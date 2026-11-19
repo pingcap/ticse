@@ -324,6 +324,11 @@ Shutdown principles:
 cloud_worker intentionally uses a split runtime model.
 It builds separate Tokio runtimes for heavy work and HTTP serving.
 This prevents request parsing from being blocked by long-running tasks.
+The optional startup-only `coprocessor-fairness` executor moves HTTP cop snapshot
+preparation, prefetch, execution and encoding to a worker-owned keyspace-fair YATP
+pool with the same effective thread count. Tokio drives IO. There is no CPU cap.
+The pool owns cancellation and drains tasks before Tokio/resource-metering
+shutdown. See `components/cloud_worker/MAINTAINER_GUIDE.md` for lifetime rules.
 
 High-level sequence (simplified):
 1) Build worker-server runtime for heavy tasks.
@@ -493,8 +498,9 @@ Keyspace fairness and admission:
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
-  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
-  selected keyspace.
+  `KeyspaceInnerQueue` orders tasks inside the selected keyspace. The default
+  policy preserves Yatp-style multilevel priority. The HTTP coprocessor worker
+  selects FIFO for ready task slices, without query-history demotion.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.
@@ -508,6 +514,25 @@ Keyspace fairness and admission:
   number of mostly stable groups, such as active keyspaces. Group creation and
   cleanup take the registry write lock and should remain rare; per-task or
   high-churn group keys are a poor fit.
+- `keyspace-fairness.max-active-keyspaces = K > 0` bounds the groups for nodes
+  with many keyspaces (`yatp_pool/active_keyspace.rs`). At most K heavy
+  keyspaces keep their own group; all others hash into K / 2 shared lanes and
+  keep no per-keyspace state. A keyspace whose share of recent poll usage
+  reaches 1/K is promoted once per second. Tail usage uses a 1024-entry reservoir
+  of weighted records; scale retained usage by the inverse retention probability
+  before classification. Atomic slots pack keyspace ids and usage weights,
+  accepting out-of-order stores for approximate classification. Switch buffers
+  through ArcSwap and finish old writers before aggregation. A full set replaces
+  only members below half that share, and there is no other demotion. Keep lanes
+  fewer than K: a keyspace inside a lane cannot exceed the lane's share, so it
+  could never reach the threshold otherwise. A promoted group starts without catch-up
+  credit, its lane drops to the lag floor, and `pop` moves slices queued in the
+  lane before the promotion into the new group. Each poll is charged to the
+  group its dispatch popped the task from (`YatpDispatchContext`), not to the
+  keyspace's current group, so membership changes never misattribute queued
+  work. Lane keyspaces share the
+  `keyspace_id="tail"` metrics. See
+  [the design](doc/features/large-scale-keyspace-fairness.md).
 - Per-keyspace read-pool metrics are disabled by default. When
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace
@@ -531,8 +556,9 @@ Keyspace fairness and admission:
   exists. The context starts at the beginning of each `Future::poll`, is
   discarded whenever that poll returns, and is rebuilt after `Pending`.
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
-  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
-  and standalone remote-coprocessor execution do not.
+  without a fair-CPU permit, while fairness-disabled tasks and Tokio read pools
+  do not. The optional HTTP worker fair pool installs the same reschedule context
+  without attaching a global CPU gate.
 - `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
   contains `poll_started_at` and the slice snapshotted when the context was
   installed, and its helper performs a work-conserving Yatp reschedule when that

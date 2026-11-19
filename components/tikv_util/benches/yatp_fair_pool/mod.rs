@@ -103,6 +103,7 @@ impl BenchPool {
             (builder.build_multi_level_pool(), None)
         };
         let read_pool = ReadPool::Yatp {
+            pool_name: "bench-yatp-fair-pool".into(),
             pool,
             keyspace_fair_queue,
             fair_global_cpu_admission_controller: None,
@@ -570,9 +571,8 @@ impl MetricCounters {
         let task_active_wall_duration = self.task_active_wall_duration.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
-            move |keyspace_id| {
-                let keyspace_id = keyspace_id.to_string();
-                let labels = ["bench-yatp-fair-pool", keyspace_id.as_str()];
+            move |keyspace_id: &str| {
+                let labels = ["bench-yatp-fair-pool", keyspace_id];
                 KeyspaceInnerMetrics::new(
                     queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),

@@ -6135,14 +6135,16 @@ mod tests {
         );
         let chunk_id = 77;
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
-        chunk_builder.add_entry(
-            InnerKey::from_outer_key(&lock_key),
-            OP_PUT,
-            PessimisticAction::SkipCheck,
-            b"value",
-        );
+        chunk_builder
+            .add_entry(
+                InnerKey::from_outer_key(&lock_key),
+                OP_PUT,
+                PessimisticAction::SkipCheck,
+                b"value",
+            )
+            .unwrap();
         let mut chunk_data = Vec::new();
-        chunk_builder.finish(&mut chunk_data);
+        chunk_builder.finish(&mut chunk_data).unwrap();
         runtime
             .block_on(dfs.create(
                 chunk_id,
@@ -6225,6 +6227,7 @@ mod tests {
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
@@ -6315,6 +6318,7 @@ mod tests {
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
@@ -7024,6 +7028,7 @@ mod tests {
                 txn_chunk_manager,
                 ia_ctx: IaCtx::disabled(&Default::default()),
                 prepare_type: PrepareType::All,
+                prepare_on_caller: false,
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),
                 columnar_meta_cache: ColumnarMetaCache::default(),
@@ -7172,16 +7177,18 @@ mod tests {
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);
-                            builder.add_entry(
-                                InnerKey::from_outer_key(&kb.i_to_key(i)),
-                                OP_PUT,
-                                PessimisticAction::SkipCheck,
-                                val.as_bytes(),
-                            );
+                            builder
+                                .add_entry(
+                                    InnerKey::from_outer_key(&kb.i_to_key(i)),
+                                    OP_PUT,
+                                    PessimisticAction::SkipCheck,
+                                    val.as_bytes(),
+                                )
+                                .unwrap();
                             ref_store.put(key, commit_ts, val.clone());
                         }
                         let mut chunk_data = vec![];
-                        builder.finish(&mut chunk_data);
+                        builder.finish(&mut chunk_data).unwrap();
 
                         let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
                         block_on(dfs.create(next_txn_chunk_id, chunk_data.clone().into(), opts))
@@ -7321,6 +7328,7 @@ mod tests {
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),

@@ -4045,6 +4045,7 @@ mod tests {
             .thread_count(1, 1, 1);
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         let read_pool = ReadPoolHandle::Yatp {
+            pool_name: "batch-get-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
@@ -4141,6 +4142,7 @@ mod tests {
             .thread_count(1, 1, 1);
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         let read_pool = ReadPoolHandle::Yatp {
+            pool_name: "scan-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
@@ -4246,6 +4248,7 @@ mod tests {
             });
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         storage.read_pool = ReadPoolHandle::Yatp {
+            pool_name: "scan-lock-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
@@ -7120,10 +7123,11 @@ mod tests {
                 expect_ok_callback(tx, 0),
             )
             .unwrap();
-        // The transaction should be waiting for lock released so cb won't be called.
+        // Wait for the scheduler to reach the lock manager before checking the
+        // callback. A fixed delay does not guarantee progress on a busy runner.
+        let msg = msg_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The transaction should still be waiting for the lock to be released.
         rx.recv_timeout(Duration::from_millis(500)).unwrap_err();
-
-        let msg = msg_rx.try_recv().unwrap();
         // Check msg validation.
         match msg {
             Msg::WaitFor {

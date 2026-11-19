@@ -22,6 +22,7 @@ use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
     encryption_state_from_meta_bytes,
 };
+use futures::{Future, StreamExt, future::poll_fn, stream::FuturesUnordered};
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
 use rand::Rng;
@@ -639,10 +640,11 @@ impl Shard {
             }
             ids.retain(|id, _| !added_files.contains(id));
         }
+        let mut tasks = FuturesUnordered::new();
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut task_count = 0;
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
-        let mut msg_count = 0;
         for (&id, fm) in &ids {
             if fm.is_schema_file() {
                 if let Some(schema_files) = ctx.schema_files.as_ref() {
@@ -656,9 +658,7 @@ impl Shard {
                 continue;
             }
             let fs = ctx.dfs.clone();
-            let tx = result_tx.clone();
             let fm = fm.clone();
-            let tag = tag.to_string();
             let ia_ctx = if fm.can_use_ia() || fm.is_l0_sst_with_size() {
                 ctx.ia_ctx.clone()
             } else {
@@ -667,8 +667,8 @@ impl Shard {
             let meta_file_cache = ctx.meta_file_cache.clone();
             let strict_file_memory_quota = ctx.strict_file_memory_quota.clone();
             let strict_file_memory_quota_wait_timeout = ctx.strict_file_memory_quota_wait_timeout;
-            runtime.spawn(async move {
-                let res = Self::prepare_file(
+            let task = async move {
+                Self::prepare_file(
                     id,
                     &fm,
                     fs.as_ref(),
@@ -679,16 +679,45 @@ impl Shard {
                     strict_file_memory_quota_wait_timeout,
                     charge_ia_remote_read,
                 )
-                .await;
-                if let Err(err) = tx.send(res.map(|file| (id, fm, file))) {
-                    error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
-                }
-            });
-            msg_count += 1;
+                .await
+                .map(|file| (id, fm, file))
+            };
+            if ctx.prepare_on_caller {
+                let runtime = runtime.handle().clone();
+                tasks.push(async move {
+                    fail::fail_point!("remote_snapshot_prepare_on_caller");
+                    let mut task = std::pin::pin!(task);
+                    poll_fn(|cx| {
+                        // Enter only for this poll. IO uses its own reactor,
+                        // while parsing and cache work stay on the caller.
+                        let _enter = runtime.enter();
+                        task.as_mut().poll(cx)
+                    })
+                    .await
+                });
+            } else {
+                // Preserve eager spawning and channel completion for worker
+                // fairness OFF, gRPC delegates and tooling.
+                let tx = result_tx.clone();
+                let tag = tag.to_string();
+                runtime.spawn(async move {
+                    if let Err(err) = tx.send(task.await) {
+                        error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
+                    }
+                });
+            }
+            task_count += 1;
         }
         let mut errors: Vec<Error> = vec![];
-        for _ in 0..msg_count {
-            match result_rx.recv().await.unwrap() {
+        for _ in 0..task_count {
+            let result = if ctx.prepare_on_caller {
+                let result = tasks.next().await.unwrap();
+                tikv_util::cooperative_checkpoint().await;
+                result
+            } else {
+                result_rx.recv().await.unwrap()
+            };
+            match result {
                 Ok((id, fm, file)) => {
                     cs.add_file(
                         id,
@@ -710,7 +739,7 @@ impl Shard {
                     }
                 }
                 Err(err) => {
-                    error!("prefetch failed {:?}", &err);
+                    error!("{} prefetch failed {:?}", tag, &err);
                     errors.push(err);
                 }
             }

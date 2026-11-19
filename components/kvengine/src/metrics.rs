@@ -576,6 +576,11 @@ lazy_static! {
         "Counter of sync read IA segments",
     )
     .unwrap();
+    pub static ref ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_ia_cop_worker_sync_read_total",
+        "Synchronous IA reads entered on the cop-worker fair pool",
+    )
+    .unwrap();
     // `type`: reserved for more storage classes in the future.
     pub static ref ENGINE_STORAGE_CLASS_TRANSITION_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_sc_transition_counter",
