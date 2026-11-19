@@ -71,12 +71,11 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
 }
 
 impl<Pk: PkType> DedicatedFile<Pk> {
-    /// Visits visible search hits in input order.
+    /// Visits visible search hits in input order, with doc IDs in any order.
     ///
-    /// The Tantivy scorer visits a single segment in increasing doc ID order.
-    /// Each handle block covers a contiguous doc ID range, so all hits for a
-    /// block arrive together. We can reuse the handle index for the scan and
-    /// load each block accessor once while streaming its hits.
+    /// Each handle block covers a contiguous doc ID range. Consecutive hits
+    /// in the same range share one accessor lookup. Increasing doc IDs allow
+    /// one lookup per block. Revisiting a block requires another lookup.
     pub(in crate::table::fts) async fn for_each_visible_hit(
         &self,
         hits: impl Iterator<Item = (DocId, f32)>,
@@ -258,6 +257,10 @@ mod tests {
         {
             let file = DedicatedFile::from_buffer(&buffer)?;
             let file = file.as_common().unwrap();
+            assert!(
+                file.get_iblock()?.get_hblock_start_docid().len() >= 3,
+                "expected at least two handle blocks and the terminal doc ID"
+            );
             let candidates = [(0, 0.5), (1, 1.0), (3, 2.0)];
             let mut latest_doc_ids = Vec::new();
             file.for_each_visible_hit(candidates.iter().copied(), 100, |doc_id, _, _, _| {
