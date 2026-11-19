@@ -1494,6 +1494,7 @@ impl PdRunner {
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
         cold_store_liveness: Arc<ColdStoreLiveness>,
+        split_validator: SplitValidator,
         scheduler: Scheduler<PdTask>,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
@@ -1521,7 +1522,6 @@ impl PdRunner {
             cfg.inspect_network_interval.0,
             WrappedScheduler(scheduler.clone()),
         );
-        let split_validator = SplitValidator::new();
         if let Err(e) = stats_monitor.start(
             auto_split_controller,
             collector_reg_handle,
