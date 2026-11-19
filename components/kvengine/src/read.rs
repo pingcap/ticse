@@ -44,6 +44,7 @@ use tokio::runtime::Handle;
 use txn_types::LockOrSharedLocks;
 
 use crate::{
+    columnar_cancel::{self, Cancellation},
     context::{IaCtx, SnapCtx},
     dfs::FileType,
     ia::types::FileSegmentIdent,
@@ -1741,8 +1742,8 @@ impl SnapAccessCore {
             let key = merge_iter.key().to_vec();
             let mut versions = Vec::new();
             loop {
-                let value = merge_iter.value();
-                if max_version.is_none_or(|max_version| value.version <= max_version) {
+                if max_version.is_none_or(|max_version| merge_iter.version() <= max_version) {
+                    let value = merge_iter.value();
                     versions.push(MemTableRowV3 {
                         key: key.clone(),
                         meta: value.meta,
@@ -2079,13 +2080,13 @@ impl SnapAccessCore {
             if lock_iter.key() >= upper_bound {
                 return None;
             }
-            let lock_iter_val = lock_iter.value();
-            if !lock_iter_val.is_deleted()
+            if !table::is_deleted(lock_iter.meta())
                 && txn_file
                     .get_value(lock_iter.key(), &mut outer_val_buf)
                     .1
                     .is_valid()
             {
+                let lock_iter_val = lock_iter.value();
                 let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
                 let mut key = self.data.keyspace_prefix().to_vec();
@@ -2118,13 +2119,13 @@ impl SnapAccessCore {
             if write_iter.key() >= upper_bound {
                 break;
             }
-            let write_iter_val = write_iter.value();
-            if !write_iter_val.is_deleted()
+            if !table::is_deleted(write_iter.meta())
                 && txn_file
                     .get_value(write_iter.key(), &mut outer_val_buf)
                     .1
                     .is_valid()
             {
+                let write_iter_val = write_iter.value();
                 debug_assert!(
                     !write_iter_val.user_meta().is_empty(),
                     "write_iter_val: {:?}",
@@ -2851,8 +2852,9 @@ impl SnapAccessCore {
         // storage.
         let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
 
-        let row_iter =
-            runtime.block_on(self.new_table_iterator_async(WRITE_CF, false, false, None));
+        let row_iter = runtime.block_on(columnar_cancel::cancellable(
+            self.new_table_iterator_async(WRITE_CF, false, false, None),
+        ))?;
         let join = FtsJoinReader::new(
             cond,
             vec![row_iter],
@@ -3362,7 +3364,7 @@ impl Iterator {
         if self.all_versions
             && self.valid()
             && next_version!(self.inner, &mut self.iter_stats).await
-            && !self.inner.value().is_deleted()
+            && !table::is_deleted(self.inner.meta())
         {
             self.update_item();
             self.maybe_resolve_blob_ref().await;
@@ -3386,7 +3388,7 @@ impl Iterator {
     fn record_inner_kv(&mut self) {
         if self.inner.valid() {
             self.iter_stats
-                .record_kv(self.inner.key().len(), self.inner.value().value_len());
+                .record_kv(self.inner.key().len(), self.inner.value_len());
         }
     }
 
@@ -3423,8 +3425,7 @@ impl Iterator {
             if self.is_inner_key_over_bound() {
                 break;
             }
-            let val = self.inner.value();
-            if val.version > self.read_ts {
+            if self.inner.version() > self.read_ts {
                 self.met_newer_ts = true;
                 if !self
                     .inner
@@ -3435,7 +3436,7 @@ impl Iterator {
                     continue;
                 }
             }
-            if self.inner.value().is_deleted() {
+            if table::is_deleted(self.inner.meta()) {
                 self.skipped_tombstones += 1;
                 next!(self.inner, &mut self.iter_stats).await;
                 continue;
@@ -3925,6 +3926,7 @@ impl CloudColumnarReaders {
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
+        Cancellation::current().check()?;
         // If there is only one table, we use sequential read.
         if !self.need_concurrency() {
             return self.sequential_read_block(read_limit);
@@ -3948,7 +3950,15 @@ impl CloudColumnarReaders {
         let Some(rx) = self.result_rx.as_ref() else {
             return Ok(0);
         };
-        match rx.recv() {
+        let cancellation = Cancellation::current();
+        let received = loop {
+            cancellation.check()?;
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) => continue,
+                result => break result,
+            }
+        };
+        match received {
             Ok(ReadResult::Block(block)) => {
                 let read_count = block.read_count;
                 self.current_block = Some(block);
@@ -3977,6 +3987,7 @@ impl CloudColumnarReaders {
         read_limit: usize,
         early_column_ids: &[i64],
     ) -> Result<Option<(u64, usize, i64)>> {
+        Cancellation::current().check()?;
         self.ensure_lm_single_table()?;
         if read_limit == 0 {
             return Ok(None);
@@ -4166,7 +4177,9 @@ impl CloudColumnarReaders {
             let runtime = self.runtime.clone();
             let shared_stats = Arc::clone(&shared_stats);
 
+            let cancellation = Cancellation::current();
             self.runtime.spawn_blocking(move || {
+                let _scope = cancellation.enter();
                 let send_finished = Self::worker_loop(
                     &runtime,
                     &queue_clone,
@@ -4208,6 +4221,9 @@ impl CloudColumnarReaders {
         shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
     ) -> bool {
         while let Some(table_ctx) = Self::pop_table(queue) {
+            if Cancellation::current().check().is_err() {
+                return false;
+            }
             if !Self::process_table(
                 runtime,
                 table_ctx,
@@ -4707,19 +4723,18 @@ impl CloudColumnarReader {
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
-            let (prefetch, prefetched_segments) = self
-                .runtime
-                .block_on(self.reader.prefetch_ia_remote_segments(
+            let (prefetch, prefetched_segments) = columnar_cancel::block_on(
+                &self.runtime,
+                self.reader.prefetch_ia_remote_segments(
                     &self.tag,
                     &ia_mgr,
                     self.keyspace_id,
                     Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
-                ))
-                .map_err(|e| {
-                    crate::Error::Other(
-                        format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
-                    )
-                })?;
+                ),
+            )
+            .map_err(|e| {
+                crate::Error::Other(format!("prefetch_ia_remote_segments failed: {:?}", e).into())
+            })?;
             self.prefetched_segments = prefetched_segments;
             let prefetch_elapsed = start.saturating_elapsed();
             self.runtime_stats.prefetch_ns = self
@@ -4732,7 +4747,7 @@ impl CloudColumnarReader {
             }
         }
         let rt = self.runtime.clone();
-        rt.block_on(self.update_range_handle())?;
+        columnar_cancel::block_on(&rt, self.update_range_handle())?;
         self.inited = true;
         let init_elapsed = init_start.saturating_elapsed();
         self.runtime_stats.init_reader_ns = self
@@ -4845,9 +4860,7 @@ impl CloudColumnarReader {
             .runtime_stats
             .total_segments
             .saturating_add(total_segments as u64);
-        self.runtime
-            .clone()
-            .block_on(self.update_hybrid_range_handle())?;
+        columnar_cancel::block_on(&self.runtime.clone(), self.update_hybrid_range_handle())?;
         self.hybrid_inited = true;
         Ok(true)
     }
@@ -4945,7 +4958,7 @@ impl CloudColumnarReader {
         self.block.reset();
         let start = Instant::now_coarse();
         let rt = self.runtime.clone();
-        let ret = rt.block_on(self.read_block_with_range(read_limit));
+        let ret = columnar_cancel::block_on(&rt, self.read_block_with_range(read_limit));
         let read_elapsed = start.saturating_elapsed();
         self.runtime_stats.read_block_ns = self
             .runtime_stats
@@ -4990,10 +5003,10 @@ impl CloudColumnarReader {
                     .collect(),
             );
             let start = Instant::now_coarse();
-            let row_count = self
-                .runtime
-                .clone()
-                .block_on(self.read_hybrid_batch_with_range(&mut batch, read_limit))?;
+            let row_count = columnar_cancel::block_on(
+                &self.runtime.clone(),
+                self.read_hybrid_batch_with_range(&mut batch, read_limit),
+            )?;
             self.runtime_stats.read_block_ns = self.runtime_stats.read_block_ns.saturating_add(
                 start
                     .saturating_elapsed()
@@ -5244,7 +5257,7 @@ impl CloudColumnarReader {
         };
         let schema = self.schema.clone();
         let key = self.lm_snap_access.encryption_key.clone();
-        let result = self.runtime.block_on(async {
+        let result = columnar_cancel::block_on(&self.runtime, async {
             stream::iter(specs.into_iter().map(|(id, idx)| {
                 let plan = &plan;
                 let schema = &schema;
@@ -5339,15 +5352,17 @@ impl CloudColumnarReader {
                         )
                     })?;
             let column_info = schema.find_column_by_id(column_id).unwrap();
-            let (column, late_stats) =
-                runtime.block_on(hybrid.materialize_selected_late_column(
+            let (column, late_stats) = columnar_cancel::block_on(
+                &runtime,
+                hybrid.materialize_selected_late_column(
                     materialization_plan,
                     late_column_idx,
                     column_id,
                     &schema,
                     &pending.l2_files,
                     encryption_key,
-                ))?;
+                ),
+            )?;
             self.runtime_stats.lm_late_packs_loaded = self
                 .runtime_stats
                 .lm_late_packs_loaded
@@ -6135,14 +6150,16 @@ mod tests {
         );
         let chunk_id = 77;
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
-        chunk_builder.add_entry(
-            InnerKey::from_outer_key(&lock_key),
-            OP_PUT,
-            PessimisticAction::SkipCheck,
-            b"value",
-        );
+        chunk_builder
+            .add_entry(
+                InnerKey::from_outer_key(&lock_key),
+                OP_PUT,
+                PessimisticAction::SkipCheck,
+                b"value",
+            )
+            .unwrap();
         let mut chunk_data = Vec::new();
-        chunk_builder.finish(&mut chunk_data);
+        chunk_builder.finish(&mut chunk_data).unwrap();
         runtime
             .block_on(dfs.create(
                 chunk_id,
@@ -7175,16 +7192,18 @@ mod tests {
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);
-                            builder.add_entry(
-                                InnerKey::from_outer_key(&kb.i_to_key(i)),
-                                OP_PUT,
-                                PessimisticAction::SkipCheck,
-                                val.as_bytes(),
-                            );
+                            builder
+                                .add_entry(
+                                    InnerKey::from_outer_key(&kb.i_to_key(i)),
+                                    OP_PUT,
+                                    PessimisticAction::SkipCheck,
+                                    val.as_bytes(),
+                                )
+                                .unwrap();
                             ref_store.put(key, commit_ts, val.clone());
                         }
                         let mut chunk_data = vec![];
-                        builder.finish(&mut chunk_data);
+                        builder.finish(&mut chunk_data).unwrap();
 
                         let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
                         block_on(dfs.create(next_txn_chunk_id, chunk_data.clone().into(), opts))
@@ -7289,6 +7308,144 @@ mod tests {
         }
         prop_assert_eq!(count, ref_store.len());
         Ok(())
+    }
+
+    #[test]
+    fn test_cancel_snapshot_drops_file_preparation_and_quota() {
+        use std::time::Duration;
+
+        use tokio::sync::Semaphore;
+
+        use crate::columnar_cancel::{Cancellation, cancellable};
+
+        struct PendingReadDfs {
+            inner: InMemFs,
+            started: Semaphore,
+            dropped: Semaphore,
+            gate: Semaphore,
+        }
+
+        #[async_trait::async_trait]
+        impl Dfs for PendingReadDfs {
+            async fn exists(&self, id: u64, opts: dfs::Options) -> dfs::Result<bool> {
+                self.inner.exists(id, opts).await
+            }
+
+            async fn size(&self, id: u64, opts: dfs::Options) -> dfs::Result<u64> {
+                self.inner.size(id, opts).await
+            }
+
+            async fn read_file(&self, _id: u64, _opts: dfs::Options) -> dfs::Result<Bytes> {
+                tikv_util::defer! { self.dropped.add_permits(1) }
+                self.started.add_permits(1);
+                let _permit = self.gate.acquire().await;
+                Err(dfs::Error::Other("test read released".to_owned()))
+            }
+
+            async fn create(&self, id: u64, data: Bytes, opts: dfs::Options) -> dfs::Result<()> {
+                self.inner.create(id, data, opts).await
+            }
+
+            async fn remove(&self, id: u64, len: Option<u64>, opts: dfs::Options) {
+                self.inner.remove(id, len, opts).await;
+            }
+
+            async fn permanently_remove(&self, id: u64, opts: dfs::Options) -> dfs::Result<()> {
+                self.inner.permanently_remove(id, opts).await
+            }
+
+            fn get_runtime(&self) -> &tokio::runtime::Runtime {
+                self.inner.get_runtime()
+            }
+
+            fn get_prefix(&self) -> String {
+                self.inner.get_prefix()
+            }
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dfs = Arc::new(PendingReadDfs {
+            inner: InMemFs::new(),
+            started: Semaphore::new(0),
+            dropped: Semaphore::new(0),
+            gate: Semaphore::new(0),
+        });
+        // Release any abandoned reads if the regression assertions fail.
+        tikv_util::defer! { dfs.gate.close() }
+        let mut snap_ctx = SnapCtx {
+            dfs: dfs.clone(),
+            master_key: MasterKey::new(&[1u8; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager: TxnChunkManager::new(
+                vec![],
+                dfs.clone(),
+                BlockCache::None,
+                None,
+                with_pool_size(2),
+                TxnChunkManagerConfig::default(),
+            ),
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            prepare_on_caller: false,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(128)),
+            strict_file_memory_quota_wait_timeout: Duration::from_secs(3),
+        };
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.set_shard_id(1);
+        change_set.set_shard_ver(1);
+        for id in [1, 2] {
+            let mut l0 = kvenginepb::L0Create::default();
+            l0.set_id(id);
+            l0.set_size(64);
+            change_set.mut_snapshot().mut_l0_creates().push(l0);
+        }
+        let snapshot_data = change_set.write_to_bytes().unwrap();
+
+        for prepare_on_caller in [false, true] {
+            snap_ctx.prepare_on_caller = prepare_on_caller;
+            // A replacement construction must not overlap abandoned reads.
+            for _ in 0..2 {
+                let token = Cancellation::default();
+                let _scope = token.enter();
+                let mut snapshot = Box::pin(cancellable(SnapAccess::construct_snapshot(
+                    "test-cancel-snapshot",
+                    &snap_ctx,
+                    &[],
+                    &snapshot_data,
+                    MemoryLimiter::new(u64::MAX, None),
+                )));
+                runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        tokio::select! {
+                            _ = &mut snapshot => panic!("snapshot completed before cancellation"),
+                            permits = dfs.started.acquire_many(2) => permits.unwrap().forget(),
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(snap_ctx.strict_file_memory_quota.in_use(), 128);
+                    token.cancel();
+                    assert!(snapshot.await.is_err());
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        dfs.dropped.acquire_many(2).await.unwrap().forget();
+                        while snap_ctx.strict_file_memory_quota.in_use() != 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("cancelled snapshot must release pending reads and quota");
+                });
+            }
+        }
     }
 
     // Regression for shard.rs::from_change_set: when every per-file prefetch

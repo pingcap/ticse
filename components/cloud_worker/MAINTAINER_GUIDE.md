@@ -107,7 +107,7 @@ Main steps (rough order):
    - One for heavy worker tasks (`worker-server`).
    - One for HTTP serving (`hyper-server`).
    - The split prevents hyper from being blocked by long tasks.
-2. Create a `RunningController` to manage shutdown.
+2. Create one `WorkerLifecycle` for admission, drain, and maintenance shutdown.
 3. Initialize DFS client (`S3Fs`) from config.
 4. Initialize caches and helpers.
    - block cache, columnar meta cache, meta file cache.
@@ -140,10 +140,26 @@ Design rationale:
   or to keep background loops simple.
 
 Shutdown behavior:
-- A oneshot is used to break the hyper loop.
-- `RunningController` stops background loops.
-- Replication worker is stopped and joined.
-- Shutdown can be forced in tests (random). 
+- Normal termination irreversibly closes common admission before stopping
+  services: `Accepting -> Draining -> Drained`. `/readyz` then returns 503;
+  HTTP dispatch rejects requests after authorization, except `/healthz`,
+  `/metrics`, `/debug`, and `/debug/*`. `/healthz` remains 200 for liveness
+  compatibility. Permit waiters and pre-admission coprocessor, compaction, and
+  load-data uploads wake and reject. Compactor registration stops.
+- Drain counts execution ownership, not connections or semaphore occupancy:
+  detached preparation/compaction and batch item cancellation retain their
+  guards; the batch coordinator retains a separate guard through merge/encode.
+  HTTP keep-alive and gRPC delegate requests cannot bypass closure.
+- Keep transports, fair-executor owner, IO runtimes, memory owners and resource
+  metering alive until accepted work drains, then gracefully finish HTTP
+  responses before stopping services. Dropping the fair owner earlier cancels
+  accepted requests. Drain has no timeout; forced termination needs recovery.
+- The same lifecycle closes native BR maintenance, local GC, and compactor
+  registration; their interval waits wake on closure without counting idle
+  maintenance as accepted work. An owner-only guard closes the lifecycle on
+  drop or startup unwind; dropping shared handles does not close it.
+  Replication worker is stopped and joined. The test-only force path may
+  interrupt work instead of draining.
 
 --------------------------------------------------------------------------
 ## Configuration Model (Conceptual)
@@ -280,7 +296,8 @@ Design rationale:
 Design rationale:
 - Keyspace fairness is required for multi-tenant environments.
 - Vector-index compaction is CPU heavy and must not queue long.
-- Use semaphores instead of queues to keep timeouts simple.
+- Use semaphores instead of queues to keep timeouts simple. Permit waits rejected
+  by drain report `draining`, not `queue_full`.
 
 ### Thread pools and runtime separation
 
@@ -366,7 +383,10 @@ discard results whose scans are finished; HTTP cancellation still stops it. It
 encodes the outer response under the top request's tracker and resource tag, so
 attribution covers the batch end to end. An infrastructure failure rejects the
 whole batch without starting later serial items; ordinary per-item coprocessor
-errors remain finalizer inputs. Memory pressure is an item
+errors remain finalizer inputs.
+Closing a permit wait also returns an item-level retryable busy response rather
+than aborting accepted siblings during normal shutdown.
+Memory pressure is an item
 outcome, not an infrastructure failure: RSS high water after the permit wait,
 a snapshot that the memory limiter rejects, or a strict file-memory-quota wait
 timeout answers that item as
@@ -448,8 +468,10 @@ OFF retains its existing stage-specific timeout responses and starts tracker
 accounting after snapshot construction. ON includes caller-polled snapshot work
 in request accounting.
 
-The service owner closes admission, cancels and drains tasks, stops the periodic
-maintenance thread, and joins YATP before Tokio and resource metering shut down.
+Normal worker shutdown drains common execution ownership before dropping the
+service owner. Its destructor closes pool admission, cancels any remaining tasks
+(including on forced shutdown), stops maintenance, and joins YATP before Tokio
+and resource metering shut down.
 Idle maintenance uses the existing shared queue/metric cleanup intervals without
 TiKV's automatic scaling manager. Request handles cannot submit after owner
 shutdown. Snapshot draining has no hard time bound: neither per-chunk S3 timeouts
@@ -542,7 +564,8 @@ Key metrics:
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
 - Request and failure metrics use bounded top-level request types and
-  stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+  stage-oriented reasons. Whole HTTP coprocessor requests rejected by drain
+  before decoding count once as `unknown`/`failure` with reason `draining`.
 - Fair-execution cancellation uses failure reason `cancelled`, separate from
   `process_error`. Execution and HTTP cancellation share one atomic decision
   for the terminal outcome and failure reason. The first recorded result wins,
@@ -602,6 +625,12 @@ which then proxies a request back to a CSE node.
 6. Worker constructs snapshot using those deltas.
 7. Worker executes coprocessor locally.
 8. Worker returns gRPC response.
+
+The gRPC path retains its completion-queue execution policy. A common lifecycle
+guard spans delegate execution and response bookkeeping; requests arriving after
+closure are rejected with `UNAVAILABLE` while accepted work drains.
+Synchronous store lookup or execution can still delay rejection on a busy
+completion queue.
 
 ### Why this path exists
 
@@ -868,14 +897,18 @@ and store them in DFS for later commit.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
-5. Worker validates checksum and parses entries.
-6. Worker builds a `TxnChunk` file with target block size.
+5. Worker allocates a chunk id, then receives the whole body under memory
+   admission.
+6. Worker validates the trailing checksum, builds entries, and finalizes the
+   `TxnChunk`.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
 
-Admission remains held through metadata lookup and upload, including after a
-client disconnect. Legacy GET follows the same admission and metadata flow
-without reading its body.
+The worker owns admission through metadata lookup and upload, even if the HTTP
+waiter disconnects. During reception, 60 seconds without non-empty body data
+ends the request with `503` (`body_read_timeout`) and releases the receive buffer,
+shared quota, and permit. The idle timeout does not apply to the DFS write.
+Legacy GET follows the same admission and metadata flow without reading its body.
 
 ### Why per-keyspace permits
 
@@ -899,8 +932,50 @@ Reasoning:
 ### Integrity checks
 
 - The request body includes a trailing CRC32 checksum.
-- The worker verifies checksum before parsing.
+- The worker receives the whole body before validating its trailing checksum or
+  building entries. Only successful EOF framing, checksum validation and entry
+  validation permit DFS publication; checksum-only empty requests remain valid.
 - Checksum mismatch returns `400`.
+- Checked decoding rejects truncated fields, unsupported operations/actions and
+  non-increasing inner keys with `400` after EOF. The previous inner key borrows
+  the stable request buffer; each transaction key must have exactly one mutation.
+  Strictly increasing keys also satisfy block prefix encoding's ordering
+  requirement.
+- Txn uploads check entry lengths and u16 block/key addresses on insertion, then
+  actual encoded section lengths and u32 file offsets during finalization.
+  A format error aborts the upload without publishing a file. These limits are
+  independent of memory admission.
+- Reception charges only planned receive capacity before copying, excluding the
+  short-lived transport fragment and transient old/new allocation overlap when
+  growing. The contiguous body buffer grows to the greater of twice its current
+  capacity and the actual required length, admitting the entire target before
+  allocation. Charged spare capacity preserves amortized receive cost but can
+  reduce admission concurrency. Declared lengths check framing, never authorize
+  preallocation.
+- After checksum validation, one shared memory admission charges
+  `body capacity + ceil(factor * body length)` before creating the builder. The
+  startup-only `txn-chunk-builder-memory-estimate-factor` defaults to `4.0` and
+  must be finite and at least `1.0`. The factor allows for builder/output overlap
+  during finalization. Unrepresentable estimates reject admission. No per-entry
+  admission checks are needed. This heuristic is not a peak heap bound: allocator
+  excess capacity is included only in the next admission, if any; builder indexes
+  and temporaries are not separately charged. Receive storage drops before
+  finalization and its capacity charge is released immediately; the remaining
+  builder/output allowance stays held through finalization.
+  After the builder drops, the charge is reconciled to actual output capacity
+  and retained through DFS retries, even after a disconnect.
+  The dedicated microservice serving `/txn_chunk` runs with IA disabled.
+  To keep admission simple, uploads use the shared memory limiter directly
+  rather than asking the IA manager to reclaim cache. If quota is unavailable,
+  the request returns `503` without waiting.
+  `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
+  `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
+  This accounts application payloads, not connection buffers or an RSS ceiling.
+  See [the calibration methodology and results](../../doc/features/txn_file.md#appendix-buffered-builder-memory-calibration)
+  when revisiting the factor.
+- Rejections are counted by endpoint and bounded
+  `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
+  txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 
 --------------------------------------------------------------------------
 ## Native BR (Backup and Restore)
@@ -1278,7 +1353,7 @@ when IA (segment cache) is enabled.
 Behavior:
 - Runs in a dedicated thread.
 - Periodically invokes IA GC runner.
-- Stops when `RunningController` is stopped.
+- Stops when the worker lifecycle closes, including during its interval wait.
 
 Why a dedicated thread:
 - IA GC is independent from request handling.
@@ -1392,8 +1467,8 @@ Why these are local:
 
 The worker relies on `SecurityManager` for:
 - TLS settings; client certificates are optional during the HTTP handshake,
-  but presented certificates must be trusted. Only `GET /healthz` and
-  `GET /metrics` allow anonymous requests. Other routes, including profiling,
+  but presented certificates must be trusted. Only `GET /healthz`, `GET /readyz`
+  and `GET /metrics` allow anonymous requests. Other routes, including profiling,
   require a trusted client certificate and, when `cert_allowed_cn` is nonempty,
   an exact subject CN match. Authorization runs per request before dispatch.
 - Building HTTPS URIs for store status endpoints.
@@ -1662,7 +1737,7 @@ When touching this component, keep these principles in mind:
 - Keep request handlers thin and push heavy work to runtimes.
 - Preserve error mappings (500 vs 503) for client behavior.
 - Treat the meta file as authoritative for schema sync.
-- Keep long loops interruptible via `RunningController`.
+- Keep maintenance interval waits interruptible via `WorkerLifecycle` closure.
 
 If you need to add new subsystems:
 - Create a clear boundary in `server.rs`.

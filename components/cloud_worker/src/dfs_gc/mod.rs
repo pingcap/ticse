@@ -54,7 +54,7 @@ use self::{
     recycle::{original_key, recycle_key},
     state::{Object, State},
 };
-use crate::common::Running;
+use crate::worker_limiter::WorkerLifecycle;
 
 /// Ready candidates named in each round's log for spot checks. Candidate
 /// history is not persisted, so the log is where an audit finds them.
@@ -154,7 +154,12 @@ impl DfsGcConfig {
 
 /// Starts DFS GC on a dedicated thread when `[dfs-gc] enabled` is set. A setup
 /// failure only disables GC in this process.
-pub fn spawn(config: &crate::Config, pd: Arc<dyn PdClient>, dfs: Arc<dyn Dfs>, running: Running) {
+pub(crate) fn spawn(
+    config: &crate::Config,
+    pd: Arc<dyn PdClient>,
+    dfs: Arc<dyn Dfs>,
+    lifecycle: WorkerLifecycle,
+) {
     if !config.dfs_gc.enabled {
         return;
     }
@@ -162,7 +167,7 @@ pub fn spawn(config: &crate::Config, pd: Arc<dyn PdClient>, dfs: Arc<dyn Dfs>, r
     std::thread::Builder::new()
         .name("dfs-gc".into())
         .spawn_wrapper(move || match Worker::open(gc_config, pd, dfs) {
-            Ok(mut worker) => worker.run(&running),
+            Ok(mut worker) => worker.run(&lifecycle),
             Err(err) => error!("DFS GC disabled: setup failed"; "error" => ?err),
         })
         .unwrap();
@@ -207,7 +212,7 @@ impl Worker {
 
     /// Runs serial rounds until the worker stops. The delay starts after each
     /// round, avoiding overlap and catch-up bursts after slow rounds.
-    fn run(&mut self, running: &Running) {
+    fn run(&mut self, lifecycle: &WorkerLifecycle) {
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("dfs-gc-io")
@@ -223,7 +228,7 @@ impl Worker {
         DFS_GC_ENABLED
             .with_label_values(&[self.config.mode.as_str()])
             .set(1);
-        while running.get() {
+        while lifecycle.is_accepting() {
             let timeout = self.config.round_timeout.0;
             // A timed-out round is dropped before it advances history or,
             // after that, part way through reclaiming; both are safe to retry.
@@ -249,7 +254,9 @@ impl Worker {
                 }
             };
             DFS_GC_ROUND_COUNTER.with_label_values(&[result]).inc();
-            crate::sleep_with_running(running, self.config.round_interval.0);
+            if lifecycle.wait_closed_timeout(self.config.round_interval.0) {
+                break;
+            }
         }
     }
 

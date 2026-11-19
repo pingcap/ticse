@@ -601,17 +601,12 @@ impl WorkerHttpFixture {
         }
         let engine = cluster.get_kvengine(node);
         if storage != WorkerSnapshot::Memtable {
-            must_wait(
-                || {
-                    engine.get_all_shard_stats().iter().any(|s| {
-                        s.keyspace == 1
-                            && (s.l0_table_count > 0
-                                || s.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0))
-                    })
-                },
-                30,
-                || "snapshot has no flushed files".to_owned(),
-            );
+            // Initial empty L0 files do not prove the test rows are on disk.
+            // Flush all of keyspace 1 so its request must perform cold DFS IO.
+            let key = build_row_key(1, &schema, &mut eval.lock().unwrap(), 0);
+            let region_id = client.get_region_id(&key);
+            cluster.flush_memtable(region_id).unwrap();
+            assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(30)));
         }
         if storage.uses_ia() {
             let dfs = cluster.get_dfs().unwrap();
@@ -824,6 +819,615 @@ impl Drop for WorkerHttpFixture {
     fn drop(&mut self) {
         self.cluster.stop();
     }
+}
+
+// Use one explicit HTTP connection so rejection cannot accidentally be tested
+// only on a newly established connection.
+fn worker_keepalive(fixture: &WorkerHttpFixture) -> hyper::client::conn::SendRequest<hyper::Body> {
+    fixture.runtime.block_on(async {
+        let stream = tokio::net::TcpStream::connect(&fixture.worker_config().addr)
+            .await
+            .unwrap();
+        let (sender, connection) = hyper::client::conn::handshake(stream).await.unwrap();
+        fixture.runtime.spawn(connection);
+        sender
+    })
+}
+
+fn worker_probe_status(
+    fixture: &WorkerHttpFixture,
+    sender: &mut hyper::client::conn::SendRequest<hyper::Body>,
+    path: &str,
+) -> http::StatusCode {
+    fixture.runtime.block_on(async {
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            sender.send_request(http::Request::get(path).body(hyper::Body::empty()).unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let status = response.status();
+        hyper::body::to_bytes(response.into_body()).await.unwrap();
+        status
+    })
+}
+
+#[test]
+fn test_worker_close_rejects_reused_http_connection_and_drains_unary() {
+    use std::sync::mpsc;
+
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
+        let worker = fixture.restart_with_memory_limit(1 << 30);
+        let mut sender = worker_keepalive(&fixture);
+        for path in ["/healthz", "/readyz"] {
+            assert_eq!(
+                worker_probe_status(&fixture, &mut sender, path),
+                http::StatusCode::OK
+            );
+        }
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let _guard =
+            FailpointGuard::new().cfg_callback("worker_cop_before_encode_response", move || {
+                entered.send(()).unwrap();
+                OperationGate::wait(&paused);
+            });
+        let request = fixture.send(1);
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let unknown_before = remote_cop_outcomes("unknown", "failure");
+        let draining_before = remote_cop_failures("draining");
+
+        // Ordinary shutdown closes admission but must not drop the HTTP waiter
+        // or the fair executor owner while the accepted request is encoding.
+        let (stopped, stopped_rx) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            worker.shutdown();
+            stopped.send(()).unwrap();
+        });
+        must_wait(
+            || {
+                worker_probe_status(&fixture, &mut sender, "/readyz")
+                    == http::StatusCode::SERVICE_UNAVAILABLE
+            },
+            5,
+            || "terminating worker still advertises accepting readiness".to_owned(),
+        );
+        assert_eq!(
+            worker_probe_status(&fixture, &mut sender, "/healthz"),
+            http::StatusCode::OK,
+            "draining must not fail liveness"
+        );
+        for (path, expected) in [
+            ("/compact", 0.0),
+            ("/coprocessor", 1.0),
+            ("/coprocessor/batch", 2.0),
+        ] {
+            fixture.runtime.block_on(async {
+                let response = sender
+                    .send_request(
+                        http::Request::post(path)
+                            .body(hyper::Body::from("invalid"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                hyper::body::to_bytes(response.into_body()).await.unwrap();
+            });
+            assert_eq!(
+                remote_cop_outcomes("unknown", "failure"),
+                unknown_before + expected
+            );
+            assert_eq!(remote_cop_failures("draining"), draining_before + expected);
+        }
+        assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        gate.release();
+        fixture.finish(request);
+        stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        shutdown.join().unwrap();
+    }
+}
+
+#[test]
+fn test_worker_shutdown_rejects_incomplete_uploads() {
+    use std::sync::mpsc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let worker = fixture.restart_with_memory_limit(1 << 30);
+    let uploads = fixture.runtime.block_on(async {
+        let mut uploads = Vec::new();
+        for path in ["/coprocessor/batch", "/compact", "/load_data", "/coprocessor"] {
+            let mut stream = tokio::net::TcpStream::connect(&fixture.worker_config().addr)
+                .await
+                .unwrap();
+            let headers = format!(
+                "POST {path} HTTP/1.1\r\nHost: worker\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n"
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            // Hyper sends 100 Continue when the handler starts reading the body.
+            let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+            let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut interim))
+                .await
+                .unwrap_or_else(|_| panic!("{} did not start reading the upload", path))
+                .unwrap();
+            assert_eq!(&interim, expected, "{path}");
+            stream.write_all(b"x").await.unwrap();
+            uploads.push((path, stream));
+        }
+        uploads
+    });
+
+    let unknown_before = remote_cop_outcomes("unknown", "failure");
+    let draining_before = remote_cop_failures("draining");
+    let (stopped, stopped_rx) = mpsc::channel();
+    let shutdown = std::thread::spawn(move || {
+        worker.shutdown();
+        let _ = stopped.send(());
+    });
+    // Keep each upload incomplete and connected until the worker responds and
+    // closes it.
+    fixture.runtime.block_on(async {
+        for (path, mut stream) in uploads {
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+                .await
+                .unwrap_or_else(|_| panic!("{} kept waiting for the rest of the upload", path))
+                .unwrap();
+            assert!(
+                response.starts_with(b"HTTP/1.1 503 "),
+                "{path}: {}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+    });
+    stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    shutdown.join().unwrap();
+    assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    assert_eq!(
+        remote_cop_outcomes("unknown", "failure"),
+        unknown_before + 2.0
+    );
+    assert_eq!(remote_cop_failures("draining"), draining_before + 2.0);
+}
+
+#[test]
+fn test_worker_close_counts_coprocessor_rejections_after_upload() {
+    use std::sync::mpsc;
+
+    for batch in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+        let worker = fixture.restart_with_memory_limit(1 << 30);
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let _guard =
+            FailpointGuard::new().cfg_callback("worker_cop_before_http_admission", move || {
+                entered.send(()).unwrap();
+                OperationGate::wait(&paused);
+            });
+        let unknown_before = remote_cop_outcomes("unknown", "failure");
+        let draining_before = remote_cop_failures("draining");
+        let request = if batch {
+            worker_analyze_batch(&fixture, false, 1)
+        } else {
+            fixture.send(1)
+        };
+        // Close after the complete body has been read, but before worker handoff.
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.close_admission();
+        gate.release();
+        let (status, body) = fixture.runtime.block_on(request).unwrap();
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.as_ref(), b"worker is draining");
+        assert_eq!(
+            remote_cop_outcomes("unknown", "failure"),
+            unknown_before + 1.0
+        );
+        assert_eq!(remote_cop_failures("draining"), draining_before + 1.0);
+        worker.shutdown();
+    }
+}
+
+#[test]
+fn test_worker_close_dispatches_admitted_compaction() {
+    use std::sync::mpsc;
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let worker = fixture.restart_with_memory_limit(1 << 30);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (admitted, admitted_rx) = mpsc::channel();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_compaction_after_admission", move || {
+            admitted.send(()).unwrap();
+            OperationGate::wait(&paused);
+        });
+
+    // Version validation runs on the worker runtime without needing input files.
+    let body = serde_json::to_vec(&kvengine::CompactionRequest {
+        compactor_version: kvengine::CURRENT_COMPACTOR_VERSION + 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let request = http::Request::post(format!("http://{}/compact", worker.addr()))
+        .body(hyper::Body::from(body))
+        .unwrap();
+    let response = fixture.runtime.spawn(async move {
+        let response = hyper::Client::new().request(request).await.unwrap();
+        let status = response.status();
+        hyper::body::to_bytes(response.into_body()).await.unwrap();
+        status
+    });
+
+    // Close in the handoff window, not after the worker task starts running.
+    admitted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    worker.close_admission();
+    gate.release();
+    let status = fixture.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), response)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(status, kvengine::INCOMPATIBLE_COMPACTOR_ERROR_CODE);
+    worker.shutdown();
+}
+
+#[test]
+fn test_worker_shutdown_drains_detached_compaction() {
+    use std::sync::mpsc;
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let worker = fixture.restart_with_memory_limit(1 << 30);
+    let mut sender = worker_keepalive(&fixture);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (entered, entered_rx) = mpsc::channel();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_compaction_before_execute", move || {
+            entered.send(()).unwrap();
+            OperationGate::wait(&paused);
+        });
+    // Compatibility validation runs inside accepted execution. No input files
+    // are needed to hold that execution after its HTTP waiter disconnects.
+    let body = serde_json::to_vec(&kvengine::CompactionRequest {
+        compactor_version: kvengine::CURRENT_COMPACTOR_VERSION + 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let connection = fixture.runtime.block_on(async {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(&fixture.worker_config().addr)
+            .await
+            .unwrap();
+        let headers = format!(
+            "POST /compact HTTP/1.1\r\nHost: worker\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream
+    });
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    drop(connection);
+    let (stopped, stopped_rx) = mpsc::channel();
+    let shutdown = std::thread::spawn(move || {
+        worker.shutdown();
+        stopped.send(()).unwrap();
+    });
+    must_wait(
+        || {
+            worker_probe_status(&fixture, &mut sender, "/readyz")
+                == http::StatusCode::SERVICE_UNAVAILABLE
+        },
+        5,
+        || "worker did not close admission".to_owned(),
+    );
+    assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    gate.release();
+    stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    shutdown.join().unwrap();
+}
+
+#[test]
+fn test_worker_shutdown_drains_disconnected_snapshot_io() {
+    use std::sync::mpsc;
+
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Sst, 2);
+        let worker = fixture.restart_with_memory_limit(1 << 30);
+        let mut sender = worker_keepalive(&fixture);
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let (started, started_rx) = mpsc::channel();
+        let (disconnected, disconnected_rx) = mpsc::channel();
+        let _guard = FailpointGuard::new()
+            .cfg_callback("mock_s3_before_get_object", move || {
+                let _ = started.send(());
+                OperationGate::wait(&paused);
+            })
+            .cfg_callback("worker_cop_http_waiter_dropped", move || {
+                let _ = disconnected.send(());
+            });
+        let connection = fixture.connect(1);
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let held = worker_gauge("tikv_worker_memory_limiter_current_used");
+        assert!(held > fixture.body(1).len() as f64);
+        drop(connection);
+        disconnected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        // No HTTP waiter remains, but snapshot IO still owns execution and
+        // memory. Neither executor mode may stop its owners or metering yet.
+        let (stopped, stopped_rx) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            worker.shutdown();
+            stopped.send(()).unwrap();
+        });
+        must_wait(
+            || {
+                worker_probe_status(&fixture, &mut sender, "/readyz")
+                    == http::StatusCode::SERVICE_UNAVAILABLE
+            },
+            5,
+            || "worker did not close admission".to_owned(),
+        );
+        assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(
+            worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
+            1.0
+        );
+        assert_eq!(
+            worker_gauge("tikv_worker_memory_limiter_current_used"),
+            held
+        );
+        gate.release();
+        stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        shutdown.join().unwrap();
+        assert_eq!(
+            worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
+            0.0
+        );
+        assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    }
+}
+
+#[test]
+fn test_worker_shutdown_drains_batch_finalizer_without_item_permits() {
+    use std::sync::mpsc;
+
+    for serial in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+        let worker = fixture.restart_with_memory_limit(1 << 30);
+        let mut sender = worker_keepalive(&fixture);
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let _guard =
+            FailpointGuard::new().cfg_callback("worker_cop_batch_before_finalize", move || {
+                entered.send(()).unwrap();
+                OperationGate::wait(&paused);
+            });
+        let request = worker_analyze_batch(&fixture, serial, 1);
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
+            0.0
+        );
+        let (stopped, stopped_rx) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            worker.shutdown();
+            stopped.send(()).unwrap();
+        });
+        must_wait(
+            || {
+                worker_probe_status(&fixture, &mut sender, "/readyz")
+                    == http::StatusCode::SERVICE_UNAVAILABLE
+            },
+            5,
+            || "worker did not close admission".to_owned(),
+        );
+        assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        gate.release();
+        let response = fixture.finish(request);
+        assert_eq!(response.get_batch_responses().len(), 1);
+        stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        shutdown.join().unwrap();
+    }
+}
+
+fn worker_analyze_batch(
+    fixture: &WorkerHttpFixture,
+    serial: bool,
+    child_count: u32,
+) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
+    let (request, mem, snap) = &fixture.requests[0];
+    let mut request = request.clone();
+    let mut dag = tipb::DagRequest::default();
+    dag.merge_from_bytes(request.get_data()).unwrap();
+    let mut columns = tipb::AnalyzeColumnsReq::default();
+    columns.set_columns_info(
+        dag.get_executors()
+            .iter()
+            .find(|e| e.has_tbl_scan())
+            .unwrap()
+            .get_tbl_scan()
+            .get_columns()
+            .to_vec()
+            .into(),
+    );
+    let mut analyze = tipb::AnalyzeReq::default();
+    analyze.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    analyze.set_col_req(columns);
+    request.set_tp(tikv::coprocessor::REQ_TYPE_ANALYZE);
+    request.set_data(analyze.write_to_bytes().unwrap());
+    let item = tikv::coprocessor::remote_dispatcher::encode_remote_cop_request(
+        &request.write_to_bytes().unwrap(),
+        mem,
+        snap,
+    );
+    let mut envelope = Vec::new();
+    for value in [
+        tikv::coprocessor::remote_dispatcher::REMOTE_COP_FORMAT_V2,
+        u32::from(serial),
+        item.len() as u32,
+    ] {
+        envelope.extend_from_slice(&value.to_le_bytes());
+    }
+    envelope.extend_from_slice(&item);
+    envelope.extend_from_slice(&child_count.to_le_bytes());
+    for task_id in 1..=u64::from(child_count) {
+        envelope.extend_from_slice(&task_id.to_le_bytes());
+        envelope.extend_from_slice(&(item.len() as u32).to_le_bytes());
+        envelope.extend_from_slice(&item);
+    }
+    let url = format!("http://{}/coprocessor/batch", fixture.worker_config().addr);
+    fixture.runtime.spawn(async move {
+        let response = hyper::Client::new()
+            .request(
+                http::Request::post(url)
+                    .body(hyper::Body::from(envelope))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (
+            response.status(),
+            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+        )
+    })
+}
+
+#[test]
+fn test_worker_close_rejects_batch_waiter_without_aborting_accepted_items() {
+    use std::sync::mpsc;
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let worker = fixture.restart_with_memory_limit(1 << 30);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (entered, entered_rx) = mpsc::channel();
+    let _guard = FailpointGuard::new().cfg_callback("worker_cop_batch_before_execute", move || {
+        entered.send(()).unwrap();
+        OperationGate::wait(&paused);
+    });
+    // Two accepted scans fill the limiter; the third item must stay unaccepted.
+    let request = worker_analyze_batch(&fixture, false, 2);
+    for _ in 0..2 {
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    must_wait(
+        || worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0,
+        5,
+        || "batch item did not queue".to_owned(),
+    );
+    let queue_full_before = remote_cop_failures("queue_full");
+    let draining_before = remote_cop_failures("draining");
+    let unknown_before = remote_cop_outcomes("unknown", "failure");
+    let analyze_success_before = remote_cop_outcomes("analyze", "success");
+    worker.close_admission();
+    gate.release();
+    let (status, body) = fixture.runtime.block_on(request).unwrap();
+    assert_eq!(status, http::StatusCode::OK);
+    let mut response = kvproto::coprocessor::Response::default();
+    response.merge_from_bytes(&body).unwrap();
+    let busy = response
+        .get_batch_responses()
+        .iter()
+        .filter(|child| child.get_region_error().has_server_is_busy())
+        .count();
+    assert_eq!(
+        busy + usize::from(response.get_region_error().has_server_is_busy()),
+        1
+    );
+    assert!(response.get_other_error().is_empty());
+    for child in response.get_batch_responses() {
+        assert!(child.get_other_error().is_empty());
+    }
+    assert_eq!(response.get_batch_responses().len(), 2);
+    assert_eq!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(remote_cop_failures("queue_full"), queue_full_before);
+    assert_eq!(remote_cop_failures("draining"), draining_before + 1.0);
+    assert_eq!(remote_cop_outcomes("unknown", "failure"), unknown_before);
+    assert_eq!(
+        remote_cop_outcomes("analyze", "success"),
+        analyze_success_before + 1.0
+    );
+    worker.shutdown();
+}
+
+#[test]
+fn test_worker_close_rejects_existing_grpc_channel_and_drains_execution() {
+    use std::sync::mpsc;
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Sst, 2);
+    let mut config = fixture.worker_config().clone();
+    config.cop_addr = format!("127.0.0.1:{}", test_util::alloc_port());
+    let env = std::sync::Arc::new(grpcio::Environment::new(1));
+    let client = kvproto::tikvpb::TikvClient::new(
+        grpcio::ChannelBuilder::new(env).connect(&config.cop_addr),
+    );
+    fixture.cluster.stop_tikv_workers();
+    let mut worker =
+        cloud_worker::CloudWorker::new(config, None, 4, fixture.cluster.get_pure_pd_client());
+    worker.start();
+    let mut sender = worker_keepalive(&fixture);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (entered, entered_rx) = mpsc::channel();
+    let _guard = FailpointGuard::new().cfg_callback("mock_s3_before_get_object", move || {
+        let _ = entered.send(());
+        OperationGate::wait(&paused);
+    });
+    // Hold snapshot IO at the mock S3 server, leaving the gRPC completion queue
+    // free while accepted execution awaits the response. This tests drain during
+    // async waits, not rejection responsiveness during blocking execution.
+    let request = fixture
+        .runtime
+        .spawn(client.coprocessor_async(&fixture.requests[0].0).unwrap());
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (stopped, stopped_rx) = mpsc::channel();
+    let shutdown = std::thread::spawn(move || {
+        worker.shutdown();
+        stopped.send(()).unwrap();
+    });
+    must_wait(
+        || {
+            worker_probe_status(&fixture, &mut sender, "/readyz")
+                == http::StatusCode::SERVICE_UNAVAILABLE
+        },
+        5,
+        || "worker did not close admission".to_owned(),
+    );
+    let draining_before = remote_cop_failures("draining");
+    for _ in 0..2 {
+        let error = client
+            .coprocessor(&kvproto::coprocessor::Request::default())
+            .unwrap_err();
+        match error {
+            grpcio::Error::RpcFailure(status) => {
+                assert_eq!(status.code(), grpcio::RpcStatusCode::UNAVAILABLE);
+                assert_eq!(status.message(), "worker is draining");
+            }
+            error => panic!("unexpected gRPC error: {:?}", error),
+        }
+    }
+    assert_eq!(remote_cop_failures("draining"), draining_before + 2.0);
+    assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    // Releasing snapshot IO lets accepted execution finish before shutdown.
+    gate.release();
+    let response = fixture.runtime.block_on(request).unwrap().unwrap();
+    assert!(!response.has_region_error(), "{:?}", response);
+    assert!(response.get_other_error().is_empty(), "{:?}", response);
+    stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    shutdown.join().unwrap();
 }
 
 fn worker_gauge(name: &str) -> f64 {

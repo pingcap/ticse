@@ -917,7 +917,11 @@ Split flow (high level).
   child shard ID in a small `ApplyMsg::PendingSplit.skip_new_shard_ids` list so
   kvengine replay will not materialize a stale child shard.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
-- Store FSM updates `RegionMap` and registers new peers.
+- Store FSM updates `RegionMap` and registers new peers. Split children on the
+  parent leader's Store inherit its in-memory pessimistic locks before their
+  first election. [Ready role handling](src/store/peer.rs) must preserve these
+  locks through initial candidacy and leadership, while clearing them on a
+  transition to Follower or loss of previously initialized leadership.
 
 Why split checks are strict.
 - Split changes region ranges and must be serialized with metadata updates.
@@ -1243,9 +1247,10 @@ Flow stats reporting.
 - Read statistics carry the wall-clock interval covered by each TLS reporting
   window. Load-based split normalizes query counts and read bytes to per-second
   rates, while PD heartbeat accounting keeps the original cumulative counters.
-- Synchronous point gets collect query and flow data on the same execution TLS
-  and report directly through `FlowStatsReporter`; they must not be merged into
-  a read-pool TLS observation with a different reporting window.
+- On caller threads without a read-stats ticker, point gets whose snapshot is
+  ready on its first poll collect synchronous query and flow data on the same
+  execution TLS and report directly through `FlowStatsReporter`; they must not
+  be merged into a read-pool TLS observation with a different reporting window.
 - When load-based split is enabled, cloud reads defer query samples until their
   final async read, next to flow accounting and without another yield, so both
   parts enter the same read-pool TLS window. When it is disabled, producers use
@@ -1253,8 +1258,10 @@ Flow stats reporting.
   sampled key range, and `RegionInfo` does not retain telemetry `Peer` state.
 - Point gets create the deferred guard only when their actual read task starts
   and borrow the request key until recording, so queued or in-flight reads do
-  not retain another encoded point range. Snapshot errors are recorded directly;
-  tasks rejected before execution do not enter load-split sampling.
+  not retain another encoded point range. Request-future point gets whose
+  redirected snapshot fails return without read-pool work or regional query
+  accounting because no value read ran. Tasks rejected before execution do not
+  enter load-split sampling.
 - The producer enable check is a lock-free projection published by
   `SplitConfigManager`; read requests capture it once and never lock the split
   config on the hot path.

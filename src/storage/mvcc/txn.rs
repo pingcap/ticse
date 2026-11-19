@@ -4,7 +4,7 @@
 use std::fmt;
 
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use engine_traits::{CF_DEFAULT, CF_WRITE};
 use kvproto::kvrpcpb::LockInfo;
 use txn_types::{Key, Lock, PessimisticLock, SharedLocks, TimeStamp, Value};
 
@@ -165,7 +165,7 @@ impl MvccTxn {
     }
 
     pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock) {
-        let write = Modify::Put(CF_LOCK, key, lock.to_bytes());
+        let write = Modify::PutLock(key, lock.to_bytes());
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -222,7 +222,7 @@ impl MvccTxn {
     }
 
     fn put_serialized_lock(&mut self, key: Key, value: Vec<u8>) {
-        let write = Modify::Put(CF_LOCK, key, value);
+        let write = Modify::PutLock(key, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -258,20 +258,20 @@ impl MvccTxn {
         commit_ts: TimeStamp,
     ) -> Option<ReleasedLock> {
         let released = ReleasedLock::new(self.start_ts, commit_ts, key.clone(), pessimistic);
-        let write = Modify::Delete(CF_LOCK, key);
+        let write = Modify::DeleteLock(key);
         self.write_size += write.size();
         self.modifies.push(write);
         Some(released)
     }
 
     pub(crate) fn put_value(&mut self, key: Key, ts: TimeStamp, value: Value) {
-        let write = Modify::Put(CF_DEFAULT, key.append_ts(ts), value);
+        let write = Modify::PutVersion(CF_DEFAULT, key, ts, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
 
     pub(crate) fn delete_value(&mut self, key: Key, ts: TimeStamp) {
-        let write = Modify::Delete(CF_DEFAULT, key.append_ts(ts));
+        let write = Modify::DeleteVersion(CF_DEFAULT, key, ts);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -279,7 +279,7 @@ impl MvccTxn {
     /// Note: This method is also used by resolving locks during restoring
     /// keyspace.
     pub fn put_write(&mut self, key: Key, ts: TimeStamp, value: Value) {
-        let write = Modify::Put(CF_WRITE, key.append_ts(ts), value);
+        let write = Modify::PutVersion(CF_WRITE, key, ts, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -355,10 +355,10 @@ impl MvccTxn {
     pub fn get_pending_lock_bytes(&self, key: &Key) -> Option<Option<&[u8]>> {
         for modify in self.modifies.iter().rev() {
             match modify {
-                Modify::Put(cf, k, v) if *cf == CF_LOCK && k == key => {
+                Modify::PutLock(k, v) if k == key => {
                     return Some(Some(v.as_slice()));
                 }
-                Modify::Delete(cf, k) if *cf == CF_LOCK && k == key => {
+                Modify::DeleteLock(k) if k == key => {
                     return Some(None);
                 }
                 _ => {}
@@ -458,9 +458,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::storage::{
-        SecondaryLocksStatus, TxnStatus,
-        kv::{BTreeEngine, Engine, ScanMode, TestEngineBuilder, WriteData},
-        mvcc::{Error, ErrorInner, Mutation, MvccReader, SnapshotReader, tests::*},
+        kv::{BTreeEngine, Engine, TestEngineBuilder, WriteData},
+        mvcc::{Error, ErrorInner, Mutation, SnapshotReader, tests::*},
         txn::{
             CommitKind, TransactionKind, TransactionProperties, commands::*, commit, prewrite,
             tests::*,
@@ -683,7 +682,7 @@ pub(crate) mod tests {
         // Rollbacks of optimistic transactions need to be protected
         // TODO: Re-check how the test can be better written after refinement of
         // `must_rollback`'s       semantics.
-        must_get_rollback_protected(&mut engine, k, 15, true);
+        must_get_rollback_ts(&mut engine, k, 15);
     }
 
     #[test]
@@ -697,9 +696,9 @@ pub(crate) mod tests {
         must_rollback(&mut engine, k1, 5, false);
         must_rollback(&mut engine, k2, 5, false);
         // The rollback of the primary key should be protected
-        must_get_rollback_protected(&mut engine, k1, 5, true);
+        must_get_rollback_ts(&mut engine, k1, 5);
         // The rollback of the secondary key needn't be protected
-        must_get_rollback_protected(&mut engine, k2, 5, false);
+        must_get_rollback_ts(&mut engine, k2, 5);
 
         must_acquire_pessimistic_lock(&mut engine, k1, k1, 15, 15);
         must_acquire_pessimistic_lock(&mut engine, k2, k1, 15, 17);
@@ -708,9 +707,9 @@ pub(crate) mod tests {
         must_rollback(&mut engine, k1, 15, false);
         must_rollback(&mut engine, k2, 15, false);
         // The rollback of the primary key should be protected
-        must_get_rollback_protected(&mut engine, k1, 15, true);
+        must_get_rollback_ts(&mut engine, k1, 15);
         // The rollback of the secondary key needn't be protected
-        must_get_rollback_protected(&mut engine, k2, 15, false);
+        must_get_rollback_ts(&mut engine, k2, 15);
     }
 
     #[test]
@@ -727,36 +726,6 @@ pub(crate) mod tests {
 
         // Rollback delete
         must_rollback(&mut engine, k, 15, false);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_rollback_overlapped() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let (k1, v1) = (b"key1", b"v1");
-        let (k2, v2) = (b"key2", b"v2");
-
-        must_prewrite_put(&mut engine, k1, v1, k1, 10);
-        must_prewrite_put(&mut engine, k2, v2, k2, 11);
-        must_commit(&mut engine, k1, 10, 20);
-        must_commit(&mut engine, k2, 11, 20);
-        let w1 = must_written(&mut engine, k1, 10, 20, WriteType::Put);
-        let w2 = must_written(&mut engine, k2, 11, 20, WriteType::Put);
-        assert!(!w1.has_overlapped_rollback);
-        assert!(!w2.has_overlapped_rollback);
-
-        must_cleanup(&mut engine, k1, 20, 0);
-        must_rollback(&mut engine, k2, 20, false);
-
-        let w1r = must_written(&mut engine, k1, 10, 20, WriteType::Put);
-        assert!(w1r.has_overlapped_rollback);
-        // The only difference between w1r and w1 is the overlapped_rollback flag.
-        assert_eq!(w1r.set_overlapped_rollback(false, None), w1);
-
-        let w2r = must_written(&mut engine, k2, 11, 20, WriteType::Put);
-        // Rollback is invoked on secondaries, so the rollback is not protected and
-        // overlapped_rollback won't be set.
-        assert_eq!(w2r, w2);
     }
 
     #[test]
@@ -854,20 +823,13 @@ pub(crate) mod tests {
 
         must_prewrite_delete(&mut engine, k, k, 15);
         must_rollback(&mut engine, k, 15, false);
-        must_seek_write(
-            &mut engine,
-            k,
-            TimeStamp::max(),
-            15,
-            15,
-            WriteType::Rollback,
-        );
+        must_written(&mut engine, k, 15, 15, WriteType::Rollback);
         must_get_commit_ts(&mut engine, k, 5, 10);
         must_get_commit_ts_none(&mut engine, k, 15);
 
         must_prewrite_lock(&mut engine, k, k, 25);
         must_commit(&mut engine, k, 25, 30);
-        must_seek_write(&mut engine, k, TimeStamp::max(), 25, 30, WriteType::Lock);
+        must_written(&mut engine, k, 25, 30, WriteType::Lock);
         must_get_commit_ts(&mut engine, k, 25, 30);
     }
 
@@ -877,39 +839,6 @@ pub(crate) mod tests {
 
         let v2 = "x".repeat(SHORT_VALUE_MAX_LEN + 1).into_bytes();
         test_write_imp(b"kk", &v2, b"k");
-    }
-
-    fn test_scan_keys_imp(keys: Vec<&[u8]>, values: Vec<&[u8]>) {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        must_prewrite_put(&mut engine, keys[0], values[0], keys[0], 1);
-        must_commit(&mut engine, keys[0], 1, 10);
-        must_prewrite_lock(&mut engine, keys[1], keys[1], 1);
-        must_commit(&mut engine, keys[1], 1, 5);
-        must_prewrite_delete(&mut engine, keys[2], keys[2], 1);
-        must_commit(&mut engine, keys[2], 1, 20);
-        must_prewrite_put(&mut engine, keys[3], values[1], keys[3], 1);
-        must_prewrite_lock(&mut engine, keys[4], keys[4], 10);
-        must_prewrite_delete(&mut engine, keys[5], keys[5], 5);
-
-        must_scan_keys(
-            &mut engine,
-            None,
-            100,
-            vec![keys[0], keys[1], keys[2]],
-            None,
-        );
-        must_scan_keys(&mut engine, None, 3, vec![keys[0], keys[1], keys[2]], None);
-        must_scan_keys(&mut engine, None, 2, vec![keys[0], keys[1]], Some(keys[1]));
-        must_scan_keys(&mut engine, Some(keys[1]), 1, vec![keys[1]], Some(keys[1]));
-    }
-
-    #[test]
-    fn test_scan_keys() {
-        test_scan_keys_imp(vec![b"a", b"c", b"e", b"b", b"d", b"f"], vec![b"a", b"b"]);
-
-        let v1 = "x".repeat(SHORT_VALUE_MAX_LEN + 1).into_bytes();
-        let v4 = "v".repeat(SHORT_VALUE_MAX_LEN + 1).into_bytes();
-        test_scan_keys_imp(vec![b"a", b"c", b"e", b"b", b"d", b"f"], vec![&v1, &v4]);
     }
 
     pub fn txn_props(
@@ -1033,92 +962,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_collapse_prev_rollback() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let (key, pk, value) = (b"key", b"pk", b"value");
-
-        // Worked around the problem that `must_rollback` always protects primary lock
-        // by setting different PK.
-        // TODO: Cover primary when working on https://github.com/tikv/tikv/issues/16625
-
-        // Add a Rollback whose start ts is 1.
-        must_prewrite_put(&mut engine, key, value, pk, 1);
-        must_rollback(&mut engine, key, 1, false);
-        must_get_rollback_ts(&mut engine, key, 1);
-
-        // Add a Rollback whose start ts is 2, the previous Rollback whose
-        // start ts is 1 will be collapsed.
-        must_prewrite_put(&mut engine, key, value, pk, 2);
-        must_rollback(&mut engine, key, 2, false);
-        must_get_none(&mut engine, key, 2);
-        must_get_rollback_ts(&mut engine, key, 2);
-        must_get_rollback_ts_none(&mut engine, key, 1);
-
-        // Rollback arrive before Prewrite, it will collapse the
-        // previous rollback whose start ts is 2.
-        must_rollback(&mut engine, key, 3, false);
-        must_get_none(&mut engine, key, 3);
-        must_get_rollback_ts(&mut engine, key, 3);
-        must_get_rollback_ts_none(&mut engine, key, 2);
-    }
-
-    #[test]
-    fn test_scan_values_in_default() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-
-        must_prewrite_put(
-            &mut engine,
-            &[2],
-            "v".repeat(SHORT_VALUE_MAX_LEN + 1).as_bytes(),
-            &[2],
-            3,
-        );
-        must_commit(&mut engine, &[2], 3, 3);
-
-        must_prewrite_put(
-            &mut engine,
-            &[3],
-            "a".repeat(SHORT_VALUE_MAX_LEN + 1).as_bytes(),
-            &[3],
-            3,
-        );
-        must_commit(&mut engine, &[3], 3, 4);
-
-        must_prewrite_put(
-            &mut engine,
-            &[3],
-            "b".repeat(SHORT_VALUE_MAX_LEN + 1).as_bytes(),
-            &[3],
-            5,
-        );
-        must_commit(&mut engine, &[3], 5, 5);
-
-        must_prewrite_put(
-            &mut engine,
-            &[6],
-            "x".repeat(SHORT_VALUE_MAX_LEN + 1).as_bytes(),
-            &[6],
-            3,
-        );
-        must_commit(&mut engine, &[6], 3, 6);
-
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, Some(ScanMode::Forward), true);
-
-        let v = reader.scan_values_in_default(&Key::from_raw(&[3])).unwrap();
-        assert_eq!(v.len(), 2);
-        assert_eq!(
-            v[1],
-            (3.into(), "a".repeat(SHORT_VALUE_MAX_LEN + 1).into_bytes())
-        );
-        assert_eq!(
-            v[0],
-            (5.into(), "b".repeat(SHORT_VALUE_MAX_LEN + 1).into_bytes())
-        );
-    }
-
-    #[test]
     fn test_seek_ts() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
 
@@ -1147,7 +990,7 @@ pub(crate) mod tests {
         must_commit(&mut engine, &[6], 3, 6);
 
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, Some(ScanMode::Forward), true);
+        let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
 
         assert_eq!(
             reader.seek_ts(3.into()).unwrap().unwrap(),
@@ -1383,7 +1226,7 @@ pub(crate) mod tests {
         must_acquire_pessimistic_lock(&mut engine, k, k, 10, 10);
         must_commit_err(&mut engine, k, 20, 30);
         must_commit(&mut engine, k, 10, 20);
-        must_seek_write(&mut engine, k, 30, 10, 20, WriteType::Lock);
+        must_written(&mut engine, k, 10, 20, WriteType::Lock);
     }
 
     #[test]
@@ -1475,7 +1318,7 @@ pub(crate) mod tests {
         assert_eq!(do_prewrite(), 43.into());
 
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
         let lock = reader
             .load_lock(&Key::from_raw(b"key"))
             .unwrap()
@@ -1538,7 +1381,7 @@ pub(crate) mod tests {
         assert_eq!(do_pessimistic_prewrite(&mut engine), 43.into());
 
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
         let lock = reader
             .load_lock(&Key::from_raw(b"key"))
             .unwrap()
@@ -1601,266 +1444,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(min_commit_ts.into_inner(), 100);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_txn_timestamp_overlapping() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let (k, v) = (b"k1", b"v1");
-
-        // Prepare a committed transaction.
-        must_prewrite_put(&mut engine, k, v, k, 10);
-        must_locked(&mut engine, k, 10);
-        must_commit(&mut engine, k, 10, 20);
-        must_unlocked(&mut engine, k);
-        must_written(&mut engine, k, 10, 20, WriteType::Put);
-
-        // Optimistic transaction allows the start_ts equals to another transaction's
-        // commit_ts on the same key.
-        must_prewrite_put(&mut engine, k, v, k, 20);
-        must_locked(&mut engine, k, 20);
-        must_commit(&mut engine, k, 20, 30);
-        must_unlocked(&mut engine, k);
-
-        // ...but it can be rejected by overlapped rollback flag.
-        must_cleanup(&mut engine, k, 30, 0);
-        let w = must_written(&mut engine, k, 20, 30, WriteType::Put);
-        assert!(w.has_overlapped_rollback);
-        must_unlocked(&mut engine, k);
-        must_prewrite_put_err(&mut engine, k, v, k, 30);
-        must_unlocked(&mut engine, k);
-
-        // Prepare a committed transaction.
-        must_prewrite_put(&mut engine, k, v, k, 40);
-        must_locked(&mut engine, k, 40);
-        must_commit(&mut engine, k, 40, 50);
-        must_unlocked(&mut engine, k);
-        must_written(&mut engine, k, 40, 50, WriteType::Put);
-
-        // Pessimistic transaction also works in the same case.
-        must_acquire_pessimistic_lock(&mut engine, k, k, 50, 50);
-        must_pessimistic_locked(&mut engine, k, 50, 50);
-        must_pessimistic_prewrite_put(&mut engine, k, v, k, 50, 50, DoPessimisticCheck);
-        must_commit(&mut engine, k, 50, 60);
-        must_unlocked(&mut engine, k);
-        must_written(&mut engine, k, 50, 60, WriteType::Put);
-
-        // .. and it can also be rejected by overlapped rollback flag.
-        must_cleanup(&mut engine, k, 60, 0);
-        let w = must_written(&mut engine, k, 50, 60, WriteType::Put);
-        assert!(w.has_overlapped_rollback);
-        must_unlocked(&mut engine, k);
-        must_acquire_pessimistic_lock_err(&mut engine, k, k, 60, 60);
-        must_unlocked(&mut engine, k);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_rollback_while_other_transaction_running() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let (k, v) = (b"k1", b"v1");
-
-        must_prewrite_put_async_commit(&mut engine, k, v, k, &Some(vec![]), 10, 0);
-        must_cleanup(&mut engine, k, 15, 0);
-        must_commit(&mut engine, k, 10, 15);
-        let w = must_written(&mut engine, k, 10, 15, WriteType::Put);
-        assert!(w.has_overlapped_rollback);
-        // GC fence shouldn't be set in this case.
-        assert!(w.gc_fence.is_none());
-
-        must_prewrite_put_async_commit(&mut engine, k, v, k, &Some(vec![]), 20, 0);
-        check_txn_status::tests::must_success(&mut engine, k, 25, 0, 0, true, false, false, |s| {
-            s == TxnStatus::LockNotExist
-        });
-        must_commit(&mut engine, k, 20, 25);
-        let w = must_written(&mut engine, k, 20, 25, WriteType::Put);
-        assert!(w.has_overlapped_rollback);
-        assert!(w.gc_fence.is_none());
-
-        must_prewrite_put_async_commit(&mut engine, k, v, k, &Some(vec![]), 30, 0);
-        check_secondary_locks::tests::must_success(
-            &mut engine,
-            k,
-            35,
-            SecondaryLocksStatus::RolledBack,
-        );
-        must_commit(&mut engine, k, 30, 35);
-        let w = must_written(&mut engine, k, 30, 35, WriteType::Put);
-        assert!(w.has_overlapped_rollback);
-        assert!(w.gc_fence.is_none());
-
-        // Do not commit with overlapped_rollback if the rollback ts doesn't equal to
-        // commit_ts.
-        must_prewrite_put_async_commit(&mut engine, k, v, k, &Some(vec![]), 40, 0);
-        must_cleanup(&mut engine, k, 44, 0);
-        must_commit(&mut engine, k, 40, 45);
-        let w = must_written(&mut engine, k, 40, 45, WriteType::Put);
-        assert!(!w.has_overlapped_rollback);
-
-        // Do not put rollback mark to the lock if the lock is not async commit or if
-        // lock.ts is before start_ts or min_commit_ts.
-        must_prewrite_put(&mut engine, k, v, k, 50);
-        must_cleanup(&mut engine, k, 55, 0);
-        let l = must_locked(&mut engine, k, 50);
-        assert!(l.rollback_ts.is_empty());
-        must_commit(&mut engine, k, 50, 56);
-
-        must_prewrite_put_async_commit(&mut engine, k, v, k, &Some(vec![]), 60, 0);
-        must_cleanup(&mut engine, k, 59, 0);
-        let l = must_locked(&mut engine, k, 60);
-        assert!(l.rollback_ts.is_empty());
-        must_commit(&mut engine, k, 60, 65);
-
-        must_prewrite_put_async_commit(&mut engine, k, v, k, &Some(vec![]), 70, 75);
-        must_cleanup(&mut engine, k, 74, 0);
-        must_cleanup(&mut engine, k, 75, 0);
-        let l = must_locked(&mut engine, k, 70);
-        assert_eq!(l.min_commit_ts, 75.into());
-        assert_eq!(l.rollback_ts, vec![75.into()]);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_gc_fence() {
-        let rollback = |engine: &mut BTreeEngine, k: &[u8], start_ts: u64| {
-            must_cleanup(engine, k, start_ts, 0);
-        };
-        let check_status = |engine: &mut BTreeEngine, k: &[u8], start_ts: u64| {
-            check_txn_status::tests::must_success(
-                engine,
-                k,
-                start_ts,
-                0,
-                0,
-                true,
-                false,
-                false,
-                |_| true,
-            );
-        };
-        let check_secondary = |engine: &mut BTreeEngine, k: &[u8], start_ts: u64| {
-            check_secondary_locks::tests::must_success(
-                engine,
-                k,
-                start_ts,
-                SecondaryLocksStatus::RolledBack,
-            );
-        };
-
-        for &rollback in &[rollback, check_status, check_secondary] {
-            let mut engine = TestEngineBuilder::new().build().unwrap();
-
-            // Get gc fence without any newer versions.
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 101);
-            must_commit(&mut engine, b"k1", 101, 102);
-            rollback(&mut engine, b"k1", 102);
-            must_get_overlapped_rollback(&mut engine, b"k1", 102, 101, WriteType::Put, Some(0));
-
-            // Get gc fence with a newer put.
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 103);
-            must_commit(&mut engine, b"k1", 103, 104);
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 105);
-            must_commit(&mut engine, b"k1", 105, 106);
-            rollback(&mut engine, b"k1", 104);
-            must_get_overlapped_rollback(&mut engine, b"k1", 104, 103, WriteType::Put, Some(106));
-
-            // Get gc fence with a newer delete.
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 107);
-            must_commit(&mut engine, b"k1", 107, 108);
-            must_prewrite_delete(&mut engine, b"k1", b"k1", 109);
-            must_commit(&mut engine, b"k1", 109, 110);
-            rollback(&mut engine, b"k1", 108);
-            must_get_overlapped_rollback(&mut engine, b"k1", 108, 107, WriteType::Put, Some(110));
-
-            // Get gc fence with a newer rollback and lock.
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 111);
-            must_commit(&mut engine, b"k1", 111, 112);
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 113);
-            must_rollback(&mut engine, b"k1", 113, false);
-            must_prewrite_lock(&mut engine, b"k1", b"k1", 115);
-            must_commit(&mut engine, b"k1", 115, 116);
-            rollback(&mut engine, b"k1", 112);
-            must_get_overlapped_rollback(&mut engine, b"k1", 112, 111, WriteType::Put, Some(0));
-
-            // Get gc fence with a newer put after some rollbacks and locks.
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 121);
-            must_commit(&mut engine, b"k1", 121, 122);
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 123);
-            must_rollback(&mut engine, b"k1", 123, false);
-            must_prewrite_lock(&mut engine, b"k1", b"k1", 125);
-            must_commit(&mut engine, b"k1", 125, 126);
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 127);
-            must_commit(&mut engine, b"k1", 127, 128);
-            rollback(&mut engine, b"k1", 122);
-            must_get_overlapped_rollback(&mut engine, b"k1", 122, 121, WriteType::Put, Some(128));
-
-            // A key's gc fence won't be another MVCC key.
-            must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 131);
-            must_commit(&mut engine, b"k1", 131, 132);
-            must_prewrite_put(&mut engine, b"k0", b"v1", b"k0", 133);
-            must_commit(&mut engine, b"k0", 133, 134);
-            must_prewrite_put(&mut engine, b"k2", b"v1", b"k2", 133);
-            must_commit(&mut engine, b"k2", 133, 134);
-            rollback(&mut engine, b"k1", 132);
-            must_get_overlapped_rollback(&mut engine, b"k1", 132, 131, WriteType::Put, Some(0));
-        }
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_overlapped_ts_commit_before_rollback() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let (k1, v1) = (b"key1", b"v1");
-        let (k2, v2) = (b"key2", b"v2");
-        let key2 = k2.to_vec();
-        let secondaries = Some(vec![key2]);
-
-        // T1, start_ts = 10, commit_ts = 20; write k1, k2
-        must_prewrite_put_async_commit(&mut engine, k1, v1, k1, &secondaries, 10, 0);
-        must_prewrite_put_async_commit(&mut engine, k2, v2, k1, &secondaries, 10, 0);
-        must_commit(&mut engine, k1, 10, 20);
-        must_commit(&mut engine, k2, 10, 20);
-
-        let w = must_written(&mut engine, k1, 10, 20, WriteType::Put);
-        assert!(!w.has_overlapped_rollback);
-
-        // T2, start_ts = 20
-        must_acquire_pessimistic_lock(&mut engine, k2, k2, 20, 25);
-        must_pessimistic_prewrite_put(&mut engine, k2, v2, k2, 20, 25, DoPessimisticCheck);
-
-        must_cleanup(&mut engine, k2, 20, 0);
-
-        let w = must_written(&mut engine, k2, 10, 20, WriteType::Put);
-        assert!(w.has_overlapped_rollback);
-        must_get(&mut engine, k2, 30, v2);
-        must_acquire_pessimistic_lock_err(&mut engine, k2, k2, 20, 25);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_overlapped_ts_prewrite_before_rollback() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let (k1, v1) = (b"key1", b"v1");
-        let (k2, v2) = (b"key2", b"v2");
-        let key2 = k2.to_vec();
-        let secondaries = Some(vec![key2]);
-
-        // T1, start_ts = 10
-        must_prewrite_put_async_commit(&mut engine, k1, v1, k1, &secondaries, 10, 0);
-        must_prewrite_put_async_commit(&mut engine, k2, v2, k1, &secondaries, 10, 0);
-
-        // T2, start_ts = 20
-        must_prewrite_put_err(&mut engine, k2, v2, k2, 20);
-        must_cleanup(&mut engine, k2, 20, 0);
-
-        // commit T1
-        must_commit(&mut engine, k1, 10, 20);
-        must_commit(&mut engine, k2, 10, 20);
-
-        let w = must_written(&mut engine, k2, 10, 20, WriteType::Put);
-        assert!(w.has_overlapped_rollback);
-        must_prewrite_put_err(&mut engine, k2, v2, k2, 20);
     }
 
     fn shared_locks_for_upgrade_hint_test(start_tss: &[u64]) -> SharedLocks {

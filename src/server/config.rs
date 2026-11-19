@@ -3,14 +3,16 @@
 
 use std::{
     cmp,
+    convert::TryFrom,
     ops::Mul,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use bitflags::bitflags;
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
 use lazy_static::lazy_static;
@@ -23,11 +25,8 @@ use tikv_util::{
 };
 
 use super::Result;
+use crate::server::metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT};
 pub use crate::storage::config::Config as StorageConfig;
-use crate::{
-    rpc_worker_pool::RpcTaskType,
-    server::metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT},
-};
 
 pub const DEFAULT_CLUSTER_ID: u64 = 0;
 pub const DEFAULT_LISTENING_ADDR: &str = "127.0.0.1:20160";
@@ -148,63 +147,200 @@ impl TxnProtocolAdmissionConfig {
     }
 }
 
+bitflags! {
+    /// The set of task categories allowed to run on RPC workers.
+    ///
+    /// Serialized as comma-separated task names. `all` includes future categories
+    /// and stays distinct from explicitly selecting every current category.
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(try_from = "String", into = "String")]
+    pub struct RpcWorkerTasks: u8 {
+        /// Receives and decodes BatchCommands requests.
+        const STREAM_RECV = 1 << 0;
+        /// Encodes and sends BatchCommands responses.
+        const STREAM_SEND = 1 << 1;
+        /// Runs codec operations for messages exceeding the size threshold as
+        /// separate RPC worker tasks.
+        const HEAVY_CODEC = 1 << 2;
+        /// Enables all current and future task categories.
+        const ALL = u8::MAX;
+    }
+}
+
+impl TryFrom<String> for RpcWorkerTasks {
+    type Error = String;
+
+    fn try_from(names: String) -> std::result::Result<Self, Self::Error> {
+        let mut tasks = Self::empty();
+        if names.trim().is_empty() {
+            return Ok(tasks);
+        }
+        for name in names.split(',').map(str::trim) {
+            tasks |= match name {
+                "all" => Self::ALL,
+                "stream-recv" => Self::STREAM_RECV,
+                "stream-send" => Self::STREAM_SEND,
+                "heavy-codec" => Self::HEAVY_CODEC,
+                "" => return Err("empty RPC worker task name".to_owned()),
+                _ => return Err(format!("unknown RPC worker task: {name}")),
+            };
+        }
+        Ok(tasks)
+    }
+}
+
+impl From<RpcWorkerTasks> for String {
+    fn from(tasks: RpcWorkerTasks) -> Self {
+        if tasks == RpcWorkerTasks::ALL {
+            return "all".to_owned();
+        }
+        [
+            (RpcWorkerTasks::STREAM_RECV, "stream-recv"),
+            (RpcWorkerTasks::STREAM_SEND, "stream-send"),
+            (RpcWorkerTasks::HEAVY_CODEC, "heavy-codec"),
+        ]
+        .iter()
+        .filter(|(task, _)| tasks.contains(*task))
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(",")
+    }
+}
+
+impl From<RpcWorkerTasks> for online_config::ConfigValue {
+    fn from(tasks: RpcWorkerTasks) -> Self {
+        Self::String(tasks.into())
+    }
+}
+
+impl TryFrom<online_config::ConfigValue> for RpcWorkerTasks {
+    type Error = String;
+
+    fn try_from(value: online_config::ConfigValue) -> std::result::Result<Self, Self::Error> {
+        match value {
+            online_config::ConfigValue::String(names) => Self::try_from(names),
+            value => Err(format!("expected an RPC worker task string, got {value:?}")),
+        }
+    }
+}
+
 /// RPC processing settings.
 ///
 /// A dedicated group so future RPC-processing knobs can be added here.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, OnlineConfig)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RpcWorkerConfig {
-    /// Enables offloading request decoding from the gRPC completion queue to
-    /// the unified read pool.
-    pub request_enabled: bool,
-    /// Enables offloading response encoding from the gRPC completion queue to
-    /// the unified read pool.
-    pub response_enabled: bool,
+    /// Comma-separated task categories offloaded from the gRPC executor to the
+    /// unified read pool. An empty string disables offloading; `all` enables
+    /// every category. Whitespace around names is ignored; empty names are
+    /// invalid.
+    pub tasks: RpcWorkerTasks,
+    /// Protobuf message size above which `heavy-codec` offloads codec work.
+    /// Must be at least 1 KiB. Defaults to 8 MiB.
+    pub heavy_codec_threshold: ReadableSize,
+    /// Maximum number of concurrently executing heavy codec tasks, shared by
+    /// encoding and decoding across all keyspaces. Queued tasks are admitted
+    /// separately by the per-keyspace backlog limit. Explicit values must be
+    /// between 1 and 65535, inclusive.
+    /// When unset, defaults to half the read pool worker count at startup,
+    /// rounded down, with a minimum of 1.
+    pub heavy_codec_max_concurrency: Option<usize>,
+    /// Per-keyspace admission limit for heavy codec tasks awaiting execution,
+    /// shared by all streams and both encoding and decoding. Further
+    /// submissions wait when the limit is reached; tasks waiting for
+    /// admission are not bounded by this limit. Slots are released before
+    /// codec execution. Must be between 1 and 65535, inclusive. Defaults to 64.
+    pub heavy_codec_backlog_limit_per_keyspace: usize,
 }
 
-/// Runtime switches for offloading RPC stream processing.
-///
-/// Each stream direction is switched independently and is read when the task
-/// is spawned, so an online update applies to streams created afterwards.
-#[derive(Clone, Debug, Default)]
-pub struct RpcWorkerSwitches {
-    request_enabled: Arc<AtomicBool>,
-    response_enabled: Arc<AtomicBool>,
-}
-
-impl RpcWorkerSwitches {
-    /// Creates switches initialized from the static configuration.
-    pub fn new(config: &RpcWorkerConfig) -> Self {
+impl Default for RpcWorkerConfig {
+    fn default() -> Self {
         Self {
-            request_enabled: Arc::new(AtomicBool::new(config.request_enabled)),
-            response_enabled: Arc::new(AtomicBool::new(config.response_enabled)),
+            tasks: RpcWorkerTasks::empty(),
+            heavy_codec_threshold: ReadableSize::mb(8),
+            heavy_codec_max_concurrency: None,
+            heavy_codec_backlog_limit_per_keyspace: 64,
+        }
+    }
+}
+
+/// Shared RPC worker settings that can change online.
+///
+/// Clones share the same state, updated by the server configuration manager.
+/// Stream placement is read when each task is spawned, so online changes
+/// apply to streams created afterwards. Codec settings are read per message.
+#[derive(Clone, Debug)]
+pub struct RpcWorkerRuntimeConfig {
+    tasks: Arc<AtomicU8>,
+    // Preserve the startup default when an online update clears the override.
+    default_heavy_codec_max_concurrency: usize,
+    /// Shared minimum protobuf message size in bytes for codec offloading.
+    pub heavy_codec_threshold: Arc<AtomicU64>,
+    /// Shared maximum number of concurrently executing heavy codec tasks.
+    pub heavy_codec_max_concurrency: Arc<AtomicUsize>,
+    /// Shared per-keyspace admission limit for heavy codec tasks awaiting
+    /// execution, excluding tasks waiting for admission.
+    pub heavy_codec_backlog_limit_per_keyspace: Arc<AtomicUsize>,
+}
+
+impl Default for RpcWorkerRuntimeConfig {
+    fn default() -> Self {
+        Self::new(
+            &RpcWorkerConfig::default(),
+            crate::config::UnifiedReadPoolConfig::default().max_thread_count,
+        )
+    }
+}
+
+impl RpcWorkerRuntimeConfig {
+    /// Creates shared runtime state initialized from the persisted
+    /// configuration, resolving the default codec concurrency from the read
+    /// pool worker count. Later read pool resizing does not change this
+    /// default.
+    pub fn new(config: &RpcWorkerConfig, read_pool_workers: usize) -> Self {
+        let default_heavy_codec_max_concurrency = (read_pool_workers / 2).max(1);
+        Self {
+            tasks: Arc::new(AtomicU8::new(config.tasks.bits())),
+            default_heavy_codec_max_concurrency,
+            heavy_codec_threshold: Arc::new(AtomicU64::new(config.heavy_codec_threshold.0)),
+            heavy_codec_max_concurrency: Arc::new(AtomicUsize::new(
+                config
+                    .heavy_codec_max_concurrency
+                    .unwrap_or(default_heavy_codec_max_concurrency),
+            )),
+            heavy_codec_backlog_limit_per_keyspace: Arc::new(AtomicUsize::new(
+                config.heavy_codec_backlog_limit_per_keyspace,
+            )),
         }
     }
 
-    pub fn request_enabled(&self) -> bool {
-        self.request_enabled.load(Ordering::Relaxed)
+    /// Atomically replaces the enabled task set after an online update.
+    pub fn set_tasks(&self, tasks: RpcWorkerTasks) {
+        self.tasks.store(tasks.bits(), Ordering::Relaxed);
     }
 
-    pub fn response_enabled(&self) -> bool {
-        self.response_enabled.load(Ordering::Relaxed)
+    /// Returns a snapshot of the currently enabled task categories.
+    #[inline]
+    pub fn tasks(&self) -> RpcWorkerTasks {
+        RpcWorkerTasks::from_bits_truncate(self.tasks.load(Ordering::Relaxed))
     }
 
-    pub fn set_request_enabled(&self, enabled: bool) {
-        self.request_enabled.store(enabled, Ordering::Relaxed);
+    #[inline]
+    pub fn should_offload_codec(&self, size: usize) -> bool {
+        size > 0
+            && self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
+            && size as u64 >= self.heavy_codec_threshold.load(Ordering::Relaxed)
     }
 
-    pub fn set_response_enabled(&self, enabled: bool) {
-        self.response_enabled.store(enabled, Ordering::Relaxed);
+    #[inline]
+    pub fn stream_recv_enabled(&self) -> bool {
+        self.tasks().contains(RpcWorkerTasks::STREAM_RECV)
     }
 
-    /// Returns whether the given stream direction should run on the unified
-    /// read pool.
-    pub fn enabled_for(&self, task_type: RpcTaskType) -> bool {
-        match task_type {
-            RpcTaskType::StreamRecv => self.request_enabled(),
-            RpcTaskType::StreamSend => self.response_enabled(),
-        }
+    #[inline]
+    pub fn stream_send_enabled(&self) -> bool {
+        self.tasks().contains(RpcWorkerTasks::STREAM_SEND)
     }
 }
 
@@ -476,8 +612,29 @@ impl Config {
             .0
     }
 
-    /// Validates the configuration and returns an error if it is misconfigured.
+    /// Validates and normalizes the configuration without publishing metrics.
     pub fn validate(&mut self) -> Result<()> {
+        if self.rpc_worker.heavy_codec_threshold < ReadableSize::kb(1) {
+            return Err(box_err!(
+                "server.rpc-worker.heavy-codec-threshold must be at least 1KiB"
+            ));
+        }
+        if !(1..=u16::MAX as usize)
+            .contains(&self.rpc_worker.heavy_codec_backlog_limit_per_keyspace)
+        {
+            return Err(box_err!(
+                "server.rpc-worker.heavy-codec-backlog-limit-per-keyspace must be between 1 and 65535"
+            ));
+        }
+        if self
+            .rpc_worker
+            .heavy_codec_max_concurrency
+            .is_some_and(|limit| !(1..=u16::MAX as usize).contains(&limit))
+        {
+            return Err(box_err!(
+                "server.rpc-worker.heavy-codec-max-concurrency must be between 1 and 65535"
+            ));
+        }
         box_try!(config::check_addr(&self.addr));
         if !self.advertise_addr.is_empty() {
             box_try!(config::check_addr(&self.advertise_addr));
@@ -599,10 +756,14 @@ impl Config {
             self.heavy_load_threshold = 75;
         }
 
+        Ok(())
+    }
+
+    /// Publishes compression metrics from the active configuration, never a
+    /// candidate or historical configuration.
+    pub fn record_compression_metrics(&self) {
         GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type as i64);
         GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.raft_client_grpc_compression_type as i64);
-
-        Ok(())
     }
 
     /// Gets configured grpc compression algorithm.
@@ -624,7 +785,7 @@ pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
     txn_protocol_admission: TxnProtocolAdmissionConfig,
-    rpc_worker_switches: RpcWorkerSwitches,
+    rpc_worker_runtime_config: RpcWorkerRuntimeConfig,
     // for handling `cop_max_resp_size` and `end_point_memory_quota`
     copr_config_manager: Box<dyn ConfigManager>,
 }
@@ -637,14 +798,14 @@ impl ServerConfigManager {
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
         txn_protocol_admission: TxnProtocolAdmissionConfig,
-        rpc_worker_switches: RpcWorkerSwitches,
+        rpc_worker_runtime_config: RpcWorkerRuntimeConfig,
         copr_config_manager: Box<dyn ConfigManager>,
     ) -> ServerConfigManager {
         ServerConfigManager {
             config,
             grpc_mem_quota,
             txn_protocol_admission,
-            rpc_worker_switches,
+            rpc_worker_runtime_config,
             copr_config_manager,
         }
     }
@@ -668,11 +829,37 @@ impl ConfigManager for ServerConfigManager {
             self.txn_protocol_admission.set_enabled(*enabled);
         }
         if let Some(online_config::ConfigValue::Module(rpc)) = c.get("rpc_worker") {
-            if let Some(online_config::ConfigValue::Bool(enabled)) = rpc.get("request_enabled") {
-                self.rpc_worker_switches.set_request_enabled(*enabled);
+            if let Some(tasks) = rpc.get("tasks") {
+                self.rpc_worker_runtime_config
+                    .set_tasks(RpcWorkerTasks::try_from(tasks.clone())?);
             }
-            if let Some(online_config::ConfigValue::Bool(enabled)) = rpc.get("response_enabled") {
-                self.rpc_worker_switches.set_response_enabled(*enabled);
+            if let Some(online_config::ConfigValue::Size(threshold)) =
+                rpc.get("heavy_codec_threshold")
+            {
+                self.rpc_worker_runtime_config
+                    .heavy_codec_threshold
+                    .store(*threshold, Ordering::Relaxed);
+            }
+            if rpc.contains_key("heavy_codec_max_concurrency") {
+                let max_concurrency = self
+                    .config
+                    .value()
+                    .rpc_worker
+                    .heavy_codec_max_concurrency
+                    .unwrap_or(
+                        self.rpc_worker_runtime_config
+                            .default_heavy_codec_max_concurrency,
+                    );
+                self.rpc_worker_runtime_config
+                    .heavy_codec_max_concurrency
+                    .store(max_concurrency, Ordering::Relaxed);
+            }
+            if let Some(online_config::ConfigValue::Usize(backlog_limit)) =
+                rpc.get("heavy_codec_backlog_limit_per_keyspace")
+            {
+                self.rpc_worker_runtime_config
+                    .heavy_codec_backlog_limit_per_keyspace
+                    .store(*backlog_limit, Ordering::Relaxed);
             }
         }
 
@@ -865,29 +1052,233 @@ mod tests {
     }
 
     #[test]
-    fn test_rpc_worker_switches_control_directions_independently() {
-        let switches = RpcWorkerSwitches::new(&RpcWorkerConfig::default());
-        assert!(!switches.enabled_for(RpcTaskType::StreamRecv));
-        assert!(!switches.enabled_for(RpcTaskType::StreamSend));
+    fn test_rpc_worker_codec_threshold_requires_at_least_one_kib() {
+        for threshold in [0, 1023, 1024] {
+            let mut config = Config::default();
+            config.rpc_worker.heavy_codec_threshold = ReadableSize(threshold);
+            if threshold == 1024 {
+                config.validate().unwrap();
+            } else {
+                let err = config.validate().unwrap_err().to_string();
+                assert!(err.contains("heavy-codec-threshold must be at least 1KiB"));
+            }
+        }
+    }
 
-        switches.set_request_enabled(true);
-        assert!(switches.enabled_for(RpcTaskType::StreamRecv));
-        assert!(!switches.enabled_for(RpcTaskType::StreamSend));
+    #[test]
+    fn test_rpc_worker_codec_backlog_accepts_only_supported_limits() {
+        for limit in [1, 65_535] {
+            let mut config = Config::default();
+            config.rpc_worker.heavy_codec_backlog_limit_per_keyspace = limit;
+            config.validate().unwrap();
+        }
+        for limit in [0, 65_536, usize::MAX] {
+            let mut config = Config::default();
+            config.rpc_worker.heavy_codec_backlog_limit_per_keyspace = limit;
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("heavy-codec-backlog-limit-per-keyspace must be between 1 and 65535")
+            );
+        }
+    }
 
-        switches.set_response_enabled(true);
-        assert!(switches.enabled_for(RpcTaskType::StreamRecv));
-        assert!(switches.enabled_for(RpcTaskType::StreamSend));
+    #[test]
+    fn test_rpc_worker_codec_concurrency_accepts_only_supported_limits() {
+        for limit in [None, Some(1), Some(65_535)] {
+            let mut config = Config::default();
+            config.rpc_worker.heavy_codec_max_concurrency = limit;
+            config.validate().unwrap();
+        }
+        for limit in [0, 65_536, usize::MAX] {
+            let mut config = Config::default();
+            config.rpc_worker.heavy_codec_max_concurrency = Some(limit);
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("heavy-codec-max-concurrency must be between 1 and 65535"));
+        }
+    }
 
-        switches.set_request_enabled(false);
-        assert!(!switches.enabled_for(RpcTaskType::StreamRecv));
-        assert!(switches.enabled_for(RpcTaskType::StreamSend));
+    #[test]
+    fn test_rpc_worker_codec_concurrency_defaults_and_explicit_overrides() {
+        for (workers, expected_default) in [(0, 1), (1, 1), (2, 1), (3, 1), (8, 4), (9, 4)] {
+            for configured in [None, Some(1), Some(7)] {
+                let config = RpcWorkerConfig {
+                    heavy_codec_max_concurrency: configured,
+                    ..Default::default()
+                };
+                let runtime = RpcWorkerRuntimeConfig::new(&config, workers);
+                assert_eq!(
+                    runtime.heavy_codec_max_concurrency.load(Ordering::Relaxed),
+                    configured.unwrap_or(expected_default),
+                    "workers={workers}, configured={configured:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rpc_worker_codec_offload_observes_task_selection_and_shared_threshold() {
+        let threshold = 1024;
+        let runtime = RpcWorkerRuntimeConfig::new(
+            &RpcWorkerConfig {
+                heavy_codec_threshold: ReadableSize(threshold),
+                ..Default::default()
+            },
+            4,
+        );
+        let shared = runtime.clone();
+        for (tasks, enabled) in [
+            (RpcWorkerTasks::empty(), false),
+            (RpcWorkerTasks::STREAM_RECV, false),
+            (RpcWorkerTasks::STREAM_SEND, false),
+            (
+                RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND,
+                false,
+            ),
+            (RpcWorkerTasks::HEAVY_CODEC, true),
+            (RpcWorkerTasks::ALL, true),
+        ] {
+            shared.set_tasks(tasks);
+            assert_eq!(
+                [0, threshold - 1, threshold, threshold + 1]
+                    .map(|size| runtime.should_offload_codec(size as usize)),
+                [false, false, enabled, enabled],
+                "tasks={tasks:?}"
+            );
+        }
+
+        shared
+            .heavy_codec_threshold
+            .store(threshold * 2, Ordering::Relaxed);
+        assert!(!runtime.should_offload_codec(threshold as usize));
+        assert!(!runtime.should_offload_codec((threshold * 2 - 1) as usize));
+        assert!(runtime.should_offload_codec((threshold * 2) as usize));
+        assert!(runtime.should_offload_codec((threshold * 2 + 1) as usize));
+    }
+
+    #[test]
+    fn test_rpc_worker_runtime_config_shares_task_updates() {
+        assert_eq!(
+            RpcWorkerRuntimeConfig::default().tasks(),
+            RpcWorkerTasks::empty()
+        );
 
         let config = RpcWorkerConfig {
-            request_enabled: true,
-            response_enabled: false,
+            tasks: RpcWorkerTasks::STREAM_RECV,
+            ..Default::default()
         };
-        let switches = RpcWorkerSwitches::new(&config);
-        assert!(switches.enabled_for(RpcTaskType::StreamRecv));
-        assert!(!switches.enabled_for(RpcTaskType::StreamSend));
+        let runtime_config = RpcWorkerRuntimeConfig::new(&config, 4);
+        let shared = runtime_config.clone();
+        let snapshot = runtime_config.tasks();
+        assert_eq!(snapshot, config.tasks);
+
+        for tasks in [
+            RpcWorkerTasks::empty(),
+            RpcWorkerTasks::STREAM_RECV,
+            RpcWorkerTasks::STREAM_SEND,
+            RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND,
+            RpcWorkerTasks::HEAVY_CODEC,
+            RpcWorkerTasks::ALL,
+        ] {
+            shared.set_tasks(tasks);
+            assert_eq!(runtime_config.tasks(), tasks);
+            assert_eq!(shared.tasks(), tasks);
+        }
+        assert_eq!(snapshot, config.tasks);
+    }
+
+    #[test]
+    fn test_rpc_worker_tasks_parse_and_preserve_all_selection() {
+        for (names, expected, canonical) in [
+            ("", RpcWorkerTasks::empty(), ""),
+            (" \t ", RpcWorkerTasks::empty(), ""),
+            ("stream-recv", RpcWorkerTasks::STREAM_RECV, "stream-recv"),
+            ("stream-send", RpcWorkerTasks::STREAM_SEND, "stream-send"),
+            ("heavy-codec", RpcWorkerTasks::HEAVY_CODEC, "heavy-codec"),
+            (
+                " stream-send , stream-recv,\tstream-recv ",
+                RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND,
+                "stream-recv,stream-send",
+            ),
+            (
+                "heavy-codec,stream-send,stream-recv,heavy-codec",
+                RpcWorkerTasks::STREAM_RECV
+                    | RpcWorkerTasks::STREAM_SEND
+                    | RpcWorkerTasks::HEAVY_CODEC,
+                "stream-recv,stream-send,heavy-codec",
+            ),
+            ("all", RpcWorkerTasks::ALL, "all"),
+            (
+                " stream-recv,all, heavy-codec ,stream-send,all ",
+                RpcWorkerTasks::ALL,
+                "all",
+            ),
+        ] {
+            let config: RpcWorkerConfig =
+                toml::from_str(&format!("tasks = {}", toml::to_string(names).unwrap())).unwrap();
+            assert_eq!(config.tasks, expected);
+            assert_eq!(
+                serde_json::from_value::<RpcWorkerConfig>(serde_json::json!({ "tasks": names }))
+                    .unwrap(),
+                config
+            );
+            let encoded = serde_json::to_value(&config).unwrap();
+            assert_eq!(encoded["tasks"], canonical);
+            assert_eq!(
+                toml::from_str::<RpcWorkerConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+                config
+            );
+            assert_eq!(
+                online_config::ConfigValue::from(expected),
+                online_config::ConfigValue::String(canonical.to_owned())
+            );
+            assert_eq!(
+                RpcWorkerTasks::try_from(online_config::ConfigValue::String(names.to_owned()))
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                RpcWorkerTasks::try_from(online_config::ConfigValue::from(expected)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            toml::from_str::<RpcWorkerConfig>("").unwrap(),
+            RpcWorkerConfig::default()
+        );
+        assert_ne!(
+            RpcWorkerTasks::ALL,
+            RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND | RpcWorkerTasks::HEAVY_CODEC
+        );
+    }
+
+    #[test]
+    fn test_rpc_worker_tasks_reject_unknown_names_and_invalid_types() {
+        for names in [
+            "unknown",
+            "all,unknown",
+            "unknown,all",
+            ",",
+            "stream-recv,",
+            ",stream-recv",
+            "stream-recv,,stream-send",
+            "stream-recv, \t ,stream-send",
+            "all,",
+        ] {
+            toml::from_str::<RpcWorkerConfig>(&format!(
+                "tasks = {}",
+                toml::to_string(names).unwrap()
+            ))
+            .unwrap_err();
+            serde_json::from_value::<RpcWorkerConfig>(serde_json::json!({ "tasks": names }))
+                .unwrap_err();
+            RpcWorkerTasks::try_from(online_config::ConfigValue::String(names.to_owned()))
+                .unwrap_err();
+        }
+        for value in ["true", "[]", r#"["stream-recv"]"#, "1"] {
+            toml::from_str::<RpcWorkerConfig>(&format!("tasks = {value}")).unwrap_err();
+            serde_json::from_str::<RpcWorkerConfig>(&format!(r#"{{"tasks":{value}}}"#))
+                .unwrap_err();
+        }
+        RpcWorkerTasks::try_from(online_config::ConfigValue::Bool(true)).unwrap_err();
     }
 }

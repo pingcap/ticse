@@ -42,7 +42,7 @@ impl<'a> MergeIteratorChild<'a> {
     fn reset(&mut self) {
         self.valid = self.iter.valid();
         if self.valid {
-            self.ver = self.iter.value().version;
+            self.ver = self.iter.version();
         }
     }
 }
@@ -119,6 +119,18 @@ impl Iterator for MergeIterator<'_> {
 
     fn value(&self) -> Value {
         self.smaller.iter.value()
+    }
+
+    fn version(&self) -> u64 {
+        self.smaller.iter.version()
+    }
+
+    fn meta(&self) -> u8 {
+        self.smaller.iter.meta()
+    }
+
+    fn value_len(&self) -> usize {
+        self.smaller.iter.value_len()
     }
 
     fn valid(&self) -> bool {
@@ -231,7 +243,7 @@ impl<'a> HeapNode<'a> {
     fn reset(&mut self) {
         self.valid = self.iter.valid();
         if self.valid {
-            self.ver = Some(self.iter.value().version);
+            self.ver = Some(self.iter.version());
             self.is_next_sync = self.iter.is_next_sync();
         }
     }
@@ -253,7 +265,7 @@ impl<'a> HeapNode<'a> {
     #[inline]
     async fn next_version(&mut self) -> bool {
         let ok = self.iter.next_version().await;
-        self.ver = ok.then(|| self.iter.value().version);
+        self.ver = ok.then(|| self.iter.version());
         ok
     }
 
@@ -450,6 +462,20 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     fn value(&self) -> Value {
         self.heap[0].iter.value()
+    }
+
+    fn version(&self) -> u64 {
+        // A failed next_version clears the heap's version marker but leaves
+        // the child positioned on its last valid entry.
+        self.heap[0].iter.version()
+    }
+
+    fn meta(&self) -> u8 {
+        self.heap[0].iter.meta()
+    }
+
+    fn value_len(&self) -> usize {
+        self.heap[0].iter.value_len()
     }
 
     fn valid(&self) -> bool {
