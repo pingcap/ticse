@@ -115,6 +115,7 @@ fn test_serde_custom_tikv_config() {
         heavy_load_threshold: 25,
         heavy_load_wait_duration: Some(ReadableDuration::millis(2)),
         enable_request_batch: false,
+        enable_keyspace_cleanup: true,
         enable_txn_protocol_admission: true,
         rpc_worker: Default::default(),
         enable_index_lookup_pushdown: false,

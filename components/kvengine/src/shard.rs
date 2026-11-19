@@ -246,6 +246,9 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
+/// Raft log marker for an empty RestoreShard ChangeSet used during a
+/// whole-keyspace destroy.
+pub const KEYSPACE_CLEANUP_KEY: &str = "_keyspace_cleanup";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
@@ -394,6 +397,26 @@ impl Shard {
         );
         let _ = encryption_key_manager
             .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
+        Self::new_with_encryption_state(
+            engine_id,
+            props,
+            ver,
+            range,
+            inner_key_off,
+            opt,
+            encryption_state,
+        )
+    }
+
+    pub(crate) fn new_with_encryption_state(
+        engine_id: u64,
+        props: &pb::Properties,
+        ver: u64,
+        range: ShardRange,
+        inner_key_off: usize,
+        opt: Arc<Options>,
+        encryption_state: EncryptionState,
+    ) -> Self {
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
@@ -3482,6 +3505,21 @@ impl Shard {
         self.get_estimated_size() == 0
     }
 
+    /// Returns whether keyspace cleanup can skip resetting this shard because
+    /// its data and cleanup-related properties are already cleared.
+    pub fn is_cleared_for_keyspace_cleanup(&self) -> bool {
+        let data = self.get_data();
+        self.get_property(ENCRYPTION_KEY).is_none()
+            && self.get_property(ENCRYPTION_META_KEY).is_none()
+            && self.get_property(STORAGE_CLASS_KEY).is_none()
+            && data.mem_tbls.iter().all(|table| table.is_empty())
+            && !data.has_txn_file_locks()
+            && data.unloaded_tbls.is_empty()
+            && data.columnar_table_ids.is_empty()
+            && data.fts_levels.is_empty()
+            && data.get_all_files_with_type().is_empty()
+    }
+
     /// Whether a range spanning one or more whole transactional keyspaces has
     /// no row data. Callers must also fence pending Raft application before
     /// clearing metadata.
@@ -5384,6 +5422,15 @@ impl BoundedDataSet for ShardRange {
 }
 
 impl ShardRange {
+    /// Returns whether an exact transaction-keyspace prefix covers this entire
+    /// range.
+    pub fn is_covered_by_keyspace(&self, prefix: &[u8]) -> bool {
+        ApiV2::get_keyspace_prefix(prefix) == Some(prefix)
+            && self.outer_start.starts_with(prefix)
+            && (self.outer_end.starts_with(prefix)
+                || tidb_query_common::util::is_prefix_next(prefix, &self.outer_end))
+    }
+
     pub fn new(outer_start: &[u8], outer_end: &[u8]) -> Self {
         Self::from_bytes(
             Bytes::from(outer_start.to_vec()),

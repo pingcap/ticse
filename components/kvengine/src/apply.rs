@@ -1202,17 +1202,28 @@ impl EngineCore {
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(old_shard.id, old_shard.ver)));
 
         let range = ShardRange::from_snap(snap);
+        let is_keyspace_cleanup = cs.get_property_key() == KEYSPACE_CLEANUP_KEY;
+        let encryption_state = encryption_state_from_shard_properties(
+            snap.get_properties(),
+            self.encryption_key_manager.clone(),
+            &self.master_key,
+            Some(range.keyspace_id),
+        );
+        if !is_keyspace_cleanup {
+            let _ = self
+                .encryption_key_manager
+                .register_current_encryption_state_for_shard(old_shard.id, &encryption_state);
+        }
         // Increase shard version to make change sets generated before restore shard
         // stale.
-        let new_shard = Shard::new(
+        let new_shard = Shard::new_with_encryption_state(
             self.get_engine_id(),
             snap.get_properties(),
             cs.shard_ver + 1,
             range,
             snap.inner_key_off as usize,
             old_shard.opt.clone(),
-            &self.master_key,
-            self.encryption_key_manager.clone(),
+            encryption_state,
         );
         let snap_data = new_shard.get_data();
         let mut builder = ShardDataBuilder::new(snap_data);
@@ -1261,6 +1272,10 @@ impl EngineCore {
             );
         }
         self.insert_shard_and_refresh(Arc::new(new_shard));
+        if is_keyspace_cleanup {
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(old_shard.id);
+        }
 
         Ok(())
     }

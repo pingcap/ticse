@@ -219,6 +219,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             RpcWorkerPoolHandle::new(read_pool.handle(), &rpc_worker_runtime_config);
         let kv_service = KvService::new(
             store_id,
+            cfg.value().enable_keyspace_cleanup,
             storage,
             copr,
             raft_router.clone(),

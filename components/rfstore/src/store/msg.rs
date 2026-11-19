@@ -744,6 +744,7 @@ pub enum CasualMessage {
     DeletePrefix {
         region_version: u64,
         prefix: Vec<u8>,
+        reset_shard: bool,
         callback: Callback,
     },
     /// IngestFiles from load_data worker.

@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -9,7 +10,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
+use api_version::{ApiV2, KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use futures::{
     compat::Future01CompatExt,
     future::{self, BoxFuture, Future, FutureExt, TryFutureExt},
@@ -344,6 +345,7 @@ macro_rules! has_data_in_prefix {
 /// Service handles the RPC messages for the `Tikv` service.
 pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
     store_id: u64,
+    enable_keyspace_cleanup: bool,
     // For handling KV requests.
     storage: Storage<RaftKv, L, F>,
     // For handling coprocessor requests.
@@ -377,6 +379,7 @@ impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat +
     fn clone(&self) -> Self {
         Service {
             store_id: self.store_id,
+            enable_keyspace_cleanup: self.enable_keyspace_cleanup,
             storage: self.storage.clone(),
             copr: self.copr.clone(),
             ch: self.ch.clone(),
@@ -398,6 +401,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     /// Constructs a new `Service` which provides the `Tikv` service.
     pub fn new(
         store_id: u64,
+        enable_keyspace_cleanup: bool,
         storage: Storage<RaftKv, L, F>,
         copr: Endpoint<RaftKv>,
         ch: T,
@@ -417,6 +421,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             .as_millis() as u64;
         Service {
             store_id,
+            enable_keyspace_cleanup,
             storage,
             copr,
             ch,
@@ -1126,6 +1131,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let ch = self.ch.clone();
         let kv = self.storage.get_engine().kv_engine().unwrap();
         let store_id = kv.get_engine_id();
+        let cleanup_keyspace = self.enable_keyspace_cleanup
+            && ApiV2::get_keyspace_prefix(&prefix) == Some(prefix.as_slice());
         let task = async move {
             let mut resp = UnsafeDestroyRangeResponse::default();
             let regions = future.await?;
@@ -1134,6 +1141,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 store_id, prefix, regions
             );
             let mut region_futures = vec![];
+            let mut reset_ranges = HashMap::new();
             let set_snapshot_error =
                 |resp: &mut UnsafeDestroyRangeResponse, region: RegionIdVer, phase, err| {
                     warn!(
@@ -1154,17 +1162,33 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 };
             for region in &regions {
                 tikv_util::set_current_region(region.id());
-                let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
-                    Ok(Some(snap)) => snap,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        set_snapshot_error(&mut resp, *region, "before", err);
-                        break;
-                    }
+                let shard_to_reset = if cleanup_keyspace {
+                    kv.get_shard(region.id()).filter(|shard| {
+                        shard.ver == region.ver() && shard.range.is_covered_by_keyspace(&prefix)
+                    })
+                } else {
+                    None
                 };
-                if !has_data_in_prefix!(snap, &prefix) {
-                    continue;
-                }
+                let reset_shard = if let Some(shard) = shard_to_reset {
+                    reset_ranges.insert(region.id(), shard.range.clone());
+                    if shard.is_cleared_for_keyspace_cleanup() {
+                        continue;
+                    }
+                    true
+                } else {
+                    let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                        Ok(Some(snap)) => snap,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            set_snapshot_error(&mut resp, *region, "before", err);
+                            break;
+                        }
+                    };
+                    if !has_data_in_prefix!(snap, &prefix) {
+                        continue;
+                    }
+                    false
+                };
 
                 let region = *region;
                 let ch = ch.clone();
@@ -1184,6 +1208,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                         CasualMessage::DeletePrefix {
                             region_version: region.ver(),
                             prefix,
+                            reset_shard,
                             callback,
                         },
                     );
@@ -1224,6 +1249,15 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     let mut applied = true;
                     for region in &regions {
                         tikv_util::set_current_region(region.id());
+                        if let Some(range) = reset_ranges.get(&region.id()) {
+                            if !kv.get_shard(region.id()).is_some_and(|shard| {
+                                shard.range == *range && shard.is_cleared_for_keyspace_cleanup()
+                            }) {
+                                applied = false;
+                                break;
+                            }
+                            continue;
+                        }
                         let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
                             Ok(Some(snap)) => snap,
                             Ok(None) => continue,
@@ -1253,8 +1287,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 if regions_applied {
                     // At last, make sure all shards exists and not split.
                     for region in &regions {
-                        let res = kv.get_shard_with_ver(region.id(), region.ver());
-                        if res.is_err() {
+                        let unchanged = if let Some(range) = reset_ranges.get(&region.id()) {
+                            kv.get_shard(region.id())
+                                .is_some_and(|shard| shard.range == *range)
+                        } else {
+                            kv.get_shard_with_ver(region.id(), region.ver()).is_ok()
+                        };
+                        if !unchanged {
                             let mut errpb = kvproto::errorpb::Error::default();
                             errpb.set_message(format!(
                                 "region {} changed during delete range",
@@ -1268,6 +1307,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 } else {
                     resp.set_error("some region failed to delete range".to_string());
                 }
+            }
+            if cleanup_keyspace && resp.has_region_error() && resp.get_error().is_empty() {
+                let message = match resp.get_region_error().get_message() {
+                    "" => "keyspace cleanup failed",
+                    message => message,
+                };
+                resp.set_error(message.to_owned());
             }
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC

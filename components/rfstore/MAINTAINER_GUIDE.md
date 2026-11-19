@@ -951,6 +951,12 @@ Conf change flow.
 Snapshots are encoded as `kvenginepb::ChangeSet` plus region metadata.
 The snapshot is carried in raft snapshot data.
 
+- Native BR replay accepts the empty restore snapshot used for whole-keyspace
+  cleanup. Callers must archive the keyspace first and guarantee that it
+  receives no further tenant traffic or restore requests. The
+  [coordinated rollout](../../etc/config-template.toml) keeps the destroy
+  completion rule consistent across Stores.
+
 Snapshot generation in `PeerStorage`.
 - Snapshot is available only after initial flush.
 - Snapshot is rejected if `preprocessed_region` is newer than region.
@@ -1063,7 +1069,14 @@ Encryption flow.
   get special KMS-pause bypasses. Operational recovery for a permanently lost
   key should be handled by an explicit unsafe recovery flow rather than hidden
   peer lifecycle shortcuts.
-- Custom logs that are metadata only are not encrypted.
+- Metadata-only custom logs are plaintext. `SwitchMemTable` carries only a
+  size threshold and can follow a keyspace cleanup entry that clears the old
+  data key. Previously encrypted switch entries remain readable with their
+  original key.
+- A proposed keyspace cleanup fences normal proposals until the new epoch and
+  encryption state are applied. A new leader waits for current-term apply
+  before encrypting proposals or proposing through an unapplied restore
+  boundary because it can inherit the cleanup from the previous leader.
 
 Snapshot and encryption.
 - Snapshot change sets may carry encrypted properties.

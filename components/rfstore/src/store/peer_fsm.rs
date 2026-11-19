@@ -857,8 +857,9 @@ impl<'a> PeerMsgHandler<'a> {
             CasualMessage::DeletePrefix {
                 region_version,
                 prefix,
+                reset_shard,
                 callback,
-            } => self.on_delete_prefix(region_version, prefix, callback),
+            } => self.on_delete_prefix(region_version, prefix, reset_shard, callback),
             CasualMessage::IngestFiles { cs, callback } => self.on_ingest_files(cs, callback),
             CasualMessage::RestoreShard {
                 cs,
@@ -2929,6 +2930,7 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         region_version: u64,
         prefix: Vec<u8>,
+        reset_shard: bool,
         callback: Callback,
     ) {
         if !self.peer.is_leader() {
@@ -2947,8 +2949,24 @@ impl<'a> PeerMsgHandler<'a> {
             )));
             return;
         }
-        let mut cmd = self.new_raft_cmd_request();
         let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
+        if reset_shard {
+            let meta = self.peer.get_store().shard_meta.as_ref().filter(|meta| {
+                meta.ver == region_version && meta.range.is_covered_by_keyspace(&prefix)
+            });
+            let Some(meta) = meta else {
+                callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                    "region changed during keyspace cleanup".to_owned(),
+                    vec![self.peer.get_preprocessed_region().clone()],
+                )));
+                return;
+            };
+            cs.set_restore_shard(meta.keyspace_cleanup_snapshot());
+            cs.set_property_key(kvengine::KEYSPACE_CLEANUP_KEY.to_owned());
+            self.on_restore_shard(cs, None, callback);
+            return;
+        }
+        let mut cmd = self.new_raft_cmd_request();
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
         cs.set_property_value(prefix);
         cs.set_property_merge(true);
@@ -4357,12 +4375,14 @@ impl<'a> PeerMsgHandler<'a> {
 
         // Set `learner_skip_idx` to skip "restore_shard" replicating to learner.
         // NOTE: Next `MsgAppend` use the `last_index` other than `next_proposal_index`.
-        let new_idx = self.fsm.peer.raft_group.raft.raft_log.last_index();
-        let old_idx = mem::replace(&mut self.fsm.peer.learner_skip_idx, new_idx);
-        info!(
-            "{} on_restore_shard, set peer.learner_skip_idx {}, old idx {}",
-            tag, new_idx, old_idx
-        );
+        if cs.get_property_key() != kvengine::KEYSPACE_CLEANUP_KEY {
+            let new_idx = self.fsm.peer.raft_group.raft.raft_log.last_index();
+            let old_idx = mem::replace(&mut self.fsm.peer.learner_skip_idx, new_idx);
+            info!(
+                "{} on_restore_shard, set peer.learner_skip_idx {}, old idx {}",
+                tag, new_idx, old_idx
+            );
+        }
 
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();

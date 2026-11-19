@@ -86,6 +86,7 @@ stats-concurrency = 10
 heavy-load-threshold = 25
 heavy-load-wait-duration = "2ms"
 enable-request-batch = false
+enable-keyspace-cleanup = true
 background-thread-count = 999
 end-point-slow-log-threshold = "1s"
 forward-max-connections-per-address = 5

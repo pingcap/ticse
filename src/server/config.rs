@@ -458,6 +458,11 @@ pub struct Config {
     pub heavy_load_wait_duration: Option<ReadableDuration>,
     #[online_config(skip)]
     pub enable_request_batch: bool,
+    /// Enable physical shard cleanup for whole-keyspace destroys. Callers must
+    /// permanently stop tenant writes and exclude the keyspace as a
+    /// point-in-time restore source.
+    #[online_config(skip)]
+    pub enable_keyspace_cleanup: bool,
     /// Rejects transaction RPCs whose protocol declaration is incompatible.
     ///
     /// Disable only as an emergency escape hatch after confirming that the
@@ -588,6 +593,7 @@ impl Default for Config {
             heavy_load_threshold: 75,
             heavy_load_wait_duration: None,
             enable_request_batch: true,
+            enable_keyspace_cleanup: false,
             enable_txn_protocol_admission: true,
             rpc_worker: RpcWorkerConfig::default(),
             enable_index_lookup_pushdown: false,

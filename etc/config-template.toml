@@ -200,6 +200,18 @@
 # max-tasks-per-worker-low = 2000
 
 [server]
+## Whole transaction-keyspace destroys can reset fully contained shards.
+## Callers must archive the keyspace first and guarantee that it will
+## receive no further tenant traffic or restore requests.
+## Upgrade all Stores and backup/replay readers with this setting disabled.
+## Pause whole-keyspace destroy requests and drain in-flight requests before
+## changing this startup setting. Resume requests only after every Store has
+## restarted with the same value. Use the same procedure to disable it.
+## Before downgrading Stores, disable this setting on every Store and let
+## pending keyspace cleanup entries apply. Keep compatible readers for any
+## retained backup history that can replay those entries.
+# enable-keyspace-cleanup = false
+
 ## Listening address.
 # addr = "127.0.0.1:20160"
 

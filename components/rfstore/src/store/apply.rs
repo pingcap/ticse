@@ -3010,6 +3010,7 @@ impl Applier {
 
 pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
     !cs.get_property_key().is_empty()
+        && !cs.has_restore_shard()
         && !cs.has_destroy_range()
         && !cs.has_truncate_ts()
         && !cs.has_trim_over_bound()

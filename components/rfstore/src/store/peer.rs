@@ -573,6 +573,11 @@ pub(crate) struct Peer {
     /// proposal.
     pub(crate) pending_encryption_meta_change: Option<u64>,
 
+    /// Index of the last cleanup proposed in this leadership. Proposals must
+    /// wait until apply has published the new Region epoch and encryption
+    /// state.
+    pending_keyspace_cleanup_index: u64,
+
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
     /// learner_skip_idx: the raft log which is skipped replicating to learner.
@@ -778,6 +783,7 @@ impl Peer {
             preprocessed_index: 0,
             apply_generation: 0,
             pending_encryption_meta_change: None,
+            pending_keyspace_cleanup_index: 0,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -2047,6 +2053,7 @@ impl Peer {
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
+                self.pending_keyspace_cleanup_index = 0;
             }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
@@ -2938,30 +2945,48 @@ impl PreprocessRef<'_> {
             };
         }
         if cs.has_restore_shard() {
-            match ctx.scene {
-                PreprocessScene::Restore => {
-                    warn!(
-                        "{} preprocess_change_set: reject restore_shard", tag;
-                        "log_index" => entry.index, "log_term" => entry.term,
-                    );
+            if cs.get_property_key() == kvengine::KEYSPACE_CLEANUP_KEY {
+                let snap = cs.get_restore_shard();
+                let mut empty = shard_meta.keyspace_cleanup_snapshot();
+                empty.set_base_version(snap.get_base_version());
+                empty.set_data_sequence(snap.get_data_sequence());
+                empty
+                    .mut_schema_meta()
+                    .set_restore_version(snap.get_schema_meta().get_restore_version());
+                if snap != &empty {
                     return PreprocessResult::Rejected {
                         reason: RejectedReason::PreprocessError,
-                        report_err: Some(Error::PreprocessRestoreShardRejected {
-                            region_id,
-                            log_index: entry.index,
-                            log_term: entry.term,
-                        }),
+                        report_err: Some(Error::Other(box_err!(
+                            "invalid keyspace cleanup snapshot"
+                        ))),
                     };
                 }
-                PreprocessScene::MergedEngine { .. } => {
-                    // Note for CDC: `restore_shard` can not be captured and replicated to
-                    // downstream. Upstream & downstream will be inconsistent.
-                    warn!("{} preprocess_change_set: merged-engine replay restore_shard", tag;
-                        "log_index" => entry.index,
-                        "log_term" => entry.term,
-                    );
+            } else {
+                match ctx.scene {
+                    PreprocessScene::Restore => {
+                        warn!(
+                            "{} preprocess_change_set: reject restore_shard", tag;
+                            "log_index" => entry.index, "log_term" => entry.term,
+                        );
+                        return PreprocessResult::Rejected {
+                            reason: RejectedReason::PreprocessError,
+                            report_err: Some(Error::PreprocessRestoreShardRejected {
+                                region_id,
+                                log_index: entry.index,
+                                log_term: entry.term,
+                            }),
+                        };
+                    }
+                    PreprocessScene::MergedEngine { .. } => {
+                        // Note for CDC: `restore_shard` can not be captured and replicated to
+                        // downstream. Upstream & downstream will be inconsistent.
+                        warn!("{} preprocess_change_set: merged-engine replay restore_shard", tag;
+                            "log_index" => entry.index,
+                            "log_term" => entry.term,
+                        );
+                    }
+                    PreprocessScene::Online { .. } => {}
                 }
-                PreprocessScene::Online { .. } => {}
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
@@ -4091,7 +4116,14 @@ impl Peer {
         } else {
             Some(req.get_admin_request().get_cmd_type())
         };
-        let is_encryption_meta_change = Self::is_encryption_meta_change_request(&req);
+        let (is_encryption_meta_change, is_keyspace_cleanup) = Self::engine_meta_change_set(&req)
+            .map_or((false, false), |cs| {
+                (
+                    cs.get_property_key() == ENCRYPTION_META_KEY,
+                    cs.has_restore_shard()
+                        && cs.get_property_key() == kvengine::KEYSPACE_CLEANUP_KEY,
+                )
+            });
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -4145,6 +4177,9 @@ impl Peer {
                 if is_encryption_meta_change {
                     self.pending_encryption_meta_change = Some(idx);
                 }
+                if is_keyspace_cleanup {
+                    self.pending_keyspace_cleanup_index = idx;
+                }
                 let p = Proposal {
                     is_conf_change: req_admin_cmd_type == Some(AdminCmdType::ChangePeer)
                         || req_admin_cmd_type == Some(AdminCmdType::ChangePeerV2),
@@ -4169,24 +4204,19 @@ impl Peer {
     }
 
     pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
-        if !req.has_custom_request() {
-            return false;
-        }
-        let custom_req = req.get_custom_request();
-        let data = custom_req.get_data();
-        if data.is_empty() || !rlog::is_engine_meta_log(data) {
-            return false;
-        }
+        Self::engine_meta_change_set(req)
+            .is_some_and(|cs| cs.get_property_key() == ENCRYPTION_META_KEY)
+    }
 
-        let custom_log = CustomRaftLog::new_from_data(data);
-        if custom_log.get_type() != CustomRaftLogType::EngineMeta {
-            return false;
+    fn engine_meta_change_set(req: &RaftCmdRequest) -> Option<kvenginepb::ChangeSet> {
+        if !req.has_custom_request() {
+            return None;
         }
-        let cs = match custom_log.get_change_set() {
-            Ok(cs) => cs,
-            Err(_) => return false,
-        };
-        !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        let data = req.get_custom_request().get_data();
+        if data.is_empty() || !rlog::is_engine_meta_log(data) {
+            return None;
+        }
+        CustomRaftLog::new_from_data(data).get_change_set().ok()
     }
 
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {
@@ -4402,6 +4432,11 @@ impl Peer {
         mut index: u64,
         peer: &metapb::Peer,
     ) -> Option<&'static str> {
+        if self.pending_keyspace_cleanup_index > self.get_store().applied_index()
+            || self.new_leader_encryption_fence(self.has_encryption_key())
+        {
+            return Some("pending encryption boundary");
+        }
         let peer_id = peer.get_id();
         let status = self.raft_group.status();
         let progress = status.progress.unwrap();
@@ -4773,6 +4808,9 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
+            if data.first() == Some(&(CustomRaftLogType::SwitchMemTable as u8)) {
+                return Ok(ctx);
+            }
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
@@ -4828,6 +4866,14 @@ impl Peer {
         Ok(ctx)
     }
 
+    fn new_leader_encryption_fence(&self, encrypt: bool) -> bool {
+        self.get_store().applied_index_term() != self.term()
+            && (encrypt
+                || self
+                    .pending_truncate
+                    .is_some_and(|(_, index)| index > self.get_store().applied_index()))
+    }
+
     /// Propose normal request to raft
     ///
     /// Returns Ok(Either::Left(index)) means the proposal is proposed
@@ -4841,8 +4887,13 @@ impl Peer {
         mut req: RaftCmdRequest,
         inline_mvcc: bool,
     ) -> Result<Either<u64, u64>> {
+        let applied_index = self.get_store().applied_index();
+        if self.pending_keyspace_cleanup_index > applied_index {
+            return Err(Error::StaleCommand);
+        }
+        let applied_current_term = self.has_applied_to_current_term();
         if Self::is_encryption_meta_change_request(&req) {
-            if !self.has_applied_to_current_term() {
+            if !applied_current_term {
                 return Err(box_err!(
                     "{} peer has not applied to current term, applied_term {}, current_term {}",
                     self.tag(),
@@ -4918,7 +4969,7 @@ impl Peer {
             }
         }
 
-        if self.has_applied_to_current_term() {
+        if applied_current_term {
             // Only when applied index's term is equal to current leader's term, the
             // information in epoch checker is up to date and can be used to
             // check epoch.
@@ -4957,6 +5008,9 @@ impl Peer {
                 return Err(e);
             }
         };
+        if self.new_leader_encryption_fence(ctx.contains(ProposalContext::ENCRYPTED)) {
+            return Err(Error::StaleCommand);
+        }
         let propose_index = self.next_proposal_index();
         let data = if ctx.contains(ProposalContext::ENCRYPTED) {
             let encryption_key = self.resolve_encryption_key()?.unwrap();
@@ -6134,6 +6188,11 @@ mod tests {
         let mut txn_file = RaftCmdRequest::default();
         txn_file.set_custom_request(builder.build());
 
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(4096);
+        let mut switch_mem_table = RaftCmdRequest::default();
+        switch_mem_table.set_custom_request(builder.build());
+
         let mut malformed = write.clone();
         malformed.mut_custom_request().mut_data()[1] = 1;
         let mut one_pc = write.clone();
@@ -6200,8 +6259,104 @@ mod tests {
                         assert_eq!(context.contains(ProposalContext::ENCRYPTED), encrypted);
                     }
                 }
+                let context = fsm
+                    .peer
+                    .pre_propose(&mut raft_ctx, &mut switch_mem_table.clone(), false)
+                    .unwrap();
+                assert!(
+                    context.is_empty(),
+                    "fairness={}, encrypted={}",
+                    fairness,
+                    encrypted
+                );
             }
         }
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_keyspace_cleanup_fences_old_encryption_proposals() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _tmp_dir) = new_test_engines();
+        let mut fsm = new_test_peer_fsm(engines.clone(), &initial_region(1, 1, 1)).unwrap();
+        let mut raft_ctx = new_test_raft_ctx(engines, None);
+        let peer = &mut fsm.peer;
+        let old_encryption_state = EncryptionState::Ready(EncryptionKey::new(
+            vec![],
+            vec![0; 32],
+            cloud_encryption::KEY_TYPE_AES_256_CTR,
+        ));
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::PessimisticLock);
+        builder.append_lock(b"key", b"value");
+        let mut locks = RaftCmdRequest::default();
+        locks.set_custom_request(builder.build());
+
+        peer.encryption_state = old_encryption_state.clone();
+        assert!(!peer.has_applied_to_current_term());
+        assert!(matches!(
+            peer.propose_normal(&mut raft_ctx, locks.clone(), false)
+                .unwrap_err(),
+            Error::StaleCommand
+        ));
+
+        let mut apply_state = peer.get_store().apply_state();
+        peer.encryption_state = EncryptionState::Disabled;
+        peer.pending_truncate = Some((
+            apply_state.applied_index_term,
+            apply_state.applied_index + 1,
+        ));
+        assert!(matches!(
+            peer.propose_normal(&mut raft_ctx, locks.clone(), false)
+                .unwrap_err(),
+            Error::StaleCommand
+        ));
+        peer.pending_truncate = None;
+
+        apply_state.applied_index_term = peer.term();
+        peer.mut_store().set_applied_state(apply_state);
+        peer.encryption_state = old_encryption_state;
+        let mut change_set =
+            kvengine::new_change_set(peer.region_id, peer.region().get_region_epoch().version);
+        change_set.set_restore_shard(
+            peer.get_store()
+                .shard_meta
+                .as_ref()
+                .unwrap()
+                .keyspace_cleanup_snapshot(),
+        );
+        change_set.set_property_key(kvengine::KEYSPACE_CLEANUP_KEY.to_owned());
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&change_set);
+        let mut cleanup = RaftCmdRequest::default();
+        cleanup.set_custom_request(builder.build());
+        let cleanup_index = peer.next_proposal_index();
+        assert!(peer.propose(
+            &mut raft_ctx,
+            TraceContext::default(),
+            Callback::None,
+            cleanup,
+            RaftCmdResponse::default(),
+            false,
+        ));
+        assert!(matches!(
+            peer.propose_normal(&mut raft_ctx, locks.clone(), false)
+                .unwrap_err(),
+            Error::StaleCommand
+        ));
+        assert_eq!(peer.next_proposal_index(), cleanup_index + 1);
+
+        apply_state.applied_index = cleanup_index;
+        peer.mut_store().set_applied_state(apply_state);
+        peer.encryption_state = EncryptionState::Disabled;
+        assert_eq!(
+            peer.propose_normal(&mut raft_ctx, locks, false).unwrap(),
+            Either::Left(cleanup_index + 1)
+        );
         mark_shutdown();
     }
 

@@ -234,6 +234,21 @@ impl fmt::Display for ShardMeta {
 }
 
 impl ShardMeta {
+    /// Builds an empty restore snapshot to reset a shard during keyspace
+    /// cleanup.
+    pub fn keyspace_cleanup_snapshot(&self) -> pb::Snapshot {
+        let mut snapshot = pb::Snapshot::default();
+        snapshot.set_outer_start(self.range.outer_start.to_vec());
+        snapshot.set_outer_end(self.range.outer_end.to_vec());
+        snapshot.set_inner_key_off(self.inner_key_off as u32);
+        snapshot.set_base_version(self.base_version);
+        snapshot.mut_properties().set_shard_id(self.id);
+        snapshot
+            .mut_schema_meta()
+            .set_restore_version(self.schema.restore_ver().saturating_add(1));
+        snapshot
+    }
+
     pub fn new(engine_id: u64, cs: &pb::ChangeSet) -> Self {
         assert!(cs.has_snapshot() || cs.has_initial_flush() || cs.has_restore_shard());
         let snap = get_any_snap_from_changeset(cs).unwrap();

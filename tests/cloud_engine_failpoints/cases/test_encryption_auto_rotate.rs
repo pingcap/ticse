@@ -15,6 +15,7 @@ use encryption_conf_change::{
     KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD, OwnerCheckMode,
 };
 use kvenginepb::EncryptionMeta;
+use kvproto::kvrpcpb::UnsafeDestroyRangeRequest;
 use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::{
@@ -25,6 +26,145 @@ use tikv_util::info;
 use tokio::runtime::Runtime;
 
 use super::{FailpointGuard, new_security_config};
+
+#[test]
+fn test_encrypted_keyspace_cleanup_allows_consecutive_merges() {
+    let (_base, mut oss, dfs) = prepare_dfs("encrypted_keyspace_cleanup");
+    let nodes = alloc_node_id_vec(1);
+    let node = nodes[0];
+    let configure = |enable_cleanup| {
+        let dfs = dfs.clone();
+        move |_: u16, cfg: &mut TikvConfig| {
+            cfg.dfs = dfs.clone();
+            cfg.security = new_security_config();
+            cfg.server.enable_keyspace_cleanup = enable_cleanup;
+        }
+    };
+    let mut cluster = ServerClusterBuilder::new(nodes, configure(false)).build();
+    let pd = cluster.get_pd_client();
+    pd.disable_default_operator();
+    let keyspace_id = 255;
+    pd.set_keyspace_encryption(
+        keyspace_id,
+        KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("random".into()),
+            vendor: Some("test".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    create_keyspace_meta(&cluster, keyspace_id, &Runtime::new().unwrap());
+    let mut client = cluster.new_client();
+    client.split_keyspaces(keyspace_id..keyspace_id + 2);
+    let (start, boundary) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
+    let middle = [start.as_slice(), b"m"].concat();
+    client.try_split(&middle, 10).unwrap();
+    let left = client.get_region_id(&start);
+    let right = client.get_region_id(&middle);
+    assert_ne!(left, right);
+    assert!(try_wait(
+        || [left, right].iter().all(|&region| cluster
+            .get_kvengine(node)
+            .get_shard(region)
+            .is_some_and(|shard| shard.get_initial_flushed()
+                && shard.get_property(kvengine::ENCRYPTION_META_KEY).is_some())),
+        30,
+    ));
+
+    // Leave A empty and flush an encrypted row in B.
+    client.put_kv(
+        [0],
+        |_| [middle.as_slice(), b"row"].concat(),
+        |_| b"value".to_vec(),
+    );
+    cluster.flush_memtable(right).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(right, Duration::from_secs(30)));
+    let compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+    let mut req = UnsafeDestroyRangeRequest::default();
+    req.set_start_key(start.clone());
+    req.set_end_key(boundary.clone());
+    let destroy = |store| {
+        let response = client
+            .get_kv_client(store)
+            .unsafe_destroy_range(&req)
+            .unwrap();
+        assert!(
+            !response.has_region_error() && response.get_error().is_empty(),
+            "{:?}",
+            response
+        );
+    };
+
+    // Destroy hides the row behind a prefix tombstone and leaves its SST.
+    let store = cluster.get_store_id(node);
+    let engine = cluster.get_kvengine(node);
+    let old_ver = engine.get_shard(right).unwrap().ver;
+    destroy(store);
+    {
+        let shard = engine.get_shard(right).unwrap();
+        assert_eq!(shard.ver, old_ver);
+        assert!(shard.get_property(kvengine::ENCRYPTION_META_KEY).is_some());
+        assert!(!shard.get_all_sst_files().is_empty());
+    }
+    assert!(!cluster.get_snap(node, &middle).has_data_in_prefix(&start));
+
+    // Enable cleanup and retry the same request to clear both shards.
+    drop(engine);
+    cluster.stop_node(node);
+    cluster.start_node(node, configure(true));
+    let store = cluster.get_store_id(node);
+    {
+        let _reject_proposal = FailpointGuard::new().cfg("raft_propose", "return()");
+        let response = client
+            .get_kv_client(store)
+            .unsafe_destroy_range(&req)
+            .unwrap();
+        assert!(
+            response.get_region_error().has_not_leader(),
+            "{:?}",
+            response
+        );
+        assert!(!response.get_error().is_empty(), "{:?}", response);
+    }
+    destroy(store);
+    let engine = cluster.get_kvengine(node);
+    let cleaned_ver = engine.get_shard(right).unwrap().ver;
+    assert!(cleaned_ver > old_ver);
+    destroy(store);
+    assert_eq!(engine.get_shard(right).unwrap().ver, cleaned_ver);
+    for region in [left, right] {
+        assert!(
+            engine
+                .get_shard(region)
+                .unwrap()
+                .is_cleared_for_keyspace_cleanup()
+        );
+        engine
+            .get_encryption_key_manager()
+            .current_key_by_shard(region)
+            .unwrap_err();
+    }
+    drop(engine);
+    drop(compact_guard);
+
+    // B+C produces a spanning Region. A+M still uses the original merge rule.
+    assert!(client.try_merge_and_wait(&middle, &boundary, 30));
+    assert!(client.try_merge_and_wait(&start, &middle, 30));
+    client.clear_region_cache();
+    let merged = client.get_region_id(&start);
+    cluster.stop_node(node);
+    cluster.start_node(node, configure(true));
+    let shard = cluster.get_kvengine(node).get_shard(merged).unwrap();
+    assert_eq!(shard.outer_start.as_ref(), start);
+    assert_eq!(
+        shard.outer_end.as_ref(),
+        api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id + 2)
+    );
+    assert!(shard.is_cleared_for_keyspace_cleanup());
+    cluster.stop();
+    oss.graceful_shutdown();
+}
 
 const AUTO_ROTATE_FAILPOINT: &str = "mock_cmek_auto_rotate_check_interval";
 const AUTO_ROTATE_MIN_PERIOD_FAILPOINT: &str = "mock_cmek_auto_rotate_min_rotation_period";

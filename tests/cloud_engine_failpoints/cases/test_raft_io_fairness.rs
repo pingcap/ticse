@@ -646,6 +646,7 @@ fn delete_keyspace_prefix(router: &RaftRouter, region: &metapb::Region, keyspace
     router.send_casual_msg(
         region.id,
         CasualMessage::DeletePrefix {
+            reset_shard: false,
             region_version: region.get_region_epoch().get_version(),
             prefix: ApiV2::get_txn_keyspace_prefix(keyspace_id).to_vec(),
             callback: Callback::write(Box::new(move |result| {

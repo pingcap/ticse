@@ -127,11 +127,17 @@ fn build_restore_shard_entry(
     shard_ver: u64,
     index: u64,
     term: u64,
+    cleanup_snapshot: Option<kvenginepb::Snapshot>,
 ) -> Entry {
     let mut change_set = kvengine::new_change_set(region.get_id(), shard_ver);
-    let snap = change_set.mut_restore_shard();
-    snap.set_outer_start(raw_start_key(region));
-    snap.set_outer_end(raw_end_key(region));
+    if let Some(snapshot) = cleanup_snapshot {
+        change_set.set_restore_shard(snapshot);
+        change_set.set_property_key(kvengine::KEYSPACE_CLEANUP_KEY.to_owned());
+    } else {
+        let snap = change_set.mut_restore_shard();
+        snap.set_outer_start(raw_start_key(region));
+        snap.set_outer_end(raw_end_key(region));
+    }
 
     let mut builder = CustomBuilder::new();
     builder.set_change_set(&change_set);
@@ -3345,7 +3351,7 @@ fn test_on_delete_prefix(
 
     // Call on_delete_prefix.
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_delete_prefix(region_version, b"test_prefix".to_vec(), cb_factory());
+    handler.on_delete_prefix(region_version, b"test_prefix".to_vec(), false, cb_factory());
 
     // Check if a new proposal was made
     let proposed = raft_ctx.raft_metrics.propose.all.get() > old_propose_count;
@@ -3749,17 +3755,37 @@ fn test_preprocess_restore_shard_respects_scene() {
     let cases = [
         "online",
         "restore",
+        "replay_keyspace_cleanup",
         "merged_engine_without_router",
         "merged_engine_with_router",
     ];
 
     for case_name in cases {
-        let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        let mut region = initial_region(1, 1, 1);
+        let (start, end) = api_version::ApiV2::get_txn_keyspace_range(42);
+        region.set_start_key(encode_bytes(&start));
+        region.set_end_key(encode_bytes(&end));
+        let (mut fsm, raft_ctx, _tmp_dir) =
+            build_test_env_with_region(TestConfig::default(), region);
         let region = fsm.peer.region().clone();
         let shard_ver = region.get_region_epoch().get_version();
         let entry_index = fsm.peer.get_store().snapshot_index() + 1;
         let entry_term = 7;
-        let entry = build_restore_shard_entry(&region, shard_ver, entry_index, entry_term);
+        let cleanup_snapshot = (case_name == "replay_keyspace_cleanup").then(|| {
+            fsm.peer
+                .get_store()
+                .shard_meta
+                .as_ref()
+                .unwrap()
+                .keyspace_cleanup_snapshot()
+        });
+        let entry = build_restore_shard_entry(
+            &region,
+            shard_ver,
+            entry_index,
+            entry_term,
+            cleanup_snapshot,
+        );
 
         let raft = raft_ctx.global.engines.raft.clone();
         let kv = raft_ctx.global.engines.kv.clone();
@@ -3774,7 +3800,7 @@ fn test_preprocess_restore_shard_respects_scene() {
                 kv: &kv,
                 router: &router,
             },
-            "restore" => PreprocessScene::Restore,
+            "restore" | "replay_keyspace_cleanup" => PreprocessScene::Restore,
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
             "merged_engine_with_router" => PreprocessScene::MergedEngine {
                 router: Some(&router),

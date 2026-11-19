@@ -352,6 +352,13 @@ Why:
   forces a memtable switch to isolate old data.
 - Destroy range compaction consumes delete prefixes and materializes deletions
   by removing/compacting affected files.
+- With `server.enable-keyspace-cleanup`, a whole transaction-keyspace
+  destroy resets fully contained shards with empty restore snapshots. The
+  caller guarantees that tenant writes have stopped permanently and excludes
+  the keyspace as a PITR source. Applying the snapshot advances the Region
+  version to fence stale flush and compaction results and clears file
+  references and encryption properties together. Retries check physical shard
+  state even when a prefix scan finds no data.
 
 Why:
 
