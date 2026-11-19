@@ -20,12 +20,16 @@ use kvengine::{
     },
 };
 use kvenginepb::ChangeSet;
-use kvproto::{coprocessor::DelegateResponse, kvrpcpb::Op};
+use kvproto::{coprocessor::DelegateResponse, errorpb, kvrpcpb::Op};
 use protobuf::Message;
 use test_cloud_server::{
     ServerCluster, alloc_node_id, client::TxnMutations, must_wait, util::Mutation,
 };
-use tikv_util::memory::{MemoryLimiter, MemoryQuota};
+use tikv_util::{
+    config::ReadableDuration,
+    http::CONTENT_TYPE_PROTOBUF,
+    memory::{MemoryLimiter, MemoryQuota},
+};
 
 use super::FailpointGuard;
 
@@ -102,6 +106,49 @@ fn pause_once(name: &'static str) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, 
         }
     });
     (entered_rx, resume_tx, guard)
+}
+
+#[test]
+fn test_snapshot_read_index_error_uses_http_error() {
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, config| {
+        config.raft_store.raft_store_max_leader_lease = ReadableDuration::secs(0);
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let shard_id = cluster.new_client().get_region_id(&[]);
+    let shard = cluster.get_kvengine(node_id).get_shard(shard_id).unwrap();
+    let addr = cluster.status_addr(node_id);
+    let query = format!("shard_ver={}", shard.ver);
+    let endpoints = [
+        format!("snapshot/{shard_id}?{query}&start_ts={}", u64::MAX),
+        format!("online-snapshot/capture/{shard_id}?{query}&branch_ts=1"),
+        format!("online-snapshot/file-refs/{shard_id}?{query}"),
+    ];
+    let _guard = FailpointGuard::new().cfg("before_propose_readindex", "return(false)");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = Client::new();
+        for endpoint in endpoints {
+            let uri = format!("http://{addr}/kvengine/{endpoint}");
+            let response = client.get(uri.parse().unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.headers()[http::header::CONTENT_TYPE],
+                CONTENT_TYPE_PROTOBUF
+            );
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let error = errorpb::Error::parse_from_bytes(&body).unwrap();
+            assert!(
+                error
+                    .get_message()
+                    .contains("can not read due to injected failure")
+            );
+        }
+    });
 }
 
 #[test]

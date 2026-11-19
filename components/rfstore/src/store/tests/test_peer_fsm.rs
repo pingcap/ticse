@@ -3376,13 +3376,10 @@ fn test_check_leader_preserves_error_when_read_index_is_unsafe() {
         Callback::read(Box::new(move |res| tx.send(res.response).unwrap())),
     );
     let response = rx.try_recv().unwrap();
-    assert!(response.get_header().has_error());
-    assert!(!response.get_header().get_error().has_not_leader());
+    let err = response.get_header().get_error();
+    assert!(err.has_read_index_not_ready());
     assert!(
-        response
-            .get_header()
-            .get_error()
-            .get_message()
+        err.get_message()
             .contains("can not read index due to merge")
     );
     assert_eq!(fsm.peer.raft_group.raft.pending_read_count(), 0);
