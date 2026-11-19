@@ -247,16 +247,19 @@ macro_rules! forward_unary {
     }};
 }
 
-/// Redirect the duplex RPC if necessary.
-/// Configures response batching before applying the caller's sink adapter.
+/// Redirects a duplex RPC and adapts responses before sending them to its sink.
+///
+/// Binds the forwarded response stream to the supplied identifier and evaluates
+/// the adapter block inside the forwarding task. The block must return a stream
+/// accepted by the response sink; any captured state must be owned and
+/// `'static`.
 #[macro_export]
 macro_rules! forward_duplex {
-    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident, $adapt_resp:expr) => {{
+    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident, $responses:ident => $adapt_resp:block) => {{
         let addr = $crate::server::get_target_address(&$ctx);
         if !addr.is_empty() {
             let opt = $crate::server::build_forwarded_call_option(&$ctx);
             $resp.enhance_batch(true);
-            let $resp = ($adapt_resp)($resp);
             $ctx.spawn($proxy.call_on(addr, move |client| {
                 let (mut forward_req, forward_resp) = paste::paste! {
                     client.[<$func _opt>](opt).unwrap()
@@ -269,8 +272,10 @@ macro_rules! forward_duplex {
                         forward_req.close().await
                     };
                     let bridge_resp = async move {
-                        futures::pin_mut!($resp);
-                        $resp.send_all(&mut forward_resp.map(|i| i.map(|i| (i, WriteFlags::default())))).await?;
+                        let $responses = forward_resp.map(|i| i.map(|i| (i.into(), WriteFlags::default())));
+                        let responses = $adapt_resp;
+                        futures::pin_mut!($resp, responses);
+                        $resp.send_all(&mut responses).await?;
                         $resp.close().await
                     };
                     let res = futures::future::join(bridge_req, bridge_resp).await;
