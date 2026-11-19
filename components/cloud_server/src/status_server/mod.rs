@@ -1098,7 +1098,7 @@ impl StatusServer {
     }
 
     async fn check_kvengine_shard_leader(
-        ctx: &StatusContext,
+        ctx: StatusContext,
         shard_id: u64,
         shard_ver: u64,
     ) -> std::result::Result<(), Response<Body>> {
@@ -1198,7 +1198,7 @@ impl StatusServer {
                     "online snapshot dump is shutting down",
                 )
             })?;
-        Self::check_kvengine_shard_leader(&ctx, request.shard_id, request.shard_ver).await?;
+        Self::check_kvengine_shard_leader(ctx.clone(), request.shard_id, request.shard_ver).await?;
 
         let shard = ctx
             .kvengine
@@ -1500,7 +1500,9 @@ impl StatusServer {
             }
             response
         };
-        if let Err(response) = Self::check_kvengine_shard_leader(&ctx, shard_id, shard_ver).await {
+        if let Err(response) =
+            Self::check_kvengine_shard_leader(ctx.clone(), shard_id, shard_ver).await
+        {
             return Ok(if response.status().is_success() {
                 with_snapshot_cache_capability(response)
             } else {
