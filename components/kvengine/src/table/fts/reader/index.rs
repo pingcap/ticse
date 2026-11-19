@@ -24,7 +24,7 @@ use tidb_query_datatype::codec::table::{
 
 use crate::table::fts::{
     compact::lp_key,
-    dedicated_file::{DedicatedFile, EDedicatedFile},
+    dedicated_file::{DedicatedFile, EDedicatedFile, HBlockAccessor, HandlePosition},
     delta_cache::FtsDeltaSource,
     iter::{PkReader, PkType},
     level::FtsLevels,
@@ -319,7 +319,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             (usize::MAX, usize::MAX)
         };
 
-        fn shrink_top_k(hits: &mut Vec<Hit>, k: usize) {
+        fn shrink_top_k(hits: &mut Vec<CandidateHit>, k: usize) {
             if k == 0 || hits.len() <= k {
                 return;
             }
@@ -331,29 +331,16 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             hits.truncate(k);
         }
 
+        let pk_in_range = |pk: &[u8]| {
+            self.start_pk.as_deref().is_none_or(|start| pk >= start)
+                && self.end_pk.as_deref().is_none_or(|end| pk < end)
+        };
         let mut hits = Vec::new();
+        // Retain each candidate's mmap through cross-source visibility checks.
+        let mut blocks = Vec::new();
         for (idx, src) in sources.iter().enumerate() {
             let results_iter = src.reader.search_new(&self.query)?;
             hits.reserve(results_iter.size_hint().0);
-            let mut add_hit = |doc_id, score, pk: Bytes, version| {
-                if let Some(start) = &self.start_pk {
-                    if pk.as_ref() < start.as_ref() {
-                        return;
-                    }
-                }
-                if let Some(end) = &self.end_pk {
-                    if pk.as_ref() >= end.as_ref() {
-                        return;
-                    }
-                }
-                hits.push(Hit {
-                    source_idx: idx,
-                    doc_id,
-                    score,
-                    pk,
-                    version,
-                });
-            };
             // Check file-local visibility before considering hits for TopK.
             match &src.lp {
                 SourceLp::Packed(lp) => {
@@ -361,18 +348,44 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                         if let Some((pk, version, _)) =
                             lp.async_at(doc_id as usize, self.read_ts).await?
                         {
-                            add_hit(doc_id, score, pk, version);
+                            if pk_in_range(&pk) {
+                                hits.push(CandidateHit {
+                                    source_idx: idx,
+                                    doc_id,
+                                    score,
+                                    pk: CandidatePk::Packed(pk),
+                                    version,
+                                });
+                            }
                         }
                     }
                 }
                 SourceLp::Dedicated(file) => {
-                    file.for_each_visible_hit(results_iter, self.read_ts, add_hit)
-                        .await?;
+                    file.for_each_visible_hit(
+                        results_iter,
+                        self.read_ts,
+                        &mut blocks,
+                        |doc_id, score, pk, version, pos| {
+                            if !pk_in_range(pk) {
+                                return false;
+                            }
+                            hits.push(CandidateHit {
+                                source_idx: idx,
+                                doc_id,
+                                score,
+                                pk: CandidatePk::Dedicated(pos),
+                                version,
+                            });
+                            true
+                        },
+                    )
+                    .await?;
                 }
             }
             // This still keeps overall O(N) time complexity while reducing peak memory.
             if hits.len() > shrink_threshold {
                 shrink_top_k(&mut hits, shrink_to);
+                retain_hit_blocks(&mut hits, &mut blocks);
             }
         }
 
@@ -380,6 +393,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         // `has_newer_versions` calls.
         if hits.len() > shrink_to {
             shrink_top_k(&mut hits, shrink_to);
+            retain_hit_blocks(&mut hits, &mut blocks);
         }
 
         // Now perform a full visibility check for the candidates.
@@ -390,8 +404,14 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             let mut i = 0;
             while i < len {
                 let hit = &hits[i];
+                let pk = match &hit.pk {
+                    CandidatePk::Packed(pk) => pk.as_ref(),
+                    CandidatePk::Dedicated(pos) => {
+                        blocks[pos.block_slot].encoded_pk_ref_at(pos.local_doc_id)
+                    }
+                };
                 let found =
-                    has_newer_versions(sources, hit.source_idx, &hit.pk, hit.version, self.read_ts)
+                    has_newer_versions(sources, hit.source_idx, pk, hit.version, self.read_ts)
                         .await?;
                 if !found {
                     if i != write_idx {
@@ -409,7 +429,52 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             shrink_top_k(&mut hits, top_k);
         }
 
-        Ok(hits)
+        Ok(hits
+            .into_iter()
+            .map(|hit| Hit {
+                doc_id: hit.doc_id,
+                score: hit.score,
+                pk: match hit.pk {
+                    CandidatePk::Packed(pk) => pk,
+                    CandidatePk::Dedicated(pos) => {
+                        blocks[pos.block_slot].encoded_pk_at(pos.local_doc_id)
+                    }
+                },
+                version: hit.version,
+            })
+            .collect())
+    }
+}
+
+/// Drop mappings that no longer have candidates after a TopK reduction.
+fn retain_hit_blocks<Pk: PkType>(
+    hits: &mut [CandidateHit],
+    blocks: &mut Vec<Arc<HBlockAccessor<Pk>>>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    let mut slots = vec![None; blocks.len()];
+    for hit in hits.iter() {
+        if let CandidatePk::Dedicated(pos) = hit.pk {
+            slots[pos.block_slot] = Some(0);
+        }
+    }
+    let mut next = 0;
+    let mut slots_iter = slots.iter_mut();
+    blocks.retain(|_| {
+        if let Some(slot) = slots_iter.next().unwrap() {
+            *slot = next;
+            next += 1;
+            true
+        } else {
+            false
+        }
+    });
+    for hit in hits {
+        if let CandidatePk::Dedicated(pos) = &mut hit.pk {
+            pos.block_slot = slots[pos.block_slot].unwrap();
+        }
     }
 }
 
@@ -479,9 +544,20 @@ async fn has_newer_versions<Pk: PkType>(
     Ok(false)
 }
 
-pub struct Hit {
+struct CandidateHit {
     source_idx: usize,
+    doc_id: u32,
+    score: f32,
+    pk: CandidatePk,
+    version: u64,
+}
 
+enum CandidatePk {
+    Packed(Bytes),
+    Dedicated(HandlePosition),
+}
+
+pub struct Hit {
     pub doc_id: u32,
     pub score: f32,
     pub pk: Bytes,
@@ -579,6 +655,49 @@ mod tests {
         let hits = reader.collect_hits(&sources).await.unwrap();
         assert_eq!(hits.len(), 2);
         assert_hits(&hits, &[(10, 9), (30, 6)]);
+    }
+
+    #[tokio::test]
+    async fn candidate_pruning_drops_unused_blocks_and_remaps_kept_positions() -> Result<()> {
+        let mut blocks = Vec::new();
+        let mut hits = Vec::new();
+        for id in [1, 2] {
+            let file = new_ded(id as u64)
+                .lp(TABLE_ID, INDEX_ID, |d| d(id, 10, false, "kappa"))
+                .finish_as_file();
+            file.as_int()
+                .unwrap()
+                .for_each_visible_hit(
+                    std::iter::once((0, id as f32)),
+                    10,
+                    &mut blocks,
+                    |doc_id, score, _, version, pos| {
+                        hits.push(CandidateHit {
+                            source_idx: 0,
+                            doc_id,
+                            score,
+                            pk: CandidatePk::Dedicated(pos),
+                            version,
+                        });
+                        true
+                    },
+                )
+                .await?;
+        }
+        let discarded_block = Arc::downgrade(&blocks[0]);
+        hits.remove(0);
+        retain_hit_blocks(&mut hits, &mut blocks);
+        assert!(discarded_block.upgrade().is_none());
+        assert_eq!(blocks.len(), 1);
+        let CandidatePk::Dedicated(pos) = hits[0].pk else {
+            unreachable!();
+        };
+        assert_eq!(pos.block_slot, 0);
+        assert_eq!(
+            IntPk::decode(blocks[0].encoded_pk_ref_at(pos.local_doc_id))?,
+            2
+        );
+        Ok(())
     }
 
     #[tokio::test]
