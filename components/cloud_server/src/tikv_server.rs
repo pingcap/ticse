@@ -1088,7 +1088,7 @@ impl TikvServer {
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
                 server.txn_protocol_admission_config(),
-                server.rpc_worker_switches(),
+                server.rpc_worker_runtime_config(),
                 copr_config_manager,
             )),
         );
@@ -1898,7 +1898,7 @@ impl TikvServer {
             // sized from `max_read_cpu_ratio`; the keyspace-fair read-pool
             // override changes the fair-gate charge scale instead of resizing.
             let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
-            let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
+            let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio();
             let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
             let global_cpu_us = config
                 .resource_control

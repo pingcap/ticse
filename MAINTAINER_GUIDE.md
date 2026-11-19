@@ -342,9 +342,13 @@ High-level sequence (simplified):
 9) Start schema manager and remote compaction registration.
 
 Shutdown principles:
-- Use a central controller to stop background loops.
+- Irreversibly close shared worker admission and stop registration/background
+  loops before draining accepted execution, including detached work and batch
+  finalization. Readiness and all enabled transports observe the same closure.
+- Keep transport, fair-executor, IO and metering owners alive until drain
+  completes; finish HTTP responses before stopping services and runtimes.
+  Elapsed time alone is not evidence that detached work stopped.
 - Stop replication_worker and join its threads cleanly.
-- Close runtimes after pending tasks finish or time out.
 
 ## 6. Data model and metadata contracts
 
@@ -873,6 +877,15 @@ Design rationale:
 
 - Handles transaction chunk file creation for file-based transactions.
 - Integrates with DFS and local caching.
+- Dedicated txn admission precedes metadata and body polling. Uploads receive the
+  whole body, validate CRC32, then build under shared admission for receive
+  capacity plus a configurable builder/output allowance. Receive storage drops
+  before finalization and its capacity charge is released; the builder/output
+  allowance stays held. These estimates are not a peak heap bound. After the
+  builder drops, only output capacity remains charged through DFS completion,
+  including after an HTTP disconnect; admission also remains held.
+  See the
+  [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
 Design rationale:
 - Large transaction artifacts should not block CSE node resources.

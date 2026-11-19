@@ -1742,8 +1742,8 @@ impl SnapAccessCore {
             let key = merge_iter.key().to_vec();
             let mut versions = Vec::new();
             loop {
-                let value = merge_iter.value();
-                if max_version.is_none_or(|max_version| value.version <= max_version) {
+                if max_version.is_none_or(|max_version| merge_iter.version() <= max_version) {
+                    let value = merge_iter.value();
                     versions.push(MemTableRowV3 {
                         key: key.clone(),
                         meta: value.meta,
@@ -2080,13 +2080,13 @@ impl SnapAccessCore {
             if lock_iter.key() >= upper_bound {
                 return None;
             }
-            let lock_iter_val = lock_iter.value();
-            if !lock_iter_val.is_deleted()
+            if !table::is_deleted(lock_iter.meta())
                 && txn_file
                     .get_value(lock_iter.key(), &mut outer_val_buf)
                     .1
                     .is_valid()
             {
+                let lock_iter_val = lock_iter.value();
                 let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
                 let mut key = self.data.keyspace_prefix().to_vec();
@@ -2119,13 +2119,13 @@ impl SnapAccessCore {
             if write_iter.key() >= upper_bound {
                 break;
             }
-            let write_iter_val = write_iter.value();
-            if !write_iter_val.is_deleted()
+            if !table::is_deleted(write_iter.meta())
                 && txn_file
                     .get_value(write_iter.key(), &mut outer_val_buf)
                     .1
                     .is_valid()
             {
+                let write_iter_val = write_iter.value();
                 debug_assert!(
                     !write_iter_val.user_meta().is_empty(),
                     "write_iter_val: {:?}",
@@ -3364,7 +3364,7 @@ impl Iterator {
         if self.all_versions
             && self.valid()
             && next_version!(self.inner, &mut self.iter_stats).await
-            && !self.inner.value().is_deleted()
+            && !table::is_deleted(self.inner.meta())
         {
             self.update_item();
             self.maybe_resolve_blob_ref().await;
@@ -3388,7 +3388,7 @@ impl Iterator {
     fn record_inner_kv(&mut self) {
         if self.inner.valid() {
             self.iter_stats
-                .record_kv(self.inner.key().len(), self.inner.value().value_len());
+                .record_kv(self.inner.key().len(), self.inner.value_len());
         }
     }
 
@@ -3425,8 +3425,7 @@ impl Iterator {
             if self.is_inner_key_over_bound() {
                 break;
             }
-            let val = self.inner.value();
-            if val.version > self.read_ts {
+            if self.inner.version() > self.read_ts {
                 self.met_newer_ts = true;
                 if !self
                     .inner
@@ -3437,7 +3436,7 @@ impl Iterator {
                     continue;
                 }
             }
-            if self.inner.value().is_deleted() {
+            if table::is_deleted(self.inner.meta()) {
                 self.skipped_tombstones += 1;
                 next!(self.inner, &mut self.iter_stats).await;
                 continue;
