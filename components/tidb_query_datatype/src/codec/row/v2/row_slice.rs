@@ -35,7 +35,7 @@ impl RowSlice<'_> {
     pub fn from_bytes(mut data: &[u8]) -> Result<RowSlice<'_>> {
         let origin = data;
         assert_eq!(data.read_u8()?, super::CODEC_VERSION);
-        let is_big = super::Flags::from_bits_truncate(data.read_u8()?) == super::Flags::BIG;
+        let is_big = super::Flags::from_bits_truncate(data.read_u8()?).contains(super::Flags::BIG);
 
         // read ids count
         let non_null_cnt = data.read_u16_le()? as usize;
@@ -214,7 +214,9 @@ impl<'a> RowSlice<'a> {
     /// `value` is `None` for an encoded SQL `NULL` and `Some` for a non-null
     /// value. Column IDs absent from the row are not visited. Before invoking
     /// `visitor`, this method validates the complete RowV2 layout, including
-    /// flags, ordered and disjoint IDs, offsets, and the canonical BIG form.
+    /// flags, ordered and disjoint IDs, offsets, the canonical BIG form, and
+    /// the optional checksum trailer. Checksum bytes are neither visited nor
+    /// verified; the original flags and checksum remain in `origin()`.
     pub fn for_each_column(&self, mut visitor: impl FnMut(u32, Option<&'a [u8]>)) -> Result<()> {
         match self {
             RowSlice::Small {
@@ -264,9 +266,12 @@ where
     I: PrimInt + ToPrimitive,
     O: PrimInt + ToPrimitive,
 {
-    let expected_flags = if is_big { super::Flags::BIG.bits } else { 0 };
-    if origin.get(1).copied() != Some(expected_flags) {
-        return Err(corrupted_row_v2("unknown or inconsistent flags"));
+    let flags = origin
+        .get(1)
+        .and_then(|bits| super::Flags::from_bits(*bits))
+        .ok_or_else(|| corrupted_row_v2("unknown flags"))?;
+    if flags.contains(super::Flags::BIG) != is_big {
+        return Err(corrupted_row_v2("inconsistent BIG flag"));
     }
     if offsets.len() != non_null_ids.len() {
         return Err(corrupted_row_v2("non-null column and offset counts differ"));
@@ -301,7 +306,9 @@ where
         }
         previous_end = end;
     }
-    if previous_end != values.len() {
+    if flags.contains(super::Flags::CHECKSUM) {
+        validate_checksum_layout(&values[previous_end..])?;
+    } else if previous_end != values.len() {
         return Err(corrupted_row_v2(
             "column offsets do not consume the value section",
         ));
@@ -310,7 +317,7 @@ where
     let max_non_null_id = last_column_id(non_null_ids)?;
     let max_null_id = last_column_id(null_ids)?;
     let max_id = max_non_null_id.max(max_null_id);
-    if is_big != (max_id > u8::MAX as u32 || values.len() > u16::MAX as usize) {
+    if is_big != (max_id > u8::MAX as u32 || previous_end > u16::MAX as usize) {
         return Err(corrupted_row_v2("non-canonical BIG flag"));
     }
 
@@ -333,6 +340,22 @@ where
             visitor(column_id(null_ids, null_index)?, None);
             null_index += 1;
         }
+    }
+    Ok(())
+}
+
+fn validate_checksum_layout(trailer: &[u8]) -> Result<()> {
+    // TiDB stores a header followed by one or two little-endian u32 checksums.
+    // The low three header bits encode the version; bit 3 marks an extra checksum.
+    let header = trailer
+        .first()
+        .ok_or_else(|| corrupted_row_v2("missing checksum trailer"))?;
+    if header & 0x07 > 2 {
+        return Err(corrupted_row_v2("unknown checksum version"));
+    }
+    let expected_len = if header & 0x08 == 0 { 5 } else { 9 };
+    if trailer.len() != expected_len {
+        return Err(corrupted_row_v2("invalid checksum trailer length"));
     }
     Ok(())
 }
