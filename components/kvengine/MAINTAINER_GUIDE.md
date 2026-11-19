@@ -448,10 +448,11 @@ Why:
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
 - `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
   scheduler while entering the DFS runtime for each poll. Otherwise preparation
-  runs on DFS tasks. A caller using this mode must drain started preparation
-  before releasing request memory and admission: txn-file loads and IA-meta
-  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
-  caller-owned async IO and does not require that cancellation shield.
+  runs on DFS tasks owned by the snapshot future; dropping that future aborts
+  unfinished async preparation. A caller using `prepare_on_caller` must drain
+  started preparation before releasing request memory and admission: txn-file
+  loads and IA-meta reads/writes use non-abortable `spawn_blocking` work. Segment
+  prefetch is caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 
@@ -1210,6 +1211,10 @@ Why:
   placeholders. They must never be passed into MVCC filtering or returned for
   projected handle/version columns. Callers that use internal block handles for
   scan progress must disable pack clean read.
+- Synchronous Columnar FFI waits use `columnar_cancel` to interrupt async reads.
+  Tokens are Rust-owned and cloned into concurrent workers; scopes stay on their
+  entering thread. After cancellation drops a read future, discard the reader:
+  its cursor or pending materialization batch may be partially updated.
 
 Why:
 
@@ -1485,6 +1490,11 @@ Invariants:
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
+- Memory admission belongs to the upload caller, not the encoder, and is
+  independent of format limits. See the cloud worker's
+  [Transaction Chunk Builder](../cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder)
+  section for the authoritative upload memory-accounting lifecycle and its
+  heuristic limits.
 
 ### 21.3 TxnChunkManager
 
@@ -1873,7 +1883,9 @@ Why:
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
-- Meta file cache reduces repeated reads of table metadata.
+- Remote snapshot metadata caches share immutable `IaFileInner` by file ID.
+  Each snapshot binds its remote-read policy and keyspace when constructing
+  the `IaFile` handle from the cached metadata.
 
 Why:
 

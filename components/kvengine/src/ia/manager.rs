@@ -2024,9 +2024,11 @@ pub mod tests {
     use crate::{
         dfs::{InMemFs, Options},
         ia::{
+            ia_file::{IaFile, IaFileInner},
             queue::{QueueItem, QueueItemPos},
             util::{IaCapacity, IaManagerOptionsBuilder},
         },
+        table::file::{File, InMemFile},
     };
 
     fn memory_store_manager(runtime: &tokio::runtime::Runtime, fs: Arc<dyn Dfs>) -> IaManager {
@@ -2401,20 +2403,19 @@ pub mod tests {
                         mgr.fifo.get_item(hot).await.unwrap().unwrap().pos,
                         QueueItemPos::Main
                     );
-                    let file = crate::ia::ia_file::IaFile {
-                        id: 1,
-                        size: 1,
-                        ftype: FileType::Sst,
-                        table_meta_off: 1,
-                        segment_offsets: vec![0, 1],
-                        table_meta_file: Arc::new(crate::table::file::InMemFile::new(
-                            1,
-                            Bytes::new(),
-                        )),
-                        mgr: mgr.clone(),
-                        from_ia_region: true,
-                        keyspace_id: 0,
-                    };
+                    let file = IaFile::from_inner(
+                        Arc::new(IaFileInner {
+                            id: 1,
+                            size: 1,
+                            ftype: FileType::Sst,
+                            table_meta_off: 1,
+                            segment_offsets: vec![0, 1],
+                            table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
+                            mgr: mgr.clone(),
+                        }),
+                        true,
+                        0,
+                    );
                     let (data, guard) = file.mmap_range(0, 1).await.unwrap();
                     assert_eq!(&data[..], b"x");
                     assert!(guard.is_valid());
@@ -5264,6 +5265,63 @@ pub mod tests {
         let sync = mgr.clone();
         mgr.runtime_handle()
             .block_on(async move { sync.fifo.get_item(ident).await.unwrap() })
+    }
+
+    #[test]
+    fn test_shared_ia_metadata_routes_reads_to_each_handle_keyspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
+        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        let fs = mgr.fs.clone();
+        mgr.runtime_handle()
+            .block_on(async move {
+                fs.create(
+                    1,
+                    Bytes::from_static(b"ab"),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+            })
+            .unwrap();
+        let inner = Arc::new(IaFileInner {
+            id: 1,
+            size: 2,
+            ftype: FileType::Sst,
+            table_meta_off: 2,
+            segment_offsets: vec![0, 1, 2],
+            table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
+            mgr: mgr.clone(),
+        });
+        let first = IaFile::from_inner(inner.clone(), true, 501);
+        let second = IaFile::from_inner(inner, true, 502);
+        assert!(Arc::ptr_eq(first.inner(), second.inner()));
+        assert_eq!(
+            mgr.runtime_handle()
+                .block_on(async move { first.read_async(0, 1).await })
+                .unwrap()
+                .as_ref(),
+            b"a"
+        );
+        assert_eq!(
+            mgr.runtime_handle()
+                .block_on(async move { second.read_async(1, 1).await })
+                .unwrap()
+                .as_ref(),
+            b"b"
+        );
+        flush_fifo(&mgr);
+        assert_eq!(
+            get_queue_item(&mgr, FileSegmentIdent::new(1, 0, 1))
+                .unwrap()
+                .keyspace_id(),
+            501
+        );
+        assert_eq!(
+            get_queue_item(&mgr, FileSegmentIdent::new(1, 1, 2))
+                .unwrap()
+                .keyspace_id(),
+            502
+        );
     }
 
     #[test]
