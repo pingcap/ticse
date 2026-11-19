@@ -9398,18 +9398,18 @@ def BackupImport() -> RowPanel:
                 title="Import Ingest RPC Duration",
                 y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
                 metric="tikv_import_rpc_duration_bucket",
-                label_selectors=['request=~"ingest"'],
+                label_selectors=['request=~"ingest|multi-ingest"'],
             ),
             heatmap_panel(
                 title="Import Ingest SST Duration",
                 y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
                 metric="tikv_import_ingest_duration_bucket",
-                label_selectors=['type=~"ingest"'],
+                label_selectors=['type=~"ingest|multi-ingest"'],
             ),
             heatmap_panel(
                 title="Import Ingest SST Bytes",
-                y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
-                metric="tikv_import_ingest_byte_bucket",
+                y_axis=yaxis(format=UNITS.BYTES_IEC, decimals=1),
+                metric="tikv_import_ingest_bytes_bucket",
             ),
             graph_panel(
                 title="Import Download SST Throughput",
