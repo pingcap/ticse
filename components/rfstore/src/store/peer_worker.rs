@@ -1080,7 +1080,7 @@ fn try_split_peer_persist_units(
                     log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8
                         || !ProposalContext::allows_independent_peer_persist(&[log.context])
                 })
-                .then_some(BarrierReason::UnpermittedEntry)
+                .then_some(BarrierReason::UnpermittedEntry("stored_header"))
         });
     if barrier_reason.is_none() {
         for (ready, trackers) in original

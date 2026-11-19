@@ -47,6 +47,12 @@ lazy_static! {
         &["reason"]
     )
     .unwrap();
+    static ref UNPERMITTED_BARRIERS_BY_OPERATION: IntCounterVec = register_int_counter_vec!(
+        "rfstore_io_fair_unpermitted_barriers_by_operation_total",
+        "Selected unpermitted-entry barriers by operation in the original envelope.",
+        &["operation"]
+    )
+    .unwrap();
     static ref BARRIER_MVCC_BYTES: IntCounterVec = register_int_counter_vec!(
         "rfstore_io_fair_barrier_mvcc_bytes_total",
         "Retained marked MVCC log payload bytes carried in selected ordering barriers.",
@@ -62,7 +68,7 @@ lazy_static! {
     static ref BARRIER_WAIT_SLICE: HistogramVec = register_histogram_vec!(
         "rfstore_io_fair_keyspace_barrier_slice_seconds",
         "Non-overlapping blocked-head time through each preceding barrier, including its predecessors or its physical batch.",
-        &["keyspace_id", "reason", "stage"],
+        &["keyspace_id", "reason", "operation", "stage"],
         exponential_buckets(0.000025, 2.0, 20).unwrap()
     )
     .unwrap();
@@ -152,6 +158,11 @@ pub(super) fn observe_barrier(unit: &PersistUnit) -> BarrierReason {
     BARRIERS_BY_REASON
         .with_label_values(&[reason.as_str()])
         .inc();
+    if let BarrierReason::UnpermittedEntry(operation) = reason {
+        UNPERMITTED_BARRIERS_BY_OPERATION
+            .with_label_values(&[operation])
+            .inc();
+    }
     BARRIER_MVCC_BYTES
         .with_label_values(&[reason.as_str()])
         .inc_by(marked_mvcc_bytes(unit));
@@ -179,7 +190,7 @@ struct KeyspaceSeries {
     label: String,
     fair: Option<FairSeries>,
     barrier: Option<(IntCounter, IntCounter, Histogram)>,
-    slices: HashMap<&'static str, (Histogram, Histogram)>,
+    slices: HashMap<(&'static str, &'static str), (Histogram, Histogram)>,
     io_stage: Option<(Histogram, Histogram)>,
     last_active: Instant,
 }
@@ -215,9 +226,14 @@ impl KeyspaceSeries {
             let _ = KEYSPACE_MVCC_ENTRIES.remove_label_values(&[&self.label, "true"]);
             let _ = KEYSPACE_BARRIER_WAIT.remove_label_values(&[&self.label]);
         }
-        for reason in self.slices.keys() {
+        for (reason, operation) in self.slices.keys() {
             for stage in ["predecessors", "batch"] {
-                let _ = BARRIER_WAIT_SLICE.remove_label_values(&[&self.label, reason, stage]);
+                let _ = BARRIER_WAIT_SLICE.remove_label_values(&[
+                    &self.label,
+                    reason,
+                    operation,
+                    stage,
+                ]);
             }
         }
         if self.io_stage.is_some() {
@@ -290,11 +306,11 @@ impl KeyspaceWriteMetrics {
         }
         let series = self.get_series(id, Instant::now());
         let label = &series.label;
-        let reason = reason.as_str();
-        let (prefix, physical) = series.slices.entry(reason).or_insert_with(|| {
+        let (reason, operation) = (reason.as_str(), reason.operation());
+        let (prefix, physical) = series.slices.entry((reason, operation)).or_insert_with(|| {
             (
-                BARRIER_WAIT_SLICE.with_label_values(&[label, reason, "predecessors"]),
-                BARRIER_WAIT_SLICE.with_label_values(&[label, reason, "batch"]),
+                BARRIER_WAIT_SLICE.with_label_values(&[label, reason, operation, "predecessors"]),
+                BARRIER_WAIT_SLICE.with_label_values(&[label, reason, operation, "batch"]),
             )
         });
         prefix.observe(predecessors.as_secs_f64());

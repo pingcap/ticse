@@ -15,12 +15,15 @@
 use std::ops::Deref;
 
 use kvengine::ShardMeta;
+use kvproto::raft_cmdpb::RaftCmdRequest;
+use protobuf::Message;
 use raft_proto::eraftpb::{Entry, EntryType};
 use raftstore::store::local_metrics::TimeTracker;
 use rfengine::{WriteBatch, raft_state_key};
 
 use crate::store::{
     PersistReady, ProposalContext, RaftState, recovery_dependency::DependencyRelease,
+    rlog::CustomRaftLogType,
 };
 
 /// One primary diagnostic reason per ordering barrier. Specific operations
@@ -28,7 +31,7 @@ use crate::store::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BarrierReason {
     UnclassifiedWrite,
-    UnpermittedEntry,
+    UnpermittedEntry(&'static str),
     UnknownOwnership,
     ReadyMismatch,
     NoopEntry,
@@ -54,14 +57,21 @@ impl BarrierReason {
         } else if entry.data.is_empty() {
             Some(Self::NoopEntry)
         } else {
-            Some(Self::UnpermittedEntry)
+            Some(Self::UnpermittedEntry(unpermitted_operation(entry)))
+        }
+    }
+
+    pub(super) fn operation(self) -> &'static str {
+        match self {
+            Self::UnpermittedEntry(operation) => operation,
+            _ => "none",
         }
     }
 
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::UnclassifiedWrite => "unclassified_write",
-            Self::UnpermittedEntry => "unpermitted_entry",
+            Self::UnpermittedEntry(_) => "unpermitted_entry",
             Self::UnknownOwnership => "unknown_ownership",
             Self::ReadyMismatch => "ready_mismatch",
             Self::NoopEntry => "noop_entry",
@@ -78,6 +88,64 @@ impl BarrierReason {
             Self::KeyspaceChange => "keyspace_change",
         }
     }
+}
+
+/// Classify diagnostic data without reading encrypted bodies or cloning large
+/// logs.
+fn unpermitted_operation(entry: &Entry) -> &'static str {
+    const MAX_DIAGNOSTIC_ENTRY_BYTES: usize = 64 * 1024;
+    if ProposalContext::from_bytes(&entry.context).contains(ProposalContext::ENCRYPTED) {
+        return "encrypted";
+    }
+    if entry.data.len() > MAX_DIAGNOSTIC_ENTRY_BYTES {
+        return "large";
+    }
+    let mut req = RaftCmdRequest::default();
+    if req.merge_from_bytes(&entry.data).is_err() {
+        return "unknown";
+    }
+    if req.has_admin_request() {
+        return "admin";
+    }
+    if !req.has_custom_request() {
+        return "ordinary_request";
+    }
+    match req.get_custom_request().get_data().first().copied() {
+        Some(ty) if ty == CustomRaftLogType::SwitchMemTable as u8 => {
+            // Match the same wire envelope as the separately tested switch control.
+            let data = req.get_custom_request().get_data();
+            if matches!(data, [_, 0, _, _, _, _, _, _, _, _]) && is_plain_switch_request(&req) {
+                "plain_memtable_switch"
+            } else {
+                "other_memtable_switch"
+            }
+        }
+        Some(ty) if ty == CustomRaftLogType::EngineMeta as u8 => "engine_meta",
+        Some(ty) if ty == CustomRaftLogType::TxnFileRef as u8 => "txn_file",
+        Some(ty) if ty == CustomRaftLogType::TriggerTrimOverBound as u8 => "trim_over_bound",
+        Some(ty) if ty == CustomRaftLogType::Prewrite as u8 => "prewrite",
+        Some(ty) if ty == CustomRaftLogType::Commit as u8 => "commit",
+        Some(ty) if ty == CustomRaftLogType::Rollback as u8 => "rollback",
+        Some(ty) if ty == CustomRaftLogType::ResolveLock as u8 => "resolve_lock",
+        Some(ty) if ty == CustomRaftLogType::OnePc as u8 => "one_pc",
+        Some(ty) if ty == CustomRaftLogType::PessimisticLock as u8 => "pessimistic_lock",
+        Some(ty) if ty == CustomRaftLogType::PessimisticRollback as u8 => "pessimistic_rollback",
+        _ => "other_custom",
+    }
+}
+
+fn is_plain_switch_request(req: &RaftCmdRequest) -> bool {
+    let header = req.get_header();
+    let mut expected = RaftCmdRequest::default();
+    let routing = expected.mut_header();
+    routing.set_region_id(header.get_region_id());
+    routing.set_term(header.get_term());
+    routing.set_peer(header.get_peer().clone());
+    routing.set_region_epoch(header.get_region_epoch().clone());
+    expected
+        .mut_custom_request()
+        .set_data(req.get_custom_request().get_data().to_vec());
+    req == &expected
 }
 
 /// Live Raft persistence work whose reordering policy follows every mutation.
@@ -123,7 +191,14 @@ impl PersistBatch {
 
     /// Preserves this complete envelope's position in the Store's IO queue.
     pub(crate) fn require_barrier(&mut self, reason: BarrierReason) {
-        self.barrier = self.barrier.max(Some(reason));
+        self.barrier = match (self.barrier, reason) {
+            (Some(BarrierReason::UnpermittedEntry(a)), BarrierReason::UnpermittedEntry(b))
+                if a != b =>
+            {
+                Some(BarrierReason::UnpermittedEntry("mixed"))
+            }
+            _ => self.barrier.max(Some(reason)),
+        };
     }
 
     /// Reports whether this envelope must retain its original ordering.
@@ -246,6 +321,49 @@ mod tests {
             context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_unpermitted_operation_accounts_for_the_whole_envelope() {
+        let mut switch = RaftCmdRequest::default();
+        switch.mut_header().set_region_id(100);
+        switch.mut_custom_request().set_data(vec![
+            CustomRaftLogType::SwitchMemTable as u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        let switch_entry = Entry {
+            index: 1,
+            term: 1,
+            data: switch.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        let mut batch = PersistBatch::new();
+        batch.append_raft_log(10, 100, 42, &switch_entry);
+        batch.append_raft_log(11, 101, 43, &switch_entry);
+        assert_eq!(batch.barrier.unwrap().operation(), "plain_memtable_switch");
+
+        switch.mut_header().set_sync_log(true);
+        let extended = Entry {
+            index: 2,
+            data: switch.write_to_bytes().unwrap().into(),
+            ..switch_entry
+        };
+        let extended_reason = BarrierReason::for_entry(&extended).unwrap();
+        assert_eq!(extended_reason.operation(), "other_memtable_switch");
+        batch.append_raft_log(10, 100, 42, &extended);
+        assert_eq!(batch.barrier.unwrap().operation(), "mixed");
+        batch.require_barrier(extended_reason);
+        assert_eq!(batch.barrier.unwrap().operation(), "mixed");
+        batch.require_barrier(BarrierReason::Snapshot);
+        assert_eq!(batch.barrier, Some(BarrierReason::Snapshot));
     }
 
     #[test]
