@@ -60,6 +60,8 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
         )
     }
 
+    // Only tests in this workspace use this point lookup for DedicatedFile.
+    // Indexed queries resolve hits through `for_each_visible_hit`.
     async fn async_at(&self, doc_id: usize, read_ts: u64) -> Result<Option<(Bytes, u64, u8)>> {
         let iblock = self.get_iblock()?;
         let (block_idx, local_doc_id) = Self::find_hblock_offset_docid(&iblock, doc_id)?;
@@ -69,8 +71,12 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
 }
 
 impl<Pk: PkType> DedicatedFile<Pk> {
-    /// Visits visible search hits in input order, sharing an accessor across
-    /// consecutive hits in the same handle block.
+    /// Visits visible search hits in input order.
+    ///
+    /// The Tantivy scorer visits a single segment in increasing doc ID order.
+    /// Each handle block covers a contiguous doc ID range, so all hits for a
+    /// block arrive together. We can reuse the handle index for the scan and
+    /// load each block accessor once while streaming its hits.
     pub(in crate::table::fts) async fn for_each_visible_hit(
         &self,
         hits: impl Iterator<Item = (DocId, f32)>,
