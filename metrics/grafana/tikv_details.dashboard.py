@@ -8401,7 +8401,7 @@ def CloudWorkerDfsGc() -> RowPanel:
             graph_panel(
                 title="DFS GC Rounds",
                 description="DFS GC rounds by result. A failed round is labeled by "
-                "its first failed step, such as lightweight_backup or listing",
+                "its first failed step, such as store_roots or listing",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
@@ -8468,7 +8468,8 @@ def CloudWorkerDfsGc() -> RowPanel:
                 title="DFS GC SST Bytes by Reference State",
                 description="Canonical SST bytes in the last completed round: "
                 "store_ref is used by a Store, backup_only_ref only by retained "
-                "backups; too_young, candidate and eligible are unreferenced",
+                "backups; too_young, candidate and eligible are unreferenced. "
+                "recycled is what the recycle path still holds",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 stack=True,
                 fill=1,
@@ -8486,7 +8487,8 @@ def CloudWorkerDfsGc() -> RowPanel:
             ),
             graph_panel(
                 title="DFS GC SST Objects by Reference State",
-                description="Canonical SST objects in the last completed round",
+                description="Canonical SST objects in the last completed round, "
+                "plus recycled for the recycle path",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 stack=True,
                 fill=1,
@@ -8526,8 +8528,9 @@ def CloudWorkerDfsGc() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="DFS GC Deleted",
-                description="SST bytes and objects deleted by DFS GC",
+                title="DFS GC Moved to Recycle Path",
+                description="SST bytes and objects moved to the recycle path by "
+                "DFS GC",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC, right_format=UNITS.SHORT),
                 series_overrides=[series_override("objects", yaxis=2)],
                 targets=[
@@ -8552,9 +8555,9 @@ def CloudWorkerDfsGc() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="DFS GC Delete Failures",
-                description="Deletes not performed. precondition retained an object "
-                "whose ETag changed; error is a failed request",
+                title="DFS GC Move Failures",
+                description="Moves not completed, by the failed step: copy or "
+                "delete. A failed delete stops the moves of that round",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
@@ -8571,7 +8574,7 @@ def CloudWorkerDfsGc() -> RowPanel:
             graph_panel(
                 title="DFS GC Roots",
                 description="Root inventory of the last completed round, and whether "
-                "DFS GC runs with deletion enabled",
+                "DFS GC runs with moves enabled",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
