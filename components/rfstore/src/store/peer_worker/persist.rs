@@ -327,6 +327,8 @@ mod tests {
     fn test_unpermitted_operation_accounts_for_the_whole_envelope() {
         let mut switch = RaftCmdRequest::default();
         switch.mut_header().set_region_id(100);
+        switch.mut_header().mut_peer().set_id(10);
+        switch.mut_header().mut_region_epoch().set_version(1);
         switch.mut_custom_request().set_data(vec![
             CustomRaftLogType::SwitchMemTable as u8,
             0,
