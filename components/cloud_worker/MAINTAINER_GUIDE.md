@@ -483,10 +483,10 @@ deferred.
 
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
-- Unary DAGs with resumable row scans can finish a page at the worker memory
-  watermark or `cop_max_resp_size`. Both signals flush buffered partial
-  aggregates before returning the continuation. The flush can exceed the
-  response-size threshold.
+- Unary DAGs with resumable scans can finish a page at the shared memory
+  limiter's capacity, at the in-memory IA RSS watermark, or at
+  `cop_max_resp_size`. Finishing a page flushes buffered partial aggregates
+  before returning the continuation. The flush can exceed the size threshold.
 - TiKV normally applies `kvengine.remote_coprocessor_topn_max_pushdown_rows`
   while it still has the parsed DAG, sending `TopN.limit - 1` as the page for a
   larger non-partition TopN. The worker's `cop_topn_max_pushdown_rows` is a

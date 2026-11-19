@@ -64,8 +64,12 @@ fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<bool
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
-    pub(super) fn with_paging_drain(mut self, paging_drain: &mut Option<Arc<AtomicBool>>) -> Self {
-        self.0.attach_paging_drain(paging_drain);
+    pub(super) fn with_paging_drain(
+        mut self,
+        paging_drain: &mut Option<Arc<AtomicBool>>,
+        forward: bool,
+    ) -> Self {
+        self.0.attach_paging_drain(paging_drain, forward);
         self
     }
 

@@ -634,10 +634,12 @@ serialization observed data absent from that snapshot. The origin
 sequence by overloading either persisted snapshot metadata field.
 
 A unary coprocessor can request a page break on memory pressure or response
-size after a row-scan batch. The scan reports `PagingDrain` at the same
-checkpoint so a terminal partial aggregation can flush before the runner
-releases the scanned range. Keep these pages out of the result cache because
-TiDB restores cached continuation ranges only when it requested paging.
+size after a batch over ordered, disjoint ranges. The scan reports
+`PagingDrain` at that checkpoint so a partial aggregation can flush before
+the runner returns the continuation. Store-batched DAGs finish locally because
+child responses cannot carry a range and a child retry can interrupt a top-task
+continuation. Keep server-initiated pages out of the result cache because TiDB
+restores cached continuation ranges only when it requested paging.
 
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.

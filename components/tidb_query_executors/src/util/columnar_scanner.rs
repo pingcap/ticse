@@ -103,6 +103,11 @@ impl ColumnarScanner {
 }
 
 impl ColumnarScanner {
+    /// A forward integer-handle scan can resume at the key after its last row.
+    pub fn supports_forward_paging(&self) -> bool {
+        !self.reader.get_schema().is_common_handle()
+    }
+
     pub fn take_scanned_range(&mut self) -> IntervalRange {
         let mut range = IntervalRange::default();
         range.lower_inclusive = self.start_range.clone();
@@ -360,6 +365,15 @@ fn build_columnar_scanner_internal(
             "columnar scan range end is shorter than the keyspace prefix"
         ))
     })?;
+    if !table_scan_uses_cse_columnar_features(table_scan)
+        && (table_scan.get_desc()
+            || (!schema.is_common_handle()
+                && has_unrepresentable_int_handle_bound(start_table_key, end_table_key)))
+    {
+        // The ordinary columnar reader only scans forward. Its integer-handle
+        // decoder also discards a row paging checkpoint's trailing zero byte.
+        return Ok(None);
+    }
     let (start_handle, end_handle) = if schema.is_common_handle() {
         let start_handle = table::decode_common_handle(start_table_key)?;
         let end_handle = table::decode_common_handle(end_table_key)?;
@@ -541,6 +555,12 @@ pub fn build_columnar_scanner(
     Ok(scanner)
 }
 
+fn has_unrepresentable_int_handle_bound(start: &[u8], end: &[u8]) -> bool {
+    let row_key_len = PREFIX_LEN + std::mem::size_of::<i64>();
+    start.len() > row_key_len
+        || (end.len() > row_key_len && table::decode_int_handle(end).ok() != Some(i64::MAX))
+}
+
 /// Returns whether a table scan contains query semantics that are only
 /// interpreted by the CSE columnar execution path.
 pub(crate) fn table_scan_uses_cse_columnar_features(table_scan: &TableScan) -> bool {
@@ -598,6 +618,25 @@ mod tests {
     use tipb::ColumnInfo;
 
     use super::*;
+
+    #[test]
+    fn test_columnar_paging_preserves_integer_handle_bounds() {
+        let start = encode_row_key(1, 1);
+        let end = encode_row_key(1, 42);
+        assert!(!has_unrepresentable_int_handle_bound(&start, &end));
+        let mut resume_start = start.clone();
+        resume_start.push(0);
+        assert!(has_unrepresentable_int_handle_bound(&resume_start, &end));
+        let mut inclusive_end = end;
+        inclusive_end.push(0);
+        assert!(has_unrepresentable_int_handle_bound(&start, &inclusive_end));
+        let mut full_range_end = encode_row_key(1, i64::MAX);
+        full_range_end.push(0);
+        assert!(!has_unrepresentable_int_handle_bound(
+            &start,
+            &full_range_end
+        ));
+    }
 
     #[test]
     fn test_version_projection_uses_dedicated_buffer_and_preserves_column_offsets() {
@@ -696,6 +735,13 @@ mod tests {
             );
             let (batch, drained) = block_on(scanner.scan(8));
             assert!(!drained.unwrap());
+            assert!(scanner.supports_forward_paging());
+            let next_key = [
+                ApiV2::get_txn_keyspace_prefix(0),
+                encode_row_key(schema.table_id, versions.len() as i64),
+            ]
+            .concat();
+            assert_eq!(scanner.take_scanned_range().upper_exclusive, next_key);
             assert_eq!(batch.rows_len(), versions.len());
             assert_eq!(batch.columns_len(), ids.len());
             for (index, &id) in ids.iter().enumerate() {

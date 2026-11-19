@@ -265,7 +265,7 @@ impl Tikv for CopService {
                     max_handle_duration,
                     max_resp_size,
                     snapshot,
-                    move || paging_ctx.memory_pressure(),
+                    move || paging_ctx.coprocessor_memory_pressure(),
                 )
                 .await
             })

@@ -357,6 +357,20 @@ fn is_executor_under_parent_tp<'a>(
 /// key range. TiDB sends DAG executors in leaf-to-root order, so the first
 /// descriptor is expected to be TableScan or IndexScan.
 fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool {
+    can_resume_row_scan(exec_descriptors, is_stateless_for_paging)
+}
+
+fn is_stateless_for_paging(executor: &tipb::Executor) -> bool {
+    matches!(
+        executor.get_tp(),
+        ExecType::TypeSelection | ExecType::TypeProjection
+    )
+}
+
+fn can_resume_row_scan(
+    exec_descriptors: &[tipb::Executor],
+    can_resume: impl FnMut(&tipb::Executor) -> bool,
+) -> bool {
     let Some((scan, rest)) = exec_descriptors.split_first() else {
         return false;
     };
@@ -371,12 +385,7 @@ fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool
     {
         return false;
     }
-    rest.iter().all(|ed| {
-        matches!(
-            ed.get_tp(),
-            ExecType::TypeSelection | ExecType::TypeProjection
-        )
-    })
+    rest.iter().all(can_resume)
 }
 
 /// A server-initiated page can end at a row scan or at a partial aggregation
@@ -391,12 +400,6 @@ fn supports_server_paging(executors: &[tipb::Executor], paging_size: Option<u64>
     let Some((root, input)) = executors.split_last() else {
         return false;
     };
-    if root.get_tp() == ExecType::TypeTopN {
-        let topn = root.get_top_n();
-        return topn.get_partition_by().is_empty()
-            && paging_size.is_some_and(|size| size < topn.get_limit())
-            && can_resume_by_scanned_range_only(input);
-    }
     if matches!(
         root.get_tp(),
         ExecType::TypeAggregation | ExecType::TypeStreamAgg
@@ -410,7 +413,12 @@ fn supports_server_paging(executors: &[tipb::Executor], paging_size: Option<u64>
                 )
         }) && can_resume_by_scanned_range_only(input);
     }
-    can_resume_by_scanned_range_only(executors)
+    can_resume_row_scan(executors, |executor| {
+        is_stateless_for_paging(executor)
+            || (executor.get_tp() == ExecType::TypeTopN
+                && executor.get_top_n().get_partition_by().is_empty()
+                && paging_size.is_some_and(|size| size < executor.get_top_n().get_limit()))
+    })
 }
 
 #[allow(clippy::explicit_counter_loop)]
@@ -448,6 +456,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             exec_types.push(BatchExecType::TableScan);
 
             let table_scan = first_ed.take_tbl_scan();
+            let forward = !table_scan.get_desc();
 
             Box::new(
                 BatchTableScanExecutor::<_, F>::new(
@@ -459,7 +468,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     allow_columnar_scanner,
                     reschedule,
                 )?
-                .with_paging_drain(paging_drain)
+                .with_paging_drain(paging_drain, forward)
                 .collect_summary(summary_slot_index),
             )
         }
@@ -822,7 +831,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
         let mut paging_drain = (intermediate_output_descriptors.is_empty()
-            && supports_server_paging(req.get_executors(), paging_size))
+            && supports_server_paging(req.get_executors(), paging_size)
+            // A single continuation boundary covers all previously scanned
+            // input only when request intervals are ordered and disjoint.
+            && ranges.windows(2).all(|pair| pair[0].get_end() <= pair[1].get_start()))
         .then(|| Arc::new(AtomicBool::new(false)));
         let (out_most_executor, executor_types) = build_executors::<_, F>(
             req.take_executors().into(),
@@ -1782,6 +1794,60 @@ mod tests {
     }
 
     #[test]
+    fn test_server_paging_keeps_overlapping_ranges_in_one_response() {
+        use tidb_query_common::storage::{StubAccessor, test_fixture::FixtureStorage};
+        use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+        let mut ctx = EvalContext::default();
+        let mut key = |i: usize| {
+            encode_index_seek_key(
+                1,
+                2,
+                &datum::encode_key(&mut ctx, &[Datum::I64(i as i64)]).unwrap(),
+            )
+        };
+        let rows = (0..64).map(|i| (key(i), vec![])).collect::<Vec<_>>();
+        let ranges = [(0, BATCH_INITIAL_SIZE - 1), (0, 64)]
+            .iter()
+            .copied()
+            .map(|(start, end)| super::KeyRange {
+                start: key(start),
+                end: key(end),
+                ..Default::default()
+            })
+            .collect();
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(index_scan_descriptor(
+            1,
+            2,
+            vec![column_with_type(1, FieldTypeTp::LongLong)],
+        ));
+        dag.set_output_offsets(vec![0]);
+        let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+            dag,
+            ranges,
+            FixtureStorage::from(rows),
+            StubAccessor::none(),
+            Deadline::from_now(Duration::from_secs(10)),
+            1024,
+            None,
+            None,
+            1,
+            None,
+            ScanRescheduleOptions::default(),
+        )
+        .unwrap();
+        runner.set_paging_pressure_check(Box::new(|| true));
+
+        let (response, continuation) = block_on(runner.handle_request()).unwrap();
+        assert!(continuation.is_none());
+        assert_eq!(
+            response.get_output_counts(),
+            &[(BATCH_INITIAL_SIZE - 1) as i64, 64]
+        );
+    }
+
+    #[test]
     fn test_server_paging_requires_resumable_plan() {
         let scan = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
         assert!(supports_server_paging(std::slice::from_ref(&scan), None));
@@ -1801,7 +1867,13 @@ mod tests {
 
         let mut topn = top_n_descriptor();
         topn.mut_top_n().set_limit(100);
-        let topn = [scan, topn];
+        let topn = [
+            scan,
+            topn,
+            projection_descriptor(vec![
+                ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+            ]),
+        ];
         assert!(supports_server_paging(&topn, Some(50)));
         assert!(!supports_server_paging(&topn, Some(100)));
         assert!(!supports_server_paging(&topn, None));

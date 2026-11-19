@@ -129,8 +129,16 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         })
     }
 
-    pub fn attach_paging_drain(&mut self, paging_drain: &mut Option<Arc<AtomicBool>>) {
-        if self.columnar_scanner.is_some() {
+    pub fn attach_paging_drain(
+        &mut self,
+        paging_drain: &mut Option<Arc<AtomicBool>>,
+        allow_columnar_paging: bool,
+    ) {
+        if self
+            .columnar_scanner
+            .as_ref()
+            .is_some_and(|scanner| !allow_columnar_paging || !scanner.supports_forward_paging())
+        {
             *paging_drain = None;
         }
         self.paging_drain.clone_from(paging_drain);

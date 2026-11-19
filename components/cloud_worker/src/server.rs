@@ -150,6 +150,10 @@ impl Context {
         matches!(&self.ia_ctx, IaCtx::Enabled(manager, _) if manager.memory_pressure())
     }
 
+    pub(crate) fn coprocessor_memory_pressure(&self) -> bool {
+        self.memory_pressure() || self.memory_limiter.used() >= self.memory_limiter.capacity()
+    }
+
     pub(crate) fn get_snap_ctx(&self, dfs_remote_cache_addr: Option<&str>) -> SnapCtx {
         let dfs: Arc<dyn dfs::Dfs> = if let Some(dfs_cache_addr) = dfs_remote_cache_addr {
             Arc::new(dfs::RemoteCachedDfs::new(
@@ -1410,7 +1414,7 @@ async fn handle_remote_coprocessor_internal(
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
             snap,
-            move || paging_ctx.memory_pressure(),
+            move || paging_ctx.coprocessor_memory_pressure(),
         )
         .await;
         drop(prefetched_segments);
