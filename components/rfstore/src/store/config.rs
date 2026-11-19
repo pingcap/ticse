@@ -728,17 +728,15 @@ pub struct Config {
     pub io_worker_keyspace_fairness: bool,
 
     /// Allow ordinary single-peer memtable switch entries to persist
-    /// independently.
-    #[online_config(skip)]
+    /// independently. Changes apply to new proposals.
     pub io_worker_independent_memtable_switch: bool,
 
     /// Permit ordinary flush log appends to reorder across peers before commit.
-    #[online_config(skip)]
+    /// Changes apply to new proposals.
     pub io_worker_independent_flush_append: bool,
 
     /// Permit ordinary compaction log appends to reorder across peers before
-    /// commit.
-    #[online_config(skip)]
+    /// commit. Changes apply to new proposals.
     pub io_worker_independent_compaction_append: bool,
 
     /// The minimum duration for IO worker to write data (ms).

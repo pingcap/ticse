@@ -240,6 +240,46 @@ mod tests {
     }
 
     #[test]
+    fn test_dispatch_updates_independent_persistence_permissions_separately() {
+        let (mut manager, _, apply_pool) = build_manager(1);
+        let update = |manager: &mut RfstoreConfigManager, key: &str, enabled| {
+            let mut change = ConfigChange::new();
+            change.insert(key.to_owned(), ConfigValue::Bool(enabled));
+            manager.dispatch(change).unwrap();
+        };
+
+        update(&mut manager, "io_worker_independent_flush_append", true);
+        let config = manager.get_config();
+        assert_eq!(
+            (
+                config.io_worker_independent_memtable_switch,
+                config.io_worker_independent_flush_append,
+                config.io_worker_independent_compaction_append,
+            ),
+            (false, true, false)
+        );
+
+        update(
+            &mut manager,
+            "io_worker_independent_compaction_append",
+            true,
+        );
+        update(&mut manager, "io_worker_independent_memtable_switch", true);
+        update(&mut manager, "io_worker_independent_flush_append", false);
+        let config = manager.get_config();
+        assert_eq!(
+            (
+                config.io_worker_independent_memtable_switch,
+                config.io_worker_independent_flush_append,
+                config.io_worker_independent_compaction_append,
+            ),
+            (true, false, true)
+        );
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
     fn test_dispatch_rejects_zero_active_resolve_concurrency() {
         let (mut manager, limiter, apply_pool) = build_manager(1);
         let mut active_resolve_change = ConfigChange::new();
