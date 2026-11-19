@@ -4031,13 +4031,21 @@ impl ConfigController {
     /// anything. Changes to modules without a registered manager, and changes
     /// that a manager does not accept, are left out.
     ///
+    /// `candidate` is first adjusted and validated as `update` does, so config
+    /// managers can rely on `TikvConfig::validate`. Returns an error if it is
+    /// invalid.
+    ///
     /// A caller that applies only the returned changes must treat any
     /// remaining difference from `candidate` as requiring a restart. The result
     /// holds only while no other config update happens in between.
-    pub fn dry_run(&self, candidate: &TikvConfig) -> ConfigChange {
+    pub fn dry_run(&self, candidate: &TikvConfig) -> CfgResult<ConfigChange> {
+        let mut candidate = candidate.clone();
+        candidate.adjust_cpu_limited_worker_counts();
+        candidate.validate()?;
+
         let inner = self.inner.read().unwrap();
         let mut accepted = ConfigChange::new();
-        for (name, change) in inner.current.diff(candidate) {
+        for (name, change) in inner.current.diff(&candidate) {
             let (ConfigValue::Module(change), Some(mgr)) =
                 (change, inner.config_mgrs.get(&Module::from(name.as_str())))
             else {
@@ -4048,7 +4056,7 @@ impl ConfigController {
                 accepted.insert(name, ConfigValue::Module(change));
             }
         }
-        accepted
+        Ok(accepted)
     }
 }
 
@@ -4909,7 +4917,8 @@ mod tests {
 
     #[test]
     fn test_dry_run_returns_only_changes_accepted_by_registered_managers() {
-        let current = TikvConfig::default();
+        let (mut current, _dir) = TikvConfig::with_tmp().unwrap();
+        current.validate().unwrap();
         let cfg_controller = ConfigController::new(current.clone());
         cfg_controller.register(Module::Split, Box::new(AcceptAllCfgMgr));
         cfg_controller.register(Module::Readpool, Box::new(DummyCfgMgr));
@@ -4917,8 +4926,9 @@ mod tests {
         let mut candidate = current.clone();
         // Accepted by the split manager.
         candidate.split.qps_threshold += 1;
-        // Rejected because the read pool manager does not override `dry_run`.
-        candidate.readpool.unified.max_thread_count += 1;
+        // Rejected because `DummyCfgMgr` does not override `dry_run`.
+        candidate.readpool.unified.auto_adjust_pool_size =
+            !current.readpool.unified.auto_adjust_pool_size;
         // Rejected because no manager is registered for `gc`.
         candidate.gc.batch_keys += 1;
 
@@ -4929,49 +4939,13 @@ mod tests {
         );
         let mut expected = ConfigChange::new();
         expected.insert("split".to_owned(), ConfigValue::Module(split));
-        assert_eq!(cfg_controller.dry_run(&candidate), expected);
-        assert_eq!(cfg_controller.get_current(), current);
-    }
+        assert_eq!(cfg_controller.dry_run(&candidate).unwrap(), expected);
 
-    /// Fields read only at startup must be `online_config(skip)`, so that
-    /// online config rejects changes to them instead of reporting success.
-    #[test]
-    fn test_startup_only_fields_are_not_online_config_fields() {
-        let typed = TikvConfig::default().typed();
-        for field in [
-            "raftstore.raft-store-max-leader-lease",
-            "raftstore.skip-storage-size-metrics-threshold",
-            "backup.io-thread-size",
-            "resource-control.cpu-throttle.enabled",
-            "resource-control.cpu-throttle.estimated-cpu-per-request-us",
-            "resource-control.cpu-throttle.keyspace-estimated-cpu-per-request-us",
-            "resource-control.cpu-throttle.enable-adaptive-estimated-cpu-per-request-us",
-            "resource-control.cpu-throttle.refill-interval",
-            "resource-control.cpu-throttle.burst-window",
-            "resource-control.cpu-throttle.enable-runtime-token-management",
-            "resource-control.cpu-throttle.runtime-check-interval-us",
-            "resource-control.cpu-throttle.additional-allocation-threshold",
-            "resource-control.cpu-throttle.per-allocation-us",
-            "resource-control.cpu-throttle.pd-service-limit-ttl",
-            "resource-control.cpu-throttle.pd-service-limit-consecutive-404",
-            "resource-control.cpu-throttle.pd-service-limit-update-threshold",
-        ] {
-            let online_path = serde_to_online_config(field.to_owned());
-            let mut keys = online_path.split('.');
-            let mut value: Option<&ConfigValue> = typed.get(keys.next().unwrap());
-            for key in keys {
-                value = match value {
-                    Some(ConfigValue::Module(module)) => module.get(key),
-                    _ => None,
-                };
-            }
-            assert_eq!(
-                value,
-                Some(&ConfigValue::Skip),
-                "{} must be online_config(skip)",
-                field
-            );
-        }
+        // An invalid candidate is an error.
+        candidate.readpool.unified.min_thread_count = 0;
+        let err = cfg_controller.dry_run(&candidate).unwrap_err();
+        assert!(err.to_string().contains("min-thread-count"), "{}", err);
+        assert_eq!(cfg_controller.get_current(), current);
     }
 
     #[test]

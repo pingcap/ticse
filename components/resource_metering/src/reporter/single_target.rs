@@ -213,7 +213,7 @@ pub struct AddressChangeNotifier {
 }
 
 impl AddressChangeNotifier {
-    fn new(scheduler: Scheduler<Task>) -> Self {
+    pub(crate) fn new(scheduler: Scheduler<Task>) -> Self {
         Self { scheduler }
     }
 

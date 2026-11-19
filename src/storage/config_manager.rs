@@ -9,7 +9,7 @@ use std::{
 
 use concurrency_manager::ConcurrencyManager;
 use file_system::{IoPriority, IoRateLimiter, IoType};
-use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult, filter_change};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use strum::IntoEnumIterator;
 use tikv_kv::Engine;
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
@@ -172,15 +172,27 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     }
 
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
-        // The values that `dispatch` parses are already checked by
-        // `StorageConfig::validate`.
-        let has_kvengine = self.engine.lock().unwrap().get_kvengine().is_some();
-        filter_change(change, |path| match path {
-            "block_cache.capacity" => has_kvengine,
-            // Applied online but never at startup, so the result would differ
-            // from a cold start.
-            path => !(path.starts_with("io_rate_limit.") && path.ends_with("_priority")),
-        })
+        // `ConfigController::dry_run` validates the candidate, which checks the
+        // values that `dispatch` parses.
+        let mut accepted = change.clone();
+        // Without a separated scheduler pool, `dispatch` only logs a warning
+        // for a pool size change.
+        if !self.use_separated_scheduler_pool {
+            accepted.remove("scheduler_worker_pool_size");
+        }
+        // `dispatch` fails to resize the block cache without a live cache.
+        // `capacity` is the only online field of `block_cache`.
+        let has_block_cache = self
+            .engine
+            .lock()
+            .unwrap()
+            .get_kvengine()
+            .and_then(|engine| engine.block_cache_capacity())
+            .is_some();
+        if !has_block_cache {
+            accepted.remove("block_cache");
+        }
+        accepted
     }
 }
 

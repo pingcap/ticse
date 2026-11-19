@@ -45,6 +45,52 @@ fn get_config(status_addr: String) -> serde_json::Value {
 }
 
 #[test]
+fn test_dry_run_block_cache_capacity_requires_enabled_cache() {
+    use file_system::IoRateLimiter;
+    use kvengine::table::sstable::BlockCacheType;
+    use online_config::{ConfigManager, OnlineConfig};
+    use tikv::storage::{
+        TestStorageBuilderApiV1, config_manager::StorageConfigManager,
+        lock_manager::MockLockManager,
+    };
+    use tikv_util::config::ReadableSize;
+
+    // Both configurations expose a KV engine through RaftKv.
+    for cache_type in [BlockCacheType::None, BlockCacheType::Quick] {
+        let nodes = alloc_node_id_vec(1);
+        let node = nodes[0];
+        let cluster =
+            ServerCluster::new(nodes, |_, cfg| cfg.kvengine.block_cache_type = cache_type);
+        let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
+            cluster.get_raft_kv(node).unwrap(),
+            MockLockManager::new(),
+        )
+        .build()
+        .unwrap();
+        let manager = StorageConfigManager::new(
+            storage.get_engine(),
+            storage.get_concurrency_manager(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            storage.get_scheduler(),
+            storage.get_runtime_config(),
+            false,
+        );
+
+        // A capacity change requires a live cache that dispatch can resize.
+        let current = &cluster.get_node_config(node).storage;
+        let mut candidate = current.clone();
+        candidate.block_cache.capacity = Some(ReadableSize::mb(8).into());
+        let change = current.diff(&candidate);
+        assert!(change.contains_key("block_cache"));
+        if cache_type == BlockCacheType::None {
+            assert!(manager.dry_run(&change).is_empty());
+        } else {
+            assert_eq!(manager.dry_run(&change), change);
+        }
+    }
+}
+
+#[test]
 fn test_kvengine_online_config_via_http() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(1);

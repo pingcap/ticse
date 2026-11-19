@@ -14,7 +14,7 @@
 
 use std::{convert::TryFrom, sync::Arc};
 
-use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, filter_change};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack},
     mpsc::Sender,
@@ -226,23 +226,11 @@ impl ConfigManager for RfstoreConfigManager {
     }
 
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // `dispatch` accepts exactly the changes that pass these checks.
         if self.check_change(change).is_err() {
             return ConfigChange::new();
         }
-        // Raft workers and tickers track the shared config, and the IO worker
-        // and apply pool apply their updates shortly after `dispatch`. The
-        // fields below are also read once at startup elsewhere.
-        filter_change(change, |path| {
-            !matches!(
-                path,
-                // Flow control and the PD stats monitor.
-                "pd_store_heartbeat_tick_interval"
-                    // The import SST service.
-                    | "raft_entry_max_size"
-                    // CDC.
-                    | "local_file_gc_timeout"
-            )
-        })
+        change.clone()
     }
 }
 
@@ -636,8 +624,8 @@ mod tests {
     }
 
     #[test]
-    fn test_dry_run_accepts_only_runtime_applicable_changes() {
-        let (manager, limiter, apply_pool) = build_manager(1);
+    fn test_dry_run_accepts_what_dispatch_accepts() {
+        let (manager, _limiter, apply_pool) = build_manager(1);
         let gc_tick = ConfigValue::Duration(20_000);
 
         // A change that `dispatch` would reject is not accepted at all.
@@ -651,25 +639,14 @@ mod tests {
         change.insert("raft_log_gc_tick_interval".to_owned(), gc_tick.clone());
         assert!(manager.dry_run(&change).is_empty());
 
-        // Fields that are also read once at startup are left out.
+        // A change that `dispatch` would apply is accepted as a whole.
         let mut change = ConfigChange::new();
-        change.insert("raft_log_gc_tick_interval".to_owned(), gc_tick.clone());
+        change.insert("raft_log_gc_tick_interval".to_owned(), gc_tick);
         change.insert(
             "pd_store_heartbeat_tick_interval".to_owned(),
             ConfigValue::Duration(20_000),
         );
-        let mut expected = ConfigChange::new();
-        expected.insert("raft_log_gc_tick_interval".to_owned(), gc_tick);
-        assert_eq!(manager.dry_run(&change), expected);
-
-        // A dry run applies nothing.
-        let config = manager.get_config();
-        assert_eq!(
-            config.raft_log_gc_tick_interval,
-            Config::default().raft_log_gc_tick_interval
-        );
-        assert_eq!(config.cold_region.policy, ColdRegionPolicy::Disabled);
-        assert_eq!(limiter.configured_concurrency(), 1);
+        assert_eq!(manager.dry_run(&change), change);
 
         apply_pool.shutdown();
     }

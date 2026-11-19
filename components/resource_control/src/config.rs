@@ -454,6 +454,17 @@ impl online_config::ConfigManager for ConfigManager {
         self.current_config = new_config;
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Run the checks of `dispatch`, which `TikvConfig::validate` does not
+        // cover. `dispatch` then publishes the config through an unbounded
+        // channel.
+        let mut new_config = self.current_config.clone();
+        if new_config.update(change.clone()).is_err() || new_config.validate().is_err() {
+            return ConfigChange::new();
+        }
+        change.clone()
+    }
 }
 
 #[cfg(test)]

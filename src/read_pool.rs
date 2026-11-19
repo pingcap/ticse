@@ -21,7 +21,7 @@ use dashmap::DashMap;
 use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
-use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult, filter_change};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
@@ -2094,12 +2094,10 @@ impl ConfigManager for ReadPoolConfigManager {
     }
 
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
-        // The config worker applies keyspace fairness settings. Pool size
-        // changes also notify the split controller through a bounded channel
-        // that drops updates when full, so they can be lost.
-        filter_change(change, |path| {
-            path.starts_with("unified.keyspace_fairness.")
-        })
+        // The config worker applies every change. Only its notice of a new
+        // pool size to the split controller can be dropped; the pool itself is
+        // still resized.
+        change.clone()
     }
 }
 
