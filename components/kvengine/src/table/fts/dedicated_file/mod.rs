@@ -938,9 +938,11 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         Ok((block_accessor, guard))
     }
 
-    /// Find the index of Handle Block that contains the given doc id,
-    fn find_hblock_offset_docid(&self, doc_id: usize) -> Result<(usize, usize)> {
-        let iblock = self.get_iblock()?;
+    /// Find the handle block and local index of the given doc ID.
+    fn find_hblock_offset_docid(
+        iblock: &ftspb::DedFileIBlock,
+        doc_id: usize,
+    ) -> Result<(usize, usize)> {
         let docids = iblock.get_hblock_start_docid();
         let ranks = iblock.get_hblock_handle_rank();
         let stride = iblock.get_hblock_handle_rank_stride() as usize;
