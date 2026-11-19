@@ -156,7 +156,7 @@ fn marked_mvcc_bytes(unit: &PersistUnit) -> u64 {
         .raft_logs()
         .filter(|log| {
             log.e_type == EntryType::EntryNormal as u8
-                && ProposalContext::allows_independent_peer_persist(&[log.context])
+                && ProposalContext::is_independent_mvcc(&[log.context])
         })
         .map(|log| log.data.len() as u64)
         .sum()
@@ -262,8 +262,12 @@ impl KeyspaceWriteMetrics {
             return;
         };
         let mut entries = 0;
-        unit.raft_wb
-            .read_peer_logs(peer_id, |logs| entries = logs.len() as u64);
+        unit.raft_wb.read_peer_logs(peer_id, |logs| {
+            entries = logs
+                .iter()
+                .filter(|log| ProposalContext::is_independent_mvcc(&[log.context]))
+                .count() as u64;
+        });
         if entries == 0 {
             return;
         }
@@ -344,7 +348,7 @@ pub(super) fn marked_ready_keyspaces(unit: &PersistUnit) -> impl Iterator<Item =
         unit.raft_wb.read_peer_logs(ready.peer_id, |logs| {
             marked = logs.iter().any(|log| {
                 log.e_type == EntryType::EntryNormal as u8
-                    && ProposalContext::allows_independent_peer_persist(&[log.context])
+                    && ProposalContext::is_independent_mvcc(&[log.context])
             });
         });
         marked.then_some(ready.keyspace_id)

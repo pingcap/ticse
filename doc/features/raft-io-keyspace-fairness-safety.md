@@ -55,6 +55,12 @@ control flags or preprocessing work. The existing 1PC header flag is allowed.
 The marker is recorded before serialization/encryption. The log encoder owns
 the semantic decision and the WAL format stays the same.
 
+After proposal hooks, `Peer::pre_propose` marks an exact single-peer
+`SwitchMemTable` request with `INDEPENDENT_MEMTABLE_SWITCH` (`0x40`). The switch
+seals the current memtable and can trigger a separate flush. The flush's
+metadata ChangeSet keeps its barrier. The Store's fairness setting controls
+whether marked entries can reorder.
+
 Consumers accept only the understood context shape containing the permission
 and optionally `ENCRYPTED`. Missing permission, unknown bits, control flags, or
 malformed context cause a barrier. The context stays plaintext, so checking it
@@ -125,9 +131,10 @@ outside the live scheduling queue. Bringing their writes into the live batch
 uses the conservative mutable accessor.
 
 Generic metadata stays ordered even when the envelope has no logs. The trust
-boundary includes the inline MVCC encoder and the audited persistence methods.
-If either gains a shared durable effect, route that operation through the
-ordered path before it can acquire permission.
+boundary includes the inline MVCC encoder, validation of single-peer memtable
+switch proposals, and the audited persistence methods. If an operation gains
+a shared durable effect, route it through the ordered path before it can
+acquire permission.
 
 ## Scenario classification
 
@@ -140,7 +147,8 @@ following cases.
 | --- | --- | --- |
 | Independent peers, same keyspace | Preserve the keyspace queue's FIFO order, including multiple Readies for a peer. | Builder Ready/tracker ordering; bounded queue interleavings. |
 | Independent peers, different keyspaces | Reordering is permitted only when their durable effects are independent. They may share a physical persist batch. Per-peer log/state records remain distinct. | Size/empty-unit scheduling; batch split/merge contents; real-worker reopen with one and multiple persists. |
-| Same custom-log kind from different producers | Only the inline MVCC encoder can grant entry permission. Internal lock proposals keep their default ordering. Inline `ResolveLock` and `SharedLockModifies` use the Region-local apply batch. File-backed writes keep their metadata ordering. | Leader proposal origin control, encoder tests for `ResolveLock`, `SharedLockModifies`, and `TxnFileRef`, and follower append of mixed marked and unmarked copies of the same lock payload. |
+| Same transaction log kind from different producers | Only the inline MVCC encoder can grant transaction entry permission. Internal lock proposals keep their default ordering. Inline `ResolveLock` and `SharedLockModifies` use the Region-local apply batch. File-backed writes keep their metadata ordering. | Leader proposal origin control, encoder tests for `ResolveLock`, `SharedLockModifies`, and `TxnFileRef`, and follower append of mixed marked and unmarked copies of the same lock payload. |
+| Plain single-peer memtable switch | The proposal marker permits other peers to overtake the switch when fairness is enabled. Same-peer FIFO and flush metadata barriers still apply. | Switch payload validation, FIFO-mode log marking and restart, and a two-keyspace crash image captured after the victim persists ahead of the switch. |
 | A log lacks a recognized independent-peer permission | Preserve its original producer envelope as a global barrier. Check appended entries, later committed-entry preprocessing before duplicate rejection, and every stored write-batch log header before splitting. A permitted entry cannot override another entry's refusal. | Eligibility classification and mixed-envelope regressions; append, commit-only and direct-write-batch interception tests. |
 | A generic metadata/no-log operation omits classification | The mutable write API records a barrier before writing, even with valid ownership or permitted logs in the same envelope. Overwrite/truncate/clear and batch merging retain the veto. | Controlled-batch regressions for omitted classification, mixed operation order, and restrictive aggregation; builder/worker barrier controls. |
 | One peer changes attribution, including A→B→A and transitions through 0 | Preserve the peer's original stream order despite different scheduling queues. The first changed attribution with pending predecessors becomes a global barrier. | Bounded exhaustive queue oracle; repeated-migration test; migration and mixed rewrite/truncate/state WAL reopen tests. |
