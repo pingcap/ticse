@@ -5814,7 +5814,9 @@ impl EntryChecker for TxnFileConstraintChecker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, iter::Iterator, ops::Deref, sync::Arc};
+    use std::{
+        collections::BTreeMap, iter::Iterator, ops::Deref, panic::AssertUnwindSafe, sync::Arc,
+    };
 
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
@@ -5822,7 +5824,7 @@ mod tests {
         EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, MasterKeyConfig,
         ToEncryptionState,
     };
-    use futures::executor::block_on;
+    use futures::{FutureExt, executor::block_on};
     use kvenginepb::{TableCreate, TxnFileRefs};
     use proptest::prelude::*;
     use protobuf::Message;
@@ -5834,8 +5836,10 @@ mod tests {
         GLOBAL_SHARD_END_KEY, IoType, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange,
         SnapAccess, TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
+        compaction::prefetch::metrics_test_lock,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, FileType, InMemFs},
+        metrics::ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL,
         read::{MEM_DATA_FORMAT_V2, ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION},
         shard::{
             ShardCf, ShardCfBuilder, ShardDataBuilder, get_shard_property, set_shard_property,
@@ -6140,6 +6144,36 @@ mod tests {
             }
             assert_eq!(memory_limiter.used(), 0);
         }
+    }
+
+    #[test]
+    fn test_coprocessor_blob_scan_backward_read_panics_and_is_counted() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let (ctx, change_set, expected) = coprocessor_streaming_blob_snapshot();
+        let streaming = ctx.coprocessor_streaming.as_ref().unwrap();
+        let (snapshot, _guard) = runtime
+            .block_on(SnapAccess::construct_snapshot(
+                "streaming-backward-read",
+                &ctx,
+                &[],
+                &change_set.write_to_bytes().unwrap(),
+                streaming.memory_limiter.clone(),
+            ))
+            .unwrap();
+        let backward_reads = ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+            .with_label_values(&[streaming.req_type]);
+        let before = backward_reads.get();
+        let mut iter = runtime.block_on(snapshot.new_delta_iterator_async(false, 0));
+        runtime.block_on(iter.seek_async(&expected[10].0));
+        assert_eq!(iter.key(), expected[10].0.as_slice());
+        assert_eq!(iter.val(), expected[10].1.as_slice());
+
+        let failed_read =
+            runtime.block_on(AssertUnwindSafe(iter.seek_async(&expected[0].0)).catch_unwind());
+        failed_read.unwrap_err();
+        assert_eq!(backward_reads.get(), before + 1);
     }
 
     #[test]
