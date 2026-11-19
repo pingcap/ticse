@@ -12,6 +12,7 @@ use engine_traits::GetObjectOptions;
 use futures::channel::oneshot;
 use kvengine::dfs::{Dfs, FileType};
 use raft_proto::eraftpb::Entry;
+use tikv_util::worker::Worker;
 
 use crate::{
     RaftRouterReceiver,
@@ -20,7 +21,7 @@ use crate::{
         raft_log_backup::{
             exporting::{
                 RaftLogBackupRegionState,
-                worker::{Scheduler, Target, Task, Worker},
+                worker::{Scheduler, Target, Task},
             },
             format::{SegmentMeta, decode_region_block},
         },
@@ -36,7 +37,7 @@ pub struct Exporter {
     pub raft: rfengine::RfEngine,
     pub dfs: Arc<dyn Dfs>,
     pub scheduler: Scheduler,
-    pub _worker: Worker,
+    pub worker: Worker,
     pub peers: RaftRouterReceiver,
     pub _dir: tempfile::TempDir,
 }
@@ -157,6 +158,7 @@ impl Exporter {
 
 impl Drop for Exporter {
     fn drop(&mut self) {
+        self.worker.stop();
         self.raft.stop_worker(true);
     }
 }

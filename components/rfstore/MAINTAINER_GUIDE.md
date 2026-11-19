@@ -601,9 +601,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
   the snapshot's Raft index. Requests complete from uploaded archive states
-  independently of background Peer installation. The exporter serializes
-  publications and bounds the number of waiting flushes to limit retained frozen
-  metadata. Callers receive a retryable error when the queue fills.
+  independently of background Peer installation. A dedicated worker runs each
+  publication through upload before taking another flush. Its scheduler bounds
+  retained frozen metadata and returns a retryable error when full.
 - Every proposed export state is complete and independently recoverable from
   already published objects. Only leaders start publication or propose its
   result; a result received after leadership loss is abandoned. A committed

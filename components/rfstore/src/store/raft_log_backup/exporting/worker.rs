@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use bytes::Bytes;
 use futures::channel::oneshot;
@@ -15,9 +15,10 @@ use raft_proto::eraftpb::Entry;
 use rfenginepb::{
     FileDependency, InitialSnapshot, RaftLogSegmentMeta, RaftLogSegmentRef, SnapshotPosition,
 };
-use tikv_util::{box_err, error, info};
-use tokio::{sync::mpsc, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
+use tikv_util::{
+    box_err, error,
+    worker::{Runnable, Scheduler as WorkerScheduler},
+};
 
 use super::{
     super::format::{SegmentMeta, SegmentWriter},
@@ -51,10 +52,24 @@ pub(crate) struct Task {
     pub completion: oneshot::Sender<FlushResults>,
 }
 
+impl fmt::Display for Task {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "flush raft log backup for {} regions",
+            self.regions.len()
+        )
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct Scheduler(mpsc::Sender<Task>);
+pub(crate) struct Scheduler(WorkerScheduler<Task>);
 
 impl Scheduler {
+    pub(crate) fn new(scheduler: WorkerScheduler<Task>) -> Self {
+        Self(scheduler)
+    }
+
     /// Forwards a flush without waiting on the Raft thread for exporter
     /// capacity.
     pub fn submit(&self, task: Task) {
@@ -62,7 +77,7 @@ impl Scheduler {
             let _ = task.completion.send(FlushResults::new());
             return;
         }
-        if let Err(err) = self.0.try_send(task) {
+        if let Err(err) = self.0.schedule(task) {
             let message = format!("raft log exporter could not accept flush: {err}");
             let Task {
                 regions,
@@ -78,8 +93,7 @@ impl Scheduler {
 
     #[cfg(test)]
     pub fn dummy() -> Self {
-        let (sender, _) = mpsc::channel(1);
-        Self(sender)
+        Self(tikv_util::worker::dummy_scheduler().0)
     }
 }
 
@@ -357,22 +371,6 @@ pub(crate) struct Runner {
     router: RaftRouter,
 }
 
-pub(crate) struct Worker {
-    shutdown: CancellationToken,
-    task: JoinHandle<()>,
-    // Keep the DFS runtime alive on the owner thread while the task exits.
-    _dfs: Arc<dyn Dfs>,
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.shutdown.cancel();
-        if let Err(err) = futures::executor::block_on(&mut self.task) {
-            error!("raft log export worker failed"; "err" => ?err);
-        }
-    }
-}
-
 impl Runner {
     pub(crate) fn new(
         raft: rfengine::RfEngine,
@@ -395,38 +393,28 @@ impl Runner {
             router,
         }
     }
+}
 
-    /// Runs one publication at a time with room for one waiting flush.
-    pub fn start(self) -> (Worker, Scheduler) {
-        let (sender, mut receiver) = mpsc::channel(1);
-        let shutdown = CancellationToken::new();
-        let cancelled = shutdown.clone();
-        let Self { context, router } = self;
-        let dfs = context.dfs.clone();
-        let task = dfs.get_runtime().spawn(async move {
-            tokio::select! {
-                biased;
-                _ = cancelled.cancelled() => {},
-                _ = async move {
-                    while let Some(Task { regions, completion }) = receiver.recv().await {
-                        let results = match context.encode_and_upload(regions).await {
-                            Ok(publication) => publication.propose_updates(&router),
-                            Err(results) => results,
-                        };
-                        let _ = completion.send(results);
-                    }
-                } => {},
-            }
-            info!("raft log export worker stopped");
-        });
-        (
-            Worker {
-                shutdown,
-                task,
-                _dfs: dfs,
-            },
-            Scheduler(sender),
-        )
+impl Runnable for Runner {
+    type Task = Task;
+
+    fn run(
+        &mut self,
+        Task {
+            regions,
+            completion,
+        }: Task,
+    ) {
+        let publication = self
+            .context
+            .dfs
+            .get_runtime()
+            .block_on(self.context.encode_and_upload(regions));
+        let results = match publication {
+            Ok(publication) => publication.propose_updates(&self.router),
+            Err(results) => results,
+        };
+        let _ = completion.send(results);
     }
 }
 
@@ -604,6 +592,7 @@ mod tests {
 
     use kvengine::dfs::InMemFs;
     use test_pd_client::TestPdClient;
+    use tikv_util::worker::Worker;
 
     use super::*;
     use crate::store::{
@@ -752,7 +741,7 @@ mod tests {
         pd.set_tso((SEGMENT_META_ID - 1).into());
         let (peer_tx, peers) = crate::raft_router_peer_channel(32);
         let (store_tx, _) = tikv_util::mpsc::unbounded();
-        let (worker, scheduler) = Runner::new(
+        let runner = Runner::new(
             raft.clone(),
             dfs.clone(),
             pd,
@@ -760,14 +749,15 @@ mod tests {
             503,
             rfengine::CompressionType::Lz4Compression,
             RaftRouter::new(peer_tx, store_tx),
-        )
-        .start();
+        );
+        let worker = Worker::new("test-raft-log-export");
+        let scheduler = Scheduler::new(worker.start("test-raft-log-export", runner));
         Exporter {
             raft,
             dfs,
             _dir: dir,
             scheduler,
-            _worker: worker,
+            worker,
             peers,
         }
     }

@@ -100,7 +100,7 @@ struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
-    raft_log_export_worker: exporting::worker::Worker,
+    raft_log_export_worker: LazyWorker<exporting::worker::Task>,
     read_worker: tikv_util::worker::Worker,
     split_check_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
@@ -261,7 +261,7 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
-        let (raft_log_export_worker, raft_log_export_scheduler) = exporting::worker::Runner::new(
+        let raft_log_export_runner = exporting::worker::Runner::new(
             engines.raft.clone(),
             engines.kv.get_dfs(),
             pd_client.clone(),
@@ -269,8 +269,13 @@ impl RaftBatchSystem {
             meta.get_id(),
             self.conf.value().raft_log_export_compression_type,
             self.router.clone(),
-        )
-        .start();
+        );
+        // The scheduler counts the running flush and one waiting flush.
+        let mut raft_log_export_worker =
+            LazyWorker::new_with_pending_capacity("raft-log-export", 2);
+        raft_log_export_worker.start(raft_log_export_runner);
+        let raft_log_export_scheduler =
+            exporting::worker::Scheduler::new(raft_log_export_worker.scheduler());
 
         let split_check_worker = Builder::new("split-check")
             .thread_count(1)
@@ -555,7 +560,7 @@ impl RaftBatchSystem {
         let Some(mut workers) = self.workers.take() else {
             return;
         };
-        drop(workers.raft_log_export_worker);
+        workers.raft_log_export_worker.stop_worker();
         self.router.send_store(StoreMsg::Stop);
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
