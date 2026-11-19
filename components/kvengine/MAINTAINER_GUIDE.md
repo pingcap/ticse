@@ -1430,6 +1430,10 @@ Invariants:
   registry, source-column-to-field bindings, and the fields and terms needed by
   BM25. Indexed search and brute-force fallback therefore use the same lowered
   Tantivy query and analyzer configuration.
+- Query token observability is captured during that same lowering pass; it must
+  not tokenize the request again. Every shard for one executor reports the same
+  query token count, and runtime-stat merges preserve one value instead of
+  adding it across shards.
 - `CloudColumnarReaders` shares only the immutable request-level
   `FtsQueryInfo`. `SnapAccessCore::new_fts_reader` resolves that request into a
   fresh, complete `QueryCore` for each concrete table/shard reader. Clones
@@ -1476,6 +1480,16 @@ Invariants:
   score. `FtsJoinReader` materializes every final projected physical column by
   exact handle/version lookup in row storage. Indexed source placeholders are
   therefore ignored values and never use NULL as a control signal.
+- FTS readers expose immutable `FtsRuntimeStats` snapshots that are merged once
+  when a table reader is retired. Indexed and unindexed input rows are counted
+  when their child readers successfully return them. A returned block can
+  therefore include rows that the merge reader preloads but never consumes
+  after an upstream early stop. The FTS merge/MVCC wrapper defers physical range
+  seek and first block preload to `try_read_block`, keeping that work inside
+  both merge/MVCC and outer shard timing. `FtsUnindexedReader` separately times
+  child `seek` and `read` calls; that value is a subset of inclusive merge/MVCC
+  time. Field semantics are defined in
+  `doc/features/fts_observability_contract.md`.
 
 ## 21. TxnFile And Lock Handling
 

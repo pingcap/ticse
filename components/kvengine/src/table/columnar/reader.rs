@@ -186,6 +186,11 @@ pub trait ColumnarReader: Send {
     fn take_runtime_stats(&mut self) -> ColumnarRuntimeStats {
         self.runtime_stats()
     }
+
+    /// Returns an immutable snapshot of FTS-specific runtime statistics.
+    fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
+        crate::table::fts::FtsRuntimeStats::default()
+    }
 }
 
 pub(crate) struct ColumnarTableReader {
@@ -1356,6 +1361,11 @@ pub trait ColumnarFilterReader: Send {
         self.runtime_stats()
     }
 
+    /// Returns an immutable snapshot of FTS-specific runtime statistics.
+    fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
+        crate::table::fts::FtsRuntimeStats::default()
+    }
+
     #[cfg(any(test, feature = "testexport"))]
     async fn read_all(&mut self) -> Block {
         let schema = self.get_schema().clone();
@@ -1736,6 +1746,10 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         let inner_stats = self.src.runtime_stats();
         stats.merge(&inner_stats);
         stats
+    }
+
+    fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
+        self.src.fts_runtime_stats()
     }
 }
 
@@ -2250,6 +2264,17 @@ impl ColumnarReader for ColumnarMergeReader {
         for reader in &self.origin_heap {
             let reader_stats = reader.reader.runtime_stats();
             stats.merge(&reader_stats);
+        }
+        stats
+    }
+
+    fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
+        let mut stats = crate::table::fts::FtsRuntimeStats::default();
+        for reader in &self.heap {
+            stats.merge(&reader.reader.fts_runtime_stats());
+        }
+        for reader in &self.origin_heap {
+            stats.merge(&reader.reader.fts_runtime_stats());
         }
         stats
     }

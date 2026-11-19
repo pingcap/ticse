@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use bytes::Buf;
@@ -93,6 +93,7 @@ pub struct FtsJoinReader<R: ColumnarFilterReader> {
 
     row_key_buf: Vec<u8>,
     row_value_buf: Vec<u8>,
+    runtime_stats: crate::table::fts::FtsRuntimeStats,
 }
 
 enum RowLookup {
@@ -210,6 +211,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             requires_row_lookup,
             row_key_buf: Vec::new(),
             row_value_buf: Vec::new(),
+            runtime_stats: crate::table::fts::FtsRuntimeStats::default(),
         })
     }
 
@@ -636,7 +638,12 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
             let mut is_deleted = block.versions.is_nullable() && block.versions.is_null(row);
             let mut row_lookup = RowLookup::NotFound;
             if !is_deleted && self.requires_row_lookup {
-                row_lookup = self.load_row_value(handle, version).await?;
+                self.runtime_stats.used_row_lookup = true;
+                let lookup_start = Instant::now();
+                let lookup_result = self.load_row_value(handle, version).await;
+                self.runtime_stats.row_lookup_time_sum_ns +=
+                    crate::table::fts::elapsed_ns(lookup_start);
+                row_lookup = lookup_result?;
                 if matches!(row_lookup, RowLookup::Deleted) && block.versions.is_nullable() {
                     block.versions.set_null(row, true);
                     is_deleted = true;
@@ -785,6 +792,12 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
 
     fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
         self.inner.runtime_stats()
+    }
+
+    fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
+        let mut stats = self.runtime_stats;
+        stats.merge(&self.inner.fts_runtime_stats());
+        stats
     }
 }
 
@@ -963,6 +976,9 @@ mod tests {
             });
         });
         assert!(out.eq(&expected));
+        let stats = reader.fts_runtime_stats();
+        assert!(stats.used_row_lookup);
+        assert!(stats.row_lookup_time_sum_ns > 0);
     }
 
     #[tokio::test]
@@ -1151,6 +1167,9 @@ mod tests {
             });
         });
         assert!(out.eq(&expected));
+        let stats = reader.fts_runtime_stats();
+        assert!(!stats.used_row_lookup);
+        assert_eq!(stats.row_lookup_time_sum_ns, 0);
     }
 
     #[tokio::test]

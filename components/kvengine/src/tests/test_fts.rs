@@ -2768,6 +2768,29 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
         });
     });
     assert!(output.eq(&expected));
+    let stats = reader.fts_runtime_stats();
+    assert_eq!(stats.shard_count, 1);
+    assert_eq!(stats.full_fallback_shard_count, 1);
+    assert_eq!(
+        stats.full_fallback_query_time_sum_ns,
+        stats.shard_query_time_sum_ns
+    );
+    assert_eq!(stats.index_query_time_sum_ns, 0);
+    assert_eq!(stats.tantivy_index_count, 0);
+    assert_eq!(stats.index_hit_count, 0);
+    assert_eq!(stats.unindexed_read_count, 2);
+    assert!(stats.unindexed_read_time_sum_ns > 0);
+    assert_eq!(stats.merge_mvcc_output_count, 2);
+    assert_eq!(stats.fallback_eval_count, 2);
+    assert_eq!(stats.fallback_match_count, 1);
+    assert_eq!(stats.fts_candidate_count, 1);
+    assert_eq!(stats.query_token_count, 1);
+    assert!(!stats.used_row_lookup);
+    assert!(stats.shard_query_time_sum_ns > 0);
+    assert!(stats.merge_mvcc_time_sum_ns > 0);
+    assert!(stats.fallback_eval_time_sum_ns > 0);
+    assert!(stats.shard_query_time_sum_ns >= stats.merge_mvcc_time_sum_ns);
+    assert!(stats.shard_query_time_sum_ns >= stats.fallback_eval_time_sum_ns);
 }
 
 #[test]
@@ -3127,6 +3150,28 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         rows += read;
     }
     assert_eq!(rows, 3);
+    let stats = readers.fts_runtime_stats();
+    assert_eq!(stats.shard_count, 1);
+    assert_eq!(stats.full_fallback_shard_count, 0);
+    assert_eq!(stats.tantivy_index_count, 0);
+    assert_eq!(stats.index_hit_count, 0);
+    // Two columnar rows are also present in the row L0, so the merge consumes
+    // six input versions before MVCC deduplicates them to four visible rows.
+    assert_eq!(stats.unindexed_read_count, 6);
+    assert!(stats.unindexed_read_time_sum_ns > 0);
+    assert_eq!(stats.merge_mvcc_output_count, 4);
+    assert_eq!(stats.fallback_eval_count, 4);
+    assert_eq!(stats.fallback_match_count, 3);
+    assert_eq!(stats.fts_candidate_count, 3);
+    assert_eq!(stats.query_token_count, 1);
+    assert!(stats.used_row_lookup);
+    assert_eq!(stats.full_fallback_query_time_sum_ns, 0);
+    assert!(stats.index_query_time_sum_ns > 0);
+    assert!(stats.fallback_eval_time_sum_ns > 0);
+    assert!(stats.row_lookup_time_sum_ns > 0);
+    assert!(stats.shard_query_time_sum_ns >= stats.merge_mvcc_time_sum_ns);
+    assert!(stats.merge_mvcc_time_sum_ns >= stats.index_query_time_sum_ns);
+    assert_eq!(readers.fts_runtime_stats(), stats);
 }
 
 #[test]
@@ -3368,6 +3413,22 @@ fn test_cloud_columnar_readers_isolate_bm25_state_per_table_reader() {
 
     assert!((actual_scores[&first_table_id] - expected_first_score).abs() < 1e-5);
     assert!((actual_scores[&second_table_id] - expected_second_score).abs() < 1e-5);
+    let stats = readers.fts_runtime_stats();
+    assert_eq!(stats.shard_count, 2);
+    assert_eq!(stats.full_fallback_shard_count, 0);
+    assert_eq!(stats.tantivy_index_count, 2);
+    assert_eq!(stats.index_hit_count, 2);
+    assert_eq!(stats.unindexed_read_count, 0);
+    assert_eq!(stats.merge_mvcc_output_count, 2);
+    assert_eq!(stats.fallback_eval_count, 0);
+    assert_eq!(stats.fts_candidate_count, 2);
+    assert_eq!(stats.query_token_count, 1);
+    assert!(stats.used_row_lookup);
+    assert!(stats.index_query_time_sum_ns > 0);
+    assert!(stats.row_lookup_time_sum_ns > 0);
+    assert!(stats.shard_query_time_sum_ns >= stats.merge_mvcc_time_sum_ns);
+    assert!(stats.merge_mvcc_time_sum_ns >= stats.index_query_time_sum_ns);
+    assert_eq!(readers.fts_runtime_stats(), stats);
 }
 
 #[test]
@@ -3488,7 +3549,7 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
         .fts_score_column(false)
         .schema();
     crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
-    let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
+    let read_scored = |read_ts: u64| {
         let mut reader = snap
             .new_fts_reader(
                 &runtime,
@@ -3850,7 +3911,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
         .fts_score_column(false)
         .schema();
     crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
-    let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
+    let read_scored = |read_ts: u64| {
         let mut reader = snap
             .new_fts_reader(
                 &runtime,
@@ -3862,14 +3923,16 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
                 end_bytes.clone(),
             )
             .unwrap();
-        block_on(async {
+        let output = block_on(async {
             reader.set_int_handle_range(start, end).await.unwrap();
             reader.read_all().await
-        })
+        });
+        let stats = reader.fts_runtime_stats();
+        (output, stats)
     };
 
     // MVCC / visibility assertions for WithScore.
-    let mut scored_before = read_scored(read_ts_before);
+    let (mut scored_before, stats_before) = read_scored(read_ts_before);
     scored_before.sort();
     let expected_before = new_block::<IntPk>(&scored_schema, |row| {
         row(1001, 50, false, |datum| {
@@ -3910,7 +3973,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     });
     assert!(scored_before.cols_eq(&expected_before, true, &[1, text_col_id]));
 
-    let mut scored_after = read_scored(read_ts_after);
+    let (mut scored_after, stats_after) = read_scored(read_ts_after);
     scored_after.sort();
     let expected_after = new_block::<IntPk>(&scored_schema, |row| {
         row(1001, 50, false, |datum| {
@@ -3946,6 +4009,27 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     for row in 0..scored_after.length() {
         let score = f64::from_le_bytes(score_col_after.get_value(row).unwrap().try_into().unwrap());
         assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    let expected_tantivy_indexes = if delta_cache_enabled { 4 } else { 2 };
+    let expected_before_fallback = if delta_cache_enabled { (1, 1) } else { (3, 3) };
+    let expected_after_fallback = if delta_cache_enabled { (2, 1) } else { (4, 3) };
+    for (stats, expected_output, expected_fallback) in [
+        (stats_before, 7, expected_before_fallback),
+        (stats_after, 4, expected_after_fallback),
+    ] {
+        assert_eq!(stats.shard_count, 1);
+        assert_eq!(stats.full_fallback_shard_count, 0);
+        assert_eq!(stats.tantivy_index_count, expected_tantivy_indexes);
+        assert_eq!(stats.fallback_eval_count, expected_fallback.0);
+        assert_eq!(stats.fallback_match_count, expected_fallback.1);
+        assert_eq!(stats.fts_candidate_count, expected_output);
+        assert!(
+            stats.merge_mvcc_output_count <= stats.index_hit_count + stats.unindexed_read_count
+        );
+        assert!(stats.used_row_lookup);
+        assert!(stats.shard_query_time_sum_ns >= stats.merge_mvcc_time_sum_ns);
+        assert!(stats.merge_mvcc_time_sum_ns >= stats.index_query_time_sum_ns);
     }
 
     // ========================

@@ -21,6 +21,7 @@ mod level;
 mod options;
 mod packed_file;
 mod reader;
+mod stats;
 mod util;
 
 #[cfg(any(test, feature = "testexport"))]
@@ -36,3 +37,5 @@ pub use level::*;
 pub use options::*;
 pub use packed_file::*;
 pub use reader::*;
+pub use stats::FtsRuntimeStats;
+pub(crate) use stats::{FtsMergeMvccReader, FtsQueryStatsReader, FtsUnindexedReader, elapsed_ns};

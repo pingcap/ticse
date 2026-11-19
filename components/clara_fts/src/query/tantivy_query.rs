@@ -108,6 +108,8 @@ impl LoweredQuery {
 /// stored in [`super::Query`] and shared by indexed search, external-document
 /// construction, and BM25 statistics collection.
 pub(crate) struct LoweredMatchExprQuery {
+    /// Number of query tokens emitted while lowering all physical fields.
+    pub(crate) query_token_count: u64,
     /// Executable Tantivy query tree.
     pub(crate) query: Box<dyn TantivyQuery + 'static>,
     /// Source-column bindings sorted by physical Tantivy field.
@@ -134,6 +136,9 @@ struct LoweringMetadata {
     document_fields: HashMap<Field, QueryDocumentField>,
     /// Terms whose document frequencies may be requested by BM25 scorers.
     bm25_terms: HashSet<Term>,
+    /// Number of tokens emitted by the query analyzers before term
+    /// deduplication.
+    query_token_count: u64,
 }
 
 impl LoweringMetadata {
@@ -142,7 +147,12 @@ impl LoweringMetadata {
             collect_bm25_terms,
             document_fields: HashMap::new(),
             bm25_terms: HashSet::new(),
+            query_token_count: 0,
         }
+    }
+
+    fn record_query_tokens(&mut self, count: u64) {
+        self.query_token_count += count;
     }
 
     fn record_document_field(&mut self, resolved: &ResolvedMatchField) {
@@ -212,6 +222,7 @@ pub(crate) fn lower_match_expr_query(
     };
 
     Ok(LoweredMatchExprQuery {
+        query_token_count: metadata.query_token_count,
         query,
         document_fields,
         bm25_terms,
@@ -345,13 +356,10 @@ fn lower_field_match(
             ResolvedFieldKind::Text => crate::PhysicalFieldType::Text,
             ResolvedFieldKind::NativeExact(field_type) => field_type,
         };
-        return lower_exact_field_match(
-            predicate,
-            resolved,
-            field_type,
-            score_contributes,
-            metadata,
-        );
+        let query =
+            lower_exact_field_match(predicate, resolved, field_type, score_contributes, metadata)?;
+        metadata.record_query_tokens(1);
+        return Ok(query);
     }
     debug_assert_eq!(field_kind, ResolvedFieldKind::Text);
 
@@ -372,6 +380,7 @@ fn lower_field_match(
                 PathHierarchyQueryTerm::MatchAll => Ok(LoweredQuery::Query(Box::new(AllQuery))),
                 PathHierarchyQueryTerm::Empty => Ok(LoweredQuery::Empty),
                 PathHierarchyQueryTerm::Term(term_text) => {
+                    metadata.record_query_tokens(1);
                     let term = Term::from_field_text(resolved.field_layout.field(), &term_text);
                     metadata.record_bm25_term(term.clone());
                     Ok(LoweredQuery::Query(Box::new(TermQuery::new(
@@ -533,10 +542,12 @@ fn lower_non_path_field_match(
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
-    let analyzed_terms = analyzed_query_terms(index_field, query_text)?;
-    if analyzed_terms.is_empty() {
+    let analyzed = analyzed_query_terms(index_field, query_text)?;
+    metadata.record_query_tokens(analyzed.token_count);
+    if analyzed.terms.is_empty() {
         return Ok(LoweredQuery::Empty);
     }
+    let analyzed_terms = analyzed.terms;
 
     match predicate.match_type {
         FtsMatchType::Word => {
@@ -593,21 +604,28 @@ fn prefix_terms_query(
     ))
 }
 
+struct AnalyzedQueryTerms {
+    terms: Vec<String>,
+    token_count: u64,
+}
+
 fn analyzed_query_terms(
     index_field: &FullTextIndexFieldDef,
     query_text: &str,
-) -> Result<Vec<String>> {
+) -> Result<AnalyzedQueryTerms> {
     let mut analyzer = query_text_analyzer(index_field)?;
     let mut token_stream = analyzer.token_stream(query_text);
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
+    let mut token_count = 0;
     while token_stream.advance() {
+        token_count += 1;
         let term = token_stream.token().text.clone();
         if seen.insert(term.clone()) {
             terms.push(term);
         }
     }
-    Ok(terms)
+    Ok(AnalyzedQueryTerms { terms, token_count })
 }
 
 fn query_text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
