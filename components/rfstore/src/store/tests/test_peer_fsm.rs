@@ -1962,8 +1962,14 @@ fn test_raft_io_reorder_uncommitted_follower_entries_require_permission() {
             false,
         ),
         (vec![vec![]], false, true),
-        (vec![vec![0x40]], false, true),
-        (vec![vec![allow | 0x40]], false, true),
+        (vec![vec![0x80]], false, true),
+        (
+            vec![vec![
+                allow | ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.bits(),
+            ]],
+            false,
+            true,
+        ),
         (vec![vec![0, allow]], false, true),
         (vec![vec![], vec![allow]], false, true),
         (vec![vec![allow], vec![]], false, true),
