@@ -27,6 +27,8 @@ use crate::store::{
     rlog::{CustomRaftLog, CustomRaftLogType},
 };
 
+const MAX_CLASSIFIED_ENTRY_BYTES: usize = 64 * 1024;
+
 /// One primary diagnostic reason per ordering barrier. Specific operations
 /// take precedence over generic vetoes when they share an envelope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +52,18 @@ pub(crate) enum BarrierReason {
 }
 
 impl BarrierReason {
+    /// The append-only marker leaves the committed-entry ordering policy
+    /// intact.
+    pub(crate) fn for_append(entry: &Entry) -> Option<Self> {
+        if entry.entry_type == EntryType::EntryNormal
+            && !entry.data.is_empty()
+            && ProposalContext::allows_independent_engine_meta_append(&entry.context)
+        {
+            return None;
+        }
+        Self::for_entry(entry)
+    }
+
     pub(crate) fn for_entry(entry: &Entry) -> Option<Self> {
         if entry.entry_type != EntryType::EntryNormal {
             Some(Self::ConfChange)
@@ -94,11 +108,13 @@ impl BarrierReason {
 /// Classify diagnostic data without reading encrypted bodies or cloning large
 /// logs.
 fn unpermitted_operation(entry: &Entry) -> &'static str {
-    const MAX_DIAGNOSTIC_ENTRY_BYTES: usize = 64 * 1024;
-    if ProposalContext::from_bytes(&entry.context).contains(ProposalContext::ENCRYPTED) {
+    if entry.context.len() > 1 {
+        return "unknown";
+    }
+    if matches!(&entry.context[..], [flags] if flags & ProposalContext::ENCRYPTED.bits() != 0) {
         return "encrypted";
     }
-    if entry.data.len() > MAX_DIAGNOSTIC_ENTRY_BYTES {
+    if entry.data.len() > MAX_CLASSIFIED_ENTRY_BYTES {
         return "large";
     }
     let mut req = RaftCmdRequest::default();
@@ -115,7 +131,7 @@ fn unpermitted_operation(entry: &Entry) -> &'static str {
     match data.first().copied() {
         Some(ty) if ty == CustomRaftLogType::SwitchMemTable as u8 => {
             // Match the same wire envelope as the separately tested switch control.
-            if matches!(data, [_, 0, _, _, _, _, _, _, _, _]) && is_plain_switch_request(&req) {
+            if matches!(data, [_, 0, _, _, _, _, _, _, _, _]) && is_routed_custom_request(&req) {
                 "plain_memtable_switch"
             } else {
                 "other_memtable_switch"
@@ -166,7 +182,65 @@ fn engine_meta_operation(data: &[u8]) -> &'static str {
     }
 }
 
-fn is_plain_switch_request(req: &RaftCmdRequest) -> bool {
+/// Allow one same-shard flush or compaction field with an ordinary routing
+/// header. Its committed preprocessing keeps the original store barrier.
+pub(crate) fn allow_engine_meta_append(
+    req: &RaftCmdRequest,
+    allow_flush: bool,
+    allow_compaction: bool,
+) -> bool {
+    if !(allow_flush || allow_compaction) {
+        return false;
+    }
+    let data = req.get_custom_request().get_data();
+    if !matches!(data, [ty, 0, ..] if *ty == CustomRaftLogType::EngineMeta as u8)
+        || req.compute_size() as usize > MAX_CLASSIFIED_ENTRY_BYTES
+    {
+        return false;
+    }
+    let Ok(change) = CustomRaftLog::new_from_data(data).get_change_set() else {
+        return false;
+    };
+    let header = req.get_header();
+    if change.get_shard_id() == 0
+        || change.get_shard_id() != header.get_region_id()
+        || change.get_shard_ver() != header.get_region_epoch().get_version()
+        || !is_routed_custom_request(req)
+    {
+        return false;
+    }
+    let mut ordinary = kvenginepb::ChangeSet::new();
+    ordinary.set_shard_id(change.get_shard_id());
+    ordinary.set_shard_ver(change.get_shard_ver());
+    ordinary.set_sequence(change.get_sequence());
+    if allow_flush
+        && change.has_flush()
+        && change
+            .get_flush()
+            .get_unknown_fields()
+            .iter()
+            .next()
+            .is_none()
+    {
+        ordinary.set_flush(change.get_flush().clone());
+    } else if allow_compaction
+        && change.has_compaction()
+        && !change.get_compaction().get_conflicted()
+        && change
+            .get_compaction()
+            .get_unknown_fields()
+            .iter()
+            .next()
+            .is_none()
+    {
+        ordinary.set_compaction(change.get_compaction().clone());
+    } else {
+        return false;
+    }
+    change == ordinary
+}
+
+fn is_routed_custom_request(req: &RaftCmdRequest) -> bool {
     let header = req.get_header();
     let mut expected = RaftCmdRequest::default();
     let routing = expected.mut_header();
@@ -259,8 +333,12 @@ impl PersistBatch {
         keyspace_id: u32,
         entry: &Entry,
     ) -> i64 {
-        if let Some(reason) = BarrierReason::for_entry(entry) {
+        if let Some(reason) = BarrierReason::for_append(entry) {
             self.require_barrier(reason);
+        } else if ProposalContext::allows_independent_engine_meta_append(&entry.context) {
+            super::fair_metrics::observe_independent_engine_meta_append(unpermitted_operation(
+                entry,
+            ));
         }
         self.raft_wb
             .append_raft_log(peer_id, region_id, keyspace_id, entry)
@@ -420,6 +498,59 @@ mod tests {
             engine_meta_operation(&[CustomRaftLogType::EngineMeta as u8]),
             "engine_meta_unknown"
         );
+    }
+
+    #[test]
+    fn test_engine_meta_append_permission_retains_committed_ordering() {
+        let command = |change: &kvenginepb::ChangeSet| {
+            let mut req = RaftCmdRequest::default();
+            req.mut_header().set_region_id(100);
+            req.mut_header().mut_peer().set_id(10);
+            req.mut_header().mut_region_epoch().set_version(1);
+            let mut data = vec![CustomRaftLogType::EngineMeta as u8, 0];
+            data.extend(change.write_to_bytes().unwrap());
+            req.mut_custom_request().set_data(data);
+            req
+        };
+        let mut change = kvenginepb::ChangeSet::new();
+        change.set_shard_id(100);
+        change.set_shard_ver(1);
+        change.mut_flush();
+        let flush = command(&change);
+        assert!(allow_engine_meta_append(&flush, true, false));
+        assert!(!allow_engine_meta_append(&flush, false, true));
+
+        let marker = ProposalContext::PRE_PROCESS | ProposalContext::INDEPENDENT_ENGINE_META_APPEND;
+        let entry = Entry {
+            index: 1,
+            term: 1,
+            context: marker.to_vec().into(),
+            data: flush.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        assert!(BarrierReason::for_append(&entry).is_none());
+        let mut pending = PersistBatch::new();
+        pending.append_raft_log(10, 100, 42, &entry);
+        assert!(!pending.is_barrier());
+        let committed = BarrierReason::for_entry(&entry).unwrap();
+        pending.require_barrier(committed);
+        assert!(pending.is_barrier());
+
+        let malformed = Entry {
+            context: vec![marker.bits(), 0].into(),
+            ..entry
+        };
+        assert!(BarrierReason::for_append(&malformed).is_some());
+        change.mut_compaction();
+        assert!(!allow_engine_meta_append(&command(&change), true, true));
+        change.clear_flush();
+        assert!(allow_engine_meta_append(&command(&change), false, true));
+        change.mut_initial_flush();
+        assert!(!allow_engine_meta_append(&command(&change), true, true));
+        change.clear_initial_flush();
+        let mut foreign = command(&change);
+        foreign.mut_header().set_region_id(101);
+        assert!(!allow_engine_meta_append(&foreign, false, true));
     }
 
     #[test]

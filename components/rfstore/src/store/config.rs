@@ -727,6 +727,15 @@ pub struct Config {
     #[online_config(skip)]
     pub io_worker_keyspace_fairness: bool,
 
+    /// Permit ordinary flush log appends to reorder across peers before commit.
+    #[online_config(skip)]
+    pub io_worker_independent_flush_append: bool,
+
+    /// Permit ordinary compaction log appends to reorder across peers before
+    /// commit.
+    #[online_config(skip)]
+    pub io_worker_independent_compaction_append: bool,
+
     /// The minimum duration for IO worker to write data (ms).
     /// Used to avoid too frequent writes and reduce write amplification in
     /// next-gen engine.
@@ -936,6 +945,8 @@ impl Default for Config {
             aux_worker_max_util: 60,
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_keyspace_fairness: false,
+            io_worker_independent_flush_append: false,
+            io_worker_independent_compaction_append: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,

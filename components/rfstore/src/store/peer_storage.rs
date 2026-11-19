@@ -749,7 +749,8 @@ impl PeerStorage {
         if ctx.cfg.io_worker_keyspace_fairness {
             if !ready.snapshot().is_empty() {
                 ctx.persist.require_barrier(BarrierReason::Snapshot);
-            } else if let Some(reason) = ready.entries().iter().find_map(BarrierReason::for_entry) {
+            } else if let Some(reason) = ready.entries().iter().find_map(BarrierReason::for_append)
+            {
                 ctx.persist.require_barrier(reason);
             }
         }

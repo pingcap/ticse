@@ -53,6 +53,12 @@ lazy_static! {
         &["operation"]
     )
     .unwrap();
+    static ref ENGINE_META_INDEPENDENT_APPENDS: IntCounterVec = register_int_counter_vec!(
+        "rfstore_io_independent_engine_meta_appends_total",
+        "Appended ordinary engine metadata logs carrying the append-only permission.",
+        &["operation"]
+    )
+    .unwrap();
     static ref BARRIER_MVCC_BYTES: IntCounterVec = register_int_counter_vec!(
         "rfstore_io_fair_barrier_mvcc_bytes_total",
         "Retained marked MVCC log payload bytes carried in selected ordering barriers.",
@@ -151,6 +157,12 @@ impl PersistSizeMetrics {
             series.merged.flush();
         }
     }
+}
+
+pub(super) fn observe_independent_engine_meta_append(operation: &'static str) {
+    ENGINE_META_INDEPENDENT_APPENDS
+        .with_label_values(&[operation])
+        .inc();
 }
 
 pub(super) fn observe_barrier(unit: &PersistUnit) -> BarrierReason {
@@ -299,8 +311,11 @@ impl KeyspaceWriteMetrics {
             return;
         };
         let mut has_entries = false;
-        unit.raft_wb
-            .read_peer_logs(peer, |logs| has_entries = !logs.is_empty());
+        unit.raft_wb.read_peer_logs(peer, |logs| {
+            has_entries = logs
+                .iter()
+                .any(|log| ProposalContext::allows_independent_peer_persist(&[log.context]));
+        });
         if !has_entries {
             return;
         }
@@ -322,8 +337,12 @@ impl KeyspaceWriteMetrics {
             return;
         };
         let mut entries = 0;
-        unit.raft_wb
-            .read_peer_logs(peer_id, |logs| entries = logs.len() as u64);
+        unit.raft_wb.read_peer_logs(peer_id, |logs| {
+            entries = logs
+                .iter()
+                .filter(|log| ProposalContext::allows_independent_peer_persist(&[log.context]))
+                .count() as u64;
+        });
         if entries == 0 {
             return;
         }

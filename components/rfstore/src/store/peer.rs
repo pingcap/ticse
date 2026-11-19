@@ -258,6 +258,8 @@ bitflags! {
         const ENCRYPTED      = 0b0001_0000;
         /// Allows cross-peer persistence reordering; same-peer FIFO still applies.
         const INDEPENDENT_PEER_PERSIST = 0b0010_0000;
+        /// Ordinary engine metadata may reorder only when appending the log.
+        const INDEPENDENT_ENGINE_META_APPEND = 0b1000_0000;
     }
 }
 
@@ -276,6 +278,17 @@ impl ProposalContext {
         let flags = context[0];
         flags == Self::INDEPENDENT_PEER_PERSIST.bits()
             || flags == (Self::INDEPENDENT_PEER_PERSIST | Self::ENCRYPTED).bits()
+    }
+
+    /// Requires the exact append-only marker and retains normal preprocessing.
+    pub fn allows_independent_engine_meta_append(context: &[u8]) -> bool {
+        context == [(Self::PRE_PROCESS | Self::INDEPENDENT_ENGINE_META_APPEND).bits()]
+    }
+
+    /// Whether a log append may reorder without granting permission at commit.
+    pub fn allows_independent_append(context: &[u8]) -> bool {
+        Self::allows_independent_peer_persist(context)
+            || Self::allows_independent_engine_meta_append(context)
     }
 
     /// Converts itself to a vector.
@@ -4781,6 +4794,16 @@ impl Peer {
             } else if self.has_encryption_key() {
                 // only encrypt entry with user data.
                 ctx.insert(ProposalContext::ENCRYPTED);
+            }
+            if ctx == ProposalContext::PRE_PROCESS
+                && raft_ctx.cfg.io_worker_keyspace_fairness
+                && super::peer_worker::allow_engine_meta_append(
+                    req,
+                    raft_ctx.cfg.io_worker_independent_flush_append,
+                    raft_ctx.cfg.io_worker_independent_compaction_append,
+                )
+            {
+                ctx.insert(ProposalContext::INDEPENDENT_ENGINE_META_APPEND);
             }
             // The ordinary transaction encoder grants permission. Check the
             // final envelope after proposal hooks before recording it in Raft.

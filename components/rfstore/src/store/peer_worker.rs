@@ -46,7 +46,7 @@ mod persistence_fault_model;
 #[cfg(test)]
 mod persistence_wal_recovery;
 
-pub(crate) use persist::{BarrierReason, PersistBatch};
+pub(crate) use persist::{BarrierReason, PersistBatch, allow_engine_meta_append};
 
 use self::fair_metrics::PersistKind;
 use super::{recovery_dependency::DependencyRelease, *};
@@ -1078,7 +1078,7 @@ fn try_split_peer_persist_units(
                 .raft_logs()
                 .any(|log| {
                     log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8
-                        || !ProposalContext::allows_independent_peer_persist(&[log.context])
+                        || !ProposalContext::allows_independent_append(&[log.context])
                 })
                 .then_some(BarrierReason::UnpermittedEntry("stored_header"))
         });
