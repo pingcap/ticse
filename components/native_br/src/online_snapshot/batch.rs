@@ -47,7 +47,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::{
     KeyspaceSafePointLease, ONLINE_SNAPSHOT_REQUEST_CONCURRENCY, OnlineSnapshotBarrier,
     PreparedOnlinePackSource, SOURCE_REGION_RETRY_INTERVAL, SourceRegionVersion,
-    SourceRegionVersionRef, decode_captured_snapshot, decode_source_region_range,
+    SourceRegionVersionRef, decode_captured_snapshot, decode_source_region_range, prepare_store,
     scan_source_regions_after_operator_drain, validate_captured_source_versions,
     validate_source_region_descendants, wait_while_schedule_guards_healthy,
 };
@@ -466,7 +466,7 @@ impl CaptureContext<'_> {
             // Bound Store requests independently of Region receive admission.
             // Each admitted Store still sends all of its batches serially.
             let mut requests = stream::iter(stores.into_values())
-                .map(|regions| self.capture_store(regions, guards, barrier))
+                .map(|regions| self.capture_store(regions, guards, barrier, attempt > 0))
                 .buffer_unordered(capture_concurrency);
             pending = deferred;
             while let Some((captured, holes, error)) = requests.next().await {
@@ -631,11 +631,14 @@ impl CaptureContext<'_> {
     /// independently. Keep completed Regions and collect holes across all its
     /// batches so a failed batch does not discard other captures. Each batch
     /// checks only its sources' guards; later batches can still proceed.
+    /// Retry rounds prepare the Store again to restore a restarted Store's
+    /// capture gate, without admitting Stores outside the original barrier.
     async fn capture_store(
         &self,
         regions: Vec<PendingCapture>,
         guards: &[RestoreScheduleGuardState],
         barrier: &OnlineSnapshotBarrier,
+        mut needs_prepare: bool,
     ) -> (
         Vec<(usize, OnlinePackSnapshotShard)>,
         Vec<PendingCapture>,
@@ -658,7 +661,7 @@ impl CaptureContext<'_> {
                 .map(|source| guards[source].clone())
                 .collect::<Vec<_>>();
             let (completed, pending, error) = self
-                .capture_store_batch(batch, &batch_guards, barrier)
+                .capture_store_batch(batch, &batch_guards, barrier, &mut needs_prepare)
                 .await;
             captured.extend(completed);
             holes.extend(pending);
@@ -674,6 +677,7 @@ impl CaptureContext<'_> {
         regions: Vec<PendingCapture>,
         guards: &[RestoreScheduleGuardState],
         barrier: &OnlineSnapshotBarrier,
+        needs_prepare: &mut bool,
     ) -> (
         Vec<(usize, OnlinePackSnapshotShard)>,
         Vec<PendingCapture>,
@@ -691,6 +695,24 @@ impl CaptureContext<'_> {
                     "Store {} is outside the online snapshot barrier; retry the entire attempt",
                     store_id
                 ));
+            }
+            if *needs_prepare {
+                self.deadline
+                    .run("Store capture retry preparation", async {
+                        let store = self.pd_client.get_store_async(store_id).await?;
+                        prepare_store(
+                            self.security_manager,
+                            self.client,
+                            &store,
+                            self.branch_ts,
+                            self.deadline
+                                .cap_timeout(self.timeout, "Store capture retry preparation")?,
+                        )
+                        .await
+                    })
+                    .await?;
+                // Keep this across batches even if the subsequent capture fails.
+                *needs_prepare = false;
             }
             let timeout = self
                 .deadline
@@ -1011,7 +1033,7 @@ mod tests {
         region.leader.set_store_id(2);
         // PD has no Store 2: reaching Store lookup would return a different error.
         let (captured, holes, error) = context
-            .capture_store_batch(vec![region], &[guard], &store_barrier([1]))
+            .capture_store_batch(vec![region], &[guard], &store_barrier([1]), &mut true)
             .await;
         assert!(captured.is_empty());
         assert_eq!(holes.len(), 1);
@@ -1297,7 +1319,7 @@ mod tests {
             ),
         ];
         let (captured, holes, error) = context
-            .capture_store(regions, &guards, &store_barrier([1]))
+            .capture_store(regions, &guards, &store_barrier([1]), true)
             .await;
         server.abort();
         assert!(error.unwrap().to_string().contains("lease expired"));
@@ -1310,7 +1332,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_capture_preserves_successes_across_transient_discovery_failures() {
+    async fn test_capture_reprepares_store_and_preserves_successes_across_discovery_failures() {
         use std::{convert::Infallible, sync::atomic::AtomicUsize};
 
         use hyper::{
@@ -1363,27 +1385,41 @@ mod tests {
                 })
             }
         }
-        let calls = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
-        let observed_calls = calls.clone();
+        struct StoreState {
+            prepared: bool,
+            prepares: usize,
+            calls: HashMap<u64, usize>,
+        }
+        let state = Arc::new(Mutex::new(StoreState {
+            prepared: true,
+            prepares: 0,
+            calls: HashMap::new(),
+        }));
+        let observed_state = state.clone();
         let service = make_service_fn(move |_| {
-            let calls = calls.clone();
+            let state = state.clone();
             async move {
                 Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
-                    let calls = calls.clone();
+                    let state = state.clone();
                     async move {
                         if request.uri().path().ends_with("/prepare") {
+                            assert!(request.uri().query().unwrap().contains("branch_ts=100"));
+                            let mut state = state.lock().unwrap();
+                            state.prepared = true;
+                            state.prepares += 1;
                             return Ok::<_, Infallible>(Response::new(Body::empty()));
                         }
                         let body = hyper::body::to_bytes(request.into_body()).await.unwrap();
-                        let request: OnlineSnapshotBatchRequest =
+                        let mut request: OnlineSnapshotBatchRequest =
                             serde_json::from_slice(&body).unwrap();
+                        assert_eq!(request.branch_ts, 100);
+                        request.regions.sort_by_key(|region| region.shard_id);
                         let mut data = Vec::new();
+                        let mut state = state.lock().unwrap();
                         for region in request.regions {
-                            let mut calls = calls.lock().unwrap();
-                            let call = calls.entry(region.shard_id).or_default();
-                            *call += 1;
-                            if region.shard_id == 2 && *call == 1 {
-                                data.extend(frame(2, 503, b"retry", true));
+                            *state.calls.entry(region.shard_id).or_default() += 1;
+                            if !state.prepared {
+                                data.extend(frame(region.shard_id, 412, b"not prepared", true));
                             } else {
                                 data.extend(frame(
                                     region.shard_id,
@@ -1391,6 +1427,12 @@ mod tests {
                                     &snapshot_response(region.shard_id),
                                     true,
                                 ));
+                                if region.shard_id == 1 {
+                                    // Simulate a restart after one completed capture:
+                                    // the commit barrier survives, but the gate is lost.
+                                    assert_eq!(state.prepares, 0);
+                                    state.prepared = false;
+                                }
                             }
                         }
                         Ok(Response::builder()
@@ -1411,9 +1453,11 @@ mod tests {
         let mut store = kvproto::metapb::Store::default();
         store.set_id(1);
         store.set_status_address(address.to_string());
+        // Pending Regions span multiple batches, which must share one prepare.
+        let last_id = ONLINE_SNAPSHOT_BATCH_MAX_REGIONS as u64 + 2;
         let pd = Arc::new(RecoveringPd {
             store,
-            regions: (1..=2).map(|id| pending(id).region).collect(),
+            regions: (1..=last_id).map(|id| pending(id).region).collect(),
             scans: AtomicUsize::new(0),
         });
         let security = pd.get_security_mgr();
@@ -1429,7 +1473,7 @@ mod tests {
             deadline: RestoreDeadline::after(Duration::from_secs(5)).unwrap(),
             buffer: CaptureBuffer::new(dir.path().to_path_buf(), 1024).unwrap(),
         };
-        let regions = (1..=2)
+        let regions = (1..=last_id)
             .map(|id| {
                 let mut region = pending(id);
                 region.leader.set_store_id(1);
@@ -1447,11 +1491,18 @@ mod tests {
             .capture_regions(regions, &[&baseline], 1, 4, &[guard], &store_barrier([1]))
             .await;
         server.abort();
-        assert_eq!(result.into_iter().next().unwrap().unwrap().len(), 2);
-        assert_eq!(pd.scans.load(Ordering::SeqCst), 3);
         assert_eq!(
-            *observed_calls.lock().unwrap(),
-            HashMap::from([(1, 1), (2, 2)])
+            result.into_iter().next().unwrap().unwrap().len(),
+            last_id as usize
+        );
+        assert_eq!(pd.scans.load(Ordering::SeqCst), 3);
+        let state = observed_state.lock().unwrap();
+        assert_eq!(state.prepares, 1);
+        assert_eq!(
+            state.calls,
+            (1..=last_id)
+                .map(|id| (id, if id == 1 { 1 } else { 2 }))
+                .collect()
         );
     }
 

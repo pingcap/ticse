@@ -3260,11 +3260,12 @@ pub mod v1x {
     }
 
     // Empty bodies and the legacy client's `{}` payload keep using query
-    // parameters. JSON requests take their task ID exclusively from the URL.
+    // parameters. Nonempty JSON bodies merge with query parameters, rejecting
+    // duplicate fields. JSON requests take their task ID exclusively from the URL.
     async fn read_pack_backup_body(
         body: &mut Body,
         task_id: u64,
-        has_query: bool,
+        query: &str,
     ) -> HttpResult<Option<CreatePackBackupRequest>> {
         use hyper::body::HttpBody;
 
@@ -3299,16 +3300,23 @@ pub mod v1x {
         if fields.is_empty() {
             return Ok(None);
         }
-        if has_query {
-            return Err(Error::CheckError(
-                "specify pack backup parameters in either the JSON body or query, not both".into(),
-            )
-            .into());
-        }
         if fields.contains_key("id") {
             return Err(
                 Error::CheckError("pack backup task ID must come from the URL".into()).into(),
             );
+        }
+        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if name == "id" {
+                return Err(
+                    Error::CheckError("pack backup task ID must come from the URL".into()).into(),
+                );
+            }
+            if fields.contains_key(name.as_ref()) {
+                return Err(
+                    Error::CheckError(format!("duplicate pack backup parameter: {name}")).into(),
+                );
+            }
+            fields.insert(name.into_owned(), value.into_owned().into());
         }
         fields.insert("id".into(), task_id.to_string().into());
         let request = serde_json::from_value(serde_json::Value::Object(fields))
@@ -3318,8 +3326,8 @@ pub mod v1x {
 
     async fn handle_create_pack(mut ctx: HttpRequestContext) -> HttpResult<Task> {
         let task: TaskRef = ctx.query_params()?;
-        let has_query = ctx.raw_req.uri().query().is_some_and(|q| !q.is_empty());
-        let req = match read_pack_backup_body(ctx.raw_req.body_mut(), task.id, has_query).await? {
+        let query = ctx.raw_req.uri().query().unwrap_or("").to_owned();
+        let req = match read_pack_backup_body(ctx.raw_req.body_mut(), task.id, &query).await? {
             Some(request) => request,
             None => ctx.query_params::<CreatePackBackupRequest>()?,
         };
@@ -4059,7 +4067,7 @@ pub mod v1x {
             }))
             .unwrap();
             assert!(data.len() > u16::MAX as usize);
-            let request = read_pack_backup_body(&mut Body::from(data), 42, false)
+            let request = read_pack_backup_body(&mut Body::from(data), 42, "")
                 .await
                 .unwrap()
                 .unwrap();
@@ -4076,10 +4084,48 @@ pub mod v1x {
         }
 
         #[tokio::test]
+        async fn test_pack_body_merges_query_parameters() {
+            for (query, data) in [
+                (
+                    "pack_mode=online_snapshot",
+                    r#"{"keyspaces":["ks1","ks2"]}"#,
+                ),
+                (
+                    "keyspaces=%5B%22ks1%22%2C%22ks2%22%5D",
+                    r#"{"pack_mode":"online_snapshot"}"#,
+                ),
+            ] {
+                let request = read_pack_backup_body(&mut Body::from(data), 42, query)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                request.validate().unwrap();
+                assert_eq!(request.id, 42);
+                assert_eq!(request.pack_mode, PackMode::OnlineSnapshot);
+                assert_eq!(request.keyspace_names(), ["ks1", "ks2"]);
+            }
+
+            let request = read_pack_backup_body(
+                &mut Body::from(r#"{"keyspace":"ks1"}"#),
+                42,
+                "backup_name=b.meta&use_s3_bucket=other&use_prefix=a%2Fb",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            request.validate().unwrap();
+            assert_eq!(request.pack_mode, PackMode::Backup);
+            assert_eq!(request.backup_name, "b.meta");
+            assert_eq!(request.keyspace_names(), ["ks1"]);
+            assert_eq!(request.s3_override.bucket.as_deref(), Some("other"));
+            assert_eq!(request.s3_override.prefix.as_deref(), Some("a/b"));
+        }
+
+        #[tokio::test]
         async fn test_pack_body_preserves_legacy_empty_payloads() {
             for data in ["", "{}"] {
                 assert!(
-                    read_pack_backup_body(&mut Body::from(data), 42, true)
+                    read_pack_backup_body(&mut Body::from(data), 42, "pack_mode=online_snapshot")
                         .await
                         .unwrap()
                         .is_none()
@@ -4096,16 +4142,24 @@ pub mod v1x {
                 r#"{"id":"43","pack_mode":"online_snapshot","keyspaces":["ks1"]}"#,
                 r#"{"pack_mode":"unknown","keyspaces":["ks1"]}"#,
             ] {
-                let err = read_pack_backup_body(&mut Body::from(data), 42, false)
+                let err = read_pack_backup_body(&mut Body::from(data), 42, "")
                     .await
                     .unwrap_err();
                 assert_eq!(err.0.status(), StatusCode::BAD_REQUEST, "{data}");
             }
             let data = r#"{"pack_mode":"online_snapshot","keyspaces":["ks1"]}"#;
-            let err = read_pack_backup_body(&mut Body::from(data), 42, true)
-                .await
-                .unwrap_err();
-            assert_eq!(err.0.status(), StatusCode::BAD_REQUEST);
+            for query in [
+                "pack_mode=online_snapshot",
+                "pack_mode=backup",
+                "keyspaces=%5B%22ks2%22%5D",
+                "keyspace=ks2&keyspace=ks3",
+                "id=43",
+            ] {
+                let err = read_pack_backup_body(&mut Body::from(data), 42, query)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.0.status(), StatusCode::BAD_REQUEST, "{query}");
+            }
         }
 
         #[tokio::test]
@@ -4115,7 +4169,7 @@ pub mod v1x {
             let mut data = br#"{"pack_mode":"online_snapshot","keyspaces":["ks1"]}"#.to_vec();
             data.resize(MAX_PACK_BACKUP_BODY_BYTES, b' ');
             assert!(
-                read_pack_backup_body(&mut Body::from(data.clone()), 42, false)
+                read_pack_backup_body(&mut Body::from(data.clone()), 42, "")
                     .await
                     .unwrap()
                     .is_some()
@@ -4126,13 +4180,13 @@ pub mod v1x {
             ]);
             let mut streamed = Body::wrap_stream(chunks);
             assert!(streamed.size_hint().upper().is_none());
-            let err = read_pack_backup_body(&mut streamed, 42, false)
+            let err = read_pack_backup_body(&mut streamed, 42, "")
                 .await
                 .unwrap_err();
             assert_eq!(err.0.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
             data.push(b' ');
-            let err = read_pack_backup_body(&mut Body::from(data), 42, false)
+            let err = read_pack_backup_body(&mut Body::from(data), 42, "")
                 .await
                 .unwrap_err();
             assert_eq!(err.0.status(), StatusCode::PAYLOAD_TOO_LARGE);

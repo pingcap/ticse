@@ -655,7 +655,8 @@ impl MigratePackEnv {
 /// cluster. Copied backups and offline overlays must go through unpacking.
 pub fn can_restore_without_unpack(packed: &PackedBackup, cluster_id: u64, dfs: &dyn Dfs) -> bool {
     fail::fail_point!("packed_backup_direct_restore_check");
-    if packed.get_shards().is_empty()
+    if !dfs.copy_source_is_local()
+        || packed.get_shards().is_empty()
         || packed.cluster_id != cluster_id
         || packed.content_bucket != dfs.get_storage_name()
     {
@@ -1565,7 +1566,202 @@ pub mod offline_pd {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+
     use super::*;
+
+    struct AccountDfs {
+        source_account: &'static str,
+        objects: Mutex<HashMap<(&'static str, String), Bytes>>,
+        runtime: tokio::runtime::Runtime,
+    }
+
+    #[async_trait]
+    impl Dfs for AccountDfs {
+        async fn exists(
+            &self,
+            id: u64,
+            opts: kvengine::dfs::Options,
+        ) -> kvengine::dfs::Result<bool> {
+            Ok(self
+                .objects
+                .lock()
+                .unwrap()
+                .contains_key(&("origin", self.file_key(id, opts.file_type))))
+        }
+
+        async fn size(&self, id: u64, opts: kvengine::dfs::Options) -> kvengine::dfs::Result<u64> {
+            Ok(self.read_file(id, opts).await?.len() as u64)
+        }
+
+        async fn read_file(
+            &self,
+            id: u64,
+            opts: kvengine::dfs::Options,
+        ) -> kvengine::dfs::Result<Bytes> {
+            let key = self.file_key(id, opts.file_type);
+            self.get_object(key.clone(), key, Default::default()).await
+        }
+
+        async fn create(
+            &self,
+            id: u64,
+            data: Bytes,
+            opts: kvengine::dfs::Options,
+        ) -> kvengine::dfs::Result<()> {
+            self.put_object(self.file_key(id, opts.file_type), data, String::new())
+                .await
+        }
+
+        async fn remove(&self, id: u64, _: Option<u64>, opts: kvengine::dfs::Options) {
+            self.permanently_remove(id, opts).await.unwrap();
+        }
+
+        async fn permanently_remove(
+            &self,
+            id: u64,
+            opts: kvengine::dfs::Options,
+        ) -> kvengine::dfs::Result<()> {
+            self.delete_object(self.file_key(id, opts.file_type), String::new())
+                .await
+        }
+
+        fn get_runtime(&self) -> &tokio::runtime::Runtime {
+            &self.runtime
+        }
+
+        fn get_prefix(&self) -> String {
+            "cse".into()
+        }
+
+        fn get_storage_name(&self) -> String {
+            "shared-container".into()
+        }
+
+        fn copy_source_is_local(&self) -> bool {
+            self.source_account == "origin"
+        }
+
+        async fn get_object(
+            &self,
+            key: String,
+            _: String,
+            _: engine_traits::GetObjectOptions,
+        ) -> kvengine::dfs::Result<Bytes> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(&("origin", key.clone()))
+                .cloned()
+                .ok_or(kvengine::dfs::Error::NoSuchKey(key))
+        }
+
+        async fn put_object(
+            &self,
+            key: String,
+            data: Bytes,
+            _: String,
+        ) -> kvengine::dfs::Result<()> {
+            self.objects.lock().unwrap().insert(("origin", key), data);
+            Ok(())
+        }
+
+        async fn delete_object(&self, key: String, _: String) -> kvengine::dfs::Result<()> {
+            self.objects.lock().unwrap().remove(&("origin", key));
+            Ok(())
+        }
+
+        async fn raw_copy_object(
+            &self,
+            source: &str,
+            target: &str,
+            _: Option<&kvengine::dfs::Tagging>,
+            _: Option<&str>,
+        ) -> kvengine::dfs::Result<()> {
+            let source = source.strip_prefix("shared-container/").unwrap();
+            let mut objects = self.objects.lock().unwrap();
+            let data = objects
+                .get(&(self.source_account, source.to_owned()))
+                .cloned()
+                .ok_or_else(|| kvengine::dfs::Error::NoSuchKey(source.to_owned()))?;
+            objects.insert(("origin", target.to_owned()), data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_direct_restore_same_container_requires_same_account() {
+        for source_account in ["origin", "mirror"] {
+            let dfs = Arc::new(AccountDfs {
+                source_account,
+                objects: Mutex::new(HashMap::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            });
+            let data = Bytes::from_static(b"mirrored SST contents");
+            let key = dfs.file_key(123, FileType::Sst);
+            let mut packed = PackedBackup::new();
+            packed.set_cluster_id(42);
+            packed.set_content_bucket(dfs.get_storage_name());
+            let mut cs = ChangeSet::new();
+            cs.set_shard_id(1);
+            cs.mut_snapshot()
+                .mut_l0_creates()
+                .push(kvenginepb::L0Create {
+                    id: 123,
+                    ..Default::default()
+                });
+            packed.mut_shards().push(cs);
+            packed.mut_content_file_refs().push(FileRef {
+                file_id: 123,
+                file_type: FileType::Sst as u32,
+                file_abs_path: key.clone(),
+                ..Default::default()
+            });
+            // Both accounts have identical container names, object keys and
+            // manifests. Only the mirror still has its SST after origin GC.
+            for account in ["origin", "mirror"] {
+                let mut objects = dfs.objects.lock().unwrap();
+                objects.insert(
+                    (account, "backup.meta".into()),
+                    packed.write_to_bytes().unwrap().into(),
+                );
+                objects.insert((account, key.clone()), data.clone());
+            }
+            if source_account == "mirror" {
+                dfs.objects.lock().unwrap().remove(&("origin", key.clone()));
+            }
+            futures::executor::block_on(async {
+                let env = MigratePackEnv::load_exotic(dfs.clone(), "shared-container/backup.meta")
+                    .await
+                    .unwrap();
+                match env.prepare_restore(42) {
+                    PackedRestoreSource::Direct(_) => assert_eq!(source_account, "origin"),
+                    PackedRestoreSource::Unpack(env) => {
+                        assert_eq!(source_account, "mirror");
+                        dfs.get_object(key.clone(), key.clone(), Default::default())
+                            .await
+                            .expect_err("the origin SST must already have been collected");
+                        let pd = Arc::new(OfflinePd::new(42, HashMap::new()).await.unwrap());
+                        let mut run = UnpackRun::new(env, pd, Arc::new(NoopReporter));
+                        run.move_files().await.unwrap();
+                        let copied = dfs.file_key(run.id_remap[&123], FileType::Sst);
+                        assert_eq!(
+                            dfs.get_object(copied.clone(), copied, Default::default())
+                                .await
+                                .unwrap(),
+                            data
+                        );
+                    }
+                }
+            });
+        }
+    }
 
     #[test]
     fn test_direct_restore_requires_complete_cluster_file_references() {

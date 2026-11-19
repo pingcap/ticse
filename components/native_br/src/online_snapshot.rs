@@ -7,7 +7,7 @@ use std::{
     future::Future,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -42,12 +42,12 @@ use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
 use tikv::storage::mvcc::Key;
 use tikv_util::{box_err, box_try, codec::bytes::decode_bytes};
-use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
+use tokio::{runtime::Runtime, sync::watch, task::JoinHandle, time::Instant};
 use uuid::Uuid;
 
 use crate::{
     common::{RawRegion, TableFile, send_request_to_store},
-    error::{Error, Result},
+    error::{Error, HttpRequestError, Result},
     limiter::ThroughputLimiter,
     packing::{
         PackBackupStep, PackConfig, PackedBackupMeta, ReportPackBackupStepTrait,
@@ -63,6 +63,7 @@ use crate::{
 
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 const SAFE_POINT_TTL: Duration = Duration::from_secs(60);
+const SAFE_POINT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 // Bound preparation and metadata requests independently of payload capture.
 const ONLINE_SNAPSHOT_REQUEST_CONCURRENCY: usize = 32;
 const SOURCE_OPERATOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -96,6 +97,7 @@ struct KeyspaceSafePointLease {
     keyspace_id: u32,
     service_id: String,
     healthy: Arc<AtomicBool>,
+    valid_until: Arc<Mutex<Instant>>,
     stop_tx: watch::Sender<bool>,
     renew_task: JoinHandle<()>,
 }
@@ -107,6 +109,7 @@ impl KeyspaceSafePointLease {
         service_id: String,
         branch_ts: u64,
     ) -> Result<Self> {
+        let started_at = Instant::now();
         let current = pd_client
             .update_keyspace_service_safe_point(
                 keyspace_id,
@@ -123,36 +126,79 @@ impl KeyspaceSafePointLease {
             ));
         }
 
+        let initial_deadline = started_at + SAFE_POINT_TTL;
+        if Instant::now() >= initial_deadline {
+            return Err(box_err!(
+                "initial online snapshot GC safe point lease exceeded its TTL"
+            ));
+        }
         let healthy = Arc::new(AtomicBool::new(true));
+        // The request may have reached PD before its acknowledgement arrived.
+        // Anchor validity at request start, and never revive an expired lease.
+        let valid_until = Arc::new(Mutex::new(initial_deadline));
+        let renew_valid_until = valid_until.clone();
         let renew_healthy = healthy.clone();
         let renew_pd_client = pd_client.clone();
         let renew_service_id = service_id.clone();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let renew_task = tokio::spawn(async move {
+            let mut renew_at = started_at + LEASE_RENEW_INTERVAL;
             loop {
+                let expires_at = *renew_valid_until.lock().unwrap();
                 tokio::select! {
                     changed = stop_rx.changed() => {
                         if changed.is_err() || *stop_rx.borrow() {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(LEASE_RENEW_INTERVAL) => {
-                        if let Err(err) = renew_pd_client
-                            .update_keyspace_service_safe_point(
+                    _ = tokio::time::sleep_until(std::cmp::min(renew_at, expires_at)) => {
+                        let renewal_started_at = Instant::now();
+                        if renewal_started_at >= expires_at {
+                            renew_healthy.store(false, Ordering::Release);
+                            break;
+                        }
+                        let result = tokio::time::timeout_at(
+                            expires_at,
+                            renew_pd_client.update_keyspace_service_safe_point(
                                 keyspace_id,
                                 renew_service_id.clone(),
                                 branch_ts.into(),
                                 SAFE_POINT_TTL,
-                            )
-                            .await
+                            ),
+                        ).await;
+                        let mut valid_until = renew_valid_until.lock().unwrap();
+                        // Serialize with health checks so neither a late success
+                        // nor an unchecked lease gap can restore validity.
+                        if Instant::now() >= *valid_until
+                            || !renew_healthy.load(Ordering::Acquire)
                         {
                             renew_healthy.store(false, Ordering::Release);
-                            warn!(
-                                "failed to renew online snapshot GC safe point";
-                                "keyspace_id" => keyspace_id,
-                                "branch_ts" => branch_ts,
-                                "err" => ?err,
-                            );
+                            break;
+                        }
+                        match result {
+                            Ok(Ok(_)) => {
+                                *valid_until = renewal_started_at + SAFE_POINT_TTL;
+                                renew_at = renewal_started_at + LEASE_RENEW_INTERVAL;
+                            }
+                            Ok(Err(err)) => {
+                                warn!(
+                                    "failed to renew online snapshot GC safe point";
+                                    "keyspace_id" => keyspace_id,
+                                    "branch_ts" => branch_ts,
+                                    "err" => ?err,
+                                );
+                                if matches!(err, pd_client::Error::UnsafeServiceGcSafePoint { .. }) {
+                                    renew_healthy.store(false, Ordering::Release);
+                                    break;
+                                }
+                                // A failed RPC does not revoke the previously
+                                // acknowledged lease or extend its deadline.
+                                renew_at = Instant::now() + LEASE_RENEW_INTERVAL;
+                            }
+                            Err(_) => {
+                                renew_healthy.store(false, Ordering::Release);
+                                break;
+                            }
                         }
                     }
                 }
@@ -163,32 +209,61 @@ impl KeyspaceSafePointLease {
             keyspace_id,
             service_id,
             healthy,
+            valid_until,
             stop_tx,
             renew_task,
         })
     }
 
     fn check_healthy(&self) -> Result<()> {
+        let valid_until = self.valid_until.lock().unwrap();
+        if Instant::now() >= *valid_until {
+            self.healthy.store(false, Ordering::Release);
+        }
         if self.healthy.load(Ordering::Acquire) {
             Ok(())
         } else {
-            Err(box_err!("online snapshot GC safe point renewal failed"))
+            Err(box_err!(
+                "online snapshot GC safe point lease is no longer valid"
+            ))
         }
     }
 
     async fn close(self) {
-        let _ = self.stop_tx.send(true);
-        let _ = self.renew_task.await;
-        if let Err(err) = self
-            .pd_client
-            .remove_keyspace_service_safe_point(self.keyspace_id, self.service_id)
-            .await
-        {
-            warn!(
-                "failed to remove online snapshot GC safe point";
-                "keyspace_id" => self.keyspace_id,
-                "err" => ?err,
-            );
+        Self::close_all(vec![self]).await;
+    }
+
+    /// Stops all renewers before best-effort removal. One shared budget bounds
+    /// cleanup across the batch; unremoved safepoints expire through their TTL.
+    async fn close_all(mut leases: Vec<Self>) {
+        let deadline = tokio::time::Instant::now() + SAFE_POINT_CLEANUP_TIMEOUT;
+        for lease in &leases {
+            let _ = lease.stop_tx.send(true);
+            // A stop notification cannot interrupt the PD retry future currently
+            // awaited inside the renewal branch. Cancel it before joining.
+            lease.renew_task.abort();
+        }
+        for lease in &mut leases {
+            let _ = (&mut lease.renew_task).await;
+        }
+        let removals = stream::iter(leases)
+            .map(|lease| async move {
+                if let Err(err) = lease
+                    .pd_client
+                    .remove_keyspace_service_safe_point(lease.keyspace_id, lease.service_id)
+                    .await
+                {
+                    warn!(
+                        "failed to remove online snapshot GC safe point";
+                        "keyspace_id" => lease.keyspace_id,
+                        "err" => ?err,
+                    );
+                }
+            })
+            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
+            .for_each(|()| async {});
+        if tokio::time::timeout_at(deadline, removals).await.is_err() {
+            warn!("online snapshot GC safe point cleanup timed out; remaining leases will expire");
         }
     }
 }
@@ -200,14 +275,28 @@ async fn prepare_store(
     branch_ts: u64,
     timeout: Duration,
 ) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    // Store wait parameters are integral seconds in 1..=600. Keep the original
+    // client budget, including subsecond deadlines, independent of that range.
+    let wait_timeout_secs = timeout.as_secs().clamp(1, 600);
     let uri = box_try!(security_manager.build_uri(format!(
         "{}/kvengine/online-snapshot/prepare?branch_ts={}&wait_timeout_secs={}",
         store.get_status_address(),
         branch_ts,
-        timeout.as_secs(),
+        wait_timeout_secs,
     )));
     let request = Request::post(uri).body(Body::empty()).unwrap();
-    send_request_to_store(request, store, client, timeout).await?;
+    tokio::time::timeout_at(
+        deadline,
+        send_request_to_store(request, store, client, timeout),
+    )
+    .await
+    .map_err(|_| {
+        HttpRequestError::Timeout(
+            format!("prepare online snapshot on Store {}", store.get_id()),
+            timeout,
+        )
+    })??;
     Ok(())
 }
 
@@ -1451,9 +1540,7 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
         })();
         // Drain every acquired lease after capture and materialization finish,
         // including common setup failures that precede per-source results.
-        for lease in leases {
-            runtime.block_on(lease.close());
-        }
+        runtime.block_on(KeyspaceSafePointLease::close_all(leases));
         if let Err(err) = result {
             // Common setup errors occur before the per-source loop.
             for index in indices {
@@ -1659,6 +1746,405 @@ mod tests {
     use test_pd_client::TestPdClient;
 
     use super::*;
+
+    fn start_prepare_store_server(
+        phase_delay: Duration,
+    ) -> (Store, Arc<Mutex<Vec<u64>>>, JoinHandle<()>) {
+        use std::convert::Infallible;
+
+        use hyper::{
+            Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+
+        let waits = Arc::new(Mutex::new(Vec::new()));
+        let observed_waits = waits.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = make_service_fn(move |_| {
+            let waits = waits.clone();
+            async move {
+                Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+                    let waits = waits.clone();
+                    async move {
+                        assert_eq!(request.method(), http::Method::POST);
+                        assert_eq!(request.uri().path(), "/kvengine/online-snapshot/prepare");
+                        let params =
+                            url::form_urlencoded::parse(request.uri().query().unwrap().as_bytes())
+                                .collect::<std::collections::HashMap<_, _>>();
+                        assert_eq!(params.get("branch_ts").unwrap(), "100");
+                        let wait = params
+                            .get("wait_timeout_secs")
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap();
+                        assert!((1..=600).contains(&wait));
+                        waits.lock().unwrap().push(wait);
+                        tokio::time::sleep(phase_delay).await;
+                        // Send a chunk with the headers before delaying the rest
+                        // of the body, exercising the complete request budget.
+                        let chunks = stream::once(async {
+                            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"start"))
+                        })
+                        .chain(stream::once(async move {
+                            tokio::time::sleep(phase_delay).await;
+                            Ok(bytes::Bytes::from_static(b"done"))
+                        }));
+                        Ok::<_, Infallible>(Response::new(Body::wrap_stream(chunks)))
+                    }
+                }))
+            }
+        });
+        let server = tokio::spawn(async move {
+            Server::from_tcp(listener)
+                .unwrap()
+                .serve(service)
+                .await
+                .unwrap();
+        });
+        let mut store = Store::default();
+        store.set_id(1);
+        store.set_status_address(address.to_string());
+        (store, observed_waits, server)
+    }
+
+    #[tokio::test]
+    async fn test_prepare_store_clamps_server_wait_without_rejecting_client_timeouts() {
+        let (store, waits, server) = start_prepare_store_server(Duration::ZERO);
+        let security = SecurityManager::new(&Default::default()).unwrap();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        for timeout in [
+            Duration::from_secs(900),
+            Duration::from_secs(600),
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+            Duration::from_millis(500),
+        ] {
+            prepare_store(&security, &client, &store, 100, timeout)
+                .await
+                .unwrap();
+        }
+        assert_eq!(*waits.lock().unwrap(), [600, 600, 30, 1, 1]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prepare_store_preserves_subsecond_budget_across_headers_and_body() {
+        let security = SecurityManager::new(&Default::default()).unwrap();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        let timeout = Duration::from_millis(200);
+        let (store, waits, server) = start_prepare_store_server(Duration::from_millis(125));
+        let error = tokio::time::timeout(
+            Duration::from_millis(750),
+            prepare_store(&security, &client, &store, 100, timeout),
+        )
+        .await
+        .expect("the client budget must not be rounded up to one second")
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::HttpRequestError(HttpRequestError::Timeout(_, actual)) if actual == timeout)
+        );
+        assert_eq!(*waits.lock().unwrap(), [1]);
+        server.abort();
+    }
+
+    #[derive(Default)]
+    struct LeaseTestPd {
+        initial_delay: Duration,
+        renewal_results: Mutex<
+            std::collections::VecDeque<tokio::sync::oneshot::Receiver<pd_client::Result<u64>>>,
+        >,
+        acquired: std::sync::Mutex<HashSet<u32>>,
+        active_renewals: Arc<std::sync::atomic::AtomicUsize>,
+        renewal_started: tokio::sync::Notify,
+        active_removals: Arc<std::sync::atomic::AtomicUsize>,
+        peak_removals: std::sync::atomic::AtomicUsize,
+        removal_calls: std::sync::atomic::AtomicUsize,
+        removal_delay: Option<Duration>,
+    }
+
+    impl GetSecurityManager for LeaseTestPd {}
+
+    impl PdClient for LeaseTestPd {
+        fn update_keyspace_service_safe_point(
+            &self,
+            keyspace_id: u32,
+            _: String,
+            _: txn_types::TimeStamp,
+            ttl: Duration,
+        ) -> pd_client::PdFuture<u64> {
+            assert!(!ttl.is_zero());
+            if self.acquired.lock().unwrap().insert(keyspace_id) {
+                let delay = self.initial_delay;
+                return Box::pin(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    Ok(0)
+                });
+            }
+            let reply = self.renewal_results.lock().unwrap().pop_front();
+            let active = self.active_renewals.clone();
+            active.fetch_add(1, Ordering::SeqCst);
+            self.renewal_started.notify_one();
+            Box::pin(async move {
+                tikv_util::defer!({
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+                match reply {
+                    Some(reply) => reply.await.unwrap(),
+                    None => futures::future::pending().await,
+                }
+            })
+        }
+
+        fn remove_keyspace_service_safe_point(
+            &self,
+            keyspace_id: u32,
+            _: String,
+        ) -> pd_client::PdFuture<u64> {
+            // No removal may start while any source is still renewing.
+            assert_eq!(self.active_renewals.load(Ordering::SeqCst), 0);
+            self.removal_calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active_removals.clone();
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_removals.fetch_max(current, Ordering::SeqCst);
+            let delay = self.removal_delay;
+            Box::pin(async move {
+                tikv_util::defer!({
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+                match delay {
+                    Some(delay) => {
+                        tokio::time::sleep(delay).await;
+                        if keyspace_id == 1 {
+                            return Err(pd_client::Error::Other(box_err!("removal failed")));
+                        }
+                        Ok(0)
+                    }
+                    None => futures::future::pending().await,
+                }
+            })
+        }
+    }
+
+    async fn acquire_gc_lease_with_reply(
+        initial_delay: Duration,
+    ) -> (
+        KeyspaceSafePointLease,
+        Arc<LeaseTestPd>,
+        tokio::sync::oneshot::Sender<pd_client::Result<u64>>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let pd = Arc::new(LeaseTestPd {
+            initial_delay,
+            renewal_results: Mutex::new([rx].into()),
+            removal_delay: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let lease = KeyspaceSafePointLease::acquire(pd.clone(), 1, "validity-test".into(), 100)
+            .await
+            .unwrap();
+        (lease, pd, tx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_retries_renewal_failure_before_expiry() {
+        let (lease, pd, reply) = acquire_gc_lease_with_reply(Duration::ZERO).await;
+        let initial_deadline = *lease.valid_until.lock().unwrap();
+        let (retry_reply, rx) = tokio::sync::oneshot::channel();
+        pd.renewal_results.lock().unwrap().push_back(rx);
+        pd.renewal_started.notified().await;
+        reply
+            .send(Err(pd_client::Error::Other(box_err!("PD unavailable"))))
+            .unwrap();
+        tokio::task::yield_now().await;
+        lease.check_healthy().unwrap();
+        assert_eq!(*lease.valid_until.lock().unwrap(), initial_deadline);
+
+        pd.renewal_started.notified().await;
+        let retry_started_at = Instant::now();
+        retry_reply.send(Ok(0)).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            *lease.valid_until.lock().unwrap(),
+            retry_started_at + SAFE_POINT_TTL
+        );
+        tokio::time::sleep_until(initial_deadline).await;
+        lease.check_healthy().unwrap();
+        lease.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_failed_renewal_does_not_extend_validity() {
+        let (lease, pd, reply) = acquire_gc_lease_with_reply(Duration::ZERO).await;
+        let initial_deadline = *lease.valid_until.lock().unwrap();
+        pd.renewal_started.notified().await;
+        reply
+            .send(Err(pd_client::Error::Other(box_err!("PD unavailable"))))
+            .unwrap();
+        tokio::task::yield_now().await;
+        lease.check_healthy().unwrap();
+        pd.renewal_started.notified().await;
+        tokio::time::sleep_until(initial_deadline).await;
+        assert_eq!(*lease.valid_until.lock().unwrap(), initial_deadline);
+        assert!(lease.check_healthy().is_err());
+        lease.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_rejects_unsafe_safepoint_without_retry() {
+        let (lease, pd, reply) = acquire_gc_lease_with_reply(Duration::ZERO).await;
+        pd.renewal_started.notified().await;
+        reply
+            .send(Err(pd_client::Error::UnsafeServiceGcSafePoint {
+                requested: 100.into(),
+                current_minimal: 101.into(),
+            }))
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(Instant::now() < *lease.valid_until.lock().unwrap());
+        assert!(lease.check_healthy().is_err());
+        assert!(lease.renew_task.is_finished());
+        lease.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_rejects_initial_acknowledgement_at_expiry() {
+        let pd = Arc::new(LeaseTestPd {
+            initial_delay: SAFE_POINT_TTL,
+            ..Default::default()
+        });
+        let error = KeyspaceSafePointLease::acquire(pd, 1, "validity-test".into(), 100)
+            .await
+            .err()
+            .expect("initial acquisition must fail at its conservative deadline");
+        assert!(error.to_string().contains("exceeded its TTL"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_expires_with_pending_renewal() {
+        let (lease, pd, _reply) = acquire_gc_lease_with_reply(Duration::ZERO).await;
+        pd.renewal_started.notified().await;
+        assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(55)).await;
+        assert!(lease.check_healthy().is_err());
+        lease.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_health_check_detects_expiry_without_renewer() {
+        let (lease, _, _reply) = acquire_gc_lease_with_reply(Duration::ZERO).await;
+        // Simulate a renewer that cannot run; health checks must enforce TTL
+        // independently of the background task's progress.
+        lease.renew_task.abort();
+        tokio::time::advance(SAFE_POINT_TTL).await;
+        assert!(lease.healthy.load(Ordering::Acquire));
+        assert!(lease.check_healthy().is_err());
+        assert!(!lease.healthy.load(Ordering::Acquire));
+        lease.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_late_success_cannot_hide_expiry() {
+        let (lease, pd, reply) = acquire_gc_lease_with_reply(Duration::ZERO).await;
+        let initial_deadline = *lease.valid_until.lock().unwrap();
+        pd.renewal_started.notified().await;
+        reply.send(Ok(0)).unwrap();
+        // Make both the reply and timeout ready before polling the renewer.
+        // No health check has observed expiry before the late success arrives.
+        tokio::time::advance(Duration::from_secs(55)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 0);
+        assert_eq!(*lease.valid_until.lock().unwrap(), initial_deadline);
+        assert!(lease.check_healthy().is_err());
+        tokio::time::advance(SAFE_POINT_TTL).await;
+        assert!(lease.check_healthy().is_err());
+        lease.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_renewal_deadline_uses_request_start() {
+        let started_at = Instant::now();
+        let (lease, pd, reply) = acquire_gc_lease_with_reply(Duration::from_secs(10)).await;
+        assert_eq!(
+            *lease.valid_until.lock().unwrap(),
+            started_at + SAFE_POINT_TTL
+        );
+        pd.renewal_started.notified().await;
+        let renewal_started_at = Instant::now();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        reply.send(Ok(0)).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            *lease.valid_until.lock().unwrap(),
+            renewal_started_at + SAFE_POINT_TTL
+        );
+        tokio::time::sleep_until(started_at + SAFE_POINT_TTL).await;
+        lease.check_healthy().unwrap();
+        tokio::time::sleep_until(renewal_started_at + SAFE_POINT_TTL).await;
+        assert!(lease.check_healthy().is_err());
+        lease.close().await;
+    }
+
+    async fn acquire_stalled_gc_leases(pd: Arc<LeaseTestPd>) -> Vec<KeyspaceSafePointLease> {
+        let count = ONLINE_SNAPSHOT_REQUEST_CONCURRENCY * 2 + 1;
+        let mut leases = Vec::new();
+        for id in 1..=count {
+            leases.push(
+                KeyspaceSafePointLease::acquire(pd.clone(), id as u32, "cleanup-test".into(), 100)
+                    .await
+                    .unwrap(),
+            );
+        }
+        tokio::time::timeout(LEASE_RENEW_INTERVAL + Duration::from_secs(1), async {
+            while pd.active_renewals.load(Ordering::SeqCst) < count {
+                pd.renewal_started.notified().await;
+            }
+        })
+        .await
+        .expect("every lease must have a pending renewal before cleanup");
+        leases
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_cleanup_stops_all_renewers_and_bounds_removal_concurrency() {
+        let pd = Arc::new(LeaseTestPd {
+            removal_delay: Some(Duration::from_secs(1)),
+            ..Default::default()
+        });
+        let leases = acquire_stalled_gc_leases(pd.clone()).await;
+        let count = leases.len();
+        let started = tokio::time::Instant::now();
+        KeyspaceSafePointLease::close_all(leases).await;
+        assert!(started.elapsed() < SAFE_POINT_CLEANUP_TIMEOUT);
+        // One failed removal must not prevent the remaining sources' cleanup.
+        assert_eq!(pd.removal_calls.load(Ordering::SeqCst), count);
+        assert_eq!(
+            pd.peak_removals.load(Ordering::SeqCst),
+            ONLINE_SNAPSHOT_REQUEST_CONCURRENCY
+        );
+        assert_eq!(pd.active_removals.load(Ordering::SeqCst), 0);
+        assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_lease_cleanup_stops_at_shared_deadline_with_stalled_removals() {
+        let pd = Arc::new(LeaseTestPd::default());
+        let leases = acquire_stalled_gc_leases(pd.clone()).await;
+        let started = tokio::time::Instant::now();
+        KeyspaceSafePointLease::close_all(leases).await;
+        assert_eq!(started.elapsed(), SAFE_POINT_CLEANUP_TIMEOUT);
+        assert_eq!(
+            pd.removal_calls.load(Ordering::SeqCst),
+            ONLINE_SNAPSHOT_REQUEST_CONCURRENCY
+        );
+        assert_eq!(pd.active_removals.load(Ordering::SeqCst), 0);
+        assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(SAFE_POINT_TTL).await;
+        assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn test_online_pack_preparation_uses_request_limit_independent_of_capture_limit() {
