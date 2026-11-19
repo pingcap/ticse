@@ -448,10 +448,11 @@ Why:
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
 - `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
   scheduler while entering the DFS runtime for each poll. Otherwise preparation
-  runs on DFS tasks. A caller using this mode must drain started preparation
-  before releasing request memory and admission: txn-file loads and IA-meta
-  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
-  caller-owned async IO and does not require that cancellation shield.
+  runs on DFS tasks owned by the snapshot future; dropping that future aborts
+  unfinished async preparation. A caller using `prepare_on_caller` must drain
+  started preparation before releasing request memory and admission: txn-file
+  loads and IA-meta reads/writes use non-abortable `spawn_blocking` work. Segment
+  prefetch is caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 
@@ -1187,6 +1188,13 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
+  Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
+  directly. Other sessions project temporary bounds and TIMESTAMP literals to
+  session time, preserving DATETIME literals. An optional owned
+  `TimestampProjector` binds both conversions to the caller's row evaluator;
+  without it named zones retain packs. Failed proofs retain packs, including
+  under boolean NOT, and never fall back to a different projection provider.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
   back to the normal handle/version path.
@@ -1203,6 +1211,10 @@ Why:
   placeholders. They must never be passed into MVCC filtering or returned for
   projected handle/version columns. Callers that use internal block handles for
   scan progress must disable pack clean read.
+- Synchronous Columnar FFI waits use `columnar_cancel` to interrupt async reads.
+  Tokens are Rust-owned and cloned into concurrent workers; scopes stay on their
+  entering thread. After cancellation drops a read future, discard the reader:
+  its cursor or pending materialization batch may be partially updated.
 
 Why:
 
@@ -1474,6 +1486,15 @@ Invariants:
 - TxnFile is identified by (shard_id, shard_ver, start_ts).
 - Contains a list of TxnChunks, each with an index over key ranges.
 - TxnCtx records the key bounds and metadata used for reads.
+- `TxnChunkBuilder::add_entry` checks entry lengths and block/key addresses;
+  finalization checks actual encoded section lengths and cumulative footer
+  offsets before appending output. An accepted entry does not guarantee that
+  the completed chunk fits. Discard the builder on error; no file is published.
+- Memory admission belongs to the upload caller, not the encoder, and is
+  independent of format limits. See the cloud worker's
+  [Transaction Chunk Builder](../cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder)
+  section for the authoritative upload memory-accounting lifecycle and its
+  heuristic limits.
 
 ### 21.3 TxnChunkManager
 
@@ -1769,6 +1790,18 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- Each S3 runtime sizes its worker pool at construction as
+  `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
+  cgroup limits, and `TIKV_CPU_CORES_QUOTA` constrain the calculation.
+- An empty S3 endpoint selects `https://s3.<region>.amazonaws.com`; explicit
+  HTTP and schemeless custom endpoints retain their existing HTTP behavior.
+  AWS buckets containing dots use path-style HTTPS requests because the S3
+  wildcard certificate cannot cover their virtual-hosted names.
+  HTTPS uses rustls with system roots, independently of gRPC's
+  `security.ca-path`. `SSL_CERT_FILE` and `SSL_CERT_DIR` override its trust store.
+  Rusoto uses Hyper 1 with the standard `hyper-rustls` connector in HTTP/1.1
+  mode; the client retains its explicit connect timeout, keepalive, pool idle
+  timeout, and 256 KiB read buffer.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.
@@ -1837,7 +1870,9 @@ Why:
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
-- Meta file cache reduces repeated reads of table metadata.
+- Remote snapshot metadata caches share immutable `IaFileInner` by file ID.
+  Each snapshot binds its remote-read policy when constructing the `IaFile`
+  handle from the cached metadata.
 
 Why:
 

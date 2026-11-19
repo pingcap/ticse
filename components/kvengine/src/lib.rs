@@ -25,6 +25,7 @@ pub use config::{
     Config as KvEngineConfig, MEM_TABLE_MAX_SIZE as KV_ENGINE_MEM_TABLE_MAX_SIZE,
     PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
 };
+pub mod columnar_cancel;
 pub mod context;
 pub mod dfs;
 pub mod engine;

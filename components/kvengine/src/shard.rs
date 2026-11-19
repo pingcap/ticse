@@ -37,7 +37,9 @@ use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs::FileType,
     ia::{
-        ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
+        ia_auto_file::TransitResult,
+        ia_file::{IaFile, IaFileInner},
+        types::FileSegmentIdent,
     },
     limiter::RegionLimiter,
     metrics::{
@@ -599,8 +601,11 @@ impl Shard {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
             for (id, fm) in &ids {
-                let file = if fm.can_use_ia() && charge_ia_remote_read {
-                    ctx.meta_file_cache.get(id)
+                let file = if fm.can_use_ia() {
+                    ctx.meta_file_cache.get(id).map(|inner| {
+                        Arc::new(IaFile::from_inner(inner, charge_ia_remote_read))
+                            as Arc<dyn table::file::File>
+                    })
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
@@ -641,7 +646,7 @@ impl Shard {
             ids.retain(|id, _| !added_files.contains(id));
         }
         let mut tasks = FuturesUnordered::new();
-        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut spawned_tasks = tokio::task::JoinSet::new();
         let mut task_count = 0;
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
@@ -696,15 +701,9 @@ impl Shard {
                     .await
                 });
             } else {
-                // Preserve eager spawning and channel completion for worker
-                // fairness OFF, gRPC delegates and tooling.
-                let tx = result_tx.clone();
-                let tag = tag.to_string();
-                runtime.spawn(async move {
-                    if let Err(err) = tx.send(task.await) {
-                        error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
-                    }
-                });
+                // Keep eager preparation on the DFS runtime, but abort unfinished
+                // tasks when the snapshot future is dropped.
+                spawned_tasks.spawn_on(task, runtime.handle());
             }
             task_count += 1;
         }
@@ -715,7 +714,7 @@ impl Shard {
                 tikv_util::cooperative_checkpoint().await;
                 result
             } else {
-                result_rx.recv().await.unwrap()
+                spawned_tasks.join_next().await.unwrap().unwrap()
             };
             match result {
                 Ok((id, fm, file)) => {
@@ -824,7 +823,7 @@ impl Shard {
         fs: &dyn dfs::Dfs,
         opts: &dfs::Options,
         ia_ctx: &IaCtx,
-        meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
+        meta_file_cache: Arc<Cache<u64, Arc<IaFileInner>, MetaFileCacheWeighter>>,
         strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
         strict_file_memory_quota_wait_timeout: std::time::Duration,
         charge_ia_remote_read: bool,
@@ -858,50 +857,31 @@ impl Shard {
             }
             IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
-                    if charge_ia_remote_read {
-                        let file = meta_file_cache
-                            .get_or_insert_async(&id, async move {
-                                let data_dir = get_local_dir(data_dirs, id);
-                                let data = IaFile::prepare_table_meta(
-                                    id,
-                                    fm.file_type,
-                                    fm.table_meta_off as u64,
-                                    data_dir.as_path(),
-                                    opts,
-                                    ia_mgr,
-                                    Some(fs),
-                                )
-                                .await?;
-                                Self::prepare_ia_file_with_meta_data(
-                                    id,
-                                    fm,
-                                    data,
-                                    ia_mgr,
-                                    charge_ia_remote_read,
-                                )
-                            })
+                    let inner = meta_file_cache
+                        .get_or_insert_async(&id, async move {
+                            let data_dir = get_local_dir(data_dirs, id);
+                            let data = IaFile::prepare_table_meta(
+                                id,
+                                fm.file_type,
+                                fm.table_meta_off as u64,
+                                data_dir.as_path(),
+                                opts,
+                                ia_mgr,
+                                Some(fs),
+                            )
                             .await?;
-                        Ok(file)
-                    } else {
-                        let data_dir = get_local_dir(data_dirs, id);
-                        let data = IaFile::prepare_table_meta(
-                            id,
-                            fm.file_type,
-                            fm.table_meta_off as u64,
-                            data_dir.as_path(),
-                            opts,
-                            ia_mgr,
-                            Some(fs),
-                        )
+                            let table_meta = Arc::new(InMemFile::new(id, data));
+                            let file = IaFile::open(
+                                id,
+                                fm,
+                                table_meta,
+                                ia_mgr.clone(),
+                                charge_ia_remote_read,
+                            )?;
+                            Ok::<_, Error>(file.inner().clone())
+                        })
                         .await?;
-                        Self::prepare_ia_file_with_meta_data(
-                            id,
-                            fm,
-                            data,
-                            ia_mgr,
-                            charge_ia_remote_read,
-                        )
-                    }
+                    Ok(Arc::new(IaFile::from_inner(inner, charge_ia_remote_read)))
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
@@ -922,25 +902,6 @@ impl Shard {
                 }
             }
         }
-    }
-
-    fn prepare_ia_file_with_meta_data(
-        id: u64,
-        fm: &FileMeta,
-        data: Bytes,
-        ia_mgr: &IaManager,
-        charge_ia_remote_read: bool,
-    ) -> Result<Arc<dyn table::file::File>> {
-        debug_assert!(fm.can_use_ia(), "{}: {:?}", id, fm);
-        let table_meta_file = Arc::new(InMemFile::new(id, data));
-        let file = IaFile::open(
-            id,
-            fm,
-            table_meta_file,
-            ia_mgr.clone(),
-            charge_ia_remote_read,
-        )?;
-        Ok(Arc::new(file))
     }
 
     pub fn get_cf_total_size(&self, cf: usize) -> u64 {
@@ -5508,6 +5469,212 @@ mod tests {
         memtable::CfTable,
         sstable::{BlockCache, SsTable, test_util::new_table_builder_for_test},
     };
+
+    #[rstest::rstest]
+    #[case::standard_first_on_dfs(false, false, false)]
+    #[case::ia_first_on_dfs(true, false, false)]
+    #[case::standard_first_on_caller(false, true, false)]
+    #[case::ia_first_on_caller(true, true, false)]
+    #[case::concurrent_standard_first(false, true, true)]
+    #[case::concurrent_ia_first(true, true, true)]
+    fn test_remote_snapshots_share_ia_metadata_and_keep_independent_read_policies(
+        #[case] first_ia: bool,
+        #[case] prepare_on_caller: bool,
+        #[case] concurrent_miss: bool,
+        #[values(FileType::Sst, FileType::Columnar)] file_type: FileType,
+    ) {
+        use tikv_util::config::ReadableSize;
+
+        use crate::{
+            context::new_meta_file_cache,
+            dfs::{Dfs, InMemFs},
+            ia::{
+                ia_file::table_meta_file_local_path,
+                manager::IaManager,
+                util::{IaCapacity, IaManagerOptionsBuilder},
+            },
+            table::{
+                columnar::{
+                    ColumnarFile,
+                    tests::{build_table, new_schema},
+                },
+                file::File,
+            },
+            txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let meta_dir = tempfile::tempdir().unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(ReadableSize::mb(8).0.into()))
+            .segment_size(4096)
+            .build()
+            .unwrap();
+        let ia_mgr =
+            IaManager::new(options, fs.clone(), None, runtime.handle().clone().into()).unwrap();
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            fs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let ctx = SnapCtx {
+            dfs: fs.clone(),
+            master_key: MasterKey::new(&[1; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            // Exercise metadata reuse independently of cached columnar handles.
+            columnar_file_cache: None,
+            fts_cache: table::fts::FtsCache::disabled(),
+            fts_delta_cache: table::fts::FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::Enabled(ia_mgr.clone(), Arc::new(vec![meta_dir.path().into()])),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            prepare_on_caller,
+            meta_file_cache: new_meta_file_cache(ReadableSize::mb(1).0),
+            columnar_meta_cache: table::columnar::ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: Duration::from_secs(2),
+        };
+
+        // Both storage classes reference the same immutable data file.
+        let file_id = 42;
+        let mut file_snapshot = pb::Snapshot::default();
+        let data = if file_type == FileType::Columnar {
+            let schema = new_schema(1, false);
+            let (file, _) = build_table(file_id, &schema, 0, 1024, 10);
+            let columnar =
+                ColumnarFile::open(file.clone(), None, ctx.columnar_meta_cache.clone()).unwrap();
+            file_snapshot
+                .mut_columnar_creates()
+                .push(columnar.to_columnar_create(1));
+            file.read_all().unwrap()
+        } else {
+            let mut builder = new_table_builder_for_test(file_id);
+            let value = Value::new_with_meta_version(0, 10, 0, &[b'x'; 256]);
+            for i in 0..256 {
+                let key = format!("key{:04}", i);
+                builder
+                    .add(InnerKey::from_inner_buf(key.as_bytes()), &value, None)
+                    .unwrap();
+            }
+            let mut data = Vec::new();
+            builder.finish(0, &mut data).unwrap();
+            let data = Bytes::from(data);
+            let sst = SsTable::new(
+                Arc::new(InMemFile::new(file_id, data.clone())),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            file_snapshot
+                .mut_table_creates()
+                .push(sst.to_table_create(WRITE_CF, 1));
+            data
+        };
+        runtime
+            .block_on(fs.create(
+                file_id,
+                data.clone(),
+                dfs::Options::default().with_type(file_type),
+            ))
+            .unwrap();
+        let meta_path = table_meta_file_local_path(file_id, file_type, meta_dir.path());
+        let build_shard = |shard_id, charge| {
+            let mut change_set = pb::ChangeSet::default();
+            change_set.set_shard_id(shard_id);
+            change_set.set_shard_ver(1);
+            change_set.set_snapshot(file_snapshot.clone());
+            let snapshot = change_set.mut_snapshot();
+            snapshot.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+            if charge {
+                let spec: StorageClassSpec = schema::schema::StorageClass::Ia.into();
+                set_shard_property(STORAGE_CLASS_KEY, snapshot.mut_properties(), spec.marshal());
+            }
+            Shard::from_change_set("test-read-charge", &ctx, change_set, vec![], true)
+        };
+        let prepared = if concurrent_miss {
+            runtime.block_on(async {
+                // Reserve the empty slot so both caller-polled snapshots miss
+                // and enter the cache's wait path before metadata can be loaded.
+                let Err(guard) = ctx.meta_file_cache.get_value_or_guard_async(&file_id).await
+                else {
+                    panic!("metadata cache must start empty");
+                };
+                let mut first = std::pin::pin!(build_shard(1, first_ia));
+                let mut second = std::pin::pin!(build_shard(2, !first_ia));
+                assert!(futures::poll!(first.as_mut()).is_pending());
+                assert!(futures::poll!(second.as_mut()).is_pending());
+                assert!(ctx.meta_file_cache.get(&file_id).is_none());
+                assert!(!meta_path.exists());
+
+                drop(guard);
+                let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::try_join!(first, second)
+                })
+                .await
+                .expect("concurrent metadata preparation must complete")
+                .unwrap();
+                Some([first, second])
+            })
+        } else {
+            None
+        };
+        let mut prepared = prepared.into_iter().flatten();
+        let mut first_file = None;
+        for (i, charge) in [first_ia, !first_ia, first_ia].iter().copied().enumerate() {
+            let shard = prepared
+                .next()
+                .unwrap_or_else(|| runtime.block_on(build_shard(i as u64 + 1, charge)).unwrap());
+            let snap = shard.try_new_snap_access().unwrap();
+            assert_eq!(snap.from_ia_region(), charge);
+            let file = if file_type == FileType::Columnar {
+                let columnar = &shard.get_data().col_levels.levels[1].files[0];
+                columnar.get_file().as_any().downcast::<IaFile>().unwrap()
+            } else {
+                shard.get_data().get_cf(WRITE_CF).levels[0].tables[0]
+                    .try_get_ia_file()
+                    .unwrap()
+            };
+            if let Some(first) = &first_file {
+                assert!(Arc::ptr_eq(first, file.inner()));
+            } else {
+                first_file = Some(file.inner().clone());
+                std::fs::remove_file(&meta_path).unwrap();
+            }
+
+            // Use cold segments so the read reaches the limiter. Cover both
+            // ordinary reads and mmap, which enter IaManager separately.
+            assert!(file.segment_offsets.len() > i + 1);
+            let offset = file.segment_offsets[i];
+            let ident = file.get_segment_ident(offset).unwrap();
+            assert!(!ia_mgr.is_segment_cached(ident));
+            let before = ia_mgr.remote_read_total_bytes_consumed();
+            let read = runtime
+                .block_on(async {
+                    match i {
+                        0 => file.read_async(offset, 1).await,
+                        1 => file.mmap_range(offset, 1).await.map(|(bytes, _)| bytes),
+                        _ => file.read(offset, 1),
+                    }
+                })
+                .unwrap();
+            assert_eq!(read.as_ref(), &data[offset as usize..offset as usize + 1]);
+            let expected = if charge { ident.size() as usize } else { 0 };
+            assert_eq!(ia_mgr.remote_read_total_bytes_consumed() - before, expected);
+        }
+        assert!(!meta_path.exists());
+    }
 
     fn blob_layout_key(i: usize) -> Vec<u8> {
         format!("key{:04}", i).into_bytes()

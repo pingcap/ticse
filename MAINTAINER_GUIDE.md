@@ -301,7 +301,7 @@ Many bugs come from moving work earlier or later in the lifecycle.
 ### 5.1 cloud_server lifecycle
 
 High-level sequence (simplified):
-1) Parse config and create server context.
+1) Parse config and retain its CLI overrides and early-consumer settings with the server context.
 2) Initialize engines (kvengine and rfengine) and supporting IO.
 3) Build rfstore, routers, and worker systems.
 4) Register gRPC services and create the gRPC server.
@@ -475,7 +475,9 @@ Why this matters:
 - The read pool improves tail latency under load.
 
 Transactional point gets normally execute API checks, snapshot acquisition, and
-synchronous value reads in the gRPC request future. Setting
+synchronous value reads in the gRPC request future when the snapshot is ready
+on its first poll. If snapshot acquisition waits, value reading and storage
+statistics continue on the unified read pool. Setting
 `storage.enable-get-in-read-pool` to true online moves the entire storage-side
 task to the unified read pool. Each request loads the setting once before
 choosing its executor. Keyspace fairness takes precedence: when the keyspace
@@ -871,6 +873,15 @@ Design rationale:
 
 - Handles transaction chunk file creation for file-based transactions.
 - Integrates with DFS and local caching.
+- Dedicated txn admission precedes metadata and body polling. Uploads receive the
+  whole body, validate CRC32, then build under shared admission for receive
+  capacity plus a configurable builder/output allowance. Receive storage drops
+  before finalization and its capacity charge is released; the builder/output
+  allowance stays held. These estimates are not a peak heap bound. After the
+  builder drops, only output capacity remains charged through DFS completion,
+  including after an HTTP disconnect; admission also remains held.
+  See the
+  [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
 Design rationale:
 - Large transaction artifacts should not block CSE node resources.

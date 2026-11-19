@@ -9,6 +9,8 @@ mod multipart_upload;
 mod remote_cached;
 mod s3;
 mod s3_overlay;
+#[cfg(test)]
+mod s3_tls;
 
 use std::{
     any::Any,

@@ -521,6 +521,12 @@
 ## Startup-only; set to true only for Premium deployments.
 # report-store-size-with-keyspace-name = false
 
+## Keep the config of every keyspace in sync through PD's `WatchKeyspaces`.
+## The cost grows with the number of keyspaces in the cluster. When false,
+## components that read keyspace config use their defaults. TiKV panics if PD
+## does not support `WatchKeyspaces`. Startup-only.
+# watch-keyspace-config = false
+
 [kvengine]
 ## Startup cache replay workers; restart required. 0 selects one per eight
 ## available CPU cores (rounded up), with a minimum of 1 and maximum of 4.
@@ -586,6 +592,17 @@
 ## Values above 16MiB, up to 128MiB, require
 ## `kvengine.enable-crossbeam-memtable = true`.
 # raft-entry-max-size = "16MB"
+
+## Target batch size for Raft worker aggregation and physical Raft IO batches.
+## A single indivisible persistence unit can exceed this target. The default
+## keeps the historical 1MiB value; the validated keyspace-fairness
+## configuration sets it explicitly to "512KB".
+# raft-worker-max-batch-size = "1MB"
+
+## Schedule independently persistable Raft IO work fairly across keyspaces.
+## This is a startup-only experimental switch. Unknown or cross-peer lifecycle
+## work remains an ordering barrier.
+# io-worker-keyspace-fairness = false
 
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"

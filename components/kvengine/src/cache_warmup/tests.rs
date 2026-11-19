@@ -533,24 +533,20 @@ fn test_corrupt_warmup_data_and_index_leave_local_file_intact() {
 #[test]
 fn test_warmup_pins_local_backing_across_auto_ia_transition() {
     use crate::{
-        dfs::FileType,
         ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, util::IaManagerOptionsBuilder},
+        table::file::InMemFile,
     };
     let dir = TempDir::new().unwrap();
     let path = table_file(&dir, NO_COMPRESSION, None);
     let (engine, table) = open_engine(&path, EncryptionState::Disabled);
     let local = table.file().clone();
     let manager = engine.new_ia_manager(IaManagerOptionsBuilder::default().build().unwrap());
-    let ia = IaFile {
-        id: 700,
-        size: local.size(),
-        ftype: FileType::Sst,
-        table_meta_off: 0,
-        segment_offsets: vec![0, local.size()],
-        table_meta_file: local.clone(),
-        mgr: manager,
-        from_ia_region: false,
-    };
+    let offset = u64::from(table.footer().meta_offset());
+    let meta = local
+        .read(offset, (local.size() - offset) as usize)
+        .unwrap();
+    let meta = Arc::new(InMemFile::new(table.id(), meta));
+    let ia = IaFile::open_for_sst(table.id(), meta, manager, None, false).unwrap();
     let auto = Arc::new(IaAutoFile::new(
         ia,
         Some(local.clone()),

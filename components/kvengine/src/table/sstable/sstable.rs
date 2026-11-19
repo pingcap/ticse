@@ -1362,6 +1362,22 @@ impl CacheItem {
     }
 }
 
+/// Returns a block that shares its buffer with no other holder, so caching it
+/// cannot pin a larger buffer.
+///
+/// An uncompressed, unencrypted block read from an `InMemFile` is a slice of
+/// the whole-file buffer. Caching that slice would keep the whole file alive
+/// while the cache charges only the block length. A standalone allocation (e.g.
+/// a `LocalFile` pread or a decompressed block) is already unique and is kept
+/// as-is. A shared slice is never unique, so the pinning case always copies.
+fn detach_from_shared_buffer(block: Bytes) -> Bytes {
+    if block.is_unique() {
+        block
+    } else {
+        Bytes::copy_from_slice(block.chunk())
+    }
+}
+
 type QuickBlockCacheInner = quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>;
 
 /// Opaque handle for the quick-cache backed block cache.
@@ -1578,7 +1594,9 @@ impl BlockCache {
         match self {
             Self::Quick(cache) => cache
                 .0
-                .get_or_insert_with(&key, || load().map(cache_item))
+                .get_or_insert_with(&key, || {
+                    load().map(detach_from_shared_buffer).map(cache_item)
+                })
                 .map(|item| item.into_block().expect("expected data block in cache")),
             Self::None => load(),
         }
@@ -1623,7 +1641,9 @@ impl BlockCache {
         match self {
             Self::Quick(cache) => cache
                 .0
-                .get_or_insert_async(&key, async { load.await.map(cache_item) })
+                .get_or_insert_async(&key, async {
+                    load.await.map(detach_from_shared_buffer).map(cache_item)
+                })
                 .await
                 .map(|item| item.into_block().expect("expected data block in cache")),
             Self::None => load.await,
@@ -2668,6 +2688,33 @@ mod tests {
         let mut items = Vec::new();
         cache.visit_warmup_items(|file, position, key, len| items.push((file, position, key, len)));
         assert_eq!(items, [(table.id(), Some(0), key, bytes.len())]);
+    }
+
+    #[maybe_async::test]
+    async fn test_cached_block_does_not_retain_in_mem_file() {
+        // Large enough that one shard admits a whole data block.
+        let cache = BlockCache::new(BlockCacheType::Quick, 256 * 1024 * 1024, 4096);
+        let sst_file = build_test_table_file(&generate_key_values("key", 200)).await;
+        // A handle on the whole-file buffer, used to observe who else shares it.
+        let file_data = sst_file
+            .read_table_meta(0, sst_file.size() as usize)
+            .unwrap();
+        let table = SsTable::new(sst_file, cache.clone(), EncryptionState::Disabled).unwrap();
+
+        // Load one data block through the block cache.
+        let idx = table.load_index(true);
+        let addr = idx.get_block_addr(0);
+        let block = table
+            .load_block(&idx, 0, &mut vec![], &mut vec![], true)
+            .await
+            .unwrap();
+        let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+        assert_eq!(cache.get(&cache_key).unwrap(), block);
+
+        // Release every reader of the table. Only the cache still holds the block.
+        drop((table, idx, block));
+        assert!(cache.get(&cache_key).is_some());
+        assert!(file_data.is_unique());
     }
 
     #[maybe_async::test]
