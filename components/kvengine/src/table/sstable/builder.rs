@@ -10,10 +10,10 @@ use farmhash;
 use txn_types::decode_lock_max_ts;
 use xorf::BinaryFuse8;
 
-use super::super::table::Value;
+use super::{super::table::Value, blockv1_builder::BlockV1Builder};
 use crate::table::{
-    BIT_HAS_OLD_VERSION, ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result,
-    SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
+    ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, SnapVersion,
+    ZSTD_COMPRESSION,
     blobtable::BlobRef,
     compression::{lz4_compress_append, zstd_compress_append},
 };
@@ -111,7 +111,7 @@ impl EntrySlice {
         self.end_offs.push(self.buf.len() as u32);
     }
 
-    fn append_value(&mut self, val: Value, blob_ref: Option<BlobRef>) {
+    pub(super) fn append_value(&mut self, val: Value, blob_ref: Option<BlobRef>) {
         let old_len = self.buf.len();
         let new_len = if blob_ref.is_some() {
             old_len + val.encoded_size_with_blob_ref()
@@ -344,7 +344,7 @@ impl Builder {
             }
             Some(Ordering::Greater) => {
                 return Err(Error::OutOfOrder(
-                    self.block_builder.block.tmp_keys.get_last().to_vec(),
+                    self.block_builder.last_key().to_vec(),
                     key.to_vec(),
                 ));
             }
@@ -438,13 +438,13 @@ impl Builder {
     }
 
     pub fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> Result<BuildResult> {
-        if self.block_builder.block.kv_size > 0 {
-            let last_key = self.block_builder.block.tmp_keys.get_last();
+        if !self.block_builder.is_empty() {
+            let last_key = self.block_builder.last_key();
             self.biggest.extend_from_slice(last_key);
             self.block_builder
                 .finish_block(self.sst_fid, self.checksum_type)?;
         }
-        if self.old_builder.block.kv_size > 0 {
+        if !self.old_builder.is_empty() {
             self.old_builder
                 .finish_block(self.sst_fid, self.checksum_type)?;
         }
@@ -723,88 +723,16 @@ impl Footer {
     }
 }
 
-#[derive(Default)]
-struct BlockBuffer {
-    tmp_keys: EntrySlice,
-    tmp_vals: EntrySlice,
-    old_vers: Vec<u64>,
-    entry_sizes: Vec<u32>,
-    kv_size: usize,
-    common_prefix_len: usize,
-}
-
-impl BlockBuffer {
-    fn reset(&mut self) {
-        self.tmp_keys.reset();
-        self.tmp_vals.reset();
-        self.old_vers.truncate(0);
-        self.entry_sizes.truncate(0);
-        self.kv_size = 0;
-        self.common_prefix_len = 0;
-    }
-
-    fn build_entry(&self, buf: &mut Vec<u8>, i: usize, common_prefix_len: usize) {
-        let key = self.tmp_keys.get_entry(i);
-        let key_suffix = &key[common_prefix_len..];
-        // The key suffix length is encoded as a u16. Remember to update the entry size
-        // calculation (in fn add_entry()) if the key suffix length type changes.
-        buf.put_u16_le(key_suffix.len() as u16);
-        buf.extend_from_slice(key_suffix);
-        let val_bin = self.tmp_vals.get_entry(i);
-        let v = Value::decode(val_bin);
-        let mut meta = v.meta;
-        let old_ver = self.old_vers[i];
-        if old_ver != 0 {
-            meta |= BIT_HAS_OLD_VERSION;
-        } else {
-            // The val meta from the old table may have `metaHasOld` flag, need to unset it.
-            meta &= !BIT_HAS_OLD_VERSION;
-        }
-        buf.push(meta);
-        buf.put_u64_le(v.version);
-        if old_ver != 0 {
-            buf.put_u64_le(old_ver);
-        }
-        buf.push(v.user_meta().len() as u8);
-        buf.extend_from_slice(v.user_meta());
-        buf.extend_from_slice(v.get_value());
-    }
-}
-
-/// Used to build data blocks from key-value entries for storage.
+/// Writes BlockV1 bodies with compression, checksums and a block index.
 ///
-/// The Block format is as follows:
-/// +---------------------+
-/// | Checksum            |  (4 bytes)
-/// +---------------------+
-/// | Block Format ID     |  (4 bytes)
-/// +---------------------+
-/// | Number of Entries   |  (4 bytes)
-/// +---------------------+
-/// | Entry Offset 1      |  (4 bytes)
-/// +---------------------+
-/// | Entry Offset 2      |  (4 bytes)
-/// +---------------------+
-/// | ...                 |
-/// +---------------------+
-/// | Common Prefix Length |  (2 bytes)
-/// +---------------------+
-/// | Common Prefix Data   |  (variable length)
-/// +---------------------+
-/// | Entry 1 Key         |  (variable length)
-/// | Entry 1 Value       |  (variable length)
-/// +---------------------+
-/// | Entry 2 Key         |  (variable length)
-/// | Entry 2 Value       |  (variable length)
-/// +---------------------+
-/// | ...                 |
-/// +---------------------+
+/// Entry buffering and body encoding are delegated to `BlockV1Builder`. This
+/// writer retains the output and compression buffers across blocks.
 #[derive(Default)]
 pub struct BlockBuilder {
     // Final block data after encoding and compression
     buf: Vec<u8>,
     // Temporary buffer for collecting entries before building block
-    block: BlockBuffer,
+    block: BlockV1Builder,
     // First key of each block for building index
     block_keys: EntrySlice,
     // Block addresses for tracking data locations
@@ -823,67 +751,28 @@ impl BlockBuilder {
         &self.buf
     }
 
+    fn is_empty(&self) -> bool {
+        self.block.is_empty()
+    }
+
+    fn last_key(&self) -> &[u8] {
+        self.block.last_key()
+    }
+
     fn last_key_order(&self, key: &[u8]) -> Option<Ordering> {
-        if self.block.tmp_keys.length() > 0 {
-            let last = self.block.tmp_keys.get_last();
-            return Some(last.cmp(key));
-        }
-        None
+        self.block.last_key_order(key)
     }
 
     fn set_last_entry_old_ver_if_zero(&mut self, ver: u64) {
-        let last_old_ver_idx = self.block.old_vers.len() - 1;
-        if self.block.old_vers[last_old_ver_idx] == 0 {
-            self.block.old_vers[last_old_ver_idx] = ver;
-            let last_entry_size_idx = self.block.entry_sizes.len() - 1;
-            self.block.entry_sizes[last_entry_size_idx] += VALUE_VERSION_LEN as u32;
-        }
+        self.block.patch_last_old_version(ver);
     }
 
     pub fn add_entry(&mut self, key: &[u8], val: Value, blob_ref: Option<BlobRef>) {
-        self.block.tmp_keys.append(key);
-        self.block.tmp_vals.append_value(val, blob_ref);
-        self.block.old_vers.push(0);
-        let encoded_size = if blob_ref.is_some() {
-            val.encoded_size_with_blob_ref()
-        } else {
-            val.encoded_size()
-        };
-        let entry_size = /*key_suffix length in bytes*/ 2 + key.len() + encoded_size;
-        self.block.entry_sizes.push(entry_size as u32);
-        self.block.kv_size += entry_size;
-        self.block.common_prefix_len = self.get_block_common_prefix_len();
-    }
-
-    fn uncompressed_block_size_with(
-        num_entries: usize,
-        kv_size: usize,
-        common_prefix_len: usize,
-    ) -> usize {
-        // The uncompressed block layout (excluding checksum):
-        // - format id (4)
-        // - num entries (4)
-        // - entry offsets (4 * n)
-        // - common prefix length (2)
-        // - common prefix bytes (common_prefix_len)
-        // - entries data (kv_size - n * common_prefix_len)
-        4 + 4
-            + num_entries * 4
-            + 2
-            + common_prefix_len
-            + (kv_size - num_entries * common_prefix_len)
+        self.block.add_entry(key, val, blob_ref);
     }
 
     fn uncompressed_block_size(&self) -> usize {
-        let num_entries = self.block.tmp_keys.length();
-        if num_entries == 0 {
-            return 0;
-        }
-        Self::uncompressed_block_size_with(
-            num_entries,
-            self.block.kv_size,
-            self.block.common_prefix_len,
-        )
+        self.block.uncompressed_size()
     }
 
     fn need_finish_block(&self, target_block_size: usize) -> bool {
@@ -891,40 +780,24 @@ impl BlockBuilder {
     }
 
     fn block_size(&self) -> usize {
-        self.block.kv_size - self.block.tmp_keys.length() * self.block.common_prefix_len
+        self.block.estimated_size()
     }
 
     // Note: on error, the buffer content is unspecified/invalid.
     // Callers must reset (or drop) the builder before reusing it.
     pub fn finish_block(&mut self, sst_fid: u64, checksum_tp: ChecksumType) -> Result<()> {
-        self.block_keys.append(self.block.tmp_keys.get_entry(0));
+        self.block_keys.append(self.block.first_key());
         self.block_addrs
             .push(BlockAddress::new(sst_fid, self.buf.len() as u32));
         self.buf.put_u32_le(0); // checksum place holder.
         let begin_off = self.buf.len();
-        let common_prefix_len = self.get_block_common_prefix_len();
         let buf = if self.compression_tp == NO_COMPRESSION {
             &mut self.buf
         } else {
             self.compression_buf.truncate(0);
             &mut self.compression_buf
         };
-        let num_entries = self.block.tmp_keys.length();
-        buf.put_u32_le(BLOCK_FORMAT_V1);
-        buf.put_u32_le(num_entries as u32);
-        let mut offset = 0u32;
-        for i in 0..num_entries {
-            buf.put_u32_le(offset);
-            // The entry size calculated in the first pass use full key size, we need to
-            // subtract common prefix size.
-            offset += self.block.entry_sizes[i] - common_prefix_len as u32;
-        }
-        buf.put_u16_le(common_prefix_len as u16);
-        let common_prefix = &self.block.tmp_keys.get_entry(0)[..common_prefix_len];
-        buf.extend_from_slice(common_prefix);
-        for i in 0..num_entries {
-            self.block.build_entry(buf, i, common_prefix_len);
-        }
+        self.block.finish_into(buf);
         match self.compression_tp {
             NO_COMPRESSION => (),
             LZ4_COMPRESSION => self.compress_lz4()?,
@@ -936,12 +809,6 @@ impl BlockBuilder {
         LittleEndian::write_u32(&mut slice[(begin_off - 4)..], checksum);
         self.block.reset();
         Ok(())
-    }
-
-    fn get_block_common_prefix_len(&self) -> usize {
-        let first_key = self.block.tmp_keys.get_entry(0);
-        let last_key = self.block.tmp_keys.get_last();
-        key_diff_idx(first_key, last_key)
     }
 
     fn get_index_common_prefix_len(&self) -> usize {
@@ -1067,6 +934,10 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
     }
     i
 }
+
+#[cfg(test)]
+#[path = "tests/builder_compatibility.rs"]
+mod compatibility_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1211,41 +1082,10 @@ mod tests {
         assert_eq!(addr.curr_off, 2000);
     }
 
-    // Additional tests for BlockBuffer
-    #[test]
-    fn test_block_buffer_default() {
-        let buffer = BlockBuffer::default();
-
-        assert_eq!(buffer.tmp_keys.length(), 0);
-        assert_eq!(buffer.tmp_vals.length(), 0);
-        assert!(buffer.entry_sizes.is_empty());
-        assert!(buffer.old_vers.is_empty());
-    }
-
-    #[test]
-    fn test_block_buffer_reset() {
-        let mut buffer = BlockBuffer::default();
-
-        // Add some test data
-        buffer.tmp_keys.append(b"test_key");
-        buffer.tmp_vals.append(b"test_val");
-        buffer.entry_sizes.push(10);
-        buffer.old_vers.push(5);
-
-        // Reset
-        buffer.reset();
-
-        // Verify everything is cleared
-        assert_eq!(buffer.tmp_keys.length(), 0);
-        assert_eq!(buffer.tmp_vals.length(), 0);
-        assert!(buffer.entry_sizes.is_empty());
-        assert!(buffer.old_vers.is_empty());
-    }
-
     // Helper function to create a test BlockBuilder
     fn create_test_block_builder() -> BlockBuilder {
         BlockBuilder {
-            block: BlockBuffer::default(),
+            block: BlockV1Builder::default(),
             block_keys: EntrySlice::default(),
             block_addrs: Vec::new(),
             buf: Vec::new(),
@@ -1253,49 +1093,6 @@ mod tests {
             compression_tp: LZ4_COMPRESSION,
             compression_lvl: 3,
         }
-    }
-
-    #[test]
-    fn test_block_builder_add_entry() {
-        let mut builder = create_test_block_builder();
-        let raw_key = format!("key{}", 0).into_bytes();
-        let key = InnerKey::from_inner_buf(&raw_key);
-        let value = create_test_value(100, b"test_value");
-
-        builder.add_entry(key.deref(), value, None);
-
-        assert_eq!(builder.block.tmp_keys.length(), 1);
-        assert_eq!(builder.block.tmp_vals.length(), 1);
-    }
-
-    #[test]
-    fn test_block_builder_add_entry_with_blob_ref() {
-        let mut builder = create_test_block_builder();
-        let raw_key = format!("key{}", 0).into_bytes();
-        let key = InnerKey::from_inner_buf(&raw_key);
-        let mut value = create_test_value(100, b"test_value");
-        value.meta |= BIT_BLOB_REF;
-        let blob_ref = create_blob_ref(42, 100);
-
-        builder.add_entry(key.deref(), value, Some(blob_ref));
-
-        assert_eq!(builder.block.tmp_keys.length(), 1);
-        assert_eq!(builder.block.tmp_vals.length(), 1);
-    }
-
-    #[test]
-    fn test_block_builder_add_entry_with_old_version() {
-        let mut builder = create_test_block_builder();
-        let raw_key = format!("key{}", 0).into_bytes();
-        let key = InnerKey::from_inner_buf(&raw_key);
-        let mut value = create_test_value(100, b"test_value");
-        value.meta |= BIT_HAS_OLD_VERSION;
-
-        builder.add_entry(key.deref(), value, None);
-
-        assert_eq!(builder.block.tmp_keys.length(), 1);
-        assert_eq!(builder.block.tmp_vals.length(), 1);
-        assert_eq!(builder.block.old_vers.len(), 1);
     }
 
     #[test]
@@ -1309,10 +1106,7 @@ mod tests {
 
         builder.reset_all();
 
-        assert_eq!(builder.block.tmp_keys.length(), 0);
-        assert_eq!(builder.block.tmp_vals.length(), 0);
-        assert!(builder.block.entry_sizes.is_empty());
-        assert!(builder.block.old_vers.is_empty());
+        assert!(builder.is_empty());
         assert!(builder.buf.is_empty());
         assert_eq!(builder.block_keys.length(), 0);
         assert!(builder.block_addrs.is_empty());
@@ -1352,9 +1146,7 @@ mod tests {
         builder.finish_block(sst_fid, checksum_type).unwrap();
 
         // Check if the block has been reset
-        assert_eq!(builder.block.tmp_keys.length(), 0);
-        assert_eq!(builder.block.tmp_vals.length(), 0);
-        assert!(builder.block.entry_sizes.is_empty());
+        assert!(builder.is_empty());
 
         // Check if block keys and addresses have been updated
         assert_eq!(builder.block_keys.length(), 1);
@@ -1389,18 +1181,6 @@ mod tests {
 
         // Check if the buffer contains the index
         assert!(!builder.buf.is_empty());
-    }
-
-    #[test]
-    fn test_block_builder_get_block_common_prefix_len() {
-        let mut builder = create_test_block_builder();
-
-        // Add entries with common prefix
-        builder.block.tmp_keys.append(b"prefix_key1");
-        builder.block.tmp_keys.append(b"prefix_key2");
-
-        let common_prefix_len = builder.get_block_common_prefix_len();
-        assert_eq!(common_prefix_len, 10); // "prefix_key" is 10 chars
     }
 
     #[test]
@@ -1448,53 +1228,6 @@ mod tests {
         // Buffer should now contain the compressed data
         assert!(builder.buf.len() > original_buf_len);
         assert!(builder.buf.len() < original_compression_buf_len);
-    }
-
-    #[test]
-    fn test_block_builder_set_last_entry_old_ver_if_zero() {
-        let mut builder = create_test_block_builder();
-
-        // Add an entry to the builder
-        let raw_key = b"test_key".to_vec();
-        let key = InnerKey::from_inner_buf(&raw_key);
-        let value = create_test_value(100, b"test_value");
-        builder.add_entry(key.deref(), value, None);
-
-        // Initially, the old version should be zero
-        assert_eq!(builder.block.old_vers.len(), 1);
-        assert_eq!(builder.block.old_vers[0], 0);
-
-        // Call the method with a version
-        builder.set_last_entry_old_ver_if_zero(42);
-
-        // Verify that the old version has been set
-        assert_eq!(builder.block.old_vers[0], 42);
-
-        // Call the method again with a different version
-        builder.set_last_entry_old_ver_if_zero(100);
-
-        // Verify that the old version has not changed
-        assert_eq!(builder.block.old_vers[0], 42); // Should still be 42
-    }
-
-    #[test]
-    fn test_block_builder_set_last_entry_old_ver_if_non_zero() {
-        let mut builder = create_test_block_builder();
-
-        // Add an entry to the builder
-        let raw_key = b"test_key".to_vec();
-        let key = InnerKey::from_inner_buf(&raw_key);
-        let value = create_test_value(100, b"test_value");
-        builder.add_entry(key.deref(), value, None);
-
-        // Set the old version manually to a non-zero value
-        builder.block.old_vers[0] = 10;
-
-        // Call the method with a new version
-        builder.set_last_entry_old_ver_if_zero(42);
-
-        // Verify that the old version has not changed
-        assert_eq!(builder.block.old_vers[0], 10); // Should still be 10
     }
 
     #[test]
@@ -1819,7 +1552,7 @@ mod tests {
         builder.add(key, &value, None).unwrap();
 
         // Should have successfully added entry with keyspace ID prepended
-        assert!(!builder.block_builder.block.tmp_keys.buf.is_empty());
+        assert!(!builder.block_builder.is_empty());
     }
 
     #[test]
@@ -1851,7 +1584,7 @@ mod tests {
         builder.add(key, &value, Some(blob_ref)).unwrap();
 
         // Should have successfully added entry with blob reference
-        assert!(!builder.block_builder.block.tmp_keys.buf.is_empty());
+        assert!(!builder.block_builder.is_empty());
     }
 
     // Test for Builder's add method with encrypted data
@@ -1877,7 +1610,7 @@ mod tests {
         builder.add(key, &value, None).unwrap();
 
         // Should have successfully added entry
-        assert!(!builder.block_builder.block.tmp_keys.buf.is_empty());
+        assert!(!builder.block_builder.is_empty());
     }
 
     #[test]
