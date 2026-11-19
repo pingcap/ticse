@@ -306,14 +306,20 @@ pub trait CodecMethod<I, O> {
     fn estimate_offload(&self, item: &I) -> bool;
 }
 
-/// Owns an offload's input, execution admission, and optional stream reply.
-/// Dropping unconsumed work reports cancellation through the stream sender.
+/// Delivers one dispatch result or multiple stream results.
+type CodecCollector<O> = Either<
+    oneshot::Sender<Result<(O, usize), RpcWorkerError>>,
+    mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>>,
+>;
+
+/// Owns an offload's input, execution admission, and optional result sender.
+/// Dropping unconsumed work reports cancellation through that sender.
 struct CodecGuard<I, O> {
     codec_type: RpcTaskType,
     // Remains Some through all async waits; taken only for synchronous execution.
     input: Option<I>,
     limiter: CodecSemaphore,
-    tx: Option<mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>>>,
+    collector: Option<CodecCollector<O>>,
     metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
 }
 
@@ -323,29 +329,40 @@ impl<I, O> CodecGuard<I, O> {
         codec_type: RpcTaskType,
         input: I,
         limiter: CodecSemaphore,
-        tx: Option<mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>>>,
+        collector: Option<CodecCollector<O>>,
         metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
     ) -> Self {
         Self {
             codec_type,
             input: Some(input),
             limiter,
-            tx,
+            collector,
             metrics,
         }
     }
 
-    /// Returns whether the result is delivered through the stream channel.
+    /// Returns whether a result collector is attached.
     #[inline]
-    fn is_async(&self) -> bool {
-        self.tx.is_some()
+    fn has_collector(&self) -> bool {
+        self.collector.is_some()
+    }
+
+    /// Attaches a oneshot collector and returns its receiver.
+    /// Dropping the receiver cancels queued work and execution-permit waits.
+    #[inline]
+    fn attach_oneshot_collector(
+        &mut self,
+    ) -> oneshot::Receiver<Result<(O, usize), RpcWorkerError>> {
+        let (tx, rx) = oneshot::channel();
+        self.collector = Some(Either::Left(tx));
+        rx
     }
 
     /// Disables channel delivery and drop-time cancellation replies so `codec`
     /// returns its result directly. The input remains owned by this guard.
     #[inline]
     fn remove_collector(&mut self) {
-        self.tx.take();
+        self.collector.take();
     }
 
     /// Acquires shared execution capacity, then runs the synchronous codec.
@@ -370,11 +387,15 @@ impl<I, O> CodecGuard<I, O> {
             ));
         };
 
-        let (_permit, wait) = match self.tx.as_ref() {
-            Some(tx) => {
+        let (_permit, wait) = match self.collector.as_mut() {
+            Some(collector) => {
+                let closed = match collector {
+                    Either::Left(tx) => Either::Left(tx.cancellation()),
+                    Either::Right(tx) => Either::Right(tx.closed()),
+                };
                 tokio::select! {
                     biased;
-                    _ = tx.closed() => return Err(RpcWorkerError::Cancelled("result channel closed".to_string())),
+                    _ = closed => return Err(RpcWorkerError::Cancelled("result channel closed".to_string())),
                     acquired = self.limiter.acquire() => acquired,
                 }
             }
@@ -405,11 +426,15 @@ impl<I, O> CodecGuard<I, O> {
             metrics.observe_rpc_worker_heavy_codec_bytes(self.codec_type.metric_type(), result.1);
         }
 
-        let Some(tx) = self.tx.take() else {
+        let Some(tx) = self.collector.take() else {
             return Ok(Some(result));
         };
 
-        if tx.send(Ok(result)).is_err() {
+        let delivery_failed = match tx {
+            Either::Left(tx) => tx.send(Ok(result)).is_err(),
+            Either::Right(tx) => tx.send(Ok(result)).is_err(),
+        };
+        if delivery_failed {
             Err(RpcWorkerError::Cancelled(
                 "result channel closed".to_string(),
             ))
@@ -423,11 +448,19 @@ impl<I, O> Drop for CodecGuard<I, O> {
     fn drop(&mut self) {
         // Only queued or waiting work is cancellable by dropping its future.
         // Execution and result delivery are synchronous once input is consumed.
-        if let (Some(_), Some(tx)) = (self.input.take(), self.tx.take()) {
+        if let (Some(_), Some(tx)) = (self.input.take(), self.collector.take()) {
             // The receiver may already be gone; cancellation needs no reply.
-            let _ = tx.send(Err(RpcWorkerError::Cancelled(
+            let error = Err(RpcWorkerError::Cancelled(
                 "worker codec dropped without sending result".to_string(),
-            )));
+            ));
+            match tx {
+                Either::Left(tx) => {
+                    let _ = tx.send(error);
+                }
+                Either::Right(tx) => {
+                    let _ = tx.send(error);
+                }
+            }
         }
     }
 }
@@ -625,7 +658,8 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     ///
     /// Only `ServerDecode` and `ServerEncode` are accepted. The future owns its
     /// input and weak dispatch state, borrowing neither this handle nor
-    /// `codec`.
+    /// `codec`. Dropping it closes the oneshot receiver so queued workers and
+    /// workers waiting for execution capacity can cancel before running.
     pub fn dispatch_codec<C, I, O>(
         &self,
         keyspace_id: Option<u32>,
@@ -661,8 +695,8 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// send results through the collector. Rejected submissions run on the
     /// caller after acquiring shared execution capacity and return `Some`
     /// directly. Accepted work dropped before execution sends cancellation
-    /// through the collector. Without a collector, submission failures are
-    /// returned as errors and accepted offloads await the worker result.
+    /// through the collector. Single-call dispatch uses a oneshot collector,
+    /// falls back on rejection, and awaits the result when accepted.
     /// Weak upgrade failure runs inline after acquiring shared execution
     /// capacity and returns `Some` directly in both modes.
     fn dispatch_codec_impl<C, I, O>(
@@ -703,7 +737,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             codec_type,
             input,
             keyspace_ctx.heavy_codec_limiter.clone(),
-            stream_ctx.map(|ctx| ctx.collector.clone()),
+            stream_ctx.map(|ctx| Either::Right(ctx.collector.clone())),
             get_keyspace_metrics(
                 keyspace_id,
                 self.metrics.as_ref(),
@@ -715,10 +749,10 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     }
 
     /// Acquires keyspace backlog capacity before upgrading the pool handle.
-    /// Returns `None` after submitting work with a collector. Without a
-    /// collector, waits for the worker's reply. If the pool has expired, or
-    /// rejects a stream submission, waits for execution capacity and returns
-    /// the inline result directly.
+    /// Stream work returns `None` after submission. Single-call work attaches
+    /// a oneshot collector and awaits the worker's reply. If the pool has
+    /// expired, or rejects submission, waits for execution capacity and
+    /// returns the inline result directly.
     /// The strong pool reference is held only for submission.
     fn spawn_codec<I, O, C>(
         &self,
@@ -774,46 +808,43 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             };
 
             let codec_type = guard.codec_type;
-            if guard.is_async() {
-                let (fut_tx, fut_rx) = oneshot::channel();
-                // Transfer the codec future only after the pool accepts the task.
-                let submitted = pool.spawn(
-                    keyspace_id,
-                    codec_type,
-                    CommandPri::Low,
-                    task_id,
-                    async move {
-                        if let Ok(f) = fut_rx.await {
-                            let _ = f.await;
-                        }
-                    },
-                );
-                drop(pool);
-                if submitted.is_err() {
-                    RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
-                        .with_label_values(&[guard.codec_type.metric_type().label(), "spawn_fail"])
-                        .inc();
-                    // Return the result directly because the caller runs the codec
-                    // after waiting for shared execution capacity.
-                    guard.remove_collector();
-                    return run_codec(guard).await;
-                }
-                // If an accepted worker was already dropped, send returns the
-                // future. Dropping it releases the guard and reports cancellation.
-                let _ = fut_tx.send(run_codec(guard));
-                Ok(None)
-            } else {
-                let fut = pool.spawn_handle(
-                    keyspace_id,
-                    codec_type,
-                    CommandPri::Low,
-                    task_id,
-                    run_codec(guard),
-                );
-                // The caller may run on this pool. Release it before awaiting
-                // the worker result to avoid a task/queue reference cycle.
-                drop(pool);
-                fut.await?
+            let sync_result = (!guard.has_collector()).then(|| guard.attach_oneshot_collector());
+
+            let (fut_tx, fut_rx) = oneshot::channel();
+            // Transfer the codec future only after the pool accepts the task.
+            let submitted = pool.spawn(
+                keyspace_id,
+                codec_type,
+                CommandPri::Low,
+                task_id,
+                async move {
+                    if let Ok(f) = fut_rx.await {
+                        let _ = f.await;
+                    }
+                },
+            );
+            // The caller may run on this pool. Release the strong handle before
+            // waiting for execution capacity or a result to avoid retaining its
+            // own task queue across the wait.
+            drop(pool);
+            if submitted.is_err() {
+                RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
+                    .with_label_values(&[guard.codec_type.metric_type().label(), "spawn_fail"])
+                    .inc();
+                // Return the result directly because the caller runs the codec
+                // after waiting for shared execution capacity.
+                guard.remove_collector();
+                return run_codec(guard).await;
+            }
+            // If an accepted worker was already dropped, send returns the
+            // future. Dropping it releases the guard and reports cancellation.
+            let _ = fut_tx.send(run_codec(guard));
+            match sync_result {
+                Some(rx) => rx
+                    .await
+                    .map_err(|err| RpcWorkerError::Cancelled(err.to_string()))?
+                    .map(Some),
+                None => Ok(None),
             }
         }
     }
@@ -1008,7 +1039,7 @@ mod tests {
                     None,
                     Some(metrics.handle.clone()),
                 );
-                assert!(!guard.is_async());
+                assert!(!guard.has_collector());
                 let result = guard
                     .codec(None, |input| {
                         assert_eq!(semaphore.in_use(), 1);
@@ -1027,6 +1058,73 @@ mod tests {
     }
 
     #[test]
+    fn test_codec_guard_delivers_oneshot_result() {
+        let semaphore = CodecSemaphore::new(Arc::new(AtomicUsize::new(1)));
+        let mut guard =
+            CodecGuard::new(RpcTaskType::ServerDecode, 7, semaphore.clone(), None, None);
+        assert!(!guard.has_collector());
+        let rx = guard.attach_oneshot_collector();
+        assert!(guard.has_collector());
+        assert!(
+            guard
+                .codec(None, |input| (input * 2, 8))
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(rx.now_or_never().unwrap().unwrap().unwrap(), (14, 8));
+        assert_eq!(semaphore.in_use(), 0);
+    }
+
+    #[test]
+    fn test_codec_guard_cancels_when_oneshot_receiver_closes() {
+        for occupied in [false, true] {
+            let semaphore = CodecSemaphore::new(Arc::new(AtomicUsize::new(1)));
+            let held = occupied.then(|| semaphore.acquire().now_or_never().unwrap().0);
+            let (tx, rx) = oneshot::channel();
+            let guard = CodecGuard::<_, usize>::new(
+                RpcTaskType::ServerEncode,
+                7,
+                semaphore.clone(),
+                Some(Either::Left(tx)),
+                None,
+            );
+            let mut work = Box::pin(guard.codec(None, |_| panic!("cancelled codec executed")));
+            if occupied {
+                assert!(work.as_mut().now_or_never().is_none());
+                assert_eq!(semaphore.waiting(), 1);
+            }
+            drop(rx);
+            drop(held);
+            assert!(matches!(
+                work.as_mut().now_or_never().unwrap(),
+                Err(RpcWorkerError::Cancelled(_))
+            ));
+            assert_eq!(semaphore.waiting(), 0);
+            assert_eq!(semaphore.in_use(), 0);
+        }
+    }
+
+    #[test]
+    fn test_codec_guard_drop_reports_oneshot_cancellation() {
+        let semaphore = CodecSemaphore::new(Arc::new(AtomicUsize::new(1)));
+        let (tx, rx) = oneshot::channel();
+        let guard = CodecGuard::<_, usize>::new(
+            RpcTaskType::ServerDecode,
+            7,
+            semaphore,
+            Some(Either::Left(tx)),
+            None,
+        );
+        drop(guard);
+        assert!(matches!(
+            rx.now_or_never().unwrap().unwrap(),
+            Err(RpcWorkerError::Cancelled(_))
+        ));
+    }
+
+    #[test]
     fn test_codec_guard_sends_one_result_to_its_collector() {
         for (task, metric) in [
             (RpcTaskType::ServerDecode, RpcTaskMetricType::ServerDecode),
@@ -1040,10 +1138,10 @@ mod tests {
                     task,
                     7,
                     semaphore.clone(),
-                    Some(tx),
+                    Some(Either::Right(tx)),
                     Some(metrics.handle.clone()),
                 );
-                assert!(guard.is_async());
+                assert!(guard.has_collector());
                 let result = guard
                     .codec(None, |input| {
                         assert_eq!(semaphore.in_use(), 1);
@@ -1074,7 +1172,7 @@ mod tests {
                 RpcTaskType::ServerDecode,
                 7,
                 semaphore.clone(),
-                with_collector.then_some(tx),
+                with_collector.then_some(Either::Right(tx)),
                 Some(metrics.handle.clone()),
             );
             let mut codec = Box::pin(guard.codec(None, |input| {
@@ -1116,7 +1214,7 @@ mod tests {
             RpcTaskType::ServerDecode,
             DropSpy(drops.clone()),
             semaphore.clone(),
-            Some(tx),
+            Some(Either::Right(tx)),
             Some(metrics.handle.clone()),
         );
         drop(guard);
@@ -1143,7 +1241,7 @@ mod tests {
                 RpcTaskType::ServerDecode,
                 DropSpy(drops.clone()),
                 semaphore.clone(),
-                with_collector.then_some(tx),
+                with_collector.then_some(Either::Right(tx)),
                 Some(metrics.handle.clone()),
             );
             let mut codec =
@@ -1182,7 +1280,7 @@ mod tests {
                 RpcTaskType::ServerDecode,
                 DropSpy(drops.clone()),
                 semaphore.clone(),
-                Some(tx),
+                Some(Either::Right(tx)),
                 Some(metrics.handle.clone()),
             );
             let mut codec =
@@ -1218,11 +1316,11 @@ mod tests {
             RpcTaskType::ServerDecode,
             DropSpy(drops.clone()),
             semaphore.clone(),
-            Some(tx),
+            Some(Either::Right(tx)),
             Some(metrics.handle.clone()),
         );
         guard.remove_collector();
-        assert!(!guard.is_async());
+        assert!(!guard.has_collector());
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
         assert_eq!(semaphore.in_use(), 0);
@@ -1243,7 +1341,7 @@ mod tests {
             RpcTaskType::ServerDecode,
             DropSpy(drops.clone()),
             semaphore.clone(),
-            Some(tx),
+            Some(Either::Right(tx)),
             Some(metrics.handle.clone()),
         );
         let mut codec = Box::pin(guard.codec(None, |_| panic!("closed collector must skip codec")));
@@ -1278,7 +1376,7 @@ mod tests {
             RpcTaskType::ServerDecode,
             DropSpy(drops.clone()),
             semaphore.clone(),
-            Some(tx),
+            Some(Either::Right(tx)),
             Some(metrics.handle.clone()),
         );
         let codec = guard.codec(None, |_| panic!("unpolled codec must not execute"));
@@ -1318,7 +1416,7 @@ mod tests {
             RpcTaskType::ServerEncode,
             DropSpy(input_drops.clone()),
             semaphore.clone(),
-            Some(tx),
+            Some(Either::Right(tx)),
             Some(metrics.handle.clone()),
         );
         let result = guard
@@ -1356,7 +1454,7 @@ mod tests {
                 RpcTaskType::ServerEncode,
                 DropSpy(input_drops.clone()),
                 semaphore.clone(),
-                Some(tx),
+                Some(Either::Right(tx)),
                 None,
             );
             assert!(
@@ -1398,7 +1496,7 @@ mod tests {
                 RpcTaskType::ServerDecode,
                 DropSpy(drops.clone()),
                 semaphore.clone(),
-                Some(tx),
+                Some(Either::Right(tx)),
                 Some(metrics.handle.clone()),
             );
             let mut codec = Box::pin(
@@ -1749,7 +1847,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pool_handle_forwards_submission_and_results() {
+    fn test_pool_handle_forwards_submission_and_rejection() {
         let (control, rpc) = pool(1, 1);
         let cloned = rpc.clone();
         assert!(
@@ -1785,75 +1883,10 @@ mod tests {
             control.tick();
             assert!(ran.load(Ordering::Relaxed));
         }
-        let result = rpc.spawn_handle(
-            7,
-            RpcTaskType::ServerEncode,
-            CommandPri::Low,
-            Some(12),
-            async { 123 },
-        );
-        assert_eq!(
-            control.0.lock().submissions.last().unwrap(),
-            &Submission {
-                keyspace: 7,
-                kind: RpcTaskType::ServerEncode,
-                priority: CommandPri::Low,
-                task_id: Some(12)
-            }
-        );
-        assert_eq!(drive(&control, result).unwrap(), 123);
         control.0.lock().reject_next = true;
         assert!(
             matches!(rpc.spawn(1, RpcTaskType::StreamRecv, CommandPri::Normal, None, async {}), Err(RpcWorkerError::Internal(message)) if message == "mock rejected task")
         );
-        control.0.lock().reject_next = true;
-        assert!(matches!(
-            rpc.spawn_handle(
-                1,
-                RpcTaskType::StreamRecv,
-                CommandPri::Normal,
-                None,
-                async {}
-            )
-            .now_or_never()
-            .unwrap(),
-            Err(RpcWorkerError::Internal(_))
-        ));
-    }
-
-    #[test]
-    fn test_pool_handle_cancellation_and_result_future_do_not_retain_backend() {
-        let (control, rpc) = pool(1, 1);
-        let ran = Arc::new(AtomicBool::new(false));
-        let seen = ran.clone();
-        let cancelled = rpc.spawn_handle(
-            1,
-            RpcTaskType::StreamRecv,
-            CommandPri::Normal,
-            None,
-            async move {
-                seen.store(true, Ordering::Relaxed);
-            },
-        );
-        drop(cancelled);
-        control.tick();
-        assert!(!ran.load(Ordering::Relaxed));
-        let result = rpc.spawn_handle(
-            1,
-            RpcTaskType::StreamRecv,
-            CommandPri::Normal,
-            None,
-            future::pending::<()>(),
-        );
-        assert!(!control.poll_one(RpcTaskType::StreamRecv));
-        let inner = rpc.codec_handle().inner;
-        drop(rpc);
-        assert!(inner.upgrade().is_none());
-        control.shutdown();
-        assert!(matches!(
-            result.now_or_never().unwrap(),
-            Err(RpcWorkerError::Cancelled(_))
-        ));
     }
 
     #[test]
@@ -3070,12 +3103,15 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_propagates_rejection_or_worker_cancellation_without_leaks() {
-        for rejected in [false, true] {
+    fn test_dispatch_falls_back_on_rejection_and_reports_worker_cancellation() {
+        let _metrics_lock = CODEC_SPAWN_FAIL_METRICS_LOCK.lock();
+        for (rejected, drop_during_submit) in [(true, false), (false, false), (false, true)] {
             let (control, rpc) = pool(1, 1);
             let handle = rpc.codec_handle();
             let records = Arc::new(Records::default());
+            let failures_before = codec_spawn_fail_count(RpcTaskType::ServerDecode);
             control.0.lock().reject_next = rejected;
+            control.0.lock().drop_next_during_submit = drop_during_submit;
             let mut result = Box::pin(handle.dispatch_codec(
                 Some(42),
                 RpcTaskType::ServerDecode,
@@ -3083,20 +3119,72 @@ mod tests {
                 Work::new(0, true, 8, &records),
                 TestCodec::new(),
             ));
-            if !rejected {
+            if !rejected && !drop_during_submit {
                 assert!(result.as_mut().now_or_never().is_none());
                 control.shutdown();
             }
-            let error = result.as_mut().now_or_never().unwrap().unwrap_err();
-            assert!(if rejected {
-                matches!(error, RpcWorkerError::Internal(_))
+            let outcome = result.as_mut().now_or_never().unwrap();
+            if rejected {
+                assert_eq!(
+                    outcome.unwrap(),
+                    (
+                        Output {
+                            id: 0,
+                            worker: false
+                        },
+                        8
+                    )
+                );
+                assert_eq!(records.executions.lock().len(), 1);
             } else {
-                matches!(error, RpcWorkerError::Cancelled(_))
-            });
+                assert!(matches!(outcome, Err(RpcWorkerError::Cancelled(_))));
+                assert!(records.executions.lock().is_empty());
+            }
+            let expected_spawn_failures = if rejected { 1.0 } else { 0.0 };
+            assert_eq!(
+                codec_spawn_fail_count(RpcTaskType::ServerDecode),
+                failures_before + expected_spawn_failures
+            );
             assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
-            assert!(records.executions.lock().is_empty());
             assert_eq!(handle.registry.heavy_codec_limiter.in_use(), 0);
             assert!(handle.registry.slot(42).read().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_dropping_dispatch_cancels_queued_or_waiting_codec() {
+        for kind in [RpcTaskType::ServerDecode, RpcTaskType::ServerEncode] {
+            for occupied in [false, true] {
+                let (control, rpc) = pool(1, 1);
+                let handle = rpc.codec_handle();
+                let execution = &handle.registry.heavy_codec_limiter;
+                let held = occupied.then(|| execution.acquire().now_or_never().unwrap().0);
+                let records = Arc::new(Records::default());
+                let mut result = Box::pin(handle.dispatch_codec(
+                    Some(42),
+                    kind,
+                    None,
+                    Work::new(7, true, 8, &records),
+                    TestCodec::new(),
+                ));
+
+                // Hold submitted work in the queue or in its execution-permit wait.
+                assert!(result.as_mut().now_or_never().is_none());
+                if occupied {
+                    assert!(!control.poll_one(kind));
+                    assert_eq!(execution.waiting(), 1);
+                }
+                drop(result);
+                control.tick();
+
+                assert!(records.executions.lock().is_empty());
+                assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
+                assert_eq!(execution.waiting(), 0);
+                assert_eq!(execution.in_use(), usize::from(occupied));
+                assert!(handle.registry.slot(42).read().is_empty());
+                drop(held);
+                assert_eq!(execution.in_use(), 0);
+            }
         }
     }
 
@@ -3229,30 +3317,6 @@ mod tests {
         );
         assert_eq!(records.dropped.load(Ordering::Relaxed), 1);
         assert_eq!(handle.registry.heavy_codec_limiter.in_use(), 0);
-    }
-
-    #[test]
-    fn test_dropping_a_started_spawn_result_does_not_abort_its_payload() {
-        let (control, rpc) = pool(1, 1);
-        let (tx, rx) = futures::channel::oneshot::channel::<()>();
-        let drops = Arc::new(AtomicUsize::new(0));
-        let payload = DropSpy(drops.clone());
-        let result = rpc.spawn_handle(
-            42,
-            RpcTaskType::StreamRecv,
-            CommandPri::Normal,
-            None,
-            async move {
-                let _payload = payload;
-                rx.await.unwrap();
-            },
-        );
-        assert!(!control.poll_one(RpcTaskType::StreamRecv));
-        drop(result);
-        assert_eq!(drops.load(Ordering::Relaxed), 0);
-        tx.send(()).unwrap();
-        control.tick();
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
     #[test]

@@ -25,8 +25,9 @@
 //! a per-keyspace backlog slot before submission; workers acquire a shared
 //! execution permit before running the synchronous codec. The backlog slot ends
 //! when execution capacity is acquired. Completed results do not consume either
-//! limit and are buffered in an unbounded channel. Inline and worker results
-//! may arrive out of order; only inline bytes drive the caller's checkpoints.
+//! limit. Stream results use an unbounded channel, and single-call results use
+//! a oneshot collector. Inline and worker results may arrive out of order.
+//! Only inline bytes drive the caller's checkpoints.
 //!
 //! Limit changes are observed on acquisition. Existing permit holders are not
 //! cancelled by shrinking a limit. Receiver closure cancels worker-side waits

@@ -142,30 +142,6 @@ impl<P: RpcWorkerPool> RpcWorkerPoolHandle<P> {
             .spawn(keyspace_id, task_type, priority, task_id, future)
     }
 
-    /// Submits a task immediately using [`Self::spawn`] and returns its result
-    /// future.
-    ///
-    /// Submission failures are returned when the result future is polled. A
-    /// missing result becomes `Cancelled`. Dropping the result future lets the
-    /// worker skip a payload that has not passed its initial cancellation
-    /// check; a payload future that has started is not aborted.
-    #[inline]
-    pub fn spawn_handle<F, T>(
-        &self,
-        keyspace_id: u32,
-        task_type: RpcTaskType,
-        priority: CommandPri,
-        task_id: Option<u64>,
-        future: F,
-    ) -> impl Future<Output = Result<T, RpcWorkerError>> + Send + 'static
-    where
-        F: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.0
-            .spawn_handle(keyspace_id, task_type, priority, task_id, future)
-    }
-
     /// Creates weak dispatch access while sharing admission and metric state.
     /// The metrics resolver retains only routing state, not the task queue.
     pub fn codec_handle(&self) -> CodecHandle<P> {
@@ -280,34 +256,6 @@ impl<P: RpcWorkerPool> RpcWorkerPoolInner<P> {
     {
         self.read_pool
             .spawn(keyspace_id, task_type, priority, task_id, future)
-    }
-
-    /// Submits immediately and returns a future for the oneshot reply. That
-    /// future owns no pool reference, so callers can release inner before
-    /// await.
-    pub(super) fn spawn_handle<F, T>(
-        &self,
-        keyspace_id: u32,
-        task_type: RpcTaskType,
-        priority: CommandPri,
-        task_id: Option<u64>,
-        future: F,
-    ) -> impl Future<Output = Result<T, RpcWorkerError>> + Send + 'static
-    where
-        F: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        let submitted = self.spawn(keyspace_id, task_type, priority, task_id, async move {
-            if !tx.is_canceled() {
-                let _ = tx.send(future.await);
-            }
-        });
-        async move {
-            submitted?;
-            rx.await
-                .map_err(|err| RpcWorkerError::Cancelled(err.to_string()))
-        }
     }
 }
 

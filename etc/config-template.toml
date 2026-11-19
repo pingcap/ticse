@@ -315,8 +315,7 @@
 ## with a minimum of 1. Acquisitions apply online changes by resizing the existing
 ## semaphore. Shrinking does not cancel existing holders, so tasks can temporarily
 ## exceed the new limit.
-## Rejected stream codec submissions wait for execution capacity and run locally.
-## Single-call codec dispatch returns submission errors.
+## Rejected codec submissions wait for execution capacity and run locally.
 ## The value below is an example override for 8 read pool workers.
 # heavy-codec-max-concurrency = 4
 

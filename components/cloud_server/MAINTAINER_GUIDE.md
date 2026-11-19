@@ -997,10 +997,13 @@ Key behaviors.
   monitors receive completion while sending. It drains responses on success
   and fails the RPC without waiting for pending responses on receive failure.
   Closing the result receiver lets polled workers exit their concurrency waits.
-  Synchronous codec work already started is not interrupted. A rejected stream
-  submission falls back to the polling task after releasing the pool handle.
-  It keeps its backlog slot until acquiring execution capacity, then returns
-  the result directly. Single-call dispatch returns submission errors.
+  Synchronous codec work already started is not interrupted. Single-call
+  dispatch delivers results through a oneshot collector, while stream workers
+  use an unbounded mpsc collector. Dropping a single-call result future closes
+  its receiver, cancelling queued work and execution-permit waits when polled.
+  A rejected submission falls back to the polling task after releasing the pool
+  handle. It keeps its backlog slot until acquiring execution capacity, then
+  returns the result directly in both modes.
   Accepted work dropped before execution reports cancellation through the
   collector. Executor shutdown may leave pending futures alive.
 
