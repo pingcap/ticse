@@ -314,6 +314,13 @@ lazy_static! {
             &["source"]
         )
         .unwrap();
+    pub(crate) static ref RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rpc_worker_heavy_codec_offload_skipped_total",
+            "RPC codecs eligible for heavy codec offload that were routed to inline execution.",
+            &["type", "reason"]
+        )
+        .unwrap();
     pub static ref GRPC_COMPRESSION_TYPE_FOR_MSG: IntGauge = register_int_gauge!(
         "tikv_grpc_compression_type_for_msg",
         "Grpc compression type for sendind/recving msgs",
