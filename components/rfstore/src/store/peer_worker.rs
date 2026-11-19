@@ -1404,6 +1404,19 @@ impl<T> ThroughputFairQueue<T> {
     }
 }
 
+/// Partition the wait at a fence without counting earlier physical completions
+/// twice.
+fn barrier_wait_slice(
+    missed_at: StdInstant,
+    previous_end: Option<StdInstant>,
+    batch_begin: StdInstant,
+    now: StdInstant,
+) -> (Duration, Duration) {
+    let start = previous_end.map_or(missed_at, |end| end.max(missed_at));
+    let split = batch_begin.max(start);
+    (split.duration_since(start), now.duration_since(split))
+}
+
 enum PersistQueue {
     Fifo(VecDeque<PersistUnit>),
     Fair(ThroughputFairQueue<PersistUnit>),
@@ -1430,9 +1443,23 @@ impl PersistQueue {
         }
     }
 
-    fn finish_barrier(&mut self) {
+    fn finish_barrier(
+        &mut self,
+        reason: BarrierReason,
+        previous_end: Option<StdInstant>,
+        batch_begin: StdInstant,
+        now: StdInstant,
+        metrics: &mut fair_metrics::KeyspaceWriteMetrics,
+    ) {
         if let Self::Fair(queue) = self {
-            queue.finish_barrier(StdInstant::now());
+            for id in &queue.blocked_heads {
+                let head = &queue.keyspaces[id].tasks[0];
+                let missed_at = head.blocked_since.unwrap();
+                let (predecessors, batch) =
+                    barrier_wait_slice(missed_at, previous_end, batch_begin, now);
+                metrics.observe_slice(&head.value, reason, predecessors, batch);
+            }
+            queue.finish_barrier(now);
         }
     }
 
@@ -1621,6 +1648,7 @@ impl IoWorker {
     }
 
     fn run_fair(&mut self) {
+        let mut previous_barrier_end = None;
         let mut stopping = false;
         loop {
             if self.pending.len() == 0 && !stopping {
@@ -1662,7 +1690,7 @@ impl IoWorker {
 
             let mut tasks = Vec::new();
             let mut total_estimated_size = 0;
-            let mut ends_at_barrier = false;
+            let mut end_reason = None;
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
                 let remaining_bytes = (!tasks.is_empty())
                     .then(|| (self.max_batch_size - total_estimated_size) as u64);
@@ -1674,7 +1702,7 @@ impl IoWorker {
                 IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
                 let kind = if barrier {
                     IO_FAIR_BARRIERS.inc();
-                    fair_metrics::observe_barrier(&unit);
+                    end_reason = Some(fair_metrics::observe_barrier(&unit));
                     PersistKind::Barrier
                 } else {
                     if let Some(keyspace_id) = unit.keyspace_id {
@@ -1686,19 +1714,27 @@ impl IoWorker {
                 };
                 total_estimated_size += self.handle_io_task(unit, &mut tasks, kind);
                 if barrier {
-                    ends_at_barrier = true;
                     break;
                 }
             }
             self.refresh_fair_queue_metrics();
-            let kind = if ends_at_barrier {
+            let kind = if end_reason.is_some() {
                 PersistKind::Barrier
             } else {
                 PersistKind::Fair
             };
+            let fence = end_reason.map(|reason| (reason, StdInstant::now()));
             self.handle_tasks(tasks, total_estimated_size, kind);
-            if ends_at_barrier {
-                self.pending.finish_barrier();
+            if let Some((reason, batch_begin)) = fence {
+                let now = StdInstant::now();
+                self.pending.finish_barrier(
+                    reason,
+                    previous_barrier_end,
+                    batch_begin,
+                    now,
+                    &mut self.keyspace_write_metrics,
+                );
+                previous_barrier_end = Some(now);
             }
         }
     }
@@ -2379,6 +2415,25 @@ mod tests {
         assert_eq!(queue.pop(None).unwrap(), ("before", false, 10, None));
         assert_eq!(queue.pop(None).unwrap(), ("barrier", true, 1, None));
         assert_eq!(queue.pop(None).unwrap(), ("after", false, 1, None));
+    }
+
+    #[test]
+    fn test_barrier_wait_slices_partition_consecutive_fences() {
+        let start = StdInstant::now();
+        let ms = Duration::from_millis;
+        let at = |n| start + ms(n);
+        assert_eq!(
+            barrier_wait_slice(at(1), None, at(4), at(7)),
+            (ms(3), ms(3))
+        );
+        assert_eq!(
+            barrier_wait_slice(at(1), Some(at(7)), at(8), at(11)),
+            (ms(1), ms(3))
+        );
+        assert_eq!(
+            barrier_wait_slice(at(9), Some(at(7)), at(10), at(11)),
+            (ms(1), ms(1))
+        );
     }
 
     #[test]

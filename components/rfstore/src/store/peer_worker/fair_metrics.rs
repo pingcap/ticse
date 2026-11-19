@@ -59,6 +59,13 @@ lazy_static! {
         &["keyspace_id", "blocked"]
     )
     .unwrap();
+    static ref BARRIER_WAIT_SLICE: HistogramVec = register_histogram_vec!(
+        "rfstore_io_fair_keyspace_barrier_slice_seconds",
+        "Non-overlapping blocked-head time through each preceding barrier, including its predecessors or its physical batch.",
+        &["keyspace_id", "reason", "stage"],
+        exponential_buckets(0.000025, 2.0, 20).unwrap()
+    )
+    .unwrap();
     static ref KEYSPACE_BARRIER_WAIT: HistogramVec = register_histogram_vec!(
         "rfstore_io_fair_keyspace_barrier_wait_seconds",
         "Time from a missed fair selection to completion of the last preceding fence, per blocked MVCC unit.",
@@ -140,15 +147,15 @@ impl PersistSizeMetrics {
     }
 }
 
-pub(super) fn observe_barrier(unit: &PersistUnit) {
-    let reason = unit
-        .barrier_reason
-        .unwrap_or(BarrierReason::KeyspaceChange)
-        .as_str();
-    BARRIERS_BY_REASON.with_label_values(&[reason]).inc();
+pub(super) fn observe_barrier(unit: &PersistUnit) -> BarrierReason {
+    let reason = unit.barrier_reason.unwrap_or(BarrierReason::KeyspaceChange);
+    BARRIERS_BY_REASON
+        .with_label_values(&[reason.as_str()])
+        .inc();
     BARRIER_MVCC_BYTES
-        .with_label_values(&[reason])
+        .with_label_values(&[reason.as_str()])
         .inc_by(marked_mvcc_bytes(unit));
+    reason
 }
 
 fn marked_mvcc_bytes(unit: &PersistUnit) -> u64 {
@@ -172,6 +179,7 @@ struct KeyspaceSeries {
     label: String,
     fair: Option<FairSeries>,
     barrier: Option<(IntCounter, IntCounter, Histogram)>,
+    slices: HashMap<&'static str, (Histogram, Histogram)>,
     io_stage: Option<(Histogram, Histogram)>,
     last_active: Instant,
 }
@@ -181,6 +189,7 @@ impl KeyspaceSeries {
         Self {
             fair: None,
             barrier: None,
+            slices: HashMap::default(),
             io_stage: None,
             label,
             last_active: now,
@@ -205,6 +214,11 @@ impl KeyspaceSeries {
             let _ = KEYSPACE_MVCC_ENTRIES.remove_label_values(&[&self.label, "false"]);
             let _ = KEYSPACE_MVCC_ENTRIES.remove_label_values(&[&self.label, "true"]);
             let _ = KEYSPACE_BARRIER_WAIT.remove_label_values(&[&self.label]);
+        }
+        for reason in self.slices.keys() {
+            for stage in ["predecessors", "batch"] {
+                let _ = BARRIER_WAIT_SLICE.remove_label_values(&[&self.label, reason, stage]);
+            }
         }
         if self.io_stage.is_some() {
             let _ = KEYSPACE_IO_STAGE.remove_label_values(&[&self.label, "queue"]);
@@ -255,6 +269,36 @@ impl KeyspaceWriteMetrics {
                 fair.pending.set(fair.snapshot as i64);
             }
         }
+    }
+
+    /// Charge each missed MVCC head once per intervening physical fence.
+    pub(super) fn observe_slice(
+        &mut self,
+        unit: &PersistUnit,
+        reason: BarrierReason,
+        predecessors: Duration,
+        batch: Duration,
+    ) {
+        let (Some(id), Some(peer)) = (unit.keyspace_id, unit.peer_id) else {
+            return;
+        };
+        let mut has_entries = false;
+        unit.raft_wb
+            .read_peer_logs(peer, |logs| has_entries = !logs.is_empty());
+        if !has_entries {
+            return;
+        }
+        let series = self.get_series(id, Instant::now());
+        let label = &series.label;
+        let reason = reason.as_str();
+        let (prefix, physical) = series.slices.entry(reason).or_insert_with(|| {
+            (
+                BARRIER_WAIT_SLICE.with_label_values(&[label, reason, "predecessors"]),
+                BARRIER_WAIT_SLICE.with_label_values(&[label, reason, "batch"]),
+            )
+        });
+        prefix.observe(predecessors.as_secs_f64());
+        physical.observe(batch.as_secs_f64());
     }
 
     pub(super) fn observe(&mut self, unit: &PersistUnit, wait: Option<Duration>) {
