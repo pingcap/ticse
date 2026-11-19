@@ -858,7 +858,7 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let start = Instant::now_coarse();
+        let start = Instant::now();
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
