@@ -606,6 +606,8 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
+- Skip-scan probes count distinct keys before resolving MVCC versions or blobs.
+  A visible-row budget could read an arbitrarily long run of skipped keys.
 
 Why:
 

@@ -370,6 +370,15 @@ fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool
     })
 }
 
+/// Reports whether any scan in the DAG requests prefix skipping.
+fn dag_uses_skip_scan(exec_descriptors: &[tipb::Executor]) -> bool {
+    exec_descriptors.iter().any(|ed| match ed.get_tp() {
+        ExecType::TypeTableScan => ed.get_tbl_scan().has_skip_scan(),
+        ExecType::TypeIndexScan => ed.get_idx_scan().has_skip_scan(),
+        _ => false,
+    })
+}
+
 #[allow(clippy::explicit_counter_loop)]
 pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     executor_descriptors: Vec<tipb::Executor>,
@@ -385,6 +394,19 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
 )> {
+    if dag_uses_skip_scan(&executor_descriptors) {
+        // A terminal StreamAgg is supported by the plan, but it still buffers
+        // output. Keep it out of the separate byte-budget paging check.
+        let scan_pipeline = match executor_descriptors.split_last() {
+            Some((root, input)) if root.get_tp() == ExecType::TypeStreamAgg => input,
+            _ => &executor_descriptors,
+        };
+        if !can_resume_by_scanned_range_only(scan_pipeline) {
+            return Err(other_err!(
+                "Skip scan requires a row scan with optional Selection, Projection or terminal StreamAgg"
+            ));
+        }
+    }
     let executors_len = executor_descriptors.len();
     let mut executor_descriptors = executor_descriptors.into_iter();
     let mut first_ed = executor_descriptors
@@ -448,6 +470,9 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_unique(),
                     fill_extra_common_handles,
                     reschedule,
+                    descriptor
+                        .has_skip_scan()
+                        .then(|| descriptor.get_skip_scan()),
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -1640,6 +1665,88 @@ mod tests {
                 unsafe_executor,
             ]));
         }
+    }
+
+    #[test]
+    fn test_skip_scan_with_stream_aggregation_returns_grouped_max() {
+        use tidb_query_common::storage::{StubAccessor, test_fixture::FixtureStorage};
+        use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+        let mut scan = index_scan_descriptor(
+            1,
+            2,
+            vec![
+                column_with_type(1, FieldTypeTp::LongLong),
+                column_with_type(2, FieldTypeTp::LongLong),
+            ],
+        );
+        scan.mut_idx_scan().set_desc(true);
+        scan.mut_idx_scan()
+            .mut_skip_scan()
+            .set_prefix_column_count(1);
+        let mut agg = Executor::default();
+        agg.set_tp(ExecType::TypeStreamAgg);
+        agg.mut_aggregation()
+            .mut_group_by()
+            .push(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build());
+        agg.mut_aggregation().mut_agg_func().push(
+            ExprDefBuilder::aggr_func(ExprType::Max, FieldTypeTp::LongLong)
+                .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong))
+                .build(),
+        );
+
+        let mut dag = DagRequest::default();
+        dag.set_executors(vec![scan, agg].into());
+        dag.set_output_offsets(vec![1, 0]);
+        dag.set_encode_type(EncodeType::TypeDefault);
+
+        // Keep rejecting operators that can truncate or buffer scan output
+        // outside the terminal partial aggregation.
+        let mut with_limit = dag.clone();
+        with_limit.mut_executors().push(limit_descriptor(1));
+        let error = build_runner_for_test(with_limit)
+            .err()
+            .expect("Limit above StreamAgg");
+        assert!(error.to_string().contains("terminal StreamAgg"));
+
+        let mut ctx = EvalContext::default();
+        let mut key = |columns: &[Datum]| {
+            encode_index_seek_key(1, 2, &datum::encode_key(&mut ctx, columns).unwrap())
+        };
+        let rows = [[1, 10], [1, 20], [2, 30]]
+            .map(|[a, b]| (key(&[Datum::I64(a), Datum::I64(b)]), vec![]));
+        let mut range = super::KeyRange::default();
+        range.set_start(key(&[Datum::I64(1)]));
+        range.set_end(key(&[Datum::I64(3)]));
+        let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+            dag,
+            vec![range],
+            FixtureStorage::from(Vec::from(rows)),
+            StubAccessor::none(),
+            Deadline::from_now(Duration::from_secs(10)),
+            1024,
+            None,
+            Some(1),
+            u64::MAX,
+            None,
+            ScanRescheduleOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(runner.paging_size_bytes, None);
+        let (response, continuation) = block_on(runner.handle_request()).unwrap();
+        assert!(continuation.is_none());
+        assert_eq!(response.get_output_counts(), &[2]);
+        assert_eq!(response.get_chunks().len(), 1);
+        check_chunk(
+            &mut ctx,
+            vec![
+                vec![Datum::I64(2), Datum::I64(30)],
+                vec![Datum::I64(1), Datum::I64(20)],
+            ],
+            response.get_chunks()[0].clone(),
+            &[FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()],
+            EncodeType::TypeDefault,
+        );
     }
 
     #[test]

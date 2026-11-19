@@ -1498,6 +1498,8 @@ pub struct CloudStoreScanner {
     // Defer advancing the write iterator until the caller requests another
     // item, avoiding unnecessary read-ahead when the scan stops early.
     advance_write_on_next: bool,
+    // Cached entries dropped during a skip count toward cooperative scheduling.
+    skipped_lock_entries: usize,
     lower_bound: Bytes,
     upper_bound: Bytes,
     output_delete: bool,
@@ -1551,6 +1553,7 @@ impl CloudStoreScanner {
             stats,
             is_started: false,
             advance_write_on_next: false,
+            skipped_lock_entries: 0,
             lower_bound,
             upper_bound,
             output_delete,
@@ -1626,6 +1629,7 @@ impl CloudStoreScanner {
         self.lock_scanner
             .scanned_entries()
             .saturating_add(self.iter.iter_stats().keys)
+            .saturating_add(self.skipped_lock_entries)
     }
 
     #[maybe_async::both]
@@ -1756,6 +1760,39 @@ impl CloudStoreScanner {
 #[maybe_async::async_trait]
 impl super::Scanner for CloudStoreScanner {
     #[maybe_async]
+    async fn advance_to(&mut self, boundary: &[u8]) -> Result<()> {
+        const NEXTS_BEFORE_SEEK: usize = 4;
+
+        debug_assert!(self.is_started);
+        let backward = self.iter.is_reverse();
+        let should_skip = |key: &[u8]| {
+            if backward {
+                key >= boundary
+            } else {
+                key < boundary
+            }
+        };
+
+        // Lock validation already covered the interval. Keep the cached
+        // read-through entries on the remaining side for the normal merge.
+        while self.lock_scanner.valid() && should_skip(self.lock_scanner.key()) {
+            self.lock_scanner.cached_read_through_locks.pop_front();
+            self.skipped_lock_entries += 1;
+            self.rescheduler.may_yield(self.scanned_entries()).await;
+        }
+
+        self.advance_write_on_next = false;
+        if self.iter.advance_to(boundary, NEXTS_BEFORE_SEEK).await {
+            self.stats.write.seek += 1;
+        }
+        if self.iter.met_newer_ts() {
+            mark_met_newer_ts_data(&mut self.met_newer_ts_data);
+        }
+        self.rescheduler.may_yield(self.scanned_entries()).await;
+        Ok(())
+    }
+
+    #[maybe_async]
     async fn next(&mut self) -> Result<Option<(Key, Value)>> {
         let result = self.next_inner().await?.map(|item| match item {
             CloudStoreScanItem::CommittedLock { key, entry } => (key, entry.value),
@@ -1820,6 +1857,7 @@ impl super::Scanner for CloudStoreScanner {
         let mut stats = std::mem::take(&mut self.stats);
         let (lock_keys, lock_total_size) = self.lock_scanner.take_iter_stats();
         let write_stats = self.iter.take_iter_stats();
+        self.skipped_lock_entries = 0;
         self.rescheduler.on_current_reset(orig_scanned_entries, 0);
         stats.total_size += lock_total_size + write_stats.total_size;
         stats.lock.next = lock_keys;
@@ -3452,6 +3490,132 @@ mod tests {
                 assert_eq!(stats.lock.bypass_resolved, 2);
                 assert_eq!(stats.lock.readthrough, 0);
             }
+        }
+    }
+
+    #[test]
+    fn test_skip_scan_seeks_write_and_keeps_read_through_locks() {
+        for desc in [false, true] {
+            let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+            let kb = engine.key_builder();
+            let mut keys = (600..623).map(|i| kb.i_to_outer_key(i)).collect::<Vec<_>>();
+            if desc {
+                keys.reverse();
+            }
+            for (i, key) in keys.iter().enumerate() {
+                if i != 8 {
+                    write_value(&applier_tx, key, b"write", 4, 5);
+                }
+            }
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            for (i, lock_type) in [
+                (2, LockType::Put),
+                (8, LockType::Put),
+                (9, LockType::Delete),
+            ] {
+                let key = &keys[i];
+                wb.put(
+                    LOCK_CF,
+                    key,
+                    &lock_bytes_with_type(key, 10, lock_type),
+                    0,
+                    &[],
+                    0,
+                );
+            }
+            write_data(wb, &applier_tx);
+
+            let scanner = |access_locks| {
+                CloudStoreScanner::new(
+                    engine.get_shard(1).unwrap().new_snap_access(),
+                    desc,
+                    false,
+                    TsSet::Empty,
+                    access_locks,
+                    20,
+                    Some(Key::from_raw(&kb.i_to_outer_key(600))),
+                    Some(Key::from_raw(&kb.i_to_outer_key(623))),
+                    false,
+                    false,
+                    false,
+                    StorageRuntimeConfig::default(),
+                )
+                .unwrap()
+            };
+            // A conflict prevents emitting the initial write in scan order.
+            let err = scanner(TsSet::Empty).next().unwrap_err();
+            assert_scan_key_is_locked(err, &keys[2], 10);
+
+            let mut scanner = scanner(TsSet::from_u64s(vec![10]));
+            let next = |scanner: &mut CloudStoreScanner| {
+                let (key, value) = scanner.next().unwrap().unwrap();
+                (key.into_raw().unwrap(), value)
+            };
+            assert_eq!(next(&mut scanner), (keys[0].clone(), b"write".to_vec()));
+            scanner.advance_to(&keys[if desc { 7 } else { 8 }]).unwrap();
+            assert_eq!(next(&mut scanner), (keys[8].clone(), b"value".to_vec()));
+            assert_eq!(next(&mut scanner), (keys[10].clone(), b"write".to_vec()));
+
+            scanner
+                .advance_to(&keys[if desc { 17 } else { 18 }])
+                .unwrap();
+            assert_eq!(next(&mut scanner), (keys[18].clone(), b"write".to_vec()));
+            let stats = TxnScanner::take_statistics(&mut scanner);
+            assert_eq!(stats.lock.seek, 1);
+            assert_eq!(stats.lock.readthrough_used, 2);
+            assert_eq!(stats.write.seek, 3);
+        }
+    }
+
+    #[test]
+    fn test_skip_scan_bounds_the_probe_through_invisible_keys() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let key = |i| kb.i_to_outer_key(i);
+        for i in 600..624 {
+            let commit_ts = if [600, 601, 622, 623].contains(&i) {
+                5
+            } else {
+                31
+            };
+            write_value(&applier_tx, &key(i), b"value", commit_ts - 1, commit_ts);
+        }
+
+        for (desc, use_async) in [(false, false), (true, true)] {
+            let mut scanner = new_reused_range_scanner(&engine, desc, use_async, 600, 624);
+            let (first, adjacent, boundary, remaining) = if desc {
+                (623, 622, 602, 601)
+            } else {
+                (600, 601, 622, 622)
+            };
+            let advance = |scanner: &mut CloudStoreScanner, boundary: usize| {
+                let key = key(boundary);
+                if use_async {
+                    block_on(scanner.advance_to_async(&key)).unwrap();
+                } else {
+                    scanner.advance_to(&key).unwrap();
+                }
+            };
+            let next_key = |scanner: &mut CloudStoreScanner| {
+                next_reused_range_row(scanner, use_async).unwrap().0
+            };
+            assert_eq!(next_key(&mut scanner), key(first));
+
+            // A short skip can land on the adjacent key without a write seek.
+            advance(&mut scanner, if desc { first } else { adjacent });
+            assert_eq!(next_key(&mut scanner), key(adjacent));
+            let stats = TxnScanner::take_statistics(&mut scanner);
+            assert_eq!(stats.write.seek, 1);
+
+            // Every key between these two groups is newer than the read ts.
+            // The probe should seek after four raw steps.
+            advance(&mut scanner, boundary);
+            assert_eq!(next_key(&mut scanner), key(remaining));
+            let stats = TxnScanner::take_statistics(&mut scanner);
+            assert_eq!(stats.lock.seek, 0);
+            assert_eq!(stats.write.seek, 1);
+            assert_eq!(stats.write.next, if desc { 6 } else { 5 });
         }
     }
 
