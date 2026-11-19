@@ -981,6 +981,14 @@ impl<Pk: PkType> DedicatedFile<Pk> {
                 lo + relative
             }
         };
+        // The final doc ID is a sentinel and cannot start a handle block.
+        if block_idx >= docids.len().saturating_sub(1) {
+            bail!(
+                "Handle block index {} out of bounds for doc id {}",
+                block_idx,
+                doc_id
+            );
+        }
         let local_idx = doc_id - docids[block_idx] as usize;
         Ok((block_idx, local_idx))
     }
