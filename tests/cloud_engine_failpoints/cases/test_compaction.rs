@@ -6,12 +6,12 @@ use std::{thread, time::Duration};
 use futures::executor::block_on;
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, must_wait};
-use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
-    defer,
-};
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use super::{i_to_key, i_to_keyspace_key, i_to_val};
+use super::{
+    i_to_key, i_to_keyspace_key, i_to_val,
+    test_file_gc::{DISK_STATS_FAILPOINT, HEALTHY_DISK_STATS, mock_healthy_disk},
+};
 use crate::cases::alloc_node_id;
 
 #[test]
@@ -103,6 +103,7 @@ fn test_resume_failed_compaction() {
 // is set, then drops once it is removed.
 #[test]
 fn test_resume_failed_file_gc_compaction() {
+    let _disk = mock_healthy_disk();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
@@ -175,6 +176,7 @@ fn test_resume_failed_file_gc_compaction() {
 // file-GC off permanently.
 #[test]
 fn test_file_gc_skipped_on_critical_low_space() {
+    let _disk = mock_healthy_disk();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
@@ -201,17 +203,18 @@ fn test_file_gc_skipped_on_critical_low_space() {
     let tombs_before = kv.get_shard_stat(region_id).tombs;
     assert!(tombs_before > 0);
 
-    // Force the disk to read as critically low so the tick bails at the gate.
-    let low_space_fp = "engine_is_critical_low_space";
-    fail::cfg(low_space_fp, "return").unwrap();
-    defer!(fail::remove(low_space_fp));
+    // Set 1% available and wait for the store's periodic sampler to observe it.
+    fail::cfg(DISK_STATS_FAILPOINT, "return(1000000000,10000000)").unwrap();
+    must_wait(
+        || kv.is_critical_low_space(),
+        10,
+        || "store did not observe critically low disk space".to_string(),
+    );
     let skip_count = || {
         kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
             .with_label_values(&["critical_low_space"])
             .get()
     };
-    let skips_before = skip_count();
-
     // Advance the safe point so the tick would otherwise compact.
     let safe_point = client.get_ts();
     block_on(pd_client.advance_txn_safe_point(keyspace_id, safe_point)).unwrap();
@@ -219,12 +222,12 @@ fn test_file_gc_skipped_on_critical_low_space() {
     block_on(cluster.update_gc_states_immediately()).unwrap();
 
     // The gate fires (the skip counter climbs) and no data is dropped.
+    let skips_before = skip_count();
     must_wait(
         || skip_count() > skips_before,
         30,
         || "low-space gate never recorded a skip".to_string(),
     );
-    thread::sleep(Duration::from_secs(2));
     assert_eq!(
         kv.get_shard_stat(region_id).tombs,
         tombs_before,
@@ -232,7 +235,7 @@ fn test_file_gc_skipped_on_critical_low_space() {
     );
 
     // Once space recovers, the tick resumes and reclaims the tombstones.
-    fail::remove(low_space_fp);
+    fail::cfg(DISK_STATS_FAILPOINT, HEALTHY_DISK_STATS).unwrap();
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
         60,
