@@ -1197,7 +1197,8 @@ The DFS file read path combines a configurable in-flight request limit with
 kvengine's non-blocking cache-read memory admission.
 Online `capture` and `file_refs` dumps share a separate per-Store semaphore
 sized to half of the Store's CPU quota, rounded down with a minimum concurrency
-of one, and a 512 MiB response limit. Capture also uses a 1 GiB weighted memory
+of one, and a 512 MiB response limit. A leadership check timeout returns HTTP
+503 and releases the dump permit. Capture also uses a 1 GiB weighted memory
 budget, charging twice the captured memtable skiplist KV bytes in 16 MiB units.
 The memory permit remains attached to the response body until it is consumed
 or dropped. These endpoints do not consume the legacy snapshot-cache

@@ -237,6 +237,7 @@ const SNAPSHOT_LOCK_CHECK_ERROR: &str = "error";
 const SNAPSHOT_PAYLOAD_MEMTABLE: &str = "memtable";
 const SNAPSHOT_PAYLOAD_SNAPSHOT: &str = "snapshot";
 const SNAPSHOT_PAYLOAD_RESPONSE: &str = "response";
+const SNAPSHOT_CHECK_LEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Current metadata-only file-reference response version.
 pub const ONLINE_SNAPSHOT_CAPABILITY_VERSION: u32 = 1;
 const ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
@@ -1113,17 +1114,25 @@ impl StatusServer {
                 callback,
             },
         );
-        let mut res = fut.await.map_err(|err| {
-            let msg = format!(
-                "{}:{}:{} check leader channel error: {:?}",
-                ctx.kvengine.get_engine_id(),
-                shard_id,
-                shard_ver,
-                err
-            );
-            error!("{}", msg);
-            make_response(StatusCode::INTERNAL_SERVER_ERROR, msg)
-        })?;
+        let mut res = tokio::time::timeout(SNAPSHOT_CHECK_LEADER_TIMEOUT, fut)
+            .await
+            .map_err(|_| {
+                make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("check leader timed out for shard {shard_id}:{shard_ver}"),
+                )
+            })?
+            .map_err(|err| {
+                let msg = format!(
+                    "{}:{}:{} check leader channel error: {:?}",
+                    ctx.kvengine.get_engine_id(),
+                    shard_id,
+                    shard_ver,
+                    err
+                );
+                error!("{}", msg);
+                make_response(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            })?;
         let mut header = res.response.take_header();
         if !header.has_error() {
             return Ok(());
