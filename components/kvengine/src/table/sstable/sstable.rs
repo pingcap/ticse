@@ -8,7 +8,10 @@ use std::{
     future::Future,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 use api_version::ApiV2;
@@ -577,7 +580,16 @@ impl SsTableCore {
             }
             end = offset;
         }
-        Ok(Arc::new(index))
+        Ok(Arc::new(self.track_current_index(index)))
+    }
+
+    fn track_current_index(&self, mut index: Index) -> Index {
+        if self.start_off == 0
+            && matches!(&self.cache, BlockCache::Quick(cache) if cache.track_reuse)
+        {
+            index.enable_heat();
+        }
+        index
     }
 
     fn old_index_cache_key(&self) -> BlockCacheKey {
@@ -618,8 +630,10 @@ impl SsTableCore {
             .ok_or(table::Error::InvalidFileSize)? as usize;
         let key = self.index_cache_key();
         if fill_cache {
-            self.cache
-                .try_get_index_with(key, || self.init_index(offset, length))
+            self.cache.try_get_index_with(key, || {
+                self.init_index(offset, length)
+                    .map(|i| self.track_current_index(i))
+            })
         } else if let Some(index) = self.cache.get_cached_index(&key) {
             Ok(index)
         } else {
@@ -670,8 +684,14 @@ impl SsTableCore {
         } else {
             self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
         };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
-            .await
+        let block = self
+            .load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+            .await?;
+        if let Some(slots) = idx.heat.as_ref().filter(|_| fill_cache) {
+            let slot = &slots[pos & (slots.len() - 1)];
+            slot.record(pos as u32, HEAT_SECOND.load(Relaxed));
+        }
+        Ok(block)
     }
 
     fn load_block_by_addr_len(
@@ -989,6 +1009,55 @@ impl SsTableCore {
     }
 }
 
+// Two small direct-mapped samples per slot. A one-pass scan can replace the
+// first observation, but cannot evict a repeatedly-read candidate.
+#[derive(Default)]
+struct HeatSlot {
+    seen: AtomicU64,
+    reused: AtomicU64,
+}
+
+static HEAT_SECOND: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn refresh_heat_clock() {
+    HEAT_SECOND.fetch_max(heat_seconds(), Relaxed);
+}
+
+fn heat_seconds() -> u32 {
+    tikv_util::time::Instant::now_coarse().second() as u32
+}
+
+impl HeatSlot {
+    const MAX_AGE_SECS: u32 = 30;
+
+    fn recent(stamp: u64, now: u32) -> bool {
+        stamp != 0 && now.wrapping_sub((stamp >> 32) as u32) <= Self::MAX_AGE_SECS
+    }
+
+    fn candidate(&self, now: u32) -> Option<u32> {
+        let stamp = self.reused.load(Relaxed);
+        Self::recent(stamp, now).then(|| stamp as u32 - 1)
+    }
+
+    fn record(&self, pos: u32, now: u32) {
+        // The largest representable SST has fewer than u32::MAX blocks.
+        let key = pos + 1;
+        let stamp = (u64::from(now) << 32) | u64::from(key);
+        let hot = self.reused.load(Relaxed);
+        if hot == stamp {
+            return;
+        }
+        let seen = self.seen.load(Relaxed);
+        if (seen as u32 == key && Self::recent(seen, now))
+            || (hot as u32 == key && Self::recent(hot, now))
+        {
+            self.reused.store(stamp, Relaxed);
+        } else {
+            self.seen.store(stamp, Relaxed);
+        }
+    }
+}
+
 // Used in sstable and blobtable.
 #[derive(Clone)]
 pub struct Index {
@@ -997,6 +1066,7 @@ pub struct Index {
     block_addrs: Bytes,
     block_keys: Bytes,
     encoded_len: usize,
+    heat: Option<Arc<[HeatSlot]>>,
 }
 
 impl Index {
@@ -1068,6 +1138,27 @@ impl Index {
             block_addrs,
             block_keys,
             encoded_len,
+            heat: None,
+        })
+    }
+
+    fn enable_heat(&mut self) {
+        let slots = self.num_blocks().min(64).next_power_of_two();
+        self.heat = Some((0..slots).map(|_| HeatSlot::default()).collect());
+    }
+
+    pub(crate) fn recent_reused_blocks(&self) -> impl std::iter::Iterator<Item = u32> + '_ {
+        let now = heat_seconds();
+        self.heat
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(move |slot| slot.candidate(now))
+    }
+
+    pub(crate) fn recently_reused(&self, pos: u32) -> bool {
+        self.heat.as_ref().is_some_and(|slots| {
+            slots[pos as usize & (slots.len() - 1)].candidate(heat_seconds()) == Some(pos)
         })
     }
 
@@ -1204,6 +1295,9 @@ impl Index {
         // keep that whole allocation alive. Count the encoded block once, and
         // let the caller add `size_of::<Index>()` for the slice handles.
         self.encoded_len
+            + self.heat.as_deref().map_or(0, |slots| {
+                std::mem::size_of_val(slots) + 2 * size_of::<usize>()
+            })
     }
 }
 
@@ -1282,7 +1376,10 @@ type QuickBlockCacheInner = quick_cache::sync::Cache<BlockCacheKey, CacheItem, B
 
 /// Opaque handle for the quick-cache backed block cache.
 #[derive(Clone)]
-pub struct QuickBlockCache(Arc<QuickBlockCacheInner>);
+pub struct QuickBlockCache {
+    entries: Arc<QuickBlockCacheInner>,
+    track_reuse: bool,
+}
 
 #[derive(Clone)]
 pub enum BlockCache {
@@ -1294,6 +1391,13 @@ pub enum BlockCache {
 }
 
 impl BlockCache {
+    pub(crate) fn track_reused_blocks(&mut self) {
+        if let Self::Quick(cache) = self {
+            refresh_heat_clock();
+            cache.track_reuse = true;
+        }
+    }
+
     pub fn new(tp: BlockCacheType, max_capacity: u64, block_size: usize) -> Self {
         if max_capacity == 0 {
             return BlockCache::None;
@@ -1317,7 +1421,10 @@ impl BlockCache {
                     quick_cache::DefaultHashBuilder::default(),
                     quick_cache::sync::DefaultLifecycle::default(),
                 );
-                Self::Quick(QuickBlockCache(Arc::new(cache)))
+                Self::Quick(QuickBlockCache {
+                    entries: Arc::new(cache),
+                    track_reuse: false,
+                })
             }
             BlockCacheType::None => Self::None,
         }
@@ -1326,13 +1433,13 @@ impl BlockCache {
     /// Peek without recording a foreground access or waiting on a busy shard.
     pub(crate) fn peek_for_transfer(&self, key: &BlockCacheKey) -> Option<CacheItem> {
         match self {
-            Self::Quick(cache) => cache.0.try_peek(key).ok().flatten(),
+            Self::Quick(cache) => cache.entries.try_peek(key).ok().flatten(),
             Self::None => None,
         }
     }
 
     pub(crate) fn missing_for_transfer(&self, key: &BlockCacheKey) -> bool {
-        matches!(self, Self::Quick(cache) if matches!(cache.0.try_contains_key(key), Ok(false)))
+        matches!(self, Self::Quick(cache) if matches!(cache.entries.try_contains_key(key), Ok(false)))
     }
 
     /// A concurrent foreground initializer or a resident entry takes priority.
@@ -1341,7 +1448,7 @@ impl BlockCache {
             return false;
         };
         match cache
-            .0
+            .entries
             .entry(&key, Some(std::time::Duration::ZERO), |_, _| {
                 quick_cache::sync::EntryAction::Retain(())
             }) {
@@ -1353,7 +1460,7 @@ impl BlockCache {
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
         self.report_cache_lookup();
         match self {
-            Self::Quick(cache) => match cache.0.get(key) {
+            Self::Quick(cache) => match cache.entries.get(key) {
                 Some(CacheItem::Block(bytes)) => Some(bytes),
                 _ => None,
             },
@@ -1366,7 +1473,7 @@ impl BlockCache {
     fn get_cached_index(&self, key: &BlockCacheKey) -> Option<Arc<Index>> {
         self.report_cache_lookup();
         match self {
-            Self::Quick(cache) => match cache.0.get(key) {
+            Self::Quick(cache) => match cache.entries.get(key) {
                 Some(CacheItem::Index(index)) => Some(index),
                 _ => None,
             },
@@ -1377,7 +1484,7 @@ impl BlockCache {
     #[cfg(test)]
     fn contains_filter(&self, key: &BlockCacheKey) -> bool {
         match self {
-            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Filter(_))),
+            Self::Quick(cache) => matches!(cache.entries.peek(key), Some(CacheItem::Filter(_))),
             Self::None => false,
         }
     }
@@ -1393,7 +1500,7 @@ impl BlockCache {
         };
         self.report_cache_lookup();
         let res = match self {
-            Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
+            Self::Quick(cache) => cache.entries.get_or_insert_with(&key, init),
             Self::None => init(),
         };
         match res? {
@@ -1405,7 +1512,7 @@ impl BlockCache {
     #[cfg(test)]
     fn contains_index(&self, key: &BlockCacheKey) -> bool {
         match self {
-            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Index(_))),
+            Self::Quick(cache) => matches!(cache.entries.peek(key), Some(CacheItem::Index(_))),
             Self::None => false,
         }
     }
@@ -1421,7 +1528,7 @@ impl BlockCache {
         };
         self.report_cache_lookup();
         let res = match self {
-            Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
+            Self::Quick(cache) => cache.entries.get_or_insert_with(&key, init),
             Self::None => init(),
         };
         match res? {
@@ -1441,7 +1548,7 @@ impl BlockCache {
         };
         self.report_cache_lookup();
         let res = match self {
-            Self::Quick(cache) => cache.0.get_or_insert_with(&key, || {
+            Self::Quick(cache) => cache.entries.get_or_insert_with(&key, || {
                 init().map(|block| CacheItem::Block(detach_from_shared_buffer(block)))
             }),
             Self::None => return init(),
@@ -1485,7 +1592,7 @@ impl BlockCache {
                     init.await
                         .map(|block| CacheItem::Block(detach_from_shared_buffer(block)))
                 };
-                cache.0.get_or_insert_async(&key, init).await
+                cache.entries.get_or_insert_async(&key, init).await
             }
         };
         match res? {
@@ -1512,14 +1619,14 @@ impl BlockCache {
 
     pub fn weighted_size(&self) -> u64 {
         match self {
-            Self::Quick(cache) => cache.0.weight(),
+            Self::Quick(cache) => cache.entries.weight(),
             Self::None => 0,
         }
     }
 
     pub fn capacity(&self) -> Option<u64> {
         match self {
-            Self::Quick(cache) => Some(cache.0.capacity()),
+            Self::Quick(cache) => Some(cache.entries.capacity()),
             Self::None => None,
         }
     }
@@ -1527,7 +1634,7 @@ impl BlockCache {
     pub fn set_capacity(&self, max_capacity: u64) -> std::result::Result<(), &'static str> {
         match self {
             Self::Quick(cache) => {
-                cache.0.set_capacity(max_capacity);
+                cache.entries.set_capacity(max_capacity);
                 Ok(())
             }
             Self::None => Err("block cache is disabled"),
@@ -1925,6 +2032,7 @@ mod tests {
             block_addrs: Bytes::from(vec![0; BLOCK_ADDR_SIZE]),
             block_keys: Bytes::from_static(b"k"),
             encoded_len,
+            heat: None,
         }
     }
 
@@ -3103,6 +3211,122 @@ mod tests {
             while next_version_async!(it) {}
             assert!(it.is_next_version_sync());
             assert!(!next_version_async!(it));
+        }
+    }
+
+    #[test]
+    fn test_heat_expires_and_one_pass_collisions_preserve_reuse() {
+        let slot = HeatSlot::default();
+        slot.record(0, 10);
+        assert_eq!(slot.reused.load(Relaxed), 0);
+        slot.record(0, 11);
+        slot.record(64, 12);
+        let hot = slot.reused.load(Relaxed);
+        assert_eq!(hot as u32, 1);
+        assert!(!HeatSlot::recent(hot, 42));
+        slot.record(64, 43);
+        assert_eq!(slot.reused.load(Relaxed), hot);
+        slot.record(64, 44);
+        assert_eq!(slot.reused.load(Relaxed) as u32, 65);
+    }
+
+    #[test]
+    #[ignore = "paired timing of resident foreground reads"]
+    fn measure_read_heat_overhead() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut keys = generate_key_values("key", 8192);
+        for (_, value) in &mut keys {
+            *value = "x".repeat(256);
+        }
+        let fixture = build_test_table_with_kvs(&keys);
+        let mut cache = BlockCache::new(BlockCacheType::Quick, 64 << 20, 4096);
+        cache.track_reused_blocks();
+        let table = &SsTable::new(
+            fixture.file.clone(),
+            cache.clone(),
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let BlockCache::Quick(cache) = cache else {
+            unreachable!()
+        };
+        let index_key = table.index_cache_key();
+        let index = table.load_index(true);
+        let slots = index.heat.clone();
+        println!(
+            "fixture keys={} value_bytes=256 blocks={} slots={}",
+            keys.len(),
+            index.num_blocks(),
+            slots.as_ref().unwrap().len()
+        );
+        assert!(index.num_blocks() > 4 * slots.as_ref().unwrap().len());
+        for pos in 0..index.num_blocks() {
+            table
+                .load_block(&index, pos, &mut Vec::new(), &mut Vec::new(), true)
+                .unwrap();
+        }
+        drop(index);
+        for workers in [1, 8] {
+            for (key_count, rows) in [
+                (32, 1),
+                (keys.len(), 1),
+                (keys.len(), 40),
+                (keys.len(), 400),
+            ] {
+                let operations = if rows == 1 { 32_768 } else { 262_144 / rows };
+                for pair in 0..9 {
+                    for enabled in [pair % 2, 1 - pair % 2] {
+                        // Keep the exact index allocation, cache shards and contents
+                        // identical in both arms. All worker threads have joined.
+                        let (_, CacheItem::Index(mut index)) =
+                            cache.entries.remove(&index_key).unwrap()
+                        else {
+                            unreachable!()
+                        };
+                        Arc::get_mut(&mut index).unwrap().heat =
+                            if enabled == 1 { slots.clone() } else { None };
+                        cache.entries.insert(index_key, CacheItem::Index(index));
+                        let keys = &keys[..key_count];
+                        refresh_heat_clock();
+                        let begin = Instant::now();
+                        std::thread::scope(|scope| {
+                            for worker in 0..workers {
+                                scope.spawn(move || {
+                                    let mut value = Vec::new();
+                                    for i in 0..operations {
+                                        let key = keys
+                                            [(i * 4051 + worker * 977) % (key_count - rows + 1)]
+                                            .0
+                                            .as_bytes();
+                                        if rows > 1 {
+                                            let mut scan = table.new_iterator(false, true);
+                                            scan.seek(InnerKey::from_inner_buf(key));
+                                            for _ in 0..rows {
+                                                black_box(scan.value());
+                                                scan.next();
+                                            }
+                                            continue;
+                                        }
+                                        let found = table.get(
+                                            InnerKey::from_inner_buf(key),
+                                            u64::MAX,
+                                            farmhash::fingerprint64(key),
+                                            &mut value,
+                                            1,
+                                        );
+                                        assert!(!black_box(found).is_empty());
+                                    }
+                                });
+                            }
+                        });
+                        println!(
+                            "heat_bench workers={workers} keys={key_count} rows={rows} pair={pair} enabled={enabled} ns_per_op={:.2}",
+                            begin.elapsed().as_nanos() as f64 / (operations * workers) as f64
+                        );
+                    }
+                }
+            }
         }
     }
 

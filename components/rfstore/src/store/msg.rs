@@ -78,7 +78,6 @@ pub enum PeerMsg {
     ColdRegionTick(u64 /* sweep id */),
     ColdReadIndexTimeout,
     ColdLeaderProbeTimeout,
-    LeaderCacheTimeout(u128),
     LeaderCachePulled(u128),
 }
 
@@ -103,7 +102,7 @@ impl PeerMsg {
         match self {
             PeerMsg::RaftMessage(msg) => {
                 let entries = msg.get_message().get_entries();
-                let mut size = 0;
+                let mut size = msg.extra_ctx.len();
                 for entry in entries {
                     size += entry.data.len();
                 }
@@ -143,7 +142,6 @@ impl PeerMsg {
             PeerMsg::ColdRegionTick(_) => 18,
             PeerMsg::ColdReadIndexTimeout => 19,
             PeerMsg::ColdLeaderProbeTimeout => 20,
-            PeerMsg::LeaderCacheTimeout(_) => 21,
             PeerMsg::LeaderCachePulled(_) => 22,
         }
     }

@@ -1516,6 +1516,9 @@ impl Peer {
             send_msg.set_end_key(region.get_end_key().to_vec());
         }
 
+        if msg.get_msg_type() == eraftpb::MessageType::MsgTransferLeader {
+            send_msg.set_extra_ctx(self.take_cache_offer(&msg));
+        }
         send_msg.set_message(msg);
 
         Some(send_msg)
@@ -2001,7 +2004,7 @@ impl Peer {
                 self.clear_in_memory_pessimistic_locks();
             }
             self.last_ready_role = ss.raft_state;
-            self.cache_handoff = None;
+            self.cache_role_changed();
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
@@ -4373,9 +4376,6 @@ impl Peer {
     }
 
     fn pre_transfer_leader(&mut self, ctx: &RaftContext, peer: &metapb::Peer) -> bool {
-        let Some(context) = self.cache_probe(ctx, peer.get_id()) else {
-            return true;
-        };
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             let pending_conf_index = self.raft_group.raft.pending_conf_index;
@@ -4396,7 +4396,7 @@ impl Peer {
         self.raft_group.ping();
         let mut msg = eraftpb::Message::new();
         msg.set_to(peer.get_id());
-        msg.set_context(context);
+        msg.set_context(self.cache_probe(ctx, peer.get_id()));
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_from(self.peer_id());
         // log term here represents the term of last log. For leader, the term of last
@@ -5034,6 +5034,7 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         msg: &eraftpb::Message,
+        extra: Vec<u8>,
     ) {
         let pending_snapshot =
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
@@ -5048,7 +5049,7 @@ impl Peer {
             return;
         }
 
-        let Some(context) = self.on_cache_invitation(ctx, msg) else {
+        let Some(context) = self.on_cache_invitation(ctx, msg, extra) else {
             return;
         };
         let mut msg = eraftpb::Message::new();

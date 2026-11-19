@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Memory-only preparation of a follower's current WRITE_CF SST cache.
-//! A source lease is issued by the leader FSM only after the initial ACK.
+//! Cache offers and fetches have no role in deciding Raft readiness.
 
 use std::{
     collections::HashMap,
@@ -44,19 +44,17 @@ use crate::{
 };
 
 /// Versioned internal status endpoint for a single SST batch.
-pub const PATH: &str = "/kvengine/leader-cache/v1";
-/// Maximum preparation wait after the initial pre-transfer ACK.
+pub const PATH: &str = "/kvengine/leader-cache/v2";
+/// Lifetime of a best-effort cache offer.
 pub const TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_FRAME: usize = 1 << 20;
 const MAX_REQUEST: usize = 16 << 10;
 const MAX_POSITIONS: usize = 64;
 const TABLES_PER_BATCH: usize = 8;
+const TABLES_TO_INSPECT: usize = 32;
+const OFFER_RECORD_SIZE: usize = 16;
 const FILTER: u32 = u32::MAX;
 const INDEX: u32 = u32::MAX - 1;
-// Opted-in v1 clients accept this flag in the group's examined-position count.
-const ACCEPT_END_BLOCK_SCAN: &str = "x-tikv-cache-end-block-scan";
-const END_BLOCK_SCAN: u32 = 1 << 31;
-
 type Sessions = Arc<Mutex<HashMap<u128, (IdVer, Instant)>>>;
 
 /// Directional admission is independent so two Stores can exchange leaders at
@@ -78,13 +76,23 @@ struct TransferClient {
 
 /// Dropping the FSM's lease revokes subsequent fetches for this transfer.
 pub struct SourceLease {
-    token: u128,
+    token: Option<u128>,
     sessions: Sessions,
+}
+
+impl SourceLease {
+    /// The intended target has won its election. Its single authenticated
+    /// fetch can still consume this ticket until the original deadline.
+    pub fn allow_final_fetch(mut self) {
+        self.token = None;
+    }
 }
 
 impl Drop for SourceLease {
     fn drop(&mut self) {
-        self.sessions.lock().remove(&self.token);
+        if let Some(token) = self.token {
+            self.sessions.lock().remove(&token);
+        }
     }
 }
 
@@ -119,6 +127,14 @@ impl CacheTransfer {
         Ok(())
     }
 
+    /// Refresh the shared monotonic second on the existing Store tick so
+    /// foreground block reads only load an atomic.
+    pub fn refresh_heat_clock(&self) {
+        if self.concurrency != 0 {
+            crate::table::sstable::refresh_heat_clock();
+        }
+    }
+
     /// Both Store admission and an authenticated client must be available.
     pub fn enabled(&self) -> bool {
         self.concurrency != 0 && self.transport.get().is_some()
@@ -129,16 +145,15 @@ impl CacheTransfer {
         if tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
             return None;
         }
-        let mut sessions = self.sessions.lock();
+        let mut sessions = self.sessions.try_lock()?;
+        let now = Instant::now();
+        sessions.retain(|_, (_, expires)| *expires > now);
         if !self.enabled() || sessions.len() >= self.concurrency {
             return None;
         }
-        sessions.insert(
-            token,
-            (IdVer::new(region, version), Instant::now() + TIMEOUT),
-        );
+        sessions.insert(token, (IdVer::new(region, version), now + TIMEOUT));
         Some(SourceLease {
-            token,
+            token: Some(token),
             sessions: self.sessions.clone(),
         })
     }
@@ -183,6 +198,7 @@ struct TransferTable {
     sst: SsTable,
     index: Option<Arc<Index>>,
     blocks: Range<usize>,
+    range: ShardRange,
 }
 
 impl TransferTable {
@@ -199,7 +215,12 @@ impl TransferTable {
             let (start, end) = idx.seek_overlap_blocks(range.data_bound());
             start..end
         });
-        Self { sst, index, blocks }
+        Self {
+            sst,
+            index,
+            blocks,
+            range: range.clone(),
+        }
     }
 
     fn key(&self, pos: u32) -> Option<BlockCacheKey> {
@@ -214,6 +235,9 @@ impl TransferTable {
     }
 
     fn export(&self, cache: &BlockCache, pos: u32, frame: &mut Vec<u8>) -> bool {
+        if pos < INDEX && !self.index.as_ref().is_some_and(|i| i.recently_reused(pos)) {
+            return true;
+        }
         let Some(key) = self.key(pos) else {
             return true;
         };
@@ -221,7 +245,12 @@ impl TransferTable {
             return true;
         };
         // Reserve the record header, response header and trailing checksum.
-        let size = 20 + item.size();
+        let payload_size = if pos == INDEX {
+            self.sst.current_index_size() as usize
+        } else {
+            item.size()
+        };
+        let size = 20 + payload_size;
         if size + 20 > MAX_FRAME {
             return true;
         }
@@ -253,18 +282,13 @@ impl TransferTable {
         true
     }
 
-    // A source without a resident index cannot resolve any data position in
-    // this SST. An ordinary block miss still counts as progress on this page.
     fn export_positions(
         &self,
         cache: &BlockCache,
-        positions: impl ExactSizeIterator<Item = u32> + Clone,
+        positions: impl Iterator<Item = u32>,
         frame: &mut Vec<u8>,
         expires: Instant,
     ) -> Option<u32> {
-        if self.index.is_none() && positions.clone().all(|pos| pos < INDEX) {
-            return Some(END_BLOCK_SCAN | positions.len() as u32);
-        }
         let mut examined = 0;
         for pos in positions {
             if Instant::now() >= expires {
@@ -278,15 +302,14 @@ impl TransferTable {
         Some(examined)
     }
 
-    fn import(&self, cache: &BlockCache, requested: &[u32], frame: &[u8]) -> Result<(usize, bool)> {
+    fn import(&mut self, cache: &BlockCache, requested: &[u32], frame: &[u8]) -> Result<()> {
         ensure!(frame.len() >= 16, "short cache frame");
         let (mut body, mut crc) = frame.split_at(frame.len() - 4);
         ensure!(
             crc32fast::hash(body) == crc.get_u32_le() && body.get_u64_le() == self.sst.id(),
             "cache frame checksum or SST mismatch"
         );
-        let progress = body.get_u32_le();
-        let count = (progress & !END_BLOCK_SCAN) as usize;
+        let count = body.get_u32_le() as usize;
         ensure!(
             count > 0 && count <= requested.len(),
             "invalid cache batch progress"
@@ -329,6 +352,9 @@ impl TransferTable {
                         .sst
                         .decode_transfer_index(Bytes::copy_from_slice(payload))?;
                     ensure!(index.num_blocks() > 0, "empty transferred index");
+                    let (start, end) = index.seek_overlap_blocks(self.range.data_bound());
+                    self.blocks = start..end;
+                    self.index = Some(index.clone());
                     CacheItem::Index(index)
                 }
                 _ => {
@@ -354,11 +380,32 @@ impl TransferTable {
                     .observe(size as f64);
             }
         }
-        Ok((count, progress & END_BLOCK_SCAN != 0))
+        Ok(())
     }
 }
 
 impl Engine {
+    /// Resolve the physical data block for a point in a compacted test Region.
+    #[cfg(feature = "testexport")]
+    pub fn test_point_block_key(&self, region: u64, key: &[u8]) -> Option<BlockCacheKey> {
+        let key = crate::table::InnerKey::from_outer_key(key);
+        let shard = self.get_shard(region)?;
+        let data = shard.get_data();
+        let sst = data.cfs[WRITE_CF]
+            .levels
+            .iter()
+            .flat_map(|l| l.tables.iter())
+            .find(|sst| sst.smallest() <= key && key <= sst.biggest())?;
+        let index = sst.load_index(true);
+        sst.transfer_block_key(&index, index.seek_block(key).checked_sub(1)?)
+    }
+
+    /// Observe publication without recording a cache hit or issuing a read.
+    #[cfg(feature = "testexport")]
+    pub fn test_block_resident(&self, key: &BlockCacheKey) -> bool {
+        matches!(self.cache.peek_for_transfer(key), Some(CacheItem::Block(_)))
+    }
+
     fn find_transfer_table(
         &self,
         region: IdVer,
@@ -387,16 +434,12 @@ impl Engine {
     // A request starts with its lease token. Each length-delimited group contains
     // a file ID, its smallest key and up to 64 positions. Responses preserve
     // group order. A short response acknowledges just the examined positions.
-    fn export_cache_frame(
-        &self,
-        mut request: &[u8],
-        accept_end_block_scan: bool,
-    ) -> Option<Vec<u8>> {
+    fn export_cache_frame(&self, mut request: &[u8]) -> Option<Vec<u8>> {
         if request.len() < 16 {
             return None;
         }
         let token = request.get_u128_le();
-        let (region, expires) = *self.cache_transfer.sessions.lock().get(&token)?;
+        let (region, expires) = self.cache_transfer.sessions.lock().remove(&token)?;
         let mut frame = Vec::new();
         let mut groups = 0;
         while !request.is_empty() {
@@ -429,25 +472,19 @@ impl Engine {
                 .chunks_exact(4)
                 .map(|p| u32::from_le_bytes(p.try_into().unwrap()));
             let requested = positions.len() as u32;
-            let progress =
-                if let Some((sst, range)) = self.find_transfer_table(region, file, smallest) {
-                    let need_blocks = positions.clone().any(|pos| pos < INDEX);
-                    let table = TransferTable::new(sst, &range, &self.cache, need_blocks);
-                    table.export_positions(&self.cache, positions, &mut frame, expires)?
-                } else {
-                    END_BLOCK_SCAN | requested
-                };
-            let count = progress & !END_BLOCK_SCAN;
+            let count = if let Some((sst, range)) = self.find_transfer_table(region, file, smallest)
+            {
+                let need_blocks = positions.clone().any(|pos| pos < INDEX);
+                let table = TransferTable::new(sst, &range, &self.cache, need_blocks);
+                table.export_positions(&self.cache, positions, &mut frame, expires)?
+            } else {
+                requested
+            };
             if count == 0 {
                 frame.truncate(begin);
                 break;
             }
-            let progress = if accept_end_block_scan {
-                progress
-            } else {
-                count
-            };
-            frame[begin + 12..begin + 16].copy_from_slice(&progress.to_le_bytes());
+            frame[begin + 12..begin + 16].copy_from_slice(&count.to_le_bytes());
             let crc = crc32fast::hash(&frame[begin + 4..]);
             frame.put_u32_le(crc);
             let size = frame.len() - begin - 4;
@@ -474,9 +511,8 @@ impl Engine {
                 .clone()
                 .try_acquire_owned()
                 .ok()?;
-            let accept_end_block_scan = req.headers().contains_key(ACCEPT_END_BLOCK_SCAN);
             let buf = bounded_body(req.into_body(), MAX_REQUEST).await.ok()?;
-            let bytes = self.export_cache_frame(&buf, accept_end_block_scan)?;
+            let bytes = self.export_cache_frame(&buf)?;
             Some(Body::from(Bytes::from_owner(ResponseFrame {
                 bytes,
                 _permit: permit,
@@ -491,9 +527,75 @@ impl Engine {
         }
     }
 
-    /// Pull missing entries for at most eight live SSTs in one network round
-    /// trip. The peer FSM owns receive admission and the handoff deadline.
-    pub async fn pull_region_cache(&self, region: IdVer, token: u128, address: &str) -> Result<()> {
+    /// Encode only recently reused, resident blocks. Cap both the work on the
+    /// caller and the size of the invitation, including for shared large SSTs.
+    pub fn hot_cache_offer(&self, region: IdVer) -> Vec<u8> {
+        let Some(shard) = self.get_shard(region.id).filter(|s| s.ver == region.ver) else {
+            return Vec::new();
+        };
+        let Ok(guard) = shard.data.try_read() else {
+            return Vec::new();
+        };
+        let data = guard.clone();
+        drop(guard);
+        let tables = data.cfs[WRITE_CF].levels.iter().flat_map(|level| {
+            let (lo, hi) = shard.data_bound().get_overlap_data_sets(&level.tables);
+            &level.tables[lo..hi]
+        });
+        let mut offer = Vec::new();
+        let mut groups = 0;
+        for sst in tables.take(TABLES_TO_INSPECT) {
+            let table = TransferTable::new(sst.clone(), &shard.range, &self.cache, true);
+            let Some(index) = &table.index else { continue };
+            let mut blocks = index
+                .recent_reused_blocks()
+                .filter_map(|pos| {
+                    let key = table.key(pos)?;
+                    self.cache.peek_for_transfer(&key).map(|_| (pos, key))
+                })
+                .take(MAX_POSITIONS - 2)
+                .peekable();
+            if blocks.peek().is_none() {
+                continue;
+            }
+            let smallest = sst.smallest();
+            let header_size = 12 + smallest.len();
+            if offer.len() + header_size + OFFER_RECORD_SIZE > MAX_REQUEST {
+                continue;
+            }
+            offer.put_u64_le(sst.id());
+            offer.put_u16_le(smallest.len() as u16);
+            offer.extend_from_slice(&smallest);
+            let count_offset = offer.len();
+            offer.put_u16_le(0);
+            let mut count: u16 = 0;
+            for (pos, key) in blocks {
+                if offer.len() + OFFER_RECORD_SIZE > MAX_REQUEST {
+                    break;
+                }
+                offer.put_u32_le(pos);
+                offer.put_u64_le(key.origin_id);
+                offer.put_u32_le(key.origin_off);
+                count += 1;
+            }
+            offer[count_offset..count_offset + 2].copy_from_slice(&count.to_le_bytes());
+            groups += 1;
+            if groups == TABLES_PER_BATCH {
+                break;
+            }
+        }
+        offer
+    }
+
+    /// Fetch the missing subset of a source offer, verifying live SSTs again
+    /// before publication. Block positions are never enumerated on the target.
+    pub async fn pull_region_cache(
+        &self,
+        region: IdVer,
+        token: u128,
+        address: &str,
+        mut offer: &[u8],
+    ) -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
         let authority = address.parse::<hyper::http::uri::Authority>()?;
         let uri = hyper::Uri::builder()
@@ -514,66 +616,65 @@ impl Engine {
             uri,
             deadline,
         };
-        let (mut level, mut slot) = (0, 0);
-        while Instant::now() < deadline {
-            let mut window = Vec::with_capacity(TABLES_PER_BATCH);
+        let mut tables = Vec::new();
+        ensure!(offer.len() <= MAX_REQUEST, "oversized cache offer");
+        while !offer.is_empty() {
+            ensure!(
+                offer.len() >= 12 && tables.len() < TABLES_PER_BATCH,
+                "invalid cache offer"
+            );
+            let file = offer.get_u64_le();
+            let len = offer.get_u16_le() as usize;
+            let (smallest, mut rest) = offer
+                .split_at_checked(len)
+                .ok_or_else(|| anyhow!("invalid SST key"))?;
+            ensure!(rest.len() >= 2, "missing cache offer count");
+            let count = rest.get_u16_le() as usize;
+            ensure!(
+                (1..=MAX_POSITIONS - 2).contains(&count) && rest.len() >= OFFER_RECORD_SIZE * count,
+                "invalid cache offer count"
+            );
+            let (mut records, next) = rest.split_at(OFFER_RECORD_SIZE * count);
+            offer = next;
+            let Some((sst, range)) = self.find_transfer_table(region, file, smallest) else {
+                continue;
+            };
+            let table = TransferTable::new(sst, &range, &self.cache, true);
+            let mut positions = Vec::with_capacity(count + 2);
+            if table.sst.filter_size() > 0
+                && self
+                    .cache
+                    .missing_for_transfer(&table.sst.filter_cache_key())
             {
-                let shard = self
-                    .get_shard_with_ver(region.id, region.ver)
-                    .map_err(|e| anyhow!("{e}"))?;
-                let data = shard.get_data();
-                while window.len() < TABLES_PER_BATCH && Instant::now() < deadline {
-                    let Some(tables) = data.cfs[WRITE_CF].levels.get(level) else {
-                        break;
-                    };
-                    let (lo, hi) = shard.data_bound().get_overlap_data_sets(&tables.tables);
-                    slot = slot.max(lo);
-                    if slot >= hi {
-                        level += 1;
-                        slot = 0;
-                        continue;
-                    }
-                    let sst = &tables.tables[slot];
-                    slot += 1;
-                    if 28 + sst.smallest().len() + 4 * MAX_POSITIONS <= MAX_REQUEST {
-                        window.push(TableRequest::new(sst, &self.cache));
-                    }
+                positions.push(FILTER);
+            }
+            if table.index.is_none() {
+                positions.push(INDEX);
+            }
+            while !records.is_empty() {
+                let pos = records.get_u32_le();
+                let key = BlockCacheKey::new(records.get_u64_le(), records.get_u32_le());
+                if pos < INDEX
+                    && (table.index.is_none() || table.key(pos) == Some(key))
+                    && self.cache.missing_for_transfer(&key)
+                {
+                    positions.push(pos);
                 }
             }
-            if window.is_empty() {
-                break;
-            }
-            pull.warm_tables(&mut window).await?;
+            tables.push(TableRequest {
+                file,
+                smallest: smallest.to_vec(),
+                positions,
+            });
         }
-        Ok(())
+        pull.fetch(&tables).await
     }
 }
 
-// Only physical identities and positions cross a network await. Holding an SST
-// here can keep a whole in-memory file or an evicted index alive.
 struct TableRequest {
     file: u64,
     smallest: Vec<u8>,
-    next_block: Option<usize>,
     positions: Vec<u32>,
-}
-
-impl TableRequest {
-    fn new(sst: &SsTable, cache: &BlockCache) -> Self {
-        let mut positions = Vec::with_capacity(MAX_POSITIONS);
-        if sst.filter_size() > 0 && cache.missing_for_transfer(&sst.filter_cache_key()) {
-            positions.push(FILTER);
-        }
-        if cache.missing_for_transfer(&sst.index_cache_key()) {
-            positions.push(INDEX);
-        }
-        Self {
-            file: sst.id(),
-            smallest: sst.smallest().to_vec(),
-            next_block: Some(0),
-            positions,
-        }
-    }
 }
 
 struct Pull<'a> {
@@ -598,101 +699,57 @@ impl Pull<'_> {
         ))
     }
 
-    async fn warm_tables(&self, tables: &mut [TableRequest]) -> Result<()> {
-        self.fetch(tables).await?;
-        while tables.iter().any(|t| t.next_block.is_some()) && Instant::now() < self.deadline {
-            for request in tables.iter_mut() {
-                let Some(next) = request.next_block.take() else {
-                    continue;
-                };
-                let Some(table) = self.resolve(request, true) else {
-                    continue;
-                };
-                let start = next.max(table.blocks.start);
-                let end = table.blocks.end.min(start + MAX_POSITIONS);
-                for pos in start..end {
-                    if table
-                        .key(pos as u32)
-                        .is_some_and(|key| self.engine.cache.missing_for_transfer(&key))
-                    {
-                        request.positions.push(pos as u32);
-                    }
-                }
-                request.next_block = (end < table.blocks.end).then_some(end);
+    async fn fetch(&self, tables: &[TableRequest]) -> Result<()> {
+        let mut buf = Vec::new();
+        buf.put_u128_le(self.token);
+        let mut requested = Vec::with_capacity(tables.len());
+        for (slot, table) in tables.iter().enumerate() {
+            let positions = &table.positions;
+            if positions.is_empty() {
+                continue;
             }
-            self.fetch(tables).await?;
-            tokio::task::yield_now().await;
-        }
-        Ok(())
-    }
-
-    async fn fetch(&self, tables: &mut [TableRequest]) -> Result<()> {
-        while Instant::now() < self.deadline {
-            let mut buf = Vec::new();
-            buf.put_u128_le(self.token);
-            let mut requested = Vec::with_capacity(tables.len());
-            for (slot, table) in tables.iter().enumerate() {
-                let positions = &table.positions;
-                if positions.is_empty() {
-                    continue;
-                }
-                let key = &table.smallest;
-                let size = 10 + key.len() + 4 * positions.len();
-                if buf.len() + 2 + size > MAX_REQUEST {
-                    break;
-                }
-                buf.put_u16_le(size as u16);
-                buf.put_u64_le(table.file);
-                buf.put_u16_le(key.len() as u16);
-                buf.extend_from_slice(key);
-                for &pos in positions {
-                    buf.put_u32_le(pos);
-                }
-                requested.push(slot);
-            }
-            if requested.is_empty() {
+            let key = &table.smallest;
+            let size = 10 + key.len() + 4 * positions.len();
+            if buf.len() + 2 + size > MAX_REQUEST {
                 break;
             }
-            let response = self
-                .client
-                .request(
-                    Request::post(self.uri.clone())
-                        .header(ACCEPT_END_BLOCK_SCAN, "1")
-                        .body(Body::from(buf))?,
-                )
-                .await?;
-            ensure!(response.status().is_success(), "cache transfer declined");
-            let response = bounded_body(response.into_body(), MAX_FRAME).await?;
-            let mut body = response.as_slice();
-            ensure!(!body.is_empty(), "empty cache batch");
-            for slot in requested {
-                if body.is_empty() || Instant::now() >= self.deadline {
-                    break;
-                }
-                ensure!(body.len() >= 4, "short cache batch");
-                let len = body.get_u32_le() as usize;
-                let (frame, rest) = body
-                    .split_at_checked(len)
-                    .ok_or_else(|| anyhow!("invalid cache batch"))?;
-                body = rest;
-                let request = &mut tables[slot];
-                let need_blocks = request.positions[0] < INDEX;
-                let live = self.resolve(request, need_blocks);
-                if let Some(table) = live.filter(|t| !need_blocks || t.index.is_some()) {
-                    let (count, end_block_scan) =
-                        table.import(&self.engine.cache, &request.positions, frame)?;
-                    request.positions.drain(..count);
-                    if end_block_scan {
-                        request.next_block = None;
-                    }
-                } else {
-                    request.positions.clear();
-                    request.next_block = None;
-                }
+            buf.put_u16_le(size as u16);
+            buf.put_u64_le(table.file);
+            buf.put_u16_le(key.len() as u16);
+            buf.extend_from_slice(key);
+            for &pos in positions {
+                buf.put_u32_le(pos);
             }
-            if Instant::now() < self.deadline {
-                ensure!(body.is_empty(), "extra cache groups");
+            requested.push(slot);
+        }
+        if requested.is_empty() {
+            return Ok(());
+        }
+        let response = self
+            .client
+            .request(Request::post(self.uri.clone()).body(Body::from(buf))?)
+            .await?;
+        ensure!(response.status().is_success(), "cache transfer declined");
+        let response = bounded_body(response.into_body(), MAX_FRAME).await?;
+        let mut body = response.as_slice();
+        ensure!(!body.is_empty(), "empty cache batch");
+        for slot in requested {
+            if body.is_empty() || Instant::now() >= self.deadline {
+                break;
             }
+            ensure!(body.len() >= 4, "short cache batch");
+            let len = body.get_u32_le() as usize;
+            let (frame, rest) = body
+                .split_at_checked(len)
+                .ok_or_else(|| anyhow!("invalid cache batch"))?;
+            body = rest;
+            let request = &tables[slot];
+            if let Some(mut table) = self.resolve(request, true) {
+                table.import(&self.engine.cache, &request.positions, frame)?;
+            }
+        }
+        if Instant::now() < self.deadline {
+            ensure!(body.is_empty(), "extra cache groups");
         }
         Ok(())
     }
@@ -801,7 +858,8 @@ mod tests {
         let bytes = Bytes::from(bytes);
         let file = Arc::new(InMemFile::new(41, bytes.clone()));
         let cache = || BlockCache::new(BlockCacheType::Quick, 8 << 20, 256);
-        let src = cache();
+        let mut src = cache();
+        src.track_reused_blocks();
         let dst = cache();
         let open = |cache| SsTable::new(file.clone(), cache, EncryptionState::Disabled).unwrap();
         let sst = open(src.clone());
@@ -819,7 +877,7 @@ mod tests {
         let range = ShardRange::new(&start, &end);
         let source = TransferTable::new(sst, &range, &src, true);
         assert_eq!(source.blocks, 3..7);
-        let target = TransferTable::new(open(dst.clone()), &range, &dst, false);
+        let mut target = TransferTable::new(open(dst.clone()), &range, &dst, false);
 
         let frame = |table: &TransferTable, cache: &BlockCache, positions: &[u32]| {
             let mut frame = Vec::new();
@@ -833,11 +891,12 @@ mod tests {
             frame.put_u32_le(crc32fast::hash(&frame));
             frame
         };
-        // Both requests yield no records. Only a missing source index ends the scan.
+        // A missing source index or a cold block yields an empty group.
         let cold = TransferTable::new(open(dst.clone()), &range, &dst, true);
-        for (table, cache, end) in [(&cold, &dst, true), (&source, &src, false)] {
+        for (table, cache) in [(&cold, &dst), (&source, &src)] {
             let bytes = frame(table, cache, &[3]);
-            assert_eq!(target.import(&dst, &[3], &bytes).unwrap(), (1, end));
+            assert_eq!(bytes.len(), 16);
+            target.import(&dst, &[3], &bytes).unwrap();
         }
         for pos in 0..index.num_blocks() {
             source
@@ -845,9 +904,20 @@ mod tests {
                 .load_block(&index, pos, &mut Vec::new(), &mut Vec::new(), true)
                 .unwrap();
         }
+        assert_eq!(index.recent_reused_blocks().count(), 0);
+        for pos in [2, 3, 5, 7] {
+            source
+                .sst
+                .load_block(&index, pos, &mut Vec::new(), &mut Vec::new(), true)
+                .unwrap();
+        }
+        assert_eq!(
+            index.recent_reused_blocks().collect::<Vec<_>>(),
+            [2, 3, 5, 7]
+        );
         let metadata = frame(&source, &src, &[INDEX]);
         target.import(&dst, &[INDEX], &metadata).unwrap();
-        let target = TransferTable::new(open(dst.clone()), &range, &dst, true);
+        let mut target = TransferTable::new(open(dst.clone()), &range, &dst, true);
         let positions = [2, 3, 4, 5, 6, 7];
         let data = frame(&source, &src, &positions);
 
@@ -867,7 +937,7 @@ mod tests {
         target.import(&dst, &positions, &data).unwrap();
         for pos in positions {
             let key = target.sst.transfer_block_key(&index, pos as usize).unwrap();
-            assert_eq!(dst.get(&key).is_some(), (3..7).contains(&pos));
+            assert_eq!(dst.get(&key).is_some(), matches!(pos, 3 | 5));
         }
         let bytes = dst.get(&key).unwrap();
         assert!(valid_block(&index, 3, &bytes));

@@ -868,12 +868,10 @@ Proposal pre checks.
 
 Request policy in peer.
 - Admin requests choose propose or read behavior via `RequestInspector`.
-- A voluntary transfer can [prepare the target's cache](src/store/cache_transfer.rs)
-  between the initial pre-transfer ACK and the in-memory lock fence. The source
-  keeps serving throughout preparation. At timeout it releases the cache lease
-  and probes again. Handoff requires a reply from the current target that
-  passes the term, epoch and replication-progress checks.
-  The target's applied lock-fence ACK takes the existing transfer path.
+- A voluntary transfer may send a bounded [cache offer](src/store/cache_transfer.rs)
+  alongside the readiness probe. Only the current target's readiness reply and
+  the existing in-memory lock fence advance the transfer. An outstanding fetch
+  may finish after that target becomes leader, within the original lease.
 - Conf change requests use special proposal paths.
 
 `pre_propose` flags.

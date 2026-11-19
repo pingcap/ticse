@@ -1854,11 +1854,11 @@ Why:
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
-- [Voluntary leader cache transfer](src/cache_transfer.rs) probes live WRITE_CF
-  L1+ tables on demand. Peers share whole-SST filters and current indexes.
-  Each data block must overlap the Region on both replicas and match its
-  immutable origin address. A missing source index ends that SST's block scan.
-  Probes skip contended cache shards, and foreground initializers keep their entries.
+- [Voluntary leader cache transfer](src/cache_transfer.rs) samples repeat reads
+  in bounded slots owned by each resident current SST index when enabled.
+  Offers cover live WRITE_CF L1+ tables. The receiver requests missing metadata
+  and offered data together and checks the Region overlap and immutable block
+  address against its own live SST before publishing.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

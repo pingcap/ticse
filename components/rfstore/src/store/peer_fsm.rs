@@ -795,7 +795,6 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),
                 PeerMsg::ColdReadIndexTimeout => self.on_cold_read_index_timeout(),
-                PeerMsg::LeaderCacheTimeout(token) => self.fsm.peer.on_cache_timeout(token),
                 PeerMsg::LeaderCachePulled(token) => self.fsm.peer.finish_cache_pull(token),
                 PeerMsg::ColdLeaderProbeTimeout => self.on_cold_leader_probe_timeout(),
                 PeerMsg::ApplyResult(res) => {
@@ -1376,7 +1375,7 @@ impl<'a> PeerMsgHandler<'a> {
         if self.fsm.stopped {}
     }
 
-    fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message) {
+    fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message, extra: Vec<u8>) {
         // log_term is set by original leader, represents the term last log is written
         // in, which should be equal to the original leader's term.
         if msg.get_log_term() != self.fsm.peer.term() {
@@ -1396,7 +1395,6 @@ impl<'a> PeerMsgHandler<'a> {
                 .ready_to_transfer_leader(self.ctx, msg.get_index(), &from)
             {
                 Some(reason) => {
-                    self.fsm.peer.refresh_cache_ack(msg);
                     info!(
                         "reject to transfer leader";
                         "tag" => self.peer.tag(),
@@ -1408,9 +1406,6 @@ impl<'a> PeerMsgHandler<'a> {
                     );
                 }
                 None => {
-                    if self.fsm.peer.begin_cache_handoff(self.ctx, msg) {
-                        return;
-                    }
                     // Propose in-memory pessimistic locks before transferring leader.
                     // Returns true if locks were proposed and transfer should be delayed.
                     if self.propose_locks_before_transfer_leader(msg) {
@@ -1451,7 +1446,7 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         } else {
-            self.fsm.peer.execute_transfer_leader(self.ctx, msg);
+            self.fsm.peer.execute_transfer_leader(self.ctx, msg, extra);
         }
     }
 
@@ -1665,7 +1660,8 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.insert_peer_cache(msg.take_from_peer());
 
         let result = if msg_type == MessageType::MsgTransferLeader {
-            self.on_transfer_leader_msg(msg.get_message());
+            let extra = msg.take_extra_ctx();
+            self.on_transfer_leader_msg(msg.get_message(), extra);
             Ok(())
         } else {
             // This can be a message that sent when it's still a follower. Nevertheless,

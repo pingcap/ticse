@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bind best-effort cache preparation to an acknowledged voluntary transfer.
-//! Only control messages travel through Raft. The ticket is scoped to one
-//! leader term, Region epoch and target peer.
+//! Best-effort cache offers travel beside the normal pre-transfer probe. Only
+//! the probe reply and the existing lock fence can advance the Raft transfer.
+
+use std::convert::TryFrom;
 
 use bytes::{Buf, BufMut, Bytes};
-use kvengine::cache_transfer::{SourceLease, TIMEOUT};
-use kvproto::metapb::RegionEpoch;
-use raft_proto::eraftpb::{Message, MessageType};
-use tikv_util::debug;
+use kvengine::{
+    IdVer,
+    cache_transfer::{SourceLease, TIMEOUT},
+};
+use raft_proto::eraftpb::Message;
 use tokio::task::JoinHandle;
 
 use super::{
@@ -28,61 +30,25 @@ use super::{
     peer::TRANSFER_LEADER_COMMAND_REPLY_CTX,
 };
 
-const MAGIC: &[u8] = b"CWT1";
-const PROBE: u8 = 1;
-const PULL: u8 = 2;
-const DONE: u8 = 3;
+// An older warmup peer understands the readiness probe and ignores the offer.
+const PROBE: &[u8] = b"CWT1\x01";
+const OFFER: &[u8] = b"CWO2";
 
-#[derive(Clone, Copy, PartialEq)]
-struct Ticket {
-    token: u128,
-    version: u64,
-    conf_ver: u64,
-}
-
-impl Ticket {
-    fn encode(self, phase: u8, address: &str) -> Bytes {
-        let mut buf = Vec::with_capacity(37 + address.len());
-        buf.extend_from_slice(MAGIC);
-        buf.put_u8(phase);
-        buf.put_u128_le(self.token);
-        buf.put_u64_le(self.version);
-        buf.put_u64_le(self.conf_ver);
-        buf.extend_from_slice(address.as_bytes());
-        buf.into()
-    }
-
-    fn parse(context: &[u8]) -> Option<(Self, u8, &str)> {
-        let mut buf = context.strip_prefix(MAGIC)?;
-        if buf.len() < 33 {
-            return None;
-        }
-        let phase = buf.get_u8();
-        let ticket = Self {
-            token: buf.get_u128_le(),
-            version: buf.get_u64_le(),
-            conf_ver: buf.get_u64_le(),
-        };
-        Some((ticket, phase, std::str::from_utf8(buf).ok()?))
-    }
-
-    fn matches(self, epoch: &RegionEpoch) -> bool {
-        self.version == epoch.version && self.conf_ver == epoch.conf_ver
-    }
-}
-
-enum Phase {
-    Probe,
-    Serving { _lease: SourceLease },
-    Pulling,
-    Recheck,
+enum Work {
+    Source {
+        lease: Option<SourceLease>,
+        offer: Vec<u8>,
+    },
+    Target,
 }
 
 pub(super) struct Handoff {
-    ticket: Ticket,
+    token: u128,
     peer: u64,
     term: u64,
-    phase: Phase,
+    version: u64,
+    conf_ver: u64,
+    work: Work,
     task: Option<JoinHandle<()>>,
 }
 
@@ -94,245 +60,227 @@ impl Drop for Handoff {
     }
 }
 
+impl Handoff {
+    fn message(&self, prefix: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::from(prefix);
+        buf.put_u128_le(self.token);
+        buf.put_u64_le(self.version);
+        buf.put_u64_le(self.conf_ver);
+        buf
+    }
+
+    fn matches(&self, peer: &Peer, from: u64) -> bool {
+        let epoch = peer.region().get_region_epoch();
+        self.peer == from
+            && self.term == peer.term()
+            && self.version == epoch.version
+            && self.conf_ver == epoch.conf_ver
+    }
+}
+
 impl Peer {
-    /// Repeated PD commands keep the original ticket and deadline. A change of
-    /// target revokes the lease before a delayed ACK can start lock handoff.
-    pub(super) fn cache_probe(&mut self, ctx: &RaftContext, target: u64) -> Option<Bytes> {
-        if !ctx.global.engines.kv.cache_transfer.enabled() {
-            return Some(Bytes::new());
+    pub(super) fn cache_probe(&mut self, ctx: &RaftContext, target: u64) -> Bytes {
+        let engine = &ctx.global.engines.kv;
+        if !engine.cache_transfer.enabled() {
+            return Bytes::new();
         }
-        let epoch = self.region().get_region_epoch();
         if let Some(h) = self
             .cache_handoff
             .as_ref()
-            .filter(|h| h.peer == target && h.term == self.term() && h.ticket.matches(epoch))
+            .filter(|h| matches!(h.work, Work::Source { .. }) && h.matches(self, target))
         {
-            return matches!(h.phase, Phase::Probe | Phase::Recheck)
-                .then(|| h.ticket.encode(PROBE, ""));
+            return h.message(PROBE).into();
         }
-        let ticket = Ticket {
-            token: rand::random(),
-            version: epoch.version,
-            conf_ver: epoch.conf_ver,
-        };
-        self.cache_handoff = Some(Box::new(Handoff {
+        self.cache_handoff = None;
+        let epoch = self.region().get_region_epoch();
+        let token = rand::random();
+        let mut h = Handoff {
+            token,
             peer: target,
             term: self.term(),
-            ticket,
-            phase: Phase::Probe,
+            version: epoch.version,
+            conf_ver: epoch.conf_ver,
+            work: Work::Source {
+                lease: None,
+                offer: Vec::new(),
+            },
             task: None,
-        }));
-        Some(ticket.encode(PROBE, ""))
+        };
+        let addr = ctx.global.store.get_status_address();
+        if let Ok(len) = u16::try_from(addr.len()) {
+            if let Some(lease) = engine
+                .cache_transfer
+                .begin(token, self.region_id, epoch.version)
+            {
+                let manifest = engine.hot_cache_offer(IdVer::new(self.region_id, epoch.version));
+                if !manifest.is_empty() {
+                    let mut offer = Vec::from(OFFER);
+                    offer.put_u16_le(len);
+                    offer.extend_from_slice(addr.as_bytes());
+                    offer.extend_from_slice(&manifest);
+                    h.work = Work::Source {
+                        lease: Some(lease),
+                        offer,
+                    };
+                    LEADER_CACHE_EVENTS.with_label_values(&["started"]).inc();
+                }
+            }
+        }
+        let probe = h.message(PROBE).into();
+        self.cache_handoff = Some(Box::new(h));
+        probe
     }
 
     pub(super) fn accept_cache_reply(&self, ctx: &RaftContext, msg: &Message) -> bool {
-        let context = msg.get_context();
-        if context == TRANSFER_LEADER_COMMAND_REPLY_CTX {
+        if msg.get_context() == TRANSFER_LEADER_COMMAND_REPLY_CTX {
             return true;
         }
-        let Some(h) = &self.cache_handoff else {
-            return context.is_empty() && !ctx.global.engines.kv.cache_transfer.enabled();
-        };
-        if h.peer != msg.from
-            || h.term != self.term()
-            || !h.ticket.matches(self.region().get_region_epoch())
-        {
-            return false;
+        if !ctx.global.engines.kv.cache_transfer.enabled() {
+            return msg.get_context().is_empty();
         }
-        // Legacy and disabled followers return an empty ACK to either probe.
-        if context.is_empty() {
-            return matches!(h.phase, Phase::Probe | Phase::Recheck);
-        }
-        let Some((ticket, phase, "")) = Ticket::parse(context) else {
-            return false;
-        };
-        if ticket != h.ticket {
-            return false;
-        }
-        matches!(
-            (&h.phase, phase),
-            (Phase::Probe | Phase::Recheck, PROBE) | (Phase::Serving { .. }, DONE)
-        )
+        self.cache_handoff.as_ref().is_some_and(|h| {
+            matches!(h.work, Work::Source { .. })
+                && h.matches(self, msg.from)
+                && (msg.get_context().is_empty() || msg.get_context() == h.message(PROBE))
+        })
     }
 
-    /// Called only after leader readiness checks and before the lock fence.
-    pub(super) fn begin_cache_handoff(&mut self, ctx: &RaftContext, msg: &Message) -> bool {
-        if msg.get_context() == TRANSFER_LEADER_COMMAND_REPLY_CTX {
-            self.cache_handoff = None;
-            return false;
+    /// Carry the optional offer on the ordinary probe's transport envelope.
+    /// Legacy peers ignore extra_ctx and answer the same probe.
+    pub(super) fn take_cache_offer(&mut self, msg: &Message) -> Vec<u8> {
+        if let Some(h) = &mut self.cache_handoff {
+            if h.peer == msg.to && msg.get_context() == h.message(PROBE) {
+                if let Work::Source { offer, .. } = &mut h.work {
+                    return std::mem::take(offer);
+                }
+            }
         }
-        let Some(h) = self.cache_handoff.as_mut() else {
-            return false;
-        };
-        if msg.get_context().is_empty()
-            || !matches!(h.phase, Phase::Probe)
-            || !self.txn_ext.pessimistic_locks.read().is_writable()
+        Vec::new()
+    }
+
+    pub(super) fn finish_cache_pull(&mut self, token: u128) {
+        if self
+            .cache_handoff
+            .as_ref()
+            .is_some_and(|h| h.token == token && matches!(h.work, Work::Target))
         {
             self.cache_handoff = None;
-            return false;
         }
-        let ticket = h.ticket;
-        let engine = &ctx.global.engines.kv;
-        let Some(lease) = engine
-            .cache_transfer
-            .begin(ticket.token, self.region_id, ticket.version)
-        else {
-            LEADER_CACHE_EVENTS
-                .with_label_values(&["source_busy"])
-                .inc();
+    }
+
+    // A normal transfer crosses Candidate and Follower before the successor
+    // serves reads. Keep its bounded work alive through that transition.
+    pub(super) fn cache_role_changed(&mut self) {
+        let Some(h) = &self.cache_handoff else { return };
+        let leader = self.leader_id();
+        let term = self.term();
+        if term == h.term {
+            return;
+        }
+        let expected = match h.work {
+            Work::Source { .. } => h.peer,
+            Work::Target => self.peer_id(),
+        };
+        if term > h.term.saturating_add(1) || (leader != 0 && leader != expected) {
             self.cache_handoff = None;
-            return false;
-        };
-        let router = ctx.global.router.clone();
-        let region = self.region_id;
-        h.phase = Phase::Serving { _lease: lease };
-        LEADER_CACHE_EVENTS.with_label_values(&["started"]).inc();
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        h.task = Some(engine.fs.get_runtime().spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            router.send(region, PeerMsg::LeaderCacheTimeout(ticket.token));
-        }));
-        self.send_cache_control(
-            msg.from,
-            ticket.encode(PULL, ctx.global.store.get_status_address()),
-        );
-        true
-    }
-
-    /// A DONE reply can already be too far behind. Ask for current progress
-    /// without starting another pull.
-    pub(super) fn refresh_cache_ack(&mut self, msg: &Message) {
-        if let Some((ticket, DONE, "")) = Ticket::parse(msg.get_context()) {
-            self.recheck_cache_target(ticket.token);
+        } else if leader == expected && matches!(h.work, Work::Source { .. }) {
+            let mut h = self.cache_handoff.take().unwrap();
+            if let Work::Source { lease, .. } = &mut h.work {
+                if let Some(lease) = lease.take() {
+                    lease.allow_final_fetch();
+                }
+            }
         }
     }
 
-    /// Only the target can acknowledge readiness after the cache deadline.
-    pub(super) fn on_cache_timeout(&mut self, token: u128) {
-        if self.recheck_cache_target(token) {
-            LEADER_CACHE_EVENTS.with_label_values(&["timeout"]).inc();
-        }
-    }
-
-    fn recheck_cache_target(&mut self, token: u128) -> bool {
-        let Some(h) = &self.cache_handoff else {
-            return false;
-        };
-        if !self.is_leader()
-            || self.pending_remove
-            || self.is_applying_snapshot()
-            || h.term != self.term()
-            || !h.ticket.matches(self.region().get_region_epoch())
-            || h.ticket.token != token
-            || !matches!(h.phase, Phase::Serving { .. })
-        {
-            return false;
-        }
-        let h = self.cache_handoff.as_mut().unwrap();
-        h.phase = Phase::Recheck; // Drops the source lease.
-        if let Some(timer) = h.task.take() {
-            timer.abort();
-        }
-        // Delayed replies to the initial probe or pull carry the old token.
-        h.ticket.token = rand::random();
-        let (peer, probe) = (h.peer, h.ticket.encode(PROBE, ""));
-        self.send_cache_control(peer, probe);
-        true
-    }
-
-    /// The follower has already checked the sender, term and snapshots.
     pub(super) fn on_cache_invitation(
         &mut self,
         ctx: &RaftContext,
         msg: &Message,
+        extra: Vec<u8>,
     ) -> Option<Bytes> {
-        if msg.get_context().is_empty() {
+        let context = msg.get_context();
+        if context.is_empty() {
             return Some(Bytes::new());
         }
-        let (ticket, phase, address) = Ticket::parse(msg.get_context())?;
-        if !ticket.matches(self.region().get_region_epoch()) {
+        let mut ticket = context.strip_prefix(PROBE)?;
+        if ticket.len() != 32 {
             return None;
         }
-        let engine = &ctx.global.engines.kv;
-        match phase {
-            PROBE if address.is_empty() => Some(if engine.cache_transfer.enabled() {
-                ticket.encode(PROBE, "")
-            } else {
-                Bytes::new()
-            }),
-            PULL => {
-                if let Some(h) = &self.cache_handoff {
-                    // Delayed invitations from a previous target selection can
-                    // arrive in the same term. Keep the running pull. A new
-                    // token can proceed with an ordinary busy fallback.
-                    if h.ticket == ticket {
-                        return None;
-                    }
-                    LEADER_CACHE_EVENTS
-                        .with_label_values(&["target_busy"])
-                        .inc();
-                    return Some(ticket.encode(DONE, ""));
-                }
-                let Some((permit, worker)) = engine.cache_transfer.try_receive() else {
-                    LEADER_CACHE_EVENTS
-                        .with_label_values(&["target_busy"])
-                        .inc();
-                    return Some(ticket.encode(DONE, ""));
-                };
-                let router = ctx.global.router.clone();
-                let region = self.region_id;
-                let address = address.to_owned();
-                let receiver = engine.clone();
-                let task = worker.spawn(async move {
-                    let _permit = permit;
-                    fail::fail_point!("leader_cache_before_pull");
-                    let shard = kvengine::IdVer::new(region, ticket.version);
-                    let pull = receiver.pull_region_cache(shard, ticket.token, &address);
-                    let result = tokio::time::timeout(TIMEOUT, pull).await;
-                    if let Ok(Err(err)) = result {
-                        LEADER_CACHE_EVENTS.with_label_values(&["pull_error"]).inc();
-                        debug!("leader cache pull ended early"; "region_id" => region, "error" => %err);
-                    }
-                    router.send(region, PeerMsg::LeaderCachePulled(ticket.token));
-                });
-                self.cache_handoff = Some(Box::new(Handoff {
-                    peer: msg.from,
-                    term: self.term(),
-                    ticket,
-                    phase: Phase::Pulling,
-                    task: Some(task),
-                }));
-                None
-            }
-            _ => None,
+        let token = ticket.get_u128_le();
+        let version = ticket.get_u64_le();
+        let conf_ver = ticket.get_u64_le();
+        let epoch = self.region().get_region_epoch();
+        if epoch.version != version || epoch.conf_ver != conf_ver {
+            return None;
         }
+        // An empty ACK also tells v1 sources to skip their blocking pull.
+        if !extra.starts_with(OFFER) {
+            return Some(Bytes::new());
+        }
+        self.start_cache_pull(
+            ctx,
+            msg.from,
+            token,
+            Bytes::from(extra).slice(OFFER.len()..),
+        );
+        Some(msg.context.clone())
     }
 
-    pub(super) fn finish_cache_pull(&mut self, token: u128) {
-        let Some(h) = &self.cache_handoff else { return };
-        if h.ticket.token != token || !matches!(h.phase, Phase::Pulling) {
-            return;
+    fn start_cache_pull(
+        &mut self,
+        ctx: &RaftContext,
+        from: u64,
+        token: u128,
+        mut extra: Bytes,
+    ) -> Option<()> {
+        if extra.len() < 2 {
+            return None;
         }
-        let h = self.cache_handoff.take().unwrap();
-        if h.term == self.term()
-            && !self.pending_remove
-            && self.leader_id() == h.peer
-            && !self.is_applying_snapshot()
-            && !self.has_pending_snapshot()
-            && h.ticket.matches(self.region().get_region_epoch())
+        let epoch = self.region().get_region_epoch();
+        let (version, conf_ver) = (epoch.version, epoch.conf_ver);
+        let len = extra.get_u16_le() as usize;
+        if len > extra.len() {
+            return None;
+        }
+        let address = extra.split_to(len);
+        let address = std::str::from_utf8(&address).ok()?;
+        if self
+            .cache_handoff
+            .as_ref()
+            .is_some_and(|h| h.token == token)
         {
-            self.send_cache_control(h.peer, h.ticket.encode(DONE, ""));
+            return None;
         }
-    }
-
-    fn send_cache_control(&mut self, to: u64, context: Bytes) {
-        let mut msg = Message::new();
-        msg.set_msg_type(MessageType::MsgTransferLeader);
-        msg.set_from(self.peer_id());
-        msg.set_to(to);
-        msg.set_log_term(self.term());
-        msg.set_index(self.get_store().applied_index());
-        msg.set_context(context);
-        self.raft_group.raft.msgs.push(msg);
+        let engine = ctx.global.engines.kv.clone();
+        let (permit, worker) = engine.cache_transfer.try_receive()?;
+        let worker = worker.clone();
+        let address = address.to_owned();
+        let offer = extra;
+        let router = ctx.global.router.clone();
+        let region = self.region_id;
+        let task = worker.spawn(async move {
+            let _permit = permit;
+            fail::fail_point!("leader_cache_before_pull");
+            let result = tokio::time::timeout(
+                TIMEOUT,
+                engine.pull_region_cache(IdVer::new(region, version), token, &address, &offer),
+            )
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                LEADER_CACHE_EVENTS.with_label_values(&["pull_error"]).inc();
+            }
+            router.send(region, PeerMsg::LeaderCachePulled(token));
+        });
+        self.cache_handoff = Some(Box::new(Handoff {
+            token,
+            peer: from,
+            term: self.term(),
+            version,
+            conf_ver,
+            work: Work::Target,
+            task: Some(task),
+        }));
+        Some(())
     }
 }

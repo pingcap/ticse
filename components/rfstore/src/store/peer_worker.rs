@@ -769,7 +769,7 @@ impl RaftWorker {
             PeerMsg::Tick => {}
             PeerMsg::ColdRegionTick(_) => {}
             PeerMsg::ColdReadIndexTimeout => {}
-            PeerMsg::LeaderCacheTimeout(_) | PeerMsg::LeaderCachePulled(_) => {}
+            PeerMsg::LeaderCachePulled(_) => {}
             PeerMsg::ColdLeaderProbeTimeout => {}
             PeerMsg::Start => {}
             PeerMsg::ApplyResult(_) => {}
