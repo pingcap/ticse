@@ -803,6 +803,7 @@ fn test_store_destroy_peer_removes_shard_before_pd_task_and_drops_late_stats() {
     struct ObserveDestroyPeerRunner {
         inner: PdRunner,
         kv: kvengine::Engine,
+        destroy_peer_received: Arc<std::sync::atomic::AtomicBool>,
         observed_tx: std::sync::mpsc::SyncSender<(bool, bool, bool, bool, u64, u64, u64, u64)>,
     }
 
@@ -815,6 +816,7 @@ fn test_store_destroy_peer_removes_shard_before_pd_task_and_drops_late_stats() {
                 keyspace_id,
             } = task
             {
+                self.destroy_peer_received.store(true, Ordering::SeqCst);
                 let shard_present_on_arrival = self.kv.get_shard(region_id).is_some();
                 self.inner.run(PdTask::DestroyPeer {
                     region_id,
@@ -852,7 +854,10 @@ fn test_store_destroy_peer_removes_shard_before_pd_task_and_drops_late_stats() {
     let yatp_pool = yatp::Builder::new("test-pool-destroy-order")
         .max_thread_count(1)
         .build_future_pool();
-    let rf_store_cfg = Config::default();
+    let mut rf_store_cfg = Config::default();
+    // Skip `StatsMonitor` background ticks (`collect_tick_interval` < 100ms) so
+    // unrelated `InspectLatency` tasks cannot race with `pending_tasks()`.
+    rf_store_cfg.pd_store_heartbeat_tick_interval = tikv_util::config::ReadableDuration::millis(10);
     let (peer_sender, _) = crate::raft_router_peer_channel(0);
     let (store_sender, _) = tikv_util::mpsc::unbounded();
     let cold_region_cfg_tracker =
@@ -891,10 +896,12 @@ fn test_store_destroy_peer_removes_shard_before_pd_task_and_drops_late_stats() {
         (true, true, true),
     );
 
+    let destroy_peer_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (observed_tx, observed_rx) = std::sync::mpsc::sync_channel(1);
     pd_worker.start(ObserveDestroyPeerRunner {
         inner: pd_runner,
         kv: engines.kv.clone(),
+        destroy_peer_received: destroy_peer_received.clone(),
         observed_tx,
     });
 
@@ -917,6 +924,7 @@ fn test_store_destroy_peer_removes_shard_before_pd_task_and_drops_late_stats() {
     let mid_destroy_snapshot_cb = mid_destroy_snapshot.clone();
     let kv_in_cb = engines.kv.clone();
     let pd_sched_in_cb = pd_scheduler.clone();
+    let destroy_peer_received_in_cb = destroy_peer_received.clone();
     peer_fsm.peer.pending_reads.push_back(
         crate::store::ReadIndexRequest::with_command(
             uuid::Uuid::new_v4(),
@@ -925,6 +933,7 @@ fn test_store_destroy_peer_removes_shard_before_pd_task_and_drops_late_stats() {
                 *mid_destroy_snapshot_cb.lock().unwrap() = Some((
                     kv_in_cb.get_shard(1).is_some(),
                     pd_sched_in_cb.pending_tasks(),
+                    destroy_peer_received_in_cb.load(Ordering::SeqCst),
                 ));
             })),
             tikv_util::time::monotonic_raw_now(),
@@ -945,7 +954,10 @@ fn test_store_destroy_peer_removes_shard_before_pd_task_and_drops_late_stats() {
     });
 
     assert!(destroy_done.load(Ordering::SeqCst));
-    assert_eq!(*mid_destroy_snapshot.lock().unwrap(), Some((true, 0)));
+    assert_eq!(
+        *mid_destroy_snapshot.lock().unwrap(),
+        Some((true, 0, false))
+    );
     assert!(store_ctx.global.destroying.contains(&1));
     assert!(engines.kv.get_shard(1).is_none());
 
