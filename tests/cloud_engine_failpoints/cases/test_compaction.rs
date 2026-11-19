@@ -6,7 +6,10 @@ use std::{thread, time::Duration};
 use futures::executor::block_on;
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, must_wait};
-use tikv_util::config::{ReadableDuration, ReadableSize};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    defer,
+};
 
 use super::{
     i_to_key, i_to_keyspace_key, i_to_val,
