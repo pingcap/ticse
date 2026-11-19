@@ -65,6 +65,11 @@ lazy_static! {
         &["reason"]
     )
     .unwrap();
+    static ref INDEPENDENT_MEMTABLE_SWITCH_APPENDS: IntCounter = prometheus::register_int_counter!(
+        "rfstore_io_independent_memtable_switch_appends_total",
+        "Raft log appends carrying independent persistence permission for an ordinary memtable switch."
+    )
+    .unwrap();
     static ref KEYSPACE_MVCC_ENTRIES: IntCounterVec = register_int_counter_vec!(
         "rfstore_io_fair_keyspace_mvcc_entries_total",
         "Selected independently schedulable MVCC entries by observed fence blocking.",
@@ -163,6 +168,10 @@ pub(super) fn observe_independent_engine_meta_append(operation: &'static str) {
     ENGINE_META_INDEPENDENT_APPENDS
         .with_label_values(&[operation])
         .inc();
+}
+
+pub(super) fn observe_independent_memtable_switch_append() {
+    INDEPENDENT_MEMTABLE_SWITCH_APPENDS.inc();
 }
 
 pub(super) fn observe_barrier(unit: &PersistUnit) -> BarrierReason {

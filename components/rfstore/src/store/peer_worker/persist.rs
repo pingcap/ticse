@@ -67,7 +67,9 @@ impl BarrierReason {
     pub(crate) fn for_entry(entry: &Entry) -> Option<Self> {
         if entry.entry_type != EntryType::EntryNormal {
             Some(Self::ConfChange)
-        } else if ProposalContext::allows_independent_peer_persist(&entry.context) {
+        } else if ProposalContext::allows_independent_peer_persist(&entry.context)
+            || ProposalContext::allows_independent_memtable_switch(&entry.context)
+        {
             None
         } else if entry.data.is_empty() {
             Some(Self::NoopEntry)
@@ -131,7 +133,7 @@ fn unpermitted_operation(entry: &Entry) -> &'static str {
     match data.first().copied() {
         Some(ty) if ty == CustomRaftLogType::SwitchMemTable as u8 => {
             // Match the same wire envelope as the separately tested switch control.
-            if matches!(data, [_, 0, _, _, _, _, _, _, _, _]) && is_routed_custom_request(&req) {
+            if allow_memtable_switch(&req) {
                 "plain_memtable_switch"
             } else {
                 "other_memtable_switch"
@@ -240,6 +242,14 @@ pub(crate) fn allow_engine_meta_append(
     change == ordinary
 }
 
+/// Permit only the previously audited ordinary switch envelope after proposal
+/// hooks.
+pub(crate) fn allow_memtable_switch(req: &RaftCmdRequest) -> bool {
+    let data = req.get_custom_request().get_data();
+    matches!(data, [ty, 0, _, _, _, _, _, _, _, _] if *ty == CustomRaftLogType::SwitchMemTable as u8)
+        && is_routed_custom_request(req)
+}
+
 fn is_routed_custom_request(req: &RaftCmdRequest) -> bool {
     let header = req.get_header();
     let mut expected = RaftCmdRequest::default();
@@ -339,6 +349,8 @@ impl PersistBatch {
             super::fair_metrics::observe_independent_engine_meta_append(unpermitted_operation(
                 entry,
             ));
+        } else if ProposalContext::allows_independent_memtable_switch(&entry.context) {
+            super::fair_metrics::observe_independent_memtable_switch_append();
         }
         self.raft_wb
             .append_raft_log(peer_id, region_id, keyspace_id, entry)
@@ -457,6 +469,17 @@ mod tests {
             data: switch.write_to_bytes().unwrap().into(),
             ..Default::default()
         };
+        assert!(allow_memtable_switch(&switch));
+        let mut marked = switch_entry.clone();
+        marked.context = ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.to_vec().into();
+        assert!(BarrierReason::for_append(&marked).is_none());
+        assert!(BarrierReason::for_entry(&marked).is_none());
+        marked.context = (ProposalContext::INDEPENDENT_MEMTABLE_SWITCH
+            | ProposalContext::INDEPENDENT_ENGINE_META_APPEND
+            | ProposalContext::PRE_PROCESS)
+            .to_vec()
+            .into();
+        assert!(BarrierReason::for_append(&marked).is_some());
         let mut batch = PersistBatch::new();
         batch.append_raft_log(10, 100, 42, &switch_entry);
         batch.append_raft_log(11, 101, 43, &switch_entry);

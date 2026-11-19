@@ -258,6 +258,8 @@ bitflags! {
         const ENCRYPTED      = 0b0001_0000;
         /// Allows cross-peer persistence reordering; same-peer FIFO still applies.
         const INDEPENDENT_PEER_PERSIST = 0b0010_0000;
+        /// Same-peer memtable switch; compatible with the switch control build.
+        const INDEPENDENT_MEMTABLE_SWITCH = 0b0100_0000;
         /// Ordinary engine metadata may reorder only when appending the log.
         const INDEPENDENT_ENGINE_META_APPEND = 0b1000_0000;
     }
@@ -285,9 +287,16 @@ impl ProposalContext {
         context == [(Self::PRE_PROCESS | Self::INDEPENDENT_ENGINE_META_APPEND).bits()]
     }
 
+    /// Requires an exact ordinary memtable switch marker with optional
+    /// encryption.
+    pub fn allows_independent_memtable_switch(context: &[u8]) -> bool {
+        matches!(context, [flags] if flags & !Self::ENCRYPTED.bits() == Self::INDEPENDENT_MEMTABLE_SWITCH.bits())
+    }
+
     /// Whether a log append may reorder without granting permission at commit.
     pub fn allows_independent_append(context: &[u8]) -> bool {
         Self::allows_independent_peer_persist(context)
+            || Self::allows_independent_memtable_switch(context)
             || Self::allows_independent_engine_meta_append(context)
     }
 
@@ -4807,7 +4816,12 @@ impl Peer {
             }
             // The ordinary transaction encoder grants permission. Check the
             // final envelope after proposal hooks before recording it in Raft.
-            if inline_mvcc
+            if raft_ctx.cfg.io_worker_keyspace_fairness
+                && raft_ctx.cfg.io_worker_independent_memtable_switch
+                && super::peer_worker::allow_memtable_switch(req)
+            {
+                ctx.insert(ProposalContext::INDEPENDENT_MEMTABLE_SWITCH);
+            } else if inline_mvcc
                 && !ctx.contains(ProposalContext::PRE_PROCESS)
                 && !req.has_admin_request()
                 && req.get_requests().is_empty()

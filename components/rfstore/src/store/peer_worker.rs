@@ -46,7 +46,9 @@ mod persistence_fault_model;
 #[cfg(test)]
 mod persistence_wal_recovery;
 
-pub(crate) use persist::{BarrierReason, PersistBatch, allow_engine_meta_append};
+pub(crate) use persist::{
+    BarrierReason, PersistBatch, allow_engine_meta_append, allow_memtable_switch,
+};
 
 use self::fair_metrics::PersistKind;
 use super::{recovery_dependency::DependencyRelease, *};

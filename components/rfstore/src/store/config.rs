@@ -727,6 +727,11 @@ pub struct Config {
     #[online_config(skip)]
     pub io_worker_keyspace_fairness: bool,
 
+    /// Allow ordinary single-peer memtable switch entries to persist
+    /// independently.
+    #[online_config(skip)]
+    pub io_worker_independent_memtable_switch: bool,
+
     /// Permit ordinary flush log appends to reorder across peers before commit.
     #[online_config(skip)]
     pub io_worker_independent_flush_append: bool,
@@ -945,6 +950,7 @@ impl Default for Config {
             aux_worker_max_util: 60,
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_keyspace_fairness: false,
+            io_worker_independent_memtable_switch: false,
             io_worker_independent_flush_append: false,
             io_worker_independent_compaction_append: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
