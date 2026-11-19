@@ -6,6 +6,16 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
+use num_traits::{CheckedAdd, Zero};
+
+/// Returns the sum, or `None` if any intermediate addition overflows.
+/// An empty slice sums to zero.
+pub fn checked_sum<T: CheckedAdd + Zero>(values: &[T]) -> Option<T> {
+    values
+        .iter()
+        .try_fold(T::zero(), |sum, value| sum.checked_add(value))
+}
+
 struct MovingAvgU32Inner {
     buffer: Vec<u32>,
     current_index: usize,
@@ -57,6 +67,46 @@ impl MovingAvgU32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_checked_sum_returns_sum_or_none_on_usize_overflow() {
+        assert_eq!(checked_sum::<usize>(&[]), Some(0));
+        assert_eq!(checked_sum::<usize>(&[0, 0]), Some(0));
+        assert_eq!(checked_sum::<usize>(&[1, 2, 3, 4]), Some(10));
+        assert_eq!(checked_sum(&[usize::MAX]), Some(usize::MAX));
+        assert_eq!(checked_sum(&[usize::MAX - 1, 1]), Some(usize::MAX));
+        assert_eq!(checked_sum(&[usize::MAX, 0]), Some(usize::MAX));
+        assert_eq!(checked_sum(&[usize::MAX, 1]), None);
+        assert_eq!(checked_sum(&[usize::MAX - 1, 1, 1]), None);
+    }
+
+    #[test]
+    fn test_checked_sum_rejects_unsigned_integer_overflow() {
+        assert_eq!(checked_sum(&[u8::MAX - 1, 1]), Some(u8::MAX));
+        assert_eq!(checked_sum(&[u8::MAX, 1]), None);
+        assert_eq!(checked_sum(&[u16::MAX, 1]), None);
+        assert_eq!(checked_sum(&[u32::MAX, 1]), None);
+        assert_eq!(checked_sum(&[u64::MAX, 1]), None);
+        assert_eq!(checked_sum(&[u128::MAX, 1]), None);
+    }
+
+    #[test]
+    fn test_checked_sum_rejects_signed_integer_overflow_and_underflow() {
+        assert_eq!(checked_sum::<i8>(&[]), Some(0));
+        assert_eq!(checked_sum::<i8>(&[-2, 3, -1]), Some(0));
+        assert_eq!(checked_sum(&[i8::MAX - 1, 1]), Some(i8::MAX));
+        assert_eq!(checked_sum(&[i8::MIN + 1, -1]), Some(i8::MIN));
+        assert_eq!(checked_sum(&[i8::MAX, 1]), None);
+        assert_eq!(checked_sum(&[i8::MIN, -1]), None);
+        // Reject intermediate overflow even when the mathematical total fits.
+        assert_eq!(checked_sum(&[i8::MAX, 1, -1]), None);
+        assert_eq!(checked_sum(&[i8::MIN, -1, 1]), None);
+        assert_eq!(checked_sum(&[i16::MIN, -1]), None);
+        assert_eq!(checked_sum(&[i32::MAX, 1]), None);
+        assert_eq!(checked_sum(&[i64::MIN, -1]), None);
+        assert_eq!(checked_sum(&[i128::MAX, 1]), None);
+        assert_eq!(checked_sum(&[isize::MIN, -1]), None);
+    }
 
     #[test]
     fn test_monotonic_sequence() {

@@ -210,13 +210,17 @@ impl MemoryLimiter {
             return Err(request - limit);
         }
 
+        // A failed reservation must not temporarily inflate shared usage.
+        // Compare against remaining room before adding to avoid overflow.
+        let room = limit - request;
+        let before = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (used <= room).then(|| used + request)
+            })
+            .map_err(|used| used - room)?;
         if request > 0 {
-            let after = self.used.fetch_add(request, Ordering::AcqRel) + request;
-            if after > limit {
-                self.release(request, false);
-                return Err(after - limit);
-            }
-            self.set_metric(after);
+            self.set_metric(before + request);
         }
         Ok(MemoryLimiterGuard {
             limiter: self.clone(),
@@ -224,15 +228,13 @@ impl MemoryLimiter {
         })
     }
 
-    fn release(&self, request: u64, set_metric: bool) {
+    fn release(&self, request: u64) {
         if request > 0 {
             let after = self
                 .used
                 .fetch_sub(request, Ordering::AcqRel)
                 .saturating_sub(request);
-            if set_metric {
-                self.set_metric(after);
-            }
+            self.set_metric(after);
         }
     }
 
@@ -262,6 +264,40 @@ pub struct MemoryLimiterGuard {
 }
 
 impl MemoryLimiterGuard {
+    /// Grow to a high-water byte charge without releasing existing admission.
+    /// Failure preserves the original charge. Already-covered operations do not
+    /// touch the shared counter, even if other work has charged above capacity.
+    fn try_grow_to(&mut self, total: u64) -> Result<(), u64> {
+        if total <= self.request {
+            return Ok(());
+        }
+        let additional = self.limiter.acquire(total - self.request)?;
+        self.merge(additional);
+        Ok(())
+    }
+
+    /// Resize to exactly `total` bytes without releasing existing admission
+    /// needed by the target. Failed growth preserves the original charge;
+    /// shrinking and unchanged targets succeed even above capacity.
+    /// Payload owners must drop before reducing their charge.
+    pub fn try_resize_to(&mut self, total: u64) -> Result<(), u64> {
+        if total > self.request {
+            self.try_grow_to(total)?;
+        } else if total < self.request {
+            self.limiter.release(self.request - total);
+            self.request = total;
+        }
+        Ok(())
+    }
+
+    /// Take ownership of another guard's charge without releasing or
+    /// reacquiring quota. Both guards must share the same usage counter.
+    fn merge(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.limiter.used, &other.limiter.used));
+        self.request += other.request;
+        other.request = 0;
+    }
+
     /// Transfer part of this reservation without releasing or reacquiring
     /// quota.
     pub fn split(&mut self, bytes: u64) -> Self {
@@ -276,7 +312,7 @@ impl MemoryLimiterGuard {
 
 impl Drop for MemoryLimiterGuard {
     fn drop(&mut self) {
-        self.limiter.release(self.request, true);
+        self.limiter.release(self.request);
     }
 }
 
@@ -459,6 +495,138 @@ mod tests {
             let _guard = limiter.acquire(0).unwrap();
             assert_eq!(limiter.used(), 0);
         }
+        assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_growth_is_monotonic_and_failure_atomic() {
+        let limiter = MemoryLimiter::new(100, None);
+        let mut guard = limiter.acquire(20).unwrap();
+        guard.try_grow_to(60).unwrap();
+        assert_eq!(limiter.used(), 60);
+        let other = limiter.acquire(40).unwrap();
+        assert_eq!(guard.try_grow_to(61), Err(1));
+        assert_eq!(limiter.used(), 100);
+        let mut higher_limit = limiter.clone();
+        higher_limit.cap = 101;
+        let forced = higher_limit.acquire(1).unwrap();
+        assert!(matches!(limiter.acquire(0), Err(1)));
+        guard.try_grow_to(60).unwrap();
+        guard.try_grow_to(0).unwrap();
+        assert_eq!(limiter.used(), 101);
+        drop((forced, other));
+        guard.try_grow_to(100).unwrap();
+        assert_eq!(limiter.used(), 100);
+        drop(guard);
+        assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_merge_transfers_the_existing_charge() {
+        let limiter = MemoryLimiter::new(100, None);
+        let mut guard = limiter.acquire(20).unwrap();
+        let growth = limiter.clone().acquire(80).unwrap();
+        guard.merge(growth);
+        assert_eq!(limiter.used(), 100);
+        guard.try_resize_to(40).unwrap();
+        assert_eq!(limiter.used(), 40);
+        drop(guard);
+        assert_eq!(limiter.used(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_resize_updates_charge_and_preserves_failed_growth() {
+        let metric = prometheus::IntGauge::new("test_resize_reserved_bytes", "test").unwrap();
+        let limiter = MemoryLimiter::new(100, Some(metric.clone()));
+        let mut guard = limiter.acquire(20).unwrap();
+        guard.try_resize_to(60).unwrap();
+        assert_eq!(guard.request, 60);
+        assert_eq!(limiter.used(), 60);
+        assert_eq!(metric.get(), 60);
+
+        let other = limiter.acquire(40).unwrap();
+        assert_eq!(guard.try_resize_to(61), Err(1));
+        assert_eq!(guard.request, 60);
+        assert_eq!(limiter.used(), 100);
+        assert_eq!(metric.get(), 100);
+        drop(other);
+        guard.try_resize_to(100).unwrap();
+        assert_eq!(limiter.used(), 100);
+        assert_eq!(metric.get(), 100);
+
+        guard.try_resize_to(40).unwrap();
+        assert_eq!(guard.request, 40);
+        assert_eq!(limiter.used(), 40);
+        assert_eq!(metric.get(), 40);
+        let available = limiter.acquire(60).unwrap();
+        drop(available);
+        guard.try_resize_to(0).unwrap();
+        assert_eq!(guard.request, 0);
+        assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
+
+        guard.try_resize_to(20).unwrap();
+        drop(guard);
+        assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_resize_can_shrink_and_retain_charge_above_capacity() {
+        let metric = prometheus::IntGauge::new("test_resize_over_capacity_bytes", "test").unwrap();
+        let limiter = MemoryLimiter::new(160, Some(metric.clone()));
+        let mut guard = limiter.acquire(160).unwrap();
+        guard.limiter.cap = 100;
+        guard.try_resize_to(160).unwrap();
+        assert_eq!(limiter.used(), 160);
+        assert_eq!(metric.get(), 160);
+        guard.try_resize_to(120).unwrap();
+        assert_eq!(guard.request, 120);
+        assert_eq!(limiter.used(), 120);
+        assert_eq!(metric.get(), 120);
+        assert_eq!(guard.try_resize_to(121), Err(21));
+        assert_eq!(guard.request, 120);
+        assert_eq!(limiter.used(), 120);
+        assert_eq!(metric.get(), 120);
+        drop(guard);
+        assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
+    }
+
+    #[test]
+    fn test_memory_limiter_guard_growth_rejects_overflow() {
+        let limiter = MemoryLimiter::new(u64::MAX, None);
+        let _other = limiter.acquire(u64::MAX - 1).unwrap();
+        let mut guard = limiter.acquire(1).unwrap();
+        assert_eq!(guard.try_resize_to(2), Err(1));
+        assert_eq!(limiter.used(), u64::MAX);
+        assert_eq!(guard.request, 1);
+    }
+
+    #[test]
+    fn test_memory_limiter_concurrent_growth_never_exceeds_capacity() {
+        let limiter = MemoryLimiter::new(100, None);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let limiter = limiter.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut guard = limiter.acquire(1).unwrap();
+                    barrier.wait();
+                    let admitted = guard.try_grow_to(30).is_ok();
+                    barrier.wait();
+                    assert!(limiter.used() <= limiter.capacity());
+                    barrier.wait();
+                    admitted
+                })
+            })
+            .collect();
+        let admitted = threads
+            .into_iter()
+            .map(|thread| usize::from(thread.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(admitted, 3);
         assert_eq!(limiter.used(), 0);
     }
 
