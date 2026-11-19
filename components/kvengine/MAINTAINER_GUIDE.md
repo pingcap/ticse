@@ -1827,7 +1827,9 @@ Why:
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
 - [Restart cache warmup](src/cache_warmup.rs) saves resident WRITE_CF L1+
-  block/filter identities at orderly shutdown and replays live local entries.
+  block/filter identities at orderly shutdown. A current-version block carries
+  its physical SST and position from cache fill, separately from its origin
+  key. Capture matches resident entries to live local tables entirely in memory.
   Foreground cache initializers take priority; replay neither repairs files nor
   waits for encryption keys. Voluntary leader transfers wait for 90% warmed
   weight or five minutes, independently of blocked IO. Manifest records share

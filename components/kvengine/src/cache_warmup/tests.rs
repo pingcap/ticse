@@ -193,6 +193,51 @@ fn test_capture_replays_local_blocks_after_engine_recreation() {
 }
 
 #[test]
+fn test_capture_remapped_sst_across_shard_split_and_removal() {
+    let dir = TempDir::new().unwrap();
+    // Restore can copy file 42 unchanged under physical file ID 700.
+    let path = write_table_file(
+        &dir,
+        Builder::new(42, 256, NO_COMPRESSION, 1, ChecksumType::Crc32, None),
+        64,
+        &[42; 64],
+    );
+    let (engine, table) = open_engine(&path, EncryptionState::Disabled);
+    populate(&table);
+    let mut cs = kvenginepb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(10);
+    let split = cs.mut_split();
+    split.mut_keys().push(b"key00000032".to_vec());
+    for id in [1, 2] {
+        split.mut_new_shards().push(kvenginepb::Properties {
+            shard_id: id,
+            ..Default::default()
+        });
+    }
+    engine.split(cs, 1, &[]).unwrap();
+
+    // Both shards reference the same physical SST. Removing the selected
+    // owner leaves the other shard available to the next capture.
+    let manifest = engine.capture_cache_warmup();
+    assert_eq!(manifest.tables.len(), 1);
+    let group = &manifest.tables[0];
+    assert_eq!(group.source.file, 700);
+    assert_eq!(group.records[0].key, BlockCacheKey::new(42, 0));
+    assert_eq!(group.records.len(), table.load_index(false).num_blocks());
+    assert_eq!(manifest.capture.unmatched_source_bytes, 0);
+    let weight = manifest.capture.selected_cache_bytes;
+    assert!(engine.remove_shard(group.source.shard));
+    let manifest = engine.capture_cache_warmup();
+    assert_eq!(manifest.capture.selected_cache_bytes, weight);
+    assert!(engine.remove_shard(manifest.tables[0].source.shard));
+    let manifest = engine.capture_cache_warmup();
+    assert!(manifest.tables.is_empty());
+    assert_eq!(manifest.capture.unmatched_source_bytes, weight);
+}
+
+#[test]
 fn test_filter_only_warmup_restores_residency_and_rejects_corruption() {
     use std::os::unix::fs::FileExt;
 
@@ -264,7 +309,7 @@ fn test_warmup_restores_data_when_filter_and_index_cannot_be_cached() {
     let item = table
         .warmup_decode_filter(table.file().read(offset as u64, length).unwrap())
         .unwrap();
-    let filter_weight = BlockCache::warmup_weight(&filter_key, &item);
+    let filter_weight = BlockCache::warmup_payload_weight(item.size());
     engine.cache.publish_warmup(filter_key, item);
     let manifest = engine.capture_cache_warmup();
     assert_eq!(manifest.capture.selected_filters, 1);
@@ -285,7 +330,14 @@ fn test_warmup_restores_data_when_filter_and_index_cannot_be_cached() {
     // The rejected filter remains missing from progress, not counted as warm.
     assert!(!engine.cache_warmup_ready());
 
-    // A later shutdown must capture resident data even without a cached index.
+    // A second shutdown still captures the replayed blocks when even the
+    // backing index is unreadable. The open file descriptor sees the truncation.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
     let captured = engine.capture_cache_warmup();
     assert!(captured.capture.selected_blocks > 0);
     assert_eq!(
@@ -392,6 +444,11 @@ fn test_manifest_preserves_records_across_downsized_restart() {
     let mut encoded = serde_json::to_value(&manifest).unwrap();
     assert_eq!(encoded["records"].as_array().unwrap().len(), blocks);
     assert_eq!(encoded["records"][0]["source"]["file"], 700);
+    // Read a capture written before unresolved source weights were reported.
+    encoded["capture"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unmatched_source_bytes");
     encoded["capture"]["truncated"] = true.into(); // Ignored field from older hints.
     let mut other = encoded["records"][0].clone();
     other["source"]["file"] = 701.into();

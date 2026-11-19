@@ -16,7 +16,7 @@
 //! delays only voluntary leader transfers, never Raft replication or elections.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fs,
     io::{BufReader, BufWriter, Write},
     mem::size_of,
@@ -53,6 +53,10 @@ pub struct CaptureStats {
     #[serde(default)]
     pub selected_filters: usize,
     pub selected_cache_bytes: u64,
+    /// Resident candidates whose recorded file has no eligible local WRITE_CF
+    /// L1+ source. Includes removed files and files in other CFs or levels.
+    #[serde(default)]
+    pub unmatched_source_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,9 +302,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Captures resident WRITE_CF L1+ blocks and filters without updating
-    /// access accounting. Reads missing indexes locally to locate resident
-    /// data blocks. Each SST source is stored once for its resident records.
+    /// Joins resident block and filter identities to live, local WRITE_CF L1+
+    /// files. Capturing a hint never opens a file or loads an evicted index.
     pub fn capture_cache_warmup(&self) -> CacheWarmupManifest {
         let mut manifest = CacheWarmupManifest {
             version: MANIFEST_VERSION,
@@ -308,19 +311,54 @@ impl Engine {
             tables: VecDeque::new(),
             capture: CaptureStats::default(),
         };
-        let mut keys = HashSet::new();
-        // Only selected files enter this set, keeping it bounded by record count.
-        let mut files = HashSet::new();
+        let mut by_file = HashMap::<u64, Vec<Record>>::new();
+        let mut candidate_weight = 0;
+        let mut seen = HashSet::new();
+        self.cache
+            .visit_warmup_items(|file, position, key, decoded_len| {
+                // A fill racing the cache walk can reinsert an evicted key in a
+                // later slot. Keep one record per logical cache identity.
+                if !seen.insert(key) {
+                    return;
+                }
+                by_file.entry(file).or_default().push(Record {
+                    position,
+                    key,
+                    decoded_len,
+                });
+                candidate_weight += BlockCache::warmup_payload_weight(decoded_len);
+            });
+        drop(seen);
         for (_, shard) in self.shards.pin().iter() {
+            if by_file.is_empty() {
+                break;
+            }
             let data = shard.get_data();
             for (level, tables) in data.cfs[WRITE_CF].levels.iter().enumerate() {
                 for (table_slot, table) in tables.tables.iter().enumerate() {
-                    if files.contains(&table.id()) {
-                        continue;
-                    }
-                    let Some(file) = table.warmup_local_file() else {
+                    let Entry::Occupied(entry) = by_file.entry(table.id()) else {
                         continue;
                     };
+                    if table.warmup_local_file().is_none() {
+                        continue;
+                    }
+                    // Removing the group selects a single live owner for shared SSTs.
+                    let mut records = entry.remove();
+                    let (filter_key, ..) = table.warmup_filter_location();
+                    records.retain(|r| r.position.is_some() || r.key == filter_key);
+                    if records.is_empty() {
+                        continue;
+                    }
+                    // Budget the explicit filter before its dependent blocks and
+                    // replay data in physical order despite cache iteration order.
+                    records.sort_unstable_by_key(|r| r.position);
+                    let filters = usize::from(records[0].position.is_none());
+                    manifest.capture.selected_filters += filters;
+                    manifest.capture.selected_blocks += records.len() - filters;
+                    manifest.capture.selected_cache_bytes += records
+                        .iter()
+                        .map(|r| BlockCache::warmup_payload_weight(r.decoded_len))
+                        .sum::<u64>();
                     let source = Source {
                         shard: shard.id,
                         incarnation: shard.ver,
@@ -329,60 +367,12 @@ impl Engine {
                         table_slot,
                         file: table.id(),
                     };
-                    let mut records = Vec::new();
-                    let (filter_key, ..) = table.warmup_filter_location();
-                    let cached_filter = self
-                        .cache
-                        .peek_warmup(&filter_key)
-                        .filter(|item| matches!(item, CacheItem::Filter(_)));
-                    if let Some(item) = cached_filter {
-                        records.push(Record {
-                            position: None,
-                            key: filter_key,
-                            decoded_len: item.size(),
-                        });
-                        manifest.capture.selected_filters += 1;
-                        manifest.capture.selected_cache_bytes +=
-                            BlockCache::warmup_weight(&filter_key, &item);
-                    }
-                    if let Some(index) = table.warmup_cached_index().or_else(|| {
-                        file.read(
-                            table.index_offset() as u64,
-                            table.current_index_size() as usize,
-                        )
-                        .and_then(|raw| table.warmup_decode_index(raw))
-                        .ok()
-                    }) {
-                        for position in 0..index.num_blocks() {
-                            let Ok((key, ..)) =
-                                table.warmup_block_location(&index, position as u32)
-                            else {
-                                continue;
-                            };
-                            let Some(CacheItem::Block(block)) = self.cache.peek_warmup(&key) else {
-                                continue;
-                            };
-                            if !keys.insert(key) {
-                                continue;
-                            }
-                            let decoded_len = block.len();
-                            let weight = BlockCache::warmup_weight(&key, &CacheItem::Block(block));
-                            records.push(Record {
-                                position: Some(position as u32),
-                                key,
-                                decoded_len,
-                            });
-                            manifest.capture.selected_blocks += 1;
-                            manifest.capture.selected_cache_bytes += weight;
-                        }
-                    }
-                    if !records.is_empty() {
-                        files.insert(source.file);
-                        manifest.tables.push_back(TableRecords { source, records });
-                    }
+                    manifest.tables.push_back(TableRecords { source, records });
                 }
             }
         }
+        manifest.capture.unmatched_source_bytes =
+            candidate_weight - manifest.capture.selected_cache_bytes;
         manifest
     }
 
@@ -708,11 +698,17 @@ impl Replay {
             self.report.lock().stale_blocks += 1;
             return Ok(());
         }
-        let (key, offset, length) = table.warmup_block_location(index, record.position.unwrap())?;
+        let position = record.position.unwrap();
+        let (key, offset, length) = table.warmup_block_location(index, position)?;
         if key != record.key {
             return Err(invalid("warmup block identity mismatch"));
         }
-        let block = if let Some(CacheItem::Block(block)) = self.engine.cache.peek_warmup(&key) {
+        let block = if let Some(block) = self
+            .engine
+            .cache
+            .peek_warmup(&key)
+            .and_then(CacheItem::into_block)
+        {
             if block.len() != record.decoded_len {
                 return Err(table::Error::InvalidFileSize);
             }
@@ -722,7 +718,15 @@ impl Replay {
             table.warmup_decode_block(raw, key, offset, record.decoded_len)?
         };
         let weight = BlockCache::warmup_payload_weight(record.decoded_len);
-        let warmed = self.publish(source, key, CacheItem::Block(block));
+        let warmed = self.publish(
+            source,
+            key,
+            CacheItem::SstBlock {
+                file: source.file,
+                position,
+                bytes: block,
+            },
+        );
         let mut report = self.report.lock();
         if warmed {
             report.warmed_weight += weight;
