@@ -4,7 +4,7 @@ use kvproto::{coprocessor::Request as CoprocessorRequest, kvrpcpb::ResolveLockRe
 use test_cloud_server::ServerCluster;
 use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_MAX;
 
-use crate::alloc_node_id;
+use crate::{alloc_node_id, i_to_key};
 
 #[test]
 fn test_empty_region_resolve_lock_is_a_noop() {
@@ -12,6 +12,10 @@ fn test_empty_region_resolve_lock_is_a_noop() {
     let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
     let key = b"empty-region-resolve-lock";
+    // Serving a read confirms the leader has applied its current term.
+    // Keep the region empty and leave the ResolveLock RPC under test single-shot.
+    let ts = client.get_ts().into_inner();
+    assert_eq!(client.get_key_version(&i_to_key(0), ts).unwrap(), None);
     let region = client.get_region_by_key(key);
     let ctx = client.new_rpc_ctx(region.id, key).unwrap();
     let store_id = ctx.get_peer().get_store_id();

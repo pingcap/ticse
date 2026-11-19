@@ -21,7 +21,8 @@ use hyper::{Body, Client};
 use kvengine::dfs::DFSConfig;
 use serde_json::{Value as JsonValue, json};
 use test_cloud_server::{
-    ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec, oss::ObjectStorageService,
+    ServerCluster, ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec, must_wait,
+    oss::ObjectStorageService,
 };
 use tikv::config::TikvConfig;
 use tikv_util::codec::bytes::encode_bytes;
@@ -30,6 +31,20 @@ use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val};
 
 const DATA_SIZE: usize = 50;
 const NODES_SIZE: usize = 1;
+
+fn wait_for_initial_flush(cluster: &ServerCluster, node_id: u16, region_id: u64, version: u64) {
+    // A split shard can be replicated before rfstore accepts SST ingestion.
+    let engine = cluster.get_kvengine(node_id);
+    must_wait(
+        || {
+            engine
+                .get_shard_with_ver(region_id, version)
+                .is_ok_and(|shard| shard.get_initial_flushed())
+        },
+        10,
+        || format!("region {region_id} version {version} did not finish initial flush"),
+    );
+}
 
 #[test]
 fn test_write_sst() {
@@ -139,6 +154,7 @@ fn test_write_sst() {
 
     // Send /ingest_s3 request to TiKV node
     let node_id = nodes[0];
+    wait_for_initial_flush(&cluster, node_id, region_id, epoch.get_version());
     let status_addr = cluster.status_addr(node_id);
     let ingest_url = format!(
         "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
@@ -310,6 +326,8 @@ fn test_write_sst() {
 
     // Try to Ingest New SST to Left Region (Failure Case)
     let node_id = nodes[0];
+    // Ensure the ingest reaches range validation rather than failing on readiness.
+    wait_for_initial_flush(&cluster, node_id, left_region_id, left_epoch.get_version());
     let status_addr = cluster.status_addr(node_id);
     let ingest_url = format!(
         "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",

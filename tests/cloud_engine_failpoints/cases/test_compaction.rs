@@ -63,14 +63,30 @@ fn test_resume_failed_compaction() {
     });
     let compact_fp = "kvengine_compact";
     fail::cfg(compact_fp, "return").unwrap();
+    defer!(fail::remove(compact_fp));
     let mut client = cluster.new_client();
     let region_id = client.get_region_id(&[]);
     for i in 0..10 {
         client.put_kv(i * 100..(i + 1) * 100, i_to_key, i_to_val);
     }
+    // Writes can finish before their flush changesets are applied.
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(
+        cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)),
+        "shard {} did not finish flushing before compaction resumed",
+        region_id
+    );
     let kv = cluster.get_kvengine(node_id);
-    let stats = kv.get_shard_stat(region_id);
-    assert!(stats.compaction_score > 1.0);
+    must_wait(
+        || kv.get_shard_stat(region_id).compaction_score > 1.0,
+        10,
+        || {
+            format!(
+                "expected pending compaction with the failpoint set, score: {}",
+                kv.get_shard_stat(region_id).compaction_score
+            )
+        },
+    );
     fail::remove(compact_fp);
     must_wait(
         || kv.get_shard_stat(region_id).compaction_score == 0.0,

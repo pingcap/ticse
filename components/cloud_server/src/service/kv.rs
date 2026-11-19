@@ -3744,7 +3744,10 @@ mod tests {
             ctx.spawn(async move {
                 futures::pin_mut!(stream);
                 futures::pin_mut!(sink);
-                let _ = stream.next().await;
+                assert!(stream.try_next().await.unwrap().is_some());
+                // Dropping a grpcio request stream before EOF cancels the RPC.
+                // Wait for the forwarded client half-close before replying.
+                assert!(stream.try_next().await.unwrap().is_none());
                 let _ = sink.close().await;
             });
         }
@@ -3818,10 +3821,15 @@ mod tests {
             .add_str("tikv-forwarded-host", &target_addr)
             .unwrap();
         metadata.add_str(KEYSPACE_ID_METADATA_KEY, "42").unwrap();
-        let (mut sender, _receiver) = client
-            .batch_commands_opt(grpcio::CallOption::default().headers(metadata.build()))
+        let (mut sender, mut receiver) = client
+            .batch_commands_opt(
+                grpcio::CallOption::default()
+                    .headers(metadata.build())
+                    .timeout(Duration::from_secs(15)),
+            )
             .unwrap();
         block_on(sender.send((BatchCommandsRequest::default(), WriteFlags::default()))).unwrap();
+        block_on(sender.close()).unwrap();
 
         assert_eq!(
             keyspace_rx
@@ -3830,7 +3838,7 @@ mod tests {
             Some("42".to_owned())
         );
 
-        drop(sender);
+        assert!(block_on(receiver.try_next()).unwrap().is_none());
         proxy_server.shutdown();
         target_server.shutdown();
     }

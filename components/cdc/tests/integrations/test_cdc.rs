@@ -14,7 +14,7 @@ use grpcio::WriteFlags;
 use kvproto::{cdcpb::*, kvrpcpb::*, metapb::PeerRole};
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
-use test_pd_client::PdClientExt;
+use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::{
     must_check_txn_status, must_kv_commit, new_peer, sleep_ms, try_kv_prewrite_pessimistic,
 };
@@ -1886,6 +1886,39 @@ fn test_cdc_no_write_corresponding_to_lock_impl<F: KvFormat>() {
     suite.stop();
 }
 
+const RESOLVED_TS_GROUP: u32 = 1;
+
+fn pin_resolved_ts(pd: &TestPdClient) -> TimeStamp {
+    let ts = block_on(pd.get_tso()).unwrap();
+    // GetMinTS takes the minimum across groups. Pin a separate group so
+    // allocating a transaction TSO can't advance the candidate before prewrite.
+    // Insert the lagging group first, before GetMinTS can observe group 0 ahead.
+    pd.set_group_tso(RESOLVED_TS_GROUP, ts.into_inner());
+    pd.set_group_tso(0, ts.next().into_inner());
+    ts
+}
+
+fn assert_resolved_ts_reaches_lock(receive_event: impl Fn() -> ChangeDataEvent, start_ts: u64) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let event = receive_event();
+        if let Some(resolved_ts) = event.resolved_ts.as_ref() {
+            assert!(
+                resolved_ts.ts <= start_ts,
+                "resolved ts advanced past prewrite: {} > {start_ts}",
+                resolved_ts.ts
+            );
+            if resolved_ts.ts == start_ts {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "resolved ts did not reach prewrite {start_ts}: {event:?}"
+        );
+    }
+}
+
 #[test]
 fn test_cdc_write_rollback_when_no_lock() {
     test_kv_format_impl!(test_cdc_write_rollback_when_no_lock_impl<ApiV2>);
@@ -1895,6 +1928,8 @@ fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
     let region = get_ready_region(&mut suite, b"xk");
     let region_id = region.id;
+    let pd = suite.pd_client.clone();
+    pin_resolved_ts(&pd);
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
@@ -1905,9 +1940,11 @@ fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
         "test_cdc_write_rollback_when_no_lock initial subscribe",
     );
 
-    let start_ts = block_on(suite.cluster.pd_client().get_tso())
-        .unwrap()
-        .into_inner();
+    // Reserve start_ts, commit_ts and a GetMinTS candidate after commit.
+    let rollback_ts = block_on(pd.get_tso()).unwrap();
+    let after_commit_ts = block_on(pd.batch_get_tso(3)).unwrap().into_inner();
+    let start_ts = after_commit_ts - 2;
+    let commit_ts = after_commit_ts - 1;
 
     let mut m1 = Mutation::default();
     let k1 = b"xk1".to_vec();
@@ -1916,18 +1953,12 @@ fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
     m1.value = vec![b'x'; 16];
     suite.must_kv_prewrite(region_id, vec![m1], k1.clone(), start_ts.into());
 
-    // Wait until resolved_ts is blocked by the prewrite lock.
-    loop {
-        let event = receive_event(true);
-        if let Some(resolved_ts) = event.resolved_ts.as_ref() {
-            if resolved_ts.ts == start_ts {
-                break;
-            }
-        }
-    }
+    // Offer a timestamp above the lock, then verify the lock clamps it.
+    pd.set_group_tso(RESOLVED_TS_GROUP, start_ts + 1);
+    assert_resolved_ts_reaches_lock(|| receive_event(true), start_ts);
 
     // Do a rollback on the same key, but the start_ts is different.
-    suite.must_kv_rollback(region_id, vec![k1.clone()], (start_ts - 5).into());
+    suite.must_kv_rollback(region_id, vec![k1.clone()], rollback_ts);
 
     // resolved_ts shouldn't advance beyond the unresolved prewrite lock.
     for _ in 0..10 {
@@ -1939,21 +1970,21 @@ fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
         }
     }
 
-    let commit_ts = start_ts + 5;
     suite.must_kv_commit(region_id, vec![k1], start_ts.into(), commit_ts.into());
+    pd.set_group_tso(RESOLVED_TS_GROUP, after_commit_ts);
 
-    let mut advance_cnt = 0;
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let event = receive_event(true);
         if let Some(resolved_ts) = event.resolved_ts.as_ref() {
-            advance_cnt += 1;
             if resolved_ts.ts > commit_ts {
                 break;
             }
-            if advance_cnt > 10 {
-                panic!("resolved_ts is not advanced, stuck at {}", resolved_ts.ts);
-            }
         }
+        assert!(
+            Instant::now() < deadline,
+            "resolved ts did not advance past commit {commit_ts}: {event:?}"
+        );
     }
 
     suite.stop();
@@ -2501,7 +2532,8 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
         .build();
     let region = get_ready_region(&mut suite, b"xkey0");
     let rid = region.id;
-    let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
+    let pd = suite.pd_client.clone();
+    let cf_tso = pin_resolved_ts(&pd);
 
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
     let mut req = suite.new_changedata_request(rid);
@@ -2517,7 +2549,8 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
         "test_cdc_rollback_prewrites_with_txn_source initial subscribe",
     );
 
-    let start_tso = cf_tso.next();
+    let after_prewrite_tso = block_on(pd.batch_get_tso(2)).unwrap();
+    let start_tso = after_prewrite_tso.prev();
     let k = b"xkeykey".to_vec();
     let v = vec![b'x'; 16 * 1024];
     let mut mutation = Mutation::default();
@@ -2526,18 +2559,18 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
     mutation.value = v;
     suite.must_kv_prewrite_with_source(rid, vec![mutation], k.clone(), start_tso, 1);
 
-    loop {
-        let cdc_event = receive_event(true);
-        if cdc_event.has_resolved_ts() {
-            let resolved_ts = cdc_event.get_resolved_ts().get_ts();
+    pd.set_group_tso(RESOLVED_TS_GROUP, after_prewrite_tso.into_inner());
+    assert_resolved_ts_reaches_lock(
+        || {
+            let event = receive_event(true);
             assert!(
-                resolved_ts <= start_tso.into_inner(),
-                "resolved ts advanced past hidden prewrite: {resolved_ts} > {}",
-                start_tso.into_inner()
+                event.events.is_empty(),
+                "unexpected prewrite event: {event:?}"
             );
-            break;
-        }
-    }
+            event
+        },
+        start_tso.into_inner(),
+    );
 
     suite.must_kv_rollback(rid, vec![k.clone()], start_tso);
 

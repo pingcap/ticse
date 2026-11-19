@@ -2782,7 +2782,7 @@ mod tests {
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-            mpsc::{Sender, channel},
+            mpsc::{RecvTimeoutError, Sender, channel},
         },
         time::Duration,
     };
@@ -6310,11 +6310,27 @@ mod tests {
                     }),
                 )
                 .unwrap();
-            // The request enters lock waiting state.
-            rx.recv_timeout(Duration::from_millis(100)).unwrap_err();
+            // The mock only times out registered waiters. Wait for registration
+            // before checking that the request stays blocked and canceling it.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock_mgr.get_all_tokens().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "pessimistic lock request did not register a waiter"
+                );
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_millis(10)),
+                    Err(RecvTimeoutError::Timeout)
+                );
+            }
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            );
             lock_mgr.simulate_timeout_all();
             // The lock-waiting request is cancelled.
-            rx.recv().unwrap();
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("pessimistic lock request did not finish after its waiter timed out");
         }
 
         // Always update max_ts when trying to read.
@@ -7295,10 +7311,15 @@ mod tests {
                 expect_ok_callback(tx, 0),
             )
             .unwrap();
-        // The transaction should be waiting for lock released so cb won't be called.
-        rx.recv_timeout(Duration::from_millis(500)).unwrap_err();
-
-        let msg = msg_rx.try_recv().unwrap();
+        let msg = msg_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lock manager did not receive a wait-for-lock message");
+        // Once registered, the transaction must stay blocked until the lock is
+        // released.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)),
+            Err(RecvTimeoutError::Timeout)
+        );
         // Check msg validation.
         match msg {
             Msg::WaitFor {

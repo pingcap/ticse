@@ -708,63 +708,40 @@ mod tests {
         panic!();
     }
 
-    fn high_cpu_thread(
-        name: String,
-        duration_ms: u32,
-    ) -> (sync::mpsc::Sender<()>, sync::mpsc::Receiver<()>) {
-        let (tx, rx) = sync::mpsc::channel();
-        let (tx1, rx1) = sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name(name)
-            .spawn_wrapper(move || {
-                tx1.send(()).unwrap();
-
-                let start = Instant::now();
-                loop {
-                    if start.saturating_elapsed().as_millis() > duration_ms.into() {
-                        break;
-                    }
-                }
-
-                tx1.send(()).unwrap();
-                rx.recv().unwrap();
-            })
-            .unwrap();
-
-        (tx, rx1)
-    }
-
     #[test]
     fn test_thread_cpu_statistics() {
-        let tn = "testcpu123";
+        const NAME: &str = "testcpu123";
+        std::thread::Builder::new()
+            .name(NAME.to_owned())
+            .spawn_wrapper(|| {
+                let tid = thread::thread_id();
+                let mut thread_info = ThreadInfoStatistics::new();
+                let start = thread_info.last_instant;
+                let before = thread_info.metrics_total.cpu_times.get(&tid).copied();
 
-        let (tx, rx) = high_cpu_thread(tn.to_owned(), 200);
-        // Wait for thread creation
-        rx.recv().unwrap();
-
-        let mut thread_info = ThreadInfoStatistics::new();
-
-        let pid = thread::process_id();
-        let tids: Vec<_> = thread::thread_ids(pid).unwrap();
-        for tid in tids {
-            if let Ok(stat) = thread::full_thread_stat(pid, tid) {
-                if stat.command.starts_with(tn) {
-                    rx.recv().unwrap();
-                    thread_info.record();
-
-                    let mut cpu_usages = thread_info.get_cpu_usages();
-                    let cpu_usage = cpu_usages.entry(stat.command).or_insert(0);
-                    assert!(*cpu_usage < 110); // Consider the error of statistics
-                    if *cpu_usage < 50 {
-                        panic!("the load must be heavy than 0.5, but got {}", *cpu_usage);
-                    }
-
-                    tx.send(()).unwrap();
-                    return;
+                // Accumulate several CPU ticks even if the runner is preempted.
+                let work = Duration::from_secs_f64(5.0 / thread::ticks_per_second() as f64);
+                let cpu_start = cpu_time::ThreadTime::now();
+                while cpu_start.elapsed() < work {
+                    assert!(
+                        start.saturating_elapsed() < Duration::from_secs(5),
+                        "thread did not accumulate CPU time"
+                    );
                 }
-            }
-        }
-        panic!();
+
+                thread_info.record();
+                let cpu_delta = thread_info.metrics_total.cpu_times[&tid] - before.unwrap_or(0.0);
+                assert!(cpu_delta > 0.0);
+                // Use the measured interval rather than assuming CPU availability.
+                let elapsed_ms = (thread_info.last_instant - start).as_millis() as f64;
+                assert_eq!(
+                    thread_info.get_cpu_usages()[NAME],
+                    (cpu_delta / (elapsed_ms / 1000.0)) as u64
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn get_thread_name(stat: &str) -> Result<(&str, usize)> {

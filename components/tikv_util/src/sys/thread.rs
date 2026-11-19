@@ -701,6 +701,8 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_thread_ids() {
+        use std::time::{Duration, Instant};
+
         const THREAD_COUNT: usize = 10;
         let (tx, rx) = crossbeam::channel::bounded(THREAD_COUNT);
 
@@ -737,10 +739,20 @@ mod tests {
             thread.join().unwrap();
         }
 
-        let stopped_tids = actual_tids;
-        let ids = thread_ids::<HashSet<_>>(process_id()).unwrap();
-        for tid in &stopped_tids {
-            assert!(!ids.contains(tid));
+        // On Linux, join can return before the kernel has removed the thread
+        // from /proc/<pid>/task.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ids = thread_ids::<HashSet<_>>(process_id()).unwrap();
+            let Some(tid) = actual_tids.iter().find(|tid| ids.contains(*tid)) else {
+                break;
+            };
+            assert!(
+                Instant::now() < deadline,
+                "joined thread {} still listed",
+                tid
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

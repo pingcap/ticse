@@ -35,6 +35,7 @@ fn test_cdc_double_scan_deregister_impl<F: KvFormat>() {
 
     // If tikv enable ApiV2, txn key needs to start with 'x';
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
+    suite.must_wait_region_readable(region_id, &k);
     // Prewrite
     let start_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
@@ -106,6 +107,7 @@ fn test_cdc_double_scan_io_error_impl<F: KvFormat>() {
     let region_id = get_ready_region(&mut suite, b"xkey0").id;
     let _node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
+    suite.must_wait_region_readable(region_id, &k);
     // Prewrite
     let start_ts1 = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();

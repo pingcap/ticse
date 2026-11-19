@@ -550,32 +550,33 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_run_times_out_after_four_times_duration() {
-        use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+    async fn test_run_adds_command_timeout_to_duration() {
+        use std::{fs, os::unix::fs::PermissionsExt};
 
-        // A command may outlive the run duration, but not four times of it.
-        let cases = [("sleep 0.2", true), ("sleep 0.5", false)];
-        for (sleep_cmd, should_succeed) in cases {
-            let temp_dir = tempfile::tempdir().unwrap();
-            let script_path = temp_dir.path().join("go-tpc");
-            fs::write(
-                &script_path,
-                format!(
-                    "#!/bin/sh\n{}\nprintf 'tpmC: 1.0, tpmTotal: 1.0, efficiency: 1.0%%\\n'\n",
-                    sleep_cmd
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-            let mut tpc = Tpc::new("test".to_owned(), script_path);
-            tpc.command_timeout(Duration::from_millis(300));
+        let temp_dir = tempfile::tempdir().unwrap();
+        let script_path = temp_dir.path().join("go-tpc");
+        fs::write(&script_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tpc = Tpc::new("test".to_owned(), script_path);
+        tpc.command_timeout(Duration::from_millis(250));
 
-            let started_at = Instant::now();
-            let result = tpc.run(1, false, false, Duration::from_millis(100)).await;
-
-            assert_eq!(result.is_ok(), should_succeed, "sleep_cmd: {sleep_cmd}");
-            assert!(started_at.elapsed() < Duration::from_secs(1));
-        }
+        let err = tpc
+            .run(1, false, false, Duration::from_millis(100))
+            .await
+            .expect_err("go-tpc should exceed the combined deadline");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        // Check the deadline applied by run, not how promptly either process
+        // was scheduled on a loaded runner.
+        let message = err.to_string();
+        assert!(
+            message.contains("test tpc run timed out after 350ms;"),
+            "{}",
+            message
+        );
     }
 
     #[tokio::test]

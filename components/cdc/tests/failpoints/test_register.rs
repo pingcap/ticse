@@ -198,16 +198,18 @@ fn test_connections_register_impl<F: KvFormat>() {
     let fp = "cdc_incremental_scan_start";
     fail::cfg(fp, "pause").unwrap();
 
-    let (k, v) = ("xkey1".to_owned(), "value".to_owned());
+    // Keep the seed key and xk0 split point in the same bootstrap region.
+    let (k, v) = (b"xka10".to_vec(), b"value".to_vec());
     // Region info
-    let region = get_ready_region(&mut suite, &[]);
+    let region = get_ready_region(&mut suite, &k);
+    suite.must_wait_region_readable(region.get_id(), &k);
     // Prewrite
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
-    mutation.key = k.clone().into_bytes();
-    mutation.value = v.into_bytes();
-    suite.must_kv_prewrite(region.get_id(), vec![mutation], k.into_bytes(), start_ts);
+    mutation.key = k.clone();
+    mutation.value = v;
+    suite.must_kv_prewrite(region.get_id(), vec![mutation], k, start_ts);
 
     let mut req = suite.new_changedata_request(region.get_id());
     req.set_region_epoch(RegionEpoch::default());

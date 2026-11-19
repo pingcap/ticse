@@ -77,7 +77,7 @@ use tidb_query_datatype::{
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    info,
+    defer, info,
     memory::MemoryLimiter,
 };
 use tipb::ColumnInfo;
@@ -1487,6 +1487,8 @@ fn test_region_merge_with_unconverted_l0() {
 
 #[test]
 fn test_region_split_by_max_columnar_tables() {
+    const ROWS: usize = 5000;
+    const BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine
@@ -1498,8 +1500,14 @@ fn test_region_split_by_max_columnar_tables() {
         conf.kvengine.build_columnar = true;
         conf.kvengine.read_columnar = true;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
-        conf.coprocessor.region_max_keys = Some(10000);
-        conf.coprocessor.region_split_keys = Some(10000);
+        // The split check still needs a candidate key from row-store SSTs.
+        // Make L0 sampling possible without relying on row compaction.
+        conf.rocksdb.writecf.block_size = ReadableSize(512);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(8);
+        conf.kvengine.flush_split_l0 = false;
+        conf.coprocessor.region_bucket_size = BUCKET_SIZE;
+        conf.coprocessor.region_max_keys = Some(100_000);
+        conf.coprocessor.region_split_keys = Some(100_000);
     });
     let dfs = cluster.get_dfs().unwrap();
     let (keyspace_id, table_ids) = dfs
@@ -1516,6 +1524,12 @@ fn test_region_split_by_max_columnar_tables() {
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
     let kvengine = cluster.get_kvengine(node_id);
+    let pd_client = cluster.get_pd_client();
+    let table_id = schema.table_id;
+    let first_key = gen_row_key(keyspace_id, table_id, 0);
+    let last_key = gen_row_key(keyspace_id, table_id, ROWS - 1);
+    let mut client = cluster.new_client();
+    let shard_id = client.get_region_id(&first_key);
     must_wait(
         || {
             dfs.get_runtime().block_on(send_schema_file_request(
@@ -1523,34 +1537,49 @@ fn test_region_split_by_max_columnar_tables() {
                 keyspace_id,
                 schema_file_id,
             ));
-            let all_id_vers = kvengine.get_all_shard_id_vers();
-            for id_ver in all_id_vers {
-                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    if shard.get_schema_file().is_some() {
-                        return true;
-                    }
-                }
-            }
-            false
+            kvengine
+                .get_shard(shard_id)
+                .is_some_and(|shard| shard.get_schema_file().is_some())
         },
         10,
-        || "failed to build schema file".to_string(),
+        || format!("schema file not applied to shard {shard_id}"),
     );
-    let table_id = schema.table_id;
-    let kvengine = cluster.get_kvengine(node_id);
-    let mut client = cluster.new_client();
     let ctx = Mutex::new(EvalContext::default());
     client.put_kv(
-        0..5000,
+        0..ROWS,
         |i: usize| gen_row_key(keyspace_id, table_id, i),
         |i: usize| gen_row_val(&ctx, i),
     );
-    let _shard_id = wait_columnar_built(&kvengine, table_id);
-    let shards_count = kvengine.get_all_shard_stats().len();
+    cluster.flush_memtable(shard_id).unwrap();
+    must_wait(
+        || {
+            let shard = kvengine.get_shard(shard_id).unwrap();
+            shard.get_columnar_table_ids().contains(&table_id)
+                && shard
+                    .get_stats()
+                    .columnar_levels
+                    .iter()
+                    .any(|level| level.num_files > 0)
+                && shard.get_suggest_split_key(BUCKET_SIZE.0).is_some()
+        },
+        10,
+        || format!("shard {shard_id} lacks columnar files or a split candidate"),
+    );
+    let first_key = encode_bytes(&first_key);
+    let last_key = encode_bytes(&last_key);
+    let region_for = |key: &[u8]| pd_client.get_region(key).unwrap().id;
+    assert_eq!(region_for(&first_key), shard_id);
+    assert_eq!(region_for(&last_key), shard_id);
 
-    fail::cfg("max_columnar_tables_threshold", "return(0)").unwrap();
-    // Enable estimated entries by table count which is larger than region_max_keys.
-    cluster.wait_pd_region_min_count(shards_count + 1);
+    // Lower only the columnar table-count threshold; that table must now split.
+    let split_fp = "max_columnar_tables_threshold";
+    fail::cfg(split_fp, "return(0)").unwrap();
+    defer!(fail::remove(split_fp));
+    must_wait(
+        || region_for(&first_key) != region_for(&last_key),
+        5,
+        || format!("columnar table {table_id} did not split"),
+    );
 }
 
 #[test]
