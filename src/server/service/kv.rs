@@ -102,37 +102,70 @@ impl MeasuredSingleResponse {
         self.estimated_bytes
     }
 
-    /// Counts known variable-length data. Other variants receive only the fixed
-    /// struct baseline; this deliberately avoids full protobuf size traversal.
+    /// Counts known variable-length data: payload bytes, lock lists and every
+    /// lock info carried by a key error. Variants without a known payload (raw
+    /// scans, raw coprocessor data) receive only the fixed struct baseline;
+    /// this deliberately avoids full protobuf size traversal.
     fn estimate_response_bytes(resp: &batch_commands_response::Response) -> usize {
         (match resp.cmd.as_ref() {
-            Some(batch_commands_response::response::Cmd::Get(resp)) => resp.value.len(),
-            Some(batch_commands_response::response::Cmd::BatchGet(resp)) => {
-                Self::estimate_pairs_bytes(&resp.pairs)
+            Some(batch_commands_response::response::Cmd::Get(resp)) => {
+                resp.value.len().saturating_add(
+                    resp.error
+                        .as_ref()
+                        .map_or(0, Self::estimate_key_error_bytes),
+                )
             }
+            Some(batch_commands_response::response::Cmd::Scan(resp)) => {
+                Self::estimate_pairs_bytes(&resp.pairs).saturating_add(
+                    resp.error
+                        .as_ref()
+                        .map_or(0, Self::estimate_key_error_bytes),
+                )
+            }
+            Some(batch_commands_response::response::Cmd::Prewrite(resp)) => {
+                Self::estimate_key_errors_bytes(&resp.errors)
+            }
+            Some(batch_commands_response::response::Cmd::Commit(resp)) => resp
+                .error
+                .as_ref()
+                .map_or(0, Self::estimate_key_error_bytes),
+            Some(batch_commands_response::response::Cmd::Cleanup(resp)) => resp
+                .error
+                .as_ref()
+                .map_or(0, Self::estimate_key_error_bytes),
+            Some(batch_commands_response::response::Cmd::BatchGet(resp)) => {
+                Self::estimate_pairs_bytes(&resp.pairs).saturating_add(
+                    resp.error
+                        .as_ref()
+                        .map_or(0, Self::estimate_key_error_bytes),
+                )
+            }
+            Some(batch_commands_response::response::Cmd::BatchRollback(resp)) => resp
+                .error
+                .as_ref()
+                .map_or(0, Self::estimate_key_error_bytes),
+            Some(batch_commands_response::response::Cmd::ScanLock(resp)) => {
+                let mut size = resp
+                    .error
+                    .as_ref()
+                    .map_or(0, Self::estimate_key_error_bytes);
+                for lock in &resp.locks {
+                    size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
+                }
+                size
+            }
+            Some(batch_commands_response::response::Cmd::ResolveLock(resp)) => resp
+                .error
+                .as_ref()
+                .map_or(0, Self::estimate_key_error_bytes),
+            Some(batch_commands_response::response::Cmd::Gc(resp)) => resp
+                .error
+                .as_ref()
+                .map_or(0, Self::estimate_key_error_bytes),
             Some(batch_commands_response::response::Cmd::Coprocessor(resp)) => {
                 let mut size = resp.data.len();
                 for child in &resp.batch_responses {
                     size = size.saturating_add(child.data.len());
-                }
-                size
-            }
-            Some(batch_commands_response::response::Cmd::Scan(resp)) => {
-                Self::estimate_pairs_bytes(&resp.pairs)
-            }
-            Some(batch_commands_response::response::Cmd::Prewrite(resp)) => {
-                let mut size = 0usize;
-                for error in &resp.errors {
-                    if let Some(lock) = error.locked.as_ref() {
-                        size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
-                    }
-                }
-                size
-            }
-            Some(batch_commands_response::response::Cmd::ScanLock(resp)) => {
-                let mut size = 0usize;
-                for lock in &resp.locks {
-                    size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
                 }
                 size
             }
@@ -144,19 +177,44 @@ impl MeasuredSingleResponse {
                 for result in &resp.results {
                     size = size.saturating_add(result.value.len());
                 }
-                size
+                size.saturating_add(Self::estimate_key_errors_bytes(&resp.errors))
             }
+            Some(batch_commands_response::response::Cmd::PessimisticRollback(resp)) => {
+                Self::estimate_key_errors_bytes(&resp.errors)
+            }
+            Some(batch_commands_response::response::Cmd::CheckTxnStatus(resp)) => resp
+                .lock_info
+                .as_ref()
+                .map_or(0, Self::estimate_lock_info_bytes)
+                .saturating_add(
+                    resp.error
+                        .as_ref()
+                        .map_or(0, Self::estimate_key_error_bytes),
+                ),
+            Some(batch_commands_response::response::Cmd::TxnHeartBeat(resp)) => resp
+                .error
+                .as_ref()
+                .map_or(0, Self::estimate_key_error_bytes),
             Some(batch_commands_response::response::Cmd::CheckSecondaryLocks(resp)) => {
-                let mut size = 0usize;
+                let mut size = resp
+                    .error
+                    .as_ref()
+                    .map_or(0, Self::estimate_key_error_bytes);
                 for lock in &resp.locks {
                     size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
                 }
                 size
             }
-            Some(batch_commands_response::response::Cmd::CheckTxnStatus(resp)) => resp
-                .lock_info
-                .as_ref()
-                .map_or(0, Self::estimate_lock_info_bytes),
+            Some(batch_commands_response::response::Cmd::Flush(resp)) => {
+                Self::estimate_key_errors_bytes(&resp.errors)
+            }
+            Some(batch_commands_response::response::Cmd::BufferBatchGet(resp)) => {
+                Self::estimate_pairs_bytes(&resp.pairs).saturating_add(
+                    resp.error
+                        .as_ref()
+                        .map_or(0, Self::estimate_key_error_bytes),
+                )
+            }
             _ => 0,
         })
         .saturating_add(Self::RESPONSE_STRUCT_SIZE)
@@ -188,6 +246,25 @@ impl MeasuredSingleResponse {
         }
         for lock in &lock_info.shared_lock_infos {
             size = size.saturating_add(Self::estimate_lock_info_bytes(lock));
+        }
+        size
+    }
+
+    /// Counts the lock info carried by one key error, when present.
+    #[inline]
+    fn estimate_key_error_bytes(error: &kvrpcpb::KeyError) -> usize {
+        error
+            .locked
+            .as_ref()
+            .map_or(0, Self::estimate_lock_info_bytes)
+    }
+
+    /// Counts the lock infos carried by every key error in a response.
+    #[inline]
+    fn estimate_key_errors_bytes(errors: &RepeatedField<kvrpcpb::KeyError>) -> usize {
+        let mut size = 0usize;
+        for error in errors {
+            size = size.saturating_add(Self::estimate_key_error_bytes(error));
         }
         size
     }
@@ -261,9 +338,13 @@ mod tests {
 
     use futures::StreamExt;
     use kvproto::coprocessor;
-    use tikv_util::mpsc::future::{BatchReceiver, WakePolicy, unbounded};
+    use tikv_util::{
+        config::ReadableSize,
+        mpsc::future::{BatchReceiver, WakePolicy, unbounded},
+    };
 
     use super::{batch_commands_response::response::Cmd, *};
+    use crate::server::config::{RpcWorkerConfig, RpcWorkerRuntimeConfig, RpcWorkerTasks};
 
     const RESPONSE_BASELINE: usize = size_of::<batch_commands_response::Response>();
 
@@ -353,6 +434,13 @@ mod tests {
             key: vec![0; 5],
             secondaries: vec![vec![0; 7], vec![0; 11]].into(),
             shared_lock_infos: vec![child].into(),
+            ..Default::default()
+        }
+    }
+
+    fn key_error(locked: kvrpcpb::LockInfo) -> kvrpcpb::KeyError {
+        kvrpcpb::KeyError {
+            locked: Some(locked).into(),
             ..Default::default()
         }
     }
@@ -477,18 +565,168 @@ mod tests {
         );
         assert_payload_estimate(
             Cmd::CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksResponse {
-                locks: vec![nested.clone(), other].into(),
+                locks: vec![nested.clone(), other.clone()].into(),
                 ..Default::default()
             }),
             279,
         );
         assert_payload_estimate(
             Cmd::CheckTxnStatus(kvrpcpb::CheckTxnStatusResponse {
-                lock_info: Some(nested).into(),
+                lock_info: Some(nested.clone()).into(),
                 ..Default::default()
             }),
             158,
         );
+
+        // Key error lock infos are counted in both singular and repeated fields.
+        assert_payload_estimate(
+            Cmd::Get(kvrpcpb::GetResponse {
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            158,
+        );
+        for cmd in [
+            Cmd::Commit(kvrpcpb::CommitResponse {
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            Cmd::Cleanup(kvrpcpb::CleanupResponse {
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            Cmd::BatchRollback(kvrpcpb::BatchRollbackResponse {
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            Cmd::ResolveLock(kvrpcpb::ResolveLockResponse {
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            Cmd::Gc(kvrpcpb::GcResponse {
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            Cmd::TxnHeartBeat(kvrpcpb::TxnHeartBeatResponse {
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            Cmd::Flush(kvrpcpb::FlushResponse {
+                errors: vec![key_error(nested.clone())].into(),
+                ..Default::default()
+            }),
+        ] {
+            assert_payload_estimate(cmd, 158);
+        }
+        assert_payload_estimate(
+            Cmd::PessimisticRollback(kvrpcpb::PessimisticRollbackResponse {
+                errors: vec![key_error(nested.clone()), key_error(other.clone())].into(),
+                ..Default::default()
+            }),
+            279,
+        );
+        assert_payload_estimate(
+            Cmd::ScanLock(kvrpcpb::ScanLockResponse {
+                locks: vec![nested.clone()].into(),
+                error: Some(key_error(other.clone())).into(),
+                ..Default::default()
+            }),
+            279,
+        );
+        assert_payload_estimate(
+            Cmd::CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksResponse {
+                locks: vec![nested.clone()].into(),
+                error: Some(key_error(other.clone())).into(),
+                ..Default::default()
+            }),
+            279,
+        );
+        assert_payload_estimate(
+            Cmd::CheckTxnStatus(kvrpcpb::CheckTxnStatusResponse {
+                lock_info: Some(nested.clone()).into(),
+                error: Some(key_error(other.clone())).into(),
+                ..Default::default()
+            }),
+            279,
+        );
+        assert_payload_estimate(
+            Cmd::PessimisticLock(kvrpcpb::PessimisticLockResponse {
+                value: vec![0; 2],
+                errors: vec![key_error(nested.clone())].into(),
+                ..Default::default()
+            }),
+            2 + 158,
+        );
+        for cmd in [
+            Cmd::Scan(kvrpcpb::ScanResponse {
+                pairs: vec![kvrpcpb::KvPair {
+                    key: vec![0; 3],
+                    value: vec![0; 5],
+                    ..Default::default()
+                }]
+                .into(),
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            Cmd::BatchGet(kvrpcpb::BatchGetResponse {
+                pairs: vec![kvrpcpb::KvPair {
+                    key: vec![0; 3],
+                    value: vec![0; 5],
+                    ..Default::default()
+                }]
+                .into(),
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+            Cmd::BufferBatchGet(kvrpcpb::BufferBatchGetResponse {
+                pairs: vec![kvrpcpb::KvPair {
+                    key: vec![0; 3],
+                    value: vec![0; 5],
+                    ..Default::default()
+                }]
+                .into(),
+                error: Some(key_error(nested.clone())).into(),
+                ..Default::default()
+            }),
+        ] {
+            assert_payload_estimate(cmd, 8 + 158);
+        }
+    }
+
+    #[test]
+    fn test_lock_error_payload_reaches_the_offload_threshold() {
+        let threshold = 1024u64;
+        let runtime = RpcWorkerRuntimeConfig::new(
+            &RpcWorkerConfig {
+                tasks: RpcWorkerTasks::HEAVY_CODEC,
+                heavy_codec_threshold: ReadableSize(threshold),
+                ..Default::default()
+            },
+            1,
+        );
+        let lock = kvrpcpb::LockInfo {
+            key: vec![0; 512],
+            primary_lock: vec![0; 512],
+            secondaries: vec![vec![0; 512]].into(),
+            ..Default::default()
+        };
+
+        // A commit that only reports a lock error must still be estimated from
+        // its lock info, so the encode can be offloaded.
+        let mut locked = response(
+            42,
+            Some(Cmd::Commit(kvrpcpb::CommitResponse {
+                error: Some(key_error(lock)).into(),
+                ..Default::default()
+            })),
+        );
+        let bytes = locked.estimated_bytes();
+        assert!(bytes as u64 >= threshold, "{} < {}", bytes, threshold);
+        assert!(runtime.should_offload_codec(bytes));
+
+        // Without a lock the same response stays below the threshold.
+        let mut unlocked = response(43, Some(Cmd::Commit(Default::default())));
+        assert!(!runtime.should_offload_codec(unlocked.estimated_bytes()));
     }
 
     #[test]
