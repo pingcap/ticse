@@ -9,13 +9,16 @@
 //! dispatch.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     time::{Duration, Instant},
 };
 
 use yatp::{queue::TaskCell as _, task::future::TaskCell};
 
 use super::KeyspaceGroupKey;
+use crate::metrics::worker_cpu::{
+    ActiveDispatch, begin_read_pool_dispatch, record_read_pool_dispatch,
+};
 
 thread_local! {
     static YATP_DISPATCH_CONTEXT: RefCell<Option<YatpDispatchTlsState>> = const { RefCell::new(None) };
@@ -57,6 +60,7 @@ pub struct YatpDispatchContext {
     /// This is captured at the beginning of `Runner::handle`, immediately
     /// before the task is dispatched to the wrapped runner.
     dispatch_start_time: Instant,
+    read_pool_wait_recorded: Cell<bool>,
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     fair_queue_waited_task_slices: Option<u64>,
@@ -83,12 +87,14 @@ impl YatpDispatchContext {
     /// This reads the current scheduling time from the task's YATP extras and
     /// merges any supplementary information previously stored by `prepare`.
     pub(super) fn install(task_cell: &mut TaskCell) -> YatpDispatchContextGuard {
+        let dispatch_start_time = Instant::now();
         YATP_DISPATCH_CONTEXT.with(|current| {
             let extras = task_cell.mut_extras();
             let schedule_time = extras.schedule_time();
             let mut ctx = YatpDispatchContext {
                 schedule_time,
-                dispatch_start_time: Instant::now(),
+                dispatch_start_time,
+                read_pool_wait_recorded: Cell::new(false),
                 fair_queue_waited_task_slices: None,
                 fair_queue_group: None,
             };
@@ -106,7 +112,9 @@ impl YatpDispatchContext {
                 .borrow_mut()
                 .replace(YatpDispatchTlsState::Context(ctx));
         });
-        YatpDispatchContextGuard
+        YatpDispatchContextGuard {
+            _active_read_dispatch: begin_read_pool_dispatch(dispatch_start_time),
+        }
     }
 
     /// Runs `f` with the task dispatch context installed on the current thread.
@@ -162,6 +170,14 @@ impl YatpDispatchContext {
         })
     }
 
+    /// Records this dispatch once, even if YATP immediately polls the future
+    /// again under the same context. The future owns first-dispatch identity.
+    pub fn observe_read_pool_wait(&self, first: bool) {
+        if !self.read_pool_wait_recorded.replace(true) {
+            record_read_pool_dispatch(first, self.ready_to_dispatch_duration());
+        }
+    }
+
     /// Returns the number of task slices dispatched ahead of this task while
     /// it waited in the fair queue.
     ///
@@ -186,7 +202,9 @@ impl YatpDispatchContext {
 /// Keeping this guard alive for the whole `Runner::handle` call ensures the
 /// context is also removed on early returns or unwinding.
 #[must_use]
-pub(super) struct YatpDispatchContextGuard;
+pub(super) struct YatpDispatchContextGuard {
+    _active_read_dispatch: Option<ActiveDispatch>,
+}
 
 impl Drop for YatpDispatchContextGuard {
     fn drop(&mut self) {

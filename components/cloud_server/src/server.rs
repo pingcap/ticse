@@ -408,6 +408,11 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         Ok(())
     }
 
+    /// Provides the unified read-pool's existing gauge to the CPU sampler.
+    pub fn read_pool_in_flight_tasks_metric(&self) -> Option<prometheus::IntGauge> {
+        self.read_pool.as_ref()?.in_flight_tasks_metric()
+    }
+
     /// Stops the TiKV server.
     pub fn stop(&mut self) -> Result<()> {
         if let Some(Either::Right(mut server)) = self.builder_or_server.take() {

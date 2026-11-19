@@ -12,7 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+mod dispatch;
+#[cfg(target_os = "linux")]
+pub(crate) use self::dispatch::ActiveDispatch;
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct ActiveDispatch;
 
 /// Worker pools included in TiKV's process-wide CPU sampler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +46,43 @@ pub fn unregister_worker() {
 }
 
 /// Samples process and worker CPU on an existing background worker.
-pub fn sample_worker_cpu(period: Duration, cpu_quota: f64) {
+pub fn sample_worker_cpu(period: Duration, cpu_quota: f64, read_pool_in_flight: Option<i64>) {
     #[cfg(target_os = "linux")]
-    linux::sample(period, cpu_quota);
+    linux::sample(period, cpu_quota, read_pool_in_flight);
     #[cfg(not(target_os = "linux"))]
-    let _ = (period, cpu_quota);
+    let _ = (period, cpu_quota, read_pool_in_flight);
+}
+
+/// Enables read-pool dispatch observation for this TiKV process.
+pub fn enable_read_pool_dispatch_sampling() {
+    #[cfg(target_os = "linux")]
+    dispatch::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the read-pool dispatch sampler is configured for this process.
+#[inline]
+pub fn read_pool_dispatch_sampling_enabled() -> bool {
+    #[cfg(target_os = "linux")]
+    return dispatch::ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+pub(crate) fn begin_read_pool_dispatch(start: Instant) -> Option<ActiveDispatch> {
+    #[cfg(target_os = "linux")]
+    return linux::begin_read_pool_dispatch(start);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = start;
+        None
+    }
+}
+
+pub(crate) fn record_read_pool_dispatch(first: bool, wait: Option<Duration>) {
+    #[cfg(target_os = "linux")]
+    linux::record_read_pool_dispatch(first, wait);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (first, wait);
 }
 
 #[cfg(target_os = "linux")]
@@ -51,7 +91,7 @@ mod linux {
         cell::RefCell,
         collections::VecDeque,
         convert::TryFrom,
-        sync::LazyLock,
+        sync::{Arc, LazyLock},
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
@@ -61,7 +101,11 @@ mod linux {
         register_histogram_vec, register_int_counter_vec, register_int_gauge_vec,
     };
 
-    use super::WorkerPool;
+    use super::{
+        WorkerPool,
+        dispatch::{ActiveDispatch, DispatchSample, WorkerDispatch},
+        read_pool_dispatch_sampling_enabled,
+    };
     use crate::sys::cpu_time::cpu_time;
 
     const WINDOW: Duration = Duration::from_secs(60);
@@ -97,12 +141,18 @@ mod linux {
     struct Registration {
         id: u64,
         pool: usize,
+        dispatch: Option<Arc<Mutex<WorkerDispatch>>>,
     }
 
     impl Drop for Registration {
         fn drop(&mut self) {
             let mut sampler = SAMPLER.lock();
             sampler.workers.retain(|worker| worker.id != self.id);
+            if let Some(dispatch) = &self.dispatch {
+                sampler
+                    .retired_dispatches
+                    .retire_worker(&mut dispatch.lock());
+            }
             sampler.membership_changed[self.pool] = true;
         }
     }
@@ -113,6 +163,8 @@ mod linux {
         // This obtains the clock for the calling thread while it is alive. Reads
         // and deregistration are serialized so a reused TID cannot supply a delta.
         let result = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+        let dispatch =
+            (pool == WorkerPool::Read).then(|| Arc::new(Mutex::new(WorkerDispatch::default())));
         let pool = pool.index();
         let id = {
             let mut sampler = SAMPLER.lock();
@@ -125,14 +177,43 @@ mod linux {
                 clock: (result == 0).then_some(clock),
                 previous: None,
                 histogram_baseline: None,
+                dispatch: dispatch.clone(),
             });
             id
         };
-        WORKER.with(|worker| *worker.borrow_mut() = Some(Registration { id, pool }));
+        WORKER.with(|worker| *worker.borrow_mut() = Some(Registration { id, pool, dispatch }));
     }
 
     pub(super) fn unregister_worker() {
         WORKER.with(|worker| drop(worker.borrow_mut().take()));
+    }
+
+    pub(super) fn begin_read_pool_dispatch(start: Instant) -> Option<ActiveDispatch> {
+        if !read_pool_dispatch_sampling_enabled() {
+            return None;
+        }
+        WORKER.with(|worker| {
+            let worker = worker.borrow();
+            let dispatch = worker.as_ref()?.dispatch.as_ref()?;
+            Some(ActiveDispatch::start(dispatch, start))
+        })
+    }
+
+    pub(super) fn record_read_pool_dispatch(first: bool, wait: Option<Duration>) {
+        WORKER.with(|worker| {
+            if let Some(dispatch) = worker
+                .borrow()
+                .as_ref()
+                .and_then(|worker| worker.dispatch.as_ref())
+            {
+                dispatch.lock().record(first, wait);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_worker_dispatch() -> Arc<Mutex<WorkerDispatch>> {
+        WORKER.with(|worker| worker.borrow().as_ref().unwrap().dispatch.clone().unwrap())
     }
 
     fn thread_cpu(clock: libc::clockid_t) -> Option<Duration> {
@@ -155,6 +236,7 @@ mod linux {
         clock: Option<libc::clockid_t>,
         previous: Option<Duration>,
         histogram_baseline: Option<Duration>,
+        dispatch: Option<Arc<Mutex<WorkerDispatch>>>,
     }
 
     fn cpu_ratio(
@@ -200,6 +282,7 @@ mod linux {
         end_unix: f64,
         elapsed: Duration,
         usage: [Usage; SCOPE_COUNT],
+        dispatch: DispatchSample,
     }
 
     #[derive(Clone, Copy)]
@@ -272,11 +355,12 @@ mod linux {
         next_id: u64,
         membership_changed: [bool; SCOPE_COUNT - 1],
         timeline: Timeline,
+        retired_dispatches: DispatchSample,
     }
 
-    pub(super) fn sample(period: Duration, cpu_quota: f64) {
+    pub(super) fn sample(period: Duration, cpu_quota: f64, read_pool_in_flight: Option<i64>) {
         let mut sampler = SAMPLER.lock();
-        let Some(started) = sampler.sample(period, cpu_quota) else {
+        let Some(started) = sampler.sample(period, cpu_quota, read_pool_in_flight) else {
             return;
         };
         let sample = sampler.timeline.samples.back().unwrap();
@@ -290,10 +374,24 @@ mod linux {
                 started[index],
             );
         }
+        let peaks = std::array::from_fn(|phase| {
+            sampler
+                .timeline
+                .samples
+                .iter()
+                .filter_map(|sample| sample.dispatch.waits[phase].max)
+                .max()
+        });
+        sample.dispatch.publish(sample.end, peaks);
     }
 
     impl Sampler {
-        fn sample(&mut self, period: Duration, cpu_quota: f64) -> Option<[bool; SCOPE_COUNT]> {
+        fn sample(
+            &mut self,
+            period: Duration,
+            cpu_quota: f64,
+            read_pool_in_flight: Option<i64>,
+        ) -> Option<[bool; SCOPE_COUNT]> {
             let end = Instant::now();
             let elapsed = self.previous_end.map_or(Duration::ZERO, |prev| end - prev);
             if self.previous_end.is_some() && elapsed < period.mul_f64(0.75) {
@@ -307,7 +405,12 @@ mod linux {
             let valid_interval = !elapsed.is_zero() && elapsed <= period.mul_f64(1.5);
             let histogram_elapsed = histogram_interval(&mut self.histogram_end, end, period);
             let mut usage = [Usage::default(); SCOPE_COUNT];
+            let mut dispatch = std::mem::take(&mut self.retired_dispatches);
+            dispatch.in_flight = read_pool_in_flight;
             for worker in &mut self.workers {
+                if let Some(state) = &worker.dispatch {
+                    dispatch.merge_worker(end, &mut state.lock());
+                }
                 let pool = &mut usage[worker.pool];
                 pool.registered_workers += 1;
                 let current = worker.clock.and_then(thread_cpu);
@@ -358,6 +461,7 @@ mod linux {
                 end_unix,
                 elapsed,
                 usage,
+                dispatch,
             });
             Some(started)
         }
@@ -498,6 +602,7 @@ mod linux {
                     end_unix: second as f64,
                     elapsed: Duration::from_secs(1),
                     usage,
+                    dispatch: DispatchSample::default(),
                 });
                 assert_eq!(started[0], second == 4 || second == 8);
                 if second == 6 {
@@ -514,6 +619,7 @@ mod linux {
                 end_unix: 68.0,
                 elapsed: Duration::from_secs(53),
                 usage: [Usage::default(); SCOPE_COUNT],
+                dispatch: DispatchSample::default(),
             });
             assert_eq!(timeline.peak(0), Some((0.0, 15.0)));
         }
