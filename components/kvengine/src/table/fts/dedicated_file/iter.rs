@@ -90,14 +90,14 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         let iblock = self.get_iblock()?;
         let doc_ids = iblock.get_hblock_start_docid();
 
-        while let Some(first) = hits.next() {
-            let (block_idx, _) = Self::find_hblock_offset_docid(&iblock, first.0 as usize)?;
+        while let Some((doc_id, score)) = hits.next() {
+            let (block_idx, _) = Self::find_hblock_offset_docid(&iblock, doc_id as usize)?;
             let range = doc_ids[block_idx] as usize..doc_ids[block_idx + 1] as usize;
             let accessor = self.cached_hblock_at(block_idx).await?;
             let remaining = std::iter::from_fn(|| {
                 hits.next_if(|(doc_id, _)| range.contains(&(*doc_id as usize)))
             });
-            for (doc_id, score) in std::iter::once(first).chain(remaining) {
+            for (doc_id, score) in std::iter::once((doc_id, score)).chain(remaining) {
                 if let Some((pk, version, _)) = self.visible_at_in_block(
                     &accessor,
                     block_idx,
