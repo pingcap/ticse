@@ -49,12 +49,6 @@ pub fn is_export_enabled(
 }
 
 impl Peer {
-    /// Committed prefix whose metadata and range-version changes are
-    /// preprocessed. The newest entries may still be staged for rfengine.
-    pub(crate) fn backupable_index(&self) -> u64 {
-        self.last_applying_idx
-    }
-
     /// Queries current keyspace policy for the complete preprocessed shard
     /// range.
     pub fn export_enabled(&self, config: &raft_log_backup::policy::BackupPolicy) -> bool {

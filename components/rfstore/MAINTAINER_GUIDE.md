@@ -560,15 +560,15 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   keyspace config. Export requires a complete single-keyspace shard range and
   a positive interval from a synced provider. Backup requests reconsider
   eligibility without policy-driven peer wakeups.
-- Policy changes preserve published progress. Publication builds a fresh
-  initial snapshot before reading logs when the truncated index has advanced
-  past published coverage or the Region version has changed. The provider
-  retains its last synced config until it receives a fresh full list from PD.
-- Export follows the committed, preprocessed prefix so version changes are
-  classified before publication. A flush captures each target under its Peer
-  lock and hands it to the exporter immediately. If rfengine still lacks the
-  staged entries when the exporter reads them, that Region can be retried by
-  the caller.
+- Policy changes preserve published progress. A newer initial snapshot can
+  bridge a gap left by log GC. A Region version change requires a new baseline.
+  The provider retains its last synced config until it receives a fresh full
+  list from PD.
+- Export reads the committed, preprocessed prefix from rfengine. A metadata
+  rewrite can fold diffs into the base and clear their keys, so `ShardMeta`
+  loads its base and diffs together. Export reads the versioned Raft state
+  before checking the shard version because a split also updates the old
+  version's Raft state.
 - Checksum zero-allocation permits allocations whose total size is fixed at
   compile time. If checksum processing requires input-dependent allocations
   before production, replace application checksums with objstorage file-level
@@ -602,27 +602,24 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   segment ID and zero-based entry ordinal, independently of Region identity or
   the snapshot's Raft index. Requests complete from uploaded archive states
   independently of background Peer installation. A dedicated worker runs each
-  publication through upload before taking another flush. Its scheduler bounds
-  retained frozen metadata and returns a retryable error when full.
+  publication through upload before taking another flush.
 - Every proposed export state is complete and independently recoverable from
   already published objects. Only leaders start publication or propose its
   result; a result received after leadership loss is abandoned. A committed
   command is processed on all replicas independently of local backup policy.
 - Committed-entry preprocessing installs progress in `ShardMeta`, persisted
-  through ordinary metadata snapshots and diffs. Metadata clones share the
-  immutable state, and publication captures it with its preprocessed image.
-  Progress joins within one `epoch.version` because overlapping publications
-  may have been built from older state; delayed commands from another version
-  are no-ops. Backup baselines omit publication state because the archive
-  carries that state separately.
+  through ordinary metadata snapshots and diffs. Progress joins within one
+  `epoch.version` because overlapping publications may have been built from
+  older state. Delayed commands from another version are no-ops. Backup
+  baselines omit publication state because the archive carries it separately.
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata
   changes; advancing it beyond persisted data must not skip ordinary replay writes.
 - The periodic backup caller owns the backup read boundary. The backup request
   coordinator completes ordinary leader snapshot reads after timestamp
   preparation and submits the successful Regions in one Store flush to avoid
-  fragmenting the request across Peers. `FlushRaftLogBackup` publishes archive
-  coverage for the committed, preprocessed Region targets it captures.
+  fragmenting the request across Peers. `FlushRaftLogBackup` admits leaders at
+  the requested Region versions before sending them to the export worker.
 - Archive states become usable after their data and segment metadata objects
   have been uploaded. Replicating that progress continues in the background to
   support future exports and the log GC fence. Offline replay treats

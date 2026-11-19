@@ -238,7 +238,7 @@ pub enum StoreMsg {
     /// Publishes local Regions and returns their complete archive states
     /// after the objects have been uploaded.
     FlushRaftLogBackup {
-        regions: Vec<u64>,
+        regions: Vec<RegionIdVer>,
         force_generate_initial_snapshot: bool,
         completion: oneshot::Sender<exporting::FlushResults>,
     },

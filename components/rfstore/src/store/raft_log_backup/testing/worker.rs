@@ -10,21 +10,27 @@ use std::{
 use bytes::Bytes;
 use engine_traits::GetObjectOptions;
 use futures::channel::oneshot;
-use kvengine::dfs::{Dfs, FileType};
+use kvengine::{
+    ShardMeta, ShardRange,
+    dfs::{Dfs, FileType},
+};
+use kvproto::{metapb::Region, raft_serverpb::PeerState};
 use raft_proto::eraftpb::Entry;
 use tikv_util::worker::Worker;
 
 use crate::{
     RaftRouterReceiver,
     store::{
-        CasualMessage, PeerMsg,
+        CasualMessage, PeerMsg, RaftState, RegionIdVer,
+        peer_storage::{write_engine_meta, write_peer_state, write_raft_state},
         raft_log_backup::{
             exporting::{
                 RaftLogBackupRegionState,
-                worker::{Scheduler, Target, Task},
+                worker::{Scheduler, Task},
             },
             format::{SegmentMeta, decode_region_block},
         },
+        raw_end_key, raw_start_key,
     },
 };
 
@@ -44,10 +50,11 @@ pub struct Exporter {
 
 impl Exporter {
     /// Submits one flush to the exporter and waits for its reply.
-    pub fn flush(&self, regions: Vec<Target>) {
+    pub fn flush(&self, regions: Vec<(RegionIdVer, u64)>) {
         let (completion, completed) = oneshot::channel();
         self.scheduler.submit(Task {
             regions,
+            force_generate_initial_snapshot: false,
             completion,
         });
         let results = self.dfs.get_runtime().block_on(async {
@@ -67,7 +74,7 @@ impl Exporter {
     }
 
     /// Collects progress proposals after the export worker replies to a flush.
-    pub fn publish(&self, regions: Vec<Target>) -> Updates {
+    pub fn publish(&self, regions: Vec<(RegionIdVer, u64)>) -> Updates {
         self.flush(regions);
         let mut updates = BTreeSet::new();
         while let Ok((region_id, message)) = self.peers.try_recv() {
@@ -128,31 +135,54 @@ pub fn read_archive(dfs: &dyn Dfs, segment_meta_id: u64) -> BTreeMap<(u32, u64),
 }
 
 impl Exporter {
-    /// Seeds the metadata baseline and source WAL history for a publication
-    /// target.
-    pub fn seed(&self, target: &mut Target, exported_index: u64, entries: &[Entry]) {
-        let region = &target.region;
-        let mut state = RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
-            epoch_version: target.region.get_region_epoch().version,
-            exported_index,
-            ..Default::default()
-        });
-        let mut meta = target.meta.clone();
-        meta.data_sequence = exported_index;
-        state.set_initial_snapshot(
-            crate::store::raft_log_backup::exporting::new_initial_snapshot(region, &meta),
-        );
-        let mut wb = rfengine::WriteBatch::new();
-        target.meta.raft_log_backup_region_state = Some(Arc::new(state.into()));
-        for entry in entries {
-            wb.append_raft_log(
-                target.peer_id,
-                target.region.id,
-                target.meta.range.keyspace_id,
-                entry,
+    /// Seeds an admitted Region's metadata and log history in rfengine.
+    pub fn seed(
+        &self,
+        region: &Region,
+        data_sequence: u64,
+        preprocessed_index: u64,
+        exported_index: Option<u64>,
+        entries: &[Entry],
+    ) -> (RegionIdVer, u64) {
+        let peer_id = region.get_peers()[0].id;
+        let mut meta = ShardMeta::default();
+        meta.id = region.id;
+        meta.ver = region.get_region_epoch().version;
+        meta.range = ShardRange::new(&raw_start_key(region), &raw_end_key(region));
+        meta.seq = data_sequence;
+        meta.data_sequence = data_sequence;
+        if let Some(exported_index) = exported_index {
+            let mut state = RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
+                epoch_version: meta.ver,
+                exported_index,
+                ..Default::default()
+            });
+            state.set_initial_snapshot(
+                crate::store::raft_log_backup::exporting::new_initial_snapshot(region, &meta),
             );
+            meta.raft_log_backup_region_state = Some(Arc::new(state.into()));
+        }
+        let mut wb = rfengine::WriteBatch::new();
+        write_peer_state(&mut wb, peer_id, region, PeerState::Normal, None);
+        write_engine_meta(&mut wb, peer_id, &meta);
+        write_raft_state(
+            &mut wb,
+            peer_id,
+            &meta,
+            &RaftState {
+                commit: preprocessed_index,
+                last_index: entries
+                    .last()
+                    .map_or(preprocessed_index, |entry| entry.index),
+                last_preprocessed_index: preprocessed_index,
+                ..Default::default()
+            },
+        );
+        for entry in entries {
+            wb.append_raft_log(peer_id, meta.id, meta.range.keyspace_id, entry);
         }
         self.raft.write(wb).unwrap();
+        (RegionIdVer::from_region(region), peer_id)
     }
 }
 

@@ -2005,30 +2005,25 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_flush_raft_log_backup(
         &self,
-        mut regions: Vec<u64>,
+        mut regions: Vec<RegionIdVer>,
         force_generate_initial_snapshot: bool,
         completion: oneshot::Sender<exporting::FlushResults>,
     ) {
-        regions.sort_unstable();
+        regions.sort_unstable_by_key(|region| (region.id(), region.ver()));
         regions.dedup();
         let regions = regions
             .into_iter()
-            .filter_map(|region_id| {
-                let peer = self.ctx.try_get_peer(region_id)?;
+            .filter_map(|region| {
+                let peer = self.ctx.try_get_peer(region.id())?;
                 let peer = peer.peer_fsm.lock().unwrap();
                 if peer.stopped
                     || !peer.peer.is_leader()
                     || !peer.peer.export_enabled(&self.ctx.global.backup_policy)
+                    || RegionIdVer::from_region(peer.peer.get_preprocessed_region()) != region
                 {
                     return None;
                 }
-                Some(exporting::worker::Target {
-                    region: peer.peer.get_preprocessed_region().clone(),
-                    peer_id: peer.peer_id(),
-                    meta: peer.peer.get_store().shard_meta.as_ref().unwrap().clone(),
-                    target_index: peer.peer.backupable_index(),
-                    force_generate_initial_snapshot,
-                })
+                Some((region, peer.peer_id()))
             })
             .collect();
         self.ctx
@@ -2036,6 +2031,7 @@ impl<'a> StoreMsgHandler<'a> {
             .raft_log_export_scheduler
             .submit(exporting::worker::Task {
                 regions,
+                force_generate_initial_snapshot,
                 completion,
             });
     }

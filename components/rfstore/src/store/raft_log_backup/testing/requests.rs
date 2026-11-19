@@ -12,7 +12,7 @@ use kvproto::{
 use crate::{
     RaftRouter, RaftRouterReceiver, Result,
     store::{
-        Callback, PeerMsg, StoreMsg, cmd_resp,
+        Callback, PeerMsg, RegionIdVer, StoreMsg, cmd_resp,
         raft_log_backup::exporting::{
             BackupResults, FlushResults, collect_raft_log_backup_region_states,
         },
@@ -93,7 +93,7 @@ impl SnapshotRead {
 
 /// A captured Store publication awaiting uploaded archive states.
 pub struct Flush {
-    pub regions: Vec<u64>,
+    pub regions: Vec<RegionIdVer>,
     pub force: bool,
     completion: oneshot::Sender<FlushResults>,
 }

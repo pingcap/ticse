@@ -164,7 +164,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     else {
         panic!("expected publication after the snapshot read")
     };
-    assert_eq!(regions, vec![region.id]);
+    assert_eq!(regions, vec![RegionIdVer::from_region(&region)]);
     completion
         .send(std::collections::HashMap::from([(
             region.id,

@@ -271,7 +271,7 @@ pub(crate) struct RaftWorker {
     batch_msg_count: usize,
     max_batch_msg_limit: usize,
     aux_task_senders: Vec<Sender<Vec<PeerInbox>>>,
-    aux_res_receivers: Vec<Receiver<RaftAuxResult>>,
+    aux_res_receivers: Vec<Receiver<Vec<PeerTickScheduleUpdate>>>,
     sent_aux_task: Vec<bool>,
     aux_handles: Vec<std::thread::JoinHandle<()>>,
     // The cpu usage percent for sum of raft worker thread and aux threads.
@@ -534,10 +534,8 @@ impl RaftWorker {
         for i in 0..self.sent_aux_task.len() {
             if self.sent_aux_task[i] {
                 start.get_or_insert_with(Instant::now_coarse);
-                let result = self.aux_res_receivers[i].recv().unwrap();
-                self.ctx
-                    .peer_tick_schedule_updates
-                    .extend(result.peer_tick_schedule_updates);
+                let updates = self.aux_res_receivers[i].recv().unwrap();
+                self.ctx.peer_tick_schedule_updates.extend(updates);
                 self.sent_aux_task[i] = false;
             }
         }
@@ -564,11 +562,7 @@ impl RaftWorker {
 
     fn handle_store_msg(&mut self) {
         while let Ok(msg) = self.store_fsm.receiver.try_recv() {
-            // A flush captures each requested Peer under its lock. Its exporter
-            // can report unavailable entries if the aux batch is still staged.
-            if !matches!(msg, StoreMsg::FlushRaftLogBackup { .. }) {
-                self.sync_aux_worker();
-            }
+            self.sync_aux_worker();
             let mut store_handler = StoreMsgHandler::new(&mut self.store_fsm, &mut self.ctx);
             if let Some(apply_region) = store_handler.handle_msg(msg) {
                 if !self.ctx.apply_msgs.msgs.is_empty() {
@@ -892,15 +886,11 @@ fn maybe_send_apply(
     }
 }
 
-struct RaftAuxResult {
-    peer_tick_schedule_updates: Vec<PeerTickScheduleUpdate>,
-}
-
 pub(crate) struct RaftAuxWorker {
     ctx: RaftContext,
     task_tx: Sender<Vec<PeerInbox>>,
     task_rx: Receiver<Vec<PeerInbox>>,
-    result_tx: Sender<RaftAuxResult>,
+    result_tx: Sender<Vec<PeerTickScheduleUpdate>>,
     io_sender: Sender<Option<IoWorkerTask>>,
     apply_pool: FuturePool,
 }
@@ -910,7 +900,7 @@ impl RaftAuxWorker {
         ctx: GlobalContext,
         io_sender: Sender<Option<IoWorkerTask>>,
         apply_pool: FuturePool,
-    ) -> (Self, Receiver<RaftAuxResult>) {
+    ) -> (Self, Receiver<Vec<PeerTickScheduleUpdate>>) {
         let ctx = RaftContext::new(ctx);
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(1);
@@ -953,9 +943,7 @@ impl RaftAuxWorker {
             }
             persist_states(&mut self.ctx, &self.io_sender);
             self.result_tx
-                .send(RaftAuxResult {
-                    peer_tick_schedule_updates: mem::take(&mut self.ctx.peer_tick_schedule_updates),
-                })
+                .send(mem::take(&mut self.ctx.peer_tick_schedule_updates))
                 .unwrap();
             batch_end(&mut self.ctx, process_start.saturating_elapsed());
         }

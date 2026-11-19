@@ -15,7 +15,7 @@ use trace_event::types::TraceContext;
 
 use crate::{
     Error, RaftRouter, RaftStoreRouter, Result,
-    store::{Callback, StoreMsg},
+    store::{Callback, RegionIdVer, StoreMsg},
 };
 
 /// Encoded, half-open ranges and capture options for a Store-side Raft-log
@@ -101,7 +101,11 @@ pub async fn collect_raft_log_backup_region_states(
     let reads = futures::future::join_all(reads).await;
     let regions = reads
         .iter()
-        .filter_map(|(region_id, _, result)| result.is_ok().then_some(*region_id))
+        .filter_map(|(region_id, epoch_version, result)| {
+            result
+                .is_ok()
+                .then_some(RegionIdVer::new(*region_id, *epoch_version))
+        })
         .collect::<Vec<_>>();
     let publication = if regions.is_empty() {
         None
@@ -230,7 +234,10 @@ mod tests {
             }
         }
         let publication = env.flush();
-        assert_eq!(publication.regions, vec![11, 13]);
+        assert_eq!(
+            publication.regions,
+            vec![RegionIdVer::new(11, 1), RegionIdVer::new(13, 1)]
+        );
         assert_eq!(publication.force, force);
         publication.complete(HashMap::from([
             (11, Ok(published(11, 1, 10))),
