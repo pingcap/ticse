@@ -815,14 +815,18 @@ and store them in DFS for later commit.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
-5. Worker validates checksum and parses entries.
-6. Worker builds a `TxnChunk` file with target block size.
+5. Worker allocates a chunk id, then receives the whole body under memory
+   admission.
+6. Worker validates the trailing checksum, builds entries, and finalizes the
+   `TxnChunk`.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
 
-Admission remains held through metadata lookup and upload, including after a
-client disconnect. Legacy GET follows the same admission and metadata flow
-without reading its body.
+The worker owns admission through metadata lookup and upload, even if the HTTP
+waiter disconnects. During reception, 60 seconds without non-empty body data
+ends the request with `503` (`body_read_timeout`) and releases the receive buffer,
+shared quota, and permit. The idle timeout does not apply to the DFS write.
+Legacy GET follows the same admission and metadata flow without reading its body.
 
 ### Why per-keyspace permits
 
@@ -846,17 +850,48 @@ Reasoning:
 ### Integrity checks
 
 - The request body includes a trailing CRC32 checksum.
-- The worker verifies checksum before parsing.
+- The worker receives the whole body before validating its trailing checksum or
+  building entries. Only successful EOF framing, checksum validation and entry
+  validation permit DFS publication; checksum-only empty requests remain valid.
 - Checksum mismatch returns `400`.
-- After CRC verification, txn fields are decoded with checked slices; truncated
-  fields, unsupported operations/actions and descending inner keys return `400`
-  without publishing a file. Sorted keys are required by block prefix encoding.
+- Checked decoding rejects truncated fields, unsupported operations/actions and
+  non-increasing inner keys with `400` after EOF. The previous inner key borrows
+  the stable request buffer; each transaction key must have exactly one mutation.
+  Strictly increasing keys also satisfy block prefix encoding's ordering
+  requirement.
 - Txn uploads check entry lengths and u16 block/key addresses on insertion, then
   actual encoded section lengths and u32 file offsets during finalization.
   A format error aborts the upload without publishing a file. These limits are
-  independent of memory admission; upload payload memory is not charged to the
-  shared limiter.
-  Rejections are counted by endpoint and bounded
+  independent of memory admission.
+- Reception charges only planned receive capacity before copying, excluding the
+  short-lived transport fragment and transient old/new allocation overlap when
+  growing. The contiguous body buffer grows to the greater of twice its current
+  capacity and the actual required length, admitting the entire target before
+  allocation. Charged spare capacity preserves amortized receive cost but can
+  reduce admission concurrency. Declared lengths check framing, never authorize
+  preallocation.
+- After checksum validation, one shared memory admission charges
+  `body capacity + ceil(factor * body length)` before creating the builder. The
+  startup-only `txn-chunk-builder-memory-estimate-factor` defaults to `4.0` and
+  must be finite and at least `1.0`. The factor allows for builder/output overlap
+  during finalization. Unrepresentable estimates reject admission. No per-entry
+  admission checks are needed. This heuristic is not a peak heap bound: allocator
+  excess capacity is included only in the next admission, if any; builder indexes
+  and temporaries are not separately charged. Receive storage drops before
+  finalization and its capacity charge is released immediately; the remaining
+  builder/output allowance stays held through finalization.
+  After the builder drops, the charge is reconciled to actual output capacity
+  and retained through DFS retries, even after a disconnect.
+  The dedicated microservice serving `/txn_chunk` runs with IA disabled.
+  To keep admission simple, uploads use the shared memory limiter directly
+  rather than asking the IA manager to reclaim cache. If quota is unavailable,
+  the request returns `503` without waiting.
+  `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
+  `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
+  This accounts application payloads, not connection buffers or an RSS ceiling.
+  See [the calibration methodology and results](../../doc/features/txn_file.md#appendix-buffered-builder-memory-calibration)
+  when revisiting the factor.
+- Rejections are counted by endpoint and bounded
   `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
   txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 
