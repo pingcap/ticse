@@ -258,6 +258,8 @@ bitflags! {
         const ENCRYPTED      = 0b0001_0000;
         /// Allows cross-peer persistence reordering; same-peer FIFO still applies.
         const INDEPENDENT_PEER_PERSIST = 0b0010_0000;
+        /// A single-peer memtable switch. Older readers retain Store ordering.
+        const INDEPENDENT_MEMTABLE_SWITCH = 0b0100_0000;
     }
 }
 
@@ -270,12 +272,15 @@ impl ProposalContext {
     /// flags remain barriers. Inspect raw bytes because `from_bytes`
     /// intentionally discards unknown bits.
     pub fn allows_independent_peer_persist(context: &[u8]) -> bool {
-        if context.len() != 1 {
-            return false;
-        }
-        let flags = context[0];
-        flags == Self::INDEPENDENT_PEER_PERSIST.bits()
-            || flags == (Self::INDEPENDENT_PEER_PERSIST | Self::ENCRYPTED).bits()
+        Self::is_independent_mvcc(context) || Self::is_independent_switch(context)
+    }
+
+    pub(super) fn is_independent_mvcc(context: &[u8]) -> bool {
+        matches!(context, [flags] if flags & !Self::ENCRYPTED.bits() == Self::INDEPENDENT_PEER_PERSIST.bits())
+    }
+
+    pub(super) fn is_independent_switch(context: &[u8]) -> bool {
+        matches!(context, [flags] if flags & !Self::ENCRYPTED.bits() == Self::INDEPENDENT_MEMTABLE_SWITCH.bits())
     }
 
     /// Converts itself to a vector.
@@ -4784,7 +4789,9 @@ impl Peer {
             }
             // The ordinary transaction encoder grants permission. Check the
             // final envelope after proposal hooks before recording it in Raft.
-            if inline_mvcc
+            if raft_ctx.cfg.io_worker_independent_memtable_switch && is_plain_memtable_switch(req) {
+                ctx.insert(ProposalContext::INDEPENDENT_MEMTABLE_SWITCH);
+            } else if inline_mvcc
                 && !ctx.contains(ProposalContext::PRE_PROCESS)
                 && !req.has_admin_request()
                 && req.get_requests().is_empty()
@@ -6078,6 +6085,26 @@ where
     Ok(())
 }
 
+/// Recognize only the exact request produced for an ordinary memtable switch.
+/// Rebuilding the allowed envelope rejects mixed operations, non-routing
+/// header fields and protobuf extensions after proposal hooks have run.
+fn is_plain_memtable_switch(req: &RaftCmdRequest) -> bool {
+    let data = req.get_custom_request().get_data();
+    if !matches!(data, [ty, 0, _, _, _, _, _, _, _, _] if *ty == CustomRaftLogType::SwitchMemTable as u8)
+    {
+        return false;
+    }
+    let header = req.get_header();
+    let mut expected = RaftCmdRequest::default();
+    let routing = expected.mut_header();
+    routing.set_region_id(header.get_region_id());
+    routing.set_term(header.get_term());
+    routing.set_peer(header.get_peer().clone());
+    routing.set_region_epoch(header.get_region_epoch().clone());
+    expected.mut_custom_request().set_data(data.to_vec());
+    req == &expected
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -6089,18 +6116,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_plain_memtable_switch_rejects_mixed_or_extended_requests() {
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().mut_peer().set_id(8);
+        req.mut_header().mut_region_epoch().set_version(1);
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(1024);
+        req.set_custom_request(builder.build());
+        assert!(is_plain_memtable_switch(&req));
+        let mut mixed = req.clone();
+        mixed.mut_admin_request().set_cmd_type(AdminCmdType::Split);
+        assert!(!is_plain_memtable_switch(&mixed));
+        let mut extended = req.clone();
+        extended
+            .mut_custom_request()
+            .mut_unknown_fields()
+            .add_varint(10, 1);
+        assert!(!is_plain_memtable_switch(&extended));
+        let mut flagged = req.clone();
+        flagged.mut_header().set_sync_log(true);
+        assert!(!is_plain_memtable_switch(&flagged));
+        let mut bytes = req.get_custom_request().get_data().to_vec();
+        bytes.push(0);
+        req.mut_custom_request().set_data(bytes);
+        assert!(!is_plain_memtable_switch(&req));
+    }
+
+    #[test]
     fn test_independent_peer_persist_context_rejects_missing_and_control_flags() {
         // Check all flag combinations, including future/unknown bits. Encryption
         // is the only additional flag allowed alongside the explicit marker.
         for flags in 0..=u8::MAX {
-            let expected = flags == 0x20 || flags == 0x30;
+            let expected = matches!(flags, 0x20 | 0x30 | 0x40 | 0x50);
+            assert_eq!(
+                ProposalContext::is_independent_mvcc(&[flags]),
+                matches!(flags, 0x20 | 0x30)
+            );
             assert_eq!(
                 ProposalContext::allows_independent_peer_persist(&[flags]),
                 expected,
                 "flags={flags:#04x}"
             );
         }
-        for malformed in [vec![], vec![0x20, 0], vec![0x30, 0, 0]] {
+        for malformed in [vec![], vec![0x20, 0], vec![0x30, 0, 0], vec![0x40, 0]] {
             assert!(!ProposalContext::allows_independent_peer_persist(
                 &malformed
             ));
