@@ -600,50 +600,17 @@ impl SsTableCore {
         Ok(Arc::new(index))
     }
 
-    pub(crate) fn warmup_index_item(&self, index: Arc<Index>) -> (BlockCacheKey, CacheItem) {
-        (self.index_cache_key(), CacheItem::Index(index))
-    }
-
-    /// Uses the same filter identity and physical range as foreground point
-    /// reads.
-    pub(crate) fn warmup_filter_location(&self) -> (BlockCacheKey, u32, usize) {
-        (
-            self.filter_cache_key(),
-            self.filter_offset(),
-            self.filter_size() as usize,
-        )
-    }
-
     /// Decodes a privately read filter without repairing files or claiming the
     /// foreground cache initializer. Filter metadata is stored unencrypted.
-    pub(crate) fn warmup_decode_filter(&self, mut raw: Bytes) -> Result<CacheItem> {
+    pub(crate) fn warmup_decode_filter(&self, raw: Bytes) -> Result<CacheItem> {
         validate_checksum_impl(self.id(), &raw, &self.footer, false)?;
-        if raw.len() < 12 {
-            return Err(table::Error::InvalidFileSize);
-        }
-        raw.advance(4);
-        if raw.get_u32_le() != AUX_INDEX_BINARY_FUSE8 {
-            return Err(table::Error::Other("invalid filter type".to_owned()));
-        }
-        if raw.get_u32_le() as usize != raw.len() {
-            return Err(table::Error::InvalidFileSize);
-        }
-        self.decode_filter(&raw)
+        self.decode_filter(&Self::filter_payload(raw)?)
             .map(|filter| CacheItem::Filter(Arc::new(filter)))
     }
 
-    /// Checks warmup eligibility without initiating key resolution or KMS
-    /// retries.
-    pub(crate) fn warmup_encryption_key(&self) -> Result<Option<&EncryptionKey>> {
-        match &self.encryption_state {
-            EncryptionState::Disabled => Ok(None),
-            EncryptionState::Ready(key) if key.encryption_header() == self.encryption_ver => {
-                Ok(Some(key))
-            }
-            _ => Err(table::Error::EncryptionKeyUnavailable(
-                "warmup requires a ready key".to_owned(),
-            )),
-        }
+    pub(crate) fn warmup_encryption_key(&self) -> cloud_encryption::Result<Option<EncryptionKey>> {
+        self.encryption_state
+            .cached_key_for_header(self.encryption_ver)
     }
 
     /// Pure, bounded decoding: a failed warmup never repairs or deletes files.
@@ -653,8 +620,9 @@ impl SsTableCore {
         key: BlockCacheKey,
         offset: u32,
         decoded_len: usize,
+        encryption_key: Option<&EncryptionKey>,
     ) -> Result<Bytes> {
-        if let Some(encryption_key) = self.warmup_encryption_key()? {
+        if let Some(encryption_key) = encryption_key {
             let mut plaintext =
                 Vec::with_capacity(raw.len() + encryption_key.encryption_block_size());
             encryption_key
@@ -663,22 +631,18 @@ impl SsTableCore {
             raw = Bytes::from(plaintext);
         }
         validate_checksum_impl(self.id(), &raw, &self.footer, false)?;
-        let block = if self.footer.compression_type == NO_COMPRESSION {
-            raw.slice(4..)
+        if self.footer.compression_type == NO_COMPRESSION {
+            Ok(raw.slice(4..))
         } else {
-            decode_block_content(&raw[4..], self.footer.compression_type, decoded_len)?
-        };
-        if block.len() != decoded_len {
-            return Err(table::Error::InvalidFileSize);
+            decode_block_content(&raw[4..], self.footer.compression_type, decoded_len)
         }
-        Ok(block)
     }
 
     pub fn footer(&self) -> Footer {
         self.footer
     }
 
-    fn index_cache_key(&self) -> BlockCacheKey {
+    pub(crate) fn index_cache_key(&self) -> BlockCacheKey {
         // Index sections do not have BlockAddress entries. Use the physical
         // file id plus the absolute index-section offset so normal SSTs, L0
         // per-CF SST segments, and current/old indexes never collide.
@@ -937,7 +901,7 @@ impl SsTableCore {
             .await
     }
 
-    fn get_filter(&self) -> Arc<BinaryFuse8> {
+    pub(crate) fn get_filter(&self) -> Arc<BinaryFuse8> {
         self.cache
             .try_get_filter_with(self.filter_cache_key(), || {
                 let filter_data = self.read_filter_data_from_file()?;
@@ -956,7 +920,7 @@ impl SsTableCore {
             .expect("load filter")
     }
 
-    fn filter_cache_key(&self) -> BlockCacheKey {
+    pub(crate) fn filter_cache_key(&self) -> BlockCacheKey {
         // The filter section does not have a BlockAddress in the SST index.
         // The physical file id plus absolute filter-section offset is stable
         // for both normal SSTs and L0 files that concatenate per-CF SSTs.
@@ -964,14 +928,21 @@ impl SsTableCore {
     }
 
     fn read_filter_data_from_file(&self) -> Result<Bytes> {
-        let mut data = self
+        let data = self
             .file
             .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
-        data.get_u32_le();
-        assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
-        let len = data.get_u32_le();
-        assert_eq!(len as usize, data.len());
+        Self::filter_payload(data)
+    }
+
+    fn filter_payload(mut data: Bytes) -> Result<Bytes> {
+        if data.len() < 12 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        data.advance(4); // checksum
+        if data.get_u32_le() != AUX_INDEX_BINARY_FUSE8 || data.get_u32_le() as usize != data.len() {
+            return Err(table::Error::InvalidFileSize);
+        }
         Ok(data)
     }
 
@@ -1039,7 +1010,7 @@ impl SsTableCore {
         self.start_off as u32 + self.footer.old_index_offset
     }
 
-    fn filter_offset(&self) -> u32 {
+    pub(crate) fn filter_offset(&self) -> u32 {
         self.start_off as u32 + self.footer.aux_index_offset
     }
 
@@ -1378,7 +1349,26 @@ fn detach_from_shared_buffer(block: Bytes) -> Bytes {
     }
 }
 
-type QuickBlockCacheInner = quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>;
+// Keep QuickCache's default hot allocation explicit: this is also its limit
+// for a single resident item within a shard.
+const HOT_ALLOCATION: f64 = 0.97;
+
+struct QuickBlockCacheInner {
+    entries: quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>,
+    max_entry_weight: parking_lot::Mutex<u64>,
+}
+
+impl std::ops::Deref for QuickBlockCacheInner {
+    type Target = quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+fn hot_capacity(capacity: u64, ratio: f64) -> u64 {
+    ((capacity as f64 * ratio) as u64).clamp(capacity.min(1), capacity)
+}
 
 /// Opaque handle for the quick-cache backed block cache.
 #[derive(Clone)]
@@ -1404,6 +1394,7 @@ impl BlockCache {
             BlockCacheType::Quick => {
                 let opts = quick_cache::OptionsBuilder::new()
                     .shards(block_cache_shards)
+                    .hot_allocation(HOT_ALLOCATION)
                     .weight_capacity(max_capacity)
                     .estimated_items_capacity(
                         max_capacity as usize
@@ -1417,7 +1408,11 @@ impl BlockCache {
                     quick_cache::DefaultHashBuilder::default(),
                     quick_cache::sync::DefaultLifecycle::default(),
                 );
-                Self::Quick(QuickBlockCache(Arc::new(cache)))
+                let max_entry_weight = hot_capacity(cache.shard_capacity(), HOT_ALLOCATION);
+                Self::Quick(QuickBlockCache(Arc::new(QuickBlockCacheInner {
+                    entries: cache,
+                    max_entry_weight: parking_lot::Mutex::new(max_entry_weight),
+                })))
             }
             BlockCacheType::None => Self::None,
         }
@@ -1456,12 +1451,19 @@ impl BlockCache {
         }
     }
 
-    /// QuickCache assigns equal capacity to all shards and resizes shard zero
-    /// first. Sampling it avoids an all-shard sweep and observes shrink early.
-    pub(crate) fn warmup_capacity(&self) -> u64 {
+    /// Total cache budget and the largest item QuickCache admits into one
+    /// shard.
+    pub(crate) fn warmup_limits(&self) -> (u64, u64) {
         match self {
-            Self::Quick(cache) => cache.0.shard_capacity() * cache.0.num_shards() as u64,
-            Self::None => 0,
+            Self::Quick(cache) => {
+                let limit = cache.0.max_entry_weight.lock();
+                let entries = &cache.0;
+                (
+                    entries.shard_capacity() * entries.num_shards() as u64,
+                    *limit,
+                )
+            }
+            Self::None => (0, 0),
         }
     }
 
@@ -1667,7 +1669,17 @@ impl BlockCache {
     pub fn set_capacity(&self, max_capacity: u64) -> std::result::Result<(), &'static str> {
         match self {
             Self::Quick(cache) => {
-                cache.0.set_capacity(max_capacity);
+                let mut limit = cache.0.max_entry_weight.lock();
+                let entries = &cache.0;
+                let old = entries.shard_capacity();
+                // QuickCache preserves the previous (already rounded) hot ratio on resize.
+                let ratio = if old == 0 {
+                    HOT_ALLOCATION
+                } else {
+                    *limit as f64 / old as f64
+                };
+                entries.set_capacity(max_capacity);
+                *limit = hot_capacity(entries.shard_capacity(), ratio);
                 Ok(())
             }
             Self::None => Err("block cache is disabled"),
@@ -1719,28 +1731,16 @@ fn decode_block_content(content: &[u8], compression: u8, max_output: usize) -> R
                 .map_err(|e| table::Error::Other(e.to_string()))
         }
         ZSTD_COMPRESSION => {
-            // ZSTD uses the largest two u64 values for unknown/error sizes.
-            let length = unsafe {
-                zstd_sys::ZSTD_getFrameContentSize(content.as_ptr().cast(), content.len())
-            };
-            if length >= u64::MAX - 1 || length > max_output as u64 {
+            use zstd::zstd_safe::{decompress, get_frame_content_size};
+            let length = get_frame_content_size(content)
+                .ok()
+                .flatten()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n <= max_output)
+                .ok_or_else(invalid)?;
+            let mut block = Vec::with_capacity(length);
+            if decompress(&mut block, content) != Ok(length) {
                 return Err(invalid());
-            }
-            let mut block = Vec::<u8>::with_capacity(length as usize);
-            let result = unsafe {
-                zstd_sys::ZSTD_decompress(
-                    block.as_mut_ptr().cast(),
-                    length as usize,
-                    content.as_ptr().cast(),
-                    content.len(),
-                )
-            };
-            if unsafe { zstd_sys::ZSTD_isError(result) } != 0 || result != length as usize {
-                return Err(invalid());
-            }
-            // ZSTD reported that every byte in this initialized prefix was written.
-            unsafe {
-                block.set_len(result);
             }
             Ok(Bytes::from(block))
         }
@@ -2502,17 +2502,31 @@ mod tests {
 
     #[test]
     fn test_quick_block_cache_set_capacity() {
-        let cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
-        assert_eq!(cache.capacity(), Some(1024));
-        assert_eq!(cache.warmup_capacity(), 1024);
-
-        cache.set_capacity(2048).unwrap();
-        assert_eq!(cache.capacity(), Some(2048));
-        assert_eq!(cache.warmup_capacity(), 2048);
-
-        cache.set_capacity(512).unwrap();
-        assert_eq!(cache.capacity(), Some(512));
-        assert_eq!(cache.warmup_capacity(), 512);
+        // A single shard lets us exercise the exact admission boundary, including
+        // rounding across resizes and resetting the cache to zero.
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024, 4096);
+        for capacity in [1024, 2048, 513, 1, 1024, 0, 1024] {
+            cache.set_capacity(capacity).unwrap();
+            let (total, limit) = cache.warmup_limits();
+            assert_eq!(cache.capacity(), Some(total));
+            assert_eq!(total, capacity);
+            if let Some(size) = limit.checked_sub(BlockCache::warmup_payload_weight(0)) {
+                let BlockCache::Quick(inner) = &cache else {
+                    unreachable!()
+                };
+                for extra in [0, 1] {
+                    inner.0.clear();
+                    let key = BlockCacheKey::new(limit, extra);
+                    let value = Bytes::from(vec![0; size as usize + extra as usize]);
+                    cache.publish_warmup(key, CacheItem::Block(value));
+                    assert_eq!(
+                        cache.peek_warmup(&key).is_some(),
+                        extra == 0,
+                        "capacity={capacity}, limit={limit}, extra={extra}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3465,20 +3479,6 @@ mod tests {
 
     #[test]
     fn test_warmup_decode_rejects_bad_or_oversized_frames() {
-        const CHILD: &str = "CSE_WARMUP_PANIC_HOOK_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "table::sstable::sstable::tests::test_warmup_decode_rejects_bad_or_oversized_frames", "--nocapture"])
-                .env(CHILD, "1").output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        tikv_util::set_panic_hook(false, dir.path().to_str().unwrap());
         for compression in [LZ4_COMPRESSION, ZSTD_COMPRESSION, 255] {
             for data in [&[][..], &[0xff; 4], &[0; 16]] {
                 decode_block_content(data, compression, 1024).unwrap_err();

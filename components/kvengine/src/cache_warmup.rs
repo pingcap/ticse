@@ -26,11 +26,9 @@ use std::{
 };
 
 use bytes::Bytes;
+use cloud_encryption::EncryptionKey;
 use parking_lot::Mutex;
-use serde::{
-    de::{SeqAccess, Visitor},
-    ser::SerializeSeq,
-};
+use serde::de::{SeqAccess, Visitor};
 use tikv_util::sys::{self, SysQuota, thread::StdThreadBuildWrapper};
 
 use crate::{
@@ -77,6 +75,12 @@ struct Record {
     decoded_len: usize,
 }
 
+impl Record {
+    fn weight(&self) -> u64 {
+        BlockCache::warmup_payload_weight(self.decoded_len)
+    }
+}
+
 /// One SST task owns its records, which are freed when its worker finishes.
 #[derive(Clone, Debug)]
 struct TableRecords {
@@ -112,18 +116,14 @@ mod manifest_records {
         tables: &VecDeque<TableRecords>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(None)?;
-        for table in tables {
-            for record in &table.records {
-                seq.serialize_element(&Entry {
-                    source: &table.source,
-                    position: record.position,
-                    key: record.key,
-                    decoded_len: record.decoded_len,
-                })?;
-            }
-        }
-        seq.end()
+        serializer.collect_seq(tables.iter().flat_map(|table| {
+            table.records.iter().map(move |r| Entry {
+                source: &table.source,
+                position: r.position,
+                key: r.key,
+                decoded_len: r.decoded_len,
+            })
+        }))
     }
 
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
@@ -170,36 +170,38 @@ struct WarmupReport {
     stale_blocks: u64,
     failed_blocks: u64,
     timed_out: bool,
-    worker_running: bool,
     /// Expected data-block and filter cache weight after filtering unusable
-    /// references.
-    planned_weight: u64,
+    /// references. None means startup has not finished selecting work.
+    planned_weight: Option<u64>,
     /// Successfully warmed data-block and filter cache weight.
     warmed_weight: u64,
 }
 
 impl WarmupReport {
     fn mostly_warmed(&self) -> bool {
-        self.planned_weight > 0
-            && self.warmed_weight >= self.planned_weight - self.planned_weight / 10
+        self.planned_weight
+            .is_some_and(|weight| self.warmed_weight >= weight - weight / 10)
     }
 }
 
 pub(crate) struct StartupWarmup {
-    started: Instant,
-    timeout: Duration,
+    deadline: Instant,
     report: Arc<Mutex<WarmupReport>>,
     // Serialize hint consumption and publication, independently of replay.
     manifest_lock: Mutex<()>,
 }
 
 impl StartupWarmup {
-    fn ready(&self) -> bool {
-        if self.started.elapsed() >= self.timeout {
-            return true;
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + startup_timeout(),
+            report: Default::default(),
+            manifest_lock: Mutex::new(()),
         }
-        let report = self.report.lock();
-        (report.planned_weight == 0 && !report.worker_running) || report.mostly_warmed()
+    }
+
+    fn ready(&self) -> bool {
+        Instant::now() >= self.deadline || self.report.lock().mostly_warmed()
     }
 }
 
@@ -211,38 +213,26 @@ impl Engine {
     /// Starts one background replay after store recovery. Missing or invalid
     /// cache hints simply release leader-transfer admission.
     pub fn start_cache_warmup(&self) {
-        if self.opts.for_restore || self.cache.warmup_capacity() == 0 {
+        if self.opts.for_restore || self.cache.warmup_limits().0 == 0 {
             return;
         }
-        let state = StartupWarmup {
-            started: Instant::now(),
-            timeout: startup_timeout(),
-            manifest_lock: Mutex::new(()),
-            report: Arc::new(Mutex::new(WarmupReport {
-                worker_running: true,
-                ..Default::default()
-            })),
-        };
-        if self.startup_cache_warmup.set(state).is_err() {
+        if self.startup_cache_warmup.set(StartupWarmup::new()).is_err() {
             return;
         }
         let engine = self.clone();
+        let state = self.startup_cache_warmup.get().unwrap();
+        let report = state.report.clone();
         let result = thread::Builder::new()
             .name("cache-warmup".to_owned())
             .spawn_wrapper(move || {
                 let result = engine.restore_cache_warmup();
-                engine.startup_cache_warmup.get().unwrap().report.lock().worker_running = false;
+                report.lock().planned_weight.get_or_insert(0);
                 if let Err(err) = result {
                     warn!("skip startup cache warmup"; "engine" => engine.get_engine_id(), "error" => %err);
                 }
             });
         if let Err(err) = result {
-            self.startup_cache_warmup
-                .get()
-                .unwrap()
-                .report
-                .lock()
-                .worker_running = false;
+            state.report.lock().planned_weight = Some(0);
             warn!("start cache warmup failed"; "error" => %err);
         }
     }
@@ -257,12 +247,8 @@ impl Engine {
 
     fn restore_cache_warmup(&self) -> anyhow::Result<()> {
         let path = self.opts.local_dirs[0].join(MANIFEST_FILE);
-        let guard = self
-            .startup_cache_warmup
-            .get()
-            .unwrap()
-            .manifest_lock
-            .lock();
+        let state = self.startup_cache_warmup.get().unwrap();
+        let guard = state.manifest_lock.lock();
         if self.shutting_down.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -344,7 +330,7 @@ impl Engine {
                     }
                     // Removing the group selects a single live owner for shared SSTs.
                     let mut records = entry.remove();
-                    let (filter_key, ..) = table.warmup_filter_location();
+                    let filter_key = table.filter_cache_key();
                     records.retain(|r| r.position.is_some() || r.key == filter_key);
                     if records.is_empty() {
                         continue;
@@ -355,10 +341,8 @@ impl Engine {
                     let filters = usize::from(records[0].position.is_none());
                     manifest.capture.selected_filters += filters;
                     manifest.capture.selected_blocks += records.len() - filters;
-                    manifest.capture.selected_cache_bytes += records
-                        .iter()
-                        .map(|r| BlockCache::warmup_payload_weight(r.decoded_len))
-                        .sum::<u64>();
+                    manifest.capture.selected_cache_bytes +=
+                        records.iter().map(Record::weight).sum::<u64>();
                     let source = Source {
                         shard: shard.id,
                         incarnation: shard.ver,
@@ -388,66 +372,68 @@ impl Engine {
             return Err(invalid("invalid warmup manifest"));
         }
         let state = self.startup_cache_warmup.get().unwrap();
-        let replay = Replay {
-            engine: self.clone(),
-            started: state.started,
-            timeout: state.timeout,
-            report: state.report.clone(),
-            pending: Mutex::new(VecDeque::new()),
-        };
         // Select live, local, decodable blocks that fit the actual cache,
         // including their index and filter dependencies. No IO or key resolution here.
-        let mut remaining = self.cache.warmup_capacity();
+        let (mut remaining, item_limit) = self.cache.warmup_limits();
+        let mut planned_weight = 0;
         manifest.tables.retain_mut(|task| {
-            let Some(table) = replay
-                .resolve(&task.source)
-                .filter(|table| table.warmup_local_file().is_some())
+            let Some(table) = task
+                .source
+                .resolve(self)
+                .filter(|t| t.warmup_local_file().is_some())
             else {
                 return false;
             };
             let key_ready = table.warmup_encryption_key().is_ok();
-            let mut index_selected = false;
-            let mut filter_selected = false;
+            // Dependencies that cannot reside in the cache only need private scratch space.
+            let resident = |encoded, overhead| {
+                let weight = BlockCache::warmup_payload_weight(encoded + overhead);
+                if encoded > 0 && weight <= item_limit {
+                    weight
+                } else {
+                    0
+                }
+            };
+            let mut index = resident(table.current_index_size() as usize, size_of::<Index>());
+            let mut filter = resident(table.filter_size() as usize, size_of::<xorf::BinaryFuse8>());
             task.records.retain(|record| {
-                let mut weight = BlockCache::warmup_payload_weight(record.decoded_len);
-                if record.position.is_some() {
-                    if !key_ready {
-                        return false;
-                    }
-                    if !index_selected {
-                        weight = weight.saturating_add(BlockCache::warmup_payload_weight(
-                            table.current_index_size() as usize + size_of::<Index>(),
-                        ));
-                    }
-                    if !filter_selected && table.filter_size() > 0 {
-                        weight = weight.saturating_add(BlockCache::warmup_payload_weight(
-                            table.filter_size() as usize + size_of::<xorf::BinaryFuse8>(),
-                        ));
-                    }
-                } else if table.filter_size() == 0 {
+                let payload = record.weight();
+                let data = record.position.is_some();
+                if payload > item_limit
+                    || (data && !key_ready)
+                    || (!data && table.filter_size() == 0)
+                {
                     return false;
                 }
-                if weight > remaining {
+                let cost = if data {
+                    payload.saturating_add(index).saturating_add(filter)
+                } else {
+                    payload
+                };
+                if cost > remaining {
                     return false;
                 }
-                remaining -= weight;
-                index_selected |= record.position.is_some();
-                filter_selected = true;
+                remaining -= cost;
+                planned_weight += payload;
+                filter = 0;
+                if data {
+                    index = 0;
+                }
                 true
             });
             !task.records.is_empty()
         });
-        replay.report.lock().planned_weight = manifest
-            .tables
-            .iter()
-            .flat_map(|task| &task.records)
-            .map(|record| BlockCache::warmup_payload_weight(record.decoded_len))
-            .fold(0, u64::saturating_add);
+        state.report.lock().planned_weight = Some(planned_weight);
         let concurrency =
             warmup_concurrency(self.cache_warmup_concurrency, SysQuota::cpu_cores_quota())
                 .min(manifest.tables.len());
-        *replay.pending.lock() = manifest.tables;
-        let replay = Arc::new(replay);
+        let replay = Arc::new(Replay {
+            engine: self.clone(),
+            deadline: state.deadline,
+            report: state.report.clone(),
+            pending: Mutex::new(manifest.tables),
+            item_limit,
+        });
         let mut workers = Vec::new();
         for worker in 1..concurrency {
             let replay = replay.clone();
@@ -466,9 +452,7 @@ impl Engine {
         for worker in workers {
             worker.join().unwrap();
         }
-        replay.report.lock().worker_running = false;
-        let result = replay.report.lock().clone();
-        Ok(result)
+        Ok(state.report.lock().clone())
     }
 }
 
@@ -489,32 +473,48 @@ fn startup_timeout() -> Duration {
 
 struct Replay {
     engine: Engine,
-    started: Instant,
-    timeout: Duration,
+    item_limit: u64,
+    deadline: Instant,
     report: Arc<Mutex<WarmupReport>>,
     pending: Mutex<VecDeque<TableRecords>>,
+}
+
+impl Source {
+    // Slots are hints. Ingest and compaction can move the same immutable SST.
+    fn resolve(&mut self, engine: &Engine) -> Option<SsTable> {
+        let shard = engine.get_shard(self.shard)?;
+        if shard.ver != self.incarnation || shard.keyspace_id != self.keyspace {
+            return None;
+        }
+        let data = shard.get_data();
+        let levels = &data.cfs[WRITE_CF].levels;
+        if let Some(table) = levels
+            .get(self.level)
+            .and_then(|level| level.tables.get(self.table_slot))
+            .filter(|t| t.id() == self.file)
+        {
+            return Some(table.clone());
+        }
+        for (level, l) in levels.iter().enumerate() {
+            if let Some((slot, table)) = l
+                .tables
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.id() == self.file)
+            {
+                (self.level, self.table_slot) = (level, slot);
+                return Some(table.clone());
+            }
+        }
+        None
+    }
 }
 
 impl Replay {
     fn stopped(&self) -> bool {
         self.engine.shutting_down.load(Ordering::Acquire)
-            || self.started.elapsed() >= self.timeout
+            || Instant::now() >= self.deadline
             || self.report.lock().mostly_warmed()
-    }
-
-    fn resolve(&self, source: &Source) -> Option<SsTable> {
-        let shard = self.engine.get_shard(source.shard)?;
-        if shard.ver != source.incarnation || shard.keyspace_id != source.keyspace {
-            return None;
-        }
-        let data = shard.get_data();
-        let table = data.cfs[WRITE_CF]
-            .levels
-            .get(source.level)?
-            .tables
-            .get(source.table_slot)?;
-        // SST ids identify immutable files; physical ranges come from this table.
-        (table.id() == source.file).then(|| table.clone())
     }
 
     fn read(&self, file: &dyn File, offset: u64, length: usize) -> table::Result<Bytes> {
@@ -539,11 +539,11 @@ impl Replay {
         Ok(Bytes::from(raw))
     }
 
-    fn publish(&self, source: &Source, key: BlockCacheKey, item: CacheItem) -> bool {
+    fn publish(&self, source: &mut Source, key: BlockCacheKey, item: CacheItem) -> bool {
         if self.stopped() {
             return false;
         }
-        if self.resolve(source).is_none() {
+        if source.resolve(&self.engine).is_none() {
             self.report.lock().stale_blocks += 1;
             return false;
         }
@@ -555,91 +555,53 @@ impl Replay {
 
     fn run(&self) {
         while !self.stopped() {
-            let Some(task) = self.pending.lock().pop_front() else {
+            let Some(mut task) = self.pending.lock().pop_front() else {
                 break;
             };
-            let source = &task.source;
-            let records = &task.records;
-            let Some(table) = self.resolve(source) else {
-                self.report.lock().stale_blocks += records.len() as u64;
-                continue;
-            };
-            if records.iter().any(|r| r.position.is_some())
-                && table.warmup_encryption_key().is_err()
-            {
+            let mut records = task.records.as_slice();
+            if self.replay_table(&mut task.source, &mut records).is_err() {
                 self.report.lock().failed_blocks += records.len() as u64;
-                continue;
-            }
-            let Some(file) = table.warmup_local_file() else {
-                self.report.lock().stale_blocks += records.len() as u64;
-                continue;
-            };
-            // Opening through the shared FD cache would claim its initializer
-            // and could make foreground reads wait behind a slow open. Use a
-            // private cache instead, opening only on a cache miss and reusing
-            // the known immutable file size.
-            let file: Arc<dyn File> = if let Some(path) = file.path() {
-                match LocalFile::open_ext(
-                    file.id(),
-                    path,
-                    Some(file.size()),
-                    Some(FdCache::new(2)),
-                    false,
-                ) {
-                    Ok(local) => Arc::new(local),
-                    Err(_) => {
-                        self.report.lock().failed_blocks += records.len() as u64;
-                        continue;
-                    }
-                }
-            } else {
-                file
-            };
-            if table.filter_size() > 0 {
-                match self.replay_filter(&table, file.as_ref(), source) {
-                    Ok(Some(size)) => {
-                        let (key, ..) = table.warmup_filter_location();
-                        for record in records.iter().filter(|r| r.position.is_none()) {
-                            if record.key == key && record.decoded_len == size {
-                                self.report.lock().warmed_weight +=
-                                    BlockCache::warmup_payload_weight(size);
-                            } else {
-                                self.report.lock().failed_blocks += 1;
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        self.report.lock().failed_blocks += records.len() as u64;
-                        continue;
-                    }
-                }
-            }
-            if self.stopped() || records.iter().all(|r| r.position.is_none()) {
-                continue;
-            }
-            if self
-                .replay_data(&table, file.as_ref(), source, records)
-                .is_err()
-            {
-                self.report.lock().failed_blocks +=
-                    records.iter().filter(|r| r.position.is_some()).count() as u64;
             }
         }
         // Release unstarted tasks when another worker is still blocked in IO.
         self.pending.lock().clear();
-        if self.started.elapsed() >= self.timeout {
+        if Instant::now() >= self.deadline {
             self.report.lock().timed_out = true;
         }
     }
 
-    fn replay_data(
-        &self,
-        table: &SsTable,
-        file: &dyn File,
-        source: &Source,
-        records: &[Record],
-    ) -> table::Result<()> {
+    fn replay_table(&self, source: &mut Source, records: &mut &[Record]) -> table::Result<()> {
+        let local = source
+            .resolve(&self.engine)
+            .and_then(|table| table.warmup_local_file().map(|file| (table, file)));
+        let Some((table, mut file)) = local else {
+            self.report.lock().stale_blocks += records.len() as u64;
+            return Ok(());
+        };
+        // A private FD cache opens lazily and never claims a foreground initializer.
+        if let Some(path) = file.path() {
+            file = Arc::new(LocalFile::open_ext(
+                file.id(),
+                path,
+                Some(file.size()),
+                Some(FdCache::new(2)),
+                false,
+            )?);
+        }
+        let file = file.as_ref();
+        // A captured filter, when present, precedes its data blocks. Advance
+        // past it only after success so a later index error counts just the data.
+        let filter = records.first().filter(|r| r.position.is_none());
+        self.replay_filter(&table, file, source, filter)?;
+        if filter.is_some() {
+            *records = &records[1..];
+        }
+        if records.is_empty() || self.stopped() {
+            return Ok(());
+        }
+        let key = table
+            .warmup_encryption_key()
+            .map_err(|err| table::Error::Other(err.to_string()))?;
         let index_len = table.current_index_size() as usize;
         let index = match table.warmup_cached_index() {
             Some(index) => index,
@@ -648,14 +610,21 @@ impl Replay {
                 table.warmup_decode_index(raw)?
             }
         };
-        let (index_key, index_item) = table.warmup_index_item(index.clone());
-        self.publish(source, index_key, index_item);
-        for record in records.iter().filter(|r| r.position.is_some()) {
+        self.publish(
+            source,
+            table.index_cache_key(),
+            CacheItem::Index(index.clone()),
+        );
+        for (i, record) in records.iter().enumerate() {
             if self.stopped() {
                 break;
             }
+            if source.resolve(&self.engine).is_none() {
+                self.report.lock().stale_blocks += (records.len() - i) as u64;
+                break;
+            }
             if self
-                .replay_block(table, file, source, &index, record)
+                .replay_block(&table, file, source, &index, record, key.as_ref())
                 .is_err()
             {
                 self.report.lock().failed_blocks += 1;
@@ -668,56 +637,68 @@ impl Replay {
         &self,
         table: &SsTable,
         file: &dyn File,
-        source: &Source,
-    ) -> table::Result<Option<usize>> {
-        let (key, offset, length) = table.warmup_filter_location();
+        source: &mut Source,
+        record: Option<&Record>,
+    ) -> table::Result<()> {
+        let length = table.filter_size();
+        // The on-disk filter is a lower bound on its cache weight. An
+        // oversized implicit filter has no use as a private data dependency.
+        if length == 0 || (record.is_none() && length > self.item_limit) {
+            return Ok(());
+        }
+        let key = table.filter_cache_key();
         let item = if let Some(item @ CacheItem::Filter(_)) = self.engine.cache.peek_warmup(&key) {
             item
         } else {
-            let raw = self.read(file, offset as u64, length)?;
+            let raw = self.read(file, table.filter_offset() as u64, length as usize)?;
             table.warmup_decode_filter(raw)?
         };
         let size = item.size();
-        if !self.publish(source, key, item) {
-            // Cache rejection must not prevent warming this table's data.
-            return Ok(None);
+        if self.publish(source, key, item) {
+            let mut report = self.report.lock();
+            report.completed_filters += 1;
+            if let Some(record) = record {
+                if record.key != key || record.decoded_len != size {
+                    report.failed_blocks += 1;
+                } else {
+                    report.warmed_weight += BlockCache::warmup_payload_weight(size);
+                }
+            }
         }
-        self.report.lock().completed_filters += 1;
-        Ok(Some(size))
+        Ok(())
     }
 
     fn replay_block(
         &self,
         table: &SsTable,
         file: &dyn File,
-        source: &Source,
+        source: &mut Source,
         index: &Index,
         record: &Record,
+        encryption_key: Option<&EncryptionKey>,
     ) -> table::Result<()> {
-        if self.resolve(source).is_none() {
-            self.report.lock().stale_blocks += 1;
-            return Ok(());
-        }
-        let position = record.position.unwrap();
+        let position = record
+            .position
+            .ok_or_else(|| invalid("unexpected filter in data records"))?;
         let (key, offset, length) = table.warmup_block_location(index, position)?;
         if key != record.key {
             return Err(invalid("warmup block identity mismatch"));
         }
-        let block = if let Some(block) = self
+        let cached = self
             .engine
             .cache
             .peek_warmup(&key)
-            .and_then(CacheItem::into_block)
-        {
-            if block.len() != record.decoded_len {
-                return Err(table::Error::InvalidFileSize);
+            .and_then(CacheItem::into_block);
+        let block = match cached {
+            Some(block) => block,
+            None => {
+                let raw = self.read(file, offset as u64, length)?;
+                table.warmup_decode_block(raw, key, offset, record.decoded_len, encryption_key)?
             }
-            block
-        } else {
-            let raw = self.read(file, offset as u64, length)?;
-            table.warmup_decode_block(raw, key, offset, record.decoded_len)?
         };
-        let weight = BlockCache::warmup_payload_weight(record.decoded_len);
+        if block.len() != record.decoded_len {
+            return Err(table::Error::InvalidFileSize);
+        }
         let warmed = self.publish(
             source,
             key,
@@ -729,7 +710,7 @@ impl Replay {
         );
         let mut report = self.report.lock();
         if warmed {
-            report.warmed_weight += weight;
+            report.warmed_weight += record.weight();
         }
         report.completed_blocks += 1;
         Ok(())

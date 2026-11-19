@@ -5585,6 +5585,7 @@ dependencies = [
  "workspace-hack",
  "xorf",
  "zipf",
+ "zstd 0.13.3",
  "zstd-sys",
 ]
 

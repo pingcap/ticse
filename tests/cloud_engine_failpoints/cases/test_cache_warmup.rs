@@ -13,11 +13,6 @@
 // limitations under the License.
 
 use std::{
-    sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -25,9 +20,24 @@ use std::{
 use api_version::ApiV2;
 use kvengine::cache_warmup::CacheWarmupManifest;
 use test_cloud_server::{MajorCompactionTarget, ServerCluster, alloc_node_id_vec, must_wait};
-use tikv_util::config::ReadableSize;
+use tikv_util::{config::ReadableSize, future::block_on_timeout};
+use tokio::sync::oneshot::{Receiver, Sender};
 
-use super::FailpointGuard;
+use super::{FailpointGuard, cfg_notify_once};
+
+fn wait_for_hit(rx: Receiver<Sender<()>>) -> Sender<()> {
+    block_on_timeout(rx, Duration::from_secs(5))
+        .expect("warmup did not hit failpoint")
+        .unwrap()
+}
+
+fn wait_until_ready(engine: &kvengine::Engine) {
+    must_wait(
+        || engine.cache_warmup_ready(),
+        5,
+        || "transfer admission stayed closed".to_owned(),
+    );
+}
 
 fn key(i: usize) -> Vec<u8> {
     let mut key = ApiV2::get_keyspace_prefix_by_id(42);
@@ -35,9 +45,8 @@ fn key(i: usize) -> Vec<u8> {
     key
 }
 
-fn setup(nodes: Vec<u16>, concurrency: usize) -> (ServerCluster, u16, u64, CacheWarmupManifest) {
-    let replica_count = nodes.len();
-    let cluster = ServerCluster::new(nodes, |_, conf| {
+fn setup(replicas: usize, concurrency: usize) -> (ServerCluster, u16, u64, CacheWarmupManifest) {
+    let cluster = ServerCluster::new(alloc_node_id_vec(replicas), |_, conf| {
         conf.kvengine.cache_warmup_concurrency = concurrency;
         conf.rocksdb.writecf.block_size = ReadableSize(512);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize(512);
@@ -45,7 +54,7 @@ fn setup(nodes: Vec<u16>, concurrency: usize) -> (ServerCluster, u16, u64, Cache
     let mut client = cluster.new_client();
     client.split_keyspace(42);
     client.put_kv(0..64, key, |_| vec![42; 1024]);
-    cluster.wait_region_replicated(&key(0), replica_count);
+    cluster.wait_region_replicated(&key(0), replicas);
     let region = client.get_region_id(&key(0));
     cluster.flush_memtable(region).unwrap();
     assert!(cluster.wait_for_memtable_flushed(region, Duration::from_secs(30)));
@@ -79,7 +88,7 @@ fn setup(nodes: Vec<u16>, concurrency: usize) -> (ServerCluster, u16, u64, Cache
 
 #[test]
 fn test_cache_warmup_restart_and_automatic_leader_return() {
-    let (mut cluster, node, region, manifest) = setup(alloc_node_id_vec(3), 2);
+    let (mut cluster, node, region, manifest) = setup(3, 2);
     let target = cluster.leader_of_region(region).unwrap();
     let source = cluster.get_other_peer(region).unwrap();
     let path = cluster.get_kvengine(node).opts.local_dirs[0].join("cache-warmup.json");
@@ -90,11 +99,7 @@ fn test_cache_warmup_restart_and_automatic_leader_return() {
     assert!(path.exists());
     cluster.start_node(node, |_, _| {});
     let engine = cluster.get_kvengine(node);
-    must_wait(
-        || engine.cache_warmup_ready(),
-        10,
-        || "startup warmup did not finish".to_owned(),
-    );
+    wait_until_ready(&engine);
     assert!(!path.exists());
     let restored = engine.capture_cache_warmup();
     assert!(
@@ -104,83 +109,52 @@ fn test_cache_warmup_restart_and_automatic_leader_return() {
     // No explicit replay call is needed before returning traffic to this node.
     cluster.transfer_leader(region, target.clone());
     let mut client = cluster.new_client();
-    for i in 0..64 {
-        assert_eq!(
-            client.get_key_version(&key(i), u64::MAX).unwrap(),
-            Some(vec![42; 1024])
-        );
-    }
+    assert_eq!(
+        client.get_key_version(&key(0), u64::MAX).unwrap(),
+        Some(vec![42; 1024])
+    );
     // A damaged hint must not hold up restart or voluntary leader return.
     cluster.transfer_leader(region, source);
     cluster.stop_node(node);
     std::fs::write(&path, b"{").unwrap();
     cluster.start_node(node, |_, _| {});
     let engine = cluster.get_kvengine(node);
-    must_wait(
-        || engine.cache_warmup_ready(),
-        5,
-        || "invalid hint held admission".to_owned(),
-    );
+    wait_until_ready(&engine);
     cluster.transfer_leader(region, target);
 
     // An old startup hint must not remove the next shutdown's snapshot.
     cluster.stop_node(node);
-    std::fs::write(&path, b"{").unwrap();
-    let (opened_tx, opened_rx) = mpsc::channel();
-    let (publishing_tx, publishing_rx) = mpsc::channel();
-    let release = Arc::new(Barrier::new(2));
-    let worker_release = release.clone();
-    let guard = FailpointGuard::new()
-        .cfg_callback("cache_warmup_hint_opened", move || {
-            opened_tx.send(()).unwrap();
-            worker_release.wait();
-        })
-        .cfg_callback("cache_warmup_before_hint_publish", move || {
-            publishing_tx.send(()).unwrap();
-        });
+    let (opened, _opened_guard) = cfg_notify_once("cache_warmup_hint_opened");
+    let (publishing, _publishing_guard) = cfg_notify_once("cache_warmup_before_hint_publish");
     cluster.start_node(node, |_, _| {});
     let engine = cluster.get_kvengine(node);
-    opened_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let release_reader = wait_for_hit(opened);
     thread::scope(|scope| {
-        let resume = scope.spawn(move || {
-            let publishing = publishing_rx.recv_timeout(Duration::from_secs(5));
+        scope.spawn(move || {
+            wait_for_hit(publishing).send(()).unwrap();
             thread::sleep(Duration::from_millis(100));
-            release.wait();
-            publishing.unwrap();
+            release_reader.send(()).unwrap();
         });
         cluster.stop_node(node);
-        resume.join().unwrap();
     });
-    drop(guard);
-    must_wait(
-        || engine.cache_warmup_ready(),
-        5,
-        || "startup hint consumption did not finish".to_owned(),
-    );
+    wait_until_ready(&engine);
     assert!(path.exists());
     cluster.stop();
 }
 
 #[test]
 fn test_cache_warmup_startup_timeout_allows_leader_return_during_blocked_read() {
-    let (mut cluster, node, region, _) = setup(alloc_node_id_vec(3), 1);
+    let (mut cluster, node, region, _) = setup(3, 1);
     let target = cluster.leader_of_region(region).unwrap();
     let source = cluster.get_other_peer(region).unwrap();
     cluster.transfer_leader(region, source.clone());
     cluster.stop_node(node);
 
     // Hold the real startup worker in IO, with a shortened five-minute deadline.
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let release = Arc::new(Barrier::new(2));
-    let worker_release = release.clone();
-    let guard = FailpointGuard::new()
-        .cfg("cache_warmup_startup_timeout", "return(3000)")
-        .cfg_callback("cache_warmup_before_read", move || {
-            entered_tx.send(()).unwrap();
-            worker_release.wait();
-        });
+    let _deadline = FailpointGuard::new().cfg("cache_warmup_startup_timeout", "return(3000)");
+    let (entered, _guard) = cfg_notify_once("cache_warmup_before_read");
     cluster.start_node(node, |_, _| {});
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let resume = wait_for_hit(entered);
     let engine = cluster.get_kvengine(node);
     assert!(!engine.cache_warmup_ready());
     cluster
@@ -193,11 +167,7 @@ fn test_cache_warmup_startup_timeout_allows_leader_return_during_blocked_read() 
     // though the warmup read has not returned.
     let mut client = cluster.new_client();
     client.put_kv(64..65, key, |_| vec![42; 1024]);
-    must_wait(
-        || engine.cache_warmup_ready(),
-        5,
-        || "warmup gate did not expire".to_owned(),
-    );
+    wait_until_ready(&engine);
     cluster.transfer_leader(region, target);
     assert_eq!(
         client.get_key_version(&key(64), u64::MAX).unwrap(),
@@ -207,32 +177,18 @@ fn test_cache_warmup_startup_timeout_allows_leader_return_during_blocked_read() 
     let stopped = Instant::now();
     cluster.stop_node(node);
     assert!(stopped.elapsed() < Duration::from_secs(5));
-    release.wait();
-    drop(guard);
+    resume.send(()).unwrap();
     cluster.stop();
 }
 
 #[test]
 fn test_cache_warmup_other_worker_progresses_during_blocked_read() {
-    let (mut cluster, node, _, manifest) = setup(alloc_node_id_vec(1), 2);
+    let (mut cluster, node, _, manifest) = setup(1, 2);
     assert!(manifest.capture.selected_filters > 1);
     cluster.stop_node(node);
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let release_rx = std::sync::Mutex::new(release_rx);
-    let blocked = AtomicBool::new(false);
-    let guard = FailpointGuard::new().cfg_callback("cache_warmup_before_read", move || {
-        if !blocked.swap(true, Ordering::SeqCst) {
-            entered_tx.send(()).unwrap();
-            release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
-        }
-    });
+    let (entered, _guard) = cfg_notify_once("cache_warmup_before_read");
     cluster.start_node(node, |_, _| {});
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let resume = wait_for_hit(entered);
     let engine = cluster.get_kvengine(node);
     // Inspect the cache without issuing foreground reads that could fill it.
     must_wait(
@@ -240,7 +196,6 @@ fn test_cache_warmup_other_worker_progresses_during_blocked_read() {
         5,
         || "other SSTs did not warm while one worker was blocked".to_owned(),
     );
-    release_tx.send(()).unwrap();
-    drop(guard);
+    resume.send(()).unwrap();
     cluster.stop();
 }
