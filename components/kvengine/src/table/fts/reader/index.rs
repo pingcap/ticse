@@ -96,6 +96,13 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     /// conflict resolution semantics as packed/dedicated files (via
     /// `has_newer_version` on their packed LP metadata).
     pub async fn search(&self, delta_sources: &[FtsDeltaSource]) -> Result<Vec<Hit>> {
+        Ok(self.search_batch(delta_sources).await?.into_hits())
+    }
+
+    pub(super) async fn search_batch(
+        &self,
+        delta_sources: &[FtsDeltaSource],
+    ) -> Result<HitBatch<Pk>> {
         let mut sources = self.collect_stable_sources().await?;
         for delta in delta_sources {
             delta
@@ -110,14 +117,12 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 seq: delta.seq,
             });
         }
-        if sources.is_empty() {
-            return Ok(Vec::new());
-        }
         sources.sort_unstable_by_key(|s| (s.level, Reverse(s.seq)));
 
         // Prepare global BM25 statistics so that scores from different Tantivy
         // indexes are on the same scale and can be compared directly.
-        if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
+        if !sources.is_empty()
+            && self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
             && self.query.prepared_bm25().is_none()
             && !self.query.bm25_terms().is_empty()
         {
@@ -302,7 +307,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
 
     /// Collects Top K (or all, if TopK not specified) hits from all sources.
     /// The returned hits are not sorted.
-    async fn collect_hits(&self, sources: &[SearchSource<Pk>]) -> Result<Vec<Hit>> {
+    async fn collect_hits(&self, sources: &[SearchSource<Pk>]) -> Result<HitBatch<Pk>> {
         let top_k = super::effective_top_k(&self.query);
         let (shrink_threshold, shrink_to) = if let Some(top_k) = top_k {
             // We perform cross-source visibility check (`has_newer_versions`) after
@@ -336,7 +341,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 && self.end_pk.as_deref().is_none_or(|end| pk < end)
         };
         let mut hits = Vec::new();
-        // Retain each candidate's mmap through cross-source visibility checks.
+        // Retain each candidate's mmap through visibility checks and output.
         let mut blocks = Vec::new();
         for (idx, src) in sources.iter().enumerate() {
             let results_iter = src.reader.search_new(&self.query)?;
@@ -404,12 +409,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             let mut i = 0;
             while i < len {
                 let hit = &hits[i];
-                let pk = match &hit.pk {
-                    CandidatePk::Packed(pk) => pk.as_ref(),
-                    CandidatePk::Dedicated(pos) => {
-                        blocks[pos.block_slot].encoded_pk_ref_at(pos.local_doc_id)
-                    }
-                };
+                let pk = hit.pk.encoded(&blocks);
                 let found =
                     has_newer_versions(sources, hit.source_idx, pk, hit.version, self.read_ts)
                         .await?;
@@ -429,8 +429,30 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             shrink_top_k(&mut hits, top_k);
         }
 
-        Ok(hits
-            .into_iter()
+        Ok(HitBatch { hits, blocks })
+    }
+}
+
+/// Search results with ownership of the handle blocks needed to borrow L2 keys.
+pub(super) struct HitBatch<Pk: PkType> {
+    hits: Vec<CandidateHit>,
+    blocks: Vec<Arc<HBlockAccessor<Pk>>>,
+}
+
+impl<Pk: PkType> HitBatch<Pk> {
+    /// Yields the encoded primary key, version and score in handle order.
+    pub(super) fn iter_by_pk(&mut self) -> impl Iterator<Item = (&[u8], u64, f32)> + '_ {
+        let blocks = &self.blocks;
+        self.hits
+            .sort_unstable_by(|a, b| a.pk.encoded(blocks).cmp(b.pk.encoded(blocks)));
+        self.hits
+            .iter()
+            .map(move |hit| (hit.pk.encoded(blocks), hit.version, hit.score))
+    }
+
+    fn into_hits(self) -> Vec<Hit> {
+        let Self { hits, blocks } = self;
+        hits.into_iter()
             .map(|hit| Hit {
                 doc_id: hit.doc_id,
                 score: hit.score,
@@ -442,7 +464,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 },
                 version: hit.version,
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -557,6 +579,15 @@ enum CandidatePk {
     Dedicated(HandlePosition),
 }
 
+impl CandidatePk {
+    fn encoded<'a, Pk: PkType>(&'a self, blocks: &'a [Arc<HBlockAccessor<Pk>>]) -> &'a [u8] {
+        match self {
+            Self::Packed(pk) => pk,
+            Self::Dedicated(pos) => blocks[pos.block_slot].encoded_pk_ref_at(pos.local_doc_id),
+        }
+    }
+}
+
 pub struct Hit {
     pub doc_id: u32,
     pub score: f32,
@@ -652,7 +683,7 @@ mod tests {
         reader.start_pk = Some(Bytes::copy_from_slice(&IntPk::encode(10)));
         reader.end_pk = Some(Bytes::copy_from_slice(&IntPk::encode(35)));
 
-        let hits = reader.collect_hits(&sources).await.unwrap();
+        let hits = reader.collect_hits(&sources).await.unwrap().into_hits();
         assert_eq!(hits.len(), 2);
         assert_hits(&hits, &[(10, 9), (30, 6)]);
     }
