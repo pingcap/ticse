@@ -1927,19 +1927,26 @@ impl<'a> StoreMsgHandler<'a> {
                 region_id,
                 callback,
             } => {
-                let states = self.ctx.get_peer(region_id);
-                let fsm = states.peer_fsm.lock().unwrap();
-                let applier = states.applier.lock().unwrap();
-                let tasks = states.apply_task_state.lock().unwrap();
-                let mut capacities = fsm.peer.retained_capacities();
-                capacities.extend(applier.retained_capacities());
-                capacities.push(("apply_tasks", tasks.pending_msgs.capacity()));
-                callback(PeerMemorySnapshot {
-                    peer_id: fsm.peer_id(),
-                    cold: fsm.peer.is_cold(),
-                    apply_idle: !tasks.is_running && tasks.pending_msgs.is_empty(),
-                    capacities,
+                let snapshot = self.ctx.try_get_peer(region_id).map(|states| {
+                    let fsm = states.peer_fsm.lock().unwrap();
+                    let applier = states.applier.lock().unwrap();
+                    let tasks = states.apply_task_state.lock().unwrap();
+                    let mut capacities = fsm.peer.retained_capacities();
+                    capacities.extend(applier.retained_capacities());
+                    capacities.push(("apply_tasks", tasks.pending_msgs.capacity()));
+                    PeerMemorySnapshot {
+                        peer_id: fsm.peer_id(),
+                        cold: fsm.peer.is_cold(),
+                        apply_idle: !tasks.is_running && tasks.pending_msgs.is_empty(),
+                        vec_allocated_bytes: fsm
+                            .peer
+                            .vec_allocated_bytes()
+                            .zip(applier.vec_allocated_bytes())
+                            .map(|(peer, apply)| peer + apply),
+                        capacities,
+                    }
                 });
+                callback(snapshot);
             }
             #[cfg(any(test, feature = "testexport"))]
             StoreMsg::PdStoreHeartbeatTick => {

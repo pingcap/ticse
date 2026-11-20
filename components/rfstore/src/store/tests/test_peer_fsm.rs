@@ -582,47 +582,49 @@ fn test_cold_foreground_read_preempts_leader_probe() {
 }
 
 #[test]
-fn test_cold_transition_trims_once_from_each_active_state() {
+fn test_cold_sweep_retries_busy_inflight_buffer() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    raft_ctx.cfg.cold_region.region_heartbeat_interval = ReadableDuration::minutes(5);
+    fsm.peer.raft_group.raft.leader_id = 2;
     fsm.peer.saturate_election_elapsed();
-    for state in [ColdPeerState::Regular, ColdPeerState::TempRegular] {
-        fsm.peer.set_cold_state(state, "test");
-        fsm.peer.encryption_buf = vec![1; 4096];
-        fsm.peer.pending_apply_results.reserve(32);
-        let pr = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
-        pr.ins.add(1);
-        pr.ins.free_to(1);
-        assert!(pr.ins.buffer_is_allocated());
+    fsm.peer.encryption_buf = vec![1; 4096];
+    fsm.peer.pending_apply_results.reserve(32);
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .ins
+        .add(6);
+    fsm.refresh_cold_state(&raft_ctx);
+    assert!(fsm.peer.is_cold());
+    let phase = crc32c::crc32c(&fsm.region_id().to_be_bytes()) as u64 % 12;
+    let mut tick = |fsm: &mut PeerFsm, sweep| {
+        handle_peer_msgs(fsm, &mut raft_ctx, vec![PeerMsg::ColdRegionTick(sweep)]);
+        std::mem::take(&mut raft_ctx.apply_msgs.msgs)
+    };
+    assert!(tick(&mut fsm, (phase + 1) % 12).is_empty());
+    assert!(fsm.peer.encryption_buf.capacity() > 0);
+    assert!(matches!(
+        tick(&mut fsm, phase).as_slice(),
+        [ApplyMsg::TrimForCold]
+    ));
+    assert_eq!(fsm.peer.encryption_buf.capacity(), 0);
+    assert_eq!(fsm.peer.pending_apply_results.capacity(), 0);
 
-        let before = raft_ctx.apply_msgs.msgs.len();
-        fsm.refresh_cold_state(&mut raft_ctx);
-        assert!(fsm.peer.is_cold());
-        assert_eq!(fsm.peer.encryption_buf.capacity(), 0);
-        assert_eq!(fsm.peer.pending_apply_results.capacity(), 0);
-        assert_eq!(fsm.peer.raft_group.raft.inflight_buffers_size(), 0);
-        assert_eq!(raft_ctx.apply_msgs.msgs.len(), before + 1);
-        assert!(matches!(
-            raft_ctx.apply_msgs.msgs.last(),
-            Some(ApplyMsg::TrimForCold)
-        ));
-
-        // Re-evaluating an already Cold peer must not keep scheduling trims.
-        fsm.refresh_cold_state(&mut raft_ctx);
-        assert_eq!(raft_ctx.apply_msgs.msgs.len(), before + 1);
-    }
-    // A nonempty inflight buffer is replication state, even on a follower.
-    fsm.peer.set_cold_state(ColdPeerState::Regular, "test");
-    let pr = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
-    pr.matched = 5;
-    pr.ins.add(6);
-    fsm.refresh_cold_state(&mut raft_ctx);
-    let pr = fsm.peer.raft_group.raft.prs().get(2).unwrap();
-    assert_eq!(pr.matched, 5);
-    assert_eq!(pr.ins.count(), 1);
-    assert!(pr.ins.buffer_is_allocated());
+    let ins = &mut fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap().ins;
+    assert_eq!(ins.count(), 1);
+    ins.free_to(6);
+    assert!(ins.buffer_is_allocated());
+    assert!(matches!(
+        tick(&mut fsm, phase + 12).as_slice(),
+        [ApplyMsg::TrimForCold]
+    ));
+    assert_eq!(fsm.peer.raft_group.raft.inflight_buffers_size(), 0);
     mark_shutdown();
 }
 
@@ -652,12 +654,12 @@ fn test_uncommitted_log_only_keeps_cold_leader_temp_regular() {
     let store = fsm.peer.mut_store();
     assert_eq!(store.applied_index(), store.commit_index());
     store.raft_state.last_index += 1;
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
 
     fsm.peer.raft_group.raft.state = Leader;
     fsm.peer.raft_group.raft.leader_id = fsm.peer_id();
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
     mark_shutdown();
 }
@@ -674,16 +676,16 @@ fn test_enable_follower_policy_keeps_leader_regular() {
 
     fsm.peer.raft_group.raft.state = Leader;
     fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
 
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::EnableFollower;
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
 
     fsm.peer.raft_group.raft.state = Follower;
     fsm.peer.raft_group.raft.leader_id = 2;
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
     mark_shutdown();
 }
@@ -971,7 +973,7 @@ fn test_cold_candidate_stays_regular() {
     fsm.peer.cold_campaign().unwrap().unwrap();
 
     assert_eq!(fsm.peer.raft_group.raft.state, Candidate);
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
     mark_shutdown();
 }
@@ -1404,7 +1406,7 @@ fn test_cold_leader_transfer_enters_temp_regular_and_runs_raft_tick() {
         .unwrap()
         .recent_active = true;
 
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
 
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
 
@@ -2319,7 +2321,7 @@ fn test_region_meta_change_heartbeats_before_entering_cold() {
     let mut store_meta = StoreMeta::new(0);
     store_meta.cop_host = Some(CoprocessorHost::default());
     store_meta.set_region(region, &mut fsm.peer, RegionChangeReason::ChangePeer);
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
 
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
     assert!(matches!(
@@ -2328,7 +2330,7 @@ fn test_region_meta_change_heartbeats_before_entering_cold() {
     ));
 
     fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
-    fsm.refresh_cold_state(&mut raft_ctx);
+    fsm.refresh_cold_state(&raft_ctx);
     wait_for_task_completion(&pd_scheduler);
     assert!(rx.try_recv().is_err());
     mark_shutdown();

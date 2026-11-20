@@ -91,7 +91,11 @@ Once a segment interval has elapsed, a worker loop processes exactly the next
 segment. Delayed loops neither catch up multiple segments nor skip segments, so
 they extend the current sweep without creating a burst.
 
-When a cold peer is ticked, it first rechecks eligibility.
+When a cold peer is ticked, it first rechecks eligibility. Both roles reclaim
+idle buffers on a staggered, nominal one-hour cadence using the same sweep.
+The Peer trims idle inflights and empty queues locally and sends an ordered
+Apply message to trim scratch and empty caches. Buffers still in use can be
+reclaimed by a later sweep.
 
 ### Leader
 

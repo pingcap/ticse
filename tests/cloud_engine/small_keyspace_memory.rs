@@ -47,9 +47,10 @@
 //! asserts retained capacities on every replica before and after encrypted
 //! bursts, flushes, and wakeups. To also measure actual jemalloc allocations,
 //! run `test_cold_region_memory_footprint` alone with the same features and
-//! `--ignored --nocapture`. Its bytes per target peer are measured above the
-//! boot baseline and include shared engine/cache costs, not just rfstore
-//! buffers.
+//! `--ignored --nocapture`. Each row identifies one replica and reports the
+//! usable bytes of the Vec allocations targeted by shrink before and after
+//! its Cold sweep. Separate process checkpoints include shared engine/cache
+//! costs.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -66,7 +67,7 @@ use futures::executor::block_on;
 use pd_client::PdClient;
 use rfstore::{
     RaftRouter, RaftStoreRouter,
-    store::{ColdRegionPolicy, PeerMemorySnapshot, StoreMsg},
+    store::{ColdRegionPolicy, PeerMemorySnapshot, PeerMsg, StoreMsg},
 };
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, alloc_node_id_vec, client::ClusterClient,
@@ -354,47 +355,60 @@ fn test_small_keyspace_memory_footprint() {
     cluster.stop();
 }
 
-fn query_peer_memory(router: &RaftRouter, region_id: u64) -> PeerMemorySnapshot {
+fn query_peer_memory(router: &RaftRouter, region_id: u64) -> Option<PeerMemorySnapshot> {
     let (tx, rx) = mpsc::channel();
     router.send_store_msg(StoreMsg::QueryPeerMemory {
         region_id,
-        callback: Box::new(move |snapshot| tx.send(snapshot).unwrap()),
+        callback: Box::new(move |snapshot| {
+            let _ = tx.send(snapshot);
+        }),
     });
-    rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("Store did not answer memory probe")
 }
 
-/// Checks each replica directly: a process-wide Cold gauge can include
-/// unrelated regions, and entering Cold does not imply the asynchronous trim
-/// has finished.
-fn wait_cold_buffers_released(routers: &[RaftRouter], region_ids: &[u64]) {
-    for router in routers {
-        for &region_id in region_ids {
-            let start = Instant::now();
-            loop {
-                let snapshot = query_peer_memory(router, region_id);
-                if snapshot.cold && snapshot.apply_idle {
-                    assert!(snapshot.peer_id != 0);
-                    assert!(
-                        snapshot
-                            .capacities
-                            .iter()
-                            .all(|(_, capacity)| *capacity == 0),
-                        "region {}: {:?}",
-                        region_id,
-                        snapshot
-                    );
-                    break;
-                }
-                assert!(
-                    start.elapsed() < Duration::from_secs(60),
-                    "region {}: {:?}",
-                    region_id,
-                    snapshot
-                );
-                thread::sleep(Duration::from_millis(50));
-            }
+fn wait_peer_memory(
+    router: &RaftRouter,
+    store_id: u64,
+    region_id: u64,
+    mut ready: impl FnMut(&PeerMemorySnapshot) -> bool,
+) -> PeerMemorySnapshot {
+    let start = Instant::now();
+    loop {
+        // A follower can publish its KV shard before its Store registers the split
+        // Peer.
+        let snapshot = query_peer_memory(router, region_id);
+        match snapshot {
+            Some(s) if ready(&s) => return s,
+            other => assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "memory probe timed out for store {}, region {}: {:?}",
+                store_id,
+                region_id,
+                other
+            ),
         }
+        thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn wait_cold_buffers_released(
+    router: &RaftRouter,
+    store_id: u64,
+    region_id: u64,
+) -> PeerMemorySnapshot {
+    wait_peer_memory(router, store_id, region_id, |s| {
+        if !s.cold || !s.apply_idle {
+            return false;
+        }
+        if s.capacities.iter().all(|(_, capacity)| *capacity == 0) {
+            return true;
+        }
+        // Advance the production Cold sweep without waiting an hour. An occupied
+        // Apply queue is eligible again when the next tick arrives.
+        router.send_peer_msg_for_test(region_id, PeerMsg::ColdRegionTick(0));
+        false
+    })
 }
 
 fn run_cold_region_memory_test(keyspace_count: u32, mut recorder: Option<MemoryRecorder>) {
@@ -405,7 +419,8 @@ fn run_cold_region_memory_test(keyspace_count: u32, mut recorder: Option<MemoryR
         conf.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
         conf.raft_store.cold_region.max_ts_threshold = ReadableDuration::millis(100);
         conf.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
-        // Reclamation must come from entering Cold, not periodic maintenance.
+        // One injected full sweep represents one nominal hour for every region.
+        conf.raft_store.cold_region.region_heartbeat_interval = ReadableDuration::hours(1);
         conf.raft_store.maintenance_tick_interval = ReadableDuration::hours(1);
     })
     .memory_capacity_ratio(1.0 / NODE_COUNT as f64)
@@ -417,7 +432,14 @@ fn run_cold_region_memory_test(keyspace_count: u32, mut recorder: Option<MemoryR
     })
     .build();
     cluster.wait_region_replicated(&[], NODE_COUNT);
-    let routers: Vec<_> = routers.lock().unwrap().values().cloned().collect();
+    let routers: Vec<_> = routers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&node_id, router)| (cluster.get_store_id(node_id), router.clone()))
+        .collect();
+    assert_eq!(routers.len(), NODE_COUNT);
+    assert!(query_peer_memory(&routers[0].1, 0).is_none());
     let pd = cluster.get_pd_client();
     if let Some(recorder) = recorder.as_mut() {
         recorder.checkpoint("cold_boot");
@@ -437,13 +459,17 @@ fn run_cold_region_memory_test(keyspace_count: u32, mut recorder: Option<MemoryR
     }
     split_keyspaces(&pd, &keyspace_ids);
     for &id in &keyspace_ids {
-        cluster.wait_region_replicated(&keyspace_region_key(id), NODE_COUNT);
+        cluster.wait_region_replicated(&ApiV2::get_txn_keyspace_prefix(id), NODE_COUNT);
     }
     let region_ids: Vec<_> = keyspace_ids
         .iter()
         .map(|&id| region_id_of(&pd, id))
         .collect();
-    wait_cold_buffers_released(&routers, &region_ids);
+    for (store_id, router) in &routers {
+        for &region_id in &region_ids {
+            wait_cold_buffers_released(router, *store_id, region_id);
+        }
+    }
     if let Some(recorder) = recorder.as_mut() {
         recorder.peer_count = routers.len() * region_ids.len();
         recorder.checkpoint("cold_empty");
@@ -453,45 +479,78 @@ fn run_cold_region_memory_test(keyspace_count: u32, mut recorder: Option<MemoryR
     for round in 0..2 {
         // Burst from Cold, then flush every region. Keep the encrypted entry below
         // the oversized-buffer threshold so the Cold trim itself must release it.
+        let mut burst_bytes = HashMap::new();
         let put_time = tikv_util::time::Instant::now();
         for (&id, &region_id) in keyspace_ids.iter().zip(&region_ids) {
             client.put_kv(0..BURST_KEYS, i_to_key_with_keyspace(id), |_| {
                 vec![b'a' + round; 512]
             });
             let mut encryption_capacity = 0;
-            for router in &routers {
-                let start = Instant::now();
-                loop {
-                    let snapshot = query_peer_memory(router, region_id);
-                    if snapshot.apply_idle
-                        && snapshot
-                            .capacities
+            for (store_id, router) in &routers {
+                let snapshot = wait_peer_memory(router, *store_id, region_id, |s| {
+                    s.apply_idle
+                        && !s.cold
+                        && s.capacities
                             .iter()
                             .any(|(name, capacity)| *name == "decryption" && *capacity > 0)
-                    {
-                        assert!(!snapshot.cold, "{:?}", snapshot);
-                        encryption_capacity += snapshot
-                            .capacities
-                            .iter()
-                            .find(|(name, _)| *name == "encryption")
-                            .unwrap()
-                            .1;
-                        break;
-                    }
+                });
+                let encryption = snapshot
+                    .capacities
+                    .iter()
+                    .find(|(name, _)| *name == "encryption")
+                    .unwrap()
+                    .1;
+                encryption_capacity += encryption;
+                if let Some(bytes) = snapshot.vec_allocated_bytes {
+                    let decryption = snapshot
+                        .capacities
+                        .iter()
+                        .find(|(name, _)| *name == "decryption")
+                        .unwrap()
+                        .1;
                     assert!(
-                        start.elapsed() < Duration::from_secs(10),
-                        "burst never populated scratch: {:?}",
+                        bytes >= encryption + decryption,
+                        "region {}, {:?}",
+                        region_id,
                         snapshot
                     );
-                    thread::sleep(Duration::from_millis(20));
+                } else {
+                    assert!(recorder.is_none(), "footprint test requires jemalloc");
                 }
+                assert!(
+                    burst_bytes
+                        .insert(snapshot.peer_id, snapshot.vec_allocated_bytes)
+                        .is_none()
+                );
             }
             assert!(encryption_capacity > 0);
         }
         for &region_id in &region_ids {
             cluster.flush_memtable(region_id).unwrap();
         }
-        wait_cold_buffers_released(&routers, &region_ids);
+        for (store_id, router) in &routers {
+            for &region_id in &region_ids {
+                let snapshot = wait_cold_buffers_released(router, *store_id, region_id);
+                let before = burst_bytes
+                    .remove(&snapshot.peer_id)
+                    .expect("peer changed after burst");
+                if let Some(before) = before {
+                    let after = snapshot.vec_allocated_bytes.unwrap();
+                    assert_eq!(
+                        after, 0,
+                        "store {}, region {}, {:?}",
+                        store_id, region_id, snapshot
+                    );
+                    if recorder.is_some() {
+                        println!(
+                            "round={round} store={store_id} region={region_id} peer={} vec_bytes_burst={before} vec_bytes_cold={after}",
+                            snapshot.peer_id,
+                        );
+                    }
+                }
+            }
+        }
+        assert!(burst_bytes.is_empty());
         if let Some(recorder) = recorder.as_mut() {
             recorder.checkpoint(&format!("cold_after_burst_{round}"));
         }

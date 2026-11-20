@@ -187,7 +187,7 @@ pub(crate) enum ApplyMsg {
     Maintenance {
         region_id: u64,
     },
-    /// Release idle apply capacity in order with writes when entering Cold.
+    /// Release idle apply capacity in order with writes on a Cold sweep.
     TrimForCold,
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
@@ -296,7 +296,7 @@ pub enum StoreMsg {
     #[cfg(any(test, feature = "testexport"))]
     QueryPeerMemory {
         region_id: u64,
-        callback: Box<dyn FnOnce(PeerMemorySnapshot) + Send>,
+        callback: Box<dyn FnOnce(Option<PeerMemorySnapshot>) + Send>,
     },
     #[cfg(any(test, feature = "testexport"))]
     PdStoreHeartbeatTick,
@@ -349,6 +349,9 @@ pub struct PeerMemorySnapshot {
     /// Whether every scheduled apply task has finished, including Cold
     /// trimming.
     pub apply_idle: bool,
+    /// Usable jemalloc bytes in this replica's sampled Vec backing allocations.
+    /// Maps, deques and Raft inflights are tracked separately by capacity.
+    pub vec_allocated_bytes: Option<usize>,
     /// Named capacities in elements, except inflight buffers measured in bytes.
     pub capacities: Vec<(&'static str, usize)>,
 }

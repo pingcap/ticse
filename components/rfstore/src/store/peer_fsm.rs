@@ -55,6 +55,7 @@ use raftstore::{
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
+    config::ReadableDuration,
     debug, error, info,
     metrics::{ServerIsBusyType, new_server_is_busy},
     spawn_anonymous_thread_with,
@@ -340,20 +341,19 @@ fn record_cold_campaign_attempt(reason: ColdCampaignReason) {
     counters.inc();
 }
 
-fn should_send_cold_leader_heartbeat(ctx: &RaftContext, region_id: u64, sweep_id: u64) -> bool {
+fn cold_sweep_due(
+    ctx: &RaftContext,
+    region_id: u64,
+    sweep_id: u64,
+    interval: ReadableDuration,
+) -> bool {
     let cold_tick_interval_ms = ctx
         .cfg
         .cold_region
         .region_heartbeat_interval
         .as_millis()
         .max(1);
-    let phase_count = ctx
-        .cfg
-        .cold_region
-        .leader_heartbeat_interval
-        .as_millis()
-        .div_ceil(cold_tick_interval_ms)
-        .max(1);
+    let phase_count = interval.as_millis().div_ceil(cold_tick_interval_ms).max(1);
     crc32c::crc32c(&region_id.to_be_bytes()) as u64 % phase_count == sweep_id % phase_count
 }
 
@@ -479,12 +479,12 @@ impl PeerFsm {
             .send_store(StoreMsg::PeerStartupConnected(self.region_id()));
     }
 
-    pub(crate) fn refresh_cold_state(&mut self, ctx: &mut RaftContext) {
+    pub(crate) fn refresh_cold_state(&mut self, ctx: &RaftContext) {
         let state = self.evaluate_cold_state(ctx);
         self.set_cold_state(ctx, state, cold_state_reason(state));
     }
 
-    fn initialize_cold_state(&mut self, ctx: &mut RaftContext) {
+    fn initialize_cold_state(&mut self, ctx: &RaftContext) {
         let state = if ctx.cfg.cold_region.policy == ColdRegionPolicy::Disabled {
             ColdPeerState::Regular
         } else if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id()) {
@@ -506,7 +506,7 @@ impl PeerFsm {
 
     fn update_cold_state_with_shard(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &RaftContext,
         shard: &Shard,
         estimated_size: u64,
     ) -> bool {
@@ -517,19 +517,18 @@ impl PeerFsm {
 
     fn set_cold_state(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &RaftContext,
         state: ColdPeerState,
         reason: &'static str,
     ) -> bool {
         let previous_state = self.peer.cold_state();
         self.peer.set_cold_state(state, reason);
-        if previous_state != ColdPeerState::Cold && state == ColdPeerState::Cold {
-            // Serialize reclamation with apply; the applier may still be finishing
-            // the batch whose result allowed this peer to become Cold.
-            ctx.apply_msgs.msgs.push(ApplyMsg::TrimForCold);
-            if self.peer.take_region_meta_heartbeat_pending() && self.peer.is_leader() {
-                self.peer.heartbeat_pd(ctx, true);
-            }
+        if previous_state != ColdPeerState::Cold
+            && state == ColdPeerState::Cold
+            && self.peer.take_region_meta_heartbeat_pending()
+            && self.peer.is_leader()
+        {
+            self.peer.heartbeat_pd(ctx, true);
         }
         if previous_state != state {
             ctx.global.coprocessor_host.on_region_changed(
@@ -957,6 +956,11 @@ impl<'a> PeerMsgHandler<'a> {
                 });
             return;
         }
+        let region_id = self.fsm.region_id();
+        if cold_sweep_due(self.ctx, region_id, sweep_id, ReadableDuration::hours(1)) {
+            self.fsm.peer.trim_for_cold();
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::TrimForCold);
+        }
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
@@ -965,7 +969,12 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.heartbeat_pd(self.ctx, true);
             let has_lagging_replica = self.fsm.peer.has_lagging_replica();
             if has_lagging_replica
-                || should_send_cold_leader_heartbeat(self.ctx, self.fsm.region_id(), sweep_id)
+                || cold_sweep_due(
+                    self.ctx,
+                    region_id,
+                    sweep_id,
+                    self.ctx.cfg.cold_region.leader_heartbeat_interval,
+                )
             {
                 self.fsm.peer.raft_group.raft.ping();
                 debug!(

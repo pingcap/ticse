@@ -2118,7 +2118,7 @@ mod tests {
         {
             let mut fsm = peer.peer_fsm.lock().unwrap();
             fsm.peer.saturate_election_elapsed();
-            fsm.refresh_cold_state(&mut worker.ctx);
+            fsm.refresh_cold_state(&worker.ctx);
             assert!(fsm.peer.is_cold());
         }
         worker.set_peer_tick_schedule(1, true);

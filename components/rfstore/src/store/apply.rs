@@ -2504,6 +2504,14 @@ impl Applier {
     }
 
     #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn vec_allocated_bytes(&self) -> Option<usize> {
+        Some(
+            tikv_alloc::vec_allocated_bytes(&self.decryption_buf)?
+                + tikv_alloc::vec_allocated_bytes(&self.paused_apply_queue.paused_sequences)?,
+        )
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
     pub(crate) fn retained_capacities(&self) -> Vec<(&'static str, usize)> {
         vec![
             ("decryption", self.decryption_buf.capacity()),

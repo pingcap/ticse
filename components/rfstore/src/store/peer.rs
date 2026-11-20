@@ -1118,7 +1118,6 @@ impl Peer {
                 COLD_REGION_STATE_TRANSITION_COUNTER_VEC.temp_regular.inc();
             }
             ColdPeerState::Cold => {
-                self.trim_for_cold();
                 COLD_REGION_COUNT.inc();
                 COLD_REGION_STATE_TRANSITION_COUNTER_VEC.cold.inc();
             }
@@ -1132,10 +1131,9 @@ impl Peer {
         );
     }
 
-    /// Releases idle capacity before regular maintenance stops in Cold.
-    /// Pending reads, replication progress, and transaction locks remain
-    /// intact.
-    fn trim_for_cold(&mut self) {
+    /// Releases idle capacity on a Cold sweep, preserving pending reads and
+    /// replication progress.
+    pub(crate) fn trim_for_cold(&mut self) {
         self.raft_group.raft.maybe_free_inflight_buffers();
         self.encryption_buf = Vec::new();
         if self.proposals.queue.is_empty() {
@@ -1157,6 +1155,18 @@ impl Peer {
         if self.check_stale_peers.is_empty() {
             self.check_stale_peers.shrink_to_fit();
         }
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn vec_allocated_bytes(&self) -> Option<usize> {
+        use tikv_alloc::vec_allocated_bytes;
+        Some(
+            vec_allocated_bytes(&self.encryption_buf)?
+                + vec_allocated_bytes(&self.pending_apply_results)?
+                + vec_allocated_bytes(&self.peers_start_pending_time)?
+                + vec_allocated_bytes(&self.down_peer_ids)?
+                + vec_allocated_bytes(&self.check_stale_peers)?,
+        )
     }
 
     #[cfg(any(test, feature = "testexport"))]
