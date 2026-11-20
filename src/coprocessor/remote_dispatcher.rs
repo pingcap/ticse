@@ -536,6 +536,20 @@ fn can_skip_blocks_size_estimate(
         && matches!(load_state, None | Some(RemoteLoadState::RemoteAllowed))
 }
 
+fn estimate_blocks_size(snap: &SnapAccess, ranges: &[(Bytes, Bytes)]) -> usize {
+    const SAMPLE_COUNT: usize = 100;
+
+    let num_ranges = ranges.len();
+    if num_ranges <= SAMPLE_COUNT {
+        return snap.estimated_range_blocks_size(ranges);
+    }
+
+    let sampled_ranges: Vec<_> = (0..SAMPLE_COUNT)
+        .map(|index| ranges[index * num_ranges / SAMPLE_COUNT].clone())
+        .collect();
+    snap.estimated_range_blocks_size(&sampled_ranges) * num_ranges / SAMPLE_COUNT
+}
+
 pub(crate) fn try_remote_dag_handler(
     snap: Option<&kvengine::SnapAccess>,
     dag: &DagRequest,
@@ -572,7 +586,7 @@ pub(crate) fn try_remote_dag_handler(
         ranges.push((start, end))
     }
     let blocks_size =
-        blocks_size_from_range_count.unwrap_or_else(|| snap.estimated_range_blocks_size(&ranges));
+        blocks_size_from_range_count.unwrap_or_else(|| estimate_blocks_size(&snap, &ranges));
     remote_ctx.remote_offload_reason(
         load_state,
         blocks_size,
@@ -650,7 +664,7 @@ pub(crate) fn try_remote_db9_handler(
         ranges.push((start, end))
     }
     let blocks_size =
-        blocks_size_from_range_count.unwrap_or_else(|| snap.estimated_range_blocks_size(&ranges));
+        blocks_size_from_range_count.unwrap_or_else(|| estimate_blocks_size(&snap, &ranges));
     remote_ctx.remote_offload_reason(load_state, blocks_size, req_ctx.txn_start_ts, None)?;
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
