@@ -149,14 +149,11 @@ impl Engine {
         if max_capacity < 512 * opts.table_builder_options.block_size {
             max_capacity = 512 * opts.table_builder_options.block_size;
         }
-        let mut cache = BlockCache::new(
+        let cache = BlockCache::new(
             config.block_cache_type,
             max_capacity as u64,
             opts.table_builder_options.block_size,
         );
-        if config.leader_transfer_cache_concurrency > 0 {
-            cache.track_reused_blocks();
-        }
         let fd_cache = FdCache::new(config.fd_cache_capacity);
         let meta_fd_cache = FdCache::new(config.fd_cache_capacity);
         let value_cache = if !config.value_cache_capacity.is_zero() {

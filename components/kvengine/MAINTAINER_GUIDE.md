@@ -1854,11 +1854,12 @@ Why:
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
-- [Voluntary leader cache transfer](src/cache_transfer.rs) samples repeat reads
-  in bounded slots owned by each resident current SST index when enabled.
-  Offers cover live WRITE_CF L1+ tables. The receiver requests missing metadata
-  and offered data together and checks the Region overlap and immutable block
-  address against its own live SST before publishing.
+- [Voluntary leader cache transfer](src/cache_transfer.rs) samples resident
+  blocks from live WRITE_CF L1+ tables at handoff. Regions in this Store's last
+  read-hotspot heartbeat report get a larger sample and byte budget. Foreground
+  reads maintain no handoff-specific state. The receiver fetches missing blocks
+  and metadata together and checks the Region range and immutable block
+  addresses against its own live SST before publication.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

@@ -15,7 +15,7 @@
 //! Best-effort cache offers travel beside the normal pre-transfer probe. Only
 //! the probe reply and the existing lock fence can advance the Raft transfer.
 
-use std::convert::TryFrom;
+use std::{convert::TryFrom, time::Instant};
 
 use bytes::{Buf, BufMut, Bytes};
 use kvengine::{
@@ -36,6 +36,7 @@ const OFFER: &[u8] = b"CWO2";
 
 enum Work {
     Source {
+        expires: Instant,
         lease: Option<SourceLease>,
         offer: Vec<u8>,
     },
@@ -84,16 +85,16 @@ impl Peer {
         if !engine.cache_transfer.enabled() {
             return Bytes::new();
         }
-        if let Some(h) = self
-            .cache_handoff
-            .as_ref()
-            .filter(|h| matches!(h.work, Work::Source { .. }) && h.matches(self, target))
-        {
+        if let Some(h) = self.cache_handoff.as_ref().filter(|h| {
+            matches!(h.work, Work::Source { expires, .. } if expires > Instant::now())
+                && h.matches(self, target)
+        }) {
             return h.message(PROBE).into();
         }
         self.cache_handoff = None;
         let epoch = self.region().get_region_epoch();
         let token = rand::random();
+        let expires = Instant::now() + TIMEOUT;
         let mut h = Handoff {
             token,
             peer: target,
@@ -101,6 +102,7 @@ impl Peer {
             version: epoch.version,
             conf_ver: epoch.conf_ver,
             work: Work::Source {
+                expires,
                 lease: None,
                 offer: Vec::new(),
             },
@@ -108,22 +110,19 @@ impl Peer {
         };
         let addr = ctx.global.store.get_status_address();
         if let Ok(len) = u16::try_from(addr.len()) {
-            if let Some(lease) = engine
-                .cache_transfer
-                .begin(token, self.region_id, epoch.version)
+            if let Some((lease, manifest)) =
+                engine.offer_region_cache(IdVer::new(self.region_id, epoch.version), token)
             {
-                let manifest = engine.hot_cache_offer(IdVer::new(self.region_id, epoch.version));
-                if !manifest.is_empty() {
-                    let mut offer = Vec::from(OFFER);
-                    offer.put_u16_le(len);
-                    offer.extend_from_slice(addr.as_bytes());
-                    offer.extend_from_slice(&manifest);
-                    h.work = Work::Source {
-                        lease: Some(lease),
-                        offer,
-                    };
-                    LEADER_CACHE_EVENTS.with_label_values(&["started"]).inc();
-                }
+                let mut offer = Vec::from(OFFER);
+                offer.put_u16_le(len);
+                offer.extend_from_slice(addr.as_bytes());
+                offer.extend_from_slice(&manifest);
+                h.work = Work::Source {
+                    expires,
+                    lease: Some(lease),
+                    offer,
+                };
+                LEADER_CACHE_EVENTS.with_label_values(&["started"]).inc();
             }
         }
         let probe = h.message(PROBE).into();

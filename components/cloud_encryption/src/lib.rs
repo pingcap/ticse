@@ -459,6 +459,45 @@ impl EncryptionState {
         }
     }
 
+    /// Whether this SST's key is available locally. Cache preparation skips a
+    /// busy or stale key entry instead of resolving it on the Raft worker.
+    pub fn has_cached_sst_key(&self, header: Option<u32>) -> bool {
+        let Some(header) = header else {
+            return matches!(self, Self::Disabled);
+        };
+        let (manager, keyspace, expected_meta) = match self {
+            Self::Ready(key) if key.encryption_header() == header => return true,
+            Self::Ready(key) => match (&key.key_manager, key.keyspace_id) {
+                (Some(manager), Some(id)) => (manager, id, None),
+                _ => return false,
+            },
+            Self::Pending {
+                key_manager,
+                keyspace_id,
+                encryption_meta,
+                ..
+            } => (key_manager, *keyspace_id, Some(encryption_meta)),
+            _ => return false,
+        };
+        if header >> 24 != u32::from(ENCRYPTION_DATA_FORMAT) {
+            return false;
+        }
+        let dashmap::try_result::TryResult::Present(entry) =
+            manager.keyspace_to_encryption_entry.try_get(&keyspace)
+        else {
+            return false;
+        };
+        // Restore can replace key material under the same data key ID.
+        let Ok(meta) = entry.meta.try_read() else {
+            return false;
+        };
+        expected_meta.is_none_or(|expected| Arc::ptr_eq(expected, &meta))
+            && matches!(
+                entry.data_key_cache.try_get(&(header & MAX_DATA_KEY_ID)),
+                dashmap::try_result::TryResult::Present(_)
+            )
+    }
+
     /// Returns a ready key matching `encryption_header`.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<EncryptionKey> {
         match self {
@@ -3325,10 +3364,14 @@ mod tests {
             "replacing cached metadata must drop data keys from the old metadata"
         );
 
+        let header = restored_pending_key.encryption_header();
+        assert!(!restored_pending_key.has_cached_sst_key(header));
         let restored_key = restored_pending_key
             .resolve_ready_key()
             .expect("failed to resolve current key from incoming restore meta")
             .expect("restore meta should contain an encryption key");
+        assert!(restored_pending_key.has_cached_sst_key(header));
+        assert!(!target_pending_key.has_cached_sst_key(header));
         assert_eq!(
             mgr.keyspace_to_encryption_entry
                 .get(&target_keyspace_id)

@@ -532,7 +532,8 @@
 ## leader handoff. Set to 1 through 64 on both Stores to enable. Requires a
 ## restart, a block cache and mutual TLS on the status port. Raft proceeds
 ## independently. Cache offers expire after 500 ms and responses are capped
-## at 1 MiB. Zero disables transfers and hotspot recording.
+## at 64 KiB, or 1 MiB for a Region in the source Store's latest read-hotspot
+## report. Zero disables transfers.
 # leader-transfer-cache-concurrency = 0
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.

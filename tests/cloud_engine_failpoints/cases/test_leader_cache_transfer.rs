@@ -36,7 +36,7 @@ fn test_leader_and_lock_fence_progress_while_cache_pull_is_paused() {
         cfg.security.cert_path = tls.cert_path.clone();
         cfg.security.key_path = tls.key_path.clone();
         cfg.kvengine.leader_transfer_cache_concurrency = 1;
-        cfg.kvengine.value_cache_capacity = 0.into();
+        cfg.kvengine.value_cache_capacity = (1 << 20).into();
         cfg.pessimistic_txn.pipelined = true;
         cfg.pessimistic_txn.in_memory = true;
     })
@@ -129,16 +129,18 @@ fn test_leader_and_lock_fence_progress_while_cache_pull_is_paused() {
 
 #[test]
 fn test_leader_cache_transfer_serves_first_reads_from_received_blocks() {
-    race_first_get(0);
+    race_first_get(0, true);
 }
 
 #[test]
 #[ignore = "local timing under concurrent foreground traffic"]
 fn measure_first_get_under_foreground_traffic() {
-    race_first_get(8);
+    for read_hot in [false, true] {
+        race_first_get(8, read_hot);
+    }
 }
 
-fn race_first_get(background_readers: usize) {
+fn race_first_get(background_readers: usize, read_hot: bool) {
     use std::thread;
 
     use api_version::ApiV2;
@@ -149,7 +151,7 @@ fn race_first_get(background_readers: usize) {
     };
     use test_pd_client::PdWrapper;
     use test_raftstore::{new_admin_request, new_transfer_leader_cmd};
-    use tikv_util::config::ReadableSize;
+    use tikv_util::config::{ReadableDuration, ReadableSize};
 
     fn key(i: usize) -> Vec<u8> {
         let mut key = ApiV2::get_keyspace_prefix_by_id(42);
@@ -187,9 +189,12 @@ fn race_first_get(background_readers: usize) {
         cfg.security.cert_path = tls.cert_path.clone();
         cfg.security.key_path = tls.key_path.clone();
         cfg.kvengine.leader_transfer_cache_concurrency = 1;
+        // Keep real heartbeat reports from replacing the trial's chosen budget.
+        cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::secs(60);
         cfg.kvengine.value_cache_capacity = 0.into();
         cfg.rocksdb.writecf.block_size = ReadableSize(1024);
-        cfg.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
+        // Keep the test Region below the per-offer table cap.
+        cfg.rocksdb.writecf.target_file_size_base = ReadableSize::kb(8);
     })
     .pd(pd)
     .build_ext();
@@ -382,6 +387,11 @@ fn race_first_get(background_readers: usize) {
                 }
             });
             rx.recv().unwrap();
+            if read_hot {
+                engine(from.store_id)
+                    .cache_transfer
+                    .update_reported_read_peers(std::iter::once(region), Duration::from_secs(60));
+            }
             let response = cluster.send_raft_command(cmd).unwrap();
             assert!(!response.get_header().has_error());
             let misses = reader.join().unwrap();
@@ -397,9 +407,15 @@ fn race_first_get(background_readers: usize) {
                 );
             }
         });
-        if round < 3 {
-            // This second hot block is never read on the successor. Its arrival
-            // verifies that transfer ran even when the first Get won the race.
+        // The foreground trial ran past the offer deadline. Count missed
+        // transfers as observations even when the client filled its own block.
+        if background_readers > 0 {
+            println!(
+                "witness round={round} read_hot={read_hot} resident={}",
+                dst.test_block_resident(&witness)
+            );
+        } else if round < 3 {
+            // The client never reads this second block on the successor.
             must_wait(
                 || dst.test_block_resident(&witness),
                 2,
