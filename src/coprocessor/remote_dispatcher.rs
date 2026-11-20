@@ -536,18 +536,29 @@ fn can_skip_blocks_size_estimate(
         && matches!(load_state, None | Some(RemoteLoadState::RemoteAllowed))
 }
 
-fn estimate_blocks_size(snap: &SnapAccess, ranges: &[(Bytes, Bytes)]) -> usize {
-    const SAMPLE_COUNT: usize = 100;
+fn estimate_blocks_size(
+    ranges: &[(Bytes, Bytes)],
+    estimate: impl FnOnce(&[(Bytes, Bytes)]) -> usize,
+) -> usize {
+    const GROUP_COUNT: usize = 10;
+    const RANGES_PER_GROUP: usize = 100;
+    const SAMPLE_COUNT: usize = GROUP_COUNT * RANGES_PER_GROUP;
 
     let num_ranges = ranges.len();
     if num_ranges <= SAMPLE_COUNT {
-        return snap.estimated_range_blocks_size(ranges);
+        return estimate(ranges);
     }
 
-    let sampled_ranges: Vec<_> = (0..SAMPLE_COUNT)
-        .map(|index| ranges[index * num_ranges / SAMPLE_COUNT].clone())
-        .collect();
-    snap.estimated_range_blocks_size(&sampled_ranges) * num_ranges / SAMPLE_COUNT
+    // Keep neighboring ranges together so the estimator can deduplicate shared
+    // blocks.
+    let last_group_start = num_ranges - RANGES_PER_GROUP;
+    let mut sampled_ranges = Vec::with_capacity(SAMPLE_COUNT);
+    for group_index in 0..GROUP_COUNT {
+        let start = group_index * last_group_start / (GROUP_COUNT - 1);
+        sampled_ranges.extend_from_slice(&ranges[start..start + RANGES_PER_GROUP]);
+    }
+    let scaled_size = estimate(&sampled_ranges) as u128 * num_ranges as u128 / SAMPLE_COUNT as u128;
+    scaled_size.min(usize::MAX as u128) as usize
 }
 
 pub(crate) fn try_remote_dag_handler(
@@ -585,8 +596,9 @@ pub(crate) fn try_remote_dag_handler(
         let end = Bytes::copy_from_slice(&ran.end);
         ranges.push((start, end))
     }
-    let blocks_size =
-        blocks_size_from_range_count.unwrap_or_else(|| estimate_blocks_size(&snap, &ranges));
+    let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
+        estimate_blocks_size(&ranges, |ranges| snap.estimated_range_blocks_size(ranges))
+    });
     remote_ctx.remote_offload_reason(
         load_state,
         blocks_size,
@@ -663,8 +675,9 @@ pub(crate) fn try_remote_db9_handler(
         let end = Bytes::copy_from_slice(&ran.end);
         ranges.push((start, end))
     }
-    let blocks_size =
-        blocks_size_from_range_count.unwrap_or_else(|| estimate_blocks_size(&snap, &ranges));
+    let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
+        estimate_blocks_size(&ranges, |ranges| snap.estimated_range_blocks_size(ranges))
+    });
     remote_ctx.remote_offload_reason(load_state, blocks_size, req_ctx.txn_start_ts, None)?;
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
@@ -2977,6 +2990,52 @@ mod tests {
             keep_local_reason(Some(RemoteLoadState::LocalPreferred), 2, false),
             Some(RemoteDecisionReason::CpuIdle)
         );
+    }
+
+    #[test]
+    fn test_blocks_size_estimate_samples_contiguous_range_groups() {
+        let ranges: Vec<_> = (0_u32..5003)
+            .map(|index| {
+                (
+                    Bytes::copy_from_slice(&index.to_be_bytes()),
+                    Bytes::copy_from_slice(&(index + 1).to_be_bytes()),
+                )
+            })
+            .collect();
+        for num_ranges in [0, 999, 1000] {
+            let input_ranges = &ranges[..num_ranges];
+            let estimate = estimate_blocks_size(input_ranges, |sampled_ranges| {
+                assert_eq!(sampled_ranges.len(), num_ranges);
+                assert_eq!(sampled_ranges, input_ranges);
+                10015
+            });
+            assert_eq!(estimate, 10015);
+        }
+
+        for (num_ranges, expected_estimate) in [(1001, 10025), (2048, 20510), (5003, 50105)] {
+            let estimate = estimate_blocks_size(&ranges[..num_ranges], |sampled_ranges| {
+                assert_eq!(sampled_ranges.len(), 1000);
+                assert_eq!(sampled_ranges.first(), ranges.first());
+                assert_eq!(sampled_ranges.last(), ranges.get(num_ranges - 1));
+
+                let mut group_starts = sampled_ranges.chunks_exact(100).map(|group| {
+                    let start = group[0].0.as_ref().get_u32() as usize;
+                    assert_eq!(group, &ranges[start..start + 100]);
+                    start
+                });
+                let mut previous_start = group_starts.next().unwrap();
+                let min_gap = (num_ranges - 100) / 9;
+                for start in group_starts {
+                    assert!((min_gap..=min_gap + 1).contains(&(start - previous_start)));
+                    previous_start = start;
+                }
+
+                10015
+            });
+            assert_eq!(estimate, expected_estimate);
+        }
+
+        assert_eq!(estimate_blocks_size(&ranges, |_| usize::MAX), usize::MAX);
     }
 
     #[test]

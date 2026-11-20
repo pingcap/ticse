@@ -81,8 +81,9 @@ this order:
 3. Otherwise the request offloads when its estimated blocks size reaches
    `remote-coprocessor-min-blocks-size` (lowered for long queries). A request
    with a lazy remote pattern also needs its pattern window to say so.
-   For more than 100 ranges, TiKV estimates 100 evenly spaced ranges and
-   scales the result to the full range count.
+   TiKV estimates all ranges for requests with up to 1,000 ranges. For larger
+   requests, it estimates 10 evenly spaced groups of 100 consecutive ranges
+   together and scales the result by the total range count divided by 1,000.
 
 `tikv_coprocessor_remote_decision_total{result,reason}` records one primary,
 low-cardinality reason for each decision. Requests routed remotely use these
