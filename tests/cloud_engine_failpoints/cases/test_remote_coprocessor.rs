@@ -2321,6 +2321,92 @@ fn test_http_worker_memory_exhaustion_releases_loading_state() {
     }
 }
 
+#[rstest::rstest]
+#[case::disk_off(false, WorkerSnapshot::Ia)]
+#[case::disk_on(true, WorkerSnapshot::Ia)]
+#[case::memory_off(false, WorkerSnapshot::IaMemory)]
+#[case::memory_on(true, WorkerSnapshot::IaMemory)]
+fn test_http_worker_prefetch_returns_first_segment_error(
+    #[case] fairness: bool,
+    #[case] storage: WorkerSnapshot,
+) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let fixture = WorkerHttpFixture::with_execution(fairness, storage, 2, 1, REQ_TYPE_DAG);
+    let failing = OperationGate::new();
+    let slow = OperationGate::new();
+    let (fail_gate, slow_gate) = (failing.0.clone(), slow.0.clone());
+    let prefetch = Arc::new(AtomicBool::new(false));
+    let in_prefetch = prefetch.clone();
+    let reads = AtomicUsize::new(0);
+    let (started, started_rx) = mpsc::channel();
+    let guards = FailpointGuard::new()
+        .cfg_callback("worker_cop_before_prefetch", move || {
+            prefetch.store(true, Ordering::SeqCst);
+        })
+        .cfg_callback("mock_s3_before_get_object", move || {
+            if in_prefetch.load(Ordering::SeqCst) {
+                let gate = if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    &fail_gate
+                } else {
+                    &slow_gate
+                };
+                let _ = started.send(());
+                tokio::task::block_in_place(|| OperationGate::wait(gate));
+            }
+        });
+
+    // Keep the first GET pending and return NoSuchKey for the second.
+    let request = fixture.send_with_accept(1, true);
+    for _ in 0..2 {
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    let reserved = &*kvengine::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES;
+    if storage == WorkerSnapshot::IaMemory {
+        assert!(reserved.get() > 0);
+    }
+    let guards = guards.cfg("mock_s3_get_object_not_found", "1*return");
+    failing.release();
+    let (status, body) = fixture.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("failed segment should return while another GET is pending")
+            .unwrap()
+    });
+    assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+    let mut error = kvproto::coprocessor::Response::default();
+    error.merge_from_bytes(&body).unwrap();
+    assert!(!error.has_region_error(), "{:?}", error);
+    assert!(
+        error.get_other_error().contains("does not exist"),
+        "{:?}",
+        error
+    );
+
+    // Retry the same segments while the original mock GETs are still held.
+    drop(guards);
+    if storage == WorkerSnapshot::IaMemory {
+        must_wait(
+            || reserved.get() == 0,
+            5,
+            || "failed prefetch retained download reservations".to_owned(),
+        );
+    }
+    let retry = fixture.finish(fixture.send(1));
+    assert!(
+        retry
+            .get_exec_details_v2()
+            .get_scan_detail_v2()
+            .get_ia_remote_read_segment_count()
+            > 0
+    );
+    slow.release();
+}
+
 #[test]
 fn test_http_worker_cancel_during_prefetch_releases_resources_before_io_finishes() {
     check_http_worker_cancel_during_ia_read(false, REQ_TYPE_DAG, true);
