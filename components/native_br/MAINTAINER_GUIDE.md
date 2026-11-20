@@ -453,7 +453,6 @@ blocking scheduling-guard installation is still drained before cleanup.
 Each leader Store has one concurrent capture task that splits its Regions into
 batches and sends them serially, allowing at most one in-flight batch per Store.
 Region builds within each Store also obey its shared CPU and memory limits.
-Online packing requires the Store's V1 batch capture endpoint.
 
 Flush outputs use the online PD allocator and canonical cluster DFS paths,
 including SSTs produced by lock resolution. Every manifest enumerates typed

@@ -1748,7 +1748,6 @@ pub mod v1x {
     };
 
     pub(crate) const API_V1X: &str = "/api/v1/x/";
-    const MAX_PACK_BACKUP_BODY_BYTES: usize = 1024 * 1024;
 
     type HttpResult<T> = std::result::Result<T, HttpError>;
     type Result<T> = std::result::Result<T, Error>;
@@ -2505,7 +2504,7 @@ pub mod v1x {
         #[serde(default)]
         keyspace: String,
         /// An array in JSON bodies and saved tasks, or a JSON-encoded array in
-        /// legacy HTTP queries.
+        /// HTTP queries.
         #[serde(default, deserialize_with = "deserialize_pack_keyspaces")]
         keyspaces: Vec<String>,
         #[serde(flatten)]
@@ -3259,78 +3258,25 @@ pub mod v1x {
             .map_err(HttpError::from)
     }
 
-    // Empty bodies and the legacy client's `{}` payload keep using query
-    // parameters. Nonempty JSON bodies merge with query parameters, rejecting
-    // duplicate fields. JSON requests take their task ID exclusively from the URL.
-    async fn read_pack_backup_body(
-        body: &mut Body,
-        task_id: u64,
-        query: &str,
-    ) -> HttpResult<Option<CreatePackBackupRequest>> {
-        use hyper::body::HttpBody;
+    async fn read_pack_backup_body(body: &mut Body) -> HttpResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct PackBackupBody {
+            keyspaces: Vec<String>,
+        }
 
-        let too_large = || {
-            HttpError::error_response(
-                "BodyTooLarge",
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("pack backup body exceeds {MAX_PACK_BACKUP_BODY_BYTES} bytes"),
-            )
-        };
-        if body.size_hint().lower() > MAX_PACK_BACKUP_BODY_BYTES as u64 {
-            return Err(too_large());
-        }
-        let mut data = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.map_err(|err| {
-                Error::CheckError(format!("failed to read pack backup body: {err}"))
-            })?;
-            if chunk.len() > MAX_PACK_BACKUP_BODY_BYTES - data.len() {
-                return Err(too_large());
-            }
-            data.extend_from_slice(&chunk);
-        }
-        if data.is_empty() {
-            return Ok(None);
-        }
-        let value = serde_json::from_slice(&data)
+        let data = hyper::body::to_bytes(body)
+            .await
+            .map_err(|err| Error::CheckError(format!("failed to read pack backup body: {err}")))?;
+        let request: PackBackupBody = serde_json::from_slice(&data)
             .map_err(|err| Error::CheckError(format!("invalid pack backup JSON body: {err}")))?;
-        let serde_json::Value::Object(mut fields) = value else {
-            return Err(Error::CheckError("pack backup body must be a JSON object".into()).into());
-        };
-        if fields.is_empty() {
-            return Ok(None);
-        }
-        if fields.contains_key("id") {
-            return Err(
-                Error::CheckError("pack backup task ID must come from the URL".into()).into(),
-            );
-        }
-        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            if name == "id" {
-                return Err(
-                    Error::CheckError("pack backup task ID must come from the URL".into()).into(),
-                );
-            }
-            if fields.contains_key(name.as_ref()) {
-                return Err(
-                    Error::CheckError(format!("duplicate pack backup parameter: {name}")).into(),
-                );
-            }
-            fields.insert(name.into_owned(), value.into_owned().into());
-        }
-        fields.insert("id".into(), task_id.to_string().into());
-        let request = serde_json::from_value(serde_json::Value::Object(fields))
-            .map_err(|err| Error::CheckError(format!("invalid pack backup JSON body: {err}")))?;
-        Ok(Some(request))
+        Ok(request.keyspaces)
     }
 
     async fn handle_create_pack(mut ctx: HttpRequestContext) -> HttpResult<Task> {
-        let task: TaskRef = ctx.query_params()?;
-        let query = ctx.raw_req.uri().query().unwrap_or("").to_owned();
-        let req = match read_pack_backup_body(ctx.raw_req.body_mut(), task.id, &query).await? {
-            Some(request) => request,
-            None => ctx.query_params::<CreatePackBackupRequest>()?,
-        };
+        let mut req: CreatePackBackupRequest = ctx.query_params()?;
+        if req.keyspace.is_empty() && req.keyspaces.is_empty() {
+            req.keyspaces = read_pack_backup_body(ctx.raw_req.body_mut()).await?;
+        }
         req.validate()?;
         ctx.br
             .spawn_task(TaskRequest::PackBackup(req))
@@ -4057,143 +4003,32 @@ pub mod v1x {
         }
 
         #[tokio::test]
-        async fn test_online_pack_body_accepts_thousands_of_keyspaces() {
-            let keyspaces = (0..3000)
-                .map(|id| format!("ks{id:062}"))
-                .collect::<Vec<_>>();
+        async fn test_pack_body_reads_only_keyspaces() {
+            let keyspaces = (0..3000).map(|id| format!("ks{id}")).collect::<Vec<_>>();
             let data = serde_json::to_vec(&json!({
-                "pack_mode": "online_snapshot",
                 "keyspaces": keyspaces,
+                "pack_mode": "backup",
+                "id": "43",
             }))
             .unwrap();
-            assert!(data.len() > u16::MAX as usize);
-            let request = read_pack_backup_body(&mut Body::from(data), 42, "")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(request.id, 42);
-            request.validate().unwrap();
-            assert_eq!(request.keyspace_names(), keyspaces);
             assert_eq!(
-                serde_json::from_slice::<CreatePackBackupRequest>(
-                    &serde_json::to_vec(&request).unwrap()
-                )
-                .unwrap(),
-                request
+                read_pack_backup_body(&mut Body::from(data)).await.unwrap(),
+                keyspaces
             );
         }
 
         #[tokio::test]
-        async fn test_pack_body_merges_query_parameters() {
-            for (query, data) in [
-                (
-                    "pack_mode=online_snapshot",
-                    r#"{"keyspaces":["ks1","ks2"]}"#,
-                ),
-                (
-                    "keyspaces=%5B%22ks1%22%2C%22ks2%22%5D",
-                    r#"{"pack_mode":"online_snapshot"}"#,
-                ),
-            ] {
-                let request = read_pack_backup_body(&mut Body::from(data), 42, query)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                request.validate().unwrap();
-                assert_eq!(request.id, 42);
-                assert_eq!(request.pack_mode, PackMode::OnlineSnapshot);
-                assert_eq!(request.keyspace_names(), ["ks1", "ks2"]);
-            }
-
-            let request = read_pack_backup_body(
-                &mut Body::from(r#"{"keyspace":"ks1"}"#),
-                42,
-                "backup_name=b.meta&use_s3_bucket=other&use_prefix=a%2Fb",
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            request.validate().unwrap();
-            assert_eq!(request.pack_mode, PackMode::Backup);
-            assert_eq!(request.backup_name, "b.meta");
-            assert_eq!(request.keyspace_names(), ["ks1"]);
-            assert_eq!(request.s3_override.bucket.as_deref(), Some("other"));
-            assert_eq!(request.s3_override.prefix.as_deref(), Some("a/b"));
-        }
-
-        #[tokio::test]
-        async fn test_pack_body_preserves_legacy_empty_payloads() {
-            for data in ["", "{}"] {
-                assert!(
-                    read_pack_backup_body(&mut Body::from(data), 42, "pack_mode=online_snapshot")
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn test_pack_body_rejects_invalid_or_conflicting_parameters() {
-            for data in [
-                "{",
-                "null",
-                "[]",
-                r#"{"id":"43","pack_mode":"online_snapshot","keyspaces":["ks1"]}"#,
-                r#"{"pack_mode":"unknown","keyspaces":["ks1"]}"#,
-            ] {
-                let err = read_pack_backup_body(&mut Body::from(data), 42, "")
+        async fn test_pack_body_rejects_invalid_keyspaces() {
+            for data in ["{", "{}", r#"{"keyspaces":"[\"ks1\"]"}"#] {
+                let err = read_pack_backup_body(&mut Body::from(data))
                     .await
                     .unwrap_err();
                 assert_eq!(err.0.status(), StatusCode::BAD_REQUEST, "{data}");
             }
-            let data = r#"{"pack_mode":"online_snapshot","keyspaces":["ks1"]}"#;
-            for query in [
-                "pack_mode=online_snapshot",
-                "pack_mode=backup",
-                "keyspaces=%5B%22ks2%22%5D",
-                "keyspace=ks2&keyspace=ks3",
-                "id=43",
-            ] {
-                let err = read_pack_backup_body(&mut Body::from(data), 42, query)
-                    .await
-                    .unwrap_err();
-                assert_eq!(err.0.status(), StatusCode::BAD_REQUEST, "{query}");
-            }
-        }
-
-        #[tokio::test]
-        async fn test_pack_body_enforces_size_limit_for_known_and_streamed_lengths() {
-            use hyper::body::HttpBody;
-
-            let mut data = br#"{"pack_mode":"online_snapshot","keyspaces":["ks1"]}"#.to_vec();
-            data.resize(MAX_PACK_BACKUP_BODY_BYTES, b' ');
-            assert!(
-                read_pack_backup_body(&mut Body::from(data.clone()), 42, "")
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            let chunks = futures::stream::iter(vec![
-                Ok::<_, std::io::Error>(bytes::Bytes::from(data.clone())),
-                Ok(bytes::Bytes::from_static(b" ")),
-            ]);
-            let mut streamed = Body::wrap_stream(chunks);
-            assert!(streamed.size_hint().upper().is_none());
-            let err = read_pack_backup_body(&mut streamed, 42, "")
-                .await
-                .unwrap_err();
-            assert_eq!(err.0.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-            data.push(b' ');
-            let err = read_pack_backup_body(&mut Body::from(data), 42, "")
-                .await
-                .unwrap_err();
-            assert_eq!(err.0.status(), StatusCode::PAYLOAD_TOO_LARGE);
         }
 
         #[test]
-        fn test_online_pack_request_validation_and_saved_tasks() {
+        fn test_pack_request_validation_and_serialization() {
             let online: CreatePackBackupRequest =
                 parse_query("id=1&pack_mode=online_snapshot&keyspaces=%5B%22ks1%22,%22ks2%22%5D")
                     .unwrap();
@@ -4224,10 +4059,62 @@ pub mod v1x {
             }
             parse_query::<CreatePackBackupRequest>("id=1&pack_mode=unknown&keyspace=ks1")
                 .expect_err("unknown pack mode");
-            let legacy: CreatePackBackupRequest =
+            let backup: CreatePackBackupRequest =
                 parse_query("id=1&backup_name=b.meta&keyspace=ks1").unwrap();
-            legacy.validate().unwrap();
-            assert_eq!(legacy.keyspace_names(), ["ks1"]);
+            backup.validate().unwrap();
+            assert_eq!(backup.keyspace_names(), ["ks1"]);
+        }
+
+        #[tokio::test]
+        async fn test_online_pack_client_uses_query_mode_and_body_keyspaces() {
+            use std::convert::Infallible;
+
+            use hyper::{
+                Server,
+                service::{make_service_fn, service_fn},
+            };
+
+            use crate::native_br::test_utils::NativeBrSvcClient;
+
+            let service = make_service_fn(|_| async {
+                Ok::<_, Infallible>(service_fn(|mut request: Request<Body>| async move {
+                    assert_eq!(request.method(), Method::PUT);
+                    assert_eq!(request.uri().path(), "/api/v1/x/task/pack_backup/42");
+                    let mut parsed: CreatePackBackupRequest = parse_query(&format!(
+                        "id=42&{}",
+                        request.uri().query().unwrap_or_default()
+                    ))
+                    .unwrap();
+                    parsed.keyspaces = read_pack_backup_body(request.body_mut()).await.unwrap();
+                    parsed.validate().unwrap();
+                    assert_eq!(parsed.pack_mode, PackMode::OnlineSnapshot);
+                    assert_eq!(parsed.keyspaces, ["ks1", "ks2"]);
+                    let task = Task {
+                        id: 42,
+                        request: TaskRequest::PackBackup(parsed),
+                        create_time: Utc::now(),
+                        state: TaskState::Pending,
+                        state_trans: Vec::new(),
+                    };
+                    Ok::<_, Infallible>(Response::new(Body::from(
+                        serde_json::to_vec(&task).unwrap(),
+                    )))
+                }))
+            });
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(Server::from_tcp(listener).unwrap().serve(service));
+            let mut client = NativeBrSvcClient::new(
+                1,
+                vec![address.to_string()],
+                Arc::new(security::SecurityManager::default()),
+            )
+            .unwrap();
+            client.set_timeout(Duration::from_secs(1), Duration::from_secs(1));
+            let result = client.online_pack_backup(42, &["ks1", "ks2"]).await;
+            server.abort();
+            assert_eq!(result.unwrap().id, 42);
         }
 
         #[test]
@@ -4457,12 +4344,14 @@ pub mod test_utils {
             keyspaces: &[&str],
         ) -> HttpResult<super::v1x::Task> {
             let body = serde_json::json!({
-                "pack_mode": "online_snapshot",
                 "keyspaces": keyspaces,
             });
             Ok(box_try!(
                 self.inner
-                    .put(format!("api/v1/x/task/pack_backup/{id}"), &body)
+                    .put(
+                        format!("api/v1/x/task/pack_backup/{id}?pack_mode=online_snapshot"),
+                        &body,
+                    )
                     .await
             ))
         }

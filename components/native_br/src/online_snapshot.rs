@@ -1347,7 +1347,7 @@ pub struct OnlinePackResult<T> {
 ///
 /// Captures Regions across all source keyspaces in streamed batches grouped by
 /// leader Store. Completed Regions survive partial failures; retries capture
-/// only uncovered ranges. Requires Store support for the V1 batch endpoint.
+/// only uncovered ranges.
 pub fn pack_backups_from_online_snapshot_with_cfg<T>(
     reporter: Arc<dyn ReportPackBackupStepTrait>,
     cfg: PackConfig,

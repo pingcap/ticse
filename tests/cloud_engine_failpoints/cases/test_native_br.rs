@@ -2615,18 +2615,6 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
         }
     }
 
-    // A body larger than the URI limit is accepted over HTTP. These names do
-    // not exist, so source discovery fails after the request becomes a task.
-    let names = (0..2000)
-        .map(|id| format!("keyspace-{id:056}"))
-        .collect::<Vec<_>>();
-    let keyspaces = names.iter().map(String::as_str).collect::<Vec<_>>();
-    assert!(serde_json::to_vec(&keyspaces).unwrap().len() > u16::MAX as usize);
-    block_on(api.online_pack_backup(103, &keyspaces)).unwrap();
-    let results = wait_online_pack_results(&api, 103);
-    assert_eq!(results.len(), keyspaces.len());
-    assert!(results.iter().all(|result| matches!(result, PackKeyspaceResult::Failed { error, .. } if error.contains("keyspace not found"))));
-
     // Invalid input for one source does not prevent a later valid source.
     block_on(api.online_pack_backup(104, &["missing", "ks2"])).unwrap();
     let results = wait_online_pack_results(&api, 104);

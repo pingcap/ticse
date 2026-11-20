@@ -949,23 +949,23 @@ backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
 records that cannot be parsed are omitted, and each backup's details reports
 their number as `skipped_keyspace_count`.
 
-`PUT /api/v1/x/task/pack_backup/<id>` accepts a JSON body containing
-`{"pack_mode":"online_snapshot","keyspaces":["ks1","ks2"]}` so thousand-keyspace
-requests do not depend on URI length limits. The body is limited to 1 MiB,
-including streamed requests; larger bodies return HTTP 413. Task IDs come from
-the URL. Body and query parameters can be combined; fields supplied in both are
-rejected. Empty bodies and `{}` retain the legacy query interface. Pack
-parameters are validated before task creation; execution borrows the validated
-keyspace names. The request creates one independently restorable manifest per
-live keyspace at a common PD timestamp. It rejects `backup_name` and storage
-overrides because newly flushed files belong to the live physical cluster. The
-result is an array of packed-backup views; legacy single-keyspace backup packing
-keeps its existing response. Keyspace preparation, initial GC-lease acquisition,
-topology scans, and retry scans use an internal request concurrency limit of 32.
-`online-snapshot-capture-concurrency` bounds concurrent Store captures,
-including Store preparation. Each active Store sends serial batches combining
-Regions from all sources. Retries retain completed snapshots and rediscover only
-uncovered ranges. Stores must support the V1 batch capture endpoint.
+`PUT /api/v1/x/task/pack_backup/<id>?pack_mode=online_snapshot` accepts a JSON
+body containing `{"keyspaces":["ks1","ks2"]}` so thousand-keyspace requests do
+not depend on URI length limits. Parameters are parsed from the query first.
+When neither `keyspace` nor `keyspaces` is supplied in the URI, the body is
+parsed only for `keyspaces`, ignoring other fields, without a body size limit.
+Task IDs come from the URL. Pack parameters are validated before task creation;
+execution borrows the validated keyspace names. The request creates one
+independently restorable manifest per live keyspace at a common PD timestamp. It
+rejects `backup_name` and storage overrides because newly flushed files belong
+to the live physical cluster. Online packing returns an array of packed-backup
+views; backup packing returns one packed-backup view. Keyspace and Store barrier
+preparation, initial GC-lease acquisition, topology scans, and retry scans use
+an internal request concurrency limit of 32.
+`online-snapshot-capture-concurrency` bounds concurrent Store capture tasks,
+including preparation during capture retries. Each active Store sends serial
+batches combining Regions from all sources. Retries retain completed snapshots
+and rediscover only uncovered ranges.
 `native-br.online-pack-memtable-memory-limit` bounds retained memtable
 allocations per request (default 1 GiB); captures exceeding it spill to local
 temporary files. Zero spills every capture. Receive/decode buffers and engine
