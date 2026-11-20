@@ -84,8 +84,10 @@ impl<Pk: PkType> DedicatedFile<Pk> {
     /// Each handle block covers a contiguous doc ID range. Consecutive hits
     /// in the same range share one accessor lookup. Increasing doc IDs allow
     /// one lookup per block. Revisiting a block requires another lookup.
-    /// If the visitor keeps a hit, retain its block in `blocks` so the
-    /// primary key can be read later using its position.
+    ///
+    /// If `visit` saves the supplied `HandlePosition` for later use, it must
+    /// return `true`. The accessor is appended to `blocks` if any callback
+    /// for that block returns `true`.
     /// Resolve retained positions only after this method returns `Ok(())`.
     ///
     /// # Errors
