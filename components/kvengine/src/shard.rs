@@ -5499,6 +5499,7 @@ mod tests {
                     tests::{build_table, new_schema},
                 },
                 file::File,
+                fts::FtsPreparedDocCache,
             },
             txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
         };
@@ -5534,7 +5535,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: table::fts::FtsCache::disabled(),
             fts_delta_cache: table::fts::FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: crate::table::fts::FtsPreparedDocCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Enabled(ia_mgr.clone(), Arc::new(vec![meta_dir.path().into()])),

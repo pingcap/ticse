@@ -15,7 +15,7 @@ use kvengine::{
     },
     table::{
         columnar::ColumnarMetaCache,
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         sstable::{BlockCache, BlockCacheType},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
@@ -2879,7 +2879,7 @@ impl<'a> DagTest<'a> {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: kvengine::table::fts::FtsPreparedDocCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled(cluster.get_kvengine(node_id).transition_limiter()),

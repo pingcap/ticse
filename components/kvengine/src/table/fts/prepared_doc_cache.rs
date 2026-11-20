@@ -24,19 +24,21 @@ use std::{
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;
-use clara_fts::{BruteScoredSearcher, ReusablePreparedDocument};
+use clara_fts::BruteScoredSearcher;
 use quick_cache::{
-    Equivalent, Weighter,
-    sync::{Cache, GuardResult},
+    DefaultHashBuilder, Equivalent, OptionsBuilder, Weighter,
+    sync::{Cache, DefaultLifecycle, GuardResult},
 };
 use tantivy::{
-    query::DocumentEvaluation,
+    query::{DocumentEvaluation, PreparedSingleDocument},
     schema::{Document, Field},
 };
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableSize},
     sys::SysQuota,
 };
+
+use crate::metrics::{FTS_PREPARED_DOC_CACHE_EVENTS, FTS_PREPARED_DOC_CACHE_LIVE_BYTES};
 
 /// Configuration of the process-local prepared FTS document cache.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -121,7 +123,7 @@ impl Budget {
                     .filter(|&next| next <= self.capacity)
             })
             .ok()?;
-        crate::metrics::FTS_PREPARED_DOC_CACHE_LIVE_BYTES.add(bytes as i64);
+        FTS_PREPARED_DOC_CACHE_LIVE_BYTES.add(bytes as i64);
         Some(Charge {
             budget: self.clone(),
             bytes,
@@ -137,12 +139,12 @@ struct Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.budget.live.fetch_sub(self.bytes, Ordering::AcqRel);
-        crate::metrics::FTS_PREPARED_DOC_CACHE_LIVE_BYTES.sub(self.bytes as i64);
+        FTS_PREPARED_DOC_CACHE_LIVE_BYTES.sub(self.bytes as i64);
     }
 }
 
 struct Entry {
-    document: ReusablePreparedDocument,
+    document: PreparedSingleDocument,
     // Keep the identity alive while a reader pins an evicted document.
     _key: Key,
     // Last so owned document/key allocations are released before the charge.
@@ -217,7 +219,7 @@ impl FtsPreparedDocCache {
             .min((SysQuota::cpu_cores_quota() as u64).clamp(1, 16))
             .max(1);
         let shards = 1usize << ideal_shards.ilog2();
-        let options = quick_cache::OptionsBuilder::new()
+        let options = OptionsBuilder::new()
             .shards(shards)
             .hot_allocation(HOT_ALLOCATION)
             .estimated_items_capacity((capacity / 4096).clamp(1, 1024) as usize)
@@ -228,8 +230,8 @@ impl FtsPreparedDocCache {
                 cache: Cache::with_options(
                     options,
                     EntryWeighter,
-                    quick_cache::DefaultHashBuilder::default(),
-                    quick_cache::sync::DefaultLifecycle::default(),
+                    DefaultHashBuilder::default(),
+                    DefaultLifecycle::default(),
                 ),
                 budget: Arc::new(Budget {
                     capacity,
@@ -289,7 +291,6 @@ impl FtsPreparedDocCache {
                 bytes: namespace.into_boxed_slice(),
                 hash: hasher.finish(),
             }),
-            fields,
             counts: [0; 5],
             bypass_counts: [0; 4],
         })
@@ -308,7 +309,6 @@ impl Drop for BuildPermit<'_> {
 pub(crate) struct FtsPreparedDocScope {
     inner: Arc<Inner>,
     namespace: Arc<Namespace>,
-    fields: Vec<Field>,
     // hits, misses, preparations, admissions, bypasses
     counts: [u64; 5],
     // oversized, build-busy, budget-full/pinned, admission-rejected
@@ -327,7 +327,7 @@ impl Drop for FtsPreparedDocScope {
         .copied()
         .zip(self.bypass_counts)
         {
-            crate::metrics::FTS_PREPARED_DOC_CACHE_EVENTS
+            FTS_PREPARED_DOC_CACHE_EVENTS
                 .with_label_values(&[reason])
                 .inc_by(value);
         }
@@ -342,19 +342,19 @@ impl Drop for FtsPreparedDocScope {
         ] {
             counter.fetch_add(value, Ordering::Relaxed);
         }
-        crate::metrics::FTS_PREPARED_DOC_CACHE_EVENTS
+        FTS_PREPARED_DOC_CACHE_EVENTS
             .with_label_values(&["hit"])
             .inc_by(self.counts[0]);
-        crate::metrics::FTS_PREPARED_DOC_CACHE_EVENTS
+        FTS_PREPARED_DOC_CACHE_EVENTS
             .with_label_values(&["miss"])
             .inc_by(self.counts[1]);
-        crate::metrics::FTS_PREPARED_DOC_CACHE_EVENTS
+        FTS_PREPARED_DOC_CACHE_EVENTS
             .with_label_values(&["prepare"])
             .inc_by(self.counts[2]);
-        crate::metrics::FTS_PREPARED_DOC_CACHE_EVENTS
+        FTS_PREPARED_DOC_CACHE_EVENTS
             .with_label_values(&["admit"])
             .inc_by(self.counts[3]);
-        crate::metrics::FTS_PREPARED_DOC_CACHE_EVENTS
+        FTS_PREPARED_DOC_CACHE_EVENTS
             .with_label_values(&["bypass"])
             .inc_by(self.counts[4]);
     }
@@ -379,7 +379,7 @@ impl FtsPreparedDocScope {
         }
         self.counts[1] += 1;
         let inner = &self.inner;
-        // Bound placeholder and conversion work. Busy readers do useful
+        // Bound cache construction work. Busy readers do useful
         // uncached work rather than waiting for another query's tokenizer.
         let permit = inner
             .builds
@@ -429,15 +429,14 @@ impl FtsPreparedDocScope {
             }
         };
         self.counts[2] += 1;
-        let native = searcher.prepare_document(&build_document()?)?;
-        let limit = inner.max_entry_size.saturating_sub(overhead);
-        let reusable = ReusablePreparedDocument::new(&native, &self.fields, limit)?;
-        let Some(document) = reusable else {
+        let document = searcher.prepare_document(&build_document()?)?;
+        let bytes = overhead + document.heap_memory_usage();
+        if bytes > inner.max_entry_size {
             self.counts[4] += 1;
             self.bypass_counts[0] += 1;
-            return searcher.evaluate_prepared_document(&native);
-        };
-        let bytes = (overhead + document.memory_usage()) as u64;
+            return searcher.evaluate_prepared_document(&document);
+        }
+        let bytes = bytes as u64;
         let mut charge = inner.budget.reserve(bytes);
         if charge.is_none() {
             // Headroom normally permits weighted-cache eviction. Under pinned
@@ -474,10 +473,11 @@ impl FtsPreparedDocScope {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::{sync::atomic::AtomicUsize, thread};
 
+    use anyhow::bail;
     use clara_fts::{
-        Query,
+        Bm25Stats, IndexReader, Query, index_for_test,
         test_util::{PlainFtsQueryInfo, make_scored_query},
     };
     use tantivy::schema::TantivyDocument;
@@ -596,6 +596,41 @@ mod tests {
     }
 
     #[test]
+    fn cached_documents_use_current_corpus_statistics() -> Result<()> {
+        let cache = cache(64 << 10, 8 << 10);
+        let first = query("machine");
+        let cold = {
+            let mut reader = cache.scope(vec![], fields(&first)).unwrap();
+            reader.evaluate(b"pk", 1, &mut BruteScoredSearcher::new(&first)?, || {
+                Ok(document(&first, "machine learning machine"))
+            })?
+        };
+
+        // Indexed search publishes statistics after the fallback reader is constructed.
+        let query = query("machine");
+        let mut searcher = BruteScoredSearcher::new(&query)?;
+        let index = index_for_test(&["machine learning machine", "unrelated"])?.finalize()?;
+        let index_reader = IndexReader::from_tantivy_index(index)?;
+        let mut stats = Bm25Stats::empty(&query);
+        index_reader.accumulate_bm25_stats(&query, &mut stats)?;
+        assert!(query.prepare_bm25_once(stats)?);
+        let mut results = Vec::new();
+        index_reader.search(&query, &mut results)?;
+
+        let warm = {
+            let mut reader = cache.scope(vec![], fields(&query)).unwrap();
+            reader.evaluate::<TantivyDocument>(b"pk", 1, &mut searcher, || {
+                panic!("cached document must not be prepared again")
+            })?
+        };
+        assert_eq!(warm, DocumentEvaluation::Match(results[0].score));
+        assert_ne!(warm, cold);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().preparations, 1);
+        Ok(())
+    }
+
+    #[test]
     fn versions_namespaces_and_field_coverage_are_isolated() -> Result<()> {
         let cache = cache(64 << 10, 8 << 10);
         let query = query("alpha");
@@ -687,7 +722,7 @@ mod tests {
         let mut searcher = BruteScoredSearcher::new(&query)?;
         reader
             .evaluate::<TantivyDocument>(b"pk", 1, &mut searcher, || {
-                anyhow::bail!("injected document failure")
+                bail!("injected document failure")
             })
             .unwrap_err();
         assert_eq!(
@@ -708,7 +743,7 @@ mod tests {
                 Ok(document(&first, "alpha beta"))
             })?;
         }
-        std::thread::scope(|threads| {
+        thread::scope(|threads| {
             for _ in 0..8 {
                 let cache = cache.clone();
                 threads.spawn(move || {

@@ -48,9 +48,6 @@ pub use index_reader::*;
 mod tokenizer;
 pub use tokenizer::*;
 
-mod prepared_document;
-pub use prepared_document::ReusablePreparedDocument;
-
 mod brute_searcher;
 pub use brute_searcher::*;
 

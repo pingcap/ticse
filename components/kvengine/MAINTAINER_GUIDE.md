@@ -1462,9 +1462,10 @@ Invariants:
   schema/restore generation, full physical analyzer/decode layout, required
   fields, and exact handle/row version; snapshot write sequence and query text
   are deliberately excluded. Query evaluators and BM25 state remain reader-local.
-  Entries retain their live-byte charge through the last reader after eviction;
-  pressure bypasses retention without preparing the document twice. Whole-table
-  fallback does not populate this cache. See
+  Entries own native Tantivy prepared documents and charge Tantivy's heap-usage
+  estimate without copying terms or positions. Charges survive eviction until the
+  last reader releases the entry; pressure bypasses retention without preparing
+  twice. Whole-table fallback does not populate this cache. See
   [prepared cache](src/table/fts/prepared_doc_cache.rs).
 - When indexed shard statistics have been prepared, fallback rows use those
   aggregate BM25 statistics and remain score-compatible with indexed hits.

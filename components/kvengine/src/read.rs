@@ -17,6 +17,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use clara_fts::Query;
 use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY, ToEncryptionState};
 use futures::{StreamExt, TryStreamExt, stream};
 use kvenginepb as pb;
@@ -68,7 +69,7 @@ use crate::{
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
-            FtsPreparedDocCache, FtsPreparedDocScope, validate_schema,
+            FtsPreparedDocCache, FtsPreparedDocScope, TrackedIndexLayout, validate_schema,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
@@ -667,7 +668,7 @@ impl SnapAccessCore {
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             storage_class_spec,
             fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: crate::table::fts::FtsPreparedDocCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
         }
@@ -2673,7 +2674,7 @@ impl SnapAccessCore {
         &self,
         table_id: i64,
         index_id: i64,
-        tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
+        tracked_index_layout: &TrackedIndexLayout,
     ) -> Result<Option<Schema>> {
         let Some(schema_file) = self.data.schema_file.as_ref() else {
             return Ok(None);
@@ -2738,7 +2739,7 @@ impl SnapAccessCore {
     /// function.
     fn new_fts_reader_fallback(
         &self,
-        query: &clara_fts::Query,
+        query: &Query,
         output_schema: Schema,
         read_ts: u64,
     ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
@@ -2790,8 +2791,8 @@ impl SnapAccessCore {
 
     fn new_fts_prepared_doc_scope(
         &self,
-        query: &clara_fts::Query,
-        layout: &crate::table::fts::TrackedIndexLayout,
+        query: &Query,
+        layout: &TrackedIndexLayout,
         schema: &Schema,
     ) -> Result<Option<FtsPreparedDocScope>> {
         if !self.fts_prepared_doc_cache.is_enabled() {
@@ -2857,8 +2858,8 @@ impl SnapAccessCore {
         &self,
         runtime: &Handle,
         table_id: i64,
-        query: clara_fts::Query,
-        tracked_index_layout: crate::table::fts::TrackedIndexLayout,
+        query: Query,
+        tracked_index_layout: TrackedIndexLayout,
         output_schema: Schema,
         read_ts: u64,
         // Optional handle bounds for pruning FTS index search.
@@ -2956,7 +2957,7 @@ impl SnapAccessCore {
     /// this shard snapshot's physical index layout for `table_id`.
     ///
     /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
-    /// the resulting [`clara_fts::Query`] and its lazily prepared BM25 state
+    /// the resulting [`Query`] and its lazily prepared BM25 state
     /// are scoped to this reader construction.
     pub fn new_fts_reader(
         &self,
@@ -2988,7 +2989,7 @@ impl SnapAccessCore {
                     .into(),
                 )
             })?;
-        let query = clara_fts::Query::new_with_index_layout(
+        let query = Query::new_with_index_layout(
             query_info.clone(),
             &tracked_index_layout.index_fields,
             &tracked_index_layout.index_layout,
@@ -3872,7 +3873,7 @@ impl CloudColumnarReaders {
         };
 
         if let Some(info) = fts_query_info.as_ref() {
-            clara_fts::Query::validate_info(info).map_err(|e| {
+            Query::validate_info(info).map_err(|e| {
                 crate::Error::Other(format!("fts query: validation failed: {e}").into())
             })?;
         }
@@ -5808,7 +5809,7 @@ mod tests {
             blobtable::{BlobRef, blobtable::BlobTable, builder::BlobTableBuilder},
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
-            fts::{FtsCache, FtsDeltaCache},
+            fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
             memtable::{CfTable, MemTableImplementation},
             schema_file::{Schema, SchemaBuf},
             sstable::{
@@ -6324,7 +6325,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: crate::table::fts::FtsPreparedDocCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
@@ -6416,7 +6417,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: crate::table::fts::FtsPreparedDocCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
@@ -7127,7 +7128,7 @@ mod tests {
                 columnar_file_cache: None,
                 fts_cache: FtsCache::disabled(),
                 fts_delta_cache: FtsDeltaCache::disabled(),
-                fts_prepared_doc_cache: crate::table::fts::FtsPreparedDocCache::disabled(),
+                fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::disabled(&Default::default()),
@@ -7469,7 +7470,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: crate::table::fts::FtsPreparedDocCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager: TxnChunkManager::new(
                 vec![],
@@ -7567,7 +7568,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: crate::table::fts::FtsPreparedDocCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),

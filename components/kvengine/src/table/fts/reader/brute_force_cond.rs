@@ -24,6 +24,7 @@ use tipb::ColumnInfo;
 use crate::table::{
     Error, Result,
     columnar::{Block, ColumnarFilterReader},
+    fts::FtsPreparedDocScope,
     schema_file::{Schema, SchemaBuf},
 };
 
@@ -53,7 +54,7 @@ pub struct FtsBruteForceCondReader<R> {
     top_k: Option<u32>,
     document_builder: super::BruteDocumentBuilder,
     brute_searcher: BruteScoredSearcher,
-    prepared_doc_cache: Option<crate::table::fts::FtsPreparedDocScope>,
+    prepared_doc_cache: Option<FtsPreparedDocScope>,
     /// Fallback matches retained for block-local TopK selection and
     /// score-column updates.
     score_results: Vec<clara_fts::ScoredResult>,
@@ -193,10 +194,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         })
     }
 
-    pub(crate) fn with_prepared_doc_cache(
-        mut self,
-        cache: Option<crate::table::fts::FtsPreparedDocScope>,
-    ) -> Self {
+    pub(crate) fn with_prepared_doc_cache(mut self, cache: Option<FtsPreparedDocScope>) -> Self {
         self.prepared_doc_cache = cache;
         self
     }

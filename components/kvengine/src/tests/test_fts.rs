@@ -29,7 +29,10 @@ use kvenginepb::fts::{
 };
 use rstest::rstest;
 use tidb_query_datatype::{FieldTypeTp, codec::table::encode_row_key};
-use tikv_util::{config::ReadableSize, time::Instant};
+use tikv_util::{
+    config::{AbsoluteOrPercentSize, ReadableSize},
+    time::Instant,
+};
 use tipb::{Executor, KeyRange, TableScan};
 use txn_types::{ClusterGcStates, GcState};
 
@@ -44,12 +47,12 @@ use crate::{
     shard::{MajorCompactionType, ShardDataBuilder},
     table::{
         SnapVersion,
-        columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache, filter::TableScanCtx},
+        columnar::{Block, ColumnarFile, ColumnarLevels, ColumnarMetaCache, filter::TableScanCtx},
         file::{File, InMemFile},
         fts::{
             ColumnarToFtsL0Opts, EDedicatedFile, FtsCache, FtsDeltaCache, FtsDeltaKind, FtsLevels,
-            IntPk, OrderedPkIterator, PackedFile, PkReader, PkType, columnar_to_fts_l0, lp_key,
-            new_tracked_index_meta,
+            FtsPreparedDocCache, FtsPreparedDocCacheConfig, IntPk, OrderedPkIterator, PackedFile,
+            PkReader, PkType, columnar_to_fts_l0, lp_key, new_tracked_index_meta,
             test_util::{
                 SchemaBuilder, TestColumnarFileBuilder, TestDedicatedFileBuilder,
                 TestPackedFileBuilder, new_block, new_columnar, new_ded, new_packed,
@@ -3793,13 +3796,13 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
         FtsDeltaCache::disabled()
     };
     let prepared_cache = if prepared_cache_enabled {
-        crate::table::fts::FtsPreparedDocCache::new(crate::table::fts::FtsPreparedDocCacheConfig {
-            cache_cap: tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
+        FtsPreparedDocCache::new(FtsPreparedDocCacheConfig {
+            cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
             ..Default::default()
         })
         .unwrap()
     } else {
-        crate::table::fts::FtsPreparedDocCache::disabled()
+        FtsPreparedDocCache::disabled()
     };
     let snap =
         SnapAccess::new_with_fts_caches(&shard, fts_delta_cache.clone(), prepared_cache.clone());
@@ -3863,7 +3866,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
         .fts_score_column(false)
         .schema();
     crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
-    let read_scored = |snapshot: &SnapAccess, read_ts: u64| -> crate::table::columnar::Block {
+    let read_scored = |snapshot: &SnapAccess, read_ts: u64| -> Block {
         let mut reader = snapshot
             .new_fts_reader(
                 &runtime,
@@ -4312,13 +4315,13 @@ fn test_fts_reader_multi_column_match_expr_conditional_fallback(
         .fts_score_column(false)
         .schema();
     let prepared_cache = if prepared_cache_enabled {
-        crate::table::fts::FtsPreparedDocCache::new(crate::table::fts::FtsPreparedDocCacheConfig {
-            cache_cap: tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
+        FtsPreparedDocCache::new(FtsPreparedDocCacheConfig {
+            cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
             ..Default::default()
         })
         .unwrap()
     } else {
-        crate::table::fts::FtsPreparedDocCache::disabled()
+        FtsPreparedDocCache::disabled()
     };
     let snap =
         SnapAccess::new_with_fts_caches(&shard, FtsDeltaCache::disabled(), prepared_cache.clone());
