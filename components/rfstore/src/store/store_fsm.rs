@@ -45,6 +45,7 @@ use pd_client::{
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::{
+    RegionInfoAccessor,
     coprocessor::{
         BoxAdminObserver, CoprocessorHost, RegionChangeEvent, RegionChangeReason,
         split_observer::SplitObserver,
@@ -166,6 +167,7 @@ impl RaftBatchSystem {
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
         keyspace_config: Arc<KeyspaceConfigProvider>,
+        region_info: RegionInfoAccessor,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -261,19 +263,21 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let backup_policy = BackupPolicy::new(keyspace_config);
         let raft_log_export_runner = exporting::worker::Runner::new(
             engines.raft.clone(),
             engines.kv.get_dfs(),
             pd_client.clone(),
-            pd_client.get_cluster_id()?,
             meta.get_id(),
-            self.conf.value().raft_log_export_compression_type,
+            &cfg.value(),
             self.router.clone(),
-        );
+            backup_policy.clone(),
+            region_info,
+        )?;
         // The scheduler counts the running flush and one waiting flush.
         let mut raft_log_export_worker =
             LazyWorker::new_with_pending_capacity("raft-log-export", 2);
-        raft_log_export_worker.start(raft_log_export_runner);
+        raft_log_export_worker.start_with_timer(raft_log_export_runner);
         let raft_log_export_scheduler =
             exporting::worker::Scheduler::new(raft_log_export_worker.scheduler());
 
@@ -318,7 +322,7 @@ impl RaftBatchSystem {
             split_check_scheduler,
             read_scheduler,
             raft_log_export_scheduler,
-            backup_policy: BackupPolicy::new(keyspace_config),
+            backup_policy,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,

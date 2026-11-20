@@ -14,8 +14,9 @@ use kvengine::{
     ShardMeta, ShardRange,
     dfs::{Dfs, FileType},
 };
-use kvproto::{metapb::Region, raft_serverpb::PeerState};
+use kvproto::{metapb::Region, raft_cmdpb::RaftCmdResponse, raft_serverpb::PeerState};
 use raft_proto::eraftpb::Entry;
+use raftstore::RegionInfoAccessor;
 use tikv_util::worker::Worker;
 
 use crate::{
@@ -34,8 +35,33 @@ use crate::{
     },
 };
 
-pub type References = BTreeSet<(u32, u64, u64)>;
-pub type Updates = BTreeSet<(u64, u64, u64, References)>;
+/// A file dependency recorded in a publication.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FileReference {
+    pub file_type: u32,
+    pub file_id: u64,
+    pub index: u64,
+}
+
+impl FileReference {
+    /// Builds an expected reference from a DFS file type.
+    pub fn new(file_type: FileType, file_id: u64, index: u64) -> Self {
+        Self {
+            file_type: file_type as u32,
+            file_id,
+            index,
+        }
+    }
+}
+
+/// The coverage and file dependencies proposed for a Region.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExportUpdate {
+    pub region_id: u64,
+    pub peer_id: u64,
+    pub exported_index: u64,
+    pub references: BTreeSet<FileReference>,
+}
 
 /// Owns publication resources and stops the source WAL before removing its
 /// directory.
@@ -45,18 +71,38 @@ pub struct Exporter {
     pub scheduler: Scheduler,
     pub worker: Worker,
     pub peers: RaftRouterReceiver,
+    pub region_info: RegionInfoAccessor,
     pub _dir: tempfile::TempDir,
 }
 
 impl Exporter {
-    /// Submits one flush to the exporter and waits for its reply.
-    pub fn flush(&self, regions: Vec<(RegionIdVer, u64)>) {
-        let (completion, completed) = oneshot::channel();
+    /// Submits a flush and acknowledges the expected progress proposals.
+    pub fn flush(
+        &self,
+        regions: Vec<(RegionIdVer, u64)>,
+        expected_updates: usize,
+    ) -> Vec<(u64, u64, rfenginepb::RaftLogBackupRegionState)> {
+        let (completion, mut completed) = oneshot::channel();
         self.scheduler.submit(Task {
             regions,
             force_generate_initial_snapshot: false,
             completion,
         });
+        let mut updates = Vec::new();
+        for _ in 0..expected_updates {
+            let (region_id, message) = self.peers.recv_timeout(Duration::from_secs(3)).unwrap();
+            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupRegionState {
+                peer_id,
+                update,
+                callback,
+            }) = *message
+            else {
+                panic!("expected export update")
+            };
+            assert!(completed.try_recv().unwrap().is_none());
+            callback.invoke_with_response(RaftCmdResponse::default());
+            updates.push((region_id, peer_id, update));
+        }
         let results = self.dfs.get_runtime().block_on(async {
             tokio::time::timeout(Duration::from_secs(3), completed)
                 .await
@@ -71,28 +117,32 @@ impl Exporter {
                 result
             );
         }
+        updates
     }
 
-    /// Collects progress proposals after the export worker replies to a flush.
-    pub fn publish(&self, regions: Vec<(RegionIdVer, u64)>) -> Updates {
-        self.flush(regions);
-        let mut updates = BTreeSet::new();
-        while let Ok((region_id, message)) = self.peers.try_recv() {
-            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupRegionState {
+    /// Returns the coverage and dependencies proposed by the flush.
+    pub fn publish(
+        &self,
+        regions: Vec<(RegionIdVer, u64)>,
+        expected_updates: usize,
+    ) -> BTreeSet<ExportUpdate> {
+        self.flush(regions, expected_updates)
+            .into_iter()
+            .map(|(region_id, peer_id, update)| ExportUpdate {
+                region_id,
                 peer_id,
-                update,
-            }) = *message
-            else {
-                panic!("expected export update")
-            };
-            let refs = update
-                .dependency_objects
-                .into_iter()
-                .map(|dep| (dep.file_type, dep.file_id, dep.index))
-                .collect();
-            updates.insert((region_id, peer_id, update.exported_index, refs));
-        }
-        updates
+                exported_index: update.exported_index,
+                references: update
+                    .dependency_objects
+                    .into_iter()
+                    .map(|dep| FileReference {
+                        file_type: dep.file_type,
+                        file_id: dep.file_id,
+                        index: dep.index,
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 }
 
@@ -189,13 +239,7 @@ impl Exporter {
 impl Drop for Exporter {
     fn drop(&mut self) {
         self.worker.stop();
+        self.region_info.stop();
         self.raft.stop_worker(true);
     }
-}
-
-/// Opens a test WAL with compaction disabled so cases control retained history.
-pub fn open_raft(path: &std::path::Path) -> rfengine::RfEngine {
-    let mut config = rfengine::RfEngineConfig::default();
-    config.disable_compaction = true;
-    rfengine::RfEngine::open(path, &config, None, None).unwrap()
 }

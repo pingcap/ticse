@@ -560,15 +560,18 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   keyspace config. Export requires a complete single-keyspace shard range and
   a positive interval from a synced provider. Backup requests reconsider
   eligibility without policy-driven peer wakeups.
+- The export worker estimates the store-wide backlog of eligible local
+  leaders every five seconds. RegionInfoAccessor supplies the approximate
+  leader list, and rfengine's in-memory log sample also estimates offloaded
+  entries without reading log files.
 - Policy changes preserve published progress. A newer initial snapshot can
   bridge a gap left by log GC. A Region version change requires a new baseline.
   The provider retains its last synced config until it receives a fresh full
   list from PD.
-- Export reads the committed, preprocessed prefix from rfengine. A metadata
-  rewrite can fold diffs into the base and clear their keys, so `ShardMeta`
-  loads its base and diffs together. Export reads the versioned Raft state
-  before checking the shard version because a split also updates the old
-  version's Raft state.
+- Export prepares each Region from one rfengine peer read view. A split can
+  update both the old version's Raft state and the shard version in one batch,
+  and a metadata rewrite can fold the diffs into the base and clear their keys.
+  The subsequent log read can still encounter concurrent log GC.
 - Checksum zero-allocation permits allocations whose total size is fixed at
   compile time. If checksum processing requires input-dependent allocations
   before production, replace application checksums with objstorage file-level
@@ -600,13 +603,12 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
 - Data files precede segment metadata, including snapshot-only publications.
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
-  the snapshot's Raft index. Requests complete from uploaded archive states
-  independently of background Peer installation. A dedicated worker runs each
-  publication through upload before taking another flush.
+  the snapshot's Raft index. The worker waits for the progress commands to
+  apply before accepting the next flush or estimating the backlog again.
 - Every proposed export state is complete and independently recoverable from
-  already published objects. Only leaders start publication or propose its
-  result; a result received after leadership loss is abandoned. A committed
-  command is processed on all replicas independently of local backup policy.
+  already published objects. The Peer validates leadership when proposing the
+  progress command. A committed command is processed on all replicas
+  independently of local backup policy.
 - Committed-entry preprocessing installs progress in `ShardMeta`, persisted
   through ordinary metadata snapshots and diffs. Progress joins within one
   `epoch.version` because overlapping publications may have been built from
@@ -620,10 +622,8 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   preparation and submits the successful Regions in one Store flush to avoid
   fragmenting the request across Peers. `FlushRaftLogBackup` admits leaders at
   the requested Region versions before sending them to the export worker.
-- Archive states become usable after their data and segment metadata objects
-  have been uploaded. Replicating that progress continues in the background to
-  support future exports and the log GC fence. Offline replay treats
-  export-state commands as no-ops, preserving their indexes and terms.
+- Offline replay treats export-state commands as no-ops, preserving their
+  indexes and terms.
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.

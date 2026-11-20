@@ -1308,7 +1308,8 @@ pub fn load_engine_meta_from_wb(
     ))
 }
 
-fn decode_engine_meta(
+/// Reconstructs shard metadata from its base and persisted diffs.
+pub(crate) fn decode_engine_meta(
     store_id: u64,
     base: &[u8],
     diffs: Option<&[u8]>,

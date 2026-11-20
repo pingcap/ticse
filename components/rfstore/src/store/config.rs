@@ -780,6 +780,10 @@ pub struct Config {
     #[online_config(skip)]
     pub raft_log_export_compression_type: rfengine::CompressionType,
 
+    /// Estimated unexported Raft log bytes above which the store publishes.
+    #[online_config(skip)]
+    pub raft_log_export_pending_size_limit: ReadableSize,
+
     // Deprecated! This configuration no longer has any effect.
     // It is retained so old configuration files continue to be accepted.
     #[doc(hidden)]
@@ -962,6 +966,11 @@ impl Default for Config {
             enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
             raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
+            raft_log_export_pending_size_limit: ReadableSize(
+                ReadableSize::gb(1)
+                    .0
+                    .min(SysQuota::sysinfo_memory_limit_in_bytes() / 16),
+            ),
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -1593,6 +1602,10 @@ mod tests {
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
         assert_eq!(
+            cfg.raft_log_export_pending_size_limit,
+            default_cfg.raft_log_export_pending_size_limit
+        );
+        assert_eq!(
             cfg.raft_log_export_compression_type,
             rfengine::CompressionType::Lz4Compression
         );
@@ -1708,6 +1721,7 @@ mod tests {
         ### extra config
         raft-log-gc-no-kv-count = 55
         raft-log-export-compression-type = "none"
+        raft-log-export-pending-size-limit = "128MB"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1742,6 +1756,10 @@ mod tests {
             ReadableDuration::secs(7)
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(
+            cfg.raft_log_export_pending_size_limit,
+            ReadableSize::mb(128)
+        );
         assert_eq!(
             cfg.raft_log_export_compression_type,
             rfengine::CompressionType::NoCompression

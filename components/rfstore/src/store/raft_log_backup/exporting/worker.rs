@@ -1,36 +1,50 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
+use api_version::ApiV2;
 use bytes::Bytes;
-use futures::channel::oneshot;
+use futures::{channel::oneshot, future::join_all};
 use kvengine::dfs::{Dfs, FileType};
-use kvproto::{metapb::Region, raft_serverpb::PeerState};
+use kvproto::{
+    metapb::Region,
+    raft_serverpb::{PeerState, RegionLocalState},
+};
 use pd_client::PdClient;
 use protobuf::RepeatedField;
 use raft_proto::eraftpb::Entry;
+use raftstore::RegionInfoAccessor;
+use rfengine::{
+    KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY, KV_ENGINE_META_SNAP_DIFF_KEY,
+    RAFT_TRUNCATED_STATE_KEY, raft_state_key, region_state_key,
+};
 use rfenginepb::{
     FileDependency, InitialSnapshot, RaftLogSegmentMeta, RaftLogSegmentRef, SnapshotPosition,
 };
 use tikv_util::{
-    box_err, error,
-    worker::{Runnable, Scheduler as WorkerScheduler},
+    box_err,
+    codec::bytes::encode_bytes_maybe_empty,
+    error, info,
+    store::find_peer,
+    worker::{Runnable, RunnableWithTimer, Scheduler as WorkerScheduler},
 };
 
 use super::{
     super::format::{SegmentMeta, SegmentWriter},
-    FileDependencyKey, FlushResults, RaftLogBackupRegionState, new_initial_snapshot,
+    FileDependencyKey, FlushResults, RaftLogBackupRegionState, is_export_enabled,
+    new_initial_snapshot,
 };
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
-        CasualMessage, RegionIdVer,
+        Callback, CasualMessage, Config, RaftState, RaftTruncatedState, RegionIdVer,
         metrics::{
             NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER,
             NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES,
         },
         peer::get_preprocess_cmd,
-        peer_storage::{load_engine_meta, load_peer_raft_state},
+        peer_storage::{decode_engine_meta, load_engine_meta, load_peer_raft_state},
+        raft_log_backup::policy::BackupPolicy,
         rlog,
     },
 };
@@ -226,22 +240,35 @@ impl Publication {
         self.updates.push(update);
     }
 
-    /// Replicates uploaded coverage in the background and returns archive
-    /// states.
-    fn propose_updates(mut self, router: &RaftRouter) -> FlushResults {
-        for update in self.updates {
+    /// Returns each new archive state once its progress command is applied.
+    async fn apply_updates(mut self, router: &RaftRouter) -> FlushResults {
+        let applied = self.updates.into_iter().map(|update| {
+            let (callback, applied) = oneshot::channel();
             router.send_casual_msg(
                 update.region.id,
                 CasualMessage::ProposeRaftLogBackupRegionState {
                     peer_id: update.peer_id,
                     update: update.state.clone().into(),
+                    callback: Callback::write(Box::new(move |response| {
+                        let _ = callback.send(response.response);
+                    })),
                 },
             );
-            self.results.insert(
-                update.region.id,
-                Ok(update.state.into_region_meta(update.region)),
-            );
-        }
+            async move {
+                let region_id = update.region.id;
+                // A lost quorum can leave a proposal pending indefinitely.
+                let result = match tokio::time::timeout(Duration::from_secs(30), applied).await {
+                    Ok(Ok(response)) if response.get_header().has_error() => {
+                        Err(format!("{:?}", response.get_header().get_error()))
+                    }
+                    Ok(Ok(_)) => Ok(update.state.into_region_meta(update.region)),
+                    Ok(Err(_)) => Err("raft log publication proposal was dropped".to_owned()),
+                    Err(_) => Err("timed out waiting for raft log publication to apply".to_owned()),
+                };
+                (region_id, result)
+            }
+        });
+        self.results.extend(join_all(applied).await);
         self.results
     }
 }
@@ -253,6 +280,9 @@ pub(crate) struct Runner {
     cluster_id: u64,
     store_id: u64,
     compression_type: rfengine::CompressionType,
+    pending_size_limit: u64,
+    backup_policy: BackupPolicy,
+    region_info: RegionInfoAccessor,
     router: RaftRouter,
 }
 
@@ -261,20 +291,24 @@ impl Runner {
         raft: rfengine::RfEngine,
         dfs: Arc<dyn Dfs>,
         pd: Arc<dyn PdClient>,
-        cluster_id: u64,
         store_id: u64,
-        compression_type: rfengine::CompressionType,
+        config: &Config,
         router: RaftRouter,
-    ) -> Self {
-        Self {
+        backup_policy: BackupPolicy,
+        region_info: RegionInfoAccessor,
+    ) -> Result<Self> {
+        Ok(Self {
             raft,
             dfs,
+            cluster_id: pd.get_cluster_id()?,
             pd,
-            cluster_id,
             store_id,
-            compression_type,
+            compression_type: config.raft_log_export_compression_type,
+            pending_size_limit: config.raft_log_export_pending_size_limit.0,
+            backup_policy,
+            region_info,
             router,
-        }
+        })
     }
 }
 
@@ -297,7 +331,83 @@ impl Runnable for Runner {
     }
 }
 
+impl RunnableWithTimer for Runner {
+    fn get_interval(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn on_timeout(&mut self) {
+        let mut regions = Vec::new();
+        let mut pending_size = 0_u64;
+        for keyspace_id in self.backup_policy.intervals().into_keys() {
+            let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+            let start = encode_bytes_maybe_empty(&start);
+            let end = encode_bytes_maybe_empty(&end);
+            let infos = self
+                .region_info
+                .get_regions_in_range_opt(&start, &end, true, false, 0);
+            // The accessor's asynchronous role updates are sufficient for the
+            // estimate. Count only local leaders so followers don't inflate it.
+            for info in infos.into_iter().filter(|info| info.is_leader()) {
+                let Some(peer) = find_peer(&info.region, self.store_id) else {
+                    continue;
+                };
+                let region = RegionIdVer::from_region(&info.region);
+                let size = self.pending_export_size(region, peer.id, keyspace_id);
+                if size == 0 {
+                    continue;
+                }
+                pending_size = pending_size.saturating_add(size);
+                regions.push((region, peer.id));
+            }
+        }
+        if pending_size > self.pending_size_limit {
+            info!(
+                "publishing raft logs above the pending size limit";
+                "regions" => regions.len(),
+                "estimated_bytes" => pending_size,
+                "limit_bytes" => self.pending_size_limit,
+            );
+            let _ = self
+                .dfs
+                .get_runtime()
+                .block_on(self.publish(&regions, false));
+        }
+    }
+}
+
 impl Runner {
+    fn pending_export_size(&self, region: RegionIdVer, peer_id: u64, keyspace_id: u32) -> u64 {
+        let stats = self.raft.get_peer_stats(peer_id);
+        if stats.num_logs == 0 {
+            return 0;
+        }
+        let Some(raft_state) = load_peer_raft_state(&self.raft, peer_id, region.ver()) else {
+            return 0;
+        };
+        let Some(meta) = load_engine_meta(&self.raft, self.store_id, peer_id) else {
+            return 0;
+        };
+        if meta.ver != region.ver()
+            || meta.range.keyspace_id != keyspace_id
+            || !is_export_enabled(&meta.range, &self.backup_policy)
+        {
+            return 0;
+        }
+        // With no published baseline, the first snapshot covers data_sequence.
+        let exported_index = meta
+            .raft_log_backup_region_state
+            .as_ref()
+            .filter(|state| state.epoch_version == meta.ver)
+            .map_or(meta.data_sequence, |state| state.exported_index);
+        let pending = raft_state
+            .last_preprocessed_index
+            .saturating_sub(exported_index.max(stats.truncated_idx));
+        // Use the same in-memory sample as log GC to estimate offloaded entries.
+        let entry_size = stats.size.div_ceil(stats.num_logs) as u64;
+        pending.saturating_mul(entry_size)
+    }
+
     async fn build_publication(
         &self,
         regions: &[(RegionIdVer, u64)],
@@ -374,20 +484,47 @@ impl Runner {
             peer_id,
             message: "export metadata is unavailable for the requested Region version".to_owned(),
         };
-        // A split writes the split index into the old version's RaftState.
-        // Check the ShardMeta version after reading that state to reject this case.
-        let preprocessed_index = load_peer_raft_state(&self.raft, peer_id, requested.ver())
-            .ok_or_else(not_ready)?
-            .get_last_preprocessed_index();
-        let mut meta = load_engine_meta(&self.raft, self.store_id, peer_id)
-            .filter(|meta| RegionIdVer::new(meta.id, meta.ver) == requested)
-            .ok_or_else(not_ready)?;
-        let region = self
-            .raft
-            .load_region_state(peer_id, requested.ver())
-            .filter(|state| state.get_state() != PeerState::Tombstone)
-            .ok_or_else(not_ready)?
-            .take_region();
+        let raft_key = raft_state_key(requested.ver());
+        let region_key = region_state_key(requested.ver());
+        let (mut raft_bytes, mut region_bytes, mut truncated_bytes) = (None, None, None);
+        let (mut base, mut diffs, mut snap_diff) = (None, None, None);
+        self.raft.iterate_peer_states(peer_id, false, |key, value| {
+            if value.is_empty() {
+                return true;
+            }
+            let slot = match key.as_ref() {
+                KV_ENGINE_META_KEY => &mut base,
+                KV_ENGINE_META_DIFF_KEY => &mut diffs,
+                KV_ENGINE_META_SNAP_DIFF_KEY => &mut snap_diff,
+                RAFT_TRUNCATED_STATE_KEY => &mut truncated_bytes,
+                key if key == raft_key.as_ref() => &mut raft_bytes,
+                key if key == region_key.as_ref() => &mut region_bytes,
+                _ => return true,
+            };
+            *slot = Some(value.clone());
+            true
+        });
+        let mut meta = decode_engine_meta(
+            self.store_id,
+            &base.ok_or_else(not_ready)?,
+            diffs.as_deref(),
+            snap_diff.as_deref(),
+        );
+        let mut region_state: RegionLocalState =
+            protobuf::parse_from_bytes(&region_bytes.ok_or_else(not_ready)?)?;
+        if RegionIdVer::new(meta.id, meta.ver) != requested
+            || region_state.get_state() == PeerState::Tombstone
+        {
+            return Err(not_ready());
+        }
+        let region = region_state.take_region();
+        let mut raft_state = RaftState::default();
+        raft_state.unmarshal(&raft_bytes.ok_or_else(not_ready)?);
+        let preprocessed_index = raft_state.last_preprocessed_index;
+        let mut truncated_state = RaftTruncatedState::default();
+        if let Some(bytes) = truncated_bytes {
+            truncated_state.unmarshal(&bytes);
+        }
         let (previous, snapshot_reason) = match meta.raft_log_backup_region_state.take() {
             None => (None, Some("initial")),
             Some(state) if state.epoch_version != meta.ver => (None, Some("state_reset")),
@@ -395,11 +532,7 @@ impl Runner {
                 // Refreshing an existing baseline requires advancing its index.
                 let reason = if state.get_initial_snapshot().index >= meta.data_sequence {
                     None
-                } else if self
-                    .raft
-                    .get_truncated_index(peer_id)
-                    .is_some_and(|index| state.exported_index < index)
-                {
+                } else if state.exported_index < truncated_state.get_index() {
                     Some("log_gc")
                 } else {
                     force_generate_initial_snapshot.then_some("forced_refresh")
@@ -498,7 +631,7 @@ impl Runner {
             );
             return results;
         }
-        publication.propose_updates(&self.router)
+        publication.apply_updates(&self.router).await
     }
 
     /// Publishes the data objects before the metadata that refers to them.
@@ -550,7 +683,7 @@ impl Runner {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, time::Duration};
+    use std::collections::BTreeSet;
 
     use kvengine::dfs::InMemFs;
     use test_pd_client::TestPdClient;
@@ -558,7 +691,7 @@ mod tests {
 
     use super::*;
     use crate::store::{
-        PeerMsg, initial_region,
+        initial_region,
         raft_log_backup::{
             format::tests::entry,
             testing::{history::History, worker::*},
@@ -578,25 +711,17 @@ mod tests {
                 exporter.seed(&region, 30, 30, None, &[])
             })
             .collect::<Vec<_>>();
-        exporter.flush(targets);
+        let updates = exporter.flush(targets, 2);
         let segment = dfs
             .get_runtime()
             .block_on(SegmentMeta::read(dfs.as_ref(), SEGMENT_META_ID))
             .unwrap();
         assert_eq!(segment.metadata.initial_snapshots.len(), 2);
         assert!(segment.metadata.segment_refs.is_empty());
-        for ordinal in 0..2 {
-            let (id, message) = exporter.peers.recv_timeout(Duration::from_secs(3)).unwrap();
-            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupRegionState {
-                update,
-                ..
-            }) = *message
-            else {
-                panic!("expected snapshot progress")
-            };
+        for (ordinal, (id, _, update)) in updates.into_iter().enumerate() {
             assert_eq!(
                 update.get_initial_snapshot().get_in_segment().index,
-                ordinal
+                ordinal as u64
             );
             assert_eq!(update.get_initial_snapshot().index, 30);
             let inline = segment
@@ -647,21 +772,36 @@ mod tests {
         let c = exporter.seed(&c, 30, 32, Some(30), &c_entries);
         let caught_up = exporter.seed(&caught_up, 50, 50, Some(50), &[]);
 
-        let updates = exporter.publish(vec![c, caught_up, a, b]);
-        let files = references(&[
-            (Sst, 811, 14),
-            (Sst, 823, 14),
-            (Sst, 877, 13),
-            (Blob, 811, 14),
-            (TxnChunk, 839, 12),
-            (TxnChunk, 853, 12),
+        let updates = exporter.publish(vec![c, caught_up, a, b], 3);
+        let references = BTreeSet::from([
+            FileReference::new(Sst, 811, 14),
+            FileReference::new(Sst, 823, 14),
+            FileReference::new(Sst, 877, 13),
+            FileReference::new(Blob, 811, 14),
+            FileReference::new(TxnChunk, 839, 12),
+            FileReference::new(TxnChunk, 853, 12),
         ]);
         assert_eq!(
             updates,
             BTreeSet::from([
-                (301, 501, 15, files),
-                (307, 503, 22, BTreeSet::new()),
-                (311, 509, 32, BTreeSet::new()),
+                ExportUpdate {
+                    region_id: 301,
+                    peer_id: 501,
+                    exported_index: 15,
+                    references,
+                },
+                ExportUpdate {
+                    region_id: 307,
+                    peer_id: 503,
+                    exported_index: 22,
+                    references: BTreeSet::new(),
+                },
+                ExportUpdate {
+                    region_id: 311,
+                    peer_id: 509,
+                    exported_index: 32,
+                    references: BTreeSet::new(),
+                },
             ])
         );
 
@@ -694,22 +834,27 @@ mod tests {
 
     fn exporter() -> Exporter {
         let dir = tempfile::tempdir().unwrap();
-        let raft = open_raft(dir.path());
+        let mut raft_config = rfengine::RfEngineConfig::default();
+        raft_config.disable_compaction = true;
+        let raft = rfengine::RfEngine::open(dir.path(), &raft_config, None, None).unwrap();
         let dfs = Arc::new(InMemFs::new());
         let pd = Arc::new(TestPdClient::new(907, false));
         // Give archive objects deterministic identities above the current TSO.
         pd.set_tso((SEGMENT_META_ID - 1).into());
         let (peer_tx, peers) = crate::raft_router_peer_channel(32);
         let (store_tx, _) = tikv_util::mpsc::unbounded();
+        let region_info = RegionInfoAccessor::new_with_regions_for_test(Vec::new());
         let runner = Runner::new(
             raft.clone(),
             dfs.clone(),
             pd,
-            907,
             503,
-            rfengine::CompressionType::Lz4Compression,
+            &Config::default(),
             RaftRouter::new(peer_tx, store_tx),
-        );
+            BackupPolicy::default(),
+            region_info.clone(),
+        )
+        .unwrap();
         let worker = Worker::new("test-raft-log-export");
         let scheduler = Scheduler::new(worker.start("test-raft-log-export", runner));
         Exporter {
@@ -719,6 +864,7 @@ mod tests {
             scheduler,
             worker,
             peers,
+            region_info,
         }
     }
 
@@ -757,13 +903,5 @@ mod tests {
         let mut cs = kvengine::new_change_set(301, 19);
         cs.mut_flush().mut_l0_create().id = file_id;
         cs
-    }
-
-    /// Normalizes typed dependency identities for comparison.
-    pub fn references(files: &[(FileType, u64, u64)]) -> References {
-        files
-            .iter()
-            .map(|&(kind, id, index)| (kind as u32, id, index))
-            .collect()
     }
 }

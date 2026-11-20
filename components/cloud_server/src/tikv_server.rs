@@ -1153,6 +1153,7 @@ impl TikvServer {
             auto_split_controller,
             collector_reg_handle,
             self.keyspace_config.clone(),
+            self.region_info_accessor.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 

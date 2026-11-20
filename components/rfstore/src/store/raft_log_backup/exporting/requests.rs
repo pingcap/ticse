@@ -76,7 +76,7 @@ impl BackupRange {
 /// Published Region states or per-Region request-resolution failures.
 pub type BackupResults = Vec<(u64, Result<rfenginepb::RegionMeta>)>;
 
-/// Per-Region archive states returned after object publication completes.
+/// Per-Region archive states returned after publication and Raft apply.
 pub type FlushResults = HashMap<u64, std::result::Result<rfenginepb::RegionMeta, String>>;
 
 /// Confirms ordinary leader snapshot reads before publishing one Store flush.

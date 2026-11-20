@@ -830,6 +830,7 @@ pub enum CasualMessage {
     ProposeRaftLogBackupRegionState {
         peer_id: u64,
         update: rfenginepb::RaftLogBackupRegionState,
+        callback: Callback,
     },
 }
 

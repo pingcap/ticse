@@ -939,7 +939,11 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            CasualMessage::ProposeRaftLogBackupRegionState { peer_id, update } => {
+            CasualMessage::ProposeRaftLogBackupRegionState {
+                peer_id,
+                update,
+                callback,
+            } => {
                 if peer_id != self.fsm.peer_id()
                     || !self.fsm.peer.is_leader()
                     || !self.fsm.peer.export_enabled(&self.ctx.global.backup_policy)
@@ -968,6 +972,11 @@ impl<'a> PeerMsgHandler<'a> {
                         "is_leader" => self.fsm.peer.is_leader(),
                         "export_enabled" => self.fsm.peer.export_enabled(&self.ctx.global.backup_policy),
                     );
+                    callback.invoke_with_response(new_error(Error::ExportNotReady {
+                        region_id: self.region_id(),
+                        peer_id,
+                        message: "peer no longer admits raft log publication".to_owned(),
+                    }));
                     return;
                 }
                 let mut builder = CustomBuilder::new();
@@ -983,7 +992,7 @@ impl<'a> PeerMsgHandler<'a> {
                 );
                 request.mut_header().set_peer(self.fsm.peer.peer.clone());
                 request.set_custom_request(builder.build());
-                self.propose_raft_command(request, TraceContext::default(), Callback::None, None);
+                self.propose_raft_command(request, TraceContext::default(), callback, None);
             }
         }
     }
