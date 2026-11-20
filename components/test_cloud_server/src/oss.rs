@@ -600,6 +600,7 @@ impl ObjectStorageService {
         let res = if let Ok(mut file) = File::open(&file_path) {
             // Allow cancellation tests to hold a real DFS response in flight.
             fail::fail_point!("mock_s3_before_get_object");
+            fail::fail_point!("mock_s3_get_object_not_found", |_| Ok(Self::not_found()));
             ctx.do_delay().await;
 
             let file_len = file.metadata().context("metadata")?.len();
