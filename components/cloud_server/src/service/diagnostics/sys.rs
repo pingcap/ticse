@@ -755,15 +755,20 @@ mod tests {
             );
         }
         // Cache fields are reported only when the system exposes them.
-        for pair in cpu_pairs {
-            let key = pair.get_key();
-            if key.ends_with("-cache-size") || key.ends_with("-cache-line-size") {
-                assert!(
-                    pair.get_value().parse::<u64>().is_ok(),
-                    "invalid {key}: {:?}",
-                    pair.get_value()
-                );
-            }
+        for (key, expected) in [
+            ("l1-cache-size", cache_size(1)),
+            ("l1-cache-line-size", cache_line_size(1)),
+            ("l2-cache-size", cache_size(2)),
+            ("l2-cache-line-size", cache_line_size(2)),
+            ("l3-cache-size", cache_size(3)),
+            ("l3-cache-line-size", cache_line_size(3)),
+        ] {
+            let actual = cpu_pairs
+                .iter()
+                .find(|pair| pair.get_key() == key)
+                .map(|pair| pair.get_value());
+            let expected = expected.map(|value| value.to_string());
+            assert_eq!(actual, expected.as_deref(), "unexpected CPU field {key}");
         }
         let mem_info = collector.iter().find(|x| x.get_tp() == "memory").unwrap();
         assert_eq!(
