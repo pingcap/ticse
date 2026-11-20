@@ -422,7 +422,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_columnar_writes_l2_handles_in_primary_key_order() {
+    async fn index_columnar_sorts_packed_and_dedicated_handles_together() {
         let int_file = |id, pk, version| {
             new_ded(id)
                 .lp_with_docs(TABLE_ID, INDEX_ID, vec![doc(pk, version, false, "alpha")])
@@ -437,30 +437,39 @@ mod tests {
                 )
                 .finish_as_file()
         };
-        let cases: [(Schema, _, [(&[u8], u64); 2]); 2] = [
+        let cases: [(Schema, _, _, [(&[u8], u64); 3]); 2] = [
             (
                 SchemaBuilder::<IntPk>::new(TABLE_ID)
                     .column_not_null(TEXT_COL_ID, FieldTypeTp::String)
                     .fts_score_column(true)
                     .schema(),
+                new_packed(3, 20)
+                    .lp(TABLE_ID, INDEX_ID, |d| d(5, 13, false, "alpha"))
+                    .finish_as_file(),
                 [int_file(2, 12, 15), int_file(1, -4, 11)],
-                [(&(-4i64).to_le_bytes(), 11), (&12i64.to_le_bytes(), 15)],
+                [
+                    (&(-4i64).to_le_bytes(), 11),
+                    (&5i64.to_le_bytes(), 13),
+                    (&12i64.to_le_bytes(), 15),
+                ],
             ),
             (
                 SchemaBuilder::<CommonPk>::new(TABLE_ID)
                     .column_not_null(TEXT_COL_ID, FieldTypeTp::String)
                     .fts_score_column(true)
                     .schema(),
+                new_packed(3, 20)
+                    .lp_common(TABLE_ID, INDEX_ID, |d| d("middle", 13, false, "alpha"))
+                    .finish_as_file(),
                 [common_file(2, b"zulu-long", 15), common_file(1, b"aa", 11)],
-                [(b"aa", 11), (b"zulu-long", 15)],
+                [(b"aa", 11), (b"middle", 13), (b"zulu-long", 15)],
             ),
         ];
-        for (schema, files, expected) in cases {
+        for (schema, l0, l2_files, expected) in cases {
             let mut levels = FtsLevels::default();
             levels.track_index(TABLE_ID, INDEX_ID);
-            for file in files {
-                levels.insert_l2_file(file);
-            }
+            levels.mut_l0(|files| files.push(l0));
+            levels.insert_l2_files(l2_files);
             let query = make_scored_query(&PlainFtsQueryInfo {
                 query: "alpha".into(),
                 column_id: TEXT_COL_ID,

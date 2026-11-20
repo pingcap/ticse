@@ -622,7 +622,7 @@ mod tests {
 
     use super::*;
     use crate::table::fts::{
-        IntPk,
+        DedicatedFileBuilder, DedicatedFileBuilderOptions, IntPk,
         test_util::{new_ded, new_packed},
     };
 
@@ -892,6 +892,83 @@ mod tests {
         let hits = reader.search(&[]).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].score.is_finite());
+    }
+
+    #[tokio::test]
+    async fn top_k_drops_middle_handle_block_and_remaps_later_hits() -> Result<()> {
+        const ROWS_PER_BLOCK: usize = 700;
+        let first_winner = 3;
+        let last_winner = 2 * ROWS_PER_BLOCK + 17;
+        // The outer blocks have enough better-scoring matches to fill the
+        // soft TopK limit. Give each outer block one final TopK winner.
+        let mut docs = vec!["alpha alpha beta beta"; 3 * ROWS_PER_BLOCK];
+        docs[ROWS_PER_BLOCK..2 * ROWS_PER_BLOCK].fill("alpha beta beta beta");
+        docs[first_winner] = "alpha alpha alpha alpha";
+        docs[last_winner] = "alpha alpha alpha alpha";
+        let directory = index_for_test(&docs)?.finalize_as_dir()?;
+
+        let mut buffer = Vec::new();
+        let options = DedicatedFileBuilderOptions {
+            handle_block_size: ROWS_PER_BLOCK * (8 + 8 + 1), // PK, version, delete flag
+            ..Default::default()
+        };
+        let mut builder = DedicatedFileBuilder::<_, IntPk>::new(
+            &mut buffer,
+            options,
+            TABLE_ID,
+            INDEX_ID,
+            &lp_key(TABLE_ID, INDEX_ID),
+            1,
+        )?;
+        for pk in 0..docs.len() {
+            builder.add_pk(pk as i64, pk as u64 + 1, false)?;
+        }
+        builder.finish(&directory)?;
+        let mut levels = build_levels();
+        levels.insert_l2_file(DedicatedFile::from_buffer(&buffer)?);
+        let levels = Arc::new(levels);
+        let reader = |top_k| {
+            FtsIndexReader::<IntPk>::new(
+                levels.clone(),
+                TABLE_ID,
+                u64::MAX,
+                None,
+                None,
+                make_scored_query(&PlainFtsQueryInfo {
+                    query: "alpha".into(),
+                    top_k,
+                    index_id: INDEX_ID,
+                    ..Default::default()
+                }),
+            )
+        };
+
+        let all = reader(0).search_batch(&[]).await?;
+        assert_eq!(all.hits.len(), docs.len());
+        assert_eq!(all.blocks.len(), 3);
+        drop(all);
+
+        let mut batch = reader(2).search_batch(&[]).await?;
+        assert_eq!(batch.blocks.len(), 2);
+        let last = batch
+            .hits
+            .iter()
+            .find(|hit| hit.doc_id as usize == last_winner)
+            .unwrap();
+        let CandidatePk::Dedicated(pos) = last.pk else {
+            panic!("expected a dedicated hit");
+        };
+        assert_eq!(pos.block_slot, 1);
+        assert_eq!(pos.local_doc_id, 17);
+        let actual: Vec<_> = batch
+            .iter_by_pk()
+            .map(|(pk, version, _)| (IntPk::decode(pk).unwrap(), version))
+            .collect();
+        assert_eq!(
+            actual,
+            [first_winner, last_winner].map(|pk| (pk as i64, pk as u64 + 1))
+        );
+        Ok(())
     }
 
     #[tokio::test]
