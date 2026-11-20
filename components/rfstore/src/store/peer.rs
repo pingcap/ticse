@@ -5051,12 +5051,17 @@ impl Peer {
             self.region_id,
             None
         )));
+        let data_len = data.len();
         self.raft_group.propose(ctx.to_vec(), data)?;
         if self.next_proposal_index() == propose_index {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.
             return Err(Error::NotLeader(self.region_id, None));
         }
+        raft_ctx
+            .raft_metrics
+            .propose_log_size
+            .observe(data_len as f64);
         Ok(Either::Left(propose_index))
     }
 
@@ -5232,6 +5237,10 @@ impl Peer {
         );
 
         let propose_index = self.next_proposal_index();
+        let data_len = match cc.as_v1() {
+            Some(cc) => cc.compute_size(),
+            None => cc.as_v2().compute_size(),
+        };
         self.raft_group
             .propose_conf_change(ProposalContext::SYNC_LOG.to_vec(), cc)?;
         if self.next_proposal_index() == propose_index {
@@ -5240,6 +5249,7 @@ impl Peer {
             return Err(Error::NotLeader(self.region_id, None));
         }
 
+        ctx.raft_metrics.propose_log_size.observe(data_len as f64);
         Ok(propose_index)
     }
 
