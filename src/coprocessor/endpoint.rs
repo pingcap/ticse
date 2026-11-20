@@ -28,8 +28,8 @@ use concurrency_manager::ConcurrencyManager;
 use futures::{
     channel::{mpsc, oneshot},
     prelude::*,
+    stream::FuturesUnordered,
 };
-use futures_util::future::join_all;
 use kvengine::{
     KvEngineConfig, SnapAccess,
     context::{IaCtx, SnapCtx},
@@ -2797,7 +2797,7 @@ pub async fn prefetch_ia_remote_segments(
     let keyspace_id = snap_access.get_keyspace_id();
     let from_ia_region = snap_access.from_ia_region();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut inline_tasks = vec![];
+    let inline_tasks = snap_ctx.prepare_on_caller.then(FuturesUnordered::new);
     for (ident, ftype) in segments {
         let reservation = reservations.next();
         let tag = tag.to_string();
@@ -2822,7 +2822,7 @@ pub async fn prefetch_ia_remote_segments(
                 }
             }).await
         };
-        if snap_ctx.prepare_on_caller {
+        if let Some(inline_tasks) = &inline_tasks {
             let ia_mgr = ia_mgr.clone();
             inline_tasks.push(async move {
                 let mut task = std::pin::pin!(task);
@@ -2839,17 +2839,13 @@ pub async fn prefetch_ia_remote_segments(
     }
 
     let collect = async move {
-        if snap_ctx.prepare_on_caller {
-            return Ok(join_all(inline_tasks)
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect());
-        }
-        // Preserve OFF's fail-fast errors and cancellation of the remaining tasks.
         let mut retained = Vec::new();
+        if let Some(mut inline_tasks) = inline_tasks {
+            while let Some(segment) = inline_tasks.try_next().await? {
+                retained.extend(segment);
+            }
+            return Ok(retained);
+        }
         while let Some(result) = tasks.join_next().await {
             let segment = result.map_err(|err| -> Error {
                 box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
