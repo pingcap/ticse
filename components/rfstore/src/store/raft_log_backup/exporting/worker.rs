@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 use api_version::ApiV2;
 use bytes::Bytes;
 use futures::{channel::oneshot, future::join_all};
-use kvengine::dfs::{Dfs, FileType};
+use kvengine::{
+    ShardMeta,
+    dfs::{Dfs, FileType},
+};
 use kvproto::{
     metapb::Region,
     raft_serverpb::{PeerState, RegionLocalState},
@@ -43,7 +46,7 @@ use crate::{
             NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES,
         },
         peer::get_preprocess_cmd,
-        peer_storage::{decode_engine_meta, load_engine_meta, load_peer_raft_state},
+        peer_storage::decode_engine_meta,
         raft_log_backup::policy::BackupPolicy,
         rlog,
     },
@@ -202,6 +205,14 @@ struct RegionUpdate {
     state: RaftLogBackupRegionState,
 }
 
+/// The export metadata read from one peer view.
+struct RegionExportMetadata {
+    region: Region,
+    meta: ShardMeta,
+    raft_state: RaftState,
+    truncated_index: u64,
+}
+
 /// The material needed to publish one Region.
 struct PreparedRegion {
     region: Region,
@@ -225,19 +236,25 @@ impl Publication {
     fn add_region(&mut self, mut update: RegionUpdate, write_initial_snapshot: bool) {
         if write_initial_snapshot {
             let snapshot = update.state.take_initial_snapshot();
-            let mut reference = InitialSnapshot {
-                index: snapshot.index,
-                ..Default::default()
-            };
-            reference.set_in_segment(SnapshotPosition {
-                segment_meta_id: self.segment_meta_id,
-                index: self.initial_snapshots.len() as u64,
-                ..Default::default()
-            });
-            self.initial_snapshots.push(snapshot);
-            update.state.set_initial_snapshot(reference);
+            update
+                .state
+                .set_initial_snapshot(self.add_initial_snapshot(snapshot));
         }
         self.updates.push(update);
+    }
+
+    fn add_initial_snapshot(&mut self, snapshot: InitialSnapshot) -> InitialSnapshot {
+        let mut reference = InitialSnapshot {
+            index: snapshot.index,
+            ..Default::default()
+        };
+        reference.set_in_segment(SnapshotPosition {
+            segment_meta_id: self.segment_meta_id,
+            index: self.initial_snapshots.len() as u64,
+            ..Default::default()
+        });
+        self.initial_snapshots.push(snapshot);
+        reference
     }
 
     /// Returns each new archive state once its progress command is applied.
@@ -382,14 +399,16 @@ impl Runner {
         if stats.num_logs == 0 {
             return 0;
         }
-        let Some(raft_state) = load_peer_raft_state(&self.raft, peer_id, region.ver()) else {
+        let Ok(RegionExportMetadata {
+            meta,
+            raft_state,
+            truncated_index,
+            ..
+        }) = self.read_region_metadata(region, peer_id)
+        else {
             return 0;
         };
-        let Some(meta) = load_engine_meta(&self.raft, self.store_id, peer_id) else {
-            return 0;
-        };
-        if meta.ver != region.ver()
-            || meta.range.keyspace_id != keyspace_id
+        if meta.range.keyspace_id != keyspace_id
             || !is_export_enabled(&meta.range, &self.backup_policy)
         {
             return 0;
@@ -402,7 +421,7 @@ impl Runner {
             .map_or(meta.data_sequence, |state| state.exported_index);
         let pending = raft_state
             .last_preprocessed_index
-            .saturating_sub(exported_index.max(stats.truncated_idx));
+            .saturating_sub(exported_index.max(truncated_index));
         // Use the same in-memory sample as log GC to estimate offloaded entries.
         let entry_size = stats.size.div_ceil(stats.num_logs) as u64;
         pending.saturating_mul(entry_size)
@@ -472,13 +491,13 @@ impl Runner {
         Ok(publication)
     }
 
-    /// Reads one Region's missing logs and builds a baseline when needed.
-    fn prepare_region(
+    /// Reads the fields used for export and backlog estimation under one peer
+    /// lock.
+    fn read_region_metadata(
         &self,
         requested: RegionIdVer,
         peer_id: u64,
-        force_generate_initial_snapshot: bool,
-    ) -> Result<PreparedRegion> {
+    ) -> Result<RegionExportMetadata> {
         let not_ready = || crate::Error::ExportNotReady {
             region_id: requested.id(),
             peer_id,
@@ -504,7 +523,7 @@ impl Runner {
             *slot = Some(value.clone());
             true
         });
-        let mut meta = decode_engine_meta(
+        let meta = decode_engine_meta(
             self.store_id,
             &base.ok_or_else(not_ready)?,
             diffs.as_deref(),
@@ -517,14 +536,34 @@ impl Runner {
         {
             return Err(not_ready());
         }
-        let region = region_state.take_region();
         let mut raft_state = RaftState::default();
         raft_state.unmarshal(&raft_bytes.ok_or_else(not_ready)?);
-        let preprocessed_index = raft_state.last_preprocessed_index;
         let mut truncated_state = RaftTruncatedState::default();
         if let Some(bytes) = truncated_bytes {
             truncated_state.unmarshal(&bytes);
         }
+        Ok(RegionExportMetadata {
+            region: region_state.take_region(),
+            meta,
+            raft_state,
+            truncated_index: truncated_state.get_index(),
+        })
+    }
+
+    /// Reads one Region's missing logs and builds a baseline when needed.
+    fn prepare_region(
+        &self,
+        requested: RegionIdVer,
+        peer_id: u64,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<PreparedRegion> {
+        let RegionExportMetadata {
+            region,
+            mut meta,
+            raft_state,
+            truncated_index,
+        } = self.read_region_metadata(requested, peer_id)?;
+        let preprocessed_index = raft_state.last_preprocessed_index;
         let (previous, snapshot_reason) = match meta.raft_log_backup_region_state.take() {
             None => (None, Some("initial")),
             Some(state) if state.epoch_version != meta.ver => (None, Some("state_reset")),
@@ -532,7 +571,7 @@ impl Runner {
                 // Refreshing an existing baseline requires advancing its index.
                 let reason = if state.get_initial_snapshot().index >= meta.data_sequence {
                     None
-                } else if state.exported_index < truncated_state.get_index() {
+                } else if state.exported_index < truncated_index {
                     Some("log_gc")
                 } else {
                     force_generate_initial_snapshot.then_some("forced_refresh")
