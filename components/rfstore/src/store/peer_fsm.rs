@@ -3150,6 +3150,14 @@ impl<'a> PeerMsgHandler<'a> {
             epoch_not_match
                 .mut_current_regions()
                 .push(self.region().clone());
+        } else if self.peer.inspect_lease() != util::LeaseState::Valid {
+            // A local leader role is insufficient once the lease is no longer valid.
+            // Reuse read index to confirm leadership with a quorum and recheck epoch.
+            self.on_leader_callback(Callback::read(Box::new(move |mut res| {
+                res.response.clear_responses();
+                callback.invoke_with_response(res.response);
+            })));
+            return;
         }
         callback.invoke_with_response(resp);
     }
