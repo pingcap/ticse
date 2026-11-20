@@ -176,9 +176,6 @@ pub struct Config {
     /// signal is low, even if they match the existing remote offload rules.
     /// The current implementation depends on CPU signals collected through
     /// resource_control.
-    ///
-    /// TODO: Support changing this switch online.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware: bool,
 
     /// TiKV prefers local execution when the current load-aware signal
@@ -543,6 +540,7 @@ mod tests {
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
             cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
+        new_cfg.remote_coprocessor_load_aware = !cfg.remote_coprocessor_load_aware;
         new_cfg.remote_coprocessor_load_aware_idle_threshold = 0.2;
         new_cfg.remote_coprocessor_load_aware_busy_threshold = 0.6;
         new_cfg.compaction_old_data_ratio = 0.5;
@@ -558,6 +556,7 @@ mod tests {
             "remote_coprocessor_num_ranges_enable",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
+            "remote_coprocessor_load_aware",
             "remote_coprocessor_load_aware_idle_threshold",
             "remote_coprocessor_load_aware_busy_threshold",
             "compaction_old_data_ratio",

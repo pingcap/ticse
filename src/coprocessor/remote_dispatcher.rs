@@ -278,8 +278,6 @@ impl Deref for RemoteContext {
 pub struct RemoteContextCore {
     pub kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
     pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
-    /// `remote-coprocessor-load-aware`, read at startup.
-    load_aware_enabled: bool,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
@@ -348,11 +346,9 @@ impl RemoteContext {
             config: kvengine_config.clone(),
         });
         let lazy_remote_patterns = dashmap::DashMap::new();
-        let load_aware_enabled = kvengine_config.value().remote_coprocessor_load_aware;
         Self {
             core: Arc::new(RemoteContextCore {
                 kvengine_config,
-                load_aware_enabled,
                 cop_worker_provider,
                 runtime,
                 client,
@@ -414,11 +410,6 @@ impl RemoteContext {
         }
     }
 
-    /// The load-aware CPU state, or `None` when load-aware is disabled.
-    fn load_aware_state(&self) -> Option<RemoteLoadState> {
-        self.load_aware_enabled.then(|| self.refresh_load_state())
-    }
-
     /// Returns the reason to offload a request that `keep_local_reason` did not
     /// keep local, or `None` to run it locally.
     fn remote_offload_reason(
@@ -452,22 +443,26 @@ impl RemoteContext {
         Some(reason)
     }
 
-    fn refresh_load_state(&self) -> RemoteLoadState {
-        let Some(total_cpu_ratio) = self.cpu_ratio() else {
-            return RemoteLoadState::Undecided;
-        };
+    /// The load-aware CPU state, or `None` when load-aware is disabled.
+    fn load_aware_state(&self) -> Option<RemoteLoadState> {
         let kv_cfg = self.kvengine_config.value();
+        if !kv_cfg.remote_coprocessor_load_aware {
+            return None;
+        }
+        let Some(total_cpu_ratio) = self.cpu_ratio() else {
+            return Some(RemoteLoadState::Undecided);
+        };
         if total_cpu_ratio <= kv_cfg.remote_coprocessor_load_aware_idle_threshold {
             self.load_state
                 .store(REMOTE_LOAD_STATE_LOCAL_PREFERRED, Ordering::Relaxed);
-            return RemoteLoadState::LocalPreferred;
+            return Some(RemoteLoadState::LocalPreferred);
         }
         if total_cpu_ratio >= kv_cfg.remote_coprocessor_load_aware_busy_threshold {
             self.load_state
                 .store(REMOTE_LOAD_STATE_REMOTE_ALLOWED, Ordering::Relaxed);
-            return RemoteLoadState::RemoteAllowed;
+            return Some(RemoteLoadState::RemoteAllowed);
         }
-        self.load_state_from_atomic()
+        Some(self.load_state_from_atomic())
     }
 
     fn load_state_from_atomic(&self) -> RemoteLoadState {
@@ -2839,8 +2834,10 @@ mod tests {
         resource_control_config.enabled = false;
         resource_control_config.stats_interval = ReadableDuration(Duration::from_secs(1));
         let resource_controller = ResourceController::new(resource_control_config.clone());
+        let kvengine_config =
+            test_kvengine_cfg("a", "b", 100, Duration::from_millis(10), false, 0.3, 0.5);
         let remote_ctx = RemoteContext::new(
-            test_kvengine_cfg("a", "b", 100, Duration::from_millis(10), true, 0.3, 0.5),
+            kvengine_config.clone(),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             Some(resource_controller.total_cpu_monitor()),
@@ -2877,6 +2874,13 @@ mod tests {
         publisher.publish(ResourceEvent::Tick);
         sleep(Duration::from_millis(100));
 
+        assert_eq!(remote_ctx.load_aware_state(), None);
+        kvengine_config
+            .update(|cfg| {
+                cfg.remote_coprocessor_load_aware = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
         assert_eq!(
             remote_ctx.load_aware_state(),
             Some(RemoteLoadState::LocalPreferred)
@@ -2894,6 +2898,13 @@ mod tests {
             remote_ctx.load_aware_state(),
             Some(RemoteLoadState::RemoteAllowed)
         );
+        kvengine_config
+            .update(|cfg| {
+                cfg.remote_coprocessor_load_aware = false;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(remote_ctx.load_aware_state(), None);
     }
 
     fn topn_dag(limit: u64, partitioned: bool) -> DagRequest {

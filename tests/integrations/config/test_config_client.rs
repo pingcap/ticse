@@ -204,6 +204,17 @@ fn test_dispatch_change_kvengine() {
         Duration::from_millis(250)
     );
 
+    assert!(track.value().remote_coprocessor_load_aware);
+    for enabled in [false, true] {
+        cfg_controller
+            .update(change(
+                "kvengine.remote-coprocessor-load-aware",
+                if enabled { "true" } else { "false" },
+            ))
+            .unwrap();
+        assert_eq!(track.value().remote_coprocessor_load_aware, enabled);
+    }
+
     cfg_controller
         .update(change(
             "kvengine.remote-coprocessor-load-aware-idle-threshold",

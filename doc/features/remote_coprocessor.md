@@ -70,7 +70,7 @@ TiKV decides where a DAG or DB9 request that passes the static checks runs, in
 this order:
 
 1. With `remote-coprocessor-load-aware` on and the TiKV process CPU ratio idle,
-   the request runs locally whatever its size.
+   the request runs locally whatever its size. The switch can be changed online.
 2. With `remote-coprocessor-num-ranges-enable` off (the default), requests with
    more than one range run locally. With it on, requests with at least
    `remote-coprocessor-num-ranges` ranges (default 2048) pass the blocks-size
