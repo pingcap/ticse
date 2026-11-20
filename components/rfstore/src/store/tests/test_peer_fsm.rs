@@ -3417,7 +3417,7 @@ fn test_half_split_region_scan_l0_below_bucket_size(
             .is_none()
     );
     assert!(shard.get_suggest_split_key(0).is_some());
-    let scan_keys = shard.get_scan_split_keys(&shard);
+    let scan_keys = shard.get_scan_split_keys(&shard).unwrap();
     let expected_key = &scan_keys[scan_keys.len() / 2];
 
     PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
@@ -4128,7 +4128,7 @@ fn test_half_split_region_scan_disjoint_parent_sst(#[values(false, true)] with_k
         .get_shard(region.get_id())
         .unwrap();
     let live_range = kvengine::ShardRange::new(&outer_key(b"l"), &outer_key(b"z"));
-    assert!(shard.get_scan_split_keys(&live_range).is_empty());
+    assert!(shard.get_scan_split_keys(&live_range).unwrap().is_empty());
     PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
         region.get_region_epoch().clone(),
         CheckPolicy::Scan,
@@ -4137,6 +4137,103 @@ fn test_half_split_region_scan_disjoint_parent_sst(#[values(false, true)] with_k
     assert_eq!(
         receive_half_split_key(&mut pd_receiver, &region),
         encode_bytes(&outer_key(b"n"))
+    );
+}
+
+#[test]
+fn test_half_split_region_scan_defers_on_index_io_error() {
+    use std::fs;
+
+    use kvengine::table::{
+        ChecksumType, NO_COMPRESSION, Value,
+        file::LocalFile,
+        sstable::{BlockCache, SsTable, builder::Builder},
+    };
+
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!(mark_shutdown());
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let mut region = cold_test_region();
+    let prefix = raw_start_key(&region);
+    let outer_key = |key: &[u8]| [prefix.as_slice(), key].concat();
+    region.set_start_key(encode_bytes(&outer_key(b"a")));
+    region.set_end_key(encode_bytes(&outer_key(b"z")));
+    let (mut fsm, mut raft_ctx, tmp_dir) = build_test_env_with_region(
+        TestConfig {
+            pd_scheduler: Some(pd_scheduler),
+        },
+        region.clone(),
+    );
+    fsm.peer.raft_group.raft.state = Leader;
+
+    let id = 202;
+    let mut builder = Builder::new(id, 128, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
+    let value_buf = Value::encode_buf(0, &[], 1, &[b'v'; 128]);
+    let value = Value::decode(&value_buf);
+    for key in [b"b", b"m"] {
+        builder
+            .add(InnerKey::from_inner_buf(key), &value, None)
+            .unwrap();
+    }
+    let mut buf = Vec::new();
+    let res = builder.finish(0, &mut buf).unwrap();
+    let path = tmp_dir.path().join("half-split-scan.sst");
+    let unavailable = tmp_dir.path().join("half-split-scan.unavailable");
+    fs::write(&path, &buf).unwrap();
+    let file = Arc::new(LocalFile::open(id, path.clone()).unwrap());
+    let table = SsTable::new(
+        file.clone(),
+        BlockCache::None,
+        kvengine::EncryptionState::Disabled,
+    )
+    .unwrap();
+    let mut cs = kvengine::ChangeSet::new(kvengine::new_change_set(
+        region.get_id(),
+        region.get_region_epoch().get_version(),
+    ));
+    cs.change_set.set_sequence(10);
+    cs.change_set
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(kvengine::util::new_table_create_pb(
+            id,
+            1,
+            kvengine::WRITE_CF as i32,
+            outer_key(b"b"),
+            outer_key(b"m"),
+            res.meta_offset,
+        ));
+    cs.ln_tables.insert(id, table);
+    raft_ctx.global.engines.kv.apply_change_set(&cs).unwrap();
+
+    // Also populate the memtable with splittable keys so falling into the
+    // physical scan fallback on an index read error would schedule a split.
+    let mut wb = kvengine::WriteBatch::default();
+    wb.reset(region.get_id());
+    for key in [b"x", b"y"] {
+        wb.put(kvengine::WRITE_CF, &outer_key(key), b"v", 0, &[], 1);
+    }
+    raft_ctx.global.engines.kv.write(&mut wb, &[]);
+
+    fs::rename(&path, &unavailable).unwrap();
+    file.expire_open_file(0);
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        SplitSource::Pd("test"),
+    );
+    assert!(pd_receiver.recv_timeout(Duration::from_millis(10)).is_err());
+
+    fs::rename(&unavailable, &path).unwrap();
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Scan,
+        SplitSource::Pd("test"),
+    );
+    assert_eq!(
+        receive_half_split_key(&mut pd_receiver, &region),
+        encode_bytes(&outer_key(b"m"))
     );
 }
 

@@ -2437,11 +2437,23 @@ impl<'a> PeerMsgHandler<'a> {
         if split_key.is_empty() {
             if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
                 if policy == CheckPolicy::Scan {
-                    let candidates: Vec<_> = shard
-                        .get_scan_split_keys(&ShardRange::new(
-                            &_util::raw_start_key(self.region()),
-                            &_util::raw_end_key(self.region()),
-                        ))
+                    let region_range = ShardRange::new(
+                        &_util::raw_start_key(self.region()),
+                        &_util::raw_end_key(self.region()),
+                    );
+                    let keys = match shard.get_scan_split_keys(&region_range) {
+                        Ok(keys) => keys,
+                        Err(err) => {
+                            warn!(
+                                "defer scan half split after SST index read failure";
+                                "tag" => self.peer.tag(),
+                                "peer_id" => self.fsm.peer_id(),
+                                "err" => ?err,
+                            );
+                            return;
+                        }
+                    };
+                    let candidates: Vec<_> = keys
                         .into_iter()
                         .map(|key| Key::from_raw(&key).into_encoded())
                         .filter(|key| {
