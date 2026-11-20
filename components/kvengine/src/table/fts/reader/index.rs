@@ -403,11 +403,11 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
 
         // Now perform a full visibility check for the candidates.
         // We do this in-place to avoid extra allocation.
+        let candidates_before_visibility = hits.len();
         {
-            let len = hits.len();
             let mut write_idx = 0;
             let mut i = 0;
-            while i < len {
+            while i < candidates_before_visibility {
                 let hit = &hits[i];
                 let pk = hit.pk.encoded(&blocks);
                 let found =
@@ -427,6 +427,9 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         // Finally keep only TopK if needed.
         if let Some(top_k) = top_k {
             shrink_top_k(&mut hits, top_k);
+        }
+        if hits.len() < candidates_before_visibility {
+            retain_hit_blocks(&mut hits, &mut blocks);
         }
 
         Ok(HitBatch { hits, blocks })
@@ -468,7 +471,7 @@ impl<Pk: PkType> HitBatch<Pk> {
     }
 }
 
-/// Drop mappings that no longer have candidates after a TopK reduction.
+/// Drop mappings that no longer have candidates and remap the remaining hits.
 fn retain_hit_blocks<Pk: PkType>(
     hits: &mut [CandidateHit],
     blocks: &mut Vec<Arc<HBlockAccessor<Pk>>>,
@@ -739,15 +742,18 @@ mod tests {
                 d(4, 10, false, "lambda"); // Non-matching doc
             })
             .finish_as_file();
+        let l2_shadowed = new_ded(202)
+            .lp(TABLE_ID, INDEX_ID, |d| d(1, 30, false, "kappa"))
+            .finish_as_file();
         let l2 = new_ded(201)
             .lp(TABLE_ID, INDEX_ID, |d| {
-                d(1, 30, false, "kappa");
                 d(3, 35, false, "kappa");
                 d(5, 15, false, "lambda"); // Non-matching doc
             })
             .finish_as_file();
         let mut levels = build_levels();
         levels.mut_l0(|files| files.push(l0));
+        levels.insert_l2_file(l2_shadowed);
         levels.insert_l2_file(l2);
         let levels = Arc::new(levels);
 
@@ -758,12 +764,14 @@ mod tests {
         });
         let fresh_reader =
             FtsIndexReader::<IntPk>::new(levels.clone(), TABLE_ID, 100, None, None, query.clone());
-        let fresh_hits = fresh_reader.search(&[]).await.unwrap();
-        assert_hits(&fresh_hits, &[(1, 50), (2, 40), (3, 35)]);
+        let fresh_hits = fresh_reader.search_batch(&[]).await.unwrap();
+        assert_eq!(fresh_hits.blocks.len(), 1);
+        assert_hits(&fresh_hits.into_hits(), &[(1, 50), (2, 40), (3, 35)]);
 
         let stale_reader = FtsIndexReader::<IntPk>::new(levels, TABLE_ID, 45, None, None, query);
-        let stale_hits = stale_reader.search(&[]).await.unwrap();
-        assert_hits(&stale_hits, &[(1, 30), (2, 40), (3, 35)]);
+        let stale_hits = stale_reader.search_batch(&[]).await.unwrap();
+        assert_eq!(stale_hits.blocks.len(), 2);
+        assert_hits(&stale_hits.into_hits(), &[(1, 30), (2, 40), (3, 35)]);
     }
 
     #[tokio::test]
@@ -902,7 +910,7 @@ mod tests {
         // soft TopK limit. Give each outer block one final TopK winner.
         let mut docs = vec!["alpha alpha beta beta"; 3 * ROWS_PER_BLOCK];
         docs[ROWS_PER_BLOCK..2 * ROWS_PER_BLOCK].fill("alpha beta beta beta");
-        docs[first_winner] = "alpha alpha alpha alpha";
+        docs[first_winner] = "alpha alpha alpha beta";
         docs[last_winner] = "alpha alpha alpha alpha";
         let directory = index_for_test(&docs)?.finalize_as_dir()?;
 
@@ -966,6 +974,13 @@ mod tests {
         assert_eq!(
             actual,
             [first_winner, last_winner].map(|pk| (pk as i64, pk as u64 + 1))
+        );
+
+        let top_one = reader(1).search_batch(&[]).await?;
+        assert_eq!(top_one.blocks.len(), 1);
+        assert_hits(
+            &top_one.into_hits(),
+            &[(last_winner as i64, last_winner as u64 + 1)],
         );
         Ok(())
     }
