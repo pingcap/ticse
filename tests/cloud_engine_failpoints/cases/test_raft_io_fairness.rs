@@ -327,8 +327,6 @@ fn check_dependency_release_crash_image(
 ) {
     let mut cluster = new_node_cluster(1, 1);
     cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
-    cluster.cfg.raft_store.io_worker_independent_flush = true;
-    cluster.cfg.raft_store.io_worker_independent_row_compaction = true;
     cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
     cluster.cfg.raft_store.raft_worker_max_batch_size = ReadableSize(1);
     cluster.cfg.raft_store.io_worker_min_write_duration = ReadableDuration::millis(0);
@@ -623,8 +621,6 @@ fn test_raft_io_fairness_destroy_clears_self_dependency_without_parent_metadata(
     for fairness_enabled in [false, true] {
         let mut cluster = new_node_cluster(1, 1);
         cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
-        cluster.cfg.raft_store.io_worker_independent_flush = true;
-        cluster.cfg.raft_store.io_worker_independent_row_compaction = true;
         cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
         cluster.cfg.raft_store.io_worker_min_write_duration = ReadableDuration::millis(0);
         cluster.cfg.raft_store.disk_hang_timeout = Some(ReadableDuration::secs(0));
@@ -714,8 +710,6 @@ fn assert_keyspace_prefix_empty(engine: &kvengine::Engine, region_id: u64, keysp
 fn check_deleted_keyspace_merge_crash_image(merge_target: MergeTarget, fairness_enabled: bool) {
     let mut cluster = new_node_cluster(1, 1);
     cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
-    cluster.cfg.raft_store.io_worker_independent_flush = true;
-    cluster.cfg.raft_store.io_worker_independent_row_compaction = true;
     cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
     // Force independently selected peer fragments into separate persists, so
     // an accidentally split commit-merge cannot hide in one physical batch.
@@ -971,8 +965,6 @@ enum SplitShape {
 fn check_split_crash_image(shape: SplitShape, fairness_enabled: bool) {
     let mut cluster = new_node_cluster(1, 1);
     cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
-    cluster.cfg.raft_store.io_worker_independent_flush = true;
-    cluster.cfg.raft_store.io_worker_independent_row_compaction = true;
     cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
     cluster.cfg.raft_store.raft_worker_max_batch_size = ReadableSize(1);
     cluster.cfg.raft_store.io_worker_min_write_duration = ReadableDuration::millis(0);
@@ -1502,9 +1494,15 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
     let mut cluster = maintenance_cluster();
     cluster.cfg.raft_store.enable_kv_engine_meta_diff = meta_diff;
     let relaxed = cut != MaintenanceCut::StoreBarrier;
-    cluster.cfg.raft_store.io_worker_independent_flush = relaxed && op == Maintenance::Flush;
-    cluster.cfg.raft_store.io_worker_independent_row_compaction =
-        relaxed && op == Maintenance::RowCompaction;
+    // Compare the startup defaults with only the operation under test disabled.
+    if !relaxed {
+        match op {
+            Maintenance::Flush => cluster.cfg.raft_store.io_worker_independent_flush = false,
+            Maintenance::RowCompaction => {
+                cluster.cfg.raft_store.io_worker_independent_row_compaction = false;
+            }
+        }
+    }
     start_two_keyspaces(&mut cluster);
     let offender = keyspace_region(&cluster, 42);
     let victim = keyspace_region(&cluster, 44);

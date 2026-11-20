@@ -943,8 +943,8 @@ impl Default for Config {
             aux_worker_max_util: 60,
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_keyspace_fairness: false,
-            io_worker_independent_flush: false,
-            io_worker_independent_row_compaction: false,
+            io_worker_independent_flush: true,
+            io_worker_independent_row_compaction: true,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,
@@ -1505,6 +1505,8 @@ mod tests {
 
         let cfg: Config = toml::from_str("io-worker-keyspace-fairness = true").unwrap();
         assert!(cfg.io_worker_keyspace_fairness);
+        assert!(cfg.io_worker_independent_flush);
+        assert!(cfg.io_worker_independent_row_compaction);
         let serialized = toml::to_string(&cfg).unwrap();
         let decoded: Config = toml::from_str(&serialized).unwrap();
         assert!(decoded.io_worker_keyspace_fairness);

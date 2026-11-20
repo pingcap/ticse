@@ -323,11 +323,12 @@ IO batching.
   eligibility. `pre_propose` forwards the ordinary inline MVCC permission
   from RaftKv into the replicated entry context before encryption and marks
   plain single-peer memtable switches independently of the fairness setting.
-  Two opt-in maintenance paths require a marked PRE_PROCESS log and check local
-  recovery edges at append and commit. Ordinary L0 flushes and size-triggered
-  row rewrites each have a separate startup setting. Only the audited peer and
-  index can pass the final stored-header check, and its manifest follows that
-  same peer stream. Other metadata proposals retain their Store fence.
+  With fairness enabled, ordinary L0 flushes and size-triggered row rewrites
+  are eligible by default. Each can be disabled separately at startup. Both
+  require a marked PRE_PROCESS log and check local recovery edges at append
+  and commit. Only the audited peer and index can pass the final stored-header
+  check, and its manifest follows that same peer stream. Other metadata
+  proposals retain their Store fence.
   Append, committed-entry, and stored-header checks reject missing/unknown
   permission. Overwrite, truncation, and batch merging cannot clear a veto.
   Split, merge, snapshots, dependency removal, and unknown ownership remain

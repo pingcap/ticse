@@ -631,6 +631,11 @@
 ## work remains an ordering barrier.
 # io-worker-keyspace-fairness = false
 
+## With keyspace fairness enabled, allow dependency-free ordinary flushes and
+## size-triggered row SST rewrites to persist independently across peers.
+# io-worker-independent-flush = true
+# io-worker-independent-row-compaction = true
+
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"
 
