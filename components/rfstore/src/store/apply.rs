@@ -2503,37 +2503,15 @@ impl Applier {
         }
     }
 
-    #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn vec_allocated_bytes(&self) -> Option<usize> {
-        Some(
-            tikv_alloc::vec_allocated_bytes(&self.decryption_buf)?
-                + tikv_alloc::vec_allocated_bytes(&self.paused_apply_queue.paused_sequences)?,
-        )
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn retained_capacities(&self) -> Vec<(&'static str, usize)> {
-        vec![
-            ("decryption", self.decryption_buf.capacity()),
-            ("lock_cache", self.lock_cache.capacity()),
-            ("pending_split", self.pending_split.capacity()),
-            ("merge_sources", self.commit_merge_source_tables.capacity()),
-            ("prepared_change_sets", self.prepared_change_sets.capacity()),
-            ("pending_commands", self.pending_cmds.normals.capacity()),
-            (
-                "scheduled_change_sets",
-                self.scheduled_change_sets.capacity(),
-            ),
-            ("paused_apply", self.paused_apply_queue.queue.capacity()),
-            (
-                "paused_sequences",
-                self.paused_apply_queue.paused_sequences.capacity(),
-            ),
-            (
-                "prepared_txn_files",
-                self.prepared_txn_files.entries.capacity(),
-            ),
-        ]
+    /// Scratch capacity and jemalloc bytes for the two Vecs trimmed by Apply.
+    #[cfg(feature = "testexport")]
+    pub(crate) fn cold_memory_sample(&self) -> (usize, Option<usize>) {
+        let allocated = tikv_alloc::vec_allocated_bytes(&self.decryption_buf)
+            .zip(tikv_alloc::vec_allocated_bytes(
+                &self.paused_apply_queue.paused_sequences,
+            ))
+            .map(|(scratch, pauses)| scratch + pauses);
+        (self.decryption_buf.capacity(), allocated)
     }
 
     fn maybe_resume_encryption_apply(&mut self, ctx: &mut ApplyContext) {
@@ -4666,6 +4644,9 @@ mod tests {
         applier.lock_cache.insert(b"key".to_vec(), b"lock".to_vec());
         applier.paused_apply_queue.pause(12, "test");
         applier.prepared_txn_files.insert(15, new_test_txn_file(15));
+        applier.pending_split.reserve(32);
+        applier.commit_merge_source_tables.reserve(32);
+        applier.paused_apply_queue.queue.reserve(32);
         applier.pending_cmds.normals.reserve(32);
         applier.scheduled_change_sets.reserve(32);
         applier.prepared_change_sets.reserve(32);
@@ -4675,6 +4656,9 @@ mod tests {
         assert_eq!(applier.lock_cache.get(b"key".as_slice()).unwrap(), b"lock");
         assert_eq!(applier.paused_apply_queue.paused_sequence(), Some(12));
         assert_eq!(applier.prepared_txn_files.entries.front().unwrap().0, 15);
+        assert_eq!(applier.pending_split.capacity(), 0);
+        assert_eq!(applier.commit_merge_source_tables.capacity(), 0);
+        assert_eq!(applier.paused_apply_queue.queue.capacity(), 0);
         assert_eq!(applier.pending_cmds.normals.capacity(), 0);
         assert_eq!(applier.scheduled_change_sets.capacity(), 0);
         assert_eq!(applier.prepared_change_sets.capacity(), 0);
@@ -4683,12 +4667,9 @@ mod tests {
         applier.paused_apply_queue.unpause("test");
         applier.prepared_txn_files.clear();
         applier.trim_for_cold();
-        assert!(
-            applier
-                .retained_capacities()
-                .iter()
-                .all(|(_, capacity)| *capacity == 0)
-        );
+        assert_eq!(applier.lock_cache.capacity(), 0);
+        assert_eq!(applier.paused_apply_queue.paused_sequences.capacity(), 0);
+        assert_eq!(applier.prepared_txn_files.entries.capacity(), 0);
     }
 
     #[test]

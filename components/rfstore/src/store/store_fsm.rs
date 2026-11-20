@@ -1922,7 +1922,7 @@ impl<'a> StoreMsgHandler<'a> {
                 }
                 callback(snapshot);
             }
-            #[cfg(any(test, feature = "testexport"))]
+            #[cfg(feature = "testexport")]
             StoreMsg::QueryPeerMemory {
                 region_id,
                 callback,
@@ -1931,9 +1931,7 @@ impl<'a> StoreMsgHandler<'a> {
                     let fsm = states.peer_fsm.lock().unwrap();
                     let applier = states.applier.lock().unwrap();
                     let tasks = states.apply_task_state.lock().unwrap();
-                    let mut capacities = fsm.peer.retained_capacities();
-                    capacities.extend(applier.retained_capacities());
-                    capacities.push(("apply_tasks", tasks.pending_msgs.capacity()));
+                    let (decryption_capacity, apply_bytes) = applier.cold_memory_sample();
                     PeerMemorySnapshot {
                         peer_id: fsm.peer_id(),
                         cold: fsm.peer.is_cold(),
@@ -1941,9 +1939,13 @@ impl<'a> StoreMsgHandler<'a> {
                         vec_allocated_bytes: fsm
                             .peer
                             .vec_allocated_bytes()
-                            .zip(applier.vec_allocated_bytes())
+                            .zip(apply_bytes)
                             .map(|(peer, apply)| peer + apply),
-                        capacities,
+                        encryption_capacity: fsm.peer.encryption_buf.capacity(),
+                        decryption_capacity,
+                        queues_released: fsm.peer.raft_group.raft.inflight_buffers_size() == 0
+                            && tasks.pending_msgs.capacity() == 0
+                            && applier.lock_cache.capacity() == 0,
                     }
                 });
                 callback(snapshot);

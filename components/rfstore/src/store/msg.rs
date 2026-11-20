@@ -293,7 +293,7 @@ pub enum StoreMsg {
         region_ids: Arc<HashSet<u64>>,
         callback: Box<dyn FnOnce(ColdPeerStateSnapshot) + Send>,
     },
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(feature = "testexport")]
     QueryPeerMemory {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<PeerMemorySnapshot>) + Send>,
@@ -338,9 +338,9 @@ pub struct ColdPeerStateSnapshot {
     pub non_cold_peers: Vec<NonColdPeerState>,
 }
 
-/// Retained buffer capacities of one peer, sampled without waking it.
-#[cfg(any(test, feature = "testexport"))]
-#[derive(Debug, Default)]
+/// Memory of one replica sampled without waking it.
+#[cfg(feature = "testexport")]
+#[derive(Debug)]
 pub struct PeerMemorySnapshot {
     /// Local replica identity.
     pub peer_id: u64,
@@ -350,10 +350,14 @@ pub struct PeerMemorySnapshot {
     /// trimming.
     pub apply_idle: bool,
     /// Usable jemalloc bytes in this replica's sampled Vec backing allocations.
-    /// Maps, deques and Raft inflights are tracked separately by capacity.
     pub vec_allocated_bytes: Option<usize>,
-    /// Named capacities in elements, except inflight buffers measured in bytes.
-    pub capacities: Vec<(&'static str, usize)>,
+    /// Retained Peer encryption scratch capacity in bytes.
+    pub encryption_capacity: usize,
+    /// Retained Apply decryption scratch capacity in bytes.
+    pub decryption_capacity: usize,
+    /// Raft inflights, the Apply task queue and the lock cache have released
+    /// their storage.
+    pub queues_released: bool,
 }
 
 impl fmt::Debug for StoreMsg {

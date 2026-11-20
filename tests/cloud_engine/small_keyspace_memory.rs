@@ -401,7 +401,11 @@ fn wait_cold_buffers_released(
         if !s.cold || !s.apply_idle {
             return false;
         }
-        if s.capacities.iter().all(|(_, capacity)| *capacity == 0) {
+        if s.queues_released
+            && s.encryption_capacity == 0
+            && s.decryption_capacity == 0
+            && s.vec_allocated_bytes.unwrap_or_default() == 0
+        {
             return true;
         }
         // Advance the production Cold sweep without waiting an hour. An occupied
@@ -488,28 +492,12 @@ fn run_cold_region_memory_test(keyspace_count: u32, mut recorder: Option<MemoryR
             let mut encryption_capacity = 0;
             for (store_id, router) in &routers {
                 let snapshot = wait_peer_memory(router, *store_id, region_id, |s| {
-                    s.apply_idle
-                        && !s.cold
-                        && s.capacities
-                            .iter()
-                            .any(|(name, capacity)| *name == "decryption" && *capacity > 0)
+                    s.apply_idle && !s.cold && s.decryption_capacity > 0
                 });
-                let encryption = snapshot
-                    .capacities
-                    .iter()
-                    .find(|(name, _)| *name == "encryption")
-                    .unwrap()
-                    .1;
-                encryption_capacity += encryption;
+                encryption_capacity += snapshot.encryption_capacity;
                 if let Some(bytes) = snapshot.vec_allocated_bytes {
-                    let decryption = snapshot
-                        .capacities
-                        .iter()
-                        .find(|(name, _)| *name == "decryption")
-                        .unwrap()
-                        .1;
                     assert!(
-                        bytes >= encryption + decryption,
+                        bytes >= snapshot.encryption_capacity + snapshot.decryption_capacity,
                         "region {}, {:?}",
                         region_id,
                         snapshot

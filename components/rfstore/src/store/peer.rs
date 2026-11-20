@@ -1157,7 +1157,8 @@ impl Peer {
         }
     }
 
-    #[cfg(any(test, feature = "testexport"))]
+    /// Usable jemalloc bytes in the five Vecs targeted by the Cold sweep.
+    #[cfg(feature = "testexport")]
     pub(crate) fn vec_allocated_bytes(&self) -> Option<usize> {
         use tikv_alloc::vec_allocated_bytes;
         Some(
@@ -1167,28 +1168,6 @@ impl Peer {
                 + vec_allocated_bytes(&self.down_peer_ids)?
                 + vec_allocated_bytes(&self.check_stale_peers)?,
         )
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn retained_capacities(&self) -> Vec<(&'static str, usize)> {
-        let mut capacities = vec![
-            (
-                "inflight_bytes",
-                self.raft_group.raft.inflight_buffers_size(),
-            ),
-            ("encryption", self.encryption_buf.capacity()),
-            ("proposals", self.proposals.queue.capacity()),
-            ("apply_results", self.pending_apply_results.capacity()),
-            (
-                "admin_commands",
-                self.cmd_epoch_checker.proposed_admin_cmd.capacity(),
-            ),
-            ("pending_peers", self.peers_start_pending_time.capacity()),
-            ("down_peers", self.down_peer_ids.capacity()),
-            ("stale_peers", self.check_stale_peers.capacity()),
-        ];
-        capacities.extend(self.pending_reads.capacities());
-        capacities
     }
 
     /// Stops tracking this peer as cold without recording a runtime state
@@ -6175,6 +6154,31 @@ mod tests {
                 &malformed
             ));
         }
+    }
+
+    #[test]
+    fn test_cold_trim_releases_empty_peer_queues() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _dir) = new_test_engines();
+        let mut fsm = new_test_peer_fsm(engines, &initial_region(1, 1, 1)).unwrap();
+        let peer = &mut fsm.peer;
+        peer.proposals.queue.reserve(8);
+        peer.cmd_epoch_checker.proposed_admin_cmd.reserve(8);
+        peer.peers_start_pending_time.reserve(8);
+        peer.down_peer_ids.reserve(8);
+        peer.check_stale_peers.reserve(8);
+
+        peer.trim_for_cold();
+        assert_eq!(peer.proposals.queue.capacity(), 0);
+        assert_eq!(peer.cmd_epoch_checker.proposed_admin_cmd.capacity(), 0);
+        assert_eq!(peer.peers_start_pending_time.capacity(), 0);
+        assert_eq!(peer.down_peer_ids.capacity(), 0);
+        assert_eq!(peer.check_stale_peers.capacity(), 0);
+        mark_shutdown();
     }
 
     #[test]

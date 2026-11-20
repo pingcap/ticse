@@ -108,14 +108,6 @@ pub struct ReadIndexQueue {
 }
 
 impl ReadIndexQueue {
-    #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn capacities(&self) -> [(&'static str, usize); 2] {
-        [
-            ("read_queue", self.reads.capacity()),
-            ("read_contexts", self.contexts.capacity()),
-        ]
-    }
-
     /// Releases empty queue capacity without changing pending reads or retries.
     pub fn trim_for_cold(&mut self) {
         if self.reads.is_empty() {
