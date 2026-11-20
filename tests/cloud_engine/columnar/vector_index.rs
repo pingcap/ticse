@@ -270,6 +270,7 @@ fn test_build_vector_index() {
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
         fts_delta_cache: FtsDeltaCache::disabled(),
+        fts_prepared_doc_cache: kvengine::table::fts::FtsPreparedDocCache::disabled(),
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,

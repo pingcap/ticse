@@ -274,6 +274,7 @@ fn check_snapshot_cache_rejects_resolve(crossbeam: bool, race: SnapshotRace) {
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
         fts_delta_cache: FtsDeltaCache::disabled(),
+        fts_prepared_doc_cache: kvengine::table::fts::FtsPreparedDocCache::disabled(),
         schema_files: None,
         txn_chunk_manager: engine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled(engine.transition_limiter()),

@@ -3623,7 +3623,10 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
 #[rstest]
 #[case::delta_cache_off(false)]
 #[case::delta_cache_on(true)]
-fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_enabled: bool) {
+fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
+    #[case] delta_cache_enabled: bool,
+    #[values(false, true)] prepared_cache_enabled: bool,
+) {
     ::test_util::init_log_for_test();
 
     let keyspace_id = KEYSPACE_ID;
@@ -3789,7 +3792,17 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     } else {
         FtsDeltaCache::disabled()
     };
-    let snap = SnapAccess::new_with_fts_delta_cache(&shard, fts_delta_cache.clone());
+    let prepared_cache = if prepared_cache_enabled {
+        crate::table::fts::FtsPreparedDocCache::new(crate::table::fts::FtsPreparedDocCacheConfig {
+            cache_cap: tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
+            ..Default::default()
+        })
+        .unwrap()
+    } else {
+        crate::table::fts::FtsPreparedDocCache::disabled()
+    };
+    let snap =
+        SnapAccess::new_with_fts_caches(&shard, fts_delta_cache.clone(), prepared_cache.clone());
     let runtime = engine.fs.get_runtime().handle().clone();
 
     // Newer unindexed delete that should shadow the indexed hit for 1005.
@@ -3850,8 +3863,8 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
         .fts_score_column(false)
         .schema();
     crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
-    let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
-        let mut reader = snap
+    let read_scored = |snapshot: &SnapAccess, read_ts: u64| -> crate::table::columnar::Block {
+        let mut reader = snapshot
             .new_fts_reader(
                 &runtime,
                 table_id,
@@ -3869,7 +3882,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     };
 
     // MVCC / visibility assertions for WithScore.
-    let mut scored_before = read_scored(read_ts_before);
+    let mut scored_before = read_scored(&snap, read_ts_before);
     scored_before.sort();
     let expected_before = new_block::<IntPk>(&scored_schema, |row| {
         row(1001, 50, false, |datum| {
@@ -3910,7 +3923,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     });
     assert!(scored_before.cols_eq(&expected_before, true, &[1, text_col_id]));
 
-    let mut scored_after = read_scored(read_ts_after);
+    let mut scored_after = read_scored(&snap, read_ts_after);
     scored_after.sort();
     let expected_after = new_block::<IntPk>(&scored_schema, |row| {
         row(1001, 50, false, |datum| {
@@ -3946,6 +3959,62 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     for row in 0..scored_after.length() {
         let score = f64::from_le_bytes(score_col_after.get_value(row).unwrap().try_into().unwrap());
         assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    // Recreate the snapshot reader to prove reuse is not tied to QueryCore or
+    // SnapAccess addresses. Prepared rows must use the new reader's statistics.
+    if prepared_cache_enabled {
+        let before = prepared_cache.stats();
+        // Only visible NULL-score rows are prepared: two memtable versions,
+        // plus two immutable sources when their delta index is disabled.
+        assert_eq!(before.preparations, if delta_cache_enabled { 2 } else { 4 });
+        // A new unrelated write outside this read's bounds must not invalidate
+        // preparation for unchanged visible versions.
+        new_write_batch()
+            .table::<IntPk>(&table_schema, |row| {
+                row.v2(2000, 65, |datum| {
+                    datum(2000);
+                    datum("alpha unrelated write");
+                });
+            })
+            .apply_to_cf(&mem, Some(&snap));
+        let reconstructed = SnapAccess::new_with_fts_caches(
+            &shard,
+            fts_delta_cache.clone(),
+            prepared_cache.clone(),
+        );
+        let mut warm_before = read_scored(&reconstructed, read_ts_before);
+        warm_before.sort();
+        let mut warm_after = read_scored(&reconstructed, read_ts_after);
+        warm_after.sort();
+        assert!(warm_before.eq(&scored_before));
+        assert!(warm_after.eq(&scored_after));
+        // Query text changes must still reuse query-independent prepared data.
+        let mut missing = scored_query.info().clone();
+        missing.set_query_text("nonexistenttoken".to_string());
+        let mut missing_reader = reconstructed
+            .new_fts_reader(
+                &runtime,
+                table_id,
+                &missing,
+                scored_schema.clone(),
+                read_ts_after,
+                Some(start_bytes.clone()),
+                end_bytes.clone(),
+            )
+            .unwrap();
+        let missing_output = block_on(async {
+            missing_reader
+                .set_int_handle_range(start, end)
+                .await
+                .unwrap();
+            missing_reader.read_all().await
+        });
+        assert_eq!(missing_output.length(), 0);
+        drop(missing_reader);
+        let after = prepared_cache.stats();
+        assert_eq!(before.preparations, after.preparations);
+        assert!(after.hits > before.hits);
     }
 
     // ========================
@@ -4074,8 +4143,10 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     }
 }
 
-#[test]
-fn test_fts_reader_multi_column_match_expr_conditional_fallback() {
+#[rstest]
+fn test_fts_reader_multi_column_match_expr_conditional_fallback(
+    #[values(false, true)] prepared_cache_enabled: bool,
+) {
     ::test_util::init_log_for_test();
 
     fn standard_index_field(column_id: i64) -> FullTextIndexFieldDef {
@@ -4240,24 +4311,38 @@ fn test_fts_reader_multi_column_match_expr_conditional_fallback() {
         .column(payload_column_id, FieldTypeTp::LongLong)
         .fts_score_column(false)
         .schema();
-    let snap = SnapAccess::new(&shard);
+    let prepared_cache = if prepared_cache_enabled {
+        crate::table::fts::FtsPreparedDocCache::new(crate::table::fts::FtsPreparedDocCacheConfig {
+            cache_cap: tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
+            ..Default::default()
+        })
+        .unwrap()
+    } else {
+        crate::table::fts::FtsPreparedDocCache::disabled()
+    };
+    let snap =
+        SnapAccess::new_with_fts_caches(&shard, FtsDeltaCache::disabled(), prepared_cache.clone());
     let runtime = engine.fs.get_runtime().handle().clone();
-    let mut reader = snap
-        .new_fts_reader(
-            &runtime,
-            table_id,
-            &info,
-            output_schema.clone(),
-            70,
-            None,
-            None,
-        )
-        .unwrap();
-    let mut output = block_on(async {
-        reader.set_unbounded_handle_range().await.unwrap();
-        reader.read_all().await
-    });
-    output.sort();
+    let read = |snapshot: &SnapAccess| {
+        let mut reader = snapshot
+            .new_fts_reader(
+                &runtime,
+                table_id,
+                &info,
+                output_schema.clone(),
+                70,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut output = block_on(async {
+            reader.set_unbounded_handle_range().await.unwrap();
+            reader.read_all().await
+        });
+        output.sort();
+        output
+    };
+    let output = read(&snap);
 
     let expected = new_block::<IntPk>(&output_schema, |row| {
         row(2, 50, false, |datum| {
@@ -4276,6 +4361,18 @@ fn test_fts_reader_multi_column_match_expr_conditional_fallback() {
     let fallback_score = f64::from_le_bytes(score_column.get_value(1).unwrap().try_into().unwrap());
     assert!(indexed_score > 0.0);
     assert_eq!(indexed_score, fallback_score);
+    if prepared_cache_enabled {
+        let before = prepared_cache.stats();
+        let next = SnapAccess::new_with_fts_caches(
+            &shard,
+            FtsDeltaCache::disabled(),
+            prepared_cache.clone(),
+        );
+        assert!(read(&next).eq(&output));
+        let after = prepared_cache.stats();
+        assert_eq!(after.preparations, before.preparations);
+        assert!(after.hits > before.hits);
+    }
 }
 
 #[test]

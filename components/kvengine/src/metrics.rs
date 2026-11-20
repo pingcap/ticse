@@ -65,6 +65,20 @@ pub(crate) fn flush_engine_metrics(stats: &StoreUsageStats) {
     ENGINE_IA_SST_TABLES.set(stats.ia.num_tables as i64);
 }
 
+lazy_static! {
+    pub static ref FTS_PREPARED_DOC_CACHE_LIVE_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_fts_prepared_doc_cache_live_bytes",
+        "Accounted retained FTS documents, including evicted documents pinned by readers"
+    )
+    .unwrap();
+    pub static ref FTS_PREPARED_DOC_CACHE_EVENTS: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_fts_prepared_doc_cache_events_total",
+        "Prepared FTS document cache events, buffered per reader",
+        &["event"]
+    )
+    .unwrap();
+}
+
 make_static_metric! {
     pub label_enum WriteFlowType {
         keys,
