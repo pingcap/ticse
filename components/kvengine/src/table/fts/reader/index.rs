@@ -476,26 +476,25 @@ fn retain_hit_blocks<Pk: PkType>(
     if blocks.is_empty() {
         return;
     }
-    let mut slots = vec![None; blocks.len()];
+    let mut slot_remap = vec![None; blocks.len()];
     for hit in hits.iter() {
         if let CandidatePk::Dedicated(pos) = hit.pk {
-            slots[pos.block_slot] = Some(0);
+            slot_remap[pos.block_slot] = Some(pos.block_slot);
         }
     }
-    let mut next = 0;
-    let mut slots_iter = slots.iter_mut();
-    blocks.retain(|_| {
-        if let Some(slot) = slots_iter.next().unwrap() {
-            *slot = next;
-            next += 1;
-            true
-        } else {
-            false
-        }
-    });
+
+    // Compact in old slot order and record the new slot for each kept block.
+    let mut kept = 0;
+    for slot in slot_remap.iter_mut().flatten() {
+        blocks.swap(*slot, kept);
+        *slot = kept;
+        kept += 1;
+    }
+    blocks.truncate(kept);
+
     for hit in hits {
         if let CandidatePk::Dedicated(pos) = &mut hit.pk {
-            pos.block_slot = slots[pos.block_slot].unwrap();
+            pos.block_slot = slot_remap[pos.block_slot].unwrap();
         }
     }
 }
