@@ -221,6 +221,12 @@ fn copy_raft_image(source: &Path, target: &Path) {
     .unwrap();
 }
 
+fn open_raft_image(path: &Path, mut cfg: rfengine::RfEngineConfig) -> rfengine::RfEngine {
+    cfg.wal_sync_dir = path.join("wal").display().to_string();
+    cfg.wal_secondary_dir = path.join("wal2").display().to_string();
+    rfengine::RfEngine::open(&path.join("rfengine"), &cfg, Some(path), None).unwrap()
+}
+
 fn capture_crash_images_with<T: Send + 'static>(
     cluster: &Cluster<NodeCluster>,
     io_pause: Arc<Pause>,
@@ -235,9 +241,7 @@ fn capture_crash_images_with<T: Send + 'static>(
     let before_source_dir = source_dir.clone();
     let before = images.before.clone();
     let after = images.after.clone();
-    let mut image_cfg = cluster.cfg.rfengine.clone();
-    image_cfg.wal_sync_dir = after.path().join("wal").display().to_string();
-    image_cfg.wal_secondary_dir = after.path().join("wal2").display().to_string();
+    let image_cfg = cluster.cfg.rfengine.clone();
     let armed = Arc::new(AtomicBool::new(false));
     let before_armed = armed.clone();
     let after_armed = armed.clone();
@@ -256,13 +260,7 @@ fn capture_crash_images_with<T: Send + 'static>(
             // durable. The other copy may still have a shorter tail. Opening
             // this image reads the WAL instead of the engine's ahead-of-IO state.
             copy_image(&source_dir, after.path());
-            let prefix = rfengine::RfEngine::open(
-                &after.path().join("rfengine"),
-                &image_cfg,
-                Some(after.path()),
-                None,
-            )
-            .unwrap();
+            let prefix = open_raft_image(after.path(), image_cfg.clone());
             let result = inspect(&prefix);
             prefix.stop_worker(false);
             drop(prefix);
@@ -1302,6 +1300,20 @@ fn wait_for_io_submission(router: &RaftRouter, region_id: u64) {
     assert_eq!(rx.recv_timeout(TIMEOUT).unwrap().unwrap().id, region_id);
 }
 
+fn row_key(ks: u32) -> Vec<u8> {
+    [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat()
+}
+
+fn force_switch(router: &RaftRouter, region_id: u64) {
+    router.send_casual_msg(
+        region_id,
+        CasualMessage::ForceSwitchMemTable {
+            current_size: 1,
+            callback: Callback::None,
+        },
+    );
+}
+
 fn put_version(
     router: &RaftRouter,
     region: &metapb::Region,
@@ -1336,147 +1348,129 @@ fn put_version(
 
 #[test]
 fn test_independent_memtable_switch_recovers_overtaking_victim() {
+    check_memtable_switch_recovery(true);
+}
+
+#[test]
+fn test_memtable_switch_is_marked_and_recovers_with_fairness_disabled() {
+    check_memtable_switch_recovery(false);
+}
+
+fn check_memtable_switch_recovery(fairness_enabled: bool) {
     let mut cluster = maintenance_cluster(1);
+    cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
     start_two_keyspaces(&mut cluster);
     let offender = keyspace_region(&cluster, 42);
     let victim = keyspace_region(&cluster, 44);
-    let offender_id = offender.get_peers()[0].id;
-    let victim_id = victim.get_peers()[0].id;
-    assert_ne!(offender_id, victim_id);
-    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
-    let offender_key = key(42);
-    let victim_key = key(44);
+    let (offender_peer, victim_peer) = (offender.peers[0].id, victim.peers[0].id);
+    let (offender_key, victim_key) = (row_key(42), row_key(44));
     let raft = cluster.get_raft_engine(STORE_ID);
-    assert_eq!(raft.get_peer_stats(offender_id).keyspace_id, 42);
-    assert_eq!(raft.get_peer_stats(victim_id).keyspace_id, 44);
     let router = cluster.sim.rl().get_router(STORE_ID).unwrap();
-
     let put = |region: &metapb::Region, key: &[u8], value: &[u8], ts| {
         put_version(&router, region, key, value, ts, false)
     };
     let before = vec![b'o'; 256 * 1024];
-    assert!(
-        !put(&victim, &victim_key, b"v-before", 10)
-            .recv_timeout(TIMEOUT)
-            .unwrap()
-            .get_header()
-            .has_error()
-    );
-    // Charge the offender through the real fair queue so a later victim can pass
-    // it.
-    assert!(
-        !put(&offender, &offender_key, &before, 10)
-            .recv_timeout(TIMEOUT)
-            .unwrap()
-            .get_header()
-            .has_error()
-    );
+    must_write(put(&victim, &victim_key, b"v-before", 10));
+    // Charge the offender first so an eligible victim can overtake it.
+    must_write(put(&offender, &offender_key, &before, 10));
 
     let pauses = Pauses {
         flush: Arc::default(),
         io: Arc::default(),
     };
     let stage_guard = pause_io(&mut cluster, pauses.flush.clone());
-    let switch_idx = raft.get_peer_stats(offender_id).last_idx + 1;
-    let victim_idx = raft.get_peer_stats(victim_id).last_idx + 1;
-
-    // Submit in distinct producer turns while the physical writer is paused.
-    router.send_casual_msg(
-        offender.id,
-        CasualMessage::ForceSwitchMemTable {
-            current_size: 1,
-            callback: Callback::None,
-        },
-    );
+    let switch_idx = raft.get_peer_stats(offender_peer).last_idx + 1;
+    let victim_idx = raft.get_peer_stats(victim_peer).last_idx + 1;
+    force_switch(&router, offender.id);
     wait_until(
-        || raft.get_raft_entry(offender_id, switch_idx).is_some(),
-        "offender switch queued",
+        || raft.get_raft_entry(offender_peer, switch_idx).is_some(),
+        "offender switch staged",
     );
     assert_eq!(
-        raft.get_raft_entry(offender_id, switch_idx)
+        raft.get_raft_entry(offender_peer, switch_idx)
             .unwrap()
             .context
             .as_ref(),
         &[0x40]
     );
-    let _victim_response = put(&victim, &victim_key, b"v-after", 30);
+    let _victim = put(&victim, &victim_key, b"v-after", 30);
     wait_until(
-        || raft.get_raft_entry(victim_id, victim_idx).is_some(),
+        || raft.get_raft_entry(victim_peer, victim_idx).is_some(),
         "victim queued after switch",
     );
-    let _offender_response = put(&offender, &offender_key, b"o-after", 30);
+    let _offender = put(&offender, &offender_key, b"o-after", 30);
     wait_until(
-        || raft.get_raft_entry(offender_id, switch_idx + 1).is_some(),
+        || raft.get_raft_entry(offender_peer, switch_idx + 1).is_some(),
         "offender version queued after switch",
     );
 
-    let wal = |engine: &rfengine::RfEngine, peer, last| {
-        (engine.get_peer_stats(peer).first_idx..=last)
-            .map(|i| engine.get_raft_entry(peer, i).unwrap())
-            .collect::<Vec<_>>()
+    // With fairness off, recover with both versions around the durable switch.
+    // With fairness on, stop at the first write and prove the victim overtook it.
+    let offender_end = if fairness_enabled {
+        switch_idx - 1
+    } else {
+        switch_idx + 1
     };
-    let offender_prefix = wal(&raft, offender_id, switch_idx - 1);
-    let victim_prefix = wal(&raft, victim_id, victim_idx);
-    // Stop at whichever stream advances first. Selecting the switch first
-    // must fail this oracle, even if the victim eventually persists too.
-    let (images, capture_guard, captured) =
+    let offender_prefix = wal_prefix(&raft, offender_peer, offender_end);
+    let victim_prefix = wal_prefix(&raft, victim_peer, victim_idx);
+    let (images, guard, captured) =
         capture_crash_images(&cluster, pauses.io.clone(), move |disk| {
-            let ends = (
-                disk.get_peer_stats(offender_id).last_idx,
-                disk.get_peer_stats(victim_id).last_idx,
-            );
-            (ends.0 >= switch_idx || ends.1 >= victim_idx).then_some(ends)
+            let off = disk.get_peer_stats(offender_peer).last_idx;
+            let vic = disk.get_peer_stats(victim_peer).last_idx;
+            let reached_cut = if fairness_enabled {
+                off >= switch_idx || vic >= victim_idx
+            } else {
+                off >= offender_end && vic >= victim_idx
+            };
+            reached_cut.then_some((off, vic))
         });
     pauses.flush.release();
-    assert_eq!(
-        captured.recv_timeout(TIMEOUT).unwrap(),
-        (switch_idx - 1, victim_idx)
-    );
+    let ends = captured.recv_timeout(TIMEOUT).unwrap();
     pauses.io.release();
-    drop(capture_guard);
+    drop(guard);
     drop(stage_guard);
+    assert_eq!(ends, (offender_end, victim_idx));
     cluster.stop_node(STORE_ID);
 
-    // Discard everything the old worker drained during teardown. Restart the
-    // full node from the captured physical prefix.
     let image = Arc::try_unwrap(images.after).unwrap();
     let _old_dir = cluster.engine_dirs.insert(STORE_ID, image);
     cluster.run_node(STORE_ID).unwrap();
     let reopened = cluster.get_raft_engine(STORE_ID);
-    assert_eq!(wal(&reopened, offender_id, switch_idx - 1), offender_prefix);
-    assert_eq!(wal(&reopened, victim_id, victim_idx), victim_prefix);
+    assert_eq!(
+        wal_prefix(&reopened, offender_peer, offender_end),
+        offender_prefix
+    );
+    assert_eq!(
+        wal_prefix(&reopened, victim_peer, victim_idx),
+        victim_prefix
+    );
     let engine = cluster.get_engine(STORE_ID);
-    // The single voter can commit its durable victim entry upon reelection.
-    wait_until(
-        || {
-            engine.get_snap_access(victim.id).is_some_and(|snap| {
-                snap.get(kvengine::WRITE_CF, &victim_key, 30).get_value() == b"v-after"
-            })
-        },
-        "victim version to be applied from the recovered WAL",
-    );
-    let offender_snap = engine.get_snap_access(offender.id).unwrap();
-    let victim_snap = engine.get_snap_access(victim.id).unwrap();
-    for ts in [10, 30] {
-        assert_eq!(
-            offender_snap
-                .get(kvengine::WRITE_CF, &offender_key, ts)
-                .get_value(),
-            before.as_slice()
+    let offender_after = if fairness_enabled {
+        before.as_slice()
+    } else {
+        b"o-after"
+    };
+    for (region, key, first, second) in [
+        (&offender, &offender_key, before.as_slice(), offender_after),
+        (
+            &victim,
+            &victim_key,
+            b"v-before".as_slice(),
+            b"v-after".as_slice(),
+        ),
+    ] {
+        // The durable suffix may need the single voter to commit after restart.
+        wait_until(
+            || {
+                engine
+                    .get_snap_access(region.id)
+                    .is_some_and(|snap| snap.get(kvengine::WRITE_CF, key, 30).get_value() == second)
+            },
+            "recovered latest version",
         );
+        let snap = engine.get_snap_access(region.id).unwrap();
+        assert_eq!(snap.get(kvengine::WRITE_CF, key, 10).get_value(), first);
     }
-    assert_eq!(
-        victim_snap
-            .get(kvengine::WRITE_CF, &victim_key, 10)
-            .get_value(),
-        b"v-before"
-    );
-    assert_eq!(
-        victim_snap
-            .get(kvengine::WRITE_CF, &victim_key, 30)
-            .get_value(),
-        b"v-after"
-    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1531,9 +1525,8 @@ fn prepare_maintenance(
     publish: Arc<Pause>,
 ) -> (FailpointGuard, RowValues) {
     let offender_peer = offender.peers[0].id;
-    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
     // Start from a nonempty, recoverable manifest on both sides of the cut.
-    let seed = [key(42), b"seed".to_vec()].concat();
+    let seed = [row_key(42), b"seed".to_vec()].concat();
     let mut rows = vec![(seed.clone(), b"first SST".to_vec())];
     must_write(put_version(
         router,
@@ -1543,16 +1536,7 @@ fn prepare_maintenance(
         20,
         op == Maintenance::RowCompaction,
     ));
-    let switch = || {
-        router.send_casual_msg(
-            offender.id,
-            CasualMessage::ForceSwitchMemTable {
-                current_size: 1,
-                callback: Callback::None,
-            },
-        )
-    };
-    switch();
+    force_switch(router, offender.id);
     wait_until(
         || {
             !load_raft_engine_meta(raft, offender_peer)
@@ -1576,7 +1560,7 @@ fn prepare_maintenance(
         publish.wait();
     });
     for generation in 0..16u8 {
-        let mut k = key(42);
+        let mut k = row_key(42);
         k.push(generation);
         let value = vec![generation; 64 * 1024];
         // The extra CF forces a physical SST rewrite instead of an L0 move-down.
@@ -1590,7 +1574,7 @@ fn prepare_maintenance(
         ));
         rows.push((k, value));
         let prev = load_raft_engine_meta(raft, offender_peer).unwrap();
-        switch();
+        force_switch(router, offender.id);
         if op == Maintenance::Flush {
             received.recv_timeout(TIMEOUT).unwrap();
             break;
@@ -1625,8 +1609,7 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
     let victim_peer = victim.peers[0].id;
     let raft = cluster.get_raft_engine(STORE_ID);
     let router = cluster.sim.rl().get_router(STORE_ID).unwrap();
-    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
-    let vk = key(44);
+    let vk = row_key(44);
     must_write(put_version(&router, &victim, &vk, b"before", 10, false));
 
     let publish = Arc::new(Pause::default());
@@ -1696,7 +1679,7 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
         "victim append queued second",
     );
     // An independent write behind maintenance must remain in the offender stream.
-    let _later = put_version(&router, &offender, &key(42), b"later", 40, false);
+    let _later = put_version(&router, &offender, &row_key(42), b"later", 40, false);
     wait_until(
         || {
             raft.get_raft_entry(offender_peer, maintenance_idx + 1)
@@ -1745,16 +1728,7 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
     // Inspect the physical prefix before starting background workers. Recovery
     // may legitimately publish a replacement flush for the same memtable.
     let image = Arc::try_unwrap(images.after).unwrap();
-    let mut cfg = cluster.cfg.rfengine.clone();
-    cfg.wal_sync_dir = image.path().join("wal").display().to_string();
-    cfg.wal_secondary_dir = image.path().join("wal2").display().to_string();
-    let disk = rfengine::RfEngine::open(
-        &image.path().join("rfengine"),
-        &cfg,
-        Some(image.path()),
-        None,
-    )
-    .unwrap();
+    let disk = open_raft_image(image.path(), cluster.cfg.rfengine.clone());
     assert_eq!(wal_prefix(&disk, victim_peer, victim_idx), victim_prefix);
     assert_eq!(
         wal_prefix(&disk, offender_peer, maintenance_idx - 1),
@@ -1917,7 +1891,7 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     let leader_raft = cluster.get_raft_engine(LEADER_STORE);
     let victim_router = cluster.sim.rl().get_router(STORE_ID).unwrap();
     let leader_router = cluster.sim.rl().get_router(LEADER_STORE).unwrap();
-    let victim_key = [ApiV2::get_txn_keyspace_prefix(44).as_slice(), b"row"].concat();
+    let victim_key = row_key(44);
     must_write(put_version(
         &victim_router,
         &victim,
@@ -2016,63 +1990,40 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     wait_for_io_submission(&victim_router, victim.id);
     let follower_prefix = wal_prefix(&raft, follower_peer, maintenance_index);
     let victim_prefix = wal_prefix(&raft, victim_peer, victim_index);
-    let (images, cut_guard, captured) =
+    let (_images, cut_guard, captured) =
         capture_crash_images_with(&cluster, pauses.io.clone(), copy_raft_image, move |disk| {
             let manifest = load_raft_engine_meta(disk, follower_peer).unwrap();
-            let victim_durable = disk.get_raft_entry(victim_peer, victim_index).is_some();
-            let manifest_durable = manifest.sequence == maintenance_index;
-            (victim_durable || manifest_durable).then_some((manifest_durable, victim_durable))
+            let victim_end = disk.get_peer_stats(victim_peer).last_idx;
+            (victim_end >= victim_index || manifest.sequence == maintenance_index).then(|| {
+                (
+                    manifest,
+                    wal_prefix(disk, follower_peer, maintenance_index),
+                    wal_prefix(disk, victim_peer, victim_end),
+                )
+            })
         });
 
-    // The first durable cut contains exactly one of the competing writes.
+    // Compare data read from the first durable WAL cut. The capture callback
+    // opened that copy already, so there is no second reopen on the test thread.
     pauses.flush.release();
-    let first = captured.recv_timeout(TIMEOUT).unwrap();
+    let (manifest, durable_follower, durable_victim) = captured.recv_timeout(TIMEOUT).unwrap();
     pauses.io.release();
     drop(cut_guard);
+    assert_eq!(durable_follower, follower_prefix);
     assert_eq!(
-        first,
-        (acquire_recovery_edge, !acquire_recovery_edge),
-        "{op:?}"
-    );
-
-    // Capture is disarmed before notification. The released IO callback can
-    // still hold its reference until it returns, so borrow the completed image.
-    let image = images.after.path();
-    let mut cfg = cluster.cfg.rfengine.clone();
-    cfg.wal_sync_dir = image.join("wal").display().to_string();
-    cfg.wal_secondary_dir = image.join("wal2").display().to_string();
-    let disk = rfengine::RfEngine::open(&image.join("rfengine"), &cfg, Some(image), None).unwrap();
-    assert_eq!(
-        wal_prefix(&disk, follower_peer, maintenance_index),
-        follower_prefix
-    );
-    let victim_end = if acquire_recovery_edge {
-        victim_index - 1
-    } else {
-        victim_index
-    };
-    assert_eq!(
-        wal_prefix(&disk, victim_peer, victim_end),
+        durable_victim,
         victim_prefix[..victim_prefix.len() - usize::from(acquire_recovery_edge)],
+        "{op:?}, recovery edge {acquire_recovery_edge}"
     );
-    let manifest = load_raft_engine_meta(&disk, follower_peer).unwrap();
     let expected = if acquire_recovery_edge {
         new_manifest
     } else {
         old_manifest
     };
-    assert_eq!(disk.get_peer_stats(victim_peer).last_idx, victim_end);
     assert_eq!(manifest.sequence, expected.sequence);
-    let actual_snapshot = manifest.get_snapshot();
-    let expected_snapshot = expected.get_snapshot();
-    assert_eq!(
-        actual_snapshot.data_sequence,
-        expected_snapshot.data_sequence
-    );
-    // ShardMeta holds files in a map, so serialization order can differ across
-    // opens.
-    assert_eq!(row_files(actual_snapshot), row_files(expected_snapshot));
-    disk.stop_worker(false);
+    let (actual, expected) = (manifest.get_snapshot(), expected.get_snapshot());
+    assert_eq!(actual.data_sequence, expected.data_sequence);
+    assert_eq!(row_files(actual), row_files(expected));
 }
 
 #[test]

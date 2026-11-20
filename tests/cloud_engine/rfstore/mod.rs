@@ -19,7 +19,6 @@ mod test_joint_consensus;
 mod test_large_raft_entry;
 mod test_latency;
 mod test_lease_read;
-mod test_memtable_switch;
 mod test_merge;
 mod test_prevote;
 mod test_region_heartbeat;
