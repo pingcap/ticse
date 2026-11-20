@@ -3353,6 +3353,18 @@ impl table::Iterator for PrefixedRowIterator {
         self.iter.value()
     }
 
+    fn version(&self) -> u64 {
+        self.iter.version()
+    }
+
+    fn meta(&self) -> u8 {
+        self.iter.meta()
+    }
+
+    fn value_len(&self) -> usize {
+        self.iter.value_len()
+    }
+
     fn valid(&self) -> bool {
         if !self.iter.valid() {
             return false;
@@ -3480,9 +3492,7 @@ impl ColumnarReader for RowMvccReader {
 
             // For the current handle (row key), walk versions in descending order
             // and pick the first version <= read_ts.
-            while self.row_reader.iter.valid()
-                && self.row_reader.iter.value().version > self.read_ts
-            {
+            while self.row_reader.iter.valid() && self.row_reader.iter.version() > self.read_ts {
                 if next_version_async!(self.row_reader.iter) {
                     continue;
                 }
@@ -3492,7 +3502,7 @@ impl ColumnarReader for RowMvccReader {
             if !self.row_reader.iter.valid() {
                 break;
             }
-            if self.row_reader.iter.value().version > self.read_ts {
+            if self.row_reader.iter.version() > self.read_ts {
                 // A safety net: in case the iterator can't advance versions but
                 // also can't advance keys, avoid an infinite loop.
                 next_async!(self.row_reader.iter);

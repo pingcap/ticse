@@ -224,11 +224,11 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
 
     #[inline]
     async fn seek_iter_to_version(iter: &mut dyn TableIterator, version: u64) -> bool {
-        if version >= iter.value().version {
+        if version >= iter.version() {
             return true;
         }
         while next_version_async!(iter) {
-            if version >= iter.value().version {
+            if version >= iter.version() {
                 return true;
             }
         }
@@ -867,6 +867,18 @@ mod tests {
 
         fn value(&self) -> Value {
             self.inner.value()
+        }
+
+        fn version(&self) -> u64 {
+            self.inner.version()
+        }
+
+        fn meta(&self) -> u8 {
+            self.inner.meta()
+        }
+
+        fn value_len(&self) -> usize {
+            self.inner.value_len()
         }
 
         fn valid(&self) -> bool {

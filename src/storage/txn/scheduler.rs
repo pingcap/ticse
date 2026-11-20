@@ -38,7 +38,6 @@ use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::{atomic::AtomicCell, utils::CachePadded};
-use engine_traits::CF_LOCK;
 use futures::{StreamExt, compat::Future01CompatExt};
 use kvengine::{IoType, ToEncryptionState};
 use kvproto::{
@@ -215,9 +214,9 @@ struct CmdTimer {
 fn can_move_to_in_memory_pessimistic_lock_table(to_be_write: &WriteData) -> bool {
     // The in-memory lock table stores `PessimisticLock` structs only. Shared
     // pessimistic lock acquisition goes through `MvccTxn::put_shared_locks`,
-    // which emits `Modify::Put(CF_LOCK, ..., SharedLocks::to_bytes())`. Reject
-    // those modifies here so shared locks always fall back to raft proposal and
-    // are persisted by every peer.
+    // which emits `Modify::PutLock(..., SharedLocks::to_bytes())`.
+    // Reject those modifies here so shared locks always fall back to raft
+    // proposal and are persisted by every peer.
     to_be_write
         .modifies
         .iter()
@@ -2030,6 +2029,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // IMPORTANT: Make sure lock guards do not live across `.await` points. The
         // async write event stream below is awaited and is spawned into the
         // sched pool, so the whole future must be `Send`.
+        let _write_timer = SCHED_PROCESSING_WRITE_HISTOGRAM_VEC
+            .with_label_values(&[tag.get_str()])
+            .start_timer();
         let mut res = {
             let txn_ext2 = txn_ext.clone();
             let mut pessimistic_locks_guard = txn_ext2
@@ -2045,9 +2047,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         .modifies
                         .iter()
                         .filter_map(|write| match write {
-                            Modify::Put(cf, key, ..) | Modify::Delete(cf, key)
-                                if *cf == CF_LOCK =>
-                            {
+                            Modify::PutLock(key, ..) | Modify::DeleteLock(key) => {
                                 locks.get_mut(key).map(|(_, deleted)| {
                                     *deleted = true;
                                     key.to_owned()
@@ -4096,7 +4096,7 @@ mod tests {
         assert!(can_move_to_in_memory_pessimistic_lock_table(&write_data));
 
         let write_data = WriteData::new(
-            vec![Modify::Put(CF_LOCK, key, vec![b'H'])],
+            vec![Modify::PutLock(key, vec![b'H'])],
             txn_types::TxnExtra::default(),
             None,
         );

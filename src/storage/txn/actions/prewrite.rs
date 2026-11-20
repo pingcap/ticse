@@ -1267,8 +1267,7 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-            engine_traits::CF_LOCK,
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutLock(
             Key::from_raw(key),
             shared_locks.to_bytes(),
         )]);
@@ -2611,8 +2610,6 @@ pub mod tests {
 
     #[test]
     fn test_inherit_last_change_ts_from_pessimistic_lock() {
-        use engine_traits::CF_LOCK;
-
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
         let key = b"k";
         let put_lock =
@@ -2629,11 +2626,12 @@ pub mod tests {
                 )
                 .set_last_change(last_change_ts.into(), versions_to_last_change);
                 engine
-                    .put_cf(
+                    .write(
                         Default::default(),
-                        CF_LOCK,
-                        Key::from_raw(key),
-                        lock.to_bytes(),
+                        tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutLock(
+                            Key::from_raw(key),
+                            lock.to_bytes(),
+                        )]),
                     )
                     .unwrap();
             };

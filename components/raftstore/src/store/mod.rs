@@ -20,7 +20,6 @@ mod worker;
 pub use self::{
     config::Config,
     memory::*,
-    metrics::RAFT_ENTRY_FETCHES_VEC,
     msg::{
         Callback, CasualMessage, ExtCallback, InspectedRaftMessage, MergeResultKind, PeerMsg,
         PeerTick, RaftCmdExtraOpts, RaftCommand, ReadCallback, ReadResponse, SignificantMsg,

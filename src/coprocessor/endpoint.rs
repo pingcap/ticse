@@ -29,6 +29,7 @@ use concurrency_manager::ConcurrencyManager;
 use futures::{
     channel::{mpsc, oneshot},
     prelude::*,
+    stream::FuturesUnordered,
 };
 use futures_util::future::join_all;
 use kvengine::{
@@ -2568,7 +2569,7 @@ pub async fn prefetch_ia_remote_segments(
     let keyspace_id = snap_access.get_keyspace_id();
     let from_ia_region = snap_access.from_ia_region();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut inline_tasks = vec![];
+    let inline_tasks = snap_ctx.prepare_on_caller.then(FuturesUnordered::new);
     for (ident, ftype) in segments {
         let reservation = reservations.next();
         let tag = tag.to_string();
@@ -2593,7 +2594,7 @@ pub async fn prefetch_ia_remote_segments(
                 }
             }).await
         };
-        if snap_ctx.prepare_on_caller {
+        if let Some(inline_tasks) = &inline_tasks {
             let ia_mgr = ia_mgr.clone();
             inline_tasks.push(async move {
                 let mut task = std::pin::pin!(task);
@@ -2610,28 +2611,26 @@ pub async fn prefetch_ia_remote_segments(
     }
 
     let collect = async move {
-        if snap_ctx.prepare_on_caller {
-            Ok(join_all(inline_tasks).await)
-        } else {
-            // Own the spawned tasks so timeout/drop also cancels their reservations.
-            let mut results = Vec::with_capacity(tasks.len());
-            while let Some(result) = tasks.join_next().await {
-                results.push(result.map_err(|err| -> Error {
-                    box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
-                })?);
+        let mut retained = Vec::new();
+        if let Some(mut inline_tasks) = inline_tasks {
+            while let Some(segment) = inline_tasks.try_next().await? {
+                retained.extend(segment);
             }
-            Ok::<_, Error>(results)
+            return Ok(retained);
         }
+        while let Some(result) = tasks.join_next().await {
+            let segment = result.map_err(|err| -> Error {
+                box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
+            })??;
+            if let Some(segment) = segment {
+                retained.push(segment);
+            }
+        }
+        Ok::<_, Error>(retained)
     };
     match timeout_at(deadline, collect).await {
         Ok(res) => {
-            let res = res?;
-            let retained = res
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
+            let retained = res?;
             let cache_hit = (total_segments - prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
                 "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);

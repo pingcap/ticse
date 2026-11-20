@@ -133,7 +133,7 @@ pub trait Iterator: Send {
     fn next_with_stats(&mut self, stats: &mut IterStats) {
         self.next().await;
         if self.valid() {
-            stats.record_kv(self.key().len(), self.value().value_len());
+            stats.record_kv(self.key().len(), self.value_len());
         }
     }
 
@@ -156,7 +156,7 @@ pub trait Iterator: Send {
     fn next_version_with_stats(&mut self, stats: &mut IterStats) -> bool {
         let res = self.next_version().await;
         if res && self.valid() {
-            stats.record_kv(self.key().len(), self.value().value_len());
+            stats.record_kv(self.key().len(), self.value_len());
         }
         res
     }
@@ -186,6 +186,28 @@ pub trait Iterator: Send {
 
     fn value(&self) -> Value;
 
+    /// Returns the current entry's version. The iterator must be valid.
+    ///
+    /// Encoded-row iterators and forwarding adapters override this so version
+    /// filtering does not materialize the value payload.
+    fn version(&self) -> u64 {
+        self.value().version
+    }
+
+    /// Returns the current entry's metadata flags without requiring its
+    /// payload. The iterator must be valid.
+    fn meta(&self) -> u8 {
+        self.value().meta
+    }
+
+    /// Returns the exact logical payload length, excluding user metadata and
+    /// the encoded Value header. The iterator must be valid.
+    ///
+    /// Encoded-row iterators can return this without encoding the payload.
+    fn value_len(&self) -> usize {
+        self.value().value_len()
+    }
+
     fn valid(&self) -> bool;
 
     /// Collects leaf cursor states, including EOF, for scanner assertions.
@@ -193,17 +215,17 @@ pub trait Iterator: Send {
     fn collect_source_cursors(&self, cursors: &mut Vec<Option<SourceCursor>>) {
         cursors.push(self.valid().then(|| SourceCursor {
             key: self.key().to_vec(),
-            version: self.value().version,
+            version: self.version(),
         }));
     }
 
     #[maybe_async]
     async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> bool {
-        if version >= self.value().version {
+        if version >= self.version() {
             return true;
         }
         while next_version!(self, stats).await {
-            if version >= self.value().version {
+            if version >= self.version() {
                 return true;
             }
         }
