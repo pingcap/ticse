@@ -1644,6 +1644,10 @@ impl IoWorker {
                 }
             }
 
+            #[cfg(feature = "failpoints")]
+            if self.engine.get_engine_id() == 1 {
+                fail_point!("rfstore_before_io_fair_lookahead_on_store_1");
+            }
             let available = self
                 .receiver
                 .len()
