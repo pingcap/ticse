@@ -1238,11 +1238,7 @@ impl ReadPoolHandle {
                     CommandPri::Low => read_pool_low,
                 };
 
-                if tracked {
-                    pool.spawn(f)?;
-                } else {
-                    pool.spawn_gated_untracked(f)?;
-                }
+                pool.spawn_with_tracking(f, tracked)?;
             }
             ReadPoolHandle::Yatp {
                 pool_name,
@@ -1356,18 +1352,19 @@ impl ReadPoolHandle {
                     keyspace_id,
                     fair_cpu_admission,
                 );
-                let task_body = async move {
-                    let _keyspace_task_permit = keyspace_task_permit;
-                    tikv_util::init_task_local(f).await;
-                    if track_task_count {
-                        running_tasks.dec();
-                    }
-                };
-                let task_cell = if tracked {
-                    TaskCell::new(TrackedFuture::new(task_body), extras)
-                } else {
-                    TaskCell::new(TrackedFuture::new_untracked(task_body), extras)
-                };
+                let task_cell = TaskCell::new(
+                    TrackedFuture::new_with_tracking(
+                        async move {
+                            let _keyspace_task_permit = keyspace_task_permit;
+                            tikv_util::init_task_local(f).await;
+                            if track_task_count {
+                                running_tasks.dec();
+                            }
+                        },
+                        tracked,
+                    ),
+                    extras,
+                );
                 remote.spawn(task_cell);
             }
         }
