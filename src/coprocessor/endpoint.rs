@@ -1042,12 +1042,14 @@ impl<E: Engine> Endpoint<E> {
                     0 => None,
                     i => Some(i),
                 };
-                remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
-                    &dag,
-                    &req_ctx,
-                    remote_ctx.as_ref(),
-                    paging_size,
-                );
+                if !is_streaming {
+                    remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
+                        &dag,
+                        &req_ctx,
+                        remote_ctx.as_ref(),
+                        paging_size,
+                    );
+                }
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 let fallback_read_limiter = self.read_limiter.clone();
@@ -1066,13 +1068,17 @@ impl<E: Engine> Endpoint<E> {
                         })
                         .unwrap_or_default();
                 builder = Box::new(move |snap, req_ctx| {
-                    let remote_handler = try_remote_dag_handler(
-                        snap.get_kvengine_snap(),
-                        &dag,
-                        req_ctx,
-                        remote_ctx,
-                        paging_size,
-                    );
+                    let remote_handler = if is_streaming {
+                        None
+                    } else {
+                        try_remote_dag_handler(
+                            snap.get_kvengine_snap(),
+                            &dag,
+                            req_ctx,
+                            remote_ctx,
+                            paging_size,
+                        )
+                    };
                     let remote_tag = snap
                         .get_kvengine_snap()
                         .map(|snap| remote_cop_request_tag(snap, req_ctx))
@@ -4341,8 +4347,7 @@ mod tests {
         let mut copr = build_db9_test_endpoint(engine.clone());
         copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
             remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
-            // Keep the request local: the remote fallback handler does not support streaming.
-            remote_coprocessor_min_blocks_size: usize::MAX,
+            remote_coprocessor_min_blocks_size: 0,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
             remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
