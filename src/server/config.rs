@@ -432,20 +432,8 @@ pub struct Config {
     pub concurrent_recv_snap_limit: usize,
     #[online_config(skip)]
     pub end_point_recursion_limit: u32,
-    /// Legacy coprocessor streaming setting accepted when loading old
-    /// configurations.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub end_point_stream_channel_size: usize,
     #[online_config(skip)]
     pub end_point_batch_row_limit: usize,
-    /// Legacy coprocessor streaming setting accepted when loading old
-    /// configurations.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub end_point_stream_batch_row_limit: usize,
     #[online_config(skip)]
     pub end_point_enable_batch_if_possible: bool,
     #[online_config(skip)]
@@ -577,9 +565,7 @@ impl Default for Config {
             end_point_max_tasks: None,   // deprecated
             end_point_stack_size: None,  // deprecated
             end_point_recursion_limit: 1000,
-            end_point_stream_channel_size: 8,
             end_point_batch_row_limit: DEFAULT_ENDPOINT_BATCH_ROW_LIMIT,
-            end_point_stream_batch_row_limit: 128,
             end_point_enable_batch_if_possible: true,
             end_point_request_max_handle_duration: ReadableDuration::secs(
                 DEFAULT_ENDPOINT_REQUEST_MAX_HANDLE_SECS,
@@ -913,22 +899,6 @@ mod tests {
     use tikv_util::config::ReadableDuration;
 
     use super::*;
-
-    #[test]
-    fn test_legacy_coprocessor_stream_settings_load() {
-        let mut input = toml::de::Deserializer::new(
-            "end-point-stream-channel-size = 16\nend-point-stream-batch-row-limit = 4096",
-        );
-        let config: Config = serde_ignored::deserialize(&mut input, |key| {
-            panic!("unexpected configuration key {}", key)
-        })
-        .unwrap();
-        assert!(
-            !toml::to_string(&config)
-                .unwrap()
-                .contains("end-point-stream-")
-        );
-    }
 
     #[test]
     fn test_config_validate_does_not_record_addr_probe_failures() {
