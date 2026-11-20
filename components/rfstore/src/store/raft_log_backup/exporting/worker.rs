@@ -126,11 +126,6 @@ impl FileDependencies {
         Ok(dependencies)
     }
 
-    // Replay opens the original flush SSTs, ingest SST/blob objects, and txn
-    // chunks. Compaction outputs are omitted because replay keeps the uncompacted
-    // inputs.
-    // Corrupt custom payloads can fail Protobuf decoding even when the enclosing
-    // Raft command decodes successfully.
     fn record_entry(&mut self, entry: &Entry) -> Result<()> {
         // File references are PRE_PROCESS commands, which rfstore proposes and
         // preprocesses as plaintext. Ordinary encrypted entries need no parsing.
@@ -140,40 +135,29 @@ impl FileDependencies {
         let Some(custom) = rlog::get_custom_log(&command) else {
             return Ok(());
         };
-        let index = entry.index;
-        if custom.is_txn_file_ref() {
-            for id in custom.get_txn_file_ref()?.take_chunk_ids() {
-                self.record(FileType::TxnChunk, id, index);
+        if rlog::is_engine_meta_log(custom.get_raw()) {
+            let cs = custom.get_change_set()?;
+            // Replay keeps the uncompacted inputs and uses the separately
+            // published initial snapshot as its base.
+            if cs.has_compaction()
+                || cs.has_major_compaction()
+                || cs.has_columnar_compaction()
+                || cs.has_update_vector_index()
+                || cs.has_fts_update()
+                || cs.has_update_schema_meta()
+                || cs.has_destroy_range()
+                || cs.has_truncate_ts()
+                || cs.has_trim_over_bound()
+                || cs.has_snapshot()
+                || cs.has_restore_shard()
+                || cs.has_parent()
+                || cs.has_snapshot_diff()
+            {
+                return Ok(());
             }
-            return Ok(());
         }
-        if !rlog::is_engine_meta_log(custom.get_raw()) {
-            return Ok(());
-        }
-        let change_set = custom.get_change_set()?;
-        let ingest = change_set.get_ingest_files();
-        for file in ingest.get_l0_creates() {
-            self.record(FileType::Sst, file.id, index);
-        }
-        for file in ingest.get_table_creates() {
-            self.record(FileType::Sst, file.id, index);
-        }
-        for file in ingest.get_blob_creates() {
-            self.record(FileType::Blob, file.id, index);
-        }
-        let flush = change_set.get_flush();
-        if let Some(file) = flush.l0_create.as_ref() {
-            self.record(FileType::Sst, file.id, index);
-        }
-        for file in flush.get_l0_creates() {
-            self.record(FileType::Sst, file.id, index);
-        }
-        let initial_flush = change_set.get_initial_flush();
-        for file in initial_flush.get_l0_creates() {
-            self.record(FileType::Sst, file.id, index);
-        }
-        for file in initial_flush.get_table_creates() {
-            self.record(FileType::Sst, file.id, index);
+        for (file_type, id) in custom.referenced_files()? {
+            self.record(file_type, id, entry.index);
         }
         Ok(())
     }
@@ -787,7 +771,15 @@ mod tests {
         let c = region_in_keyspace(311, 509, 29);
         let caught_up = region_in_keyspace(317, 523, 17);
 
-        // Retain original flush outputs alongside ingest files and txn chunks.
+        let mut compaction = kvengine::new_change_set(301, 19);
+        compaction
+            .mut_compaction()
+            .mut_table_creates()
+            .push(kvenginepb::TableCreate {
+                id: 883,
+                ..Default::default()
+            });
+        // Retain flush, ingest, and txn files while omitting compaction outputs.
         let (_, mut committed) = History::new(&a, 11, 7)
             .change_set(&ingest(811, 823, 811))
             .txn_file(&kvenginepb::TxnFileRef {
@@ -796,17 +788,18 @@ mod tests {
             })
             .change_set(&flush(877))
             .change_set(&ingest(811, 823, 811))
+            .change_set(&compaction)
             .into_entries();
-        committed.push(entry(15, 11, b"last committed"));
+        committed.push(entry(16, 11, b"last committed"));
         let history = [
             vec![entry(10, 3, b"already exported")],
             committed.clone(),
-            vec![entry(16, 13, b"uncommitted tail")],
+            vec![entry(17, 13, b"uncommitted tail")],
         ]
         .concat();
         let b_entries = vec![entry(21, 17, b"b-old"), entry(22, 19, b"b-new")];
         let c_entries = vec![entry(31, 21, b"c-old"), entry(32, 23, b"c-new")];
-        let a = exporter.seed(&a, 10, 15, Some(10), &history);
+        let a = exporter.seed(&a, 10, 16, Some(10), &history);
         let b = exporter.seed(&b, 20, 22, Some(20), &b_entries);
         let c = exporter.seed(&c, 30, 32, Some(30), &c_entries);
         let caught_up = exporter.seed(&caught_up, 50, 50, Some(50), &[]);
@@ -826,7 +819,7 @@ mod tests {
                 ExportUpdate {
                     region_id: 301,
                     peer_id: 501,
-                    exported_index: 15,
+                    exported_index: 16,
                     references,
                 },
                 ExportUpdate {

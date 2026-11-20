@@ -629,6 +629,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   own object retention and GC; export never archives or collects those objects.
   Flush SSTs remain dependencies so replay can reuse their physical output.
   Compaction outputs stay outside this set because replay retains their inputs.
+  When a custom log or a ChangeSet gains a file reference, update
+  `CustomRaftLog::referenced_files` and check whether the exporter's replay
+  filter should retain it.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.

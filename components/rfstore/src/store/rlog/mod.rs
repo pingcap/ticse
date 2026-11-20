@@ -5,7 +5,7 @@ use std::{fmt::Formatter, mem};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
-use kvengine::{IdVer, ShardMeta, table::SnapVersion};
+use kvengine::{IdVer, ShardMeta, dfs::FileType, table::SnapVersion};
 use kvenginepb::get_any_snap_from_changeset;
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
@@ -319,6 +319,21 @@ impl<'a> CustomRaftLog<'a> {
         let mut cs = kvenginepb::ChangeSet::new();
         cs.merge_from_bytes(&self.data[HEADER_SIZE..])?;
         Ok(cs)
+    }
+
+    /// Iterates over direct KV engine file references carried by the log.
+    pub fn referenced_files(&self) -> crate::Result<impl Iterator<Item = (FileType, u64)>> {
+        let (chunk_ids, change_set) = if self.is_txn_file_ref() {
+            (self.get_txn_file_ref()?.take_chunk_ids(), None)
+        } else if is_engine_meta_log(self.get_raw()) {
+            (Vec::new(), Some(self.get_change_set()?))
+        } else {
+            (Vec::new(), None)
+        };
+        Ok(chunk_ids
+            .into_iter()
+            .map(|id| (FileType::TxnChunk, id))
+            .chain(change_set.into_iter().flat_map(change_set_files)))
     }
 
     // The top-level `ResolveLock` log is also reused by cloud_server's
@@ -913,6 +928,95 @@ pub fn is_engine_meta_log(data: &[u8]) -> bool {
 /// Returns whether the custom Raft log is a memtable switch.
 pub fn is_switch_mem_table(data: &[u8]) -> bool {
     data.first() == Some(&(CustomRaftLogType::SwitchMemTable as u8))
+}
+
+macro_rules! file_refs {
+    ($($kind:ident => $source:expr),+ $(,)?) => {
+        std::iter::empty()
+            $(.chain(($source).into_vec().into_iter().map(|file| (FileType::$kind, file.id))))+
+    };
+}
+
+fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (FileType, u64)> {
+    let flush = cs.take_flush();
+    let ingest = cs.take_ingest_files();
+    let compaction = cs.take_compaction();
+    let mut major = cs.take_major_compaction();
+    let fts = cs.take_fts_update();
+    let vector_index = cs.take_update_vector_index();
+    let schema = schema_file(cs.take_update_schema_meta().file_id);
+    let table_changes = [
+        major.take_sstable_change(),
+        cs.take_destroy_range(),
+        cs.take_truncate_ts(),
+        cs.take_trim_over_bound(),
+        cs.take_columnar_compaction().take_columnar_change(),
+    ];
+    let mut next = Some(cs);
+    let snapshots = std::iter::from_fn(move || {
+        let cs = next.take()?;
+        next = cs.parent.into_option();
+        Some([
+            cs.snapshot,
+            cs.initial_flush,
+            cs.restore_shard,
+            cs.snapshot_diff,
+        ])
+    })
+    .flatten()
+    .filter_map(protobuf::SingularPtrField::into_option);
+    let legacy_l0 = flush
+        .l0_create
+        .into_option()
+        .map(|file| (FileType::Sst, file.id));
+    file_refs! {
+        Sst => flush.l0_creates,
+        Sst => ingest.l0_creates,
+        Sst => ingest.table_creates,
+        Sst => compaction.table_creates,
+        Blob => ingest.blob_creates,
+        Blob => compaction.blob_tables,
+        Blob => major.new_blob_tables,
+        VectorIndex => vector_index.added,
+        FtsPackedFile => fts.l0_add_files,
+        FtsPackedFile => fts.l1_add_files,
+        FtsDedicatedFile => fts.l2_add_files,
+    }
+    .chain(legacy_l0)
+    .chain(schema)
+    .chain(IntoIterator::into_iter(table_changes).flat_map(|change| {
+        file_refs! {
+            Sst => change.table_creates,
+            Columnar => change.columnar_creates,
+        }
+    }))
+    .chain(snapshots.flat_map(snapshot_files))
+}
+
+fn snapshot_files(snap: kvenginepb::Snapshot) -> impl Iterator<Item = (FileType, u64)> {
+    let schema = schema_file(snap.get_schema_meta().file_id);
+    file_refs! {
+        Sst => snap.l0_creates,
+        Sst => snap.table_creates,
+        Blob => snap.blob_creates,
+        Columnar => snap.columnar_creates,
+        FtsPackedFile => snap.fts_l0_files,
+        FtsPackedFile => snap.fts_l1_files,
+        FtsDedicatedFile => snap.fts_l2_files,
+    }
+    .chain(
+        snap.vector_indexes
+            .into_vec()
+            .into_iter()
+            .flat_map(|index| {
+                file_refs! { VectorIndex => index.files }
+            }),
+    )
+    .chain(schema)
+}
+
+fn schema_file(id: u64) -> Option<(FileType, u64)> {
+    (id != 0).then_some((FileType::Schema, id))
 }
 
 pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
