@@ -750,7 +750,8 @@ mod tests {
         ] {
             assert!(
                 cpu_pairs.iter().any(|pair| pair.get_key() == key),
-                "missing CPU field {key}"
+                "missing CPU field {}",
+                key
             );
         }
         // Cache fields are reported only when the system exposes them.
