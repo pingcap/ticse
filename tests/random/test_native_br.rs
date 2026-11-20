@@ -81,6 +81,7 @@ enum RaftLogBackupEvent {
     Backup,
     BackupWithSnapshotRefresh,
     Restore,
+    Noop,
 }
 
 impl RaftLogBackupEvent {
@@ -93,6 +94,8 @@ impl RaftLogBackupEvent {
                 (Backup, if has_backups { 70 } else { 80 }),
                 (BackupWithSnapshotRefresh, 15),
                 (Restore, if can_restore { 10 } else { 0 }),
+                // Leave time for the exporter timer once a restore point exists.
+                (Noop, if has_backups { 100 } else { 0 }),
             ]
         } else {
             [
@@ -101,6 +104,7 @@ impl RaftLogBackupEvent {
                 (Backup, 0),
                 (BackupWithSnapshotRefresh, 0),
                 (Restore, if can_restore { 20 } else { 0 }),
+                (Noop, 0),
             ]
         };
         weights
@@ -266,7 +270,7 @@ pub(crate) fn spawn_raft_log_backup_restore(
         let mut backups = VecDeque::new();
         let mut restore_client = Some(client);
         let mut restore_task: Option<JoinHandle<ClusterKeyspaceClient>> = None;
-        let mut event_counts = [0usize; 5];
+        let mut event_counts = [0usize; 6];
         let mut rng = rand::thread_rng();
         let start_time = Instant::now();
         while let Some(remaining) = remaining_timeout(start_time, timeout) {
@@ -285,6 +289,7 @@ pub(crate) fn spawn_raft_log_backup_restore(
                 "keyspace_id" => keyspace_id, "event" => ?event,
                 "running" => running, "history_len" => backups.len());
             match event {
+                RaftLogBackupEvent::Noop => {}
                 RaftLogBackupEvent::Start => {
                     runtime
                         .block_on(gc.pin(workload.pd_client.as_ref()))
@@ -358,7 +363,8 @@ pub(crate) fn spawn_raft_log_backup_restore(
             "stops" => event_counts[RaftLogBackupEvent::Stop as usize],
             "backups" => event_counts[RaftLogBackupEvent::Backup as usize],
             "snapshot_refreshes" => event_counts[RaftLogBackupEvent::BackupWithSnapshotRefresh as usize],
-            "restores" => event_counts[RaftLogBackupEvent::Restore as usize]);
+            "restores" => event_counts[RaftLogBackupEvent::Restore as usize],
+            "noops" => event_counts[RaftLogBackupEvent::Noop as usize]);
     })
 }
 

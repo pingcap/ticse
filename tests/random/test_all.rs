@@ -554,6 +554,9 @@ fn prepare_cluster(
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
         conf.pd.watch_keyspace_config = enable_raft_log_export;
+        if enable_raft_log_export {
+            conf.raft_store.raft_log_export_pending_size_limit = ReadableSize::kb(128);
+        }
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
         conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
         conf.security = security_conf.clone();
