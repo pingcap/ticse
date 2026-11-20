@@ -94,8 +94,8 @@ they extend the current sweep without creating a burst.
 When a cold peer is ticked, it first rechecks eligibility. Both roles reclaim
 idle buffers on a staggered, nominal one-hour cadence using the same sweep.
 The Peer trims idle inflights and empty queues locally and sends an ordered
-Apply message to trim scratch and empty caches. Buffers still in use can be
-reclaimed by a later sweep.
+Apply message to release scratch and empty queues and shrink the lock cache
+while preserving live locks. Later sweeps can reclaim buffers that were busy.
 
 ### Leader
 

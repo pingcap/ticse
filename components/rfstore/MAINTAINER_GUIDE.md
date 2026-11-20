@@ -486,9 +486,9 @@ Per-peer memory.
   encryption/decryption buffers are dropped after large entries, rarely used
   change-set maps are freed once empty, and idle raft-rs inflight buffers are
   freed on maintenance ticks. While regular ticks are suspended, the segmented
-  Cold sweep trims idle inflights, crypt scratch and empty queues and caches
-  about once an hour per replica. Apply trims in message order. Busy buffers
-  remain eligible on subsequent sweeps.
+  Cold sweep trims idle inflights, crypt scratch and empty queues about once
+  an hour per replica. Apply trims in message order and shrinks the lock cache
+  around live locks. Busy buffers remain eligible on subsequent sweeps.
 - Rarely set large fields are boxed to keep `PeerFsm` within its allocation
   size class.
 - `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and

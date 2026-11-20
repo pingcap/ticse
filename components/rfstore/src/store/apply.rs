@@ -2478,14 +2478,11 @@ impl Applier {
     }
 
     /// Runs between apply messages, so scratch can be dropped even if the peer
-    /// has already woken up. Only empty caches and queues release capacity;
-    /// outstanding locks, callbacks, and paused work must survive the trim.
+    /// has already woken up. Shrink the lock cache around its live entries
+    /// and release queue storage only when the queue is empty.
     fn trim_for_cold(&mut self) {
         self.decryption_buf = Vec::new();
-        release_if_empty(&mut self.lock_cache);
-        release_if_empty(&mut self.pending_split);
-        release_if_empty(&mut self.commit_merge_source_tables);
-        release_if_empty(&mut self.prepared_change_sets);
+        self.lock_cache.shrink_to_fit();
         if self.pending_cmds.normals.is_empty() {
             self.pending_cmds.normals.shrink_to_fit();
         }
@@ -4641,27 +4638,24 @@ mod tests {
     fn test_cold_trim_preserves_locks_and_paused_work() {
         let mut applier = Applier::new_for_test();
         applier.decryption_buf = vec![1; 4096];
+        applier.lock_cache.reserve(32);
         applier.lock_cache.insert(b"key".to_vec(), b"lock".to_vec());
+        let lock_capacity = applier.lock_cache.capacity();
         applier.paused_apply_queue.pause(12, "test");
         applier.prepared_txn_files.insert(15, new_test_txn_file(15));
-        applier.pending_split.reserve(32);
-        applier.commit_merge_source_tables.reserve(32);
         applier.paused_apply_queue.queue.reserve(32);
         applier.pending_cmds.normals.reserve(32);
         applier.scheduled_change_sets.reserve(32);
-        applier.prepared_change_sets.reserve(32);
 
         applier.trim_for_cold();
         assert_eq!(applier.decryption_buf.capacity(), 0);
+        assert!(applier.lock_cache.capacity() < lock_capacity);
         assert_eq!(applier.lock_cache.get(b"key".as_slice()).unwrap(), b"lock");
         assert_eq!(applier.paused_apply_queue.paused_sequence(), Some(12));
         assert_eq!(applier.prepared_txn_files.entries.front().unwrap().0, 15);
-        assert_eq!(applier.pending_split.capacity(), 0);
-        assert_eq!(applier.commit_merge_source_tables.capacity(), 0);
         assert_eq!(applier.paused_apply_queue.queue.capacity(), 0);
         assert_eq!(applier.pending_cmds.normals.capacity(), 0);
         assert_eq!(applier.scheduled_change_sets.capacity(), 0);
-        assert_eq!(applier.prepared_change_sets.capacity(), 0);
 
         applier.lock_cache.clear();
         applier.paused_apply_queue.unpause("test");
