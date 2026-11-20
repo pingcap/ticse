@@ -1259,14 +1259,22 @@ fn start_two_keyspaces(cluster: &mut Cluster<NodeCluster>) {
 }
 
 fn pause_io(cluster: &mut Cluster<NodeCluster>, stage: Arc<Pause>) -> FailpointGuard {
+    pause_io_at(cluster, "rfstore_io_worker_update_cfg", stage)
+}
+
+fn pause_io_at(
+    cluster: &mut Cluster<NodeCluster>,
+    failpoint: &'static str,
+    stage: Arc<Pause>,
+) -> FailpointGuard {
     use online_config::{ConfigManager, ConfigValue};
 
     let (ready, paused) = mpsc::channel();
-    let stage_guard =
-        FailpointGuard::new().cfg_callback("rfstore_io_worker_update_cfg", move || {
-            ready.send(()).unwrap();
-            stage.wait();
-        });
+    let stage_guard = FailpointGuard::new().cfg_callback(failpoint, move || {
+        let _ = ready.send(());
+        stage.wait();
+    });
+    // A configuration message wakes an idle IO worker.
     cluster
         .mut_rfstore_config_manager(STORE_ID)
         .unwrap()
@@ -1280,6 +1288,18 @@ fn pause_io(cluster: &mut Cluster<NodeCluster>, stage: Arc<Pause>) -> FailpointG
         .unwrap();
     paused.recv_timeout(TIMEOUT).unwrap();
     stage_guard
+}
+
+fn wait_for_io_submission(router: &RaftRouter, region_id: u64) {
+    // The main worker answers Store messages between batches, after joining
+    // auxiliary workers. Once the in-memory update is visible, this response
+    // acknowledges that the corresponding batch has been sent to IO.
+    let (tx, rx) = mpsc::channel();
+    router.send_store_msg(StoreMsg::GetRegionById {
+        region_id,
+        callback: Box::new(move |region| tx.send(region).unwrap()),
+    });
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap().unwrap().id, region_id);
 }
 
 fn put_version(
@@ -1871,6 +1891,9 @@ impl Filter for HoldMaintenanceCommit {
 fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: bool) {
     const LEADER_STORE: u64 = 2;
     let mut cluster = maintenance_cluster(3);
+    // Both submissions must fit in a single lookahead while each persists in
+    // its own WAL batch. The fixture uses only a few writes while IO is paused.
+    cluster.cfg.raft_store.store_io_notify_capacity = 0;
     start_two_keyspaces(&mut cluster);
     let mut offender = keyspace_region(&cluster, 42);
     let mut victim = keyspace_region(&cluster, 44);
@@ -1900,6 +1923,18 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
         &victim,
         &victim_key,
         b"before",
+        10,
+        false,
+    ));
+
+    // Give the whole offender keyspace a lead in charged bytes on the target
+    // Store before the held maintenance. This write also seeds its first L0.
+    let charge_key = [ApiV2::get_txn_keyspace_prefix(42).as_slice(), b"charge"].concat();
+    must_write(put_version(
+        &leader_router,
+        &offender,
+        &charge_key,
+        &vec![b'c'; 256 * 1024],
         10,
         false,
     ));
@@ -1949,7 +1984,12 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
         flush: Arc::default(),
         io: Arc::default(),
     };
-    let writer_guard = pause_io(&mut cluster, pauses.flush.clone());
+    let writer_guard = pause_io_at(
+        &mut cluster,
+        "rfstore_before_io_fair_lookahead_on_store_1",
+        pauses.flush.clone(),
+    );
+    drop(writer_guard);
     cluster.clear_recv_filter_on_node(STORE_ID);
     wait_until(
         || {
@@ -1958,8 +1998,9 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
                 .sequence
                 == maintenance_index
         },
-        "follower commit-only manifest queued",
+        "follower commit-only manifest staged",
     );
+    wait_for_io_submission(&victim_router, offender.id);
     let new_manifest = load_raft_engine_meta(&raft, follower_peer).unwrap();
     assert_ne!(
         row_files(old_manifest.get_snapshot()),
@@ -1970,8 +2011,9 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     let _response = put_version(&victim_router, &victim, &victim_key, b"after", 30, false);
     wait_until(
         || raft.get_raft_entry(victim_peer, victim_index).is_some(),
-        "victim append queued after follower commit",
+        "victim append staged after follower commit",
     );
+    wait_for_io_submission(&victim_router, victim.id);
     let follower_prefix = wal_prefix(&raft, follower_peer, maintenance_index);
     let victim_prefix = wal_prefix(&raft, victim_peer, victim_index);
     let (images, cut_guard, captured) =
@@ -1987,24 +2029,19 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     let first = captured.recv_timeout(TIMEOUT).unwrap();
     pauses.io.release();
     drop(cut_guard);
-    drop(writer_guard);
     assert_eq!(
         first,
         (acquire_recovery_edge, !acquire_recovery_edge),
         "{op:?}"
     );
 
-    let image = Arc::try_unwrap(images.after).unwrap();
+    // Capture is disarmed before notification. The released IO callback can
+    // still hold its reference until it returns, so borrow the completed image.
+    let image = images.after.path();
     let mut cfg = cluster.cfg.rfengine.clone();
-    cfg.wal_sync_dir = image.path().join("wal").display().to_string();
-    cfg.wal_secondary_dir = image.path().join("wal2").display().to_string();
-    let disk = rfengine::RfEngine::open(
-        &image.path().join("rfengine"),
-        &cfg,
-        Some(image.path()),
-        None,
-    )
-    .unwrap();
+    cfg.wal_sync_dir = image.join("wal").display().to_string();
+    cfg.wal_secondary_dir = image.join("wal2").display().to_string();
+    let disk = rfengine::RfEngine::open(&image.join("rfengine"), &cfg, Some(image), None).unwrap();
     assert_eq!(
         wal_prefix(&disk, follower_peer, maintenance_index),
         follower_prefix

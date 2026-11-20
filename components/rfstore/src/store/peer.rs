@@ -6198,18 +6198,29 @@ fn ordinary_maintenance_request(req: &RaftCmdRequest, meta: &ShardMeta, region: 
 
 /// Match the complete post-hook envelope before parsing the ChangeSet.
 fn ordinary_maintenance_envelope(req: &RaftCmdRequest, region: &Region) -> bool {
-    let custom = req.get_custom_request();
-    let header = req.get_header();
+    // Check new protobuf fields explicitly before allowing them to reorder.
+    let RaftCmdRequest {
+        header,
+        requests,
+        admin_request,
+        status_request,
+        custom_request,
+        unknown_fields,
+        cached_size: _,
+    } = req;
+    let (Some(header), Some(custom)) = (header.as_ref(), custom_request.as_ref()) else {
+        return false;
+    };
     let mut routing = raft_cmdpb::RaftRequestHeader::default();
     routing.set_region_id(region.id);
     routing.set_region_epoch(region.get_region_epoch().clone());
     routing.set_term(header.term);
     routing.set_peer(header.get_peer().clone());
     header == &routing
-        && req.get_requests().is_empty()
-        && !req.has_admin_request()
-        && !req.has_status_request()
-        && req.get_unknown_fields().iter().next().is_none()
+        && requests.is_empty()
+        && admin_request.is_none()
+        && status_request.is_none()
+        && unknown_fields.iter().next().is_none()
         && custom.get_unknown_fields().iter().next().is_none()
         && matches!(custom.get_data(), [ty, 0, ..] if *ty == CustomRaftLogType::EngineMeta as u8)
 }
