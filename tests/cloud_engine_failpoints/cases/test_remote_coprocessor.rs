@@ -166,6 +166,34 @@ fn remote_cop_request(memory_store: bool, fairness: bool) -> kvproto::coprocesso
             let (parts, body) = response.into_parts();
             (parts.status, hyper::body::to_bytes(body).await.unwrap())
         };
+        // RSS rejection happens before decoding and has one unknown outcome.
+        let unknown_failures = || {
+            prometheus::gather()
+                .iter()
+                .filter(|f| f.get_name() == "tikv_worker_remote_cop_requests_total")
+                .flat_map(|f| f.get_metric())
+                .filter(|m| {
+                    m.get_label().iter().all(|l| match l.get_name() {
+                        "request_type" => l.get_value() == "unknown",
+                        "outcome" => l.get_value() == "failure",
+                        _ => true,
+                    })
+                })
+                .map(|m| m.get_counter().get_value())
+                .sum::<f64>()
+        };
+        let failures = unknown_failures();
+        let pressure = FailpointGuard::new().cfg("worker_cop_memory_pressure", "return");
+        let (status, data) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), send())
+                .await
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(&data[..], b"worker memory usage reached high water");
+        assert_eq!(unknown_failures(), failures + 1.0);
+        drop(pressure);
+
         // Exhaust the actual shared quota after snapshot preparation. The worker
         // must release it and return 503 promptly, then accept the same request.
         let guard = FailpointGuard::new()
