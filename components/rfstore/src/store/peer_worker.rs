@@ -987,6 +987,7 @@ fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUn
         original,
         fairness_enabled,
         parts.barrier,
+        &parts.maintenance_entries,
     ))
 }
 
@@ -1006,6 +1007,7 @@ fn build_envelope_units(
     mut original: PersistUnit,
     fairness_enabled: bool,
     persist_barrier: Option<BarrierReason>,
+    maintenance_entries: &[(u64, u64)],
 ) -> Vec<PersistUnit> {
     if !fairness_enabled {
         return vec![original];
@@ -1021,12 +1023,14 @@ fn build_envelope_units(
         original.barrier_reason = Some(reason);
         return vec![original];
     }
-    try_split_peer_persist_units(original).unwrap_or_else(|original| vec![original])
+    try_split_peer_persist_units(original, maintenance_entries)
+        .unwrap_or_else(|original| vec![original])
 }
 
 /// Return the original envelope unless ownership and log permissions are known.
 fn try_split_peer_persist_units(
     mut original: PersistUnit,
+    maintenance_entries: &[(u64, u64)],
 ) -> Result<Vec<PersistUnit>, PersistUnit> {
     let mut unit_positions: HashMap<u64, usize> = HashMap::new();
     let mut units: Vec<PersistUnit> = Vec::new();
@@ -1077,8 +1081,11 @@ fn try_split_peer_persist_units(
             batch
                 .raft_logs()
                 .any(|log| {
-                    log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8
-                        || !ProposalContext::allows_independent_peer_persist(&[log.context])
+                    let permitted =
+                        ProposalContext::allows_independent_peer_persist(&[log.context])
+                            || (ProposalContext::is_maintenance_candidate(&[log.context])
+                                && maintenance_entries.contains(&(*peer_id, log.index)));
+                    log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8 || !permitted
                 })
                 .then_some(BarrierReason::UnpermittedEntry)
         });
@@ -2597,6 +2604,54 @@ mod tests {
     }
 
     #[test]
+    fn test_memtable_switch_preserves_peer_fifo_and_other_store_barriers() {
+        let mut entry = peer_migration_entry(2, false);
+        entry.context = ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.to_vec().into();
+        let mut queue = ThroughputFairQueue::new(1, 100);
+        for reason in [
+            None,
+            Some(BarrierReason::Flush),
+            Some(BarrierReason::Split),
+            Some(BarrierReason::DependencyRelease),
+            Some(BarrierReason::UnclassifiedWrite),
+        ] {
+            let mut batch = PersistBatch::new();
+            batch.append_raft_log(10, 100, 1, &entry);
+            if let Some(reason) = reason {
+                batch.require_barrier(reason);
+            }
+            batch.record_ready(
+                PersistReady {
+                    region_id: 100,
+                    peer_id: 10,
+                    keyspace_id: 1,
+                    ready_number: 2,
+                    _commit_idx: 2,
+                    raft_messages: vec![],
+                },
+                vec![],
+            );
+            let units = build_persist_units(batch, true).0;
+            assert_eq!(units.len(), 1);
+            let switch = &units[0];
+            assert_eq!(switch.barrier_reason, reason);
+            if reason.is_some() {
+                assert!(switch.keyspace_id.is_none());
+                continue;
+            }
+            let owner = switch.peer_id.zip(switch.keyspace_id);
+            assert_eq!(owner, Some((10, 1)));
+            assert_eq!(fair_metrics::marked_ready_keyspaces(switch).count(), 0);
+            queue.push(owner, 100, "before");
+            queue.push(owner, 1, "switch");
+            queue.push(owner, 1, "after");
+            queue.push(Some((20, 2)), 1, "other");
+        }
+        let selected: Vec<_> = std::iter::from_fn(|| queue.pop(None).map(|p| p.0)).collect();
+        assert_eq!(selected, ["before", "other", "switch", "after"]);
+    }
+
+    #[test]
     fn test_live_batch_unclassified_metadata_cannot_borrow_log_permission() {
         for metadata_first in [false, true] {
             for merge_batches in [false, true] {
@@ -3011,6 +3066,7 @@ mod tests {
                 },
                 true,
                 None,
+                &[],
             );
             assert_eq!(units.len(), 1);
             assert_eq!(units[0].peer_id, Some(10));
@@ -3838,7 +3894,7 @@ mod tests {
                 },
             );
             let send_time = original.send_time;
-            let units = build_envelope_units(original, true, None);
+            let units = build_envelope_units(original, true, None, &[]);
             if permitted_log {
                 assert_eq!(units.len(), 5);
             } else {
@@ -3860,7 +3916,7 @@ mod tests {
     fn test_build_persist_units_preserves_ready_trackers_and_write_only_order() {
         let original = persist_envelope_with_interleaved_readies();
         let send_time = original.send_time;
-        let units = build_envelope_units(original, true, None);
+        let units = build_envelope_units(original, true, None, &[]);
         assert_eq!(
             units.iter().map(|unit| unit.peer_id).collect::<Vec<_>>(),
             vec![Some(50), Some(30), Some(90), Some(10), Some(70)]
@@ -3980,6 +4036,7 @@ mod tests {
                 original,
                 fairness_enabled,
                 persist_barrier.then_some(BarrierReason::UnclassifiedWrite),
+                &[],
             );
             assert_eq!(units.len(), 1, "{reason:?}");
             let unit = &units[0];
@@ -4080,7 +4137,7 @@ mod tests {
             }
             let expected_size = original.raft_wb.estimated_size();
             let send_time = original.send_time;
-            let units = build_envelope_units(original, true, None);
+            let units = build_envelope_units(original, true, None, &[]);
             assert_eq!(units.len(), 1);
             assert_eq!(
                 units[0].keyspace_id, expected_keyspace,
@@ -4161,6 +4218,7 @@ mod tests {
             },
             true,
             None,
+            &[],
         );
 
         assert_eq!(units.len(), 2);
@@ -4215,6 +4273,7 @@ mod tests {
                 },
                 true,
                 explicit_barrier.then_some(BarrierReason::UnclassifiedWrite),
+                &[],
             );
 
             assert_eq!(units.len(), 1);
