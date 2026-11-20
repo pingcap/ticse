@@ -4404,10 +4404,6 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
     cs.set_property_value(meta2_bytes.to_vec());
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&cs);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
     entry.set_term(fsm.peer.term());
@@ -4416,7 +4412,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req, false),
+            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, cs, false),
             PreprocessResult::Ok
         ));
     }
@@ -4476,10 +4472,6 @@ fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
     );
     ingest_files.mut_table_creates().push(new_table(101));
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&legacy_ingest);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(meta_seq + 2);
     entry.set_term(fsm.peer.term());
@@ -4488,7 +4480,7 @@ fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
     let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
     let result = {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
-        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req, false)
+        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, legacy_ingest, false)
     };
     assert!(matches!(
         result,
@@ -4655,10 +4647,6 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
     cs.set_property_value(vec![]);
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&cs);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
     entry.set_term(fsm.peer.term());
@@ -4667,7 +4655,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req, false),
+            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, cs, false),
             PreprocessResult::Rejected {
                 reason: RejectedReason::PreprocessError,
                 ..
