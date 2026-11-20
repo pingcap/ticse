@@ -42,7 +42,7 @@ use rfstore::{
 use security::SecurityManager;
 use tempfile::TempDir;
 use test_rfstore::{
-    Cluster, NodeCluster, Simulator, create_test_engine, must_get_equal, new_node_cluster,
+    Cluster, Filter, NodeCluster, Simulator, create_test_engine, must_get_equal, new_node_cluster,
 };
 use tikv_util::{
     HandyRwLock,
@@ -122,7 +122,7 @@ fn split_at(
     let mut split = SplitRequest::default();
     split.set_split_key(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_id)).into_encoded());
     split.set_new_region_id(new_region_id);
-    split.set_new_peer_ids(vec![new_peer_id]);
+    split.set_new_peer_ids((new_peer_id..).take(region.peers.len()).collect());
     split.set_right_derive(true);
     let mut batch = BatchSplitRequest::default();
     batch.mut_requests().push(split);
@@ -1220,8 +1220,8 @@ fn test_raft_io_fairness_disabled_api_v1_boundary_split_crash_image_reopens() {
     check_split_crash_image(SplitShape::ApiV1Boundary, false);
 }
 
-fn maintenance_cluster() -> Cluster<NodeCluster> {
-    let mut cluster = new_node_cluster(1, 1);
+fn maintenance_cluster(nodes: usize) -> Cluster<NodeCluster> {
+    let mut cluster = new_node_cluster(1, nodes);
     cluster.cfg.raft_store.io_worker_keyspace_fairness = true;
     cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
     cluster.cfg.raft_store.raft_worker_max_batch_size = ReadableSize(1);
@@ -1239,7 +1239,7 @@ fn start_two_keyspaces(cluster: &mut Cluster<NodeCluster>) {
     cluster.pd_client.disable_default_operator();
     cluster.run();
 
-    // Give each writer a distinct keyspace on the same single-voter Store.
+    // Place the two writers in different keyspace regions.
     for (boundary, region, peer) in [(42, 4000, 4001), (44, CHILD_ID, CHILD_PEER_ID)] {
         let parent = cluster
             .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(boundary)).as_encoded());
@@ -1316,7 +1316,7 @@ fn put_version(
 
 #[test]
 fn test_independent_memtable_switch_recovers_overtaking_victim() {
-    let mut cluster = maintenance_cluster();
+    let mut cluster = maintenance_cluster(1);
     start_two_keyspaces(&mut cluster);
     let offender = keyspace_region(&cluster, 42);
     let victim = keyspace_region(&cluster, 44);
@@ -1486,36 +1486,38 @@ fn row_files(snap: &kvenginepb::Snapshot) -> BTreeSet<(u64, i32, u32)> {
         .collect()
 }
 
+fn wal_prefix(engine: &rfengine::RfEngine, peer: u64, end: u64) -> Vec<raft::eraftpb::Entry> {
+    (engine.get_peer_stats(peer).first_idx..=end)
+        .map(|index| engine.get_raft_entry(peer, index).unwrap())
+        .collect()
+}
+
 fn truncated_prefix(raft: &rfengine::RfEngine, peer: u64) -> Option<(u64, u64)> {
     rfstore::store::load_raft_truncated_state(raft, peer).map(|s| (s.get_index(), s.get_term()))
 }
 
-fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool) {
-    let mut cluster = maintenance_cluster();
-    cluster.cfg.raft_store.enable_kv_engine_meta_diff = meta_diff;
-    let fairness_enabled = cut != MaintenanceCut::FairnessOff;
-    cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
-    start_two_keyspaces(&mut cluster);
-    let offender = keyspace_region(&cluster, 42);
-    let victim = keyspace_region(&cluster, 44);
-    let offender_peer = offender.peers[0].id;
-    let victim_peer = victim.peers[0].id;
-    let raft = cluster.get_raft_engine(STORE_ID);
-    let router = cluster.sim.rl().get_router(STORE_ID).unwrap();
-    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
-    let vk = key(44);
-    let ok = |rx: mpsc::Receiver<kvproto::raft_cmdpb::RaftCmdResponse>| {
-        let resp = rx.recv_timeout(TIMEOUT).unwrap();
-        assert!(!resp.get_header().has_error(), "{:?}", resp);
-    };
-    ok(put_version(&router, &victim, &vk, b"before", 10, false));
+fn must_write(rx: mpsc::Receiver<kvproto::raft_cmdpb::RaftCmdResponse>) {
+    let resp = rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(!resp.get_header().has_error(), "{:?}", resp);
+}
 
+type RowValues = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn prepare_maintenance(
+    op: Maintenance,
+    router: &RaftRouter,
+    offender: &metapb::Region,
+    raft: &rfengine::RfEngine,
+    publish: Arc<Pause>,
+) -> (FailpointGuard, RowValues) {
+    let offender_peer = offender.peers[0].id;
+    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
     // Start from a nonempty, recoverable manifest on both sides of the cut.
     let seed = [key(42), b"seed".to_vec()].concat();
     let mut rows = vec![(seed.clone(), b"first SST".to_vec())];
-    ok(put_version(
-        &router,
-        &offender,
+    must_write(put_version(
+        router,
+        offender,
         &seed,
         b"first SST",
         20,
@@ -1533,7 +1535,7 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
     switch();
     wait_until(
         || {
-            !load_raft_engine_meta(&raft, offender_peer)
+            !load_raft_engine_meta(raft, offender_peer)
                 .unwrap()
                 .get_snapshot()
                 .get_l0_creates()
@@ -1544,13 +1546,6 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
 
     // Hold publication after the real files have been built. The Store and
     // its IO worker are still free to persist the prerequisite switches.
-    let publish = Arc::new(Pause::default());
-    let pauses = Pauses {
-        flush: Arc::default(),
-        io: Arc::default(),
-    };
-    let publisher = publish.clone();
-    tikv_util::defer!(publish.release());
     let (sent, received) = mpsc::channel();
     let fp = match op {
         Maintenance::Flush => "rfstore_before_publish_flush",
@@ -1558,23 +1553,23 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
     };
     let hold_result = FailpointGuard::new().cfg_callback(fp, move || {
         let _ = sent.send(());
-        publisher.wait();
+        publish.wait();
     });
     for generation in 0..16u8 {
         let mut k = key(42);
         k.push(generation);
         let value = vec![generation; 64 * 1024];
         // The extra CF forces a physical SST rewrite instead of an L0 move-down.
-        ok(put_version(
-            &router,
-            &offender,
+        must_write(put_version(
+            router,
+            offender,
             &k,
             &value,
             20,
             op == Maintenance::RowCompaction,
         ));
         rows.push((k, value));
-        let prev = load_raft_engine_meta(&raft, offender_peer).unwrap();
+        let prev = load_raft_engine_meta(raft, offender_peer).unwrap();
         switch();
         if op == Maintenance::Flush {
             received.recv_timeout(TIMEOUT).unwrap();
@@ -1582,7 +1577,7 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
         }
         wait_until(
             || {
-                load_raft_engine_meta(&raft, offender_peer)
+                load_raft_engine_meta(raft, offender_peer)
                     .unwrap()
                     .get_snapshot()
                     .data_sequence
@@ -1595,6 +1590,32 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
         }
         assert!(generation < 15, "no size-driven row compaction");
     }
+    (hold_result, rows)
+}
+
+fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool) {
+    let mut cluster = maintenance_cluster(1);
+    cluster.cfg.raft_store.enable_kv_engine_meta_diff = meta_diff;
+    let fairness_enabled = cut != MaintenanceCut::FairnessOff;
+    cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
+    start_two_keyspaces(&mut cluster);
+    let offender = keyspace_region(&cluster, 42);
+    let victim = keyspace_region(&cluster, 44);
+    let offender_peer = offender.peers[0].id;
+    let victim_peer = victim.peers[0].id;
+    let raft = cluster.get_raft_engine(STORE_ID);
+    let router = cluster.sim.rl().get_router(STORE_ID).unwrap();
+    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
+    let vk = key(44);
+    must_write(put_version(&router, &victim, &vk, b"before", 10, false));
+
+    let publish = Arc::new(Pause::default());
+    let pauses = Pauses {
+        flush: Arc::default(),
+        io: Arc::default(),
+    };
+    tikv_util::defer!(publish.release());
+    let (hold_result, rows) = prepare_maintenance(op, &router, &offender, &raft, publish.clone());
     let old = load_raft_engine_meta(&raft, offender_peer).unwrap();
     assert!(!old.has_parent() && !raft.has_dependents(offender.id));
     let old_trunc = truncated_prefix(&raft, offender_peer);
@@ -1663,11 +1684,6 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
         },
         "same-peer suffix queued",
     );
-    let wal_prefix = |engine: &rfengine::RfEngine, peer, end| {
-        (engine.get_peer_stats(peer).first_idx..=end)
-            .map(|i| engine.get_raft_entry(peer, i).unwrap())
-            .collect::<Vec<_>>()
-    };
     let offender_prefix = wal_prefix(&raft, offender_peer, maintenance_idx - 1);
     let victim_prefix = wal_prefix(&raft, victim_peer, victim_idx);
     let first = AtomicBool::new(true);
@@ -1826,4 +1842,207 @@ fn test_flush_maintenance_recovers_overtaking_victim() {
 #[test]
 fn test_row_compaction_maintenance_recovers_overtaking_victim() {
     check_maintenance_controls(Maintenance::RowCompaction);
+}
+
+// Deliver the leader's append normally and hold commitment of the maintenance
+// index on the Store whose WAL we inspect.
+struct HoldMaintenanceCommit {
+    region_id: u64,
+    index: u64,
+}
+
+impl Filter for HoldMaintenanceCommit {
+    fn before(&self, messages: &mut Vec<RaftMessage>) -> rfstore::Result<()> {
+        for message in messages {
+            if message.region_id == self.region_id
+                && matches!(
+                    message.get_message().get_msg_type(),
+                    MessageType::MsgAppend | MessageType::MsgHeartbeat
+                )
+                && message.get_message().commit >= self.index
+            {
+                message.mut_message().set_commit(self.index - 1);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: bool) {
+    const LEADER_STORE: u64 = 2;
+    let mut cluster = maintenance_cluster(3);
+    start_two_keyspaces(&mut cluster);
+    let mut offender = keyspace_region(&cluster, 42);
+    let mut victim = keyspace_region(&cluster, 44);
+    for (region, store) in [(&mut offender, LEADER_STORE), (&mut victim, STORE_ID)] {
+        let leader_pos = region
+            .peers
+            .iter()
+            .position(|p| p.store_id == store)
+            .unwrap();
+        region.mut_peers().as_mut_slice().swap(0, leader_pos);
+        cluster.must_transfer_leader(region.id, region.peers[0].clone());
+    }
+    let follower_peer = offender
+        .peers
+        .iter()
+        .find(|p| p.store_id == STORE_ID)
+        .unwrap()
+        .id;
+    let victim_peer = victim.peers[0].id;
+    let raft = cluster.get_raft_engine(STORE_ID);
+    let leader_raft = cluster.get_raft_engine(LEADER_STORE);
+    let victim_router = cluster.sim.rl().get_router(STORE_ID).unwrap();
+    let leader_router = cluster.sim.rl().get_router(LEADER_STORE).unwrap();
+    let victim_key = [ApiV2::get_txn_keyspace_prefix(44).as_slice(), b"row"].concat();
+    must_write(put_version(
+        &victim_router,
+        &victim,
+        &victim_key,
+        b"before",
+        10,
+        false,
+    ));
+
+    // Build real SSTs on the leader. Let the follower append the maintenance log
+    // without applying its ChangeSet, then take a physical WAL cut.
+    let publish = Arc::new(Pause::default());
+    tikv_util::defer!(publish.release());
+    let (publish_guard, _) =
+        prepare_maintenance(op, &leader_router, &offender, &leader_raft, publish.clone());
+    let maintenance_index = leader_raft.get_peer_stats(offender.peers[0].id).last_idx + 1;
+    cluster.add_recv_filter_on_node(
+        STORE_ID,
+        Box::new(HoldMaintenanceCommit {
+            region_id: offender.id,
+            index: maintenance_index,
+        }),
+    );
+    let append_pause = Arc::new(Pause::default());
+    tikv_util::defer!(append_pause.release());
+    let (_images, append_guard, appended) = capture_crash_images_with(
+        &cluster,
+        append_pause.clone(),
+        copy_raft_image,
+        move |disk| {
+            disk.get_raft_entry(follower_peer, maintenance_index)
+                .map(|entry| {
+                    let manifest = load_raft_engine_meta(disk, follower_peer).unwrap();
+                    (entry, manifest)
+                })
+        },
+    );
+    publish.release();
+    let (entry, old_manifest) = appended.recv_timeout(TIMEOUT).unwrap();
+    append_pause.release();
+    drop(append_guard);
+    drop(publish_guard);
+    assert_eq!(entry.context.as_ref(), &[0x88]);
+    assert!(old_manifest.sequence < entry.index);
+
+    // Model an edge discovered locally after append and before the commit.
+    assert!(!raft.has_dependents(offender.id));
+    if acquire_recovery_edge {
+        assert!(raft.add_dependent(offender.id, victim.id));
+    }
+    let pauses = Pauses {
+        flush: Arc::default(),
+        io: Arc::default(),
+    };
+    let writer_guard = pause_io(&mut cluster, pauses.flush.clone());
+    cluster.clear_recv_filter_on_node(STORE_ID);
+    wait_until(
+        || {
+            load_raft_engine_meta(&raft, follower_peer)
+                .unwrap()
+                .sequence
+                == maintenance_index
+        },
+        "follower commit-only manifest queued",
+    );
+    let new_manifest = load_raft_engine_meta(&raft, follower_peer).unwrap();
+    assert_ne!(
+        row_files(old_manifest.get_snapshot()),
+        row_files(new_manifest.get_snapshot())
+    );
+
+    let victim_index = raft.get_peer_stats(victim_peer).last_idx + 1;
+    let _response = put_version(&victim_router, &victim, &victim_key, b"after", 30, false);
+    wait_until(
+        || raft.get_raft_entry(victim_peer, victim_index).is_some(),
+        "victim append queued after follower commit",
+    );
+    let follower_prefix = wal_prefix(&raft, follower_peer, maintenance_index);
+    let victim_prefix = wal_prefix(&raft, victim_peer, victim_index);
+    let (images, cut_guard, captured) =
+        capture_crash_images_with(&cluster, pauses.io.clone(), copy_raft_image, move |disk| {
+            let manifest = load_raft_engine_meta(disk, follower_peer).unwrap();
+            let victim_durable = disk.get_raft_entry(victim_peer, victim_index).is_some();
+            let manifest_durable = manifest.sequence == maintenance_index;
+            (victim_durable || manifest_durable).then_some((manifest_durable, victim_durable))
+        });
+
+    // The first durable cut contains exactly one of the competing writes.
+    pauses.flush.release();
+    let first = captured.recv_timeout(TIMEOUT).unwrap();
+    pauses.io.release();
+    drop(cut_guard);
+    drop(writer_guard);
+    assert_eq!(
+        first,
+        (acquire_recovery_edge, !acquire_recovery_edge),
+        "{op:?}"
+    );
+
+    let image = Arc::try_unwrap(images.after).unwrap();
+    let mut cfg = cluster.cfg.rfengine.clone();
+    cfg.wal_sync_dir = image.path().join("wal").display().to_string();
+    cfg.wal_secondary_dir = image.path().join("wal2").display().to_string();
+    let disk = rfengine::RfEngine::open(
+        &image.path().join("rfengine"),
+        &cfg,
+        Some(image.path()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        wal_prefix(&disk, follower_peer, maintenance_index),
+        follower_prefix
+    );
+    let victim_end = if acquire_recovery_edge {
+        victim_index - 1
+    } else {
+        victim_index
+    };
+    assert_eq!(
+        wal_prefix(&disk, victim_peer, victim_end),
+        victim_prefix[..victim_prefix.len() - usize::from(acquire_recovery_edge)],
+    );
+    let manifest = load_raft_engine_meta(&disk, follower_peer).unwrap();
+    let expected = if acquire_recovery_edge {
+        new_manifest
+    } else {
+        old_manifest
+    };
+    assert_eq!(disk.get_peer_stats(victim_peer).last_idx, victim_end);
+    assert_eq!(manifest.sequence, expected.sequence);
+    let actual_snapshot = manifest.get_snapshot();
+    let expected_snapshot = expected.get_snapshot();
+    assert_eq!(
+        actual_snapshot.data_sequence,
+        expected_snapshot.data_sequence
+    );
+    // ShardMeta holds files in a map, so serialization order can differ across
+    // opens.
+    assert_eq!(row_files(actual_snapshot), row_files(expected_snapshot));
+    disk.stop_worker(false);
+}
+
+#[test]
+fn test_follower_commit_only_maintenance_rechecks_recovery_edge_before_persisting() {
+    for op in [Maintenance::Flush, Maintenance::RowCompaction] {
+        for acquire_recovery_edge in [false, true] {
+            check_follower_maintenance_commit(op, acquire_recovery_edge);
+        }
+    }
 }
