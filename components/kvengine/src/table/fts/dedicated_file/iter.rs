@@ -86,6 +86,13 @@ impl<Pk: PkType> DedicatedFile<Pk> {
     /// one lookup per block. Revisiting a block requires another lookup.
     /// If the visitor keeps a hit, retain its block in `blocks` so the
     /// primary key can be read later using its position.
+    /// Resolve retained positions only after this method returns `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// On `Err`, discard both `blocks` and the hits collected by `visit`.
+    /// A later hit in the same block can fail after `visit` retains a
+    /// position and before the accessor is appended to `blocks`.
     pub(in crate::table::fts) async fn for_each_visible_hit(
         &self,
         hits: impl Iterator<Item = (DocId, f32)>,
