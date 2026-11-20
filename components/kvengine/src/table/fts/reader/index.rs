@@ -335,22 +335,15 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         for (idx, src) in sources.iter().enumerate() {
             let results_iter = src.reader.search_new(&self.query)?;
             hits.reserve(results_iter.size_hint().0);
-            for (doc_id, score) in results_iter {
-                // Some fast visibility checks are performed for all possible results before
-                // TopK.
-                let Some((pk, version, _is_deleted)) =
-                    src.lp.async_at(doc_id as usize, self.read_ts).await?
-                else {
-                    continue;
-                };
+            let mut add_hit = |doc_id, score, pk: Bytes, version| {
                 if let Some(start) = &self.start_pk {
                     if pk.as_ref() < start.as_ref() {
-                        continue;
+                        return;
                     }
                 }
                 if let Some(end) = &self.end_pk {
                     if pk.as_ref() >= end.as_ref() {
-                        continue;
+                        return;
                     }
                 }
                 hits.push(Hit {
@@ -360,6 +353,22 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                     pk,
                     version,
                 });
+            };
+            // Check file-local visibility before considering hits for TopK.
+            match &src.lp {
+                SourceLp::Packed(lp) => {
+                    for (doc_id, score) in results_iter {
+                        if let Some((pk, version, _)) =
+                            lp.async_at(doc_id as usize, self.read_ts).await?
+                        {
+                            add_hit(doc_id, score, pk, version);
+                        }
+                    }
+                }
+                SourceLp::Dedicated(file) => {
+                    file.for_each_visible_hit(results_iter, self.read_ts, add_hit)
+                        .await?;
+                }
             }
             // This still keeps overall O(N) time complexity while reducing peak memory.
             if hits.len() > shrink_threshold {
@@ -485,14 +494,6 @@ enum SourceLp<Pk: PkType> {
 }
 
 impl<Pk: PkType> SourceLp<Pk> {
-    #[inline]
-    async fn async_at(&self, doc_id: usize, read_ts: u64) -> Result<Option<(Bytes, u64, u8)>> {
-        match self {
-            Self::Packed(lp) => lp.async_at(doc_id, read_ts).await,
-            Self::Dedicated(f) => f.async_at(doc_id, read_ts).await,
-        }
-    }
-
     #[inline]
     async fn has_newer_version(&self, pk: &[u8], ver: u64, max_ver: u64) -> Result<bool> {
         match self {

@@ -1382,6 +1382,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                         my_store_id: store_id,
                     }))
                 } else {
+                    if msg.get_message().get_msg_type()
+                        == raft::eraftpb::MessageType::MsgAppendResponse
+                        && msg.get_message().get_reject()
+                    {
+                        RAFT_APPEND_REJECTS.inc();
+                    }
                     ch.send_raft_msg(msg);
                     future::ready(Ok(()))
                 }
@@ -1431,6 +1437,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                                 to_store_id,
                                 my_store_id: store_id,
                             }));
+                        }
+                        if msg.get_message().get_msg_type()
+                            == raft::eraftpb::MessageType::MsgAppendResponse
+                            && msg.get_message().get_reject()
+                        {
+                            RAFT_APPEND_REJECTS.inc();
                         }
                         ch.send_raft_msg(msg);
                     }
