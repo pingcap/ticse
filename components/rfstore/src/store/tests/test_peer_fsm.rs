@@ -1973,8 +1973,14 @@ fn test_raft_io_reorder_uncommitted_follower_entries_require_permission() {
             false,
         ),
         (vec![vec![]], false, true),
-        (vec![vec![0x40]], false, true),
-        (vec![vec![allow | 0x40]], false, true),
+        (vec![vec![0x80]], false, true),
+        (
+            vec![vec![
+                allow | ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.bits(),
+            ]],
+            false,
+            true,
+        ),
         (vec![vec![0, allow]], false, true),
         (vec![vec![], vec![allow]], false, true),
         (vec![vec![allow], vec![]], false, true),
@@ -2045,6 +2051,94 @@ fn test_raft_io_reorder_off_keeps_unmarked_follower_append_behavior() {
     assert!(raft_ctx.persist.is_barrier());
     assert!(!raft_ctx.persist.is_empty());
     mark_shutdown();
+}
+
+#[test]
+fn test_maintenance_commit_only_rechecks_follower_recovery_dependency() {
+    for compaction in [false, true] {
+        for dependent_at_commit in [false, true] {
+            set_properties(Some(GroupProperties::default()));
+            let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+            ctx.cfg.io_worker_keyspace_fairness = true;
+            ctx.cfg.enable_kv_engine_meta_diff = false;
+            let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+            let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+            let flush = cs.mut_flush();
+            flush.version = meta.base_version + meta.data_sequence + 1;
+            flush.mut_l0_create().id = 60;
+            if compaction {
+                cs.sequence = meta.seq.max(1);
+                meta.apply_change_set(&cs);
+                cs.sequence = 0;
+                cs.clear_flush();
+                let c = cs.mut_compaction();
+                c.size_driven_rewrite = true;
+                c.mut_top_deletes().push(60);
+                c.mut_table_creates().push(TableCreate {
+                    id: 61,
+                    level: 1,
+                    ..Default::default()
+                });
+            }
+            let region = fsm.peer.region();
+            let id = region.id;
+            let mut req = RaftCmdRequest::default();
+            req.mut_header().set_region_id(id);
+            req.mut_header()
+                .set_region_epoch(region.get_region_epoch().clone());
+            req.mut_header().set_peer(fsm.peer.peer.clone());
+            let mut builder = CustomBuilder::new();
+            builder.set_change_set(&cs);
+            req.set_custom_request(builder.build());
+            let entry = Entry {
+                index: fsm.peer.get_store().last_index() + 1,
+                term: fsm.peer.term() + 1,
+                context: (ProposalContext::PRE_PROCESS | ProposalContext::MAINTENANCE_CANDIDATE)
+                    .to_vec()
+                    .into(),
+                data: req.write_to_bytes().unwrap().into(),
+                ..Default::default()
+            };
+            let mut ready = follower_append_ready(&mut fsm, vec![entry.clone()]);
+            let number = ready.number();
+            let preprocessed = fsm.peer.last_applying_idx;
+            fsm.peer
+                .mut_store()
+                .handle_raft_ready(&mut ctx, &mut ready, preprocessed);
+            assert!(!ctx.persist.is_barrier());
+            let mut append = std::mem::take(&mut ctx.persist);
+            let raft = ctx.global.engines.raft.clone();
+            raft.write(std::mem::take(append.unclassified_writes()))
+                .unwrap();
+            fsm.peer.raft_group.advance_append_async(ready);
+            fsm.peer.raft_group.on_persist_ready(number);
+            if dependent_at_commit {
+                raft.add_dependent(id, 100);
+            }
+
+            // A second Ready carries only commitment. It must re-evaluate the
+            // local edge even though the original append qualified on this Store.
+            let mut heartbeat = raft_proto::eraftpb::Message::default();
+            heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+            heartbeat.set_from(2);
+            heartbeat.set_to(fsm.peer.peer_id());
+            heartbeat.set_term(entry.term);
+            heartbeat.set_commit(entry.index);
+            fsm.peer.raft_group.step(heartbeat).unwrap();
+            let mut ready = fsm.peer.raft_group.ready();
+            assert!(ready.entries().is_empty());
+            assert_eq!(ready.committed_entries(), &[entry]);
+            fsm.peer
+                .handle_raft_committed_entries(&mut ctx, ready.take_committed_entries(), None);
+            assert!(
+                ctx.persist
+                    .get_state(fsm.peer.peer_id(), rfengine::KV_ENGINE_META_KEY)
+                    .is_some()
+            );
+            assert_eq!(ctx.persist.is_barrier(), dependent_at_commit);
+            mark_shutdown();
+        }
+    }
 }
 
 #[test]
@@ -4456,7 +4550,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req),
+            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req, false),
             PreprocessResult::Ok
         ));
     }
@@ -4528,7 +4622,7 @@ fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
     let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
     let result = {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
-        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req, false)
     };
     assert!(matches!(
         result,
@@ -4707,7 +4801,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req),
+            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req, false),
             PreprocessResult::Rejected {
                 reason: RejectedReason::PreprocessError,
                 ..

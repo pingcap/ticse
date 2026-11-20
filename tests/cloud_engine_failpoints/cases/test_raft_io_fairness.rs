@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::Path,
     sync::{
@@ -192,6 +193,40 @@ fn capture_crash_images<T: Send + 'static>(
     io_pause: Arc<Pause>,
     inspect: impl Fn(&rfengine::RfEngine) -> Option<T> + Send + Sync + 'static,
 ) -> (CrashImages, FailpointGuard, mpsc::Receiver<T>) {
+    capture_crash_images_with(cluster, io_pause, copy_directory, inspect)
+}
+
+// The metadata test recovers with a cold SST cache. Only the two WAL copies
+// and rfengine metadata are authoritative. Local KV cache files can be renamed
+// while the IO worker is paused and will be fetched again through DFS.
+fn copy_raft_image(source: &Path, target: &Path) {
+    for name in ["rfengine", "wal", "wal2"] {
+        let dir = source.join(name);
+        if name == "wal2" && !dir.exists() {
+            continue;
+        }
+        let dest = target.join(name);
+        fs::create_dir_all(&dest).unwrap();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "wal") {
+                fs::copy(&path, dest.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+    fs::copy(
+        source.join("rfengine/MANIFEST"),
+        target.join("rfengine/MANIFEST"),
+    )
+    .unwrap();
+}
+
+fn capture_crash_images_with<T: Send + 'static>(
+    cluster: &Cluster<NodeCluster>,
+    io_pause: Arc<Pause>,
+    copy_image: fn(&Path, &Path),
+    inspect: impl Fn(&rfengine::RfEngine) -> Option<T> + Send + Sync + 'static,
+) -> (CrashImages, FailpointGuard, mpsc::Receiver<T>) {
     let images = CrashImages {
         before: Arc::new(TempDir::new().unwrap()),
         after: Arc::new(TempDir::new().unwrap()),
@@ -210,7 +245,7 @@ fn capture_crash_images<T: Send + 'static>(
     let guard = FailpointGuard::new()
         .cfg_callback("rfstore_before_save_on_store_1", move || {
             if before_armed.load(Ordering::Acquire) {
-                copy_directory(&before_source_dir, before.path());
+                copy_image(&before_source_dir, before.path());
             }
         })
         .cfg_callback("rfstore_after_save_on_store_1", move || {
@@ -220,7 +255,7 @@ fn capture_crash_images<T: Send + 'static>(
             // Persist returned after at least one synchronous WAL copy became
             // durable. The other copy may still have a shorter tail. Opening
             // this image reads the WAL instead of the engine's ahead-of-IO state.
-            copy_directory(&source_dir, after.path());
+            copy_image(&source_dir, after.path());
             let prefix = rfengine::RfEngine::open(
                 &after.path().join("rfengine"),
                 &image_cfg,
@@ -1183,4 +1218,612 @@ fn test_raft_io_fairness_disabled_multiple_keyspace_split_crash_image_reopens() 
 #[test]
 fn test_raft_io_fairness_disabled_api_v1_boundary_split_crash_image_reopens() {
     check_split_crash_image(SplitShape::ApiV1Boundary, false);
+}
+
+fn maintenance_cluster() -> Cluster<NodeCluster> {
+    let mut cluster = new_node_cluster(1, 1);
+    cluster.cfg.raft_store.io_worker_keyspace_fairness = true;
+    cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
+    cluster.cfg.raft_store.raft_worker_max_batch_size = ReadableSize(1);
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(600);
+    cluster.cfg.raft_store.disk_hang_timeout = Some(ReadableDuration::secs(0));
+    cluster.cfg.raft_store.maintenance_tick_interval = ReadableDuration::secs(600);
+    cluster.cfg.rocksdb.writecf.write_buffer_size = ReadableSize::mb(16);
+    cluster.cfg.rfengine.disable_compaction = true;
+    cluster.cfg.rfengine.target_file_size = ReadableSize::mb(16);
+    cluster.cfg.raft_store.right_derive_when_split = true;
+    cluster
+}
+
+fn start_two_keyspaces(cluster: &mut Cluster<NodeCluster>) {
+    cluster.pd_client.disable_default_operator();
+    cluster.run();
+
+    // Give each writer a distinct keyspace on the same single-voter Store.
+    for (boundary, region, peer) in [(42, 4000, 4001), (44, CHILD_ID, CHILD_PEER_ID)] {
+        let parent = cluster
+            .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(boundary)).as_encoded());
+        split_at(cluster, &parent, boundary, region, peer);
+        wait_until(
+            || {
+                [parent.id, region].iter().all(|id| {
+                    cluster
+                        .get_engine(STORE_ID)
+                        .get_shard(*id)
+                        .is_some_and(|shard| shard.get_initial_flushed())
+                })
+            },
+            "initial flush after split",
+        );
+    }
+}
+
+fn pause_io(cluster: &mut Cluster<NodeCluster>, stage: Arc<Pause>) -> FailpointGuard {
+    use online_config::{ConfigManager, ConfigValue};
+
+    let (ready, paused) = mpsc::channel();
+    let stage_guard =
+        FailpointGuard::new().cfg_callback("rfstore_io_worker_update_cfg", move || {
+            ready.send(()).unwrap();
+            stage.wait();
+        });
+    cluster
+        .mut_rfstore_config_manager(STORE_ID)
+        .unwrap()
+        .dispatch(
+            [(
+                "io_worker_min_write_duration".to_owned(),
+                ConfigValue::Duration(0),
+            )]
+            .into(),
+        )
+        .unwrap();
+    paused.recv_timeout(TIMEOUT).unwrap();
+    stage_guard
+}
+
+fn put_version(
+    router: &RaftRouter,
+    region: &metapb::Region,
+    key: &[u8],
+    value: &[u8],
+    ts: u64,
+    extra_status: bool,
+) -> mpsc::Receiver<kvproto::raft_cmdpb::RaftCmdResponse> {
+    use rfstore::store::{CustomBuilder, CustomRaftLogType, ProposalRouter, RaftCommand};
+    let mut builder = CustomBuilder::new();
+    builder.set_type(CustomRaftLogType::OnePc);
+    builder.append_one_pc(key, value, false, false, ts - 1, ts);
+    if extra_status {
+        builder.append_one_pc(key, &[], true, false, ts - 1, ts);
+    }
+    let mut req = test_rfstore::new_write_request(
+        region.id,
+        region.get_region_epoch().clone(),
+        builder.build(),
+    );
+    req.mut_header().set_peer(region.get_peers()[0].clone());
+    let (tx, rx) = mpsc::channel();
+    let cb = Callback::write(Box::new(move |resp| {
+        let _ = tx.send(resp.response);
+    }));
+    ProposalRouter::send(
+        router,
+        RaftCommand::new_inline_mvcc(req, Default::default(), cb),
+    );
+    rx
+}
+
+#[test]
+fn test_independent_memtable_switch_recovers_overtaking_victim() {
+    let mut cluster = maintenance_cluster();
+    start_two_keyspaces(&mut cluster);
+    let offender = keyspace_region(&cluster, 42);
+    let victim = keyspace_region(&cluster, 44);
+    let offender_id = offender.get_peers()[0].id;
+    let victim_id = victim.get_peers()[0].id;
+    assert_ne!(offender_id, victim_id);
+    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
+    let offender_key = key(42);
+    let victim_key = key(44);
+    let raft = cluster.get_raft_engine(STORE_ID);
+    assert_eq!(raft.get_peer_stats(offender_id).keyspace_id, 42);
+    assert_eq!(raft.get_peer_stats(victim_id).keyspace_id, 44);
+    let router = cluster.sim.rl().get_router(STORE_ID).unwrap();
+
+    let put = |region: &metapb::Region, key: &[u8], value: &[u8], ts| {
+        put_version(&router, region, key, value, ts, false)
+    };
+    let before = vec![b'o'; 256 * 1024];
+    assert!(
+        !put(&victim, &victim_key, b"v-before", 10)
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+            .get_header()
+            .has_error()
+    );
+    // Charge the offender through the real fair queue so a later victim can pass
+    // it.
+    assert!(
+        !put(&offender, &offender_key, &before, 10)
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+            .get_header()
+            .has_error()
+    );
+
+    let pauses = Pauses {
+        flush: Arc::default(),
+        io: Arc::default(),
+    };
+    let stage_guard = pause_io(&mut cluster, pauses.flush.clone());
+    let switch_idx = raft.get_peer_stats(offender_id).last_idx + 1;
+    let victim_idx = raft.get_peer_stats(victim_id).last_idx + 1;
+
+    // Submit in distinct producer turns while the physical writer is paused.
+    router.send_casual_msg(
+        offender.id,
+        CasualMessage::ForceSwitchMemTable {
+            current_size: 1,
+            callback: Callback::None,
+        },
+    );
+    wait_until(
+        || raft.get_raft_entry(offender_id, switch_idx).is_some(),
+        "offender switch queued",
+    );
+    assert_eq!(
+        raft.get_raft_entry(offender_id, switch_idx)
+            .unwrap()
+            .context
+            .as_ref(),
+        &[0x40]
+    );
+    let _victim_response = put(&victim, &victim_key, b"v-after", 30);
+    wait_until(
+        || raft.get_raft_entry(victim_id, victim_idx).is_some(),
+        "victim queued after switch",
+    );
+    let _offender_response = put(&offender, &offender_key, b"o-after", 30);
+    wait_until(
+        || raft.get_raft_entry(offender_id, switch_idx + 1).is_some(),
+        "offender version queued after switch",
+    );
+
+    let wal = |engine: &rfengine::RfEngine, peer, last| {
+        (engine.get_peer_stats(peer).first_idx..=last)
+            .map(|i| engine.get_raft_entry(peer, i).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let offender_prefix = wal(&raft, offender_id, switch_idx - 1);
+    let victim_prefix = wal(&raft, victim_id, victim_idx);
+    // Stop at whichever stream advances first. Selecting the switch first
+    // must fail this oracle, even if the victim eventually persists too.
+    let (images, capture_guard, captured) =
+        capture_crash_images(&cluster, pauses.io.clone(), move |disk| {
+            let ends = (
+                disk.get_peer_stats(offender_id).last_idx,
+                disk.get_peer_stats(victim_id).last_idx,
+            );
+            (ends.0 >= switch_idx || ends.1 >= victim_idx).then_some(ends)
+        });
+    pauses.flush.release();
+    assert_eq!(
+        captured.recv_timeout(TIMEOUT).unwrap(),
+        (switch_idx - 1, victim_idx)
+    );
+    pauses.io.release();
+    drop(capture_guard);
+    drop(stage_guard);
+    cluster.stop_node(STORE_ID);
+
+    // Discard everything the old worker drained during teardown. Restart the
+    // full node from the captured physical prefix.
+    let image = Arc::try_unwrap(images.after).unwrap();
+    let _old_dir = cluster.engine_dirs.insert(STORE_ID, image);
+    cluster.run_node(STORE_ID).unwrap();
+    let reopened = cluster.get_raft_engine(STORE_ID);
+    assert_eq!(wal(&reopened, offender_id, switch_idx - 1), offender_prefix);
+    assert_eq!(wal(&reopened, victim_id, victim_idx), victim_prefix);
+    let engine = cluster.get_engine(STORE_ID);
+    // The single voter can commit its durable victim entry upon reelection.
+    wait_until(
+        || {
+            engine.get_snap_access(victim.id).is_some_and(|snap| {
+                snap.get(kvengine::WRITE_CF, &victim_key, 30).get_value() == b"v-after"
+            })
+        },
+        "victim version to be applied from the recovered WAL",
+    );
+    let offender_snap = engine.get_snap_access(offender.id).unwrap();
+    let victim_snap = engine.get_snap_access(victim.id).unwrap();
+    for ts in [10, 30] {
+        assert_eq!(
+            offender_snap
+                .get(kvengine::WRITE_CF, &offender_key, ts)
+                .get_value(),
+            before.as_slice()
+        );
+    }
+    assert_eq!(
+        victim_snap
+            .get(kvengine::WRITE_CF, &victim_key, 10)
+            .get_value(),
+        b"v-before"
+    );
+    assert_eq!(
+        victim_snap
+            .get(kvengine::WRITE_CF, &victim_key, 30)
+            .get_value(),
+        b"v-after"
+    );
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Maintenance {
+    Flush,
+    RowCompaction,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MaintenanceCut {
+    FairnessOff,
+    VictimDurable,
+    ManifestDurable,
+}
+
+// Include file placement as well as identity so a move cannot pass as a
+// rewrite.
+fn row_files(snap: &kvenginepb::Snapshot) -> BTreeSet<(u64, i32, u32)> {
+    snap.get_l0_creates()
+        .iter()
+        .map(|f| (f.id, -1, 0))
+        .chain(
+            snap.get_table_creates()
+                .iter()
+                .map(|f| (f.id, f.cf, f.level)),
+        )
+        .collect()
+}
+
+fn truncated_prefix(raft: &rfengine::RfEngine, peer: u64) -> Option<(u64, u64)> {
+    rfstore::store::load_raft_truncated_state(raft, peer).map(|s| (s.get_index(), s.get_term()))
+}
+
+fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool) {
+    let mut cluster = maintenance_cluster();
+    cluster.cfg.raft_store.enable_kv_engine_meta_diff = meta_diff;
+    let fairness_enabled = cut != MaintenanceCut::FairnessOff;
+    cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
+    start_two_keyspaces(&mut cluster);
+    let offender = keyspace_region(&cluster, 42);
+    let victim = keyspace_region(&cluster, 44);
+    let offender_peer = offender.peers[0].id;
+    let victim_peer = victim.peers[0].id;
+    let raft = cluster.get_raft_engine(STORE_ID);
+    let router = cluster.sim.rl().get_router(STORE_ID).unwrap();
+    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
+    let vk = key(44);
+    let ok = |rx: mpsc::Receiver<kvproto::raft_cmdpb::RaftCmdResponse>| {
+        let resp = rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(!resp.get_header().has_error(), "{:?}", resp);
+    };
+    ok(put_version(&router, &victim, &vk, b"before", 10, false));
+
+    // Start from a nonempty, recoverable manifest on both sides of the cut.
+    let seed = [key(42), b"seed".to_vec()].concat();
+    let mut rows = vec![(seed.clone(), b"first SST".to_vec())];
+    ok(put_version(
+        &router,
+        &offender,
+        &seed,
+        b"first SST",
+        20,
+        op == Maintenance::RowCompaction,
+    ));
+    let switch = || {
+        router.send_casual_msg(
+            offender.id,
+            CasualMessage::ForceSwitchMemTable {
+                current_size: 1,
+                callback: Callback::None,
+            },
+        )
+    };
+    switch();
+    wait_until(
+        || {
+            !load_raft_engine_meta(&raft, offender_peer)
+                .unwrap()
+                .get_snapshot()
+                .get_l0_creates()
+                .is_empty()
+        },
+        "durable seed L0",
+    );
+
+    // Hold publication after the real files have been built. The Store and
+    // its IO worker are still free to persist the prerequisite switches.
+    let publish = Arc::new(Pause::default());
+    let pauses = Pauses {
+        flush: Arc::default(),
+        io: Arc::default(),
+    };
+    let publisher = publish.clone();
+    tikv_util::defer!(publish.release());
+    let (sent, received) = mpsc::channel();
+    let fp = match op {
+        Maintenance::Flush => "rfstore_before_publish_flush",
+        Maintenance::RowCompaction => "rfstore_before_publish_row_compaction",
+    };
+    let hold_result = FailpointGuard::new().cfg_callback(fp, move || {
+        let _ = sent.send(());
+        publisher.wait();
+    });
+    for generation in 0..16u8 {
+        let mut k = key(42);
+        k.push(generation);
+        let value = vec![generation; 64 * 1024];
+        // The extra CF forces a physical SST rewrite instead of an L0 move-down.
+        ok(put_version(
+            &router,
+            &offender,
+            &k,
+            &value,
+            20,
+            op == Maintenance::RowCompaction,
+        ));
+        rows.push((k, value));
+        let prev = load_raft_engine_meta(&raft, offender_peer).unwrap();
+        switch();
+        if op == Maintenance::Flush {
+            received.recv_timeout(TIMEOUT).unwrap();
+            break;
+        }
+        wait_until(
+            || {
+                load_raft_engine_meta(&raft, offender_peer)
+                    .unwrap()
+                    .get_snapshot()
+                    .data_sequence
+                    > prev.get_snapshot().data_sequence
+            },
+            "ordinary flush of compaction inputs",
+        );
+        if received.recv_timeout(Duration::from_millis(120)).is_ok() {
+            break;
+        }
+        assert!(generation < 15, "no size-driven row compaction");
+    }
+    let old = load_raft_engine_meta(&raft, offender_peer).unwrap();
+    assert!(!old.has_parent() && !raft.has_dependents(offender.id));
+    let old_trunc = truncated_prefix(&raft, offender_peer);
+    let old_files = row_files(old.get_snapshot());
+    assert!(!old_files.is_empty());
+    let mut new_files = old_files.clone();
+    let maintenance_idx = raft.get_peer_stats(offender_peer).last_idx + 1;
+    let victim_idx = raft.get_peer_stats(victim_peer).last_idx + 1;
+    let writer_guard = pause_io(&mut cluster, pauses.flush.clone());
+    publish.release();
+    wait_until(
+        || {
+            raft.get_raft_entry(offender_peer, maintenance_idx)
+                .is_some()
+        },
+        "maintenance append queued",
+    );
+    let entry = raft.get_raft_entry(offender_peer, maintenance_idx).unwrap();
+    assert_eq!(
+        entry.context.as_ref(),
+        if fairness_enabled { &[0x88] } else { &[0x08] }
+    );
+    let cmd = rfstore::store::get_preprocess_cmd(&entry).unwrap();
+    let cs = protobuf::parse_from_bytes::<kvenginepb::ChangeSet>(
+        &cmd.get_custom_request().get_data()[2..],
+    )
+    .unwrap();
+    let old_seq = old.get_snapshot().data_sequence;
+    let new_seq = match op {
+        Maintenance::Flush => {
+            assert!(cs.has_flush() && !cs.has_initial_flush());
+            let f = cs.get_flush();
+            for l0 in f.get_l0_creates().iter().chain(f.l0_create.as_ref()) {
+                assert!(new_files.insert((l0.id, -1, 0)));
+            }
+            let seq = f.version - old.get_snapshot().base_version;
+            assert!(seq > old_seq);
+            seq
+        }
+        Maintenance::RowCompaction => {
+            let c = cs.get_compaction();
+            assert!(c.size_driven_rewrite && !c.table_creates.is_empty());
+            for id in c.top_deletes.iter().chain(&c.bottom_deletes) {
+                assert!(new_files.iter().any(|f| f.0 == *id));
+                new_files.retain(|f| f.0 != *id);
+            }
+            for t in c.get_table_creates() {
+                assert!(new_files.insert((t.id, t.cf, t.level)));
+            }
+            old_seq
+        }
+    };
+    assert_ne!(new_files, old_files);
+
+    let _victim = put_version(&router, &victim, &vk, b"after", 30, false);
+    wait_until(
+        || raft.get_raft_entry(victim_peer, victim_idx).is_some(),
+        "victim append queued second",
+    );
+    // An independent write behind maintenance must remain in the offender stream.
+    let _later = put_version(&router, &offender, &key(42), b"later", 40, false);
+    wait_until(
+        || {
+            raft.get_raft_entry(offender_peer, maintenance_idx + 1)
+                .is_some()
+        },
+        "same-peer suffix queued",
+    );
+    let wal_prefix = |engine: &rfengine::RfEngine, peer, end| {
+        (engine.get_peer_stats(peer).first_idx..=end)
+            .map(|i| engine.get_raft_entry(peer, i).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let offender_prefix = wal_prefix(&raft, offender_peer, maintenance_idx - 1);
+    let victim_prefix = wal_prefix(&raft, victim_peer, victim_idx);
+    let first = AtomicBool::new(true);
+    let (images, capture_guard, captured) =
+        capture_crash_images_with(&cluster, pauses.io.clone(), copy_raft_image, move |disk| {
+            let off = disk.get_peer_stats(offender_peer).last_idx;
+            let vic = disk.get_peer_stats(victim_peer).last_idx;
+            if off < maintenance_idx && vic < victim_idx {
+                return None;
+            }
+            let correct_order = if fairness_enabled {
+                off < maintenance_idx && vic == victim_idx
+            } else {
+                off == maintenance_idx && vic < victim_idx
+            };
+            if first.swap(false, Ordering::Relaxed) && !correct_order {
+                return Some((false, off, vic));
+            }
+            let md = load_raft_engine_meta(disk, offender_peer).unwrap();
+            (cut != MaintenanceCut::ManifestDurable || md.sequence == maintenance_idx)
+                .then_some((true, off, vic))
+        });
+    pauses.flush.release();
+    let (correct_order, off, vic) = captured.recv_timeout(TIMEOUT).unwrap();
+    pauses.io.release();
+    drop(capture_guard);
+    drop(writer_guard);
+    drop(hold_result);
+    assert!(
+        correct_order,
+        "{:?} {:?}: disk ends ({}, {}), target ({}, {})",
+        op, cut, off, vic, maintenance_idx, victim_idx
+    );
+    if !fairness_enabled {
+        return;
+    }
+    cluster.stop_node(STORE_ID);
+
+    // Inspect the physical prefix before starting background workers. Recovery
+    // may legitimately publish a replacement flush for the same memtable.
+    let image = Arc::try_unwrap(images.after).unwrap();
+    let mut cfg = cluster.cfg.rfengine.clone();
+    cfg.wal_sync_dir = image.path().join("wal").display().to_string();
+    cfg.wal_secondary_dir = image.path().join("wal2").display().to_string();
+    let disk = rfengine::RfEngine::open(
+        &image.path().join("rfengine"),
+        &cfg,
+        Some(image.path()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(wal_prefix(&disk, victim_peer, victim_idx), victim_prefix);
+    assert_eq!(
+        wal_prefix(&disk, offender_peer, maintenance_idx - 1),
+        offender_prefix
+    );
+    let installed = cut == MaintenanceCut::ManifestDurable;
+    assert_eq!(
+        disk.get_raft_entry(offender_peer, maintenance_idx).as_ref(),
+        installed.then_some(&entry)
+    );
+    let manifest = load_raft_engine_meta(&disk, offender_peer).unwrap();
+    let snap = manifest.get_snapshot();
+    let expected_files = if installed { &new_files } else { &old_files };
+    assert_eq!(&row_files(snap), expected_files);
+    assert_eq!(
+        snap.data_sequence,
+        if installed { new_seq } else { old_seq }
+    );
+    let old_term =
+        kvengine::get_shard_property(kvengine::TERM_KEY, old.get_snapshot().get_properties());
+    let flush_term =
+        kvengine::get_shard_property(kvengine::TERM_KEY, cs.get_flush().get_properties());
+    assert_eq!(
+        kvengine::get_shard_property(kvengine::TERM_KEY, snap.get_properties()),
+        if installed {
+            flush_term.or(old_term)
+        } else {
+            old_term
+        }
+    );
+    assert_eq!(truncated_prefix(&disk, offender_peer), old_trunc);
+    if let Some((idx, _)) = old_trunc {
+        assert!(idx <= snap.data_sequence);
+    }
+    let dfs = cluster.get_engine(STORE_ID).get_dfs();
+    for &(id, ..) in expected_files {
+        let opts = kvengine::dfs::Options::default().with_shard(offender.id, manifest.shard_ver);
+        assert!(
+            !dfs.get_runtime()
+                .block_on(dfs.read_file(id, opts))
+                .unwrap()
+                .is_empty(),
+            "unreadable SST {}",
+            id
+        );
+    }
+    disk.stop_worker(false);
+    drop(disk);
+
+    // Boot the complete node from exactly that cut and read a key in each
+    // flushed generation, including both versions on the overtaking peer.
+    let _old_dir = cluster.engine_dirs.insert(STORE_ID, image);
+    if installed && op == Maintenance::Flush {
+        cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
+    }
+    cluster.run_node(STORE_ID).unwrap();
+    let eng = cluster.get_engine(STORE_ID);
+    wait_until(
+        || {
+            eng.get_snap_access(victim.id)
+                .is_some_and(|s| s.get(kvengine::WRITE_CF, &vk, 30).get_value() == b"after")
+        },
+        "victim recovery",
+    );
+    if installed && op == Maintenance::Flush {
+        let reopened = cluster.get_raft_engine(STORE_ID);
+        wait_until(
+            || {
+                truncated_prefix(&reopened, offender_peer).is_some_and(|(idx, _)| {
+                    idx >= new_seq
+                        && idx
+                            <= load_raft_engine_meta(&reopened, offender_peer)
+                                .unwrap()
+                                .get_snapshot()
+                                .data_sequence
+                })
+            },
+            "log GC to reach the recovered flush frontier",
+        );
+    }
+    let vs = eng.get_snap_access(victim.id).unwrap();
+    assert_eq!(vs.get(kvengine::WRITE_CF, &vk, 10).get_value(), b"before");
+    let os = eng.get_snap_access(offender.id).unwrap();
+    for (key, val) in rows {
+        assert_eq!(
+            os.get(kvengine::WRITE_CF, &key, 20).get_value(),
+            val.as_slice()
+        );
+    }
+}
+
+fn check_maintenance_controls(op: Maintenance) {
+    check_maintenance_crash(op, MaintenanceCut::FairnessOff, true);
+    for meta_diff in [false, true] {
+        check_maintenance_crash(op, MaintenanceCut::VictimDurable, meta_diff);
+        check_maintenance_crash(op, MaintenanceCut::ManifestDurable, meta_diff);
+    }
+}
+
+#[test]
+fn test_flush_maintenance_recovers_overtaking_victim() {
+    check_maintenance_controls(Maintenance::Flush);
+}
+
+#[test]
+fn test_row_compaction_maintenance_recovers_overtaking_victim() {
+    check_maintenance_controls(Maintenance::RowCompaction);
 }

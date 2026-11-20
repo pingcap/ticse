@@ -1788,12 +1788,17 @@ impl Engine {
             FallbackLocalCompactorDisabled
         )));
         match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 { file_candidate, .. }) => {
+            Some(CompactionPriority::L0 {
+                file_candidate,
+                size_triggered,
+                ..
+            }) => {
                 let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard, file_candidate).await
+                self.trigger_l0_compaction(&shard, file_candidate, size_triggered)
+                    .await
             }
             Some(CompactionPriority::L1Plus {
                 cf, level, file_gc, ..
@@ -2717,6 +2722,7 @@ impl Engine {
         &self,
         shard: &Shard,
         candidate: Option<u64>,
+        size_triggered: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -2828,7 +2834,28 @@ impl Engine {
         req.input_size = total_size;
         req.compaction_tp = CompactionType::L0(l0_compaction);
         info!("{} start compact L0", tag; "input_size" => total_size);
-        Some(self.comp_client.compact(req).await)
+        Some(self.compact_row_files(shard, req, size_triggered).await)
+    }
+
+    // A size-triggered job can still pick a file shared across a split boundary.
+    // Carry provenance only for physical rewrites wholly within this shard.
+    async fn compact_row_files(
+        &self,
+        shard: &Shard,
+        req: CompactionRequest,
+        size_triggered: bool,
+    ) -> Result<pb::ChangeSet> {
+        let bound = shard.data_bound();
+        let independent = size_triggered
+            && req
+                .input_files
+                .values()
+                .all(|file| bound.contains_bound(file.data_bound()));
+        let mut cs = self.comp_client.compact(req).await?;
+        if cs.has_compaction() {
+            cs.mut_compaction().set_size_driven_rewrite(independent);
+        }
+        Ok(cs)
     }
 
     fn try_move_down_l0(&self, shard: &Shard, shard_data: &ShardData) -> Option<pb::ChangeSet> {
@@ -3102,7 +3129,7 @@ impl Engine {
             "trigger" => trigger_kind,
             "in_place" => is_bottommost_level,
         );
-        Some(self.comp_client.compact(req).await)
+        Some(self.compact_row_files(shard, req, !file_gc).await)
     }
 
     fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
@@ -4722,6 +4749,11 @@ impl FileGcCompactionTriggerLimiter {
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
+        /// Only a normal size/count trigger can grant the row-rewrite
+        /// permission. Split-boundary work and file GC keep Store
+        /// ordering.
+        #[serde(default)]
+        size_triggered: bool,
         /// Candidate L0 file `pick_candidate_l0_input_indices` scopes input
         /// from. `None` runs the existing all-L0 path.
         #[serde(default)]
