@@ -60,10 +60,67 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
         )
     }
 
+    // Only tests in this workspace use this point lookup for DedicatedFile.
+    // Indexed queries resolve hits through `for_each_visible_hit`.
     async fn async_at(&self, doc_id: usize, read_ts: u64) -> Result<Option<(Bytes, u64, u8)>> {
-        let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
+        let iblock = self.get_iblock()?;
+        let (block_idx, local_doc_id) = Self::find_hblock_offset_docid(&iblock, doc_id)?;
         let accessor = self.cached_hblock_at(block_idx).await?;
+        self.visible_at_in_block(&accessor, block_idx, doc_id, local_doc_id, read_ts)
+    }
+}
 
+impl<Pk: PkType> DedicatedFile<Pk> {
+    /// Visits visible search hits in input order, with doc IDs in any order.
+    ///
+    /// Each handle block covers a contiguous doc ID range. Consecutive hits
+    /// in the same range share one accessor lookup. Increasing doc IDs allow
+    /// one lookup per block. Revisiting a block requires another lookup.
+    pub(in crate::table::fts) async fn for_each_visible_hit(
+        &self,
+        hits: impl Iterator<Item = (DocId, f32)>,
+        read_ts: u64,
+        mut visit: impl FnMut(DocId, f32, Bytes, u64),
+    ) -> Result<()> {
+        let mut hits = hits.peekable();
+        if hits.peek().is_none() {
+            return Ok(());
+        }
+        let iblock = self.get_iblock()?;
+        let doc_ids = iblock.get_hblock_start_docid();
+
+        while let Some((doc_id, score)) = hits.next() {
+            let (block_idx, _) = Self::find_hblock_offset_docid(&iblock, doc_id as usize)?;
+            let range = doc_ids[block_idx] as usize..doc_ids[block_idx + 1] as usize;
+            let accessor = self.cached_hblock_at(block_idx).await?;
+            let remaining = std::iter::from_fn(|| {
+                hits.next_if(|(doc_id, _)| range.contains(&(*doc_id as usize)))
+            });
+            for (doc_id, score) in std::iter::once((doc_id, score)).chain(remaining) {
+                if let Some((pk, version, _)) = self.visible_at_in_block(
+                    &accessor,
+                    block_idx,
+                    doc_id as usize,
+                    doc_id as usize - range.start,
+                    read_ts,
+                )? {
+                    visit(doc_id, score, pk, version);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[inline]
+    fn visible_at_in_block(
+        &self,
+        accessor: &HBlockAccessor<Pk>,
+        block_idx: usize,
+        doc_id: usize,
+        local_doc_id: usize,
+        read_ts: u64,
+    ) -> Result<Option<(Bytes, u64, u8)>> {
         if local_doc_id >= accessor.n_pk as usize {
             bail!(
                 "dedicated_file.async_at OOB: file_id={}, doc_id={}, block_idx={}, local_doc_id={}, block_n_pk={}",
@@ -180,6 +237,61 @@ mod tests {
         DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile,
         dedicated_file::test::dummy_tantivy_dir,
     };
+
+    #[tokio::test]
+    async fn visible_hits_cross_blocks_and_keep_primary_keys_alive() -> Result<()> {
+        let mut buffer = Vec::new();
+        let options = DedicatedFileBuilderOptions {
+            handle_block_size: 1,
+            ..Default::default()
+        };
+        let mut builder: DedicatedFileBuilder<_, CommonPk> =
+            DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"lp", 1)?;
+        builder.add_pk(b"a", 100, true)?;
+        builder.add_pk(b"a", 80, false)?;
+        builder.add_pk(b"bb", 85, false)?;
+        builder.add_pk(b"ccc", 90, false)?;
+        builder.finish(&dummy_tantivy_dir())?;
+
+        let mut hits = Vec::new();
+        {
+            let file = DedicatedFile::from_buffer(&buffer)?;
+            let file = file.as_common().unwrap();
+            assert!(
+                file.get_iblock()?.get_hblock_start_docid().len() >= 3,
+                "expected at least two handle blocks and the terminal doc ID"
+            );
+            let candidates = [(0, 0.5), (1, 1.0), (3, 2.0)];
+            let mut latest_doc_ids = Vec::new();
+            file.for_each_visible_hit(candidates.iter().copied(), 100, |doc_id, _, _, _| {
+                latest_doc_ids.push(doc_id);
+            })
+            .await?;
+            assert_eq!(latest_doc_ids, vec![3]);
+            file.for_each_visible_hit(
+                candidates.iter().copied(),
+                90,
+                |doc_id, score, pk, version| {
+                    hits.push((doc_id, score, pk, version));
+                },
+            )
+            .await?;
+            let error = file
+                .for_each_visible_hit(std::iter::once((4, 0.5)), 100, |_, _, _, _| unreachable!())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Doc id 4 out of range"));
+        }
+
+        assert_eq!(
+            hits,
+            vec![
+                (1, 1.0, Bytes::from_static(b"a"), 80),
+                (3, 2.0, Bytes::from_static(b"ccc"), 90),
+            ]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_int_pk_iterator() -> Result<()> {
