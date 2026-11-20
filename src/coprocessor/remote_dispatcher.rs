@@ -1316,12 +1316,6 @@ impl RequestHandler for RemoteDagDispatcher {
         }
     }
 
-    async fn handle_streaming_request(
-        &mut self,
-    ) -> Result<(Option<kvproto::coprocessor::Response>, bool)> {
-        unimplemented!()
-    }
-
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
         if let Some(exec_details_v2) = self.exec_details.as_ref() {
             if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
@@ -2159,11 +2153,6 @@ mod tests {
             Ok(HandlerOutput::ready_traced(
                 MEMTRACE_ROOT.trace_guard(Response::default(), 0),
             ))
-        }
-
-        async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok((Some(Response::default()), false))
         }
     }
 

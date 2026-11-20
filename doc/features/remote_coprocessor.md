@@ -134,11 +134,9 @@ worker snapshot protocol.
 Remote workers do not perform the cache-hit fast path. In the TiKV offload
 route, the TiKV endpoint checks unary `CachedRequestHandler` eligibility after
 snapshot acquisition and before constructing any remote handler, so a
-cache-valid unary request never reaches `tikv-worker`. Streaming requests do
-not use `CachedRequestHandler`; they follow normal local or remote execution and
-can only return ordinary response chunks. The rebuilt offload request only
-preserves `Request.is_cache_enabled`; this lets a normal remote DAG response run
-newer-timestamp checks. The origin dispatcher combines worker and origin
+cache-valid unary request never reaches `tikv-worker`.
+The rebuilt offload request preserves `Request.is_cache_enabled` so that remote
+DAG execution can check for newer timestamps. The origin dispatcher combines worker and origin
 cache-admission evidence and adds `cache_last_version` before responding to
 TiDB.
 
