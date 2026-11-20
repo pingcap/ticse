@@ -1161,12 +1161,17 @@ Design note.
 - Expensive operations run on blocking threads or via worker tasks.
 
 ### Concurrency control in status server
+Snapshot endpoints return `NotLeader` and `EpochNotMatch` in an HTTP 200
+`DelegateResponse`. Other Raft errors use a non-success status with a bare
+`errorpb::Error` so older clients stop before decoding a snapshot payload.
+
 Some endpoints limit concurrency explicitly.
 The DFS file read path combines a configurable in-flight request limit with
 kvengine's non-blocking cache-read memory admission.
 Online `capture` and `file_refs` dumps share a separate per-Store semaphore
 sized to half of the Store's CPU quota, rounded down with a minimum concurrency
-of one, and a 512 MiB response limit. Capture also uses a 1 GiB weighted memory
+of one, and a 512 MiB response limit. A leadership check timeout returns HTTP
+503 and releases the dump permit. Capture also uses a 1 GiB weighted memory
 budget, charging twice the captured memtable skiplist KV bytes in 16 MiB units.
 The memory permit remains attached to the response body until it is consumed
 or dropped. These endpoints do not consume the legacy snapshot-cache
