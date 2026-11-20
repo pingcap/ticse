@@ -291,8 +291,8 @@ impl FtsPreparedDocCache {
                 bytes: namespace.into_boxed_slice(),
                 hash: hasher.finish(),
             }),
-            counts: [0; 5],
-            bypass_counts: [0; 4],
+            counts: ScopeCounters::default(),
+            bypass_counts: BypassCounters::default(),
         })
     }
 }
@@ -305,58 +305,61 @@ impl Drop for BuildPermit<'_> {
     }
 }
 
+#[derive(Default)]
+struct ScopeCounters {
+    hits: u64,
+    misses: u64,
+    preparations: u64,
+    admissions: u64,
+    bypasses: u64,
+}
+
+#[derive(Default)]
+struct BypassCounters {
+    oversized: u64,
+    build_busy: u64,
+    budget_full: u64,
+    admission_rejected: u64,
+}
+
 /// Reader-local analysis identity and buffered counters.
 pub(crate) struct FtsPreparedDocScope {
     inner: Arc<Inner>,
     namespace: Arc<Namespace>,
-    // hits, misses, preparations, admissions, bypasses
-    counts: [u64; 5],
-    // oversized, build-busy, budget-full/pinned, admission-rejected
-    bypass_counts: [u64; 4],
+    counts: ScopeCounters,
+    bypass_counts: BypassCounters,
 }
 
 impl Drop for FtsPreparedDocScope {
     fn drop(&mut self) {
         for (reason, value) in [
-            "oversized",
-            "build_busy",
-            "budget_full",
-            "admission_rejected",
-        ]
-        .iter()
-        .copied()
-        .zip(self.bypass_counts)
-        {
-            FTS_PREPARED_DOC_CACHE_EVENTS
-                .with_label_values(&[reason])
-                .inc_by(value);
+            ("oversized", self.bypass_counts.oversized),
+            ("build_busy", self.bypass_counts.build_busy),
+            ("budget_full", self.bypass_counts.budget_full),
+            ("admission_rejected", self.bypass_counts.admission_rejected),
+        ] {
+            if value > 0 {
+                FTS_PREPARED_DOC_CACHE_EVENTS
+                    .with_label_values(&[reason])
+                    .inc_by(value);
+            }
         }
 
         let counters = &self.inner.counters;
-        for (counter, value) in [
-            (&counters.hits, self.counts[0]),
-            (&counters.misses, self.counts[1]),
-            (&counters.preparations, self.counts[2]),
-            (&counters.admissions, self.counts[3]),
-            (&counters.bypasses, self.counts[4]),
+        for (counter, event, value) in [
+            (&counters.hits, "hit", self.counts.hits),
+            (&counters.misses, "miss", self.counts.misses),
+            (&counters.preparations, "prepare", self.counts.preparations),
+            (&counters.admissions, "admit", self.counts.admissions),
+            (&counters.bypasses, "bypass", self.counts.bypasses),
         ] {
-            counter.fetch_add(value, Ordering::Relaxed);
+            if value > 0 {
+                counter.fetch_add(value, Ordering::Relaxed);
+                FTS_PREPARED_DOC_CACHE_EVENTS
+                    .with_label_values(&[event])
+                    .inc_by(value);
+            }
         }
-        FTS_PREPARED_DOC_CACHE_EVENTS
-            .with_label_values(&["hit"])
-            .inc_by(self.counts[0]);
-        FTS_PREPARED_DOC_CACHE_EVENTS
-            .with_label_values(&["miss"])
-            .inc_by(self.counts[1]);
-        FTS_PREPARED_DOC_CACHE_EVENTS
-            .with_label_values(&["prepare"])
-            .inc_by(self.counts[2]);
-        FTS_PREPARED_DOC_CACHE_EVENTS
-            .with_label_values(&["admit"])
-            .inc_by(self.counts[3]);
-        FTS_PREPARED_DOC_CACHE_EVENTS
-            .with_label_values(&["bypass"])
-            .inc_by(self.counts[4]);
     }
 }
 
@@ -374,10 +377,10 @@ impl FtsPreparedDocScope {
             version,
         };
         if let Some(entry) = self.inner.cache.get(&borrowed) {
-            self.counts[0] += 1;
+            self.counts.hits += 1;
             return searcher.evaluate_prepared_document(&entry.document);
         }
-        self.counts[1] += 1;
+        self.counts.misses += 1;
         let inner = &self.inner;
         // Bound cache construction work. Busy readers do useful
         // uncached work rather than waiting for another query's tokenizer.
@@ -389,9 +392,9 @@ impl FtsPreparedDocScope {
             .ok()
             .map(|_| BuildPermit(&inner.builds));
         if permit.is_none() {
-            self.counts[2] += 1;
-            self.counts[4] += 1;
-            self.bypass_counts[1] += 1;
+            self.counts.preparations += 1;
+            self.counts.bypasses += 1;
+            self.bypass_counts.build_busy += 1;
             return searcher.evaluate_document(&build_document()?);
         }
         // Charge identity conservatively per entry even when namespace storage
@@ -404,9 +407,9 @@ impl FtsPreparedDocScope {
             + 4 * size_of::<usize>()
             + 64;
         if overhead >= inner.max_entry_size {
-            self.counts[2] += 1;
-            self.counts[4] += 1;
-            self.bypass_counts[0] += 1;
+            self.counts.preparations += 1;
+            self.counts.bypasses += 1;
+            self.bypass_counts.oversized += 1;
             return searcher.evaluate_document(&build_document()?);
         }
         let key = Key {
@@ -416,24 +419,24 @@ impl FtsPreparedDocScope {
         };
         let guard = match inner.cache.get_value_or_guard(&key, Some(Duration::ZERO)) {
             GuardResult::Value(entry) => {
-                self.counts[1] -= 1;
-                self.counts[0] += 1;
+                self.counts.misses -= 1;
+                self.counts.hits += 1;
                 return searcher.evaluate_prepared_document(&entry.document);
             }
             GuardResult::Guard(guard) => guard,
             GuardResult::Timeout => {
-                self.counts[2] += 1;
-                self.counts[4] += 1;
-                self.bypass_counts[1] += 1;
+                self.counts.preparations += 1;
+                self.counts.bypasses += 1;
+                self.bypass_counts.build_busy += 1;
                 return searcher.evaluate_document(&build_document()?);
             }
         };
-        self.counts[2] += 1;
+        self.counts.preparations += 1;
         let document = searcher.prepare_document(&build_document()?)?;
         let bytes = overhead + document.heap_memory_usage();
         if bytes > inner.max_entry_size {
-            self.counts[4] += 1;
-            self.bypass_counts[0] += 1;
+            self.counts.bypasses += 1;
+            self.bypass_counts.oversized += 1;
             return searcher.evaluate_prepared_document(&document);
         }
         let bytes = bytes as u64;
@@ -450,8 +453,8 @@ impl FtsPreparedDocScope {
             }
         }
         let Some(charge) = charge else {
-            self.counts[4] += 1;
-            self.bypass_counts[2] += 1;
+            self.counts.bypasses += 1;
+            self.bypass_counts.budget_full += 1;
             return searcher.evaluate_prepared_document(&document);
         };
         let entry = Arc::new(Entry {
@@ -462,10 +465,10 @@ impl FtsPreparedDocScope {
         // Evaluate before publishing so semantic failures are never retained.
         let result = searcher.evaluate_prepared_document(&entry.document)?;
         if guard.insert(entry).is_ok() {
-            self.counts[3] += 1;
+            self.counts.admissions += 1;
         } else {
-            self.counts[4] += 1;
-            self.bypass_counts[3] += 1;
+            self.counts.bypasses += 1;
+            self.bypass_counts.admission_rejected += 1;
         }
         Ok(result)
     }
