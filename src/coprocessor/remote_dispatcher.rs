@@ -526,9 +526,14 @@ fn keep_local_reason(
     (!num_ranges_enabled && num_ranges > 1).then_some(RemoteDecisionReason::MultipleRanges)
 }
 
-fn can_skip_blocks_size_estimate(kv_cfg: &KvEngineConfig, num_ranges: usize) -> bool {
+fn can_skip_blocks_size_estimate(
+    kv_cfg: &KvEngineConfig,
+    num_ranges: usize,
+    load_state: Option<RemoteLoadState>,
+) -> bool {
     kv_cfg.remote_coprocessor_num_ranges_enable
         && num_ranges >= kv_cfg.remote_coprocessor_num_ranges
+        && matches!(load_state, None | Some(RemoteLoadState::RemoteAllowed))
 }
 
 pub(crate) fn try_remote_dag_handler(
@@ -555,8 +560,10 @@ pub(crate) fn try_remote_dag_handler(
         remote_ctx.record_remote_decision(reason, false);
         return None;
     }
-    let blocks_size_from_range_count = can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len())
-        .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
+    // The range threshold can change after the request's pattern was extracted.
+    let blocks_size_from_range_count = (candidate.eligibility_reason.is_some()
+        && can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len(), load_state))
+    .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
     drop(kv_cfg);
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
@@ -632,8 +639,9 @@ pub(crate) fn try_remote_db9_handler(
         remote_ctx.record_remote_decision(reason, false);
         return None;
     }
-    let blocks_size_from_range_count = can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len())
-        .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
+    let blocks_size_from_range_count =
+        can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len(), load_state)
+            .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
     drop(kv_cfg);
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
@@ -1290,12 +1298,25 @@ fn collect_remote_executor_iterations(exec_details: Option<&ExecDetailsV2>) -> u
 }
 
 impl RemoteContext {
-    pub fn extract(&self, keyspace_id: u32, dag: &DagRequest) -> Option<String> {
+    pub fn extract(
+        &self,
+        keyspace_id: u32,
+        ranges: &[KeyRange],
+        dag: &DagRequest,
+    ) -> Option<String> {
         let executors = dag.get_executors();
         if executors.is_empty() {
             return None;
         }
         let scan_executor = &executors[0];
+        let cop_num_ranges = self.kvengine_config.value().remote_coprocessor_num_ranges;
+        if ranges.len() >= cop_num_ranges {
+            let mut str_buf = String::new();
+            write!(str_buf, "k{}", keyspace_id).unwrap();
+            Self::write_scan_digest(&mut str_buf, scan_executor);
+            write!(str_buf, "r").unwrap();
+            return Some(str_buf);
+        }
         if executors.len() < 3 {
             return None;
         }
@@ -2590,17 +2611,17 @@ mod tests {
             None,
             String::new(),
         );
-        assert!(remote_ctx.extract(1, &dag).is_none());
+        assert!(remote_ctx.extract(1, &[], &dag).is_none());
         dag.mut_executors().push(new_selection(vec![1, 2]));
-        assert!(remote_ctx.extract(1, &dag).is_none());
+        assert!(remote_ctx.extract(1, &[], &dag).is_none());
         dag.mut_executors().push(new_limit(100));
-        let tbl_pattern = remote_ctx.extract(1, &dag).unwrap();
+        let tbl_pattern = remote_ctx.extract(1, &[], &dag).unwrap();
         assert_eq!(tbl_pattern, "k1t1c1c2c3sc1c2");
 
         let mut idx_dag = dag.clone();
         let executors = idx_dag.mut_executors();
         executors[0] = new_index_scan_executor(3, 2, vec![1, 2, 3]);
-        let idx_pattern = remote_ctx.extract(1, &idx_dag).unwrap();
+        let idx_pattern = remote_ctx.extract(1, &[], &idx_dag).unwrap();
         assert_eq!(idx_pattern, "k1t3i2c1c2c3sc1c2");
 
         let short_process_dur = Duration::from_millis(5);
@@ -2945,6 +2966,74 @@ mod tests {
     }
 
     #[test]
+    fn test_range_count_offload_requires_busy_cpu_when_load_aware() {
+        let config = KvEngineConfig::default();
+        let busy = Some(RemoteLoadState::RemoteAllowed);
+        assert!(!can_skip_blocks_size_estimate(&config, 8191, busy));
+        assert!(can_skip_blocks_size_estimate(&config, 8192, busy));
+        assert!(can_skip_blocks_size_estimate(&config, 8192, None));
+        for state in [RemoteLoadState::LocalPreferred, RemoteLoadState::Undecided] {
+            assert!(!can_skip_blocks_size_estimate(&config, 8192, Some(state)));
+        }
+    }
+
+    #[test]
+    fn test_large_range_dag_requires_expensive_history() {
+        let engine = TestKvEngine::new().unwrap();
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let mut range = KeyRange::default();
+        range.set_start(snap.clone_start_key().to_vec());
+        range.set_end(snap.clone_end_key().to_vec());
+        let ranges = vec![range; 8192];
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            Arc::new(VersionTrack::new(KvEngineConfig {
+                remote_coprocessor_addr: "http://cop:1".to_owned(),
+                remote_coprocessor_min_blocks_size: 100,
+                ..KvEngineConfig::default()
+            })),
+            Arc::new(SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        let can_offload = |lazy_pattern| {
+            let req = ReqContext::new(
+                Default::default(),
+                ranges.clone(),
+                Duration::from_secs(1),
+                None,
+                None,
+                TimeStamp::max(),
+                None,
+                lazy_pattern,
+            );
+            try_remote_dag_handler(Some(&snap), &dag, &req, Some(remote_ctx.clone()), None)
+                .is_some()
+        };
+
+        assert!(remote_ctx.extract(1, &ranges[..8191], &dag).is_none());
+        let pattern = remote_ctx.extract(1, &ranges, &dag).unwrap();
+        assert_eq!(pattern, "k1t1c1r");
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.9);
+        assert!(!can_offload(None));
+        assert!(!can_offload(Some(pattern.clone())));
+        for _ in 0..2 {
+            remote_ctx.report_lazy_remote_pattern(pattern.clone(), 10, Duration::ZERO);
+        }
+        assert!(!can_offload(Some(pattern.clone())));
+
+        remote_ctx.report_lazy_remote_pattern(pattern.clone(), 1000, Duration::ZERO);
+        assert!(can_offload(Some(pattern.clone())));
+        remote_ctx.set_total_cpu_ratio_for_test(0.1);
+        assert!(!can_offload(Some(pattern)));
+    }
+
+    #[test]
     fn test_remote_num_ranges_switch_applies_online() {
         let engine = TestKvEngine::new().unwrap();
         let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
@@ -2967,6 +3056,7 @@ mod tests {
             remote_coprocessor_load_aware: false,
             remote_coprocessor_addr: "http://cop:1".to_owned(),
             remote_coprocessor_num_ranges: 2,
+            remote_coprocessor_num_ranges_enable: false,
             remote_coprocessor_min_blocks_size: 0,
             ..KvEngineConfig::default()
         }));

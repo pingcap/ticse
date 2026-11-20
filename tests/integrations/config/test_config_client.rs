@@ -182,8 +182,8 @@ fn test_dispatch_change_kvengine() {
         .unwrap();
     assert_eq!(track.value().remote_coprocessor_num_ranges, 8);
 
-    assert!(!track.value().remote_coprocessor_num_ranges_enable);
-    for enabled in [true, false] {
+    assert!(track.value().remote_coprocessor_num_ranges_enable);
+    for enabled in [false, true] {
         cfg_controller
             .update(change(
                 "kvengine.remote-coprocessor-num-ranges-enable",

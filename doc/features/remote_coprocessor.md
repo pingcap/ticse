@@ -71,10 +71,13 @@ this order:
 
 1. With `remote-coprocessor-load-aware` on and the TiKV process CPU ratio idle,
    the request runs locally whatever its size. The switch can be changed online.
-2. With `remote-coprocessor-num-ranges-enable` off (the default), requests with
-   more than one range run locally. With it on, requests with at least
-   `remote-coprocessor-num-ranges` ranges (default 2048) pass the blocks-size
-   check without estimating blocks size. The switch can be changed online.
+2. With `remote-coprocessor-num-ranges-enable` off, requests with more than one
+   range run locally. The switch defaults to on and can be changed online.
+   With the switch on, requests with at least
+   `remote-coprocessor-num-ranges` ranges (default 8192) skip the blocks-size
+   estimate when TiKV's CPU is busy or load-aware routing is off.
+   DAG requests at this threshold also need a history of expensive executions
+   for the same scan pattern.
 3. Otherwise the request offloads when its estimated blocks size reaches
    `remote-coprocessor-min-blocks-size` (lowered for long queries). A request
    with a lazy remote pattern also needs its pattern window to say so.

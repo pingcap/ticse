@@ -1014,7 +1014,7 @@ impl<E: Engine> Endpoint<E> {
                             .get(context.get_keyspace_id(), 0)
                             .is_some()
                     })
-                    .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &dag));
+                    .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &ranges, &dag));
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
