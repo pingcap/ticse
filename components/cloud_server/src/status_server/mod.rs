@@ -236,6 +236,7 @@ const SNAPSHOT_LOCK_CHECK_ERROR: &str = "error";
 const SNAPSHOT_PAYLOAD_MEMTABLE: &str = "memtable";
 const SNAPSHOT_PAYLOAD_SNAPSHOT: &str = "snapshot";
 const SNAPSHOT_PAYLOAD_RESPONSE: &str = "response";
+const SNAPSHOT_CHECK_LEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Current metadata-only file-reference response version.
 pub const ONLINE_SNAPSHOT_CAPABILITY_VERSION: u32 = 1;
 const ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
@@ -352,11 +353,6 @@ pub struct OnlineSnapshotFileRefsResponse {
     pub meta_sequence: u64,
     pub write_sequence: u64,
     pub files: Vec<OnlineSnapshotFileRef>,
-}
-
-enum ShardLeaderCheck {
-    Leader,
-    RegionError(Vec<u8>),
 }
 
 struct OnlineSnapshotShardRequest {
@@ -1092,7 +1088,7 @@ impl StatusServer {
         ctx: StatusContext,
         shard_id: u64,
         shard_ver: u64,
-    ) -> std::result::Result<ShardLeaderCheck, String> {
+    ) -> std::result::Result<(), Response<Body>> {
         let (cb, fut) = paired_future_callback();
         let callback = Callback::read(Box::new(move |res| {
             cb(res);
@@ -1104,31 +1100,45 @@ impl StatusServer {
                 callback,
             },
         );
-        let mut res = fut.await.map_err(|err| {
-            format!(
-                "{}:{}:{} check leader channel error: {:?}",
-                ctx.kvengine.get_engine_id(),
-                shard_id,
-                shard_ver,
-                err
-            )
-        })?;
-        let mut region_error = res.response.take_header().take_error();
-        let mut response = DelegateResponse::default();
-        if region_error.has_not_leader() {
-            response
-                .mut_region_error()
-                .set_not_leader(region_error.take_not_leader());
-        } else if region_error.has_epoch_not_match() {
-            response
-                .mut_region_error()
-                .set_epoch_not_match(region_error.take_epoch_not_match());
-        } else {
-            return Ok(ShardLeaderCheck::Leader);
+        let mut res = tokio::time::timeout(SNAPSHOT_CHECK_LEADER_TIMEOUT, fut)
+            .await
+            .map_err(|_| {
+                make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("check leader timed out for shard {shard_id}:{shard_ver}"),
+                )
+            })?
+            .map_err(|err| {
+                let msg = format!(
+                    "{}:{}:{} check leader channel error: {:?}",
+                    ctx.kvengine.get_engine_id(),
+                    shard_id,
+                    shard_ver,
+                    err
+                );
+                error!("{}", msg);
+                make_response(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            })?;
+        let mut header = res.response.take_header();
+        if !header.has_error() {
+            return Ok(());
         }
-        Ok(ShardLeaderCheck::RegionError(
-            response.write_to_bytes().unwrap(),
-        ))
+        let err = header.take_error();
+        // Older clients only handle NotLeader and EpochNotMatch inside a
+        // successful HTTP response. Other Raft errors use the HTTP error path.
+        if !err.has_not_leader() && !err.has_epoch_not_match() {
+            return Err(make_errpb_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &err,
+                true,
+            ));
+        }
+        let mut response = DelegateResponse::default();
+        response.set_region_error(err);
+        Err(Response::builder()
+            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+            .body(Body::from(response.write_to_bytes().unwrap()))
+            .unwrap())
     }
 
     fn validate_online_snapshot_shard(shard: &Shard) -> std::result::Result<(), String> {
@@ -1183,21 +1193,7 @@ impl StatusServer {
                     "online snapshot dump is shutting down",
                 )
             })?;
-        match Self::check_kvengine_shard_leader(ctx.clone(), request.shard_id, request.shard_ver)
-            .await
-        {
-            Ok(ShardLeaderCheck::Leader) => {}
-            Ok(ShardLeaderCheck::RegionError(body)) => {
-                return Err(Response::builder()
-                    .header(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-                    .body(Body::from(body))
-                    .unwrap());
-            }
-            Err(err) => {
-                error!("{}", err);
-                return Err(make_response(StatusCode::INTERNAL_SERVER_ERROR, err));
-            }
-        }
+        Self::check_kvengine_shard_leader(ctx.clone(), request.shard_id, request.shard_ver).await?;
 
         let shard = ctx
             .kvengine
@@ -1490,58 +1486,28 @@ impl StatusServer {
                     .and_then(|s| u64::from_str(s).ok()),
             );
 
-        let (cb, fut) = paired_future_callback();
-        let callback = Callback::read(Box::new(move |res| {
-            cb(res);
-        }));
-        ctx.router.send_casual_msg(
-            shard_id,
-            CasualMessage::CheckLeader {
-                shard_ver,
-                callback,
-            },
-        );
-        let mut res = match fut.await {
-            Ok(res) => res,
-            Err(e) => {
-                let err_msg = format!(
-                    "{}:{}:{} check leader channel error: {:?}",
-                    ctx.kvengine.get_engine_id(),
-                    shard_id,
-                    shard_ver,
-                    e
+        let with_snapshot_cache_capability = |mut response: Response<Body>| {
+            if for_new_snapshot_cache {
+                response.headers_mut().insert(
+                    SNAPSHOT_CACHE_CAPABILITY_HEADER,
+                    HeaderValue::from_static("1"),
                 );
-                error!("{}", err_msg);
-                return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
             }
+            response
         };
-        let make_snapshot_response =
-            |builder: hyper::http::response::Builder, body: Body| -> Response<Body> {
-                let builder = if for_new_snapshot_cache {
-                    builder.header(SNAPSHOT_CACHE_CAPABILITY_HEADER, "1")
-                } else {
-                    builder
-                };
-                builder.body(body).unwrap()
-            };
+        if let Err(response) =
+            Self::check_kvengine_shard_leader(ctx.clone(), shard_id, shard_ver).await
+        {
+            return Ok(if response.status().is_success() {
+                with_snapshot_cache_capability(response)
+            } else {
+                response
+            });
+        }
         let make_ok_response = |body: Vec<u8>| -> Response<Body> {
-            make_snapshot_response(Response::builder(), Body::from(body))
+            with_snapshot_cache_capability(Response::new(Body::from(body)))
         };
         let mut delegate_resp = DelegateResponse::default();
-        let mut err = res.response.take_header().take_error();
-        if err.has_not_leader() {
-            delegate_resp
-                .mut_region_error()
-                .set_not_leader(err.take_not_leader());
-            let body = delegate_resp.write_to_bytes().unwrap();
-            return Ok(make_ok_response(body));
-        } else if err.has_epoch_not_match() {
-            delegate_resp
-                .mut_region_error()
-                .set_epoch_not_match(err.take_epoch_not_match());
-            let body = delegate_resp.write_to_bytes().unwrap();
-            return Ok(make_ok_response(body));
-        }
         Ok(match ctx.kvengine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
                 if !for_new_snapshot_cache {
@@ -1647,9 +1613,11 @@ impl StatusServer {
                                 shard_id, server_meta_seq, server_write_seq
                             );
                             observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_HIT);
-                            return Ok(make_snapshot_response(
-                                Response::builder().status(StatusCode::NOT_MODIFIED),
-                                Body::empty(),
+                            return Ok(with_snapshot_cache_capability(
+                                Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Body::empty())
+                                    .unwrap(),
                             ));
                         }
                     }
