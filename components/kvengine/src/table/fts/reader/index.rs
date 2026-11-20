@@ -342,6 +342,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         };
         let mut hits = Vec::new();
         // Retain each candidate's mmap through visibility checks and output.
+        let mut packed_lps = Vec::new();
         let mut blocks = Vec::new();
         for (idx, src) in sources.iter().enumerate() {
             let results_iter = src.reader.search_new(&self.query)?;
@@ -349,16 +350,16 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             // Check file-local visibility before considering hits for TopK.
             match &src.lp {
                 SourceLp::Packed(lp) => {
+                    let slot = packed_lps.len();
+                    packed_lps.push(lp.clone());
                     for (doc_id, score) in results_iter {
-                        if let Some((pk, version, _)) =
-                            lp.async_at(doc_id as usize, self.read_ts).await?
-                        {
-                            if pk_in_range(&pk) {
+                        if let Some((pk, version)) = lp.visible_at(doc_id as usize, self.read_ts)? {
+                            if pk_in_range(pk) {
                                 hits.push(CandidateHit {
                                     source_idx: idx,
                                     doc_id,
                                     score,
-                                    pk: CandidatePk::Packed(pk),
+                                    pk: CandidatePk::Packed(slot),
                                     version,
                                 });
                             }
@@ -409,7 +410,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             let mut i = 0;
             while i < candidates_before_visibility {
                 let hit = &hits[i];
-                let pk = hit.pk.encoded(&blocks);
+                let pk = hit.encoded_pk(&packed_lps, &blocks);
                 let found =
                     has_newer_versions(sources, hit.source_idx, pk, hit.version, self.read_ts)
                         .await?;
@@ -432,35 +433,49 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             retain_hit_blocks(&mut hits, &mut blocks);
         }
 
-        Ok(HitBatch { hits, blocks })
+        Ok(HitBatch {
+            hits,
+            packed_lps,
+            blocks,
+        })
     }
 }
 
-/// Search results with ownership of the handle blocks needed to borrow L2 keys.
+/// Search results that own the sources of their borrowed primary keys.
 pub(super) struct HitBatch<Pk: PkType> {
     hits: Vec<CandidateHit>,
+    packed_lps: Vec<PackedFileLp<Pk>>,
     blocks: Vec<Arc<HBlockAccessor<Pk>>>,
 }
 
 impl<Pk: PkType> HitBatch<Pk> {
     /// Yields the encoded primary key, version and score in handle order.
     pub(super) fn iter_by_pk(&mut self) -> impl Iterator<Item = (&[u8], u64, f32)> + '_ {
+        let packed_lps = &self.packed_lps;
         let blocks = &self.blocks;
-        self.hits
-            .sort_unstable_by(|a, b| a.pk.encoded(blocks).cmp(b.pk.encoded(blocks)));
+        self.hits.sort_unstable_by(|a, b| {
+            a.encoded_pk(packed_lps, blocks)
+                .cmp(b.encoded_pk(packed_lps, blocks))
+        });
         self.hits
             .iter()
-            .map(move |hit| (hit.pk.encoded(blocks), hit.version, hit.score))
+            .map(move |hit| (hit.encoded_pk(packed_lps, blocks), hit.version, hit.score))
     }
 
     fn into_hits(self) -> Vec<Hit> {
-        let Self { hits, blocks } = self;
+        let Self {
+            hits,
+            packed_lps,
+            blocks,
+        } = self;
         hits.into_iter()
             .map(|hit| Hit {
                 doc_id: hit.doc_id,
                 score: hit.score,
                 pk: match hit.pk {
-                    CandidatePk::Packed(pk) => pk,
+                    CandidatePk::Packed(slot) => {
+                        packed_lps[slot].encoded_pk_at(hit.doc_id as usize)
+                    }
                     CandidatePk::Dedicated(pos) => {
                         blocks[pos.block_slot].encoded_pk_at(pos.local_doc_id)
                     }
@@ -577,15 +592,21 @@ struct CandidateHit {
 }
 
 enum CandidatePk {
-    Packed(Bytes),
+    Packed(usize), // LP slot in HitBatch; doc_id is local to that LP.
     Dedicated(HandlePosition),
 }
 
-impl CandidatePk {
-    fn encoded<'a, Pk: PkType>(&'a self, blocks: &'a [Arc<HBlockAccessor<Pk>>]) -> &'a [u8] {
-        match self {
-            Self::Packed(pk) => pk,
-            Self::Dedicated(pos) => blocks[pos.block_slot].encoded_pk_ref_at(pos.local_doc_id),
+impl CandidateHit {
+    fn encoded_pk<'a, Pk: PkType>(
+        &self,
+        packed_lps: &'a [PackedFileLp<Pk>],
+        blocks: &'a [Arc<HBlockAccessor<Pk>>],
+    ) -> &'a [u8] {
+        match self.pk {
+            CandidatePk::Packed(slot) => packed_lps[slot].encoded_pk_ref_at(self.doc_id as usize),
+            CandidatePk::Dedicated(pos) => {
+                blocks[pos.block_slot].encoded_pk_ref_at(pos.local_doc_id)
+            }
         }
     }
 }
@@ -858,8 +879,14 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let hits = reader.search(&[]).await.unwrap();
-
+        let mut batch = reader.search_batch(&[]).await.unwrap();
+        drop(reader);
+        let ordered: Vec<_> = batch
+            .iter_by_pk()
+            .map(|(pk, version, _)| (IntPk::decode(pk).unwrap(), version))
+            .collect();
+        assert_eq!(ordered, [(10, 8), (11, 5), (20, 6), (25, 3)]);
+        let hits = batch.into_hits();
         assert_hits(&hits, &[(10, 8), (11, 5), (20, 6), (25, 3)]);
         assert!(
             !hits
