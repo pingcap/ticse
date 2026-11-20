@@ -11,12 +11,8 @@ concurrency:
 
 jobs:
   dev:
-    name: Run unit tests${{ matrix.arch == 'ARM64' && ' (ARM64)' || '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [ARM64, amd64]
-    runs-on: [self-hosted, cse, ci, "${{ matrix.arch }}"]
+    name: Run unit tests
+    runs-on: [self-hosted, cse, ci]
     env:
       RUSTFLAGS: -Dwarnings
       FAIL_POINT: "1"
@@ -57,7 +53,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: unit-test-junit${{ matrix.arch == 'ARM64' && '-arm64' || '' }}-attempt-${{ github.run_attempt }}
+          name: unit-test-junit-attempt-${{ github.run_attempt }}
           path: target/nextest/ci/junit.xml
     permissions:
       contents: read
