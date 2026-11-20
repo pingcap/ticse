@@ -740,33 +740,29 @@ mod tests {
         }
         // cpu
         let cpu_info = collector.iter().find(|x| x.get_tp() == "cpu").unwrap();
-        let vendor_id = cpu_info
-            .get_pairs()
-            .iter()
-            .find(|x| x.get_key() == "cpu-vendor-id")
-            .unwrap()
-            .get_value();
-        if vendor_id != "AuthenticAMD" {
-            assert_eq!(
-                cpu_info
-                    .get_pairs()
-                    .iter()
-                    .map(|x| x.get_key())
-                    .collect::<Vec<&str>>(),
-                vec![
-                    "cpu-logical-cores",
-                    "cpu-physical-cores",
-                    "cpu-frequency",
-                    "cpu-vendor-id",
-                    "cpu-arch",
-                    "l1-cache-size",
-                    "l1-cache-line-size",
-                    "l2-cache-size",
-                    "l2-cache-line-size",
-                    "l3-cache-size",
-                    "l3-cache-line-size",
-                ]
+        let cpu_pairs = cpu_info.get_pairs();
+        for key in [
+            "cpu-logical-cores",
+            "cpu-physical-cores",
+            "cpu-frequency",
+            "cpu-vendor-id",
+            "cpu-arch",
+        ] {
+            assert!(
+                cpu_pairs.iter().any(|pair| pair.get_key() == key),
+                "missing CPU field {key}"
             );
+        }
+        // Cache fields are reported only when the system exposes them.
+        for pair in cpu_pairs {
+            let key = pair.get_key();
+            if key.ends_with("-cache-size") || key.ends_with("-cache-line-size") {
+                assert!(
+                    pair.get_value().parse::<u64>().is_ok(),
+                    "invalid {key}: {:?}",
+                    pair.get_value()
+                );
+            }
         }
         let mem_info = collector.iter().find(|x| x.get_tp() == "memory").unwrap();
         assert_eq!(
