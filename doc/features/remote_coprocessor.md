@@ -71,9 +71,10 @@ this order:
 
 1. With `remote-coprocessor-load-aware` on and the TiKV process CPU ratio idle,
    the request runs locally whatever its size.
-2. A request with more than one range runs locally whatever the CPU load.
-   Remote pays an object-store read per range, so multi-range requests such as
-   IndexLookUp table-side tasks usually run slower there.
+2. With `remote-coprocessor-num-ranges-enable` off (the default), requests with
+   more than one range run locally. With it on, requests with at least
+   `remote-coprocessor-num-ranges` ranges (default 2048) pass the blocks-size
+   check without estimating blocks size. The switch can be changed online.
 3. Otherwise the request offloads when its estimated blocks size reaches
    `remote-coprocessor-min-blocks-size` (lowered for long queries). A request
    with a lazy remote pattern also needs its pattern window to say so.
@@ -82,7 +83,8 @@ this order:
 low-cardinality reason for each decision. Requests routed remotely use these
 reasons:
 
-- `blocks_size`: the estimated blocks size reaches the configured minimum.
+- `blocks_size`: the estimated blocks size reaches the configured minimum, or
+  the enabled range-count check passes it.
 - `long_query_blocks_size`: query age lowers the minimum blocks-size threshold.
 - `lazy_pattern_blocks_size` / `lazy_pattern_duration`: historical executions
   of a lazy remote pattern exceed the size or duration threshold. Size takes
@@ -95,8 +97,8 @@ The first three appear only when load-aware is off. Requests kept local use
 these reasons:
 
 - `cpu_idle`: the load-aware state prefers local execution.
-- `multiple_ranges`: the request has more than one range. The check runs
-  before the blocks-size estimate, so it covers small requests too.
+- `multiple_ranges`: the range-count switch is off and the request has more
+  than one range.
 
 On a CPU that is not idle, single-range requests below the blocks-size minimum
 run locally without a reason. The metric records a single primary reason per decision, so

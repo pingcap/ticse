@@ -182,6 +182,17 @@ fn test_dispatch_change_kvengine() {
         .unwrap();
     assert_eq!(track.value().remote_coprocessor_num_ranges, 8);
 
+    assert!(!track.value().remote_coprocessor_num_ranges_enable);
+    for enabled in [true, false] {
+        cfg_controller
+            .update(change(
+                "kvengine.remote-coprocessor-num-ranges-enable",
+                if enabled { "true" } else { "false" },
+            ))
+            .unwrap();
+        assert_eq!(track.value().remote_coprocessor_num_ranges_enable, enabled);
+    }
+
     cfg_controller
         .update(change(
             "kvengine.remote-coprocessor-min-process-duration",

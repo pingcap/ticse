@@ -154,9 +154,13 @@ pub struct Config {
     /// remote worker.
     pub remote_coprocessor_min_blocks_size: usize,
 
-    /// Deprecated and ignored: a request with more than one range always runs
-    /// locally.
+    /// Always send to remote coprocessor if the number of ranges reach this
+    /// value.
     pub remote_coprocessor_num_ranges: usize,
+
+    /// Enable range-count-based offload. Otherwise, multi-range requests stay
+    /// local.
+    pub remote_coprocessor_num_ranges_enable: bool,
 
     /// The minimum duration for a coprocessor request to be run on remote.
     /// Currently, it is used by DAG that matches lazy remote pattern and
@@ -328,6 +332,7 @@ impl Default for Config {
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
+            remote_coprocessor_num_ranges_enable: false,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(200),
             remote_coprocessor_topn_max_pushdown_rows:
                 DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
@@ -533,6 +538,7 @@ mod tests {
         new_cfg.remote_coprocessor_addr = "x".to_string();
         new_cfg.remote_coprocessor_min_blocks_size = cfg.remote_coprocessor_min_blocks_size + 1;
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
+        new_cfg.remote_coprocessor_num_ranges_enable = !cfg.remote_coprocessor_num_ranges_enable;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
@@ -549,6 +555,7 @@ mod tests {
             "remote_coprocessor_addr",
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
+            "remote_coprocessor_num_ranges_enable",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
             "remote_coprocessor_load_aware_idle_threshold",

@@ -521,13 +521,19 @@ impl RemoteDecisionReason {
 fn keep_local_reason(
     load_state: Option<RemoteLoadState>,
     num_ranges: usize,
+    num_ranges_enabled: bool,
 ) -> Option<RemoteDecisionReason> {
     if load_state == Some(RemoteLoadState::LocalPreferred) {
         return Some(RemoteDecisionReason::CpuIdle);
     }
     // Remote pays an object-store read per range, so a multi-range request,
     // such as an IndexLookUp table-side task, usually runs slower there.
-    (num_ranges > 1).then_some(RemoteDecisionReason::MultipleRanges)
+    (!num_ranges_enabled && num_ranges > 1).then_some(RemoteDecisionReason::MultipleRanges)
+}
+
+fn can_skip_blocks_size_estimate(kv_cfg: &KvEngineConfig, num_ranges: usize) -> bool {
+    kv_cfg.remote_coprocessor_num_ranges_enable
+        && num_ranges >= kv_cfg.remote_coprocessor_num_ranges
 }
 
 pub(crate) fn try_remote_dag_handler(
@@ -545,17 +551,26 @@ pub(crate) fn try_remote_dag_handler(
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let load_state = remote_ctx.load_aware_state();
-    if let Some(reason) = keep_local_reason(load_state, req_ctx.ranges.len()) {
+    let kv_cfg = remote_ctx.kvengine_config.value();
+    if let Some(reason) = keep_local_reason(
+        load_state,
+        req_ctx.ranges.len(),
+        kv_cfg.remote_coprocessor_num_ranges_enable,
+    ) {
         remote_ctx.record_remote_decision(reason, false);
         return None;
     }
+    let blocks_size_from_range_count = can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len())
+        .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
+    drop(kv_cfg);
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
         let end = Bytes::copy_from_slice(&ran.end);
         ranges.push((start, end))
     }
-    let blocks_size = snap.estimated_range_blocks_size(&ranges);
+    let blocks_size =
+        blocks_size_from_range_count.unwrap_or_else(|| snap.estimated_range_blocks_size(&ranges));
     remote_ctx.remote_offload_reason(
         load_state,
         blocks_size,
@@ -613,17 +628,26 @@ pub(crate) fn try_remote_db9_handler(
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let load_state = remote_ctx.load_aware_state();
-    if let Some(reason) = keep_local_reason(load_state, req_ctx.ranges.len()) {
+    let kv_cfg = remote_ctx.kvengine_config.value();
+    if let Some(reason) = keep_local_reason(
+        load_state,
+        req_ctx.ranges.len(),
+        kv_cfg.remote_coprocessor_num_ranges_enable,
+    ) {
         remote_ctx.record_remote_decision(reason, false);
         return None;
     }
+    let blocks_size_from_range_count = can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len())
+        .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
+    drop(kv_cfg);
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
         let end = Bytes::copy_from_slice(&ran.end);
         ranges.push((start, end))
     }
-    let blocks_size = snap.estimated_range_blocks_size(&ranges);
+    let blocks_size =
+        blocks_size_from_range_count.unwrap_or_else(|| snap.estimated_range_blocks_size(&ranges));
     remote_ctx.remote_offload_reason(load_state, blocks_size, req_ctx.txn_start_ts, None)?;
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
@@ -2018,6 +2042,7 @@ mod tests {
         thread::sleep,
     };
 
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use codec::number::NumberEncoder;
     use resource_control::{
         Config, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent, ResourceType,
@@ -2889,18 +2914,74 @@ mod tests {
     fn test_keep_local_reason_keeps_multi_range_requests_local() {
         let busy = Some(RemoteLoadState::RemoteAllowed);
         assert_eq!(
-            keep_local_reason(busy, 2),
+            keep_local_reason(busy, 2, false),
             Some(RemoteDecisionReason::MultipleRanges)
         );
         assert_eq!(
-            keep_local_reason(None, 2),
+            keep_local_reason(None, 2, false),
             Some(RemoteDecisionReason::MultipleRanges)
         );
-        assert_eq!(keep_local_reason(busy, 1), None);
+        assert_eq!(keep_local_reason(busy, 1, false), None);
+        assert_eq!(keep_local_reason(busy, 2, true), None);
         assert_eq!(
-            keep_local_reason(Some(RemoteLoadState::LocalPreferred), 2),
+            keep_local_reason(Some(RemoteLoadState::LocalPreferred), 2, true),
             Some(RemoteDecisionReason::CpuIdle)
         );
+        assert_eq!(
+            keep_local_reason(Some(RemoteLoadState::LocalPreferred), 2, false),
+            Some(RemoteDecisionReason::CpuIdle)
+        );
+    }
+
+    #[test]
+    fn test_remote_num_ranges_switch_applies_online() {
+        let engine = TestKvEngine::new().unwrap();
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let mut range = KeyRange::default();
+        range.set_start(snap.clone_start_key().to_vec());
+        range.set_end(snap.clone_end_key().to_vec());
+        let req = ReqContext::new(
+            Default::default(),
+            vec![range; 2],
+            Duration::from_secs(1),
+            None,
+            None,
+            TimeStamp::max(),
+            None,
+            None,
+        );
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let config = Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_load_aware: false,
+            remote_coprocessor_addr: "http://cop:1".to_owned(),
+            remote_coprocessor_num_ranges: 2,
+            remote_coprocessor_min_blocks_size: 0,
+            ..KvEngineConfig::default()
+        }));
+        let remote_ctx = RemoteContext::new(
+            config.clone(),
+            Arc::new(SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        let mut db9 = Db9DagRequest::default();
+        db9.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        let can_offload =
+            || try_remote_db9_handler(Some(&snap), &db9, &req, Some(remote_ctx.clone())).is_some();
+        assert!(!can_offload());
+        for (threshold, expected_offload) in [(2, true), (3, false)] {
+            config
+                .update(|cfg| {
+                    cfg.remote_coprocessor_num_ranges_enable = true;
+                    cfg.remote_coprocessor_num_ranges = threshold;
+                    cfg.remote_coprocessor_min_blocks_size = 100;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(can_offload(), expected_offload);
+        }
     }
 
     #[test]
