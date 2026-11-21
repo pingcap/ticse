@@ -19,6 +19,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
+use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use hex::encode;
 use kvenginepb::{FtsPackedFileInfo, fts as ftspb};
@@ -53,6 +54,60 @@ pub const FTS_PACKED_FILE_FORMAT_V1: u8 = 0x1;
 
 /// Size of the serialized footer in bytes
 pub const FTS_PACKED_FILE_FOOTER_SIZE: usize = 32;
+
+#[derive(Clone, Default)]
+struct LittleEndianU32Array {
+    data: Bytes,
+}
+
+impl LittleEndianU32Array {
+    fn new(data: Bytes) -> Result<Self> {
+        if !data.len().is_multiple_of(std::mem::size_of::<u32>()) {
+            bail!("Invalid little-endian u32 array size, len={}", data.len());
+        }
+        Ok(Self { data })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.data.len() / std::mem::size_of::<u32>()
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> u32 {
+        let offset = i * std::mem::size_of::<u32>();
+        LittleEndian::read_u32(&self.data[offset..offset + std::mem::size_of::<u32>()])
+    }
+
+    #[inline]
+    fn last(&self) -> Option<u32> {
+        if self.len() == 0 {
+            None
+        } else {
+            Some(self.get(self.len() - 1))
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LittleEndianU64Array {
+    data: Bytes,
+}
+
+impl LittleEndianU64Array {
+    fn new(data: Bytes) -> Result<Self> {
+        if !data.len().is_multiple_of(std::mem::size_of::<u64>()) {
+            bail!("Invalid little-endian u64 array size, len={}", data.len());
+        }
+        Ok(Self { data })
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> u64 {
+        let offset = i * std::mem::size_of::<u64>();
+        LittleEndian::read_u64(&self.data[offset..offset + std::mem::size_of::<u64>()])
+    }
+}
 
 /// Footer has a fixed size and is always located at the end of the file.
 /// Footer size cannot be changed.
@@ -679,10 +734,7 @@ pub(in crate::table::fts) struct PackedFileDataBlockAccessor {
 
     /// It contains n_entries+1 elements, where the last element is the end
     /// offset.
-    ///
-    /// 'static because comes from `data_block`.
-    /// MUST NOT expose to outside.
-    unsafe_offsets: &'static [u32],
+    entry_offsets: LittleEndianU32Array,
     n_entries: u32,
     checksum: u32,
 }
@@ -709,14 +761,14 @@ impl PackedFileDataBlockAccessor {
             }
         }
         let offsets_data = data_block.try_get_last((n_entries + 1) as usize * 4)?;
-        let offsets = offsets_data.try_as_slice::<u32>()?;
+        let entry_offsets = LittleEndianU32Array::new(offsets_data)?;
         Ok(PackedFileDataBlockAccessor {
             file_id,
             cache,
             data_block: data_block_clone,
             source_guard,
 
-            unsafe_offsets: unsafe { crate::util::extend_lifetime(offsets) },
+            entry_offsets,
             n_entries,
             checksum,
         })
@@ -737,11 +789,9 @@ impl PackedFileDataBlockAccessor {
     }
 
     fn entry_data_at(&self, i: usize) -> Result<Bytes> {
-        let offset = self.unsafe_offsets[i] as usize;
-        let end_offset = self.unsafe_offsets[i + 1] as usize;
-        let entry_data = self.data_block.try_slice(offset..end_offset)?;
-        entry_data.check_aligned::<u64>()?;
-        Ok(entry_data)
+        let offset = self.entry_offsets.get(i) as usize;
+        let end_offset = self.entry_offsets.get(i + 1) as usize;
+        self.data_block.try_slice(offset..end_offset)
     }
 
     /// Extracts the LPKey from the entry data without constructing
@@ -846,20 +896,14 @@ struct PackedFileLpCore<Pk: PkType> {
 
     props: ftspb::PackedFileLpProps,
 
-    /// 'static because comes from `entry_data`.
-    /// MUST NOT expose to outside.
-    unsafe_versions: &'static [u64],
-    /// 'static because comes from `entry_data`.
-    /// MUST NOT expose to outside.
-    unsafe_delete_marks: &'static [u8],
+    versions: LittleEndianU64Array,
+    delete_marks: Bytes,
 
     /// Only exists when pk is common PK (is_pk_int == false).
     /// It contains n_pk+1 elements, where the last element is the end offset.
-    /// 'static because comes from `entry_data`.
-    /// MUST NOT expose to outside.
-    unsafe_pk_common_offsets: &'static [u32],
+    pk_common_offsets: LittleEndianU32Array,
 
-    /// for Int PK, size=n_pk*8, must be aligned by 8 bytes
+    /// for Int PK, size=n_pk*8 and 8-byte aligned in the file layout
     /// for Common PK, size varies.
     pk_data: Bytes,
 
@@ -955,7 +999,6 @@ impl EPackedFileLp {
         mut entry_data: Bytes,
         source_guard: FileMmapGuard,
     ) -> Result<EPackedFileLp> {
-        entry_data.check_aligned::<u64>()?;
         let entry_data_full = entry_data.clone();
 
         let mut current_offset = 0usize;
@@ -987,12 +1030,11 @@ impl EPackedFileLp {
 
         // Read Versions (n_pk * 8 bytes)
         let versions_data = entry_data.try_get_first((n_pk as usize) * 8)?;
-        let versions = versions_data.try_as_slice::<u64>()?;
         current_offset += versions_data.len();
+        let versions = LittleEndianU64Array::new(versions_data)?;
 
         // Read Delete Marks (n_pk bytes)
         let delete_marks_data = entry_data.try_get_first(n_pk as usize)?;
-        let delete_marks = delete_marks_data.try_as_slice::<u8>()?;
         current_offset += delete_marks_data.len();
 
         // Align to 4 bytes
@@ -1010,11 +1052,9 @@ impl EPackedFileLp {
         };
         current_offset += offsets_data.len();
         let pk_common_offsets = if !is_pk_int {
-            offsets_data.try_as_slice::<u32>()?
+            LittleEndianU32Array::new(offsets_data)?
         } else {
-            // Empty Bytes will not have a proper alignment. So for empty Bytes (pk_int) we
-            // create an empty slice directly.
-            &[]
+            LittleEndianU32Array::default()
         };
 
         // Align to 8 bytes for Primary Key Data
@@ -1030,7 +1070,7 @@ impl EPackedFileLp {
             (n_pk as usize) * 8
         } else {
             // For Common handle
-            pk_common_offsets.last().copied().unwrap() as usize
+            pk_common_offsets.last().unwrap() as usize
         };
 
         let pk_data = entry_data.try_get_first(pk_data_size)?;
@@ -1067,11 +1107,9 @@ impl EPackedFileLp {
                     cache,
                     lp_key,
                     props,
-                    unsafe_versions: unsafe { crate::util::extend_lifetime(versions) },
-                    unsafe_delete_marks: unsafe { crate::util::extend_lifetime(delete_marks) },
-                    unsafe_pk_common_offsets: unsafe {
-                        crate::util::extend_lifetime(pk_common_offsets)
-                    },
+                    versions,
+                    delete_marks: delete_marks_data,
+                    pk_common_offsets,
                     pk_data,
                     pk_filter,
                     tantivy_index_data,
@@ -1089,11 +1127,9 @@ impl EPackedFileLp {
                     cache,
                     lp_key,
                     props,
-                    unsafe_versions: unsafe { crate::util::extend_lifetime(versions) },
-                    unsafe_delete_marks: unsafe { crate::util::extend_lifetime(delete_marks) },
-                    unsafe_pk_common_offsets: unsafe {
-                        crate::util::extend_lifetime(pk_common_offsets)
-                    },
+                    versions,
+                    delete_marks: delete_marks_data,
+                    pk_common_offsets,
                     pk_data,
                     pk_filter,
                     tantivy_index_data,
@@ -1127,15 +1163,13 @@ impl<Pk: PkType> PackedFileLp<Pk> {
     /// Returns the version at the given primary key index.
     #[inline]
     pub fn version_at(&self, doc_id: usize) -> u64 {
-        // This is safe, because we copy the reference into a value
-        self.0.unsafe_versions[doc_id]
+        self.0.versions.get(doc_id)
     }
 
     /// Returns the delete mark at the given primary key index.
     #[inline]
     pub fn is_deleted_at(&self, doc_id: usize) -> u8 {
-        // This is safe, because we copy the reference into a value
-        self.0.unsafe_delete_marks[doc_id]
+        self.0.delete_marks[doc_id]
     }
 
     /// Returns the encoded primary key bytes at the given index.
@@ -1148,9 +1182,8 @@ impl<Pk: PkType> PackedFileLp<Pk> {
             let end_offset = start_offset + 8;
             self.0.pk_data.slice(start_offset..end_offset)
         } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
-            let offsets = self.0.unsafe_pk_common_offsets;
-            let start_offset = offsets[doc_id] as usize;
-            let end_offset = offsets[doc_id + 1] as usize;
+            let start_offset = self.0.pk_common_offsets.get(doc_id) as usize;
+            let end_offset = self.0.pk_common_offsets.get(doc_id + 1) as usize;
             self.0.pk_data.slice(start_offset..end_offset)
         } else {
             panic!("Unsupported Pk type");
