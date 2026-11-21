@@ -404,10 +404,12 @@ Region before loading the next, so payload memory does not grow with the number
 of Regions or keyspaces. Each keyspace's local engine cache is reclaimed after
 materialization, so completed keyspaces do not accumulate disk usage. Temporary
 disk capacity must accommodate pending capture spills and the current keyspace's
-engine cache. Store-side capture checks local leadership before acquiring a
-KVEngine snapshot; it does not validate the leader lease or use ReadIndex.
-Replica freshness is a separate requirement that the cluster-wide commit barrier
-alone cannot prove. Each capture's validated leader-local Region version and
+engine cache. Before opening the KVEngine snapshot, the Store sends
+`CheckLeader` to the Region peer. The peer must be leader, have applied an
+entry in its current term, and match the requested Region version. A valid
+leader lease satisfies the leadership check locally. Otherwise the peer uses
+ReadIndex to confirm leadership with a quorum. This check complements the
+cluster-wide commit barrier. Each capture's validated leader-local Region version and
 range are compared with the pre-T baseline, allowing only split transitions.
 Packing needs no post-capture source scan or file-reference dump: subsequent
 source changes do not invalidate captured immutable contents while DFS GC is

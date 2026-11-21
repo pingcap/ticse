@@ -1023,10 +1023,32 @@ Task IDs come from the URL. Pack parameters are validated before task creation;
 execution borrows the validated keyspace names. The request creates one
 independently restorable manifest per live keyspace at a common PD timestamp. It
 rejects `backup_name` and storage overrides because newly flushed files belong
-to the live physical cluster. Online packing returns an array of packed-backup
-views; backup packing returns one packed-backup view. Keyspace and Store barrier
-preparation, initial GC-lease acquisition, topology scans, and retry scans use
-an internal request concurrency limit of 32.
+to the live physical cluster.
+
+When an online pack task reaches `Done`, its `info` field contains one outcome
+per requested keyspace, in input order. Check each `status` even when the task
+is `Done`. Successful entries carry the manifest path in `backup.path`, and
+failed entries carry an `error` string. For example, the `info` field for a
+partially successful batch can contain the following array.
+
+```json
+[
+  {
+    "status": "succeeded",
+    "keyspace_name": "ks1",
+    "backup": {
+      "cluster_id": 42, "backup_ts": 100, "safe_ts": 100, "resolved_ts": 100,
+      "keyspace_name": "ks1", "engine_size": 4096, "keyspace_size": 4096,
+      "path": "bucket/packed_backup/online/7/00000000000000000100.packed.meta"
+    }
+  },
+  {"status": "failed", "keyspace_name": "ks2", "error": "source keyspace metadata changed during online pack"}
+]
+```
+
+In backup mode, `Done.info` contains a single packed-backup view.
+Keyspace and Store barrier preparation, initial GC-lease acquisition, topology
+scans, and retry scans use an internal request concurrency limit of 32.
 `online-snapshot-capture-concurrency` bounds concurrent Store capture tasks,
 including preparation during capture retries. Each active Store sends serial
 batches combining Regions from all sources. Retries retain completed snapshots
