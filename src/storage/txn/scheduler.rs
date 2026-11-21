@@ -3115,6 +3115,7 @@ mod tests {
             flow_controller,
             DummyReporter,
             ResourceTagFactory::new_for_test(),
+            None,
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool.clone()),
             None,
