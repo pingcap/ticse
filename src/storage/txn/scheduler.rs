@@ -2139,8 +2139,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         // and therefore produce no ReleasedLock.
                         matches!(
                             modify,
-                            Modify::PutLock(_, lock)
-                                if txn_types::decode_lock_type(lock)
+                            Modify::Put(cf, _, lock)
+                                if *cf == CF_LOCK && txn_types::decode_lock_type(lock)
                                     .is_ok_and(|kind| kind == txn_types::LockType::Shared)
                         )
                     }))
@@ -3373,8 +3373,8 @@ mod tests {
         let mut ctx = context_with_keyspace_id(99);
         ctx.set_api_version(kvrpcpb::ApiVersion::V2);
         let spanning = Some((7, None));
-        let point = |id| Modify::DeleteLock(keyspace_key(id, 8, b'a'));
-        let legacy = || Modify::DeleteLock(Key::from_raw(b"legacy"));
+        let point = |id| Modify::Delete(CF_LOCK, keyspace_key(id, 8, b'a'));
+        let legacy = || Modify::Delete(CF_LOCK, Key::from_raw(b"legacy"));
         for (modifies, expected_keyspace) in [
             (vec![point(23), point(23)], 23),
             (vec![point(0), point(0)], 0),
@@ -3406,7 +3406,7 @@ mod tests {
         ctx.set_api_version(kvrpcpb::ApiVersion::V2);
         for modifies in [
             vec![],
-            vec![Modify::PutLock(keyspace_key(23, 8, b'a'), vec![1; 32])],
+            vec![Modify::Put(CF_LOCK, keyspace_key(23, 8, b'a'), vec![1; 32])],
         ] {
             let bytes = modifies.iter().map(Modify::size).sum::<usize>() + 50;
             let mut write = WriteData::from_modifies(modifies);
@@ -3435,8 +3435,8 @@ mod tests {
         // Distinct context, prefix, and Region IDs make the attribution source
         // observable.
         let write = WriteData::from_modifies(vec![
-            Modify::PutLock(keyspace_key(23, 8, b'a'), vec![0; 64]),
-            Modify::DeleteLock(keyspace_key(23, 8, b'b')),
+            Modify::Put(CF_LOCK, keyspace_key(23, 8, b'a'), vec![0; 64]),
+            Modify::Delete(CF_LOCK, keyspace_key(23, 8, b'b')),
         ]);
         let bytes = write.size();
         for id in [0, 99] {

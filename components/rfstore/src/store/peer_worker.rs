@@ -3476,6 +3476,7 @@ mod tests {
                     keyspace_id: 1,
                     ready_number: 2,
                     _commit_idx: 2,
+                    io_metrics_role: None,
                     raft_messages: vec![],
                 },
                 vec![],
@@ -4818,7 +4819,7 @@ mod tests {
             });
         }
         engines.raft.apply(&original.raft_wb);
-        let mut units = PersistUnits(build_envelope_units(original, true, None));
+        let mut units = PersistUnits(build_envelope_units(original, true, None, &[]));
         let leader = units.0.iter_mut().find(|u| u.peer_id == Some(50)).unwrap();
         leader.readies[1].io_metrics_role = Some(PersistUnitRole::Follower);
         assert_eq!(persist_unit_metric_key(leader), None);
