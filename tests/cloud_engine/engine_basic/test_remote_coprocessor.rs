@@ -499,18 +499,7 @@ fn test_coprocessor_streaming_analyze_and_checksum_match_whole_file_reads() {
     let whole_checksum = dag_test
         .execute(snapshot, checksum_request.clone())
         .unwrap();
-    dag_test.snap_ctx.coprocessor_streaming = Some(CoprocessorStreaming {
-        segment_fetcher: SegmentFetcher::new(dag_test.snap_ctx.dfs.clone(), 8),
-        segment_size: IA_SEGMENT_SIZE as u64,
-        min_streamed_input_size: 0,
-        ranges: ranges
-            .iter()
-            .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()))
-            .collect(),
-        req_type: "analyze",
-        memory_limiter: dag_test.mem_limiter.clone(),
-        plan: None,
-    });
+    dag_test.snap_ctx.coprocessor_streaming = Some(dag_test.coprocessor_streaming(&ranges));
     // A streamed snapshot holds its window reservation until dropped.
     let streamed_snapshot = dag_test.get_snap_access(start_ts, snapshot_ranges.clone());
     assert!(!streamed_snapshot.core.is_sync());
@@ -547,15 +536,6 @@ fn test_coprocessor_streaming_rejects_non_monotonic_ranges() {
     let start_ts = dag_test.get_ts().into_inner();
     let full_range = dag_test.get_key_range(10, 20);
     let snapshot = dag_test.fetch_snapshot(start_ts, vec![full_range]);
-    dag_test.snap_ctx.coprocessor_streaming = Some(CoprocessorStreaming {
-        segment_fetcher: SegmentFetcher::new(dag_test.snap_ctx.dfs.clone(), 8),
-        segment_size: IA_SEGMENT_SIZE as u64,
-        min_streamed_input_size: 0,
-        ranges: Vec::new(),
-        req_type: "analyze",
-        memory_limiter: dag_test.mem_limiter.clone(),
-        plan: None,
-    });
     let metric = ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL
         .with_label_values(&["analyze", "ranges_not_monotonic"]);
     let before = metric.get();
@@ -570,15 +550,7 @@ fn test_coprocessor_streaming_rejects_non_monotonic_ranges() {
         ],
     ];
     for ranges in invalid_ranges {
-        dag_test
-            .snap_ctx
-            .coprocessor_streaming
-            .as_mut()
-            .unwrap()
-            .ranges = ranges
-            .iter()
-            .map(|range| (range.get_start().to_vec(), range.get_end().to_vec()))
-            .collect();
+        dag_test.snap_ctx.coprocessor_streaming = Some(dag_test.coprocessor_streaming(&ranges));
         let (access, _guard) = dag_test
             .ctx
             .rt
@@ -2972,6 +2944,23 @@ pub(crate) struct DagTest<'a> {
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
         Self::with_worker_options(table, TikvWorkerOptions::default(), false)
+    }
+
+    /// Streams every overlapping blob table of an Analyze snapshot over
+    /// `ranges`.
+    fn coprocessor_streaming(&self, ranges: &[coppb::KeyRange]) -> CoprocessorStreaming {
+        CoprocessorStreaming {
+            segment_fetcher: SegmentFetcher::new(self.snap_ctx.dfs.clone(), 8),
+            segment_size: IA_SEGMENT_SIZE as u64,
+            min_streamed_input_size: 0,
+            ranges: ranges
+                .iter()
+                .map(|range| (range.get_start().to_vec(), range.get_end().to_vec()))
+                .collect(),
+            req_type: "analyze",
+            memory_limiter: self.mem_limiter.clone(),
+            plan: None,
+        }
     }
 
     /// `enable_blob` moves every row value into blob tables at compaction.

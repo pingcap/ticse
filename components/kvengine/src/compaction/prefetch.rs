@@ -64,6 +64,50 @@ enum StreamingMetrics {
     Coprocessor(&'static str),
 }
 
+impl StreamingMetrics {
+    fn add_resident_bytes(self, delta: i64) {
+        match self {
+            Self::Compaction => ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.add(delta),
+            Self::Coprocessor(req_type) => ENGINE_COPROCESSOR_STREAMING_RESIDENT_BYTES
+                .with_label_values(&[req_type])
+                .add(delta),
+        }
+    }
+
+    fn add_fetched_bytes(self, bytes: u64) {
+        match self {
+            Self::Compaction => ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.inc_by(bytes),
+            Self::Coprocessor(req_type) => ENGINE_COPROCESSOR_STREAMING_FETCHED_BYTES_TOTAL
+                .with_label_values(&[req_type])
+                .inc_by(bytes),
+        }
+    }
+
+    fn observe_wait_seconds(self, seconds: f64) {
+        match self {
+            Self::Compaction => ENGINE_COMPACTION_STREAMING_WAIT_SECONDS.observe(seconds),
+            Self::Coprocessor(req_type) => ENGINE_COPROCESSOR_STREAMING_WAIT_SECONDS
+                .with_label_values(&[req_type])
+                .observe(seconds),
+        }
+    }
+
+    fn inc_backward_read(self, ftype: FileType) {
+        match self {
+            Self::Compaction => ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
+                .with_label_values(&[ftype.suffix()])
+                .inc(),
+            Self::Coprocessor(req_type) => ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+                .with_label_values(&[req_type])
+                .inc(),
+        }
+    }
+
+    fn is_compaction(self) -> bool {
+        matches!(self, Self::Compaction)
+    }
+}
+
 /// A downloaded segment, counted in the resident-bytes gauge from the moment
 /// its download finishes until it is dropped, read or not. Dropping a finished
 /// `JoinHandle` drops its output too, so every release path gives it back.
@@ -71,28 +115,14 @@ struct ResidentSegment(Bytes, StreamingMetrics);
 
 impl ResidentSegment {
     fn new(data: Bytes, metrics: StreamingMetrics) -> Self {
-        match metrics {
-            StreamingMetrics::Compaction => {
-                ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.add(data.len() as i64)
-            }
-            StreamingMetrics::Coprocessor(req_type) => ENGINE_COPROCESSOR_STREAMING_RESIDENT_BYTES
-                .with_label_values(&[req_type])
-                .add(data.len() as i64),
-        }
+        metrics.add_resident_bytes(data.len() as i64);
         Self(data, metrics)
     }
 }
 
 impl Drop for ResidentSegment {
     fn drop(&mut self) {
-        match self.1 {
-            StreamingMetrics::Compaction => {
-                ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.sub(self.0.len() as i64)
-            }
-            StreamingMetrics::Coprocessor(req_type) => ENGINE_COPROCESSOR_STREAMING_RESIDENT_BYTES
-                .with_label_values(&[req_type])
-                .sub(self.0.len() as i64),
-        }
+        self.1.add_resident_bytes(-(self.0.len() as i64));
     }
 }
 
@@ -129,16 +159,7 @@ impl SegmentFetcher {
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
         let data = self.dfs.read_file(ident.file_id, opts).await?;
-        match metrics {
-            StreamingMetrics::Compaction => {
-                ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.inc_by(ident.size())
-            }
-            StreamingMetrics::Coprocessor(req_type) => {
-                ENGINE_COPROCESSOR_STREAMING_FETCHED_BYTES_TOTAL
-                    .with_label_values(&[req_type])
-                    .inc_by(ident.size())
-            }
-        }
+        metrics.add_fetched_bytes(ident.size());
         Ok(data)
     }
 }
@@ -162,22 +183,20 @@ struct PrefetchBuffer {
     metrics: StreamingMetrics,
 }
 
-/// Empties a slot and undoes its share of the in-flight gauge; its segment, if
-/// any, gives back its resident bytes when dropped. All paths that clear a slot
-/// go through here so the gauge cannot drift.
+/// Empties a slot and undoes its share of the compaction in-flight gauge; its
+/// segment, if any, gives back its resident bytes when dropped. All paths that
+/// clear a slot go through here so the gauge cannot drift.
 fn clear_slot(slot: &mut Slot, metrics: StreamingMetrics) {
-    match std::mem::replace(slot, Slot::Empty) {
+    let was_occupied = match std::mem::replace(slot, Slot::Empty) {
         Slot::InFlight(handle) => {
             handle.abort();
-            if matches!(metrics, StreamingMetrics::Compaction) {
-                ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec();
-            }
+            true
         }
-        Slot::Ready(_) if matches!(metrics, StreamingMetrics::Compaction) => {
-            ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec()
-        }
-        Slot::Ready(_) => {}
-        Slot::Empty => {}
+        Slot::Ready(_) => true,
+        Slot::Empty => false,
+    };
+    if was_occupied && metrics.is_compaction() {
+        ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec();
     }
 }
 
@@ -235,7 +254,7 @@ impl PrefetchBuffer {
             let data = segment_fetcher.fetch_segment(ident, ftype, metrics).await?;
             Ok(ResidentSegment::new(data, metrics))
         }));
-        if matches!(metrics, StreamingMetrics::Compaction) {
+        if metrics.is_compaction() {
             ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.inc();
         }
     }
@@ -278,16 +297,7 @@ impl PrefetchBuffer {
                 }
             }
             Some(cursor_index) if target_index < cursor_index => {
-                match self.metrics {
-                    StreamingMetrics::Compaction => ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
-                        .with_label_values(&[self.ftype.suffix()])
-                        .inc(),
-                    StreamingMetrics::Coprocessor(req_type) => {
-                        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
-                            .with_label_values(&[req_type])
-                            .inc()
-                    }
-                }
+                self.metrics.inc_backward_read(self.ftype);
                 return Err(Error::CompactionStreaming(format!(
                     "backward read on file {file_id}: offset {off} is in segment {:?} \
                      but the cursor is at {:?}",
@@ -332,10 +342,7 @@ impl PrefetchBuffer {
                 Slot::InFlight(handle) => handle.is_finished(),
                 Slot::Empty => false,
             };
-            if passed_index > cursor_index
-                && fetched
-                && matches!(self.metrics, StreamingMetrics::Compaction)
-            {
+            if passed_index > cursor_index && fetched && self.metrics.is_compaction() {
                 ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL
                     .inc_by(self.segments[passed_index].size());
             }
@@ -393,15 +400,8 @@ impl PrefetchBuffer {
             }
         };
         if must_wait {
-            match self.metrics {
-                StreamingMetrics::Compaction => ENGINE_COMPACTION_STREAMING_WAIT_SECONDS
-                    .observe(wait_start.saturating_elapsed().as_secs_f64()),
-                StreamingMetrics::Coprocessor(req_type) => {
-                    ENGINE_COPROCESSOR_STREAMING_WAIT_SECONDS
-                        .with_label_values(&[req_type])
-                        .observe(wait_start.saturating_elapsed().as_secs_f64())
-                }
-            }
+            self.metrics
+                .observe_wait_seconds(wait_start.saturating_elapsed().as_secs_f64());
         }
         let data = segment.0.clone();
         self.window[slot] = Slot::Ready(segment);
@@ -931,7 +931,7 @@ async fn download_metas(
         try_join_all(reads).await
     });
     let result = task.await;
-    if matches!(metrics, StreamingMetrics::Compaction) {
+    if metrics.is_compaction() {
         ENGINE_COMPACTION_STREAMING_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
     }
     let result = result.map_err(|err| {

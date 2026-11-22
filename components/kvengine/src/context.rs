@@ -78,7 +78,7 @@ pub struct CoprocessorStreaming {
 pub struct SnapshotStreamPlan {
     pub bottom_ssts: Vec<(u64, FileMeta)>,
     pub blob_tables: Vec<(u64, FileMeta)>,
-    pub data_size: u64,
+    pub streamed_blob_data_size: u64,
 }
 
 const ESTIMATED_META_FILE_SIZE: u64 = 64 * 1024; // 64KB

@@ -647,7 +647,7 @@ impl Shard {
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let streaming_guard = match ctx.coprocessor_streaming.as_ref() {
-            Some(streaming) if streaming.plan.is_some() => Some(
+            Some(streaming) => {
                 Self::prepare_streamed_snapshot_files(
                     ctx,
                     streaming,
@@ -656,9 +656,9 @@ impl Shard {
                     &mut ids,
                     &encryption_state,
                 )
-                .await?,
-            ),
-            _ => None,
+                .await?
+            }
+            None => None,
         };
         for (&id, fm) in &ids {
             if fm.is_schema_file() {
@@ -829,6 +829,7 @@ impl Shard {
 
     /// Opens the planned blob tables by segment, reserves their prefetch
     /// windows, and removes them from `ids` so they are not downloaded whole.
+    /// `None` when nothing was planned: every file is read whole.
     async fn prepare_streamed_snapshot_files(
         ctx: &SnapCtx,
         streaming: &CoprocessorStreaming,
@@ -836,9 +837,10 @@ impl Shard {
         change_set: &mut ChangeSet,
         ids: &mut HashMap<u64, FileMeta>,
         encryption_state: &EncryptionState,
-    ) -> Result<MemoryLimiterGuard> {
-        // Safe: the caller only calls this when `plan` is set.
-        let plan = streaming.plan.as_ref().unwrap();
+    ) -> Result<Option<MemoryLimiterGuard>> {
+        let Some(plan) = streaming.plan.as_ref() else {
+            return Ok(None);
+        };
         let inputs = open_coprocessor_inputs(
             &streaming.segment_fetcher,
             streaming.segment_size,
@@ -873,7 +875,7 @@ impl Shard {
         ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL
             .with_label_values(&[streaming.req_type, "streamed"])
             .inc();
-        Ok(guard)
+        Ok(Some(guard))
     }
 
     async fn prepare_file(
