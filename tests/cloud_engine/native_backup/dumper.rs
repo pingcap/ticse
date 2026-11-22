@@ -76,7 +76,6 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
     let content_dfs = new_dfs_from_config(dfs_config.clone());
     let mut tmpfs_config = dfs_config;
     tmpfs_config.prefix = format!("{}/packed_dumper_tmp", tmpfs_config.prefix);
-    let tmpfs = new_dfs_from_config(tmpfs_config);
     let offline_pd = Arc::new(
         runtime
             .block_on(OfflinePd::new(
@@ -93,7 +92,7 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
         PackEnv {
             pd_client: offline_pd,
             dfs: content_dfs.clone(),
-            tmpfs,
+            tmpfs_config,
             work_path: work_dir.path().to_owned(),
             _temp_dir: None,
             restore_conf: Default::default(),

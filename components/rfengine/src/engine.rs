@@ -754,7 +754,7 @@ fn decompress_snap_rlog_file(compression_type: u32, content: &[u8]) -> Result<Co
 }
 
 fn restore_all_raft_logs_with_snap_rlog_file(
-    keyspace_id: Option<u32>,
+    keyspace_ids: Option<&HashSet<u32>>,
     store_meta: &StoreBackupMeta,
     dir: &Path,
     rlog_data: &Bytes,
@@ -780,9 +780,11 @@ fn restore_all_raft_logs_with_snap_rlog_file(
         Ok(())
     };
 
-    if let Some(keyspace_id) = keyspace_id {
-        if let Some(keyspace_meta) = raft_meta.raft_logs.get(&keyspace_id) {
-            handle_keyspace(keyspace_meta)?;
+    if let Some(keyspace_ids) = keyspace_ids {
+        for keyspace_id in keyspace_ids {
+            if let Some(keyspace_meta) = raft_meta.raft_logs.get(keyspace_id) {
+                handle_keyspace(keyspace_meta)?;
+            }
         }
     } else {
         for (_, keyspace_meta) in raft_meta.raft_logs {
@@ -846,7 +848,30 @@ pub fn lightweight_restore(
     snap_rlog: Bytes,
     epoch_rotate_len: usize,
 ) -> Result<u32> {
+    lightweight_restore_keyspaces(
+        store_id,
+        keyspace_id.as_ref().map(std::slice::from_ref),
+        dir,
+        snap_epoch,
+        snap_meta,
+        snap_rlog,
+        epoch_rotate_len,
+    )
+}
+
+/// Restores snapshot rlogs and manifest peers for the selected keyspaces.
+/// `None` restores every keyspace; an empty slice retains only Store metadata.
+pub fn lightweight_restore_keyspaces(
+    store_id: u64,
+    keyspace_ids: Option<&[u32]>,
+    dir: &Path,
+    snap_epoch: u32,
+    snap_meta: Bytes,
+    snap_rlog: Bytes,
+    epoch_rotate_len: usize,
+) -> Result<u32> {
     let start_time = Instant::now_coarse();
+    let keyspace_ids = keyspace_ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
 
     if !dir.exists() {
         create_dir_all(dir)?;
@@ -867,22 +892,27 @@ pub fn lightweight_restore(
     if snap_epoch > 0 {
         snap_store_meta.merge_from_bytes(snap_meta.chunk()).unwrap();
         assert_eq!(snap_epoch, snap_store_meta.get_manifest().epoch_id);
-        restore_all_raft_logs_with_snap_rlog_file(keyspace_id, &snap_store_meta, dir, &snap_rlog)?;
+        restore_all_raft_logs_with_snap_rlog_file(
+            keyspace_ids.as_ref(),
+            &snap_store_meta,
+            dir,
+            &snap_rlog,
+        )?;
     }
     let dur_restore_rlogs = start_time.saturating_elapsed();
 
-    info!("{} manifest file path: {:?}", store_id, manifest_path(dir); "keyspace" => ?keyspace_id);
+    info!("{} manifest file path: {:?}", store_id, manifest_path(dir); "keyspaces" => ?keyspace_ids);
     let manifest_file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(manifest_path(dir))
         .ctx("open manifest")?;
-    if let Some(keyspace_id) = keyspace_id {
+    if let Some(keyspace_ids) = keyspace_ids.as_ref() {
         let before = snap_store_meta.get_manifest().peers.len();
-        filter_manifest_peers_for_keyspace(snap_store_meta.mut_manifest(), keyspace_id);
+        filter_manifest_peers_for_keyspaces(snap_store_meta.mut_manifest(), keyspace_ids);
         let after = snap_store_meta.get_manifest().peers.len();
-        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspace" => keyspace_id);
+        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspaces" => ?keyspace_ids);
     }
     persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest())
         .ctx("persist change set")?;
@@ -893,14 +923,17 @@ pub fn lightweight_restore(
     Ok(snap_store_meta.get_manifest().epoch_id)
 }
 
-fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_id: u32) {
+fn filter_manifest_peers_for_keyspaces(
+    cs: &mut rfenginepb::ChangeSet,
+    keyspace_ids: &HashSet<u32>,
+) {
     let peers = cs.take_peers();
     peers
         .into_iter()
         .filter(|peer| {
             peer.region_id == 0
                 || peer.peer_id == 0
-                || get_keyspace_id_from_peer(peer).is_some_and(|x| x == keyspace_id)
+                || get_keyspace_id_from_peer(peer).is_some_and(|id| keyspace_ids.contains(&id))
         })
         .for_each(|peer| cs.mut_peers().push(peer));
 }
@@ -2008,6 +2041,84 @@ mod tests {
         )
         .unwrap();
         assert!(wal_secondary_dir.exists());
+    }
+
+    #[test]
+    fn test_lightweight_restore_filters_snapshot_rlogs_and_peers_for_keyspace_batch() {
+        let mut store_meta = StoreBackupMeta::default();
+        store_meta.mut_manifest().set_epoch_id(8);
+        let mut rlog_meta = StoreRaftLogBackupMeta::default();
+        let mut rlog_data = Vec::new();
+        for id in 1..=3 {
+            let payload = format!("keyspace-{id}");
+            let start_off = rlog_data.len() as u64;
+            rlog_data.extend_from_slice(payload.as_bytes());
+            let peer = rfenginepb::PeerMeta {
+                peer_id: id as u64,
+                region_id: id as u64,
+                keyspace_id: id,
+                ..Default::default()
+            };
+            store_meta.mut_manifest().mut_peers().push(peer);
+            rlog_meta
+                .mut_raft_logs()
+                .entry(id)
+                .or_default()
+                .mut_files()
+                .push(rfenginepb::RaftLogBackupFile {
+                    peer_id: id as u64,
+                    first_index: 1,
+                    last_index: 2,
+                    start_off,
+                    end_off: rlog_data.len() as u64,
+                    ..Default::default()
+                });
+        }
+        // Keep Store metadata but exclude an unidentifiable non-Store peer.
+        store_meta
+            .mut_manifest()
+            .mut_peers()
+            .push(rfenginepb::PeerMeta::default());
+        store_meta
+            .mut_manifest()
+            .mut_peers()
+            .push(rfenginepb::PeerMeta {
+                peer_id: 4,
+                region_id: 4,
+                ..Default::default()
+            });
+        store_meta.raft_meta_start_off = rlog_data.len() as u64;
+        rlog_data.extend_from_slice(&rlog_meta.write_to_bytes().unwrap());
+        let snap_meta = Bytes::from(store_meta.write_to_bytes().unwrap());
+        let snap_rlog = Bytes::from(rlog_data);
+
+        // Cover the batch, legacy single-keyspace, full, and empty selections.
+        for selection in [Some(vec![1, 2]), Some(vec![2]), None, Some(vec![])] {
+            let dir = tempfile::tempdir().unwrap();
+            lightweight_restore_keyspaces(
+                1,
+                selection.as_deref(),
+                dir.path(),
+                8,
+                snap_meta.clone(),
+                snap_rlog.clone(),
+                MIN_EPOCH_ROTATE_LEN,
+            )
+            .unwrap();
+            let manifest = Manifest::open(dir.path(), Arc::new(AtomicU64::new(0))).unwrap();
+            assert!(manifest.peers.contains_key(&0));
+            for id in 1..=3 {
+                let selected = selection.as_ref().is_none_or(|ids| ids.contains(&id));
+                assert_eq!(manifest.peers.contains_key(&(id as u64)), selected);
+                let path = raft_log_file_name(dir.path(), id as u64, 1, 2);
+                if selected {
+                    assert_eq!(fs::read(path).unwrap(), format!("keyspace-{id}").as_bytes());
+                } else {
+                    assert!(!path.exists());
+                }
+            }
+            assert_eq!(manifest.peers.contains_key(&4), selection.is_none());
+        }
     }
 
     #[test]

@@ -786,7 +786,7 @@ This surfaces the fact that WAL chunks or snapshots may be incomplete.
 
 ### Lightweight restore (snapshot + WAL replay)
 
-`lightweight_restore` takes:
+`lightweight_restore_keyspaces` takes:
 
 - store id, optional keyspace ids
 - snapshot epoch, snapshot meta and rlog data
@@ -802,6 +802,11 @@ Restore steps:
 3) Rebuild rlog files from the snapshot rlog object.
 4) Filter peers by keyspace if requested.
 5) Return the restored epoch to allow WAL replay.
+
+The same selection filters snapshot rlog extraction and manifest peers. `None`
+restores all keyspaces for archiving/full restore; a selected set never
+materializes unrelated snapshot rlogs. Store metadata peers remain included.
+`lightweight_restore` preserves the single-keyspace API as a wrapper.
 
 WAL replay:
 
