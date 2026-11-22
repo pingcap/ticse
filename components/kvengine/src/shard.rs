@@ -1002,12 +1002,18 @@ impl Shard {
             false
         });
 
+        // Columnar, vector index and FTS files are always opened as IA files, so
+        // they count in the keyspace IA size that sizes its IA cache queue.
+        let mut non_row_ia_size = 0;
         data.for_each_columnar_level(|cl| {
             let level_stats = data.get_columnar_level_stats(cl.level);
             store_usage_stats.engine_metrics.columnar_level_files[cl.level] = cl.files.len();
             store_usage_stats.engine_metrics.columnar_level_sizes[cl.level] =
                 level_stats.columnar_size;
             lv_stats.add(&level_stats, WRITE_CF);
+            for file in &cl.files {
+                non_row_ia_size += data.size_within_shard_bound(file, file.size());
+            }
             false
         });
 
@@ -1016,19 +1022,23 @@ impl Shard {
             store_usage_stats.engine_metrics.vector_index_files += vi.files.len();
             for file in &vi.files {
                 vector_index_size += file.file_size();
+                non_row_ia_size += data.size_within_shard_bound(file, file.file_size());
             }
         }
 
         let mut fts_size = 0;
         for file in data.fts_levels.l0() {
             fts_size += file.file().size();
+            non_row_ia_size += data.size_within_shard_bound(file, file.file().size());
         }
         for file in data.fts_levels.l1() {
             fts_size += file.file().size();
+            non_row_ia_size += data.size_within_shard_bound(file, file.file().size());
         }
         for files in data.fts_levels.l2().values() {
             for file in files {
                 fts_size += file.file().size();
+                non_row_ia_size += data.size_within_shard_bound(file, file.file().size());
             }
         }
 
@@ -1074,6 +1084,7 @@ impl Shard {
         store_usage_stats.fts_size = fts_size;
         store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size + ia_blob_size;
+        store_usage_stats.keyspace_ia_size = store_usage_stats.ia.data_size + non_row_ia_size;
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_tables = lv_stats.ia_num_tables;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
@@ -4475,6 +4486,16 @@ impl ShardDataCore {
             stats.columnar_kv_size += tbl.get_estimated_kv_size() as u64;
         });
         stats
+    }
+
+    /// `size` of a file, or half of it when the file crosses the shard bound
+    /// and split shares it with a sibling shard.
+    fn size_within_shard_bound(&self, file: &impl BoundedDataSet, size: u64) -> u64 {
+        if self.data_bound().contains_bound(file.data_bound()) {
+            size
+        } else {
+            size / 2
+        }
     }
 
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {

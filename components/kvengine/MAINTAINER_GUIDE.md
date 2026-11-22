@@ -1680,7 +1680,8 @@ Why:
 - `keyspace-isolation` (restart-only, default off; takes effect only with
   `dynamic-capacity`, so storage nodes can use it and the cloud worker cannot)
   gives each keyspace its own main queue; the small queue stays shared. A keyspace with local IA data wants
-  `max(ia_size * ratio, 256 segments)`, where the ratio is `ia_cache_ratio` in
+  `max(ia_size * ratio, 256 segments)`, where `ia_size` counts IA-class row data
+  plus columnar, vector index and FTS files (always IA files), and the ratio is `ia_cache_ratio` in
   PD keyspace meta (0 to 1; other values count as unset; kept in sync by cloud_server through `WatchKeyspaces`,
   which keyspace isolation starts itself; TiKV panics if PD does not support
   it) or the global ratio. The

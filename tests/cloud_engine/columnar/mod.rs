@@ -1730,6 +1730,62 @@ fn test_columnar_ia_file() {
     oss.shutdown();
 }
 
+#[test]
+fn test_keyspace_ia_size_counts_columnar_files_once_across_split() {
+    let node_id = alloc_node_id();
+    let (mut cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let eval_ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..3000,
+        |i: usize| gen_row_key(keyspace_id, schema.table_id, i),
+        |i: usize| gen_row_val(&eval_ctx, i),
+    );
+    wait_columnar_built(&kvengine, schema.table_id);
+
+    // Columnar files are always opened as IA files, so the keyspace IA size that
+    // sizes its IA cache queue includes them even without row IA data.
+    let mut size_before_split = 0;
+    must_wait(
+        || {
+            let stats = kvengine.collect_store_usage_stats();
+            // One node, so every shard is active and leader sizes cover all files.
+            size_before_split = stats.leader_columnar_size;
+            size_before_split > 0
+                && stats.ia_data_size_by_keyspace.get(&keyspace_id) == Some(&size_before_split)
+        },
+        10,
+        || "keyspace IA size does not include its columnar files".into(),
+    );
+    assert_eq!(kvengine.collect_store_usage_stats().ia.data_size, 0);
+
+    // Split inside the table so columnar files crossing the split key are
+    // shared by both children.
+    client.split(&gen_row_key(keyspace_id, schema.table_id, 1500));
+
+    // The store columnar gauge counts each shared file in every child, so once
+    // it exceeds the pre-split size both children have refreshed their stats.
+    let mut stats = kvengine.collect_store_usage_stats();
+    must_wait(
+        || {
+            stats = kvengine.collect_store_usage_stats();
+            stats.leader_columnar_size > size_before_split
+        },
+        10,
+        || "split children do not share columnar files".into(),
+    );
+    let keyspace_ia_size = stats.ia_data_size_by_keyspace[&keyspace_id];
+    assert!(keyspace_ia_size > 0);
+    assert!(
+        keyspace_ia_size <= size_before_split,
+        "keyspace IA size {} exceeds pre-split size {}",
+        keyspace_ia_size,
+        size_before_split
+    );
+    cluster.stop();
+}
+
 fn prepare_columnar_cluster(node_id: u16) -> (ServerCluster, Schema, u32) {
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine

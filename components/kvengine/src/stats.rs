@@ -160,6 +160,9 @@ pub(crate) struct ShardStoreUsageStats {
     /// Physical size of vector index files.
     pub vector_size: u64,
     pub ia: StorageClassStats,
+    /// This shard's share of its keyspace IA size: IA row data plus columnar,
+    /// vector index and FTS files.
+    pub keyspace_ia_size: u64,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     pub(crate) engine_metrics: EngineMetricsStats,
     pub obsolete_file_buckets: ObsoleteFileBuckets,
@@ -278,7 +281,8 @@ pub struct StoreUsageStats {
     /// Unique when summed across stores.
     pub leader_vector_size: u64,
     pub ia: StorageClassStats,
-    /// IA data size of every keyspace with IA data on this store.
+    /// IA-backed data size of every keyspace on this store: IA row data plus
+    /// columnar, vector index and FTS files.
     pub ia_data_size_by_keyspace: HashMap<u32, u64>,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
@@ -489,11 +493,11 @@ impl super::Engine {
                 .merge_cached_file_stats(&cached_stats.engine_metrics);
             store_stats.row_size += cached_stats.row_size;
             store_stats.ia.merge(&cached_stats.ia);
-            if cached_stats.ia.data_size > 0 {
+            if cached_stats.keyspace_ia_size > 0 {
                 *store_stats
                     .ia_data_size_by_keyspace
                     .entry(shard.keyspace_id)
-                    .or_default() += cached_stats.ia.data_size;
+                    .or_default() += cached_stats.keyspace_ia_size;
             }
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {
