@@ -1845,17 +1845,18 @@ Why:
 - Per-dir progress avoids letting writes on one mounted disk mask a hang on a
   different kvengine-mounted disk.
 
-Shard removal registers deduplicated file IDs/types under the same mutex as
-registry removal. An empty-to-nonempty set notifies the existing GC worker;
-draining the set rearms notifications. The worker releases the mutex before I/O
-and serializes refresh with deletion. Full GC collects live references before
-draining retirements and protects attempted files and pending retries that cycle.
-Failures remain in a worker-local set, with one timer backing off from 2 to 30
-seconds; new files refresh immediately. This keeps I/O off Raft workers without
-pinning Shards. Pending-retry and error metrics expose persistent failures.
-Readers must finish within the renewed local GC timeout; cooperative deadlines
-do not interrupt synchronous reads. Temporary writers and IA segment-cache
-ownership need separate protection. See [`refresh_retired_file_mtimes`](src/engine.rs).
+Shard removal records its current immutable file IDs and a monotonic retirement
+time under the same mutex as registry removal. Local GC collects live references
+before reading retirement records, then includes unexpired IDs in its existing
+skip set for normal files, transaction chunks and IA cleanup. Repeated retirements
+protect shared IDs until the latest retirement expires. Only IDs are retained;
+no shards, file I/O, notifications or retry timers are involved. Enumeration and
+ID copying run under the retirement mutex. Expired batches are released by GC;
+retained memory follows retirement volume and GC progress, not total live files.
+Readers must finish within `local_file_gc_timeout` after retirement. Restart
+discards the records along with old readers. Temporary writers and independent
+IA segment-cache eviction require separate protection. See
+[`retired_file_ids`](src/engine.rs).
 
 ### 24.3 File Caches
 

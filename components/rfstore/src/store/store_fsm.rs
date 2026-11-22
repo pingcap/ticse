@@ -227,13 +227,12 @@ impl RaftBatchSystem {
             .register_admin_observer(100, BoxAdminObserver::new(SplitObserver));
 
         let mut gc_worker = LazyWorker::new("gc-worker");
-        let mut gc_runner = GcRunner::new_with_tracker(
+        let gc_runner = GcRunner::new_with_tracker(
             engines.kv.clone(),
             Some(importer.clone()),
             self.conf.value().local_file_gc_timeout.0,
             self.conf.clone().tracker("gc-runner".into()),
         );
-        gc_runner.attach_worker(&gc_worker);
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
 
@@ -2382,7 +2381,7 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_local_file_gc(&mut self) {
         fail_point!("on_local_file_gc");
-        if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask::Gc) {
+        if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
             error!("local file gc failed";
                 "store_id" => self.ctx.store_id(),
                 "err" => ?e

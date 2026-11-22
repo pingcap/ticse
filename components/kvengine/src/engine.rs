@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{HashMap, VecDeque},
     env, fmt,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
@@ -44,20 +44,15 @@ use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
-    dfs::FileType,
     disk_sync_progress::LocalDiskSyncProgressRegistration,
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
-    metrics::{
-        ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC, RETIRED_FILE_MTIME_ERRORS,
-        RETIRED_FILE_MTIME_PENDING_RETRIES,
-    },
+    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
         file::FdCache,
-        get_local_dir,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
         sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
@@ -507,24 +502,6 @@ impl Engine {
 /// the shards, which can be thousands for a large keyspace.
 type KeyspaceShardIds = RwLock<HashSet<u64 /* shard_id */>>;
 
-/// File identities waiting for mtime renewal. Notifications are coalesced so
-/// peers sharing a pending batch do not each enqueue a refresh task.
-#[derive(Default)]
-pub(crate) struct RetiredFiles {
-    files: BTreeSet<(FileType, u64)>,
-    notify: Option<Box<dyn Fn() + Send + Sync>>,
-}
-
-impl RetiredFiles {
-    fn notify(&self) {
-        if !self.files.is_empty() {
-            if let Some(notify) = &self.notify {
-                notify();
-            }
-        }
-    }
-}
-
 pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
@@ -546,8 +523,8 @@ pub struct EngineCore {
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
-    // IDs only: queuing a removed Shard would pin its tables and memtables until GC.
-    pub(crate) retired_files: Mutex<RetiredFiles>,
+    // Retain IDs only, without pinning removed shards or their memtables.
+    pub(crate) retired_files: Mutex<VecDeque<(Instant, Box<[u64]>)>>,
     pub(crate) shutting_down: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
@@ -907,125 +884,41 @@ impl EngineCore {
         Some(shard_ids)
     }
 
-    // Publish retirement atomically with registry removal relative to the GC drain.
-    // File I/O is deferred to the GC worker; peer destruction runs on a Raft
-    // worker.
+    // Removal and registration share a lock with GC's retired-file collection.
+    // Keep the timestamp ordered with insertion, including concurrent removals.
     fn retire_shard(&self, shard_id: u64) -> Option<Arc<Shard>> {
         let mut retired = self.retired_files.lock().unwrap();
         let shard = self.shards.pin().remove(&shard_id).cloned()?;
         fail_point!("after_remove_shard_before_retire_files");
-        // Only the empty-to-nonempty transition needs a notification.
-        let was_empty = retired.files.is_empty();
-        retired
-            .files
-            .extend(shard.get_data().get_all_files_with_type());
-        if was_empty {
-            retired.notify();
+        let ids: Box<[u64]> = shard
+            .get_data()
+            .get_all_files_with_type()
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        if !ids.is_empty() {
+            retired.push_back((Instant::now_coarse(), ids));
         }
         Some(shard)
     }
 
-    /// Installs a nonblocking notification to the single local GC worker.
-    /// The callback runs under the retirement mutex and must not call the
-    /// engine. Registration also wakes the worker for retirements during
-    /// engine startup.
-    pub fn set_retired_file_notifier(&self, notify: impl Fn() + Send + Sync + 'static) {
+    /// Returns retired file IDs still within the reader grace period.
+    /// GC must collect live files BEFORE calling this: concurrent removal is
+    /// covered by either inventory. Repeated retirements retain protection
+    /// until the latest one expires. Restart discards this state along with
+    /// old readers.
+    pub fn retired_file_ids(&self, grace: Duration) -> Vec<u64> {
         let mut retired = self.retired_files.lock().unwrap();
-        retired.notify = Some(Box::new(notify));
-        retired.notify();
-    }
-
-    /// Renews removed shards' files on the single local GC worker.
-    ///
-    /// Refresh tasks and deletion must be serialized on that worker: the batch
-    /// stays protected while in flight because deletion cannot run
-    /// concurrently. A full GC also calls this AFTER collecting live files
-    /// and protects all returned IDs for that cycle. Concurrent retirements
-    /// are covered by either the live snapshot or the next batch. Failures
-    /// stay in the caller's retry set until its timer fires. Full GC must also
-    /// protect those pending IDs. The worker retains the set across
-    /// refresh tasks and periodic GC. Merging and retrying files happen outside
-    /// the shared retirement lock. Readers must still finish within the renewed
-    /// local GC timeout.
-    pub fn refresh_retired_file_mtimes(
-        &self,
-        retry_files: &mut BTreeSet<(FileType, u64)>,
-        retry_due: bool,
-    ) -> HashSet<u64> {
-        let mut retired = std::mem::take(&mut self.retired_files.lock().unwrap().files);
-        if retry_due {
-            retired.append(retry_files);
-        } else {
-            // Re-registering a failed file must not bypass worker backoff.
-            retired.retain(|file| !retry_files.contains(file));
+        while retired
+            .front()
+            .is_some_and(|(at, _)| at.saturating_elapsed() >= grace)
+        {
+            retired.pop_front();
         }
-        fail_point!("before_retired_file_mtime_refresh");
-        let protected = retired.iter().map(|(_, id)| *id).collect();
-        let mut first_error = None;
-        retired.retain(|&(file_type, file_id)| {
-            if let Err(err) = self.refresh_retired_file_mtime(file_id, file_type) {
-                first_error.get_or_insert(err);
-                true
-            } else {
-                false
-            }
-        });
-        fail_point!("after_retired_file_mtime_attempts");
-        if let Some(err) = first_error {
-            RETIRED_FILE_MTIME_ERRORS.inc_by(retired.len() as u64);
-            // Keep failures worker-local without notifying: a persistent disk
-            // error must not cause a busy retry loop.
-            warn!("failed to refresh retired file mtimes; retaining GC protection";
-                "engine_id" => self.get_engine_id(),
-                "failed_files" => retired.len(), "first_error" => ?err);
-        }
-        retry_files.extend(retired);
-        RETIRED_FILE_MTIME_PENDING_RETRIES.set(retry_files.len() as i64);
-        fail_point!("after_retired_file_mtime_refresh");
-        protected
-    }
-
-    fn refresh_retired_file_mtime(&self, file_id: u64, file_type: FileType) -> Result<()> {
-        let _file_lock = self.lock_file(file_id);
-        let touch = |path: PathBuf| -> Result<()> {
-            let result = (|| {
-                fail_point!("retired_file_mtime_error", |_| {
-                    Err(std::io::Error::other("injected mtime update failure"))
-                });
-                filetime::set_file_mtime(&path, filetime::FileTime::now())
-            })();
-            match result {
-                // Remote-only files and evicted IA cache files may have no local copy.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                result => result.with_ctx(|| format!("retired_file_mtime: {}", path.display())),
-            }
-        };
-        match file_type {
-            FileType::TxnChunk => {
-                if let Some(path) = self.txn_chunk_mgr.local_file_path(file_id) {
-                    touch(path)?;
-                }
-            }
-            _ => touch(self.local_file_path(file_id, file_type))?,
-        }
-        if let IaCtx::Enabled(_, meta_dirs) = &self.ia_ctx {
-            match file_type {
-                FileType::Sst
-                | FileType::Blob
-                | FileType::Columnar
-                | FileType::VectorIndex
-                | FileType::FtsPackedFile
-                | FileType::FtsDedicatedFile => {
-                    touch(crate::ia::ia_file::table_meta_file_local_path(
-                        file_id,
-                        file_type,
-                        get_local_dir(meta_dirs, file_id),
-                    ))?;
-                }
-                FileType::TxnChunk | FileType::Schema | FileType::EncryptionDict => {}
-            }
-        }
-        Ok(())
+        retired
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect()
     }
 
     pub fn insert_shard(&self, shard: Arc<Shard>) -> Option<Arc<Shard>> {
@@ -2138,92 +2031,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_retired_file_mtime_covers_local_types_and_ia_metadata() {
-        let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
-            false,
-            crate::test_engine::DEF_BLOCK_SIZE,
-            "",
-            |opts| {
-                opts.ia.mem_cap = 0_u64.into();
-                opts.ia.disk_cap = (1_u64 << 20).into();
-                opts.ia.dynamic_capacity = false;
-            },
-        );
-        let IaCtx::Enabled(_, meta_dirs) = &engine.ia_ctx else {
-            panic!("IA must be enabled")
-        };
-        let mut paths = Vec::new();
-        for (index, file_type) in [
-            FileType::Sst,
-            FileType::Blob,
-            FileType::Columnar,
-            FileType::VectorIndex,
-            FileType::FtsPackedFile,
-            FileType::FtsDedicatedFile,
-            FileType::Schema,
-            FileType::TxnChunk,
-        ]
-        .iter()
-        .copied()
-        .enumerate()
-        {
-            let id = index as u64 + 100;
-            let path = if file_type == FileType::TxnChunk {
-                engine.txn_chunk_mgr.local_file_path(id).unwrap()
-            } else {
-                engine.local_file_path(id, file_type)
-            };
-            paths.push(path);
-            if index < 6 {
-                paths.push(crate::ia::ia_file::table_meta_file_local_path(
-                    id,
-                    file_type,
-                    get_local_dir(meta_dirs, id),
-                ));
-            }
-            engine
-                .retired_files
-                .lock()
-                .unwrap()
-                .files
-                .insert((file_type, id));
-        }
-        for path in &paths {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"file").unwrap();
-            filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
-        }
-        // A remote-only file is absent locally and still completes retirement.
-        engine
-            .retired_files
-            .lock()
-            .unwrap()
-            .files
-            .insert((FileType::Sst, 1000));
-        let mut retries = BTreeSet::new();
-        assert_eq!(
-            engine
-                .refresh_retired_file_mtimes(&mut retries, false)
-                .len(),
-            9
-        );
-        assert!(retries.is_empty());
-        assert!(
-            engine
-                .refresh_retired_file_mtimes(&mut retries, false)
-                .is_empty()
-        );
-        for path in paths {
-            assert!(
-                std::fs::metadata(path)
-                    .unwrap()
-                    .modified()
-                    .unwrap()
-                    .elapsed()
-                    .unwrap()
-                    < Duration::from_secs(30)
-            );
-        }
+    fn test_retired_file_ids_keep_latest_retirement_and_expire() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        crate::test_engine::install_lock_cf_test_table(&engine, 9001, &[(1, b"value".to_vec())]);
+        let shard = engine.get_shard(1).unwrap();
+        let grace = Duration::from_secs(1800);
+        assert!(engine.remove_shard(1));
+        // Make the first retirement old without sleeping or changing file mtimes.
+        engine.retired_files.lock().unwrap().front_mut().unwrap().0 -= grace;
+        engine.insert_shard(shard);
+        assert!(engine.remove_shard(1));
+        assert_eq!(engine.retired_file_ids(grace), vec![9001]);
+        assert_eq!(engine.retired_files.lock().unwrap().len(), 1);
+        assert!(!engine.remove_shard(1));
+        assert_eq!(engine.retired_file_ids(grace), vec![9001]);
+        // A shorter grace expires the remaining batch and releases its ID vector.
+        assert!(engine.retired_file_ids(Duration::ZERO).is_empty());
+        assert!(engine.retired_files.lock().unwrap().is_empty());
     }
 
     #[test]

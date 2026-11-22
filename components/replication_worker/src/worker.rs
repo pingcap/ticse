@@ -276,12 +276,9 @@ impl ReplicationWorker {
             cdc_addrs.insert(keyspace_id, cdc_addr);
             keyspaces.insert(keyspace_id, Keyspace::from(task_service));
         }
-        let mut gc_runner =
-            GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
+        let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
-        let mut lazy_gc = gc_worker.lazy_build("rep-gc-worker");
-        gc_runner.attach_worker(&lazy_gc);
-        lazy_gc.start_with_timer(gc_runner);
+        gc_worker.start_with_timer("rep-gc-worker", gc_runner);
         let interval = config.report_region_interval.0;
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));

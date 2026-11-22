@@ -2,24 +2,21 @@
 // Modifications Copyright 2023 PingCAP, Inc.
 
 use std::{
-    collections::BTreeSet,
     ffi::OsStr,
     fmt::{Display, Formatter, Write},
     fs,
     fs::Metadata,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use collections::HashSet;
 use fail::fail_point;
-use futures::{FutureExt, compat::Future01CompatExt};
 use kvengine::{
     BLOB_FILE_SUFFIX, COLUMNAR_FILE_SUFFIX, IoContext, LOCK_FILE_SUFFIX, SCHEMA_FILE_SUFFIX,
     SST_FILE_SUFFIX, TEMP_FILE_SUFFIX, TXN_FILE_SUFFIX, VECTOR_INDEX_FILE_SUFFIX,
     context::IaCtx,
-    dfs::FileType,
     ia::gc::{IaFileGcState, IaGcConfig, IaGcRunner},
     table::sstable,
 };
@@ -27,26 +24,16 @@ use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
 use tikv_util::{
     config::{ReadableDuration, Tracker},
-    error,
-    future::poll_future_notify,
-    info,
-    timer::GLOBAL_TIMER_HANDLE,
-    warn,
-    worker::{LazyWorker, Runnable, RunnableWithTimer, Scheduler},
+    error, info, warn,
+    worker::{Runnable, RunnableWithTimer},
 };
 
 use crate::store::{Config, worker::metrics::*};
-/// File refresh and deletion tasks serialized by the local GC worker.
-#[derive(Debug)]
-pub enum GcTask {
-    Gc,
-    RefreshRetiredFiles,
-    RetryRetiredFiles,
-}
+pub struct GcTask {}
 
 impl Display for GcTask {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        write!(f, "GcTask")
     }
 }
 
@@ -118,24 +105,12 @@ pub struct GcRunner {
     importer: Option<Arc<SstImporter>>,
     timeout: Duration,
     cfg_tracker: Option<Tracker<Config>>,
-    // Retained across refresh tasks and GC cycles; never returned to the shared
-    // registration set, so failures cannot lengthen its critical section.
-    retired_file_retries: BTreeSet<(FileType, u64)>,
-    retry_delay: Duration,
-    scheduler: Option<Scheduler<GcTask>>,
 }
 
 impl Runnable for GcRunner {
     type Task = GcTask;
 
-    fn run(&mut self, task: GcTask) {
-        match task {
-            GcTask::Gc => {}
-            GcTask::RefreshRetiredFiles | GcTask::RetryRetiredFiles => {
-                self.refresh_retired_files(matches!(task, GcTask::RetryRetiredFiles));
-                return;
-            }
-        }
+    fn run(&mut self, _: GcTask) {
         if let Some(cfg_tracker) = self.cfg_tracker.as_mut() {
             if let Some(c) = cfg_tracker.any_new() {
                 self.timeout = c.local_file_gc_timeout.0;
@@ -162,7 +137,7 @@ impl Runnable for GcRunner {
 
 impl RunnableWithTimer for GcRunner {
     fn on_timeout(&mut self) {
-        self.run(GcTask::Gc);
+        self.run(GcTask {});
     }
 
     fn get_interval(&self) -> Duration {
@@ -210,45 +185,6 @@ impl GcRunner {
             importer,
             timeout,
             cfg_tracker,
-            retired_file_retries: BTreeSet::new(),
-            retry_delay: Duration::ZERO,
-            scheduler: None,
-        }
-    }
-
-    /// Connects retirement notifications and retry timers to the same serial
-    /// worker.
-    pub fn attach_worker(&mut self, worker: &LazyWorker<GcTask>) {
-        let scheduler = worker.scheduler();
-        self.scheduler = Some(scheduler.clone());
-        self.kv.set_retired_file_notifier(move || {
-            if let Err(err) = scheduler.schedule_force(GcTask::RefreshRetiredFiles) {
-                warn!("failed to schedule retired file refresh"; "err" => ?err);
-            }
-        });
-    }
-
-    fn refresh_retired_files(&mut self, retry_due: bool) -> HashSet<u64> {
-        let protected = self
-            .kv
-            .refresh_retired_file_mtimes(&mut self.retired_file_retries, retry_due);
-        self.schedule_retry(retry_due);
-        protected
-    }
-
-    fn schedule_retry(&mut self, retry_due: bool) {
-        if self.retired_file_retries.is_empty() {
-            self.retry_delay = Duration::ZERO;
-        } else if retry_due || self.retry_delay.is_zero() {
-            // Exactly one timer per worker. New retirements do not postpone it.
-            self.retry_delay =
-                (self.retry_delay * 2).clamp(Duration::from_secs(2), Duration::from_secs(30));
-            if let Some(scheduler) = self.scheduler.clone() {
-                let timer = GLOBAL_TIMER_HANDLE.delay(Instant::now() + self.retry_delay);
-                poll_future_notify(timer.compat().map(move |_| {
-                    let _ = scheduler.schedule_force(GcTask::RetryRetiredFiles);
-                }));
-            }
         }
     }
 
@@ -259,13 +195,12 @@ impl GcRunner {
             .set((collect_fs_files.normal_files.len() + collect_fs_files.txn_files.len()) as i64);
 
         let mut collect_file_ids = self.collect_file_ids()?;
-        fail_point!("before_gc_refresh_retired_files");
+        // Collect live references before retirement records to cover concurrent
+        // removal.
+        fail_point!("before_gc_collect_retired_files");
         collect_file_ids
             .skip_gc_file_ids
-            .extend(self.refresh_retired_files(false));
-        collect_file_ids
-            .skip_gc_file_ids
-            .extend(self.retired_file_retries.iter().map(|(_, id)| *id));
+            .extend(self.kv.retired_file_ids(self.timeout));
         LOCAL_ALIVE_FILES
             .with_label_values(&[LocalFileType::Sst.label()])
             .set(collect_file_ids.sst_file_ids.len() as i64);
@@ -773,12 +708,6 @@ impl GcRunner {
             if skip_gc_file_ids.contains(&id) {
                 return Ok(0);
             }
-            // The cache's prepare time may predate shard retirement. Honor the
-            // refreshed on-disk grace period as well before evicting that cache.
-            let meta = fs::metadata(path).with_ctx(|| format!("gc.txn.metadata: {filename}"))?;
-            if !self.is_old_file(meta) {
-                return Ok(0);
-            }
             if !txn_chunk_manager.gc_chunk_file(id, self.timeout, store_id) {
                 return Ok(0);
             }
@@ -849,28 +778,6 @@ mod tests {
     use std::{io, time::Duration};
 
     use super::*;
-
-    #[test]
-    fn test_retired_file_retry_backoff_caps_and_resets() {
-        let (engine, _) = kvengine::test_engine::new_test_engine();
-        let mut gc = GcRunner::new(engine.engine.clone(), None, Duration::from_secs(1800));
-        gc.retired_file_retries.insert((FileType::Sst, 1));
-        gc.schedule_retry(false);
-        assert_eq!(gc.retry_delay, Duration::from_secs(2));
-        // New notifications do not change an outstanding retry's delay.
-        gc.schedule_retry(false);
-        assert_eq!(gc.retry_delay, Duration::from_secs(2));
-        for seconds in [4, 8, 16, 30, 30] {
-            gc.schedule_retry(true);
-            assert_eq!(gc.retry_delay, Duration::from_secs(seconds));
-        }
-        gc.retired_file_retries.clear();
-        gc.schedule_retry(true);
-        assert!(gc.retry_delay.is_zero());
-        gc.retired_file_retries.insert((FileType::Sst, 2));
-        gc.schedule_retry(false);
-        assert_eq!(gc.retry_delay, Duration::from_secs(2));
-    }
 
     #[test]
     fn ia_gc_config_uses_local_file_gc_timeout_for_meta_lifetime() {
