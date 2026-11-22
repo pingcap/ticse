@@ -64,27 +64,56 @@ remote-coprocessor-topn-max-pushdown-rows = 50000
 
 The tikv-server encodes the offload request with related memtable and snapshot data, and then dispatches the encoded request to worker using http/https.
 
-### Offload decision reasons
+### Offload decision
+
+TiKV decides where a DAG or DB9 request that passes the static checks runs, in
+this order:
+
+1. With `remote-coprocessor-load-aware` on and the TiKV process CPU ratio idle,
+   the request runs locally whatever its size. The switch can be changed online.
+2. With `remote-coprocessor-num-ranges-enable` off, requests with more than one
+   range run locally. The switch defaults to on and can be changed online.
+   With the switch on, requests with at least
+   `remote-coprocessor-num-ranges` ranges (default 8192) skip the blocks-size
+   estimate when TiKV's CPU is busy or load-aware routing is off.
+   DAG requests at this threshold also need a history of expensive executions
+   for the same scan pattern.
+3. Otherwise the request offloads when its estimated blocks size reaches
+   `remote-coprocessor-min-blocks-size` (lowered for long queries). A request
+   with a lazy remote pattern also needs its pattern window to say so.
+   TiKV estimates all ranges for requests with up to 1,000 ranges. For larger
+   requests, it estimates 10 evenly spaced groups of 100 consecutive ranges
+   together and scales the result by the total range count divided by 1,000.
 
 `tikv_coprocessor_remote_decision_total{result,reason}` records one primary,
-low-cardinality reason for each request that reaches the load-aware routing
-decision. Requests routed remotely use these reasons:
+low-cardinality reason for each decision. Requests routed remotely use these
+reasons:
 
-- `blocks_size`: the estimated blocks size reaches the configured minimum.
-- `num_ranges`: the range count reaches the configured shortcut threshold.
+- `blocks_size`: the estimated blocks size reaches the configured minimum, or
+  the enabled range-count check passes it.
 - `long_query_blocks_size`: query age lowers the minimum blocks-size threshold.
 - `lazy_pattern_blocks_size` / `lazy_pattern_duration`: historical executions
   of a lazy remote pattern exceed the size or duration threshold. Size takes
   precedence when both match.
-- `load_aware_force_blocks_size` / `load_aware_force_num_ranges`: a load-aware
-  force threshold bypasses the CPU preference.
 - `cpu_busy`: the load-aware state allows remote execution after a busy signal.
 - `no_cpu_signal`: no usable CPU signal is available, so routing fails open to
   remote execution.
 
-Local decisions use `cpu_idle`. The metric records a single primary reason per
-decision, so its per-reason QPS sums to the total decision QPS without double
-counting.
+The first three appear only when load-aware is off. Requests kept local use
+these reasons:
+
+- `cpu_idle`: the load-aware state prefers local execution.
+- `multiple_ranges`: the range-count switch is off and the request has more
+  than one range.
+
+On a CPU that is not idle, single-range requests below the blocks-size minimum
+run locally without a reason. The metric records a single primary reason per decision, so
+its per-reason QPS sums to the total decision QPS without double counting.
+
+`tikv_coprocessor_remote_decision_duration_seconds{reason}` records the process
+time of each request that got a reason and ran locally, including remote
+requests that fell back to local. Remote runs are not recorded, because their
+process time on TiKV excludes the wait for the cop-worker.
 
 ### tikv-worker side
 
