@@ -134,8 +134,11 @@ pub trait ConfigManager: Send + Sync {
     /// Dry run of `dispatch`: returns the part of `change` that this manager
     /// would apply if `change` were dispatched now, without side effects.
     ///
-    /// Leave out a field when `dispatch` would reject it, or when `dispatch`
-    /// would accept it but the change could still be dropped afterwards.
+    /// Reuse the checks of `dispatch` rather than guessing the state of other
+    /// components, so the dry run accepts what `dispatch` accepts. In turn,
+    /// `dispatch` must reject a change that a restart would apply but it
+    /// cannot, rather than accept it without effect.
+    ///
     /// Defaults to nothing, so any change to a module whose manager does not
     /// override this requires a restart.
     fn dry_run(&self, _change: &ConfigChange) -> ConfigChange {

@@ -198,13 +198,20 @@ impl ConfigManager {
             address_notifier,
         }
     }
+
+    /// Returns the config after `change`, or an error if `dispatch` can not
+    /// apply `change`.
+    fn check_change(&self, change: &ConfigChange) -> Result<Config, Box<dyn Error>> {
+        let mut new_config = self.current_config.clone();
+        new_config.update(change.clone())?;
+        new_config.validate()?;
+        Ok(new_config)
+    }
 }
 
 impl online_config::ConfigManager for ConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> Result<(), Box<dyn Error>> {
-        let mut new_config = self.current_config.clone();
-        new_config.update(change)?;
-        new_config.validate()?;
+        let new_config = self.check_change(&change)?;
         let pending = PendingConfig::default();
         let mut committed = pending.lock().unwrap();
         self.recorder_notifier.notify(pending.clone())?;
@@ -220,20 +227,11 @@ impl online_config::ConfigManager for ConfigManager {
     }
 
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
-        let mut new_config = self.current_config.clone();
-        if new_config.update(change.clone()).is_err() || new_config.validate().is_err() {
+        // `dispatch` applies every change that passes these checks.
+        if self.check_change(change).is_err() {
             return ConfigChange::new();
         }
-        let mut accepted = change.clone();
-        // Setting an address while none is set registers a data sink, which the
-        // reporter can reject after `dispatch` returns. Changing or clearing an
-        // address keeps or drops the registered sink.
-        if self.current_config.receiver_address.is_empty()
-            && !new_config.receiver_address.is_empty()
-        {
-            accepted.remove("receiver_address");
-        }
-        accepted
+        change.clone()
     }
 }
 
@@ -283,7 +281,7 @@ mod tests {
         };
         assert_eq!(
             manager.dry_run(&initial.diff(&with_address)),
-            initial.diff(&settings)
+            initial.diff(&with_address)
         );
 
         // The last enqueue fails after both config notifications are queued.
@@ -329,34 +327,6 @@ mod tests {
         manager.dispatch(initial.diff(&candidate)).unwrap_err();
         assert_eq!(address.pending_tasks(), 0);
         assert_eq!(manager.current_config, initial);
-    }
-
-    #[test]
-    fn test_dry_run_accepts_changing_or_clearing_receiver() {
-        use online_config::ConfigManager as _;
-        use tikv_util::worker::dummy_scheduler;
-
-        let (recorder, _recorder_rx) = dummy_scheduler();
-        let (reporter, _reporter_rx) = dummy_scheduler();
-        let (address, _address_rx) = dummy_scheduler();
-        let current = Config {
-            receiver_address: "127.0.0.1:20160".into(),
-            ..Config::default()
-        };
-        let manager = ConfigManager::new(
-            current.clone(),
-            RecorderConfigChangeNotifier::new(recorder),
-            ReporterConfigChangeNotifier::new(reporter),
-            AddressChangeNotifier::new(address),
-        );
-        for receiver_address in ["127.0.0.1:20161", ""] {
-            let candidate = Config {
-                receiver_address: receiver_address.into(),
-                ..current.clone()
-            };
-            let change = current.diff(&candidate);
-            assert_eq!(manager.dry_run(&change), change);
-        }
     }
 
     #[test]

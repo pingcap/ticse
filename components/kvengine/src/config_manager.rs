@@ -146,6 +146,39 @@ impl KvEngineConfigManager {
         }))
     }
 
+    /// Returns the config after `change` and its IA side effects, or an error
+    /// if `dispatch` can not apply `change`.
+    fn check_change(
+        &self,
+        change: &ConfigChange,
+    ) -> CfgResult<(KvEngineConfig, Option<IaSideEffects>)> {
+        let mut new_config = self.config.value().clone();
+        new_config.update(change.clone())?;
+        new_config.validate()?;
+        let ia_side_effects = Self::collect_ia_side_effects(change, &new_config)?;
+        if let Some(update) = ia_side_effects
+            .as_ref()
+            .and_then(|effects| effects.cache_capacity)
+        {
+            match &self.ia_ctx {
+                IaCtx::Enabled(ia_mgr, _) => ia_mgr.check_cache_capacity_config(
+                    update.mem_cap,
+                    update.disk_cap,
+                    update.cache_cap_to_total_data_size_ratio,
+                    update.shrink_step,
+                )?,
+                IaCtx::Disabled(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "IA cache capacity can not be updated because IA is disabled",
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok((new_config, ia_side_effects))
+    }
+
     fn apply_ia_side_effects(&self, side_effects: IaSideEffects) -> CfgResult<()> {
         match &self.ia_ctx {
             IaCtx::Enabled(ia_mgr, _) => {
@@ -165,13 +198,8 @@ impl KvEngineConfigManager {
                 }
             }
             IaCtx::Disabled(_) => {
-                if side_effects.cache_capacity.is_some() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "IA cache capacity can not be updated because IA is disabled",
-                    )
-                    .into());
-                }
+                // `check_change` rejects cache capacity changes when IA is disabled.
+                debug_assert!(side_effects.cache_capacity.is_none());
                 if side_effects.remote_read_max_throughput.is_some()
                     || side_effects.local_write_max_throughput.is_some()
                 {
@@ -208,11 +236,7 @@ impl ConfigManager for KvEngineConfigManager {
             "change" => ?change,
         );
 
-        let mut new_config = self.config.value().clone();
-        new_config.update(change.clone())?;
-        new_config.validate()?;
-
-        let ia_side_effects = Self::collect_ia_side_effects(&change, &new_config)?;
+        let (new_config, ia_side_effects) = self.check_change(&change)?;
         let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
             || change.contains_key("compaction_old_data_size");
         let update_file_gc_ratio_opts = change.contains_key("file_gc_compaction_ratio")
@@ -260,31 +284,9 @@ impl ConfigManager for KvEngineConfigManager {
     }
 
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
-        // Run the checks of `dispatch` without its side effects.
-        let mut new_config = self.config.value().clone();
-        if new_config.update(change.clone()).is_err() || new_config.validate().is_err() {
+        // `dispatch` applies every change that passes these checks.
+        if self.check_change(change).is_err() {
             return ConfigChange::new();
-        }
-        let Ok(ia_side_effects) = Self::collect_ia_side_effects(change, &new_config) else {
-            return ConfigChange::new();
-        };
-        if let Some(update) = ia_side_effects.and_then(|effects| effects.cache_capacity) {
-            // `apply_ia_side_effects` rejects a cache capacity change when IA is
-            // disabled, and otherwise lets the IA manager check it.
-            let accepted = match &self.ia_ctx {
-                IaCtx::Enabled(ia_mgr, _) => ia_mgr
-                    .check_cache_capacity_config(
-                        update.mem_cap,
-                        update.disk_cap,
-                        update.cache_cap_to_total_data_size_ratio,
-                        update.shrink_step,
-                    )
-                    .is_ok(),
-                IaCtx::Disabled(_) => false,
-            };
-            if !accepted {
-                return ConfigChange::new();
-            }
         }
         change.clone()
     }

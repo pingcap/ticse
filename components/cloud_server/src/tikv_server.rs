@@ -924,6 +924,7 @@ impl TikvServer {
         let resource_control_cfg_manager = resource_control::ConfigManager::new(
             self.resource_controller.publisher(),
             self.config.resource_control.clone(),
+            self.resource_controller.get_read_limiter(),
         );
         cfg_controller.register(
             tikv::config::Module::ResourceControl,
