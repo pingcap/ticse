@@ -40,6 +40,8 @@ fn remote_cop_request(memory_store: bool, fairness: bool) -> kvproto::coprocesso
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
         conf.kvengine.remote_coprocessor_addr = cop_worker_url.clone();
         conf.kvengine.remote_coprocessor_min_blocks_size = 1;
+        // Keep requests on the offload path regardless of local CPU.
+        conf.kvengine.remote_coprocessor_load_aware = false;
     })
     .pd(pd_wrapper)
     .build();
