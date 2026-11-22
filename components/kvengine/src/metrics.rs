@@ -462,14 +462,17 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 20).unwrap() // 50us ~ 26s
     )
     .unwrap();
-    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT: IntCounter = register_int_counter!(
+    // `keyspace_id` is empty without IA keyspace isolation.
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT: IntCounterVec = register_int_counter_vec!(
         "kv_engine_ia_remote_read_segment_cache_hit",
         "Counter of IA remote segment cache hit",
+        &["keyspace_id"]
     )
     .unwrap();
-    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS: IntCounter = register_int_counter!(
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS: IntCounterVec = register_int_counter_vec!(
         "kv_engine_ia_remote_read_segment_cache_miss",
         "Counter of IA remote segment cache miss",
+        &["keyspace_id"]
     )
     .unwrap();
     pub static ref ENGINE_IA_IO_THROTTLE_DURATION: IaIoThrottleDurationVec =

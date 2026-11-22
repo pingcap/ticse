@@ -29,6 +29,7 @@ use std::{
 use bytes::{Buf, BufMut, Bytes};
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
+use prometheus::{IntCounterVec, core::Collector};
 use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
@@ -182,14 +183,18 @@ impl<'a> ReadAt<'a> {
 #[must_use]
 struct ReadSegmentStatsCollector {
     ident: FileSegmentIdent,
+    /// Keyspace label of the hit and miss counters; `None` without keyspace
+    /// isolation.
+    keyspace_id: Option<u32>,
     start_time: Instant,
     cache_hit: Option<bool>,
 }
 
 impl ReadSegmentStatsCollector {
-    fn new(ident: FileSegmentIdent) -> Self {
+    fn new(ident: FileSegmentIdent, keyspace_id: Option<u32>) -> Self {
         Self {
             ident,
+            keyspace_id,
             start_time: Instant::now_coarse(),
             cache_hit: None,
         }
@@ -211,11 +216,18 @@ impl Drop for ReadSegmentStatsCollector {
         };
 
         let elapsed = self.start_time.saturating_elapsed();
+        let keyspace_label = self
+            .keyspace_id
+            .map_or_else(String::new, |id| id.to_string());
         if cache_hit {
-            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.inc();
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT
+                .with_label_values(&[&keyspace_label])
+                .inc();
         } else {
             ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
-            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.inc();
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS
+                .with_label_values(&[&keyspace_label])
+                .inc();
         }
         debug!(
             "read segment finished";
@@ -812,7 +824,11 @@ impl IaManagerCore {
             )));
         }
 
-        let collect_ia_remote_read_stats = ReadSegmentStatsCollector::new(ident);
+        let collect_ia_remote_read_stats = ReadSegmentStatsCollector::new(
+            ident,
+            self.keyspace_isolation_enabled()
+                .then_some(cache_keyspace_id),
+        );
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
         if let Some(()) = self.read_segment_from_cache(ident, cache_keyspace_id, read_at)? {
             collect_ia_remote_read_stats.hit();
@@ -1345,8 +1361,15 @@ impl IaManagerCore {
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
-        let hit = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.get();
-        let miss = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.get();
+        let sum_keyspaces = |counter: &IntCounterVec| -> u64 {
+            counter.collect()[0]
+                .get_metric()
+                .iter()
+                .map(|m| m.get_counter().get_value() as u64)
+                .sum()
+        };
+        let hit = sum_keyspaces(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT);
+        let miss = sum_keyspaces(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS);
         let total = hit + miss;
         if total > 0 {
             hit as f64 / total as f64
@@ -5321,6 +5344,58 @@ pub mod tests {
                 .unwrap()
                 .keyspace_id(),
             502
+        );
+    }
+
+    #[test]
+    fn test_keyspace_isolation_counts_cache_hit_and_miss_by_keyspace_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
+        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        let fs = mgr.fs.clone();
+        mgr.runtime_handle()
+            .block_on(async move {
+                fs.create(
+                    1,
+                    Bytes::from_static(b"ab"),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+            })
+            .unwrap();
+        let inner = Arc::new(IaFileInner {
+            id: 1,
+            size: 2,
+            ftype: FileType::Sst,
+            table_meta_off: 2,
+            segment_offsets: vec![0, 2],
+            table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
+            mgr: mgr.clone(),
+        });
+        let file = IaFile::from_inner(inner, true, 601);
+
+        // The first read fetches the segment remotely and the second hits the
+        // local cache.
+        for _ in 0..2 {
+            let file = file.clone();
+            let data = mgr
+                .runtime_handle()
+                .block_on(async move { file.read_async(0, 2).await })
+                .unwrap();
+            assert_eq!(data.as_ref(), b"ab");
+        }
+        let label = ["601"];
+        assert_eq!(
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS
+                .with_label_values(&label)
+                .get(),
+            1
+        );
+        assert_eq!(
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT
+                .with_label_values(&label)
+                .get(),
+            1
         );
     }
 
