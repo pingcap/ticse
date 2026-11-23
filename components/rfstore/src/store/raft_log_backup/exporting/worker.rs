@@ -710,6 +710,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use kvengine::dfs::InMemFs;
+    use protobuf::Message;
     use test_pd_client::TestPdClient;
     use tikv_util::worker::Worker;
 
@@ -861,6 +862,76 @@ mod tests {
                 ((29, 311), c_entries),
             ])
         );
+    }
+
+    #[test]
+    fn test_flush_property_advances_txn_chunk_last_use_index() {
+        let region = region_in_keyspace(301, 501, 17);
+        let lock = txn_file_lock_ref(10, vec![839]);
+        let history = History::new(&region, 11, 7).txn_file(&lock);
+        let mut flush = flush(877);
+        flush
+            .mut_flush()
+            .set_properties(txn_file_lock_properties(vec![
+                lock,
+                txn_file_lock_ref(20, vec![853]),
+            ]));
+        let (_, entries) = history.change_set(&flush).into_entries();
+
+        assert_eq!(
+            FileDependencies::from_entries(&entries)
+                .unwrap()
+                .last_use_indexes,
+            BTreeMap::from([
+                ((FileType::Sst as u32, 877), 12),
+                ((FileType::TxnChunk as u32, 839), 12),
+                ((FileType::TxnChunk as u32, 853), 12),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_initial_flush_lock_property_is_a_dependency() {
+        let region = region_in_keyspace(301, 501, 17);
+        let mut initial_flush =
+            kvengine::new_change_set(region.id, region.get_region_epoch().version);
+        initial_flush
+            .mut_initial_flush()
+            .set_properties(txn_file_lock_properties(vec![txn_file_lock_ref(
+                20,
+                vec![853],
+            )]));
+        let (_, entries) = History::new(&region, 11, 7)
+            .change_set(&initial_flush)
+            .into_entries();
+
+        assert_eq!(
+            FileDependencies::from_entries(&entries)
+                .unwrap()
+                .last_use_indexes,
+            BTreeMap::from([((FileType::TxnChunk as u32, 853), 11)]),
+        );
+    }
+
+    fn txn_file_lock_ref(start_ts: u64, chunk_ids: Vec<u64>) -> kvenginepb::TxnFileRef {
+        kvenginepb::TxnFileRef {
+            start_ts,
+            chunk_ids,
+            lock_val_prefix: b"lock".to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn txn_file_lock_properties(refs: Vec<kvenginepb::TxnFileRef>) -> kvenginepb::Properties {
+        let refs = kvenginepb::TxnFileRefs {
+            txn_file_refs: refs.into(),
+            ..Default::default()
+        };
+        kvenginepb::Properties {
+            keys: vec![kvengine::TXN_FILE_REF.to_owned()].into(),
+            values: vec![refs.write_to_bytes().unwrap()].into(),
+            ..Default::default()
+        }
     }
 
     pub const SEGMENT_META_ID: u64 = (1_u64 << 62) + 1;

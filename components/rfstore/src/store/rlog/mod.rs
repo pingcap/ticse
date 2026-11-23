@@ -5,7 +5,7 @@ use std::{fmt::Formatter, mem};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
-use kvengine::{IdVer, ShardMeta, dfs::FileType, table::SnapVersion};
+use kvengine::{IdVer, ShardMeta, TXN_FILE_REF, dfs::FileType, table::SnapVersion};
 use kvenginepb::get_any_snap_from_changeset;
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
@@ -326,7 +326,8 @@ impl<'a> CustomRaftLog<'a> {
         let (chunk_ids, change_set) = if self.is_txn_file_ref() {
             (self.get_txn_file_ref()?.take_chunk_ids(), None)
         } else if is_engine_meta_log(self.get_raw()) {
-            (Vec::new(), Some(self.get_change_set()?))
+            let cs = self.get_change_set()?;
+            (flush_txn_chunk_ids(&cs)?, Some(cs))
         } else {
             (Vec::new(), None)
         };
@@ -928,6 +929,31 @@ pub fn is_engine_meta_log(data: &[u8]) -> bool {
 /// Returns whether the custom Raft log is a memtable switch.
 pub fn is_switch_mem_table(data: &[u8]) -> bool {
     data.first() == Some(&(CustomRaftLogType::SwitchMemTable as u8))
+}
+
+fn flush_txn_chunk_ids(cs: &kvenginepb::ChangeSet) -> crate::Result<Vec<u64>> {
+    let mut chunk_ids = Vec::new();
+    for props in [
+        cs.get_flush().get_properties(),
+        cs.get_initial_flush().get_properties(),
+    ] {
+        let Some((_, value)) = props
+            .get_keys()
+            .iter()
+            .zip(props.get_values())
+            .find(|(key, _)| key.as_str() == TXN_FILE_REF)
+        else {
+            continue;
+        };
+        let refs: kvenginepb::TxnFileRefs = protobuf::parse_from_bytes(value)?;
+        chunk_ids.extend(
+            refs.txn_file_refs
+                .into_vec()
+                .into_iter()
+                .flat_map(|txn_ref| txn_ref.chunk_ids),
+        );
+    }
+    Ok(chunk_ids)
 }
 
 macro_rules! file_refs {
