@@ -3139,7 +3139,7 @@ impl Engine {
         };
         let tbl = &candidates[candidate_idx];
         let upper_size = tbl.size();
-        let lower_size = candidate.lower_bytes;
+        let lower_size = candidate.overlap_bytes;
         debug!(
             "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
@@ -3150,8 +3150,8 @@ impl Engine {
             upper_left_idx: candidate_idx,
             upper_right_idx: candidate_idx + 1,
             upper_size,
-            lower_left_idx: candidate.lower.start,
-            lower_right_idx: candidate.lower.end,
+            lower_left_idx: candidate.overlapping_table_indices.start,
+            lower_right_idx: candidate.overlapping_table_indices.end,
             lower_size,
             ratio: Self::calc_ratio(upper_size, lower_size),
             expand_neighbors: candidate.expand_neighbors,
@@ -4628,8 +4628,8 @@ pub(crate) fn file_gc_overlap_ratio(
 /// Byte overlap for the intersecting SSTs. Shared by the overlap gate, the
 /// picker re-check, and the obsolete-file diagnostic so all read the identical
 /// value.
-pub(crate) fn file_gc_overlap_byte_ratio(candidate_size: u64, lower_bytes: u64) -> f64 {
-    lower_bytes as f64 / candidate_size.max(1) as f64
+pub(crate) fn file_gc_overlap_byte_ratio(candidate_size: u64, overlap_bytes: u64) -> f64 {
+    overlap_bytes as f64 / candidate_size.max(1) as f64
 }
 
 /// File-level reclaimable ratio of an L1+ SSTable: the share of physical

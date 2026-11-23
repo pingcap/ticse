@@ -131,8 +131,8 @@ pub enum ApproxSplitKey {
 /// The input-density exception is valid only for the exact files evaluated.
 pub(crate) struct FileGcCandidate {
     pub reclaim_ratio: f64,
-    pub lower: std::ops::Range<usize>,
-    pub lower_bytes: u64,
+    pub overlapping_table_indices: std::ops::Range<usize>,
+    pub overlap_bytes: u64,
     pub expand_neighbors: bool,
 }
 
@@ -2768,8 +2768,8 @@ impl Shard {
     /// wakeup hint so all three apply the identical overlap gate; a
     /// mismatch would wake a tick the candidate scan rejects, or hide a
     /// real candidate.
-    fn file_gc_overlap_within_limit(candidate_size: u64, lower_bytes: u64, limit: f64) -> bool {
-        file_gc_overlap_byte_ratio(candidate_size, lower_bytes) <= limit
+    fn file_gc_overlap_within_limit(candidate_size: u64, overlap_bytes: u64, limit: f64) -> bool {
+        file_gc_overlap_byte_ratio(candidate_size, overlap_bytes) <= limit
     }
 
     /// Return the tombstone count, write-entry count and ratio when both
@@ -2849,27 +2849,31 @@ impl Shard {
     }
 
     /// Pick the first mature SST with the highest eligible reclaim ratio.
+    /// Return its index in `candidate_tables` and the range of SSTs that
+    /// overlap it in `next_level_tables`.
     pub(crate) fn pick_file_gc_candidate(
         &self,
-        tables: &[SsTable],
-        level: usize,
-        lower: &[SsTable],
-        safe_point: u64,
+        candidate_tables: &[SsTable],
+        candidate_level: usize,
+        next_level_tables: &[SsTable],
+        gc_safe_point: u64,
     ) -> Option<(usize, FileGcCandidate)> {
         let mut best: Option<(usize, FileGcCandidate)> = None;
-        for (i, tbl) in tables.iter().enumerate() {
+        for (candidate_idx, tbl) in candidate_tables.iter().enumerate() {
             // Maturity is the only gate beyond the shared static gate.
-            if tbl.max_ts > safe_point {
+            if tbl.max_ts > gc_safe_point {
                 continue;
             }
-            let Some(candidate) = self.evaluate_file_gc_l1plus_ratio(tbl, level, lower) else {
+            let Some(candidate) =
+                self.evaluate_file_gc_l1plus_ratio(tbl, candidate_level, next_level_tables)
+            else {
                 continue;
             };
             if best
                 .as_ref()
                 .is_none_or(|(_, current)| candidate.reclaim_ratio > current.reclaim_ratio)
             {
-                best = Some((i, candidate));
+                best = Some((candidate_idx, candidate));
             }
         }
         best
@@ -2885,29 +2889,29 @@ impl Shard {
         &self,
         tbl: &SsTable,
         level: usize,
-        lower_tables: &[SsTable],
+        next_level_tables: &[SsTable],
     ) -> Option<FileGcCandidate> {
         let ratio = file_gc_ratio(tbl)?;
         if ratio < self.opt.file_gc_compaction_ratio() {
             return None;
         }
-        let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
-        let overlap = &lower_tables[left..right];
-        let lower_bytes = Engine::sum_tbl_size(overlap);
+        let (left, right) = tbl.data_bound().get_overlap_data_sets(next_level_tables);
+        let overlapping_tables = &next_level_tables[left..right];
+        let overlap_bytes = Engine::sum_tbl_size(overlapping_tables);
         let limit = self.opt.file_gc_compaction_max_overlap_ratio();
         let mut candidate = FileGcCandidate {
             reclaim_ratio: ratio,
-            lower: left..right,
-            lower_bytes,
+            overlapping_table_indices: left..right,
+            overlap_bytes,
             expand_neighbors: true,
         };
-        if Self::file_gc_overlap_within_limit(tbl.size(), lower_bytes, limit) {
+        if Self::file_gc_overlap_within_limit(tbl.size(), overlap_bytes, limit) {
             return Some(candidate);
         }
         // A small L1 may use the budget of one target-sized SST when its
         // deletions are dense across the entire merge input.
         let target_size = self.opt.table_builder_options.max_table_size;
-        if level != 1 || lower_bytes as f64 > target_size as f64 * limit {
+        if level != 1 || overlap_bytes as f64 > target_size as f64 * limit {
             return None;
         }
         let tombs = self.l1_tombstone_lower_bound(tbl);
@@ -2915,11 +2919,11 @@ impl Shard {
             return None;
         }
         let mut records = u64::from(tbl.entries) + u64::from(tbl.old_entries);
-        for lower in overlap {
-            if lower.entries == 0 {
+        for lower_table in overlapping_tables {
+            if lower_table.entries == 0 {
                 return None; // Missing statistics would undercount the input.
             }
-            records += u64::from(lower.entries) + u64::from(lower.old_entries);
+            records += u64::from(lower_table.entries) + u64::from(lower_table.old_entries);
         }
         candidate.expand_neighbors = false;
         (f64::from(tombs) / records as f64 >= self.opt.file_gc_l1_input_tombstone_ratio())
@@ -2945,9 +2949,9 @@ impl Shard {
         }
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
         let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
-        let lower_bytes = Engine::sum_tbl_size(&l1_tables[left..right]);
+        let overlap_bytes = Engine::sum_tbl_size(&l1_tables[left..right]);
         let limit = self.opt.file_gc_compaction_max_overlap_ratio();
-        Self::file_gc_overlap_within_limit(l0.size(), lower_bytes, limit).then_some(ratio)
+        Self::file_gc_overlap_within_limit(l0.size(), overlap_bytes, limit).then_some(ratio)
     }
 
     /// Find a file-level GC candidate SST in WRITE_CF levels
@@ -2979,11 +2983,14 @@ impl Shard {
             if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
                 continue;
             }
-            let lh = scf.get_level(target_level);
-            let lower = scf.next_level_tables(target_level);
-            if let Some((_, candidate)) =
-                self.pick_file_gc_candidate(&lh.tables, target_level, lower, gc_safe_point)
-            {
+            let candidate_tables = &scf.get_level(target_level).tables;
+            let next_level_tables = scf.next_level_tables(target_level);
+            if let Some((_, candidate)) = self.pick_file_gc_candidate(
+                candidate_tables,
+                target_level,
+                next_level_tables,
+                gc_safe_point,
+            ) {
                 return Some((target_level, candidate.reclaim_ratio));
             }
         }
@@ -3200,10 +3207,10 @@ impl Shard {
                 if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
                     continue;
                 }
-                let lower = scf.next_level_tables(target_level);
+                let next_level_tables = scf.next_level_tables(target_level);
                 for tbl in scf.get_level(target_level).tables.iter() {
                     if self
-                        .evaluate_file_gc_l1plus_ratio(tbl, target_level, lower)
+                        .evaluate_file_gc_l1plus_ratio(tbl, target_level, next_level_tables)
                         .is_some()
                     {
                         min_max_ts = min_max_ts.min(tbl.max_ts);
