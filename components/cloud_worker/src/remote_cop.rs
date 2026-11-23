@@ -163,6 +163,18 @@ impl Tikv for CopService {
         let request_type = remote_cop_request_type(&req);
         REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(req.get_ranges().len() as f64);
         let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
+        let Some(work) = self.ctx.lifecycle.try_admit() else {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.draining.inc();
+            record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+            ctx.spawn(
+                sink.fail(RpcStatus::with_message(
+                    RpcStatusCode::UNAVAILABLE,
+                    "worker is draining".to_string(),
+                ))
+                .unwrap_or_else(|e| warn!("failed to send rpc status"; "err" => ?e)),
+            );
+            return;
+        };
         if self.ctx.config.black_list.rejects_request(&req) {
             warn!("request rejected by blacklist"; "tag" => &tag);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
@@ -340,7 +352,13 @@ impl Tikv for CopService {
         })
         .in_resource_metering_tag(resource_tag)
         .map(|_| ());
-        ctx.spawn(task);
+        // TODO: Offload synchronous store lookup and execution from gRPC
+        // completion queues so blocking work cannot stall rejection during drain.
+        ctx.spawn(async move {
+            // Include the final metering poll's cleanup in execution drain.
+            let _work = work;
+            task.await;
+        });
     }
 }
 

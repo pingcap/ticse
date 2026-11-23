@@ -4358,8 +4358,7 @@ dependencies = [
 [[package]]
 name = "grpcio"
 version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f2506de56197d01821c2d1d21082d2dcfd6c82d7a1d6e04d33f37aab6130632"
+source = "git+https://github.com/tikv/grpc-rs?branch=cse#8207398fc1e71200ee07a3a73bca57b2a8a1b15d"
 dependencies = [
  "futures-executor",
  "futures-util",
@@ -4395,8 +4394,7 @@ dependencies = [
 [[package]]
 name = "grpcio-sys"
 version = "0.10.3+1.44.0-patched"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f23adc509a3c4dea990e0ab8d2add4a65389ee69c288b7851d75dd1df7a6d6c6"
+source = "git+https://github.com/tikv/grpc-rs?branch=cse#8207398fc1e71200ee07a3a73bca57b2a8a1b15d"
 dependencies = [
  "bindgen",
  "cc",
@@ -4429,9 +4427,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.15"
+version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cb093c84e8bd9b188d4c4a8cb6579fc016968d14c99882163cd3ff402a4f155"
+checksum = "a9f37a958b41b3b19ee2707c06439c0e9e547e847223eb791ecb0cb821c65e27"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4784,7 +4782,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
- "h2 0.4.15",
+ "h2 0.4.16",
  "http 1.4.0",
  "http-body 1.0.1",
  "httparse",
@@ -11153,11 +11151,11 @@ dependencies = [
  "api_version",
  "arc-swap 1.7.1",
  "async-channel",
- "async-stream 0.2.0",
  "async-trait",
  "backtrace",
  "bigdecimal 0.2.2",
  "bincode",
+ "bitflags 1.3.2",
  "byteorder",
  "bytes",
  "case_macros",
@@ -11264,6 +11262,7 @@ dependencies = [
  "slog-global",
  "smallvec",
  "sst_importer",
+ "static_assertions",
  "strum 0.20.0",
  "sync_wrapper 0.1.1",
  "tempfile",
@@ -11453,6 +11452,7 @@ name = "tikv_util"
 version = "0.1.0"
 dependencies = [
  "arc-swap 1.7.1",
+ "async-channel",
  "async-speed-limit",
  "backtrace",
  "byteorder",
@@ -11463,6 +11463,7 @@ dependencies = [
  "cpu-time",
  "crc32fast",
  "crossbeam",
+ "dashmap 5.5.3",
  "derive_more",
  "error_code",
  "fail 0.5.0",
@@ -11502,6 +11503,7 @@ dependencies = [
  "slog-global",
  "slog-json",
  "slog-term",
+ "static_assertions",
  "sysinfo",
  "tempfile",
  "thiserror 1.0.69",
@@ -11880,7 +11882,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "flate2",
- "h2 0.4.15",
+ "h2 0.4.16",
  "http 1.4.0",
  "http-body 1.0.1",
  "http-body-util",
