@@ -56,7 +56,7 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
             max_version,
             accessor.n_pk as usize,
             |i| Ok(accessor.version_at(i)),
-            |i| Ok(accessor.encoded_pk_at(i)),
+            |i| Ok(accessor.encoded_pk_ref_at(i)),
         )
     }
 
@@ -66,8 +66,16 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
         let iblock = self.get_iblock()?;
         let (block_idx, local_doc_id) = Self::find_hblock_offset_docid(&iblock, doc_id)?;
         let accessor = self.cached_hblock_at(block_idx).await?;
-        self.visible_at_in_block(&accessor, block_idx, doc_id, local_doc_id, read_ts)
+        Ok(self
+            .visible_at_in_block(&accessor, block_idx, doc_id, local_doc_id, read_ts)?
+            .map(|(_, version)| (accessor.encoded_pk_at(local_doc_id), version, 0)))
     }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::table::fts) struct HandlePosition {
+    pub block_slot: usize,
+    pub local_doc_id: usize,
 }
 
 impl<Pk: PkType> DedicatedFile<Pk> {
@@ -76,11 +84,23 @@ impl<Pk: PkType> DedicatedFile<Pk> {
     /// Each handle block covers a contiguous doc ID range. Consecutive hits
     /// in the same range share one accessor lookup. Increasing doc IDs allow
     /// one lookup per block. Revisiting a block requires another lookup.
+    ///
+    /// If `visit` saves the supplied `HandlePosition` for later use, it must
+    /// return `true`. The accessor is appended to `blocks` if any callback
+    /// for that block returns `true`.
+    /// Resolve retained positions only after this method returns `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// On `Err`, discard both `blocks` and the hits collected by `visit`.
+    /// A later hit in the same block can fail after `visit` retains a
+    /// position and before the accessor is appended to `blocks`.
     pub(in crate::table::fts) async fn for_each_visible_hit(
         &self,
         hits: impl Iterator<Item = (DocId, f32)>,
         read_ts: u64,
-        mut visit: impl FnMut(DocId, f32, Bytes, u64),
+        blocks: &mut Vec<Arc<HBlockAccessor<Pk>>>,
+        mut visit: impl FnMut(DocId, f32, &[u8], u64, HandlePosition) -> bool,
     ) -> Result<()> {
         let mut hits = hits.peekable();
         if hits.peek().is_none() {
@@ -96,16 +116,31 @@ impl<Pk: PkType> DedicatedFile<Pk> {
             let remaining = std::iter::from_fn(|| {
                 hits.next_if(|(doc_id, _)| range.contains(&(*doc_id as usize)))
             });
+            let block_slot = blocks.len();
+            let mut keep_block = false;
             for (doc_id, score) in std::iter::once((doc_id, score)).chain(remaining) {
-                if let Some((pk, version, _)) = self.visible_at_in_block(
+                let local_doc_id = doc_id as usize - range.start;
+                if let Some((pk, version)) = self.visible_at_in_block(
                     &accessor,
                     block_idx,
                     doc_id as usize,
-                    doc_id as usize - range.start,
+                    local_doc_id,
                     read_ts,
                 )? {
-                    visit(doc_id, score, pk, version);
+                    keep_block |= visit(
+                        doc_id,
+                        score,
+                        pk,
+                        version,
+                        HandlePosition {
+                            block_slot,
+                            local_doc_id,
+                        },
+                    );
                 }
+            }
+            if keep_block {
+                blocks.push(accessor);
             }
         }
 
@@ -113,14 +148,14 @@ impl<Pk: PkType> DedicatedFile<Pk> {
     }
 
     #[inline]
-    fn visible_at_in_block(
+    fn visible_at_in_block<'a>(
         &self,
-        accessor: &HBlockAccessor<Pk>,
+        accessor: &'a HBlockAccessor<Pk>,
         block_idx: usize,
         doc_id: usize,
         local_doc_id: usize,
         read_ts: u64,
-    ) -> Result<Option<(Bytes, u64, u8)>> {
+    ) -> Result<Option<(&'a [u8], u64)>> {
         if local_doc_id >= accessor.n_pk as usize {
             bail!(
                 "dedicated_file.async_at OOB: file_id={}, doc_id={}, block_idx={}, local_doc_id={}, block_n_pk={}",
@@ -132,7 +167,6 @@ impl<Pk: PkType> DedicatedFile<Pk> {
             );
         }
 
-        let pk = accessor.encoded_pk_at(local_doc_id);
         let version = accessor.version_at(local_doc_id);
         let is_deleted = accessor.is_deleted_at(local_doc_id);
 
@@ -140,6 +174,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
             return Ok(None);
         }
 
+        let pk = accessor.encoded_pk_ref_at(local_doc_id);
         // Handle block invariant (see DedicatedFileBuilder):
         // - PKs are added in ascending order.
         // - Versions of the same PK are added in descending order.
@@ -150,13 +185,12 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         // at `local_doc_id - 1` within the same handle block.
         if local_doc_id > 0 {
             let p_i = local_doc_id - 1;
-            let p_pk = accessor.encoded_pk_at(p_i);
-            if pk == p_pk && accessor.version_at(p_i) <= read_ts {
+            if accessor.version_at(p_i) <= read_ts && pk == accessor.encoded_pk_ref_at(p_i) {
                 return Ok(None);
             }
         }
 
-        Ok(Some((pk, version, is_deleted)))
+        Ok(Some((pk, version)))
     }
 }
 
@@ -253,7 +287,8 @@ mod tests {
         builder.add_pk(b"ccc", 90, false)?;
         builder.finish(&dummy_tantivy_dir())?;
 
-        let mut hits = Vec::new();
+        let mut positions = Vec::new();
+        let mut blocks = Vec::new();
         {
             let file = DedicatedFile::from_buffer(&buffer)?;
             let file = file.as_common().unwrap();
@@ -263,26 +298,50 @@ mod tests {
             );
             let candidates = [(0, 0.5), (1, 1.0), (3, 2.0)];
             let mut latest_doc_ids = Vec::new();
-            file.for_each_visible_hit(candidates.iter().copied(), 100, |doc_id, _, _, _| {
-                latest_doc_ids.push(doc_id);
-            })
+            file.for_each_visible_hit(
+                candidates.iter().copied(),
+                100,
+                &mut blocks,
+                |doc_id, _, _, _, _| {
+                    latest_doc_ids.push(doc_id);
+                    false
+                },
+            )
             .await?;
             assert_eq!(latest_doc_ids, vec![3]);
+            assert!(blocks.is_empty());
             file.for_each_visible_hit(
                 candidates.iter().copied(),
                 90,
-                |doc_id, score, pk, version| {
-                    hits.push((doc_id, score, pk, version));
+                &mut blocks,
+                |doc_id, score, pk, version, pos| {
+                    assert_eq!(pk, if doc_id == 1 { &b"a"[..] } else { &b"ccc"[..] });
+                    positions.push((doc_id, score, pos, version));
+                    true
                 },
             )
             .await?;
             let error = file
-                .for_each_visible_hit(std::iter::once((4, 0.5)), 100, |_, _, _, _| unreachable!())
+                .for_each_visible_hit(
+                    std::iter::once((4, 0.5)),
+                    100,
+                    &mut blocks,
+                    |_, _, _, _, _| unreachable!(),
+                )
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("Doc id 4 out of range"));
         }
 
+        assert_eq!(blocks.len(), 2);
+        let hits: Vec<_> = positions
+            .into_iter()
+            .map(|(doc_id, score, pos, version)| {
+                let pk = blocks[pos.block_slot].encoded_pk_at(pos.local_doc_id);
+                (doc_id, score, pk, version)
+            })
+            .collect();
+        drop(blocks);
         assert_eq!(
             hits,
             vec![

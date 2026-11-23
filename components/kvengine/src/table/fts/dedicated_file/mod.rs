@@ -1153,16 +1153,26 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
     /// Returns the encoded primary key bytes at the given index.
     #[inline]
     pub fn encoded_pk_at(&self, local_i: usize) -> Bytes {
+        self.pk_data.slice(self.encoded_pk_range(local_i))
+    }
+
+    #[inline]
+    pub fn encoded_pk_ref_at(&self, local_i: usize) -> &[u8] {
+        &self.pk_data[self.encoded_pk_range(local_i)]
+    }
+
+    #[inline]
+    fn encoded_pk_range(&self, local_i: usize) -> std::ops::Range<usize> {
         // This `if` will be eliminated during compilation because TypeId::of()
         // is const.
         if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
             let start_offset = local_i * 8; // Each encoded i64 is exactly 8 bytes
             let end_offset = start_offset + 8;
-            self.pk_data.slice(start_offset..end_offset)
+            start_offset..end_offset
         } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
             let start_offset = self.unsafe_pk_common_offsets[local_i] as usize;
             let end_offset = self.unsafe_pk_common_offsets[local_i + 1] as usize;
-            self.pk_data.slice(start_offset..end_offset)
+            start_offset..end_offset
         } else {
             panic!("Unsupported Pk type");
         }
