@@ -2464,10 +2464,6 @@ impl<'a> PeerMsgHandler<'a> {
                         .get(candidates.len() / 2)
                         .cloned()
                         .unwrap_or_default();
-                } else if let Some(key) =
-                    shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0)
-                {
-                    split_key = Key::from_raw(key.chunk()).into_encoded();
                 }
                 if split_key.is_empty() && policy == CheckPolicy::Scan {
                     split_key = self.scan_half_split_key(&shard).unwrap_or_default();

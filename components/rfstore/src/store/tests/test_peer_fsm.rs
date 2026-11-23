@@ -3229,8 +3229,8 @@ fn install_half_split_test_ssts(
 fn test_half_split_region_sst_boundary(
     #[case] start: &[u8],
     #[case] end: &[u8],
-    #[case] expect_split: bool,
-    #[values(CheckPolicy::Scan, CheckPolicy::Usekey)] policy: CheckPolicy,
+    #[case] suggested_key_in_range: bool,
+    #[values(CheckPolicy::Scan, CheckPolicy::Approximate, CheckPolicy::Usekey)] policy: CheckPolicy,
 ) {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
@@ -3256,7 +3256,10 @@ fn test_half_split_region_sst_boundary(
         .unwrap();
     let expected_key = [prefix.as_slice(), b"m"].concat();
     assert_eq!(
-        shard.get_suggest_split_key(0).unwrap().as_ref(),
+        shard
+            .get_suggest_split_key(raft_ctx.cfg.region_bucket_size.0)
+            .unwrap()
+            .as_ref(),
         expected_key.as_slice()
     );
     assert!(shard.get_evenly_split_keys(3, 0).is_none());
@@ -3279,7 +3282,7 @@ fn test_half_split_region_sst_boundary(
         (CheckPolicy::Scan, b"a", b"m") => Some(b"c"),
         _ => None,
     };
-    if expect_split || scan_fallback_key.is_some() {
+    if policy == CheckPolicy::Scan && (suggested_key_in_range || scan_fallback_key.is_some()) {
         let expected_key = scan_fallback_key
             .map(|key| [prefix.as_slice(), key].concat())
             .unwrap_or(expected_key);
