@@ -279,19 +279,31 @@ services:
       retries: 60
 
   grafana:
-    image: docker.io/grafana/grafana:13.1.0
+    image: docker.io/grafana/grafana:9.2.20
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
+        # Pin the TiDB and PD dashboard snapshot to a commit for reproducible startup.
+        # pingcap/monitoring merged this commit into master on 2026-11-17.
+        # https://github.com/pingcap/monitoring/pull/1280
+        dashboard_url=https://raw.githubusercontent.com/pingcap/monitoring/0cc7e54e91a7c0493ada30c595f1bf9e67ce59a1/monitor-snapshot/master/operator/dashboards
+        download_dir="$$(mktemp -d)"
+        trap 'rm -rf "$$download_dir"' EXIT
+        for dashboard_name in tidb.json pd.json; do
+          wget -T 30 -O "$$download_dir/$$dashboard_name" "$$dashboard_url/$$dashboard_name"
+        done
+
         mkdir -p /tmp/grafana-dashboards
         find /tmp/grafana-dashboards -maxdepth 1 -type f -name '*.json' -delete
-        for dashboard_source in /var/lib/grafana/dashboard-sources/*.json /var/lib/grafana/dashboard-sources/component/*.json; do
+        for dashboard_source in /var/lib/grafana/dashboard-sources/tikv_details.json "$$download_dir"/*.json; do
           dashboard_name="$$(basename "$${dashboard_source}")"
           sed \
             -e 's/$${DS_TEST-CLUSTER}/tidb-cluster/g' \
             -e 's/Test-Cluster-/Local-Compose-/g' \
             "$${dashboard_source}" > "/tmp/grafana-dashboards/$${dashboard_name}"
         done
+        rm -rf "$$download_dir"
+        trap - EXIT
         exec /run.sh
     environment:
       <<: *no-proxy-env
@@ -302,7 +314,6 @@ services:
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
-      GF_PLUGINS_PREINSTALL_DISABLED: "true"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /tmp/grafana-dashboards/tikv_details.json
     depends_on:
       prometheus:
@@ -314,7 +325,6 @@ services:
       - ./configs/grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
       - ./configs/grafana/provisioning/dashboards/tidb.yml:/etc/grafana/provisioning/dashboards/tidb.yml:ro
       - ../../metrics/grafana/tikv_details.json:/var/lib/grafana/dashboard-sources/tikv_details.json:ro
-      - ./dashboards:/var/lib/grafana/dashboard-sources/component:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/health >/dev/null"]
       interval: 5s

@@ -105,8 +105,6 @@ folder contains:
 - TiKV Details
 - PD
 - TiDB
-- TiDB Runtime
-- TiDB Resource Control
 
 No manual datasource or dashboard import is required. Prometheus scrapes PD,
 all TiKV stores, both TiKV workers, and both TiDB frontends. It attaches the
@@ -115,11 +113,12 @@ The TiKV scrape job disables HTTP compression because compressing the large
 metrics response is disproportionately expensive in local debug builds.
 
 TiKV Details is loaded from this checkout's
-`metrics/grafana/tikv_details.json`. The PD and TiDB dashboards are vendored
-from PingCAP monitoring commit
-[`1906ee1cb5494fadab9314392a37b50b6371f1f8`](https://github.com/pingcap/monitoring/tree/1906ee1cb5494fadab9314392a37b50b6371f1f8/monitor-snapshot/master/operator/dashboards).
-Grafana rewrites only the datasource placeholder and `Test-Cluster` title prefix
-when it starts; the source dashboard JSON remains unchanged.
+`metrics/grafana/tikv_details.json`. Grafana 9.2.20 downloads `pd.json` and
+`tidb.json` from GitHub at startup using PingCAP monitoring commit
+[`0cc7e54e91a7c0493ada30c595f1bf9e67ce59a1`](https://github.com/pingcap/monitoring/tree/0cc7e54e91a7c0493ada30c595f1bf9e67ce59a1/monitor-snapshot/master/operator/dashboards).
+Grafana needs access to `raw.githubusercontent.com` at startup. It rewrites
+the datasource placeholder and `Test-Cluster` title prefix in the provisioned
+copies.
 
 ## Validation
 
