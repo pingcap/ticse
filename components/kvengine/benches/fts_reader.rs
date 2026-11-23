@@ -204,10 +204,7 @@ fn main() {
     let clients: usize = args.next().unwrap_or("1").parse().unwrap();
     assert!(clients > 0 && args.next().is_none());
     let rows = env_usize("FTS_BENCH_ROWS", 32_000);
-    assert!(
-        u32::try_from(rows).is_ok(),
-        "too many rows for the FTS document ID"
-    );
+    u32::try_from(rows).expect("too many rows for the FTS document ID");
     let millis = env_usize("FTS_BENCH_MILLIS", 1000);
     let handle_block_bytes = env_usize(
         "FTS_BENCH_HANDLE_BLOCK_BYTES",
