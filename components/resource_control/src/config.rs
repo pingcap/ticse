@@ -450,11 +450,26 @@ impl ConfigManager {
     }
 
     /// Returns the config after `change`, or an error if `dispatch` can not
-    /// apply `change`.
+    /// apply `change`. The CPU throttle manager and the PD service-limit
+    /// fetcher are created only at startup, so a change that needs one that
+    /// startup did not create requires a restart.
     fn check_change(&self, change: &ConfigChange) -> online_config::Result<Config> {
         let mut new_config = self.current_config.clone();
         new_config.update(change.clone())?;
         new_config.validate()?;
+        let turns_on_cpu_throttle = new_config.get_cpu_throttle_enabled()
+            && !self.current_config.get_cpu_throttle_enabled();
+        if turns_on_cpu_throttle
+            && !self
+                .read_limiter
+                .as_ref()
+                .is_some_and(ReadLimiter::is_cpu_throttle_enabled)
+        {
+            return Err(
+                "resource-control.enabled can not start CPU throttling online, restart required"
+                    .into(),
+            );
+        }
         let turns_on_pd_service_limit = new_config.cpu_throttle.enable_pd_service_limit
             && !self.current_config.cpu_throttle.enable_pd_service_limit;
         if turns_on_pd_service_limit
@@ -526,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn test_turning_on_pd_service_limit_without_fetcher_requires_restart() {
+    fn test_turning_on_what_startup_did_not_create_requires_restart() {
         use online_config::ConfigManager as _;
 
         use crate::{CpuThrottleManager, publisher::EventPublisher};
@@ -535,18 +550,25 @@ mod tests {
         config.enabled = true;
         config.cpu_throttle.enabled = true;
         config.cpu_throttle.enable_pd_service_limit = false;
-        let mut candidate = config.clone();
-        candidate.cpu_throttle.enable_pd_service_limit = true;
-        let change = config.diff(&candidate);
+        let mut resource_control_off = config.clone();
+        resource_control_off.enabled = false;
+        let mut pd_service_limit_on = config.clone();
+        pd_service_limit_on.cpu_throttle.enable_pd_service_limit = true;
         let (sender, _receiver) = tikv_util::mpsc::unbounded();
         let publisher = Arc::new(EventPublisher::new(sender));
 
-        // No fetcher is started in either case. Only a running CPU throttle
-        // manager would apply PD service limits.
-        for throttling in [true, false] {
-            let read_limiter = ReadLimiter::new(config.clone());
-            if throttling {
-                let throttle_config = config.to_cpu_throttle_config();
+        // No PD service-limit fetcher is created in any case.
+        for (current, candidate, has_throttle_manager, accepted) in [
+            // CPU throttling starts only with a manager created at startup.
+            (&resource_control_off, &config, false, false),
+            (&resource_control_off, &config, true, true),
+            // PD service limits need the fetcher only while CPU throttling runs.
+            (&config, &pd_service_limit_on, true, false),
+            (&config, &pd_service_limit_on, false, true),
+        ] {
+            let read_limiter = ReadLimiter::new(current.clone());
+            if has_throttle_manager {
+                let throttle_config = current.to_cpu_throttle_config();
                 read_limiter.set_cpu_throttle_manager(Arc::new(CpuThrottleManager::new(
                     throttle_config.clone(),
                     200_000,
@@ -554,9 +576,10 @@ mod tests {
                 )));
             }
             let mut manager =
-                ConfigManager::new(publisher.clone(), config.clone(), Some(read_limiter));
-            assert_eq!(manager.dry_run(&change).is_empty(), throttling);
-            assert_eq!(manager.dispatch(change.clone()).is_err(), throttling);
+                ConfigManager::new(publisher.clone(), current.clone(), Some(read_limiter));
+            let change = current.diff(candidate);
+            assert_eq!(manager.dry_run(&change) == change, accepted);
+            assert_eq!(manager.dispatch(change).is_ok(), accepted);
         }
     }
 }

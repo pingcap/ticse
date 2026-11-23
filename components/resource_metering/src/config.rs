@@ -227,11 +227,16 @@ impl online_config::ConfigManager for ConfigManager {
     }
 
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
-        // `dispatch` applies every change that passes these checks.
-        if self.check_change(change).is_err() {
+        let Ok(new_config) = self.check_change(change) else {
             return ConfigChange::new();
+        };
+        let mut accepted = change.clone();
+        // A non-empty address works only if its data sink registered, which can
+        // fail without notice after `dispatch` returns. Clearing always applies.
+        if !new_config.receiver_address.is_empty() {
+            accepted.remove("receiver_address");
         }
-        change.clone()
+        accepted
     }
 }
 
@@ -281,7 +286,7 @@ mod tests {
         };
         assert_eq!(
             manager.dry_run(&initial.diff(&with_address)),
-            initial.diff(&with_address)
+            initial.diff(&settings)
         );
 
         // The last enqueue fails after both config notifications are queued.
