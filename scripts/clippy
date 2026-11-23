@@ -57,7 +57,6 @@ CLIPPY_LINTS=(
     -A unexpected_cfgs \
 )
 
-cargo clippy --workspace \
-    --config 'future-incompat-report.frequency="never"' \
+CARGO_FUTURE_INCOMPAT_REPORT_FREQUENCY=never cargo clippy --workspace \
     --exclude fuzz-targets --exclude fuzzer-honggfuzz --exclude fuzzer-afl --exclude fuzzer-libfuzzer \
     --no-default-features --features "${TIKV_ENABLE_FEATURES}" "$@" -- "${CLIPPY_LINTS[@]}"
