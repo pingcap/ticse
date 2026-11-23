@@ -4,7 +4,7 @@
 use std::fmt;
 
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use engine_traits::{CF_DEFAULT, CF_WRITE};
 use kvproto::kvrpcpb::LockInfo;
 use txn_types::{Key, Lock, PessimisticLock, SharedLocks, TimeStamp, Value};
 
@@ -165,7 +165,7 @@ impl MvccTxn {
     }
 
     pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock) {
-        let write = Modify::Put(CF_LOCK, key, lock.to_bytes());
+        let write = Modify::PutLock(key, lock.to_bytes());
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -222,7 +222,7 @@ impl MvccTxn {
     }
 
     fn put_serialized_lock(&mut self, key: Key, value: Vec<u8>) {
-        let write = Modify::Put(CF_LOCK, key, value);
+        let write = Modify::PutLock(key, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -258,20 +258,20 @@ impl MvccTxn {
         commit_ts: TimeStamp,
     ) -> Option<ReleasedLock> {
         let released = ReleasedLock::new(self.start_ts, commit_ts, key.clone(), pessimistic);
-        let write = Modify::Delete(CF_LOCK, key);
+        let write = Modify::DeleteLock(key);
         self.write_size += write.size();
         self.modifies.push(write);
         Some(released)
     }
 
     pub(crate) fn put_value(&mut self, key: Key, ts: TimeStamp, value: Value) {
-        let write = Modify::Put(CF_DEFAULT, key.append_ts(ts), value);
+        let write = Modify::PutVersion(CF_DEFAULT, key, ts, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
 
     pub(crate) fn delete_value(&mut self, key: Key, ts: TimeStamp) {
-        let write = Modify::Delete(CF_DEFAULT, key.append_ts(ts));
+        let write = Modify::DeleteVersion(CF_DEFAULT, key, ts);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -279,7 +279,7 @@ impl MvccTxn {
     /// Note: This method is also used by resolving locks during restoring
     /// keyspace.
     pub fn put_write(&mut self, key: Key, ts: TimeStamp, value: Value) {
-        let write = Modify::Put(CF_WRITE, key.append_ts(ts), value);
+        let write = Modify::PutVersion(CF_WRITE, key, ts, value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -355,10 +355,10 @@ impl MvccTxn {
     pub fn get_pending_lock_bytes(&self, key: &Key) -> Option<Option<&[u8]>> {
         for modify in self.modifies.iter().rev() {
             match modify {
-                Modify::Put(cf, k, v) if *cf == CF_LOCK && k == key => {
+                Modify::PutLock(k, v) if k == key => {
                     return Some(Some(v.as_slice()));
                 }
-                Modify::Delete(cf, k) if *cf == CF_LOCK && k == key => {
+                Modify::DeleteLock(k) if k == key => {
                     return Some(None);
                 }
                 _ => {}

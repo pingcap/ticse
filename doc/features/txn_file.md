@@ -14,7 +14,15 @@ After all **txn chunks** are built, clients commit the transaction by 2PC. The *
 
 ### `tikv-worker`
 
-**tikv-worker** receive transaction data, and build **txn chunks**. See [`cloud_worker::txn_chunk::create_txn_chunk`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/cloud_worker/src/txn_chunk.rs#L117).
+**tikv-worker** receives transaction data and builds **txn chunks**. See
+[`cloud_worker::txn_chunk::create_txn_chunk`](../../components/cloud_worker/src/txn_chunk.rs).
+
+#### Buffered chunk construction
+
+The worker receives the whole request under memory admission, validates its
+checksum, and then builds the txn chunk. After validating all entries, it
+finalizes the chunk, uploads it to DFS, and returns the chunk id. Request storage
+drops before finalization; the output retains its memory charge through upload.
 
 ### Cloud Storage Engine
 
@@ -101,3 +109,117 @@ Note that for alive transactions, table iterator only return keys of locks. Othe
 ### TxnFile
 
 [`TxnFile`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/kvengine/src/table/txn_file.rs#L130) is the memory object of a **txn file**, which contains meta data and all data of the transaction.
+
+## Appendix: Buffered builder memory calibration
+
+These historical results were collected with a temporary calibration test whose
+source is no longer retained in this repository. The test measured the buffered
+receive/build/finalize flow using the production receiver, decoder, admission
+helpers and builder, with the checked insertion loop mirrored from
+`create_txn_chunk`. It received incrementally without preallocating the known
+fixture size and ran without concurrent tests.
+
+Each workload and encryption mode was measured three times. Inputs included
+100k × 256-B entries, 64 × 512-KiB entries, exact-128-MiB inputs, 512-KiB values
+around vector-growth boundaries, index-heavy entries with 0/16/64-byte values,
+64-KiB values, and 1/8-MiB values. Input generation retained at most one encoded
+entry plus the current fragment. Output length and CRC32 matched across
+repetitions with the same encryption key; every run released its reservation.
+
+The exact-128-MiB inputs contained 134,217,728 encoded bytes before CRC32. Their
+final values were shortened to 109 bytes (488,065-entry workload) and 519,424
+bytes (256-entry workload), respectively; all other values had the nominal size.
+
+Heap peaks are baseline-subtracted jemalloc allocated-byte samples every 1 ms
+and at phase boundaries, not RSS or exact allocation-event peaks. Receive, build,
+and finalization are measured separately. HTTP transport and DFS are excluded.
+The factor applies to the body length **including CRC32**, and is not the total
+heap/input multiplier:
+
+```text
+build admission = body capacity + ceil(factor × body length)
+finalization admission = ceil(factor × body length)
+measured required factor =
+    max(build peak - body capacity, finalization peak) / body length
+```
+
+The subtraction uses the charged `Vec` capacity, not allocator-rounded heap size,
+so allocator rounding beyond that capacity consumes the factor allowance too.
+Reception happens before builder admission and must be evaluated separately.
+Tiny chunks and unmeasured allocation-event peaks remain outside a proportional
+heuristic's guarantees; output capacity is reconciled after the builder drops.
+
+### Default selection: 4.0
+
+Measured on 2026-11-17 at revision `0f8c1553d5` plus the calibration test, on
+Linux x86-64, Intel Xeon Gold 6240, `nightly-2026-01-30`, unoptimized test profile.
+There were 25 input/fragment combinations, each tested encrypted and unencrypted,
+three times: **150 successful runs**. The table takes the maximum of all six
+runs per row, combining encryption modes and repetitions. Input MiB excludes
+CRC32; the required-factor calculation includes it.
+
+| Entries × nominal value size | Input MiB | Fragment KiB | Build peak MiB | Finalization peak MiB | Required factor |
+| --- | --- | --- | --- | --- | --- |
+| 100k × 256 B | 26.23 | 4 | 77.04 | 63.46 | 2.420× |
+| 100k × 256 B | 26.23 | 64 | 77.06 | 63.48 | 2.421× |
+| 64 × 512 KiB | 32.00 | 4 | 160.47 | 120.47 | 4.014× |
+| 64 × 512 KiB | 32.00 | 64 | 160.47 | 120.47 | 4.014× |
+| 488,065 × 256 B | 128.00 | 64 | 356.10 | 302.84 | 2.366× |
+| 256 × 512 KiB | 128.00 | 64 | 400.46 | 320.49 | 2.504× |
+| 1 × 512 KiB | 0.50 | 64 | 2.40 | 2.40 | 4.804× |
+| 2 × 512 KiB | 1.00 | 64 | 5.49 | 4.24 | 4.488× |
+| 3 × 512 KiB | 1.50 | 64 | 5.98 | 4.74 | 3.157× |
+| 8 × 512 KiB | 4.00 | 64 | 20.49 | 15.49 | 4.121× |
+| 31 × 512 KiB | 15.50 | 64 | 46.49 | 36.49 | 2.354× |
+| 32 × 512 KiB | 16.00 | 64 | 80.48 | 60.49 | 4.030× |
+| 33 × 512 KiB | 16.50 | 64 | 80.48 | 60.49 | 3.878× |
+| 63 × 512 KiB | 31.50 | 64 | 92.48 | 72.49 | 2.301× |
+| 65 × 512 KiB | 32.50 | 64 | 160.48 | 120.49 | 3.938× |
+| 127 × 512 KiB | 63.50 | 64 | 184.48 | 144.49 | 2.275× |
+| 129 × 512 KiB | 64.50 | 64 | 320.47 | 240.49 | 3.968× |
+| 255 × 512 KiB | 127.50 | 64 | 368.47 | 288.50 | 2.263× |
+| 257 × 512 KiB | 128.50 | 64 | 640.48 | 480.59 | 3.984× |
+| 100k × 0 B | 1.81 | 64 | 7.31 | 8.83 | **4.872×** |
+| 100k × 16 B | 3.34 | 64 | 11.61 | 11.57 | 3.468× |
+| 100k × 64 B | 7.92 | 64 | 21.09 | 21.50 | 2.716× |
+| 512 × 64 KiB | 32.01 | 64 | 160.03 | 120.07 | 3.999× |
+| 32 × 1 MiB | 32.00 | 64 | 160.98 | 120.99 | 4.031× |
+| 4 × 8 MiB | 32.00 | 64 | 167.99 | 127.99 | 4.250× |
+
+Keep **4.0** as the utilization-oriented default, not a heap bound. All measured
+inputs of 63.5 MiB or more fit within this allowance. Ratios above 4.0 occurred
+on smaller inputs, where the absolute shortfall is generally modest:
+
+| Workload | Required factor | Sampled heap above the 4.0 admission allowance |
+| --- | --- | --- |
+| 1 × 512 KiB | 4.804× | 0.40 MiB |
+| 100k × 0 B | 4.872× | 1.58 MiB |
+| 64 × 512 KiB | 4.014× | 0.46 MiB |
+| 4 × 8 MiB | 4.250× | **7.98 MiB** |
+
+The shortfall is `max(0, build peak - body capacity - 4 × body length,
+finalization peak - 4 × body length)`. The 4 × 8-MiB workload is the largest
+observed absolute shortfall and a notable exception to the small-overhead cases.
+Overall, 4.0 underestimated sampled build/finalization heap in **54/150 runs**.
+The matrix deliberately stresses allocation-growth boundaries; this count is
+not a production exceedance rate. Even the 64 × 512-KiB workload
+needs slightly more than 4.0 after subtracting the *charged* body capacity,
+rather than its larger allocator-rounded allocation.
+
+Use **6.0 as a conservative override** when additional reservation headroom is
+more important than admission concurrency: it leaves 23.2% above the worst
+observed factor, while 5.0 leaves 2.6%. Raising the factor from 4.0 to 6.0 changes
+build admission from approximately **5× to 7×** body length when receive capacity
+equals length, reducing memory-limited build concurrency by about **29%**.
+Finalization retains 6× rather than 4×. These are reservation ratios, not measured
+throughput changes. Choose an override using representative workload measurements;
+neither value guarantees coverage of allocation-event peaks or an RSS bound.
+
+Reception remains a separate limitation: buffer growth can overlap old and new
+allocations and incur allocator rounding. The historical exact-growth receiver
+reached about **288 MiB** of sampled receive heap for the exact-128-MiB inputs
+before builder admission. The current receiver instead admits explicit geometric
+growth before allocation, trading charged spare capacity for amortized receive
+cost; these historical measurements do not characterize that policy. Changing
+the builder factor does not cover receive-phase transients, HTTP/DFS allocations,
+or turn the shared limiter into an RSS ceiling.

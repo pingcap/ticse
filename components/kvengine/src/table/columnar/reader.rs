@@ -3353,6 +3353,18 @@ impl table::Iterator for PrefixedRowIterator {
         self.iter.value()
     }
 
+    fn version(&self) -> u64 {
+        self.iter.version()
+    }
+
+    fn meta(&self) -> u8 {
+        self.iter.meta()
+    }
+
+    fn value_len(&self) -> usize {
+        self.iter.value_len()
+    }
+
     fn valid(&self) -> bool {
         if !self.iter.valid() {
             return false;
@@ -3480,9 +3492,7 @@ impl ColumnarReader for RowMvccReader {
 
             // For the current handle (row key), walk versions in descending order
             // and pick the first version <= read_ts.
-            while self.row_reader.iter.valid()
-                && self.row_reader.iter.value().version > self.read_ts
-            {
+            while self.row_reader.iter.valid() && self.row_reader.iter.version() > self.read_ts {
                 if next_version_async!(self.row_reader.iter) {
                     continue;
                 }
@@ -3492,7 +3502,7 @@ impl ColumnarReader for RowMvccReader {
             if !self.row_reader.iter.valid() {
                 break;
             }
-            if self.row_reader.iter.value().version > self.read_ts {
+            if self.row_reader.iter.version() > self.read_ts {
                 // A safety net: in case the iterator can't advance versions but
                 // also can't advance keys, avoid an infinite loop.
                 next_async!(self.row_reader.iter);
@@ -3538,6 +3548,7 @@ pub(crate) struct RowToColumnarReader {
     level: u32,
     end_row_key: Option<Vec<u8>>,
     drained: bool,
+    converted_kv_bytes: u64,
 }
 
 impl RowToColumnarReader {
@@ -3565,7 +3576,14 @@ impl RowToColumnarReader {
             level,
             end_row_key: None,
             drained: true,
+            converted_kv_bytes: 0,
         })
+    }
+
+    /// Uncompressed SST KV bytes of entries emitted by this reader, including
+    /// user metadata and the original value length for blob references.
+    pub fn converted_kv_bytes(&self) -> u64 {
+        self.converted_kv_bytes
     }
 
     fn reached_end_by_key(&self, key: InnerKey<'_>) -> bool {
@@ -3650,31 +3668,23 @@ impl ColumnarFilterReader for RowToColumnarReader {
             }
 
             let value = self.row_reader.iter.value();
-            let version = value.version;
-
+            let at_gc_boundary = value.version <= self.safe_ts;
             let is_deleted = value.is_deleted() || value.is_value_empty();
-            if version <= self.safe_ts {
-                // `version <= safe_ts` is the per-handle boundary; after retaining
-                // (or dropping) it, we can drop all older versions by moving to
-                // the next handle directly.
-                if !(self.level == 2 && is_deleted) {
-                    self.row_reader.push_handle_from_key(block, key);
-                    self.row_reader
-                        .push_row_value(block, value, "RowToColumnarReader")
-                        .await?;
-                    read_row += 1;
-                }
-                next_async!(self.row_reader.iter);
-                continue;
+            if !(at_gc_boundary && self.level == 2 && is_deleted) {
+                let value_len = if value.is_blob_ref() {
+                    value.get_blob_ref().original_len as u64
+                } else {
+                    value.value_len() as u64
+                };
+                let kv_bytes = (key.len() + value.user_meta_len()) as u64 + value_len;
+                self.row_reader.push_handle_from_key(block, key);
+                self.row_reader
+                    .push_row_value(block, value, "RowToColumnarReader")
+                    .await?;
+                self.converted_kv_bytes += kv_bytes;
+                read_row += 1;
             }
-
-            self.row_reader.push_handle_from_key(block, key);
-            self.row_reader
-                .push_row_value(block, value, "RowToColumnarReader")
-                .await?;
-
-            read_row += 1;
-            if !next_version_async!(self.row_reader.iter) {
+            if at_gc_boundary || !next_version_async!(self.row_reader.iter) {
                 next_async!(self.row_reader.iter);
             }
         }
@@ -7409,6 +7419,10 @@ pub mod tests {
         assert_eq!(block.versions.get_version(0), 300);
         assert!(!block.versions.is_null(0));
         assert_eq!(block.columns[1].get_value(0).unwrap(), b"ok");
+        assert_eq!(
+            row_reader.converted_kv_bytes(),
+            (row_key.len() + UserMeta::new(299, 300).to_array().len() + latest_row.len()) as u64
+        );
     }
 
     #[test]
@@ -7451,6 +7465,10 @@ pub mod tests {
         assert_eq!(block.versions.get_version(0), 300);
         assert!(!block.versions.is_null(0));
         assert_eq!(block.columns[1].get_value(0).unwrap(), b"ok");
+        assert_eq!(
+            row_reader.converted_kv_bytes(),
+            (row_key_2.len() + UserMeta::new(299, 300).to_array().len() + row_2.len()) as u64
+        );
     }
 
     #[test]
@@ -7546,6 +7564,13 @@ pub mod tests {
         assert_eq!(block.handles.get_int_handle_value(3), 2);
         assert_eq!(block.versions.get_version(3), 100);
         assert_eq!(block.columns[1].get_value(3).unwrap(), b"h2v100");
+        let meta_len = UserMeta::new(399, 400).to_array().len();
+        let expected_bytes = 2 * (row_key_1.len() + row_key_2.len() + 2 * meta_len)
+            + h1_v400.len()
+            + h1_v250.len()
+            + h2_v500.len()
+            + h2_v100.len();
+        assert_eq!(row_reader.converted_kv_bytes(), expected_bytes as u64);
     }
 
     #[test]

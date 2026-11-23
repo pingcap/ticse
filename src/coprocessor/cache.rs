@@ -12,8 +12,7 @@ use crate::{
 /// Unary-only handler for a validated coprocessor cache hit.
 ///
 /// It returns metadata telling TiDB to read the full response from its local
-/// cache. Streaming requests do not use this handler because they require
-/// ordinary response chunks.
+/// cache.
 pub struct CachedRequestHandler {
     data_version: Option<u64>,
 }

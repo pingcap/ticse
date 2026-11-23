@@ -448,10 +448,11 @@ Why:
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
 - `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
   scheduler while entering the DFS runtime for each poll. Otherwise preparation
-  runs on DFS tasks. A caller using this mode must drain started preparation
-  before releasing request memory and admission: txn-file loads and IA-meta
-  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
-  caller-owned async IO and does not require that cancellation shield.
+  runs on DFS tasks owned by the snapshot future; dropping that future aborts
+  unfinished async preparation. A caller using `prepare_on_caller` must drain
+  started preparation before releasing request memory and admission: txn-file
+  loads and IA-meta reads/writes use non-abortable `spawn_blocking` work. Segment
+  prefetch is caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 
@@ -605,6 +606,10 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
+- Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
+  `value_len`; forwarding iterators must delegate all three to their child.
+  `value()` is reserved for callers that need the payload, since an encoded-row
+  implementation may reconstruct that payload on demand.
 
 Why:
 
@@ -1210,6 +1215,10 @@ Why:
   placeholders. They must never be passed into MVCC filtering or returned for
   projected handle/version columns. Callers that use internal block handles for
   scan progress must disable pack clean read.
+- Synchronous Columnar FFI waits use `columnar_cancel` to interrupt async reads.
+  Tokens are Rust-owned and cloned into concurrent workers; scopes stay on their
+  entering thread. After cancellation drops a read future, discard the reader:
+  its cursor or pending materialization batch may be partially updated.
 
 Why:
 
@@ -1447,6 +1456,17 @@ Invariants:
   single-document preparer. The prepared document supplies both evaluator input
   and per-field token/term statistics, so the read path must not tokenize the
   source text independently.
+- Conditional fallback can reuse bounded, process-local prepared documents
+  through the optional cache in SnapCtx. Lookup occurs after MVCC and only for
+  NULL-score rows. Keys include keyspace/shard incarnation, table/index,
+  schema/restore generation, full physical analyzer/decode layout, required
+  fields, and exact handle/row version; snapshot write sequence and query text
+  are deliberately excluded. Query evaluators and BM25 state remain reader-local.
+  Entries own native Tantivy prepared documents and charge Tantivy's heap-usage
+  estimate without copying terms or positions. Charges survive eviction until the
+  last reader releases the entry; pressure bypasses retention without preparing
+  twice. Whole-table fallback does not populate this cache. See
+  [prepared cache](src/table/fts/prepared_doc_cache.rs).
 - When indexed shard statistics have been prepared, fallback rows use those
   aggregate BM25 statistics and remain score-compatible with indexed hits.
   Otherwise, the single-document evaluator uses valid empty BM25 statistics;
@@ -1485,6 +1505,11 @@ Invariants:
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
+- Memory admission belongs to the upload caller, not the encoder, and is
+  independent of format limits. See the cloud worker's
+  [Transaction Chunk Builder](../cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder)
+  section for the authoritative upload memory-accounting lifecycle and its
+  heuristic limits.
 
 ### 21.3 TxnChunkManager
 
@@ -1779,6 +1804,9 @@ Why:
 
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
+- A storage name is not an account identity: Azure containers can share names
+  across accounts. Copy-source routes must prove equivalence to ordinary reads
+  before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
 - Each S3 runtime sizes its worker pool at construction as
   `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
@@ -1873,7 +1901,9 @@ Temporary writers and independent IA eviction need separate protection. See
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
-- Meta file cache reduces repeated reads of table metadata.
+- Remote snapshot metadata caches share immutable `IaFileInner` by file ID.
+  Each snapshot binds its remote-read policy when constructing the `IaFile`
+  handle from the cached metadata.
 
 Why:
 
