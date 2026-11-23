@@ -101,6 +101,17 @@ impl FuturePool {
         self.inner.spawn_untracked(future)
     }
 
+    /// Spawns a future with the same admission gating and task metrics as
+    /// [`FuturePool::spawn`], with optional capture of the current request
+    /// tracker and trace context.
+    pub fn spawn_with_tracking<F>(&self, future: F, tracked: bool) -> Result<(), Full>
+    where
+        F: Future + Send + 'static,
+    {
+        self.inner
+            .spawn(TrackedFuture::new_with_tracking(future, tracked), None)
+    }
+
     /// Spawns a future in the pool and returns a handle to the result of the
     /// future.
     ///
@@ -256,6 +267,11 @@ mod tests {
     };
 
     use futures::executor::block_on;
+    use trace_event::types::TraceContext;
+    use tracker::{
+        GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN, RequestInfo, Tracker, get_tls_trace_ctx,
+        get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
+    };
 
     use super::{
         super::{DefaultTicker, PoolTicker, TICK_INTERVAL, YatpPoolBuilder as Builder},
@@ -324,6 +340,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second_region, 0);
+    }
+
+    #[test]
+    fn test_gated_untracked_scopes_tls_between_tasks() {
+        let pool = Builder::new(DefaultTicker)
+            .thread_count(1, 1, 1)
+            .build_future_pool();
+        let inner_tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::default()));
+        let inner_trace_ctx = TraceContext::from_proto(b"inner", 1);
+        let default_trace_ctx = TraceContext::default();
+        assert_ne!(inner_trace_ctx.trace_id, default_trace_ctx.trace_id);
+
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let task_default_trace_ctx = default_trace_ctx.clone();
+        pool.spawn_with_tracking(
+            async move {
+                assert_eq!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
+                let trace_ctx = get_tls_trace_ctx();
+                assert_eq!(trace_ctx.trace_id, task_default_trace_ctx.trace_id);
+                set_tls_tracker_token(inner_tracker);
+                set_tls_trace_ctx(inner_trace_ctx);
+                finished_tx.send(()).unwrap();
+            },
+            false,
+        )
+        .unwrap();
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first untracked task did not finish");
+
+        let (observed_tx, observed_rx) = mpsc::channel();
+        pool.spawn_with_tracking(
+            async move {
+                observed_tx
+                    .send((get_tls_tracker_token(), get_tls_trace_ctx()))
+                    .unwrap();
+            },
+            false,
+        )
+        .unwrap();
+        let (observed_tracker, observed_trace_ctx) = observed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second untracked task did not finish");
+        assert_eq!(observed_tracker, INVALID_TRACKER_TOKEN);
+        assert_eq!(observed_trace_ctx.trace_id, default_trace_ctx.trace_id);
+        assert_eq!(
+            observed_trace_ctx.control_flags(),
+            default_trace_ctx.control_flags()
+        );
+
+        GLOBAL_TRACKERS.remove(inner_tracker);
     }
 
     #[test]
