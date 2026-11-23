@@ -772,6 +772,25 @@ impl CompactionRequest {
         ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default()
     }
 
+    /// Check every SST the row compactor will actually read, including L0.
+    fn has_shard_local_row_inputs(&self, bound: DataBound<'_>) -> bool {
+        let (first_level, other_levels) = match &self.compaction_tp {
+            CompactionType::L0(c) => (&c.l0_tables, c.multi_cf_l1_tables.as_slice()),
+            CompactionType::L1Plus(c) => (&c.upper_level, std::slice::from_ref(&c.lower_level)),
+            _ => return false,
+        };
+        let mut ids = first_level
+            .iter()
+            .chain(other_levels.iter().flatten())
+            .peekable();
+        ids.peek().is_some()
+            && ids.all(|id| {
+                self.input_files
+                    .get(id)
+                    .is_some_and(|file| bound.contains_bound(file.data_bound()))
+            })
+    }
+
     /// Every input id the compactor may read by segment must carry a
     /// `FileMeta` with the table's real level. A request-building site that
     /// gets either wrong costs no error of its own — the file is silently read
@@ -2846,12 +2865,7 @@ impl Engine {
         req: CompactionRequest,
         size_triggered: bool,
     ) -> Result<pb::ChangeSet> {
-        let bound = shard.data_bound();
-        let independent = size_triggered
-            && req
-                .input_files
-                .values()
-                .all(|file| bound.contains_bound(file.data_bound()));
+        let independent = size_triggered && req.has_shard_local_row_inputs(shard.data_bound());
         let mut cs = self.comp_client.compact(req).await?;
         if cs.has_compaction() {
             cs.mut_compaction().set_size_driven_rewrite(independent);
@@ -11748,6 +11762,57 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn test_row_rewrite_requires_every_input_sst_inside_shard() {
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(b"20"),
+            InnerKey::from_inner_buf(b"80"),
+            false,
+        );
+        for compaction_tp in [
+            CompactionType::L0(L0Compaction {
+                l0_tables: vec![1],
+                multi_cf_l1_tables: vec![vec![], vec![2]],
+                ..Default::default()
+            }),
+            CompactionType::L1Plus(L1PlusCompaction {
+                level: 2,
+                upper_level: vec![1],
+                lower_level: vec![2],
+                ..Default::default()
+            }),
+        ] {
+            let mut req = CompactionRequest {
+                compaction_tp,
+                input_files: [
+                    (
+                        1,
+                        FileMeta {
+                            smallest: Bytes::from_static(b"40"),
+                            biggest: Bytes::from_static(b"69"),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        2,
+                        FileMeta {
+                            smallest: Bytes::from_static(b"50"),
+                            biggest: Bytes::from_static(b"79"),
+                            ..Default::default()
+                        },
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            assert!(req.has_shard_local_row_inputs(bound));
+            req.input_files.get_mut(&2).unwrap().biggest = Bytes::from_static(b"80");
+            assert!(!req.has_shard_local_row_inputs(bound));
+            req.input_files.remove(&2);
+            assert!(!req.has_shard_local_row_inputs(bound));
+        }
     }
 
     /// The level is what `can_stream_for_compaction` tests, so a wrong one

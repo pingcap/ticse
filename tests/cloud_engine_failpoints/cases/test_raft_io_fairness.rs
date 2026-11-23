@@ -1256,6 +1256,20 @@ fn start_two_keyspaces(cluster: &mut Cluster<NodeCluster>) {
     }
 }
 
+fn transfer_leader_to_store(
+    cluster: &mut Cluster<NodeCluster>,
+    region: &mut metapb::Region,
+    store_id: u64,
+) {
+    let leader_pos = region
+        .peers
+        .iter()
+        .position(|p| p.store_id == store_id)
+        .unwrap();
+    region.mut_peers().as_mut_slice().swap(0, leader_pos);
+    cluster.must_transfer_leader(region.id, region.peers[0].clone());
+}
+
 fn pause_io(cluster: &mut Cluster<NodeCluster>, stage: Arc<Pause>) -> FailpointGuard {
     pause_io_at(cluster, "rfstore_io_worker_update_cfg", stage)
 }
@@ -1597,14 +1611,32 @@ fn prepare_maintenance(
     (hold_result, rows)
 }
 
-fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool) {
-    let mut cluster = maintenance_cluster(1);
+fn check_maintenance_crash(
+    op: Maintenance,
+    cut: MaintenanceCut,
+    meta_diff: bool,
+    ack_before_local_persist: bool,
+) {
+    let mut cluster = maintenance_cluster(if ack_before_local_persist { 3 } else { 1 });
+    if ack_before_local_persist {
+        cluster.cfg.raft_store.max_apply_unpersisted_log_limit =
+            rfstore::store::Config::default().max_apply_unpersisted_log_limit;
+        assert_eq!(
+            cluster.cfg.raft_store.max_apply_unpersisted_log_limit,
+            16_384
+        );
+        cluster.cfg.raft_store.store_io_notify_capacity = 0;
+    }
     cluster.cfg.raft_store.enable_kv_engine_meta_diff = meta_diff;
     let fairness_enabled = cut != MaintenanceCut::FairnessOff;
     cluster.cfg.raft_store.io_worker_keyspace_fairness = fairness_enabled;
     start_two_keyspaces(&mut cluster);
-    let offender = keyspace_region(&cluster, 42);
-    let victim = keyspace_region(&cluster, 44);
+    let mut offender = keyspace_region(&cluster, 42);
+    let mut victim = keyspace_region(&cluster, 44);
+    if ack_before_local_persist {
+        transfer_leader_to_store(&mut cluster, &mut offender, STORE_ID);
+        transfer_leader_to_store(&mut cluster, &mut victim, STORE_ID);
+    }
     let offender_peer = offender.peers[0].id;
     let victim_peer = victim.peers[0].id;
     let raft = cluster.get_raft_engine(STORE_ID);
@@ -1627,7 +1659,15 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
     let mut new_files = old_files.clone();
     let maintenance_idx = raft.get_peer_stats(offender_peer).last_idx + 1;
     let victim_idx = raft.get_peer_stats(victim_peer).last_idx + 1;
-    let writer_guard = pause_io(&mut cluster, pauses.flush.clone());
+    let writer_guard = if ack_before_local_persist {
+        pause_io_at(
+            &mut cluster,
+            "rfstore_before_io_fair_lookahead_on_store_1",
+            pauses.flush.clone(),
+        )
+    } else {
+        pause_io(&mut cluster, pauses.flush.clone())
+    };
     publish.release();
     wait_until(
         || {
@@ -1673,13 +1713,14 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
     };
     assert_ne!(new_files, old_files);
 
-    let _victim = put_version(&router, &victim, &vk, b"after", 30, false);
+    let victim_write = put_version(&router, &victim, &vk, b"after", 30, false);
     wait_until(
         || raft.get_raft_entry(victim_peer, victim_idx).is_some(),
         "victim append queued second",
     );
     // An independent write behind maintenance must remain in the offender stream.
-    let _later = put_version(&router, &offender, &row_key(42), b"later", 40, false);
+    let offender_key = row_key(42);
+    let offender_write = put_version(&router, &offender, &offender_key, b"later", 40, false);
     wait_until(
         || {
             raft.get_raft_entry(offender_peer, maintenance_idx + 1)
@@ -1687,6 +1728,19 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
         },
         "same-peer suffix queued",
     );
+    if ack_before_local_persist {
+        // The two followers must commit both writes while the leader's IO worker
+        // is still paused. Check its physical WAL before allowing it to persist.
+        must_write(victim_write);
+        must_write(offender_write);
+        wait_for_io_submission(&router, offender.id);
+        let image = TempDir::new().unwrap();
+        copy_raft_image(cluster.engine_dirs[&STORE_ID].path(), image.path());
+        let disk = open_raft_image(image.path(), cluster.cfg.rfengine.clone());
+        assert!(disk.get_peer_stats(victim_peer).last_idx < victim_idx);
+        assert!(disk.get_peer_stats(offender_peer).last_idx < maintenance_idx);
+        disk.stop_worker(false);
+    }
     let offender_prefix = wal_prefix(&raft, offender_peer, maintenance_idx - 1);
     let victim_prefix = wal_prefix(&raft, victim_peer, victim_idx);
     let first = AtomicBool::new(true);
@@ -1793,6 +1847,16 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
         },
         "victim recovery",
     );
+    if ack_before_local_persist {
+        wait_until(
+            || {
+                eng.get_snap_access(offender.id).is_some_and(|s| {
+                    s.get(kvengine::WRITE_CF, &offender_key, 40).get_value() == b"later"
+                })
+            },
+            "acknowledged offender write after quorum catch-up",
+        );
+    }
     if installed && op == Maintenance::Flush {
         let reopened = cluster.get_raft_engine(STORE_ID);
         wait_until(
@@ -1821,10 +1885,10 @@ fn check_maintenance_crash(op: Maintenance, cut: MaintenanceCut, meta_diff: bool
 }
 
 fn check_maintenance_controls(op: Maintenance) {
-    check_maintenance_crash(op, MaintenanceCut::FairnessOff, true);
+    check_maintenance_crash(op, MaintenanceCut::FairnessOff, true, false);
     for meta_diff in [false, true] {
-        check_maintenance_crash(op, MaintenanceCut::VictimDurable, meta_diff);
-        check_maintenance_crash(op, MaintenanceCut::ManifestDurable, meta_diff);
+        check_maintenance_crash(op, MaintenanceCut::VictimDurable, meta_diff, false);
+        check_maintenance_crash(op, MaintenanceCut::ManifestDurable, meta_diff, false);
     }
 }
 
@@ -1836,6 +1900,18 @@ fn test_flush_maintenance_recovers_overtaking_victim() {
 #[test]
 fn test_row_compaction_maintenance_recovers_overtaking_victim() {
     check_maintenance_controls(Maintenance::RowCompaction);
+}
+
+#[test]
+fn test_maintenance_recovers_writes_acknowledged_before_leader_persist() {
+    for op in [Maintenance::Flush, Maintenance::RowCompaction] {
+        for cut in [
+            MaintenanceCut::VictimDurable,
+            MaintenanceCut::ManifestDurable,
+        ] {
+            check_maintenance_crash(op, cut, true, true);
+        }
+    }
 }
 
 // Deliver the leader's append normally and hold commitment of the maintenance
@@ -1871,15 +1947,8 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     start_two_keyspaces(&mut cluster);
     let mut offender = keyspace_region(&cluster, 42);
     let mut victim = keyspace_region(&cluster, 44);
-    for (region, store) in [(&mut offender, LEADER_STORE), (&mut victim, STORE_ID)] {
-        let leader_pos = region
-            .peers
-            .iter()
-            .position(|p| p.store_id == store)
-            .unwrap();
-        region.mut_peers().as_mut_slice().swap(0, leader_pos);
-        cluster.must_transfer_leader(region.id, region.peers[0].clone());
-    }
+    transfer_leader_to_store(&mut cluster, &mut offender, LEADER_STORE);
+    transfer_leader_to_store(&mut cluster, &mut victim, STORE_ID);
     let follower_peer = offender
         .peers
         .iter()

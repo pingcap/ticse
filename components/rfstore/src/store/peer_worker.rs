@@ -3840,25 +3840,20 @@ mod tests {
 
     #[test]
     fn test_build_persist_units_requires_permission_for_every_log() {
+        use raft_proto::eraftpb::EntryType::{EntryConfChange, EntryNormal};
+
         let permitted = ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec();
-        for (context, entry_type, permitted_log) in [
-            (
-                permitted.clone(),
-                raft_proto::eraftpb::EntryType::EntryNormal,
-                true,
-            ),
-            (vec![], raft_proto::eraftpb::EntryType::EntryNormal, false),
-            (vec![0], raft_proto::eraftpb::EntryType::EntryNormal, false),
-            (
-                vec![permitted[0] | 0x80],
-                raft_proto::eraftpb::EntryType::EntryNormal,
-                false,
-            ),
-            (
-                permitted,
-                raft_proto::eraftpb::EntryType::EntryConfChange,
-                false,
-            ),
+        let maintenance =
+            (ProposalContext::PRE_PROCESS | ProposalContext::MAINTENANCE_CANDIDATE).to_vec();
+        for (context, entry_type, approval, permitted_log) in [
+            (permitted.clone(), EntryNormal, None, true),
+            (vec![], EntryNormal, None, false),
+            (vec![0], EntryNormal, None, false),
+            (vec![permitted[0] | 0x80], EntryNormal, None, false),
+            (permitted, EntryConfChange, None, false),
+            (maintenance.clone(), EntryNormal, Some((30, 3)), false),
+            (maintenance.clone(), EntryNormal, Some((70, 4)), false),
+            (maintenance, EntryNormal, Some((70, 3)), true),
         ] {
             let mut original = persist_envelope_with_interleaved_readies();
             // A write-only peer, absent from the Readies, must not bypass the
@@ -3877,11 +3872,15 @@ mod tests {
                 },
             );
             let send_time = original.send_time;
-            let units = build_envelope_units(original, true, None, &[]);
+            let units = build_envelope_units(original, true, None, approval.as_slice());
             if permitted_log {
                 assert_eq!(units.len(), 5);
             } else {
                 assert_eq!(units.len(), 1);
+                assert_eq!(
+                    units[0].barrier_reason,
+                    Some(BarrierReason::UnpermittedEntry)
+                );
                 assert_eq!(units[0].peer_id, None);
                 assert_eq!(units[0].keyspace_id, None);
                 assert_eq!(units[0].raft_wb.len(), 4);
