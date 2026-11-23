@@ -79,34 +79,17 @@ impl KeyspaceConfigProvider {
     /// Returns the value of `key` in the config of `keyspace_id`, or `None` if
     /// the keyspace does not set it.
     pub fn get(&self, keyspace_id: u32, key: &str) -> Option<String> {
-        self.get_with(keyspace_id, key, str::to_owned)
-    }
-
-    /// Reads a value without cloning it. The callback runs under the read lock.
-    pub fn get_with<T>(
-        &self,
-        keyspace_id: u32,
-        key: &str,
-        read: impl FnOnce(&str) -> T,
-    ) -> Option<T> {
-        let configs = self.configs.read().unwrap();
-        Some(read(configs.get(&keyspace_id)?.get(key)?))
-    }
-
-    /// Collects values for one config key across keyspaces in a consistent
-    /// view. The callback runs under the read lock and can skip a value
-    /// with `None`.
-    pub fn collect_values<T>(
-        &self,
-        key: &str,
-        mut read: impl FnMut(&str) -> Option<T>,
-    ) -> HashMap<u32, T> {
         self.configs
             .read()
             .unwrap()
-            .iter()
-            .filter_map(|(&id, config)| Some((id, read(config.get(key)?)?)))
-            .collect()
+            .get(&keyspace_id)?
+            .get(key)
+            .cloned()
+    }
+
+    /// Clones the current keyspace config map.
+    pub fn get_map(&self) -> HashMap<u32, HashMap<String, String>> {
+        self.configs.read().unwrap().clone()
     }
 
     /// Signals each applied PD batch. Subscribers can read the latest config
