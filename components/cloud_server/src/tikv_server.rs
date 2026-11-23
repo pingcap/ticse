@@ -1568,6 +1568,8 @@ impl TikvServer {
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.set_file_gc_compaction_ratio(conf.kvengine.file_gc_compaction_ratio);
+        kv_opts
+            .set_file_gc_l1_input_tombstone_ratio(conf.kvengine.file_gc_l1_input_tombstone_ratio);
         kv_opts.set_file_gc_compaction_max_overlap_ratio(
             conf.kvengine.file_gc_compaction_max_overlap_ratio,
         );

@@ -2945,7 +2945,7 @@ impl Engine {
         };
 
         // Fork on trigger source so the size-driven pick keeps its
-        // max-ratio semantics; the shared expansion runs for both.
+        // max-ratio semantics.
         let mut pick = if file_gc {
             self.pick_file_gc_l1_plus_input(
                 shard,
@@ -2962,7 +2962,7 @@ impl Engine {
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
         // reclaimable candidate per trigger is enough — the tick re-triggers.
-        if !is_bottommost_level {
+        if !is_bottommost_level && pick.expand_neighbors {
             Self::expand_l1_plus_input(
                 &mut pick,
                 &upper_level_candidates,
@@ -3100,7 +3100,7 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
-    fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
+    pub(crate) fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
         tbls.iter().map(|tbl| tbl.size()).sum()
     }
 
@@ -3127,7 +3127,7 @@ impl Engine {
         level: usize,
     ) -> Option<L1PlusInputPick> {
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let Some((candidate_idx, ratio)) =
+        let Some((candidate_idx, candidate)) =
             shard.pick_file_gc_candidate(candidates, level, lower_tables, gc_safe_point)
         else {
             debug!(
@@ -3145,7 +3145,7 @@ impl Engine {
             "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
             "candidate_id" => tbl.id(),
-            "ratio" => ratio,
+            "ratio" => candidate.reclaim_ratio,
         );
         Some(L1PlusInputPick {
             upper_left_idx: candidate_idx,
@@ -3155,6 +3155,7 @@ impl Engine {
             lower_right_idx: right,
             lower_size,
             ratio: Self::calc_ratio(upper_size, lower_size),
+            expand_neighbors: candidate.expand_neighbors,
         })
     }
 
@@ -3181,6 +3182,7 @@ impl Engine {
                     lower_right_idx: right,
                     lower_size: new_lower_size,
                     ratio,
+                    expand_neighbors: true,
                 });
             }
         }
@@ -4607,6 +4609,7 @@ struct L1PlusInputPick {
     lower_right_idx: usize,
     lower_size: u64,
     ratio: f64,
+    expand_neighbors: bool,
 }
 
 /// Overlap ratio of a file-GC candidate against `lower_tables`:
@@ -4617,14 +4620,17 @@ pub(crate) fn file_gc_overlap_ratio(
     lower_tables: &[SsTable],
 ) -> f64 {
     let (left, right) = bound.get_overlap_data_sets(lower_tables);
-    file_gc_overlap_byte_ratio(candidate_size, &lower_tables[left..right])
+    file_gc_overlap_byte_ratio(
+        candidate_size,
+        Engine::sum_tbl_size(&lower_tables[left..right]),
+    )
 }
 
 /// Byte overlap for the intersecting SSTs. Shared by the overlap gate, the
 /// picker re-check, and the obsolete-file diagnostic so all read the identical
 /// value.
-pub(crate) fn file_gc_overlap_byte_ratio(candidate_size: u64, overlap: &[SsTable]) -> f64 {
-    Engine::sum_tbl_size(overlap) as f64 / candidate_size.max(1) as f64
+pub(crate) fn file_gc_overlap_byte_ratio(candidate_size: u64, lower_bytes: u64) -> f64 {
+    lower_bytes as f64 / candidate_size.max(1) as f64
 }
 
 /// File-level reclaimable ratio of an L1+ SSTable: the share of physical
@@ -4647,7 +4653,8 @@ pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table) -> Option<f64> {
 /// Scheduling score for a file-level GC compaction, strictly below foreground
 /// L0/L1 (score > 1.0): with ratio in [0.3, 1.0] this lands in [0.69, 0.90].
 pub(crate) fn file_gc_priority_score(ratio: f64) -> f64 {
-    0.6 + 0.3 * ratio
+    // Legacy SSTs can count a historical deletion in both tombs and old entries.
+    0.6 + 0.3 * ratio.min(1.0)
 }
 
 /// Per-node rate limiter for file-level GC compaction triggers. One bucket for
@@ -9842,6 +9849,7 @@ mod tests {
             lower_right_idx: 0,
             lower_size: 0,
             ratio: Engine::calc_ratio(s2, 0),
+            expand_neighbors: true,
         };
         // Cap admits c1 (s2 + s1) but not c0 (s2 + s1 + s0): stop after one step.
         let cap = s2 + s1 + s0 / 2;

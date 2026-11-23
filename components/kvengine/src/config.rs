@@ -41,6 +41,7 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
 /// old_entries)` that triggers a file-level GC compaction.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_FILE_GC_L1_INPUT_TOMBSTONE_RATIO: f64 = 0.3;
 // Each level is 10x the size of the one above, so with uniformly distributed
 // keys an upper-level file overlaps about 10x its size in the level below.
 // That 10x is the write amplification a normal size-triggered compaction
@@ -126,13 +127,15 @@ pub struct Config {
     /// `compaction_old_data_ratio`; more sensitive since any single file at
     /// this ratio triggers.
     pub file_gc_compaction_ratio: f64,
+    /// Minimum share of physical L1+L2 input records accounted for by latest
+    /// L1 deletions when the L1 file exceeds its normal byte-overlap budget.
+    pub file_gc_l1_input_tombstone_ratio: f64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size: thin-spread reclaimable data helps scans
     /// little while the merge pulls in all that lower data. Set very large
     /// to disable.
-    /// A shard-owned L1 file whose latest deletions meet
-    /// `file_gc_compaction_ratio` can also pass this limit in overlapping
-    /// L2 keys per deletion.
+    /// A delete-heavy L1 file can use the same multiple of the target SST
+    /// size when it meets `file_gc_l1_input_tombstone_ratio`.
     pub file_gc_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
@@ -323,6 +326,7 @@ impl Default for Config {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
+            file_gc_l1_input_tombstone_ratio: DEFAULT_FILE_GC_L1_INPUT_TOMBSTONE_RATIO,
             file_gc_compaction_max_overlap_ratio: DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
@@ -475,6 +479,11 @@ impl Config {
         {
             return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
         }
+        if !(self.file_gc_l1_input_tombstone_ratio > 0.0
+            && self.file_gc_l1_input_tombstone_ratio <= 1.0)
+        {
+            return Err("file-gc-l1-input-tombstone-ratio must be in (0.0, 1.0]".into());
+        }
         // `0.0` would skip every candidate with any lower overlap; `NaN` /
         // infinity would break the guard. No upper bound: very large
         // effectively disables it.
@@ -554,6 +563,7 @@ mod tests {
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
+        new_cfg.file_gc_l1_input_tombstone_ratio = 0.4;
         new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
@@ -570,6 +580,7 @@ mod tests {
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
+            "file_gc_l1_input_tombstone_ratio",
             "file_gc_compaction_max_overlap_ratio",
         ]
         .iter()
@@ -685,11 +696,20 @@ mod tests {
                 invalid_ratio,
                 err
             );
+            cfg.file_gc_compaction_ratio = DEFAULT_FILE_GC_COMPACTION_RATIO;
+            cfg.file_gc_l1_input_tombstone_ratio = invalid_ratio;
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("file-gc-l1-input-tombstone-ratio")
+            );
         }
 
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
             let mut cfg = Config::default();
             cfg.file_gc_compaction_ratio = valid_ratio;
+            cfg.file_gc_l1_input_tombstone_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
     }

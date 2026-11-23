@@ -24,6 +24,7 @@ use crate::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
         DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_RATIO,
+        DEFAULT_FILE_GC_L1_INPUT_TOMBSTONE_RATIO,
     },
     ia::util::IaConfig,
     table::{
@@ -118,6 +119,7 @@ pub struct Options {
     /// File-level reclaimable-entries ratio that triggers a file-level GC
     /// compaction. f64 bits in an atomic so online config can update it.
     file_gc_compaction_ratio: AtomicU64,
+    file_gc_l1_input_tombstone_ratio: AtomicU64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size, unless a delete-heavy L1 file qualifies by
     /// entry count. f64 bits in an atomic so online config can
@@ -203,6 +205,9 @@ impl Default for Options {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: AtomicU64::new(DEFAULT_FILE_GC_COMPACTION_RATIO.to_bits()),
+            file_gc_l1_input_tombstone_ratio: AtomicU64::new(
+                DEFAULT_FILE_GC_L1_INPUT_TOMBSTONE_RATIO.to_bits(),
+            ),
             file_gc_compaction_max_overlap_ratio: AtomicU64::new(
                 DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO.to_bits(),
             ),
@@ -271,6 +276,18 @@ impl Options {
 
     pub fn set_file_gc_compaction_ratio(&self, ratio: f64) {
         self.file_gc_compaction_ratio
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn file_gc_l1_input_tombstone_ratio(&self) -> f64 {
+        f64::from_bits(
+            self.file_gc_l1_input_tombstone_ratio
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_file_gc_l1_input_tombstone_ratio(&self, ratio: f64) {
+        self.file_gc_l1_input_tombstone_ratio
             .store(ratio.to_bits(), Ordering::Relaxed);
     }
 

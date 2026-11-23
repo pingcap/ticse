@@ -501,6 +501,7 @@ fn test_major_counts_only_mature_l1_tombstones_left_by_file_gc() {
     // Keeping the local tick enabled but ruling out both files by overlap
     // must schedule the same automatic major.
     engine.opts.set_file_gc_compaction_max_overlap_ratio(1.0);
+    engine.opts.set_file_gc_l1_input_tombstone_ratio(1.0);
     assert!(!shard.try_set_gc_compaction_priority(50, true));
     assert!(shard.try_set_gc_compaction_priority(51, true));
     set_gc_safe_point(&engine, 51);
@@ -646,27 +647,26 @@ fn test_tombstone_candidate_level_prefers_deepest_level() {
 
 #[test]
 fn test_tombstone_candidate_level_finds_l1_candidate() {
-    let engine = new_engine_with_major_thresholds(500, 0.06);
-    let deletes = build_sst_with_tombs(&engine, 144, 0, 1000, 50, 1);
-    let values = build_sst_with_tombs(&engine, 145, 0, 15000, 40, 0);
+    let engine = new_engine_with_major_thresholds(50, 0.06);
+    let deletes = build_sst_with_tombs(&engine, 144, 0, 100, 50, 1);
+    let values = build_sst_with_tombs(&engine, 145, 0, 1500, 40, 0);
     assert!(values.size() > deletes.size() * 15);
-    let levels = vec![(1, vec![deletes]), (2, vec![values])];
-    let child = new_narrow_range_shard(&engine, 999, 1000);
+    let neighbor = build_sst_with_tombs(&engine, 146, 120, 130, 50, 0);
+    let levels = vec![(1, vec![deletes, neighbor]), (2, vec![values])];
+    let child = new_narrow_range_shard(&engine, 99, 100);
     install_shard_layout(&child, vec![], levels.clone());
     let shard = install_layout(&engine, vec![], levels);
-    // A candidate at L1 with clean L2/L3: L1 is scanned too (the lv2plus
-    // counter is zero here, narrowing the scan to exactly L1) so the
-    // move-down path can drain it.
-    // The byte gate fails at both limits; the L2 key count is 15 per L1 deletion.
-    engine.opts.set_file_gc_compaction_max_overlap_ratio(14.0);
+    // The byte gate fails. Exactly 100 out of 1,600 input records are
+    // L1 deletions. Lowering only the single-file threshold cannot admit it.
+    engine.opts.set_file_gc_compaction_ratio(0.05);
     shard.refresh_candidate_hint();
     assert_eq!(shard.file_gc_candidate_min_max_ts(), u64::MAX);
     assert!(shard.find_file_gc_candidate_level(100).is_none());
-    engine.opts.set_file_gc_compaction_max_overlap_ratio(15.0);
+    engine.opts.set_file_gc_l1_input_tombstone_ratio(0.0625);
     shard.refresh_candidate_hint();
     assert_eq!(shard.file_gc_candidate_min_max_ts(), 50);
-    // The child owns one deletion. Full-file credit would pass file GC (15x).
-    // Half-file credit would pass both major gates (500 / 8,000).
+    // The child owns one deletion. Full-file credit would pass file GC.
+    // Half-file credit would fabricate 50 deletions and cross both major gates.
     assert!(child.find_file_gc_candidate_level(100).is_none());
     assert!(!child.try_set_gc_compaction_priority(100, false));
     let (level, ratio) = shard.find_file_gc_candidate_level(100).unwrap();
@@ -675,10 +675,43 @@ fn test_tombstone_candidate_level_finds_l1_candidate() {
     set_gc_safe_point(&engine, 100);
     assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
     let cs = run_compact(&engine, &shard).unwrap().unwrap();
-    // The L2 file had no garbage of its own, but its keys overlap the L1
-    // deletions, so both files must be inputs to the merge.
+    // The neighbor shares L2 and would normally be folded into the merge.
+    // An input-density pick processes only the files that passed the budget.
     assert_eq!(cs.get_compaction().get_top_deletes(), &[144]);
     assert_eq!(cs.get_compaction().get_bottom_deletes(), &[145]);
+}
+
+#[test]
+fn test_l1_input_tombstones_include_history_and_respect_byte_budget() {
+    let engine = new_engine_with_ratio(0.3);
+    let shard = engine.get_shard(1).unwrap();
+    let deletes = [build_sst_with_tombs(&engine, 151, 0, 120, 50, 1)];
+    let lower = [build_sst_with_old_versions(&engine, 152, 0, 140, 40)];
+    let target = engine.opts.table_builder_options.max_table_size as f64;
+    let bytes = lower[0].size() as f64;
+    let eligible = || {
+        shard
+            .pick_file_gc_candidate(&deletes, 1, &lower, 100)
+            .is_some()
+    };
+    // 120 / (120 + 140 latest + 140 historical) is exactly the default 30%.
+    engine
+        .opts
+        .set_file_gc_compaction_max_overlap_ratio(bytes / target);
+    assert!(eligible());
+    engine.opts.set_file_gc_l1_input_tombstone_ratio(0.31);
+    assert!(!eligible());
+    engine.opts.set_file_gc_l1_input_tombstone_ratio(0.30);
+    engine
+        .opts
+        .set_file_gc_compaction_max_overlap_ratio((bytes - 1.0) / target);
+    assert!(!eligible());
+    // At the ordinary byte limit the input-density requirement does not apply.
+    engine.opts.set_file_gc_l1_input_tombstone_ratio(1.0);
+    engine
+        .opts
+        .set_file_gc_compaction_max_overlap_ratio(bytes / deletes[0].size() as f64);
+    assert!(eligible());
 }
 
 #[test]
@@ -2281,14 +2314,20 @@ fn test_mixed_file_triggers_under_unified_ratio() {
 #[test]
 fn test_sparse_l1_deletes_do_not_override_the_byte_limit() {
     let engine = new_engine_with_major_thresholds(1, 0.1);
-    engine.opts.set_file_gc_compaction_max_overlap_ratio(1.0);
     let large = super::sst_with_indexed_keys(&engine, 1102, &[3], 64 * 1024);
+    // Keep the large L2 within the target-SST budget, so only density rules it out.
+    engine.opts.set_file_gc_compaction_max_overlap_ratio(
+        large.size() as f64 / engine.opts.table_builder_options.max_table_size as f64,
+    );
     // A legacy writer could have counted 20 historical deletes. Only the
     // second footer proves that at least one latest version is a deletion.
     for (end, tombs) in [(100, 20), (101, 21)] {
         let mixed = build_sst_mixed_tombs_and_old(&engine, end as u64, 0, end, 50);
         assert_eq!((mixed.old_entries, mixed.tombs), (20, tombs));
-        assert!(large.size() > mixed.size());
+        assert!(
+            large.size() as f64 / mixed.size() as f64
+                > engine.opts.file_gc_compaction_max_overlap_ratio()
+        );
         let levels = vec![(1, vec![mixed]), (2, vec![large.clone()])];
         let shard = install_layout(&engine, vec![], levels);
         assert!(shard.find_file_gc_candidate_level(100).is_none());
@@ -2810,6 +2849,11 @@ fn test_file_gc_trigger_rate_limiter_bounds_frequency() {
 // 1.0), so a reclaim compaction can never preempt user-facing compaction.
 #[test]
 fn test_file_gc_priority_score_stays_below_foreground() {
+    // Legacy footer: 100 keys, every latest and all 50 old versions deleted.
+    assert_eq!(
+        file_gc_priority_score(200.0 / 150.0),
+        file_gc_priority_score(1.0)
+    );
     assert!((file_gc_priority_score(0.3) - 0.69).abs() < 1e-9);
     assert!((file_gc_priority_score(1.0) - 0.90).abs() < 1e-9);
     assert!(file_gc_priority_score(1.0) < 1.0);
